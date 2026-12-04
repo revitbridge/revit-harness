@@ -1,23 +1,33 @@
 """Inspect the harness configuration without contacting a model or Revit."""
 import argparse
 import json
+import os
 import sys
 from dataclasses import asdict
 from pathlib import Path
 
 from revit_harness import __version__
-from revit_harness.config_file import ConfigError
-from revit_harness.models import load_models, resolve
-from revit_harness.names import ALL_ROLES, ANALYST, PLANNER, SUPERVISOR
-from revit_harness.profiles import BUILTINS, ROLES, ROLES_ANALYST, SINGLE, Harness, load_harness
+from revit_harness.config_file import ConfigError, entry_label
+from revit_harness.models import ModelsFile, load_models, resolve
+from revit_harness.names import ALL_ROLES
+from revit_harness.profiles import BASE_ROLES, BUILTINS, Harness, load_harness
 
 
-def _profiles(harness: Harness) -> list[dict]:
-    base_roles = {SINGLE: (), ROLES: (PLANNER, SUPERVISOR), ROLES_ANALYST: (ANALYST, PLANNER, SUPERVISOR)}
-    return [
-        {**asdict(profile), "roles": [*base_roles[profile.base], *profile.roles]}
-        for profile in (*BUILTINS.values(), *harness.profiles.values())
-    ]
+def _profiles(harness: Harness, models: ModelsFile | None) -> list[dict]:
+    profiles = []
+    for profile in (*BUILTINS.values(), *harness.profiles.values()):
+        escalate = {}
+        for position, (role, name) in enumerate(profile.escalate.items(), 1):
+            if models is None:
+                escalate[role] = entry_label(name, position)
+            elif name in models.entries:
+                escalate[role] = models.entries[name].label
+            else:
+                raise ConfigError(f"profiles.{profile.name}.escalate.{role}: "
+                                  f"entry {entry_label(name, position)} is not defined in {models.path}")
+        profiles.append({**asdict(profile), "roles": [*BASE_ROLES[profile.base], *profile.roles],
+                         "escalate": escalate})
+    return profiles
 
 
 def _text(report: dict) -> str:
@@ -38,11 +48,15 @@ def _text(report: dict) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")
     parser = argparse.ArgumentParser(prog="revit-harness", description=__doc__)
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     commands = parser.add_subparsers(dest="command", required=True)
     check = commands.add_parser("check", help="validate configuration and show model routing")
     check.add_argument("--models", type=Path, metavar="FILE")
+    check.add_argument("--allow-http", action="store_true", help="allow plain HTTP to non-loopback model endpoints")
     profiles = commands.add_parser("profiles", help="list built-in and configured profiles")
     for command in (check, profiles):
         command.add_argument("--harness", type=Path, metavar="FILE")
@@ -53,15 +67,20 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         harness = load_harness(args.harness or Path("harness.yml"), explicit=args.harness is not None)
-        report = {"profiles": _profiles(harness), "default": harness.default}
+        models = None
+        report = {}
         if args.command == "check":
-            models = load_models(args.models or Path("models.yml"), explicit=args.models is not None)
+            allow_http = args.allow_http or os.environ.get("LLM_ALLOW_HTTP") == "1"
+            models = load_models(args.models or Path("models.yml"), explicit=args.models is not None,
+                                 allow_http=allow_http)
             rows = {}
             for role in ALL_ROLES:
-                target = resolve(role, models)
-                rows[role] = {"entry": target.entry, "model": target.model,
+                target = resolve(role, models, allow_http=allow_http)
+                rows[role] = {"entry": models.entry(role).label if models else target.entry, "model": target.model,
                               "key": "set" if target.api_key else "missing"}
             report["roles"] = rows
+        report["profiles"] = _profiles(harness, models)
+        report["default"] = harness.default
     except ConfigError as exc:
         if args.json:
             print(json.dumps({"error": str(exc)}))

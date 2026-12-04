@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ipaddress
 import json
 import logging
 import re
@@ -110,6 +111,54 @@ class ModelTarget:
                                                 ("reasoning_effort", self.reasoning_effort),
                                                 ("timeout", None if self.timeout_s is None else float(self.timeout_s)))
                 if value is not None}
+
+
+def is_loopback_host(host: str) -> bool:
+    """``localhost`` (or a name under it) or a literal loopback address, in any form the
+    system resolver reads (``127.1``, ``::ffff:127.0.0.1``)."""
+    if _is_localhost(host):
+        return True
+    ip = _literal_address(host)
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip is not None and ip.is_loopback
+
+
+_LEGACY_IPV4_PART = re.compile(r"0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*")
+
+
+def _legacy_ipv4(host: str) -> ipaddress.IPv4Address | None:
+    """The IPv4 address a numeric host means to the system resolver (inet_aton), which
+    is what the connection would use: one to four parts, each decimal, octal (leading
+    0) or hex (0x), the last filling the remaining bytes - ``127.1``, ``0x7f.1``,
+    ``2130706433``. None for anything else."""
+    parts = host.split(".")
+    if not 1 <= len(parts) <= 4 or not all(_LEGACY_IPV4_PART.fullmatch(p) for p in parts):
+        return None
+    values = [int(p, 16) if p[:2] in ("0x", "0X") else int(p, 8) if p.startswith("0") else int(p)
+              for p in parts]
+    *head, last = values
+    if any(v > 255 for v in head) or last >= 256 ** (4 - len(head)):
+        return None
+    return ipaddress.IPv4Address(sum(v << (24 - 8 * i) for i, v in enumerate(head)) + last)
+
+
+def _literal_address(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """``host`` as an IP address (an IPv6 zone id and a trailing dot dropped, inet_aton's
+    short forms read as IPv4), or None for a name."""
+    bare = host.split("%", 1)[0]
+    if bare.endswith(".") and ":" not in bare:
+        bare = bare[:-1]
+    try:
+        return ipaddress.ip_address(bare)
+    except ValueError:
+        return _legacy_ipv4(bare)
+
+
+def _is_localhost(host: str) -> bool:
+    """``localhost`` and every name under it are loopback by definition (RFC 6761)."""
+    name = host.rstrip(".").lower()
+    return name == "localhost" or name.endswith(".localhost")
 
 
 def completions_url(base_url: str) -> str:
@@ -703,8 +752,8 @@ async def stream_completion(
                         if ask_usage and _names_usage_option(resp.status_code, body):
                             # Perhaps the provider does not take the option: once more without
                             # it. Remembered only if that attempt is accepted (below).
-                            _log.info("model endpoint answered HTTP %d naming stream_options: "
-                                      "asking once more without it", resp.status_code)
+                            _log.info("model endpoint answered HTTP %d naming stream_options (%s): "
+                                      "asking once more without it", resp.status_code, llm.model)
                             ask_usage = False
                             stats.retried = True
                             continue
@@ -713,8 +762,9 @@ async def stream_completion(
                     stats.asked_usage = ask_usage
                     if stats.retried:
                         _remember_refusal(url, llm.model)
-                        _log.info("model endpoint takes the call without stream_options: not asking "
-                                  "this endpoint and model for usage again; read only if it sends it anyway")
+                        _log.info("model endpoint takes the call without stream_options (%s): not asking "
+                                  "this endpoint and model for usage again; read only if it sends it anyway",
+                                  llm.model)
                     lines = resp.aiter_lines()
                     while True:
                         try:
@@ -761,7 +811,7 @@ async def stream_completion(
         raise LLMError("Model endpoint URL is not a valid URL", status=400) from None
     except httpx.HTTPError as exc:
         # httpx error text names the URL, not the headers.
-        _log.warning("model request failed: %s", type(exc).__name__)
+        _log.warning("model request failed (%s): %s", llm.model, type(exc).__name__)
         raise LLMError(f"Model endpoint unreachable: {type(exc).__name__}", status=502) from None
     if pending:
         safe, _ = _safe_delta(pending, "", llm.api_key, previous, final=True)
@@ -947,7 +997,7 @@ async def stream_responses(
     except httpx.InvalidURL:
         raise LLMError("Model endpoint URL is not a valid URL", status=400) from None
     except httpx.HTTPError as exc:
-        _log.warning("model request failed: %s", type(exc).__name__)
+        _log.warning("model request failed (%s): %s", llm.model, type(exc).__name__)
         raise LLMError(f"Model endpoint unreachable: {type(exc).__name__}", status=502) from None
     if 300 <= resp.status_code < 400:
         raise LLMError(f"Model endpoint returned HTTP {resp.status_code}: redirects are not followed", status=502)

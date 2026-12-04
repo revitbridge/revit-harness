@@ -27,6 +27,8 @@ their own endpoints, model IDs and provider options. Only the planner mapping is
 required. Analyst and supervisor default to its entry. Reviewer, looker and
 optimizer inherit planner, and scout inherits analyst. With no file, set
 `LLM_BASE_URL`, `LLM_MODEL` and `LLM_API_KEY` for one shared target.
+Both `base_url` and `LLM_BASE_URL` require HTTPS unless the host is loopback
+or you explicitly allow HTTP with `LLM_ALLOW_HTTP=1` or `check --allow-http`.
 
 API keys come only from environment variables. Each file entry's `api_key_env`
 holds the **name** of its variable. Resolution reads its value on each call.

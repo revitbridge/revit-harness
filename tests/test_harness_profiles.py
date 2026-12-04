@@ -4,7 +4,7 @@ import pytest
 import yaml
 
 from revit_harness.config_file import ConfigError
-from revit_harness.profiles import REQUEST_MODES, load_harness
+from revit_harness.profiles import load_harness
 
 
 SECRET = "private-value-7261"
@@ -57,7 +57,7 @@ def test_invalid_file_refuses_start(tmp_path, body, problem):
     assert SECRET not in str(error.value)
 
 
-@pytest.mark.parametrize("name", [*REQUEST_MODES, "mixed", "", "aa-aa", "AB", "a" * 33, 42, "\u00e9"])
+@pytest.mark.parametrize("name", ["auto", "single", "roles", "roles_analyst", "mixed", "", "aa-aa", "AB", "a" * 33, 42, "\u00e9"])
 def test_invalid_and_reserved_names(tmp_path, name):
     path = write_harness(tmp_path, {name: {"base": SECRET}})
     with pytest.raises(ConfigError, match="name of profile 1") as error:

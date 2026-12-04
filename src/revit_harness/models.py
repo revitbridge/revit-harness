@@ -6,6 +6,7 @@ import os
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 import httpx
@@ -15,6 +16,7 @@ from revit_harness.config_file import (
 )
 from revit_harness.llm import (
     APIS, MAX_TOKENS_PARAMS, REASONING_EFFORTS, RESPONSES_API, LLMSettings, ModelTarget, has_credential,
+    is_loopback_host,
 )
 from revit_harness.names import ALL_ROLES, CHAT_ROLES, INHERITS, PLANNER
 
@@ -81,7 +83,7 @@ def _text(value) -> str | None:
     return value.strip() if isinstance(value, str) else None
 
 
-def _base_url(field: str, value, problems: list[str]) -> str | None:
+def _base_url(field: str, value, problems: list[str], allow_http: bool = False) -> str | None:
     text = _text(value)
     if not text:
         problems.append(f"{field}: must be a URL (text)")
@@ -107,10 +109,11 @@ def _base_url(field: str, value, problems: list[str]) -> str | None:
     if parsed.query or parsed.fragment:
         problems.append(f"{field}: must not have a query (?...) or a fragment (#...)")
         return None
-    if parsed.scheme not in ("http", "https"):
-        problems.append(f"{field}: must use http:// or https://")
-        return None
-    return text
+    if parsed.scheme == "https" or (parsed.scheme == "http" and (allow_http or is_loopback_host(host))):
+        return text
+    problems.append(f"{field}: must be https:// (http:// only to a loopback address such as "
+                    f"127.0.0.1 or localhost, or to any host with LLM_ALLOW_HTTP=1)")
+    return None
 
 
 def _model(field: str, value, problems: list[str]) -> str | None:
@@ -167,7 +170,7 @@ def _timeout_s(field: str, value, problems: list[str]) -> int | None:
     return None
 
 
-def _entry(name: str, position: int, raw, problems: list[str]) -> ModelEntry | None:
+def _entry(name: str, position: int, raw, problems: list[str], allow_http: bool) -> ModelEntry | None:
     label = entry_label(name, position)
     prefix = f"models.{label}"
     if not isinstance(raw, dict):
@@ -188,7 +191,7 @@ def _entry(name: str, position: int, raw, problems: list[str]) -> ModelEntry | N
     for key in REQUIRED_FIELDS:
         if key not in raw:
             problems.append(f"{prefix}.{key}: missing")
-    base_url = (_base_url(f"{prefix}.base_url", raw["base_url"], problems)
+    base_url = (_base_url(f"{prefix}.base_url", raw["base_url"], problems, allow_http)
                 if "base_url" in raw else None)
     model = _model(f"{prefix}.model", raw["model"], problems) if "model" in raw else None
     key_env = _api_key_env(f"{prefix}.api_key_env", raw["api_key_env"], problems) if "api_key_env" in raw else None
@@ -214,7 +217,7 @@ def _entry(name: str, position: int, raw, problems: list[str]) -> ModelEntry | N
                       api=api, max_tokens_param=tokens_param, reasoning_effort=effort, timeout_s=timeout_s, vision=vision)
 
 
-def parse_models(data, path: Path) -> ModelsFile:
+def parse_models(data, path: Path, *, allow_http: bool = False) -> ModelsFile:
     """Validate the role mappings and provider options, collecting field diagnostics."""
     problems: list[str] = []
     entries: dict[str, ModelEntry] = {}
@@ -237,7 +240,7 @@ def parse_models(data, path: Path) -> ModelsFile:
                     problems.append(f"models: the name of entry {position} must be 1-32 letters, digits, '.', "
                                     f"'_' or '-' (not shown)")
                     continue
-                entry = _entry(name, position, raw, problems)
+                entry = _entry(name, position, raw, problems, allow_http)
                 if entry is not None:
                     entries[name] = entry
         named = data.get("roles")
@@ -263,14 +266,14 @@ def parse_models(data, path: Path) -> ModelsFile:
     return ModelsFile(path=path, entries=entries, roles=roles)
 
 
-def load_models(path: Path, *, explicit: bool = False) -> ModelsFile | None:
-    return read_config_file(path, "models", explicit, parse_models,
+def load_models(path: Path, *, explicit: bool = False, allow_http: bool = False) -> ModelsFile | None:
+    return read_config_file(path, "models", explicit, partial(parse_models, allow_http=allow_http),
                             missing_hint="create it (see models.example.yml) or omit --models to use LLM_*")
 
 
-def _environment_entry() -> ModelEntry:
+def _environment_entry(allow_http: bool) -> ModelEntry:
     problems: list[str] = []
-    url = _base_url("LLM_BASE_URL", os.environ.get("LLM_BASE_URL"), problems)
+    url = _base_url("LLM_BASE_URL", os.environ.get("LLM_BASE_URL"), problems, allow_http)
     model = _model("LLM_MODEL", os.environ.get("LLM_MODEL"), problems)
     if problems:
         raise ConfigError("; ".join(problems))
@@ -289,16 +292,16 @@ def _target(entry: ModelEntry, models: ModelsFile | None) -> ModelTarget:
                        timeout_s=entry.timeout_s, entry_max_tokens=entry.max_tokens is not None, vision=entry.vision)
 
 
-def resolve(role: str, models: ModelsFile | None = None) -> ModelTarget:
+def resolve(role: str, models: ModelsFile | None = None, *, allow_http: bool = False) -> ModelTarget:
     """Read the role's current key. An absent models file uses the shared environment entry."""
     if role not in ALL_ROLES:
         raise ValueError(f"unknown role {role!r}")
-    return _target(models.entry(role) if models else _environment_entry(), models)
+    return _target(models.entry(role) if models else _environment_entry(allow_http), models)
 
 
-def resolve_entry(name: str, models: ModelsFile | None = None) -> ModelTarget | None:
+def resolve_entry(name: str, models: ModelsFile | None = None, *, allow_http: bool = False) -> ModelTarget | None:
     """Look up a named target, including unused escalation entries."""
     if models is None:
-        return _target(_environment_entry(), None) if name == ENV_ENTRY else None
+        return _target(_environment_entry(allow_http), None) if name == ENV_ENTRY else None
     entry = models.entries.get(name)
     return _target(entry, models) if entry else None

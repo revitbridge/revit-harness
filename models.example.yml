@@ -1,7 +1,9 @@
 # Copy to ./models.yml or pass --models FILE. Without a file, every role uses
 # LLM_BASE_URL, LLM_MODEL and LLM_API_KEY from the environment.
 # api_key_env names an environment variable. Its value is read on each call.
-# Use an HTTP or HTTPS base_url with no credentials, query or fragment.
+# Use HTTPS for base_url and LLM_BASE_URL unless the host is loopback or you
+# explicitly allow HTTP with LLM_ALLOW_HTTP=1 or the check command's --allow-http flag.
+# Omit credentials, queries and fragments from the URL.
 #
 # Optional entry fields:
 #   max_tokens         output limit including reasoning (default 16384)
@@ -25,6 +27,10 @@ models:
     model: some-small-model
     api_key_env: LLM_API_KEY
     max_tokens: 1024
+  strong:
+    base_url: https://api.example.com/v1
+    model: some-strong-model
+    api_key_env: LLM_API_KEY
 
 roles:
   analyst: small

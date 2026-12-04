@@ -90,12 +90,12 @@ REFUSED = [
      "roles: {planner: main}\n", "models.main.api_key_env: must be the NAME of an environment variable"),
     ("models:\n  main: {base_url: https://a.example/v1, model: m, api_key_env: lower_case}\n"
      "roles: {planner: main}\n", "models.main.api_key_env: must be the NAME"),
+    ("models:\n  main: {base_url: http://a.example/v1, model: m, api_key_env: K}\nroles: {planner: main}\n",
+     "models.main.base_url: must be https://"),
+    ("models:\n  main: {base_url: http://192.168.1.20:11434/v1, model: m, api_key_env: K}\n"
+     "roles: {planner: main}\n", "models.main.base_url: must be https://"),
     ("models:\n  main: {base_url: ftp://a.example/v1, model: m, api_key_env: K}\nroles: {planner: main}\n",
-     "models.main.base_url: must use http:// or https://"),
-    ("models:\n  main: {base_url: file://192.168.1.20/v1, model: m, api_key_env: K}\n"
-     "roles: {planner: main}\n", "models.main.base_url: must use http:// or https://"),
-    ("models:\n  main: {base_url: ftp://a.example/v1, model: m, api_key_env: K}\nroles: {planner: main}\n",
-     "models.main.base_url: must use http:// or https://"),
+     "models.main.base_url: must be https://"),
     (f"models:\n  main: {{base_url: 'https://user:{SECRET}@a.example/v1', model: m, api_key_env: K}}\n"
      "roles: {planner: main}\n", "models.main.base_url: must not carry a user name or password"),
     (f"models:\n  main: {{base_url: 'https://a.example/v1?key={SECRET}', model: m, api_key_env: K}}\n"
@@ -135,10 +135,10 @@ def test_an_invalid_file_refuses_to_start_naming_file_field_and_problem(tmp_path
 
 def test_every_problem_is_listed(tmp_path):
     with pytest.raises(ConfigError) as exc:
-        parse_models({"models": {"a": {"base_url": "ftp://x.example", "model": "", "api_key_env": "k"}},
+        parse_models({"models": {"a": {"base_url": "http://x.example", "model": "", "api_key_env": "k"}},
                       "roles": {"planner": "b", "boss": "a"}}, tmp_path / "models.yml")
     message = str(exc.value)
-    for needle in ("models.a.base_url: must use http:// or https://", "models.a.model: must be", "models.a.api_key_env: must be",
+    for needle in ("models.a.base_url: must be https://", "models.a.model: must be", "models.a.api_key_env: must be",
                    "roles.planner: must name an entry", "roles: 'boss' is not a role"):
         assert needle in message
 
@@ -156,6 +156,30 @@ def test_the_example_file_is_valid_and_holds_no_key():
 
 
 ENTRY = "models:\n  main: {base_url: https://a.example/v1, model: m, api_key_env: K}\nroles: {planner: main}\n"
+
+
+@pytest.mark.parametrize("url", ["http://192.168.1.20:11434/v1", "http://models.lan:8080/v1", "http://a.example/v1"])
+def test_http_to_another_host_only_with_llm_allow_http(tmp_path, url):
+    path = tmp_path / "models.yml"
+    data = yaml.safe_load(ENTRY)
+    data["models"]["main"]["base_url"] = url
+    with pytest.raises(ConfigError) as exc:
+        parse_models(data, path)
+    assert str(exc.value) == (f"models file {path}: models.main.base_url: must be https:// (http:// only to a "
+                              f"loopback address such as 127.0.0.1 or localhost, or to any host with "
+                              f"LLM_ALLOW_HTTP=1)")
+    assert parse_models(data, path, allow_http=True).entries["main"].base_url == url
+    for bad in (url.replace("http://", "ftp://"), url.replace("http://", "http://u:p@"), url + "?k=v"):
+        data["models"]["main"]["base_url"] = bad
+        with pytest.raises(ConfigError):
+            parse_models(data, path, allow_http=True)
+
+
+def test_http_to_loopback_needs_no_switch(tmp_path):
+    data = yaml.safe_load(ENTRY)
+    for url in ("http://127.0.0.1:11434/v1", "http://localhost:8000/v1", "http://[::1]:9000/v1", "http://127.1/v1"):
+        data["models"]["main"]["base_url"] = url
+        assert parse_models(data, tmp_path / "models.yml").entries["main"].base_url == url
 
 
 LONG_DIGITS = "7" * 5000
@@ -216,14 +240,14 @@ def test_a_long_entry_name_is_shown_by_position(tmp_path):
     short_name = "sixteen-chars-ok"                          # 16: shown
     assert len(long_name) == 17 and len(short_name) == 16
     path = write_models(tmp_path, (
-        f"models:\n  {short_name}: {{base_url: ftp://a.example/v1, model: m, api_key_env: K}}\n"
-        f"  {long_name}: {{base_url: ftp://a.example/v1, model: m, api_key_env: K}}\n"
+        f"models:\n  {short_name}: {{base_url: http://a.example/v1, model: m, api_key_env: K}}\n"
+        f"  {long_name}: {{base_url: http://a.example/v1, model: m, api_key_env: K}}\n"
         f"roles: {{planner: {short_name}}}\n"))
     with pytest.raises(ConfigError) as exc:
         load_models(path, explicit=True)
     message = str(exc.value)
-    assert f"models.{short_name}.base_url: must use http:// or https://" in message
-    assert "models.<entry #2>.base_url: must use http:// or https://" in message
+    assert f"models.{short_name}.base_url: must be https://" in message
+    assert "models.<entry #2>.base_url: must be https://" in message
     assert long_name not in message and str(path) in message
 
 
@@ -260,12 +284,14 @@ def test_environment_entry_for_every_role(monkeypatch):
     monkeypatch.setenv("LLM_BASE_URL", "http://inference.internal:9000/v1/")
     monkeypatch.setenv("LLM_MODEL", "some-model")
     monkeypatch.setenv("LLM_API_KEY", "test-key-only")
-    target = resolve_entry("environment")
-    assert all(resolve(role) == target for role in ALL_ROLES)
+    with pytest.raises(ConfigError, match="LLM_BASE_URL: must be https://"):
+        resolve_entry("environment")
+    target = resolve_entry("environment", allow_http=True)
+    assert all(resolve(role, allow_http=True) == target for role in ALL_ROLES)
     assert target.base_url == "http://inference.internal:9000/v1"
     assert target.model == "some-model" and target.api_key == "test-key-only"
     monkeypatch.setenv("LLM_API_KEY", "test-key-changed")
-    assert resolve_entry("environment").api_key == "test-key-changed"
+    assert resolve_entry("environment", allow_http=True).api_key == "test-key-changed"
     assert resolve_entry("absent") is None
 
 

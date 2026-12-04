@@ -9,12 +9,11 @@ profiles:
       scout: off
       reviewer: off
       looker: off
-    # Entry names refer to models.yml.
-    # A missing or unconfigured entry falls back to the role's normal target.
+    # Each escalation names a separate entry in models.yml.
     escalate:
-      planner: main        # A supervisor retry or the next call after a reviewer send-back.
-      analyst: main        # A single repair of malformed JSON.
-      supervisor: main     # A single repair of malformed JSON.
+      planner: strong      # A supervisor retry or the next call after a reviewer send-back.
+      analyst: strong      # A single repair of malformed JSON.
+      supervisor: strong   # A single repair of malformed JSON.
     budget:
       model_calls: 24        # 1-200 calls across all roles in one request.
       seconds: 300           # 10-1800 seconds, checked before each call.
@@ -24,11 +23,11 @@ profiles:
   # reviewed:
   #   base: roles
   #   roles: {reviewer: on}
-  #   escalate: {reviewer: main, planner: main}
+  #   escalate: {reviewer: strong, planner: strong}
   # researched:
   #   base: roles_analyst
   #   roles: {scout: on}
-  #   escalate: {scout: main}  # Only the JSON repair uses this entry.
+  #   escalate: {scout: strong}  # Only the JSON repair uses this entry.
   # Map looker to a vision-capable entry in models.yml.
   # pictured:
   #   base: roles

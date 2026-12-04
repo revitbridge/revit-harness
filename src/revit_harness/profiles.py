@@ -4,10 +4,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from revit_harness.config_file import ConfigError, ENTRY_NAME, entry_label, read_config_file, shown_field
-from revit_harness.names import ALL_ROLES, CHAT_ROLES, EXTRA_ROLES, IMPLEMENTED_EXTRA_ROLES, REVIEWER, SCOUT
+from revit_harness.names import (
+    ALL_ROLES, CHAT_ROLES, EXTRA_ROLES, IMPLEMENTED_EXTRA_ROLES, PLANNER, REVIEWER, SCOUT, SUPERVISOR,
+)
 
 SINGLE, ROLES, ROLES_ANALYST = "single", "roles", "roles_analyst"
-CHAT_MODES = (SINGLE, ROLES, ROLES_ANALYST)
+BASE_ROLES = {SINGLE: (), ROLES: (PLANNER, SUPERVISOR), ROLES_ANALYST: CHAT_ROLES}
+CHAT_MODES = tuple(BASE_ROLES)
 AUTO = "auto"
 REQUEST_MODES = (AUTO, *CHAT_MODES)
 RESERVED_PROFILE_NAMES = (*REQUEST_MODES, "mixed")
