@@ -36,6 +36,30 @@ class DesignerInput:
         return harness.message(session, text, answers=answers, language=message_language(text, language), **options)
 
 
+def outcome(harness, session, turn_events, *, redactor) -> dict:
+    """Summarize engine state and the displayed events without transport policy or usage."""
+    result = {"session_id": session.session_id, "state": "answered"}
+    if session.plan:
+        result.update(plan=session.plan.event(), state="plan" if session.plan.current else "answered")
+    tokens = []
+    errors = []
+    for event in turn_events:
+        if event.name == "token":
+            tokens.append(event.data)
+        elif event.name == "spec":
+            result.update(card=event.data, state="card")
+        elif event.name in ("execution", "review"):
+            result[event.name] = event.data
+        elif event.name == "error":
+            errors.append(event.data)
+    if form := harness.pending_form(session):
+        result.update(form=form, state="form")
+    result["text"] = "".join(tokens)
+    if errors:
+        result.update(state="error", code="turn_error", errors=errors, text=result["text"] or errors[-1]["detail"])
+    return redactor.clean(result) if redactor is not None else result
+
+
 async def drive_turn(harness, session, stream, observe, *, policy=None, user_message=None,
                      stop_after_plan_report=False):
     """Consume in the caller's task, inspecting proposals while their evidence is current."""

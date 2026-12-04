@@ -3,6 +3,7 @@ import json
 import os
 import re
 from collections.abc import Mapping
+from contextlib import aclosing
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 
@@ -258,6 +259,28 @@ def inspect(event, session, user_message, policy=Policy()):
 def proposal_message(session, original):
     # Turn preparation clears designer_message when open form items were verified.
     return original if session.designer_message else None
+
+
+async def confirm(harness, session, **options):
+    """Reserve a step before execution so the report's next proposal sees the updated count."""
+    session.auto_count += 1
+    executed = False
+    pause_for_report = False
+    try:
+        async with aclosing(harness.confirm(session, **options)) as stream:
+            async for event in stream:
+                if event.name == "execution":
+                    executed = True
+                    if event.data.get("success") is not True and not session.auto_pause_reason:
+                        # A failed plan step stays paused across turns. A standalone run pauses its report.
+                        pause_for_report = not (session.plan and session.plan.current)
+                        session.auto_pause_reason = "previous_failure"
+                yield event
+    finally:
+        if not executed:
+            session.auto_count -= 1
+        if pause_for_report and session.auto_pause_reason == "previous_failure":
+            session.auto_pause_reason = None
 
 
 async def decide(harness, session, turn_events, user_message, policy) -> str | None:

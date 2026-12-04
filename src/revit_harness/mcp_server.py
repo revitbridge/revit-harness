@@ -9,14 +9,17 @@ from mcp import types
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from revit_bridge.spec.models import TaskSpec
 
 from revit_harness import auto, cli
 from revit_harness.catalogue import TOOL_NAMES
+from revit_harness.config_file import ConfigError
 from revit_harness.console import Output
-from revit_harness.driver import DesignerInput, drive_turn, form_reply
+from revit_harness.driver import DesignerInput, drive_turn, form_reply, outcome
 from revit_harness.engine import MAX_MESSAGE_CHARS
 from revit_harness.errors import ApiError, turn_in_progress
 from revit_harness.events import Event
+from revit_harness.llm import LLMError
 from revit_harness.trace import Redactor
 
 
@@ -50,7 +53,8 @@ class Existing(Arguments):
 
 
 class Answer(Existing):
-    """Answer the session's open question form. Returns the next turn, including any proposed card."""
+    """Answer the session's open question form. For a selection prompt, select elements in Revit
+    or send a text reply through harness_request. Returns the next turn, including any proposed card."""
 
     answers: list[str] = Field(description="One reply per question in display order. Use a label or option number, "
                                "comma-separated choices for multiple selection, or free text where allowed.")
@@ -107,6 +111,7 @@ CONFIG_RESULT = {
 @dataclass
 class Proposal:
     card: dict
+    turn: int
     events: list[Event]
     user_message: str | None
     profile: str
@@ -129,14 +134,38 @@ def can_ask(ctx):
     return elicitation is not None and (elicitation.form is not None or elicitation.url is None)
 
 
-def error_result(session_id, exc):
+def error_result(session_id, exc, output):
+    if not isinstance(exc, (ApiError, LLMError, ConfigError)):
+        output.diagnostic(f"{type(exc).__name__}: {exc}")
+        message = "The harness failed unexpectedly. See the server's stderr."
+        return {"session_id": session_id, "state": "error", "text": message, "code": "harness_error", "status": 500,
+                "errors": [{"code": "harness_error", "message": message}], "usage": []}
+    if not isinstance(exc, ApiError):
+        exc = ApiError(500, "harness_error", str(exc))
     return {"session_id": session_id, "state": "error", "text": str(exc), "code": exc.payload["error"],
             "status": exc.status, "errors": [exc.payload], "usage": []}
+
+
+def approval_prompt(spec, redactor):
+    spec = TaskSpec.model_validate(spec)
+    projection = spec.execution_projection()
+    units = {binding.name: binding.unit for binding in spec.parameters}
+    lines = [redactor.clean(projection["tool"])]
+    for name, value in projection["params"].items():
+        name, value, unit = redactor.clean([name, value, units[name]])
+        if isinstance(value, str):
+            value = value.replace("\r", r"\r").replace("\n", r"\n")
+        else:
+            value = json.dumps(value, ensure_ascii=False)
+        lines.append(f"{name} = {value}" + (f" {unit}" if unit else ""))
+    lines.append(redactor.clean(spec.task)[:300])
+    return "\n".join(lines)
 
 
 class MCPHost:
     def __init__(self, options, output):
         self.h, self.redactor, self.trace = cli.build(options, output=output)
+        self.output = output
         self.mode = options.confirm
         self.label = options.label
         self.policy = auto.Policy.from_env(store=self.h.ports.revit.store) if self.mode == "auto" else None
@@ -168,10 +197,8 @@ class MCPHost:
             session_id = args.session_id
             async with self.h.bound():
                 result = await self.dispatch(ctx, args)
-        except ApiError as exc:
-            result = error_result(session_id, exc)
         except Exception as exc:
-            result = error_result(session_id, ApiError(500, "harness_error", str(exc)))
+            result = error_result(session_id, exc, self.output)
         result = self.redactor.clean(result)
         return types.CallToolResult(structured_content=result, is_error=result.get("state") == "error",
                                     content=[types.TextContent(text=json.dumps(result, ensure_ascii=False))])
@@ -207,10 +234,8 @@ class MCPHost:
             if isinstance(args, Status):
                 return self.snapshot(ctx, session, conversation) | {"usage": self.trace.totals(session.session_id)}
             result = await self.action(ctx, session, conversation, args)
-        except ApiError as exc:
-            result = error_result(session.session_id, exc)
         except Exception as exc:
-            result = error_result(session.session_id, ApiError(500, "harness_error", str(exc)))
+            result = error_result(session.session_id, exc, self.output)
         finally:
             conversation.busy = False
         result["usage"] = self.trace.totals(session.session_id, after_turn=before)
@@ -218,7 +243,9 @@ class MCPHost:
 
     def confirmation(self, ctx, session, conversation):
         reason = None
-        if self.mode == "auto" and conversation.proposal.refusal:
+        if self.mode == "auto" and conversation.proposal.turn != session.turns:
+            reason = "stale"
+        elif self.mode == "auto" and conversation.proposal.refusal:
             reason = conversation.proposal.refusal
         elif conversation.proposal.card["spec"] != self.h.pending(session) or self.h.pending_form(session):
             reason = "not_ready"
@@ -226,18 +253,16 @@ class MCPHost:
             reason = "never"
         elif self.mode == "ask" and not can_ask(ctx):
             reason = "client_cannot_ask"
+        if reason == "stale":
+            return {"allowed": False, "reason": reason}
         return {"allowed": reason is None, "how": HOW[self.mode], **({"reason": reason} if reason else {})}
 
-    def snapshot(self, ctx, session, conversation):
-        result = {"session_id": session.session_id, "state": "answered", "text": "", "usage": []}
-        if session.plan:
-            result.update(plan=session.plan.event(), state="plan" if session.plan.current else "answered")
+    def snapshot(self, ctx, session, conversation, events=()):
         if conversation.proposal:
-            confirm = self.confirmation(ctx, session, conversation)
-            result.update(card={**conversation.proposal.card, "confirm": confirm}, state="card")
-        if form := self.h.pending_form(session):
-            result.update(form=form, state="form")
-        return result
+            card = {**conversation.proposal.card, "confirm": self.confirmation(ctx, session, conversation)}
+            events = (*events, Event("spec", card))
+        # call_tool redacts the entire MCP response, including usage and adapter errors.
+        return outcome(self.h, session, events, redactor=None)
 
     async def action(self, ctx, session, conversation, args):
         if isinstance(args, Request):
@@ -254,6 +279,9 @@ class MCPHost:
             form = self.h.pending_form(session)
             if not form:
                 raise ApiError(422, "no_open_form", "There is no open question form in this session.")
+            if form.get("selection") and not form.get("questions"):
+                raise ApiError(422, "invalid_answers",
+                               "Select elements in Revit or send a text reply through harness_request.")
             text, answers = form_reply(form, args.answers, session.language)
             stream = conversation.designer.message(self.h, session, text, answers=answers, profile=conversation.profile,
                                                    language=session.language, run_label=self.label)
@@ -285,8 +313,9 @@ class MCPHost:
         proposal = conversation.proposal
         conversation.profile = proposal.profile
         who = {"ask": "designer:mcp", "auto": "designer:mcp-auto", "client": "designer:mcp-client"}[self.mode]
-        stream = self.h.confirm(session, confirmed_by=who, step_id=step_id, profile=proposal.profile,
-                                language=proposal.language, run_label=self.label)
+        options = dict(confirmed_by=who, step_id=step_id, profile=proposal.profile,
+                       language=proposal.language, run_label=self.label)
+        stream = auto.confirm(self.h, session, **options) if self.mode == "auto" else self.h.confirm(session, **options)
         return await self.turn(ctx, session, conversation, stream)
 
     async def approve(self, ctx, session, conversation):
@@ -300,8 +329,7 @@ class MCPHost:
             return await auto.decide(self.h, session, proposals(), conversation.proposal.user_message, self.policy)
         if self.mode == "ask":
             spec = conversation.proposal.card["spec"]
-            details = {"task": spec["task"], "tool": spec["action"]["tool"], "parameters": spec["parameters"]}
-            prompt = "Approve this Revit change?\n" + json.dumps(self.redactor.clean(details), ensure_ascii=False)
+            prompt = approval_prompt(spec, self.redactor)
             schema = {"type": "object", "properties": {"yes": {"type": "boolean", "title": "Execute this change?"}},
                       "required": ["yes"]}
             try:
@@ -332,23 +360,22 @@ class MCPHost:
         # A partial or cancelled turn cannot authorize a later write.
         previous, conversation.proposal = conversation.proposal, None
         original = conversation.designer.original
-        refusal = await drive_turn(self.h, session, stream, observe, policy=self.policy, user_message=original)
-        latest = {e.name: e.data for e in events}
-        errors = [e.data for e in events if e.name == "error"]
+        completed = False
+        try:
+            refusal = await drive_turn(self.h, session, stream, observe, policy=self.policy, user_message=original)
+            completed = True
+        finally:
+            latest = {e.name: e.data for e in events}
+            if (previous and (completed or self.mode == "auto") and "execution" not in latest
+                    and self.h.pending(session) == previous.card["spec"]):
+                conversation.proposal = previous
+                if self.mode == "auto" and events:
+                    previous.refusal = "stale"
         if "spec" in latest:
-            conversation.proposal = Proposal(latest["spec"], events, auto.proposal_message(session, original),
-                                             conversation.profile, session.language, "not_ready" if errors else refusal)
-        elif previous and "execution" not in latest and self.h.pending(session) == previous.card["spec"]:
-            conversation.proposal = previous
-        result = self.snapshot(ctx, session, conversation)
-        result["text"] = "".join(e.data for e in events if e.name == "token")
-        for name in ("execution", "review"):
-            if name in latest:
-                result[name] = latest[name]
-        if errors:
-            result.update(state="error", code="turn_error", errors=errors,
-                          text=result["text"] or errors[-1]["detail"])
-        return result
+            refusal = "not_ready" if "error" in latest else refusal
+            conversation.proposal = Proposal(latest["spec"], session.turns, events, auto.proposal_message(session, original),
+                                             conversation.profile, session.language, refusal)
+        return self.snapshot(ctx, session, conversation, events)
 
 
 async def serve(options):

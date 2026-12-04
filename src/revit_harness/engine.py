@@ -203,7 +203,10 @@ def _prepare_session(session, message, verified, decision, language, stop_reply)
     if message:
         session.direct_reads = 0
         session.read_results.clear()
+        session.auto_count = 0
         if not step and pending is None and session.clarification is None:
+            if session.pending_workflow is None:
+                session.auto_pause_reason = None
             session.assistant_selections.clear()
             session.request_text = message
             session.request_answers = []

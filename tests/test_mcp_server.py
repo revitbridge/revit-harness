@@ -14,7 +14,10 @@ from mcp import ClientSession, types
 from mcp.shared.memory import create_client_server_memory_streams
 from revit_bridge.evidence.ledger import Ledger
 
+from revit_harness.config_file import ConfigError
 from revit_harness.console import Output
+from revit_harness.errors import ApiError
+from revit_harness.llm import LLMError
 from revit_harness.mcp_server import MCPHost, RULE
 from revit_harness.trace import Redactor
 from tests import parity_cases as cases
@@ -298,6 +301,198 @@ async def test_confirm_current_plan_step(server, model, revit):
         assert cases.DONE["report"] in result["text"]
         assert (await call(client, "confirm", session_id=sid, step_id="wall"))["state"] == "error"
         assert len(writes(revit)) == len(Ledger().recent()) == 1
+
+
+@pytest.mark.parametrize("limit", [1, None], ids=["limit-one", "default"])
+async def test_auto_plan_step_limit(server, model, revit, monkeypatch, limit):
+    if limit:
+        monkeypatch.setenv("AUTO_RUN_MAX_STEPS", str(limit))
+    host = server("auto")
+    original = revit.handler
+
+    def count_walls(request):
+        if "GetElementCount" in request.get("params", {}).get("code", ""):
+            return revit.code_result(request["id"], 1 + len(writes(revit)))
+        return original(request)
+
+    revit.handler = count_walls
+    steps = [{"id": name, "title": name, "tool": "create_wall"} for name in ("first", "second")]
+    model.script("planner", tool_turn(("set_plan", {"steps": steps})), proposal(step_id="first"), text_turn("First."),
+                 proposal(step_id="second"), text_turn("Second."))
+    model.script("supervisor", json_turn(cases.DONE), json_turn(cases.DONE))
+    async with connect(host) as client:
+        sid = (await call(client, "request", message=BRIEF))["session_id"]
+        first = await call(client, "confirm", session_id=sid, step_id="first")
+        assert first["execution"]["success"]
+        preview = (await call(client, "status", session_id=sid))["card"]["confirm"]
+        assert preview == first["card"]["confirm"]
+        second = await call(client, "confirm", session_id=sid, step_id="second")
+        if limit:
+            assert preview["allowed"] is False and preview["reason"] == "step_limit"
+            assert second["confirm"] == preview and "execution" not in second
+        else:
+            assert preview["allowed"] and second["execution"]["success"]
+            assert [s["status"] for s in second["plan"]["steps"]] == ["done", "done"]
+        assert host.h.find_session(sid).auto_count == len(writes(revit)) == len(Ledger().recent()) == (limit or 2)
+
+
+async def test_auto_failure_pauses_until_new_request(server, model, revit):
+    host = server("auto")
+    original = revit.handler
+
+    def fail_wall(request):
+        if "Wall.Create(document" in request.get("params", {}).get("code", ""):
+            return revit.code_result(request["id"], None, success=False, error="wall failed")
+        return original(request)
+
+    revit.handler = fail_wall
+    model.script("planner", tool_turn(("set_plan", {"steps": cases.STEPS})), proposal(step_id="wall"),
+                 text_turn("Ready."), tool_turn(("set_plan", {"steps": []})), proposal(), text_turn("Try again."),
+                 proposal(), text_turn("Fresh request."))
+    model.script("supervisor", json_turn({"verdict": "ask", "report": "Wall failed.", "question": "Retry?"}),
+                 json_turn(cases.DONE))
+    async with connect(host) as client:
+        sid = (await call(client, "request", message=BRIEF))["session_id"]
+        session = host.h.find_session(sid)
+        failed = await call(client, "confirm", session_id=sid)
+        assert failed["execution"]["success"] is False and session.auto_count == 1
+        assert session.auto_pause_reason == "previous_failure"
+        card = await call(client, "answer", session_id=sid, answers=["Revise the task"])
+        assert card["card"]["confirm"]["reason"] == "previous_failure" and session.auto_count == 0
+        assert (await call(client, "confirm", session_id=sid))["confirm"] == card["card"]["confirm"]
+        assert len(writes(revit)) == len(Ledger().recent()) == 1
+        revit.handler = original
+        fresh = await call(client, "request", session_id=sid, message=BRIEF)
+        assert session.auto_pause_reason is None and fresh["card"]["confirm"]["allowed"]
+        assert (await call(client, "confirm", session_id=sid))["execution"]["success"]
+
+
+async def test_auto_pre_execution_error_releases_step(server, model, revit, monkeypatch):
+    monkeypatch.setenv("AUTO_RUN_MAX_STEPS", "1")
+    host = server("auto")
+    model.script("planner", proposal(), text_turn("Ready."))
+    model.script("supervisor", json_turn(cases.DONE))
+
+    async def changed(spec, session):
+        assert session.auto_count == 1
+        raise ApiError(409, "selection_changed")
+
+    async with connect(host) as client:
+        sid = (await call(client, "request", message=BRIEF))["session_id"]
+        with monkeypatch.context() as patch:
+            patch.setattr(host.h.ports.revit, "recheck_picks", changed)
+            refused = await call(client, "confirm", session_id=sid)
+        assert refused["code"] == "selection_changed" and host.h.find_session(sid).auto_count == 0
+        no_write(host, revit)
+        assert (await call(client, "confirm", session_id=sid))["execution"]["success"]
+
+
+@pytest.mark.parametrize("mode", ["auto", "ask", "client"])
+async def test_retained_card_after_later_turn(server, model, revit, mode):
+    host = server(mode)
+    model.script("planner", proposal(), text_turn("Ready."), text_turn("Still pending."))
+    model.script("supervisor", json_turn(cases.DONE))
+
+    async def accept(ctx, params):
+        return types.ElicitResult(action="accept", content={"yes": True})
+
+    async with connect(host, accept) as client:
+        card = await call(client, "request", message=BRIEF)
+        sid = card["session_id"]
+        # Repeat the exact evidence so only the proposing turn distinguishes the two requests.
+        later = await call(client, "request", session_id=sid, message=BRIEF)
+        status = await call(client, "status", session_id=sid)
+        assert later["card"] == status["card"] and status["card"]["spec"] == card["card"]["spec"]
+        result = await call(client, "confirm", session_id=sid)
+        if mode == "auto":
+            assert status["card"]["confirm"] == result["confirm"] == {"allowed": False, "reason": "stale"}
+            assert host.h.pending(host.h.find_session(sid)) == card["card"]["spec"]
+            assert "execution" not in result and host.h.find_session(sid).auto_count == 0
+            no_write(host, revit)
+        else:
+            assert status["card"]["confirm"]["allowed"] and result["execution"]["success"]
+            assert len(writes(revit)) == len(Ledger().recent()) == 1
+
+
+@pytest.mark.parametrize("rebind_height", [False, True])
+async def test_ask_prompt_matches_executed_parameters(server, model, two_keys, rebind_height):
+    spec = draft(task=cases.FAKE_KEY + " place a wall" * 40)
+    for p in spec["parameters"]:
+        p.update(display="different display", evidence="private provenance")
+    if rebind_height:
+        spec["parameters"].append({**spec["parameters"][-1], "value": 4200})
+    model.script("planner", proposal(spec), text_turn("Ready."))
+    model.script("supervisor", json_turn(cases.DONE))
+    prompts = []
+
+    async def accept(ctx, params):
+        prompts.append(params.message)
+        return types.ElicitResult(action="accept", content={"yes": True})
+
+    async with connect(server(), accept) as client:
+        sid = (await call(client, "request", message=BRIEF))["session_id"]
+        assert (await call(client, "confirm", session_id=sid))["execution"]["success"]
+    row, = Ledger().recent()
+    assert len(row["params"]) == 6
+    expected = [row["tool"]]
+    units = {binding["name"]: binding["unit"] for binding in spec["parameters"]}
+    for name, unit in units.items():
+        expected.append(f"{name} = {row['params'][name]}" + (f" {unit}" if unit else ""))
+    expected.append(spec["task"].replace(cases.FAKE_KEY, "[redacted]")[:300])
+    assert prompts == ["\n".join(expected)]
+
+
+async def test_selection_prompt_answer_guidance(server, model):
+    selection = {"mode": "single", "prompt": "Choose a wall", "category": "OST_Walls"}
+    model.script("planner", tool_turn(("ask_selection", selection)), text_turn("Understood."))
+    async with connect(server()) as client:
+        tool = next(t for t in (await client.list_tools()).tools if t.name == "harness_answer")
+        form = await call(client, "request", message="Choose a wall")
+        assert form["form"]["selection"] == selection and "questions" not in form["form"]
+        sid = form["session_id"]
+        error = await call(client, "answer", session_id=sid, answers=["1"])
+        assert error["code"] == "invalid_answers"
+        for text in (error["text"], tool.description):
+            assert "select elements in revit" in text.lower() and "text reply through harness_request" in text
+        assert (await call(client, "request", session_id=sid, message="Use wall 42."))["text"] == "Understood."
+
+
+@pytest.mark.parametrize("scope", ["server", "session"])
+async def test_unexpected_port_error_is_private(server, model, monkeypatch, capsys, scope):
+    host = server("auto")
+    model.script("planner", proposal(), text_turn("Ready."))
+    path = r"C:\private-fixture\model.rvt"
+
+    async def broken(*args):
+        raise RuntimeError(f"Failed at {path} with {cases.FAKE_KEY}")
+
+    async with connect(host) as client:
+        if scope == "server":
+            monkeypatch.setattr(host.h.ports.revit, "client", broken)
+            result = await call(client, "status")
+        else:
+            sid = (await call(client, "request", message=BRIEF))["session_id"]
+            monkeypatch.setattr(host.h.ports.revit, "recheck_picks", broken)
+            result = await call(client, "confirm", session_id=sid)
+            assert result["session_id"] == sid and host.h.find_session(sid).auto_count == 0
+    err = capsys.readouterr().err
+    assert path in err and "[redacted]" in err and cases.FAKE_KEY not in err
+    assert "private-fixture" not in str(result) and result["state"] == "error"
+    message = "The harness failed unexpectedly. See the server's stderr."
+    assert result["text"] == message and result["errors"] == [{"code": "harness_error", "message": message}]
+
+
+@pytest.mark.parametrize("error", [LLMError("Model unavailable"), ConfigError("Missing model entry")])
+async def test_expected_port_error_preserves_message(server, monkeypatch, error):
+    host = server()
+
+    async def broken():
+        raise error
+
+    monkeypatch.setattr(host.h.ports.revit, "client", broken)
+    async with connect(host) as client:
+        result = await call(client, "status")
+    assert result["state"] == "error" and result["text"] == str(error)
 
 
 @pytest.mark.parametrize("case", ["estimate", "answer-label", "wrong-answer-id", "replaced", "form-after-card"])

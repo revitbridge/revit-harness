@@ -194,16 +194,14 @@ Set the named variables in the environment that launches the client.
 }
 ```
 
-For Codex, add this table to `config.toml`. To route roles separately, add
-`--models` and the absolute path to your model file to `args`, and forward
-the environment variable names used by its `api_key_env` entries.
-[Codex stdio configuration](https://developers.openai.com/codex/mcp/)
+For Codex, register the stdio server with the CLI. API keys are passed as
+environment variables set in the shell that starts Codex. For the default
+model, set `LLM_BASE_URL`, `LLM_MODEL` and `LLM_API_KEY`. To route roles
+separately, append `--models` and the absolute path to your model file to
+the command below and set the variables named by its `api_key_env` entries.
 
-```toml
-[mcp_servers.revit-harness]
-command = "revit-harness"
-args = ["mcp", "--confirm", "ask"]
-env_vars = ["LLM_BASE_URL", "LLM_MODEL", "LLM_API_KEY"]
+```sh
+codex mcp add revit-harness -- revit-harness mcp --confirm ask
 ```
 
 Only the designer approves a write; do not call harness_confirm unless the designer asked for the change to be made.
@@ -212,7 +210,7 @@ The owner sets the mode when registering the server.
 | `--confirm` | What happens when the client calls `harness_confirm` |
 | --- | --- |
 | `ask` (default) | The client shows the designer the task, tool and parameters. Accepting with **yes** executes as `designer:mcp`. A decline, cancellation or unavailable prompt leaves the card pending. |
-| `auto` | The harness applies the same evidence and readiness checks as `run --yes` to the turn that produced this card. A permitted execution records `designer:mcp-auto`. |
+| `auto` | The harness applies the `run --yes` checks and records `designer:mcp-auto` on execution. After `AUTO_RUN_MAX_STEPS` executions (default 8), it refuses with `step_limit` until the next designer message. Only the proposing turn authorizes the card. A later turn makes a retained card `stale`. |
 | `client` | The owner configures the client to prompt the designer before **every** confirm call. The server trusts that permission prompt and records `designer:mcp-client`. |
 | `never` | The server displays cards and refuses every execution request. |
 
@@ -221,9 +219,9 @@ An example exchange with a model containing levels L1 and L2:
 | Client tool call | Result |
 | --- | --- |
 | `harness_request({"message":"Which levels exist?"})` | One turn returns `state: answered`, text "L1 and L2", a session ID and model usage. |
-| `harness_request({"session_id":"…","message":"Create a 5 m wall, 3 m high."})` | `state: form` includes a base-level question and its options. |
-| `harness_answer({"session_id":"…","answers":["L1"]})` | `state: card` includes the proposed tool, parameters, reconciliation and `confirm.how`. The client shows the card to the designer. |
-| `harness_confirm({"session_id":"…"})` | In `ask` mode the designer approves in the client. The result includes the execution receipt, supervisor's report in `text` and usage for this call. |
+| `harness_request({"session_id":"...","message":"Create a 5 m wall, 3 m high."})` | `state: form` includes a base-level question and its options. |
+| `harness_answer({"session_id":"...","answers":["L1"]})` | `state: card` includes the proposed tool, parameters, reconciliation and `confirm.how`. The client shows the card to the designer. |
+| `harness_confirm({"session_id":"..."})` | In `ask` mode the designer approves in the client. The result includes the execution receipt, supervisor's report in `text` and usage for this call. |
 
 Reuse the returned session ID for each follow-up. Sessions live in the
 server's memory. `harness_decline` dismisses a card. `harness_status` takes

@@ -13,6 +13,7 @@ from revit_harness import auto, captures, plans, ports, questions, roles, tools
 from revit_harness.cli import build, main
 from revit_harness.engine import Harness, answers_for
 from revit_harness.events import Event, from_json, to_json
+from revit_harness.session import Session
 from revit_harness.trace import ObservedModels
 from tests import parity_cases as cases
 from tests.fake_model import USAGE_SHAPES, json_turn, text_turn, tool_turn
@@ -307,16 +308,15 @@ def test_yes_refuses_without_issuing_confirmation(cli, model, revit, monkeypatch
     elif reason == "not_ready":
         spec["parameters"][0].update(value="missing-level")
     else:
-        # A one-shot CLI normally has no previous steps. Seed the two host session guards.
-        original = Harness.session
-        def seeded(h, *args, **kwargs):
-            s = original(h, *args, **kwargs)
+        # Seed the guards after the new designer message resets them.
+        original = Session.next_turn
+        def seeded(s):
             if reason == "step_limit":
                 s.auto_count = 8
             else:
                 s.auto_pause_reason = reason
-            return s
-        monkeypatch.setattr(Harness, "session", seeded)
+            return original(s)
+        monkeypatch.setattr(Session, "next_turn", seeded)
     model.script("planner", proposal(spec), text_turn("Review the card."))
     result = cli("run", BRIEF, "--yes", "--json")
     assert result.code == 6 and any(e.name == "spec" for e in result.events)

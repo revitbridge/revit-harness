@@ -287,7 +287,8 @@ class Console:
             self.card_event = None
             self.outcome = "declined"
             return 0
-        stream = self.h.confirm(self.s, confirmed_by=who, run_label=self.args.label, profile=self.profile)
+        options = dict(confirmed_by=who, run_label=self.args.label, profile=self.profile)
+        stream = auto.confirm(self.h, self.s, **options) if unattended else self.h.confirm(self.s, **options)
         return await self.turn(stream, stop_after_plan_report=bool(unattended and self.s.plan and self.s.plan.current))
 
     async def answer_forms(self, code):
