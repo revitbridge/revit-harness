@@ -10,6 +10,14 @@ uv run revit-harness --version
 uv run revit-harness check --models models.example.yml --harness harness.example.yml
 ```
 
+## Layout
+
+- Keep model-facing handlers in `tools.py` and `direct_reads.py`. Bind their
+  dependencies with `ports.use(Ports(...))`. `local.py` supplies the TCP
+  adapter and `packs.py` adapts package lookups and result shapes.
+- `session.py` owns conversation state. `selection.py` tracks selection
+  provenance for a Revit device. Handler tests use the TCP fake in `tests/fake_revit.py`.
+
 ## Hard constraints
 
 - Keep FastAPI and Starlette out of core modules. Keep the CLI usable without a web host.
