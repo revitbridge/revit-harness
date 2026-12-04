@@ -7,6 +7,7 @@ import pytest
 from revit_bridge.capabilities import ToolStore
 from revit_bridge.paths import builtin_capabilities_dir
 from revit_bridge.revit import RevitClientPool
+from revit_bridge.spec.models import TaskSpec
 
 from revit_harness import ports, tools
 from revit_harness.catalogue import TOOL_NAMES
@@ -61,6 +62,7 @@ def test_snapshot_missing_parameters_and_wall_cards(call, session):
     wrong = spec_for("create_wall", **{**WALL, "level_name": "L9"})
     bad = call("propose_spec", {"spec": wrong})
     assert bad.result["accepted"] is False
+    assert bad.spec_event["errors"] == []
     assert bad.spec_event["reconcile"] == bad.result["reconcile"]
     assert [(c["param"], c["kind"]) for c in bad.result["reconcile"]["conflicts"]] == [("level_name", "not_found")]
     assert [o["value"] for o in bad.result["reconcile"]["questions"][0]["options"]] == ["L1", "L2"]
@@ -146,8 +148,11 @@ def test_invalid_proposal_and_unreachable_revit(revit, session, runner, monkeypa
             bad = await tools.call_tool("propose_spec", {"spec": {"task": "x"}}, session)
             assert bad.spec_event is None and bad.result["errors"][0]["code"] == "invalid_spec"
             assert not bad.result["accepted"] and session.spec is None
+            assert bad.result["reconcile"] is None
             verdict = await tools.call_tool("propose_spec", {"spec": spec_for("create_wall", **WALL)}, session)
             assert verdict.result["accepted"] is False and verdict.spec_event["reconcile"] is None
+            assert verdict.spec_event["errors"] == []
+            assert verdict.spec_event["card"].startswith("Task: run create_wall")
             assert verdict.spec_event["reconcile_error"] == verdict.result["reconcile"]
             assert verdict.result["reconcile"]["error"] == "revit_unreachable"
             missing = await tools.call_tool("missing_params", {"tool": "create_wall"}, session)
@@ -191,9 +196,22 @@ def test_empty_picks_refuse_mention_evidence(call):
     other.remember_picks("local", [{"kind": "level", "id": 1, "name": "L1"}])
     spec = spec_for("create_wall", **WALL)
     spec["parameters"][0].update(evidence="mention:level#1", source="tool")
-    assert call("reconcile", {"spec": spec}).result["errors"][0]["code"] == "unknown_mention"
+    errors = call("reconcile", {"spec": spec}).result["errors"]
+    assert [e["code"] for e in errors] == ["unknown_mention"]
     proposal = call("propose_spec", {"spec": spec})
-    assert not proposal.result["accepted"] and "unknown_mention" in [e["code"] for e in proposal.result["errors"]]
+    assert not proposal.result["accepted"] and [e["code"] for e in proposal.result["errors"]] == ["unknown_mention"]
+
+
+# from tests/test_mentions.py::test_the_spec_routes_refuse_an_unknown_mention
+def test_recheck_reports_each_bound_pick(local, runner, session):
+    spec = spec_for("select_elements", element_ids="10,20")
+    spec["parameters"][0].update(source="tool", evidence="mention:element#10,20")
+    draft = TaskSpec.model_validate(spec)
+    assert runner.run(local.recheck_picks(draft, session)) == []
+    session.remember_picks(local.scope, [{"kind": "element", "id": i} for i in (10, 20)])
+    errors = runner.run(local.recheck_picks(draft, session))
+    assert [(e.param, e.code) for e in errors] == [("element_ids", "unknown_mention")] * 2
+    assert all(f"mention:element#{i}" in e.message for i, e in zip((10, 20), errors))
 
 
 # from tests/test_direct_reads.py::test_reader_returns_to_planner_without_a_confirmation_or_supervisor
@@ -201,7 +219,8 @@ def test_empty_picks_refuse_mention_evidence(call):
 def test_direct_read_evidence_and_limit(call, revit, local, session, monkeypatch, caplog):
     key = "fake-r2a-model-key"
     monkeypatch.setenv("LLM_API_KEY", key)
-    local.direct_run_limit = 1
+    limit = ports.TurnOptions.direct_run_limit
+    session.direct_reads = limit - 1
     original = revit.handler
 
     def handler(req):
@@ -223,7 +242,7 @@ def test_direct_read_evidence_and_limit(call, revit, local, session, monkeypatch
     before = len(revit.requests)
     assert call("propose_spec", args).result["error"] == "read_limit"
     assert call("open_view", {"name": "Plan"}).result["error"] == "read_limit"
-    assert len(revit.requests) == before and session.direct_reads == 1
+    assert len(revit.requests) == before and session.direct_reads == limit
 
 
 # from tests/test_direct_reads.py::test_a_user_override_never_gets_direct_execution

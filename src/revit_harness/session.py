@@ -1,7 +1,6 @@
 """In-memory session history, proposal and selection state, and bounded session storage."""
 from __future__ import annotations
 
-import asyncio
 import threading
 import time
 import uuid
@@ -36,6 +35,7 @@ class Session:
     history: list[dict] = field(default_factory=list)
     snapshot_fingerprint: str | None = None
     spec: dict | None = None
+    ready_card: tuple[str, dict] | None = None  # Released, confirmable card and its device.
     evidence_id: str | None = None
     # bridge (True / False) -> the system prompt of this session's first turn in that mode
     system_prompts: dict[bool, str] = field(default_factory=dict)
@@ -66,9 +66,10 @@ class Session:
     request_text: str = ""
     designer_message: str = ""  # This turn's typed message, before host annotations.
     clarification: str | None = None
-    bridge_turn: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
+    bridge_turn: threading.Lock = field(default_factory=threading.Lock, repr=False)
     proposed_in_request: bool = False
     direct_reads: int = 0
+    direct_run_limit: int | None = None  # Bound from TurnOptions while the turn holds the lock.
     language: str | None = None  # Explicit page preference; older clients retain their spec language.
     chinese: bool = False
     read_results: dict[tuple[str, str], object] = field(default_factory=dict)
@@ -171,10 +172,11 @@ def trim_at_user_turn(messages: list[dict]) -> list[dict]:
 
 
 class SessionStore:
-    def __init__(self) -> None:
+    def __init__(self, *, token_time=time.time) -> None:
         self._sessions: dict[str, Session] = {}
         self._lock = threading.Lock()
         self._plan_tokens: dict[str, tuple[Plan, str, float]] = {}
+        self._token_time = token_time
 
     def get_or_create(self, session_id: str | None = None) -> Session:
         with self._lock:
@@ -201,7 +203,7 @@ class SessionStore:
 
     def bind_plan_token(self, digest: str, plan: Plan, projection: str) -> None:
         with self._lock:
-            now = time.time()
+            now = self._token_time()
             self._plan_tokens = {k: entry for k, entry in self._plan_tokens.items() if entry[2] > now}
             self._plan_tokens[digest] = (plan, projection, plan.expires_at)
 
@@ -211,7 +213,7 @@ class SessionStore:
             if entry is None:
                 return None
             plan, expected, expiry = entry
-            if expiry <= time.time():
+            if expiry <= self._token_time():
                 del self._plan_tokens[digest]
                 raise GateError("expired", "The confirmation expired.")
             if plan.scope != scope or projection != expected:

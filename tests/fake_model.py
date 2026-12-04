@@ -279,6 +279,14 @@ class RoleScriptedModel(FakeModel):
         return [body for body, r in zip(self.requests, self.roles) if r == role]
 
 
+def json_turn(value: dict, *, usage: dict | None = None, wrap: str = "{}") -> dict:
+    """A role's JSON reply as text (``wrap``: ``"{}"`` as is, or ``"fence"`` in a Markdown fence)."""
+    text = json.dumps(value, ensure_ascii=False)
+    if wrap == "fence":
+        text = f"```json\n{text}\n```"
+    return text_turn(text, usage=usage)
+
+
 def _split(text: str, pieces: int) -> list[str]:
     if not text:
         return [""]

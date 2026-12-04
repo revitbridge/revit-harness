@@ -12,7 +12,7 @@ from revit_bridge.spec.models import TaskSpec
 
 from revit_harness import packs
 from revit_harness.errors import revit_unreachable
-from revit_harness.mention_check import mention_errors
+from revit_harness.mention_check import bound_picks, changed_pick
 from revit_harness.selection import DeviceSelection, SELECTION_WRITERS
 from revit_harness.session import Session
 
@@ -23,15 +23,12 @@ class LocalRevit:
     channel = "host_ui"
 
     def __init__(self, *, client: RevitClient | None = None, store: ToolStore | None = None,
-                 gate: Gate | None = None, ledger: Ledger | None = None, direct_run_limit: int = 10):
-        if direct_run_limit < 0:
-            raise ValueError("direct_run_limit must be non-negative")
+                 gate: Gate | None = None, ledger: Ledger | None = None):
         self._client = client
         self.store = store if store is not None else ToolStore()
         self.gate = gate if gate is not None else Gate()
         self.ledger = ledger if ledger is not None else Ledger()
         self.device_selection = DeviceSelection()
-        self.direct_run_limit = direct_run_limit
 
     async def client(self) -> RevitClient:
         try:
@@ -58,9 +55,9 @@ class LocalRevit:
         return packs.pack_origin(self.store, name)
 
     async def recheck_picks(self, spec: TaskSpec, session: Session):
-        # Device-verified designer mentions are outside the local harness. No
-        # binding to a pick can authorize a direct run until it can be rechecked.
-        return mention_errors(spec, None, {})
+        # TODO(mentions): read each bound pick again. Until then it cannot be verified.
+        return [changed_pick(binding, selected, None)
+                for binding, selected in bound_picks(spec, session.picks_for(self.scope))]
 
     async def run_pack(self, *, store: ToolStore, client: RevitClient, name: str, params: dict, token: str):
         self.require_tool_name(name)

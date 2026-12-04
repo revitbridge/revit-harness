@@ -31,7 +31,7 @@ def test_port_context_is_task_local_and_restored(local):
             with pytest.raises(ValueError), ports.use(ports.Ports(revit=OtherDevice())):
                 raise ValueError("stop")
             assert ports.current() is parent
-        with pytest.raises(LookupError):
+        with pytest.raises(RuntimeError, match="no ports bound"):
             ports.current()
     asyncio.run(check())
 
@@ -47,7 +47,9 @@ def test_file_models_resolves_roles_and_entries(monkeypatch):
         assert asyncio.run(port.resolve(role)) == models.resolve(role, config)
     monkeypatch.setenv("W5A_FAKE_SMALL_KEY", "fake-rotated-key")
     assert asyncio.run(port.resolve_entry("small")) == models.resolve("scout", config)
-    assert asyncio.run(port.resolve_entry("absent")) is None
+    with pytest.raises(llm.LLMError) as exc:
+        asyncio.run(port.resolve_entry("absent"))
+    assert exc.value.status == 400
 
 
 def test_stream_passes_target_title_and_options(provider, monkeypatch):
