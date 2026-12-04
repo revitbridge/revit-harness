@@ -88,6 +88,8 @@ async def _ask_selection(args: dict, session: Session) -> ToolOutcome:
 async def _view(name: str, args: dict, session: Session) -> ToolOutcome:
     revit = ports.current().revit
     capture = name == "capture_view_image"
+    if not capture and not ports.current().allow_direct_ui:
+        return ToolOutcome({"error": "designer_action_required", "message": "Ask the designer to open the view in Revit."})
     allowed = {"width", "view_id"} if capture else {"name"}
     if args.keys() - allowed or (not capture and not isinstance(args.get("name"), str)):
         return ToolOutcome({"error": "invalid_args"})
@@ -207,7 +209,7 @@ async def _list_tools(args: dict, session: Session) -> ToolOutcome:
     for pack in packs:
         if pack["read_only"] and pack["builtin"]:
             pack["description"] += " Propose this reader to get its result directly in this turn."
-        if pack.get("ui_only") and pack["builtin"]:
+        if pack.get("ui_only") and pack["builtin"] and ports.current().allow_direct_ui:
             pack["description"] += " Propose this view or selection tool to run it directly in Revit."
     return ToolOutcome(packs + catalogue())  # TODO(workflows): include saved workflows when available.
 

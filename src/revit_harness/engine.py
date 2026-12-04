@@ -16,7 +16,7 @@ from revit_bridge.spec.rules import validate_spec
 
 from revit_harness import ports, profiles, roles
 from revit_harness.catalogue import TOOL_DEFINITIONS
-from revit_harness.errors import ApiError
+from revit_harness.errors import ApiError, turn_in_progress
 from revit_harness.events import Event
 from revit_harness.handoffs import handoff_json, has_host_marker, quote_marked_json
 from revit_harness.llm import LLMError
@@ -429,6 +429,8 @@ def answers_for(form: dict, replies: list[str]) -> dict:
         verified = None
     if verified is None:
         raise ApiError(422, "invalid_answers", "The replies do not match the open form.")
+    # Use the verified display options (deduplicated by typed value) on the wire.
+    answers["items"] = [{k: item[k] for k in ("id", "label", "value")} for item in verified]
     return answers
 
 
@@ -445,6 +447,9 @@ class Harness:
 
     def session(self, session_id: str | None = None) -> Session:
         return self._sessions.get_or_create(session_id)
+
+    def find_session(self, session_id: str) -> Session | None:
+        return self._sessions.get(session_id)
 
     def pending(self, session: Session) -> dict | None:
         card = session.ready_card
@@ -470,7 +475,7 @@ class Harness:
         if ports.current() is not self.ports:
             raise RuntimeError("wrong ports bound: use this harness's bound() or collect()")
         if not session.bridge_turn.acquire(blocking=False):
-            raise ApiError(409, "turn_in_progress", "Another turn is still running in this session.")
+            raise turn_in_progress()
         device = ports.current().revit.device_selection
         previous_limit = session.direct_run_limit
         try:
@@ -539,7 +544,7 @@ class Harness:
     async def decline(self, session: Session) -> None:
         """Dismiss the displayed proposal without issuing a token or starting a report."""
         if not session.bridge_turn.acquire(blocking=False):
-            raise ApiError(409, "turn_in_progress", "Another turn is still running in this session.")
+            raise turn_in_progress()
         try:
             session.ready_card = None
         finally:

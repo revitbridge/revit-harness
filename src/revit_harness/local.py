@@ -40,6 +40,10 @@ class LocalRevit:
             endpoint = self._client or RevitSettings.from_env()
             raise revit_unreachable(exc, endpoint=f"{endpoint.host}:{endpoint.port}") from None
 
+    async def disconnect(self):
+        if self._client is not None:
+            await self._client.disconnect()
+
     snapshot_now = staticmethod(packs.snapshot_now)
     parse_snapshot = staticmethod(packs.parse_snapshot)
     require_tool_name = staticmethod(packs.require_tool_name)

@@ -38,7 +38,7 @@ class Redactor:
 
 
 class CallTrace(ports.MemoryCallLog):
-    """The CLI drives one stream at a time, including repairs and escalations."""
+    """Usage and request capture shared by active conversations."""
     include_failed = True
 
     def __init__(self, path: Path | None, directory: Path | None, redactor: Redactor):
@@ -86,9 +86,12 @@ class CallTrace(ports.MemoryCallLog):
                 data["tool_calls"] = calls
             json.dump(self.redactor.clean(data), out, ensure_ascii=False)
 
-    def totals(self):
+    def totals(self, session_id=None, *, after_turn=0):
         groups = defaultdict(lambda: defaultdict(int))
-        for row in self.rows:
+        with self._lock:
+            rows = [row for row in self.rows if (session_id is None or row["session_id"] == session_id)
+                    and row["turn"] > after_turn]
+        for row in rows:
             total = groups[row["role"], row["model"]]
             total["calls"] += 1
             for field in ("input", "output", "cache_read", "cache_write", "ms"):

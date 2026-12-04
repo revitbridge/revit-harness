@@ -19,3 +19,13 @@ This project follows the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/
 - Python turn engine with streaming events, form answers, role budgets and
   escalation, and designer confirmation with execution reporting. Its parity
   suite replays 19 conversations recorded from revit-bridge-web 0.3.0.
+- Five stdio MCP tools for requests, form answers, card confirmation,
+  dismissal and status. The owner selects human elicitation, unattended
+  evidence checks, a client permission prompt or disabled execution.
+- Session-scoped MCP usage, stage and tool progress, and cancellation.
+
+### Fixed
+
+- Console and MCP form replies use the web form's localized punctuation
+  and 8000-code-unit display limit.
+- An open form after a proposal prevents unattended confirmation.

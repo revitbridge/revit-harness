@@ -1,0 +1,429 @@
+"""Exercise the five tools through a real MCP session and the stdio entry point."""
+import asyncio
+import json
+import os
+import socket
+import subprocess
+import sys
+from contextlib import asynccontextmanager
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from mcp import ClientSession, types
+from mcp.shared.memory import create_client_server_memory_streams
+from revit_bridge.evidence.ledger import Ledger
+
+from revit_harness.console import Output
+from revit_harness.mcp_server import MCPHost, RULE
+from revit_harness.trace import Redactor
+from tests import parity_cases as cases
+from tests.fake_model import json_turn, text_turn, tool_turn
+from tests.reviewer_model import model
+from tests.test_command_line import BRIEF, draft, proposal, writes
+from tests.test_tools import spec_for
+
+
+pytestmark = pytest.mark.anyio
+
+
+@pytest.fixture
+def anyio_backend():
+    return "asyncio"
+
+
+@pytest.fixture
+async def server(tmp_path, monkeypatch, revit):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("LLM_API_KEY", cases.FAKE_KEY)
+    monkeypatch.setenv("LLM_MODEL", "scripted")
+    monkeypatch.setenv("LLM_BASE_URL", "https://fake.example/v1")
+    for var in ("AUTO_RUN_EXCLUDE", "AUTO_RUN_MAX_STEPS"):
+        monkeypatch.delenv(var, raising=False)
+    hosts = []
+
+    def make(mode="ask", **overrides):
+        fields = dict(command="mcp", confirm=mode, models=None, harness=None, profile=None, lang=None,
+                      allow_http=False, host=None, port=None, trace=None, trace_requests=None, label=None,
+                      json=False, debug=False)
+        options = SimpleNamespace(**(fields | overrides))
+        host = MCPHost(options, Output(options, Redactor()))
+        hosts.append(host)
+        return host
+
+    yield make
+    for host in hosts:
+        await host.h.ports.revit.disconnect()
+
+
+@asynccontextmanager
+async def connect(host, elicit=None):
+    async with create_client_server_memory_streams() as (client_streams, server_streams):
+        server_task = asyncio.create_task(host.server.run(*server_streams, host.server.create_initialization_options()))
+        try:
+            async with ClientSession(*client_streams, elicitation_callback=elicit, read_timeout_seconds=10) as client:
+                await client.initialize()
+                yield client
+        finally:
+            await client_streams[1].aclose()
+            await asyncio.wait_for(server_task, 10)
+
+
+async def call(client, name, *, progress=None, **arguments):
+    response = await client.call_tool("harness_" + name, arguments, progress_callback=progress)
+    assert cases.FAKE_KEY not in response.model_dump_json()
+    result = response.structured_content
+    assert isinstance(result, dict) and json.loads(response.content[0].text) == result
+    assert response.is_error == (result.get("state") == "error")
+    return result
+
+
+def no_write(host, revit):
+    gate = host.h.ports.revit.gate
+    assert not writes(revit) and not Ledger().recent()
+    assert not gate._tokens and not list(gate.pending_dir.glob("*.json"))
+
+
+async def test_list_and_status(server, monkeypatch):
+    monkeypatch.delenv("LLM_API_KEY")
+    async with connect(server()) as client:
+        tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+        fields = {"request": ["message", "session_id", "profile", "language"], "answer": ["answers", "session_id"],
+                  "confirm": ["session_id", "step_id"], "decline": ["session_id"], "status": ["session_id"]}
+        assert set(tools) == {"harness_" + name for name in fields}
+        for name, keys in fields.items():
+            tool = tools["harness_" + name]
+            assert RULE in tool.description and tool.output_schema["type"] == "object"
+            properties = tool.input_schema["properties"]
+            assert set(properties) == set(keys) and all(p["description"] for p in properties.values())
+            assert tool.annotations.read_only_hint is (name == "status")
+            assert tool.annotations.destructive_hint is (name == "confirm")
+        status = await call(client, "status")
+        assert status["confirm_mode"] == "ask" and status["revit_reachable"] is True
+        assert status["profile"] == "roles"
+        assert all(row == {"model": "scripted", "entry": "environment", "key": "missing"}
+                   for row in status["roles"].values())
+        assert (await call(client, "status", session_id="unknown"))["code"] == "unknown_session"
+
+
+async def test_unreachable_status(server):
+    with socket.socket() as reserved:
+        reserved.bind(("127.0.0.1", 0))
+        async with connect(server(port=reserved.getsockname()[1])) as client:
+            assert (await call(client, "status"))["revit_reachable"] is False
+
+
+@pytest.fixture
+def two_keys(server, tmp_path, monkeypatch):
+    # The model transport itself rejects its own credential in a reply.
+    # A different configured entry exercises the host redactor on all channels.
+    monkeypatch.setenv("SCRIPTED_API_KEY", "test-only-planner-credential")
+    (tmp_path / "models.yml").write_text(
+        "models:\n"
+        "  main: {base_url: https://fake.example/v1, model: scripted, api_key_env: SCRIPTED_API_KEY}\n"
+        "  other: {base_url: https://fake.example/v1, model: other, api_key_env: LLM_API_KEY}\n"
+        "roles: {planner: main}\n", encoding="ascii")
+
+
+async def test_turns_progress_usage_and_plan(server, model, tmp_path, two_keys):
+    model.script("planner", tool_turn(("list_tools", {})), text_turn("Reply " + cases.FAKE_KEY),
+                 tool_turn(("set_plan", {"steps": cases.STEPS})), text_turn("Two steps."))
+    notifications = []
+
+    async def progress(n, total, msg):
+        notifications.append((n, msg))
+
+    host = server(trace=tmp_path / "calls", trace_requests=tmp_path / "requests", label=cases.FAKE_KEY)
+    async with connect(host) as client:
+        first = await call(client, "request", message="Private " + cases.FAKE_KEY, progress=progress)
+        assert first["state"] == "answered" and first["text"] == "Reply [redacted]", first
+        assert first["usage"][0]["calls"] == 2
+        assert notifications == [(1, "planner scripted"), (2, "planner list_tools")]
+        second = await call(client, "request", message="Build two things")
+        assert second["state"] == "plan" and len(second["plan"]["steps"]) == 2
+        assert first["session_id"] != second["session_id"]
+        status = await call(client, "status", session_id=first["session_id"])
+        assert status["usage"] == first["usage"] and "plan" not in status
+        assert (await call(client, "answer", session_id=first["session_id"], answers=["1"]))["code"] == "no_open_form"
+        assert (await call(client, "confirm", session_id=second["session_id"]))["code"] == "invalid_spec"
+    assert all(cases.FAKE_KEY not in p.read_text(encoding="utf8")
+               for p in [tmp_path / "calls", *(tmp_path / "requests").glob("*.json")])
+
+
+@pytest.mark.parametrize("mode,who", [("ask", "designer:mcp"), ("auto", "designer:mcp-auto"),
+                                     ("client", "designer:mcp-client"), ("never", None)])
+async def test_form_card_and_confirm(server, model, revit, mode, who):
+    host = server(mode)
+    model.script("planner", tool_turn(("ask_designer", cases.FORM)), proposal(), text_turn("Ready."))
+    model.script("supervisor", json_turn(cases.DONE))
+    prompts = []
+
+    async def accept(ctx, params):
+        prompts.append(params)
+        return types.ElicitResult(action="accept", content={"yes": True})
+
+    async with connect(host, accept) as client:
+        result = await call(client, "request", message=BRIEF)
+        sid = result["session_id"]
+        assert result["state"] == "form"
+        q, = result["form"]["questions"]
+        assert q["id"] == "level" and q["allow_other"] and q["options"][1]["label"] == "L2"
+        card = await call(client, "answer", session_id=sid, answers=["2"])
+        assert card["state"] == "card" and card["card"]["confirm"]["how"]
+        assert card["card"]["confirm"]["allowed"] == bool(who)
+        assert "1. Base level?: L2" in str(model.requests[1])
+        assert await call(client, "status", session_id=sid) == {
+            **card, "text": "", "usage": host.trace.totals(sid)}
+        forged = await call(client, "confirm", session_id=sid, confirmed_by="designer:auto-run")
+        assert forged["code"] == "invalid_arguments"
+        no_write(host, revit)
+        result = await call(client, "confirm", session_id=sid)
+        if who:
+            assert result["state"] == "answered" and result["execution"]["success"]
+            assert cases.DONE["report"] in result["text"] and result["usage"][0]["role"] == "supervisor"
+            assert (await call(client, "confirm", session_id=sid))["code"] == "invalid_spec"
+            row, = Ledger().recent()
+            assert (row["confirmed_by"], row["host"], row["channel"]) == (who, "harness", "host_ui")
+            assert len(writes(revit)) == 1
+        else:
+            assert result["confirm"]["reason"] == "never"
+            no_write(host, revit)
+        if mode == "ask":
+            prompt, = prompts
+            assert card["card"]["spec"]["task"] in prompt.message and "create_wall" in prompt.message
+            assert "level_name" in prompt.message and "5000" in prompt.message
+            assert prompt.requested_schema["properties"]["yes"]["type"] == "boolean"
+        else:
+            assert not prompts
+
+
+@pytest.mark.parametrize("action,yes,reason", [("decline", None, "declined"), ("cancel", None, "declined"),
+                          ("accept", False, "declined"), ("accept", "true", "declined"),
+                          ("unavailable", None, "client_cannot_ask"), ("error", None, "client_cannot_ask")])
+async def test_ask_refusals_retain_card(server, model, revit, action, yes, reason):
+    host = server()
+    model.script("planner", proposal(), text_turn("Ready."))
+    model.script("supervisor", json_turn(cases.DONE))
+
+    async def refuse(ctx, params):
+        if action == "error":
+            raise ValueError("broken client")
+        return types.ElicitResult(action=action, content={"yes": yes} if action == "accept" else None)
+
+    async def accept(ctx, params):
+        return types.ElicitResult(action="accept", content={"yes": True})
+
+    async with connect(host, None if action == "unavailable" else refuse) as client:
+        card = await call(client, "request", message=BRIEF)
+        sid = card["session_id"]
+        result = await call(client, "confirm", session_id=sid)
+        assert result["state"] == "card" and result["confirm"]["allowed"] is False
+        assert result["confirm"]["reason"] == reason and "revit-harness chat" in result["text"]
+        assert (await call(client, "status", session_id=sid))["card"]["spec"] == card["card"]["spec"]
+        no_write(host, revit)
+    async with connect(host, accept) as client:
+        assert (await call(client, "confirm", session_id=sid))["execution"]["success"]
+    assert len(writes(revit)) == 1
+
+
+async def test_elicitation_reserves_this_card_only(server, model, revit):
+    host = server()
+    entered, release = asyncio.Event(), asyncio.Event()
+    model.script("planner", proposal(), text_turn("Ready."), text_turn("Independent."))
+    model.script("supervisor", json_turn(cases.DONE))
+
+    async def prompt(ctx, params):
+        entered.set()
+        await release.wait()
+        return types.ElicitResult(action="accept", content={"yes": True})
+
+    async with connect(host, prompt) as client:
+        card = await call(client, "request", message=BRIEF)
+        sid = card["session_id"]
+        pending = asyncio.create_task(call(client, "confirm", session_id=sid))
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            for name in ("decline", "confirm", "request"):
+                args = {"message": "Replace it"} if name == "request" else {}
+                result = await call(client, name, session_id=sid, **args)
+                assert result["status"] == 409
+            other = await call(client, "request", message="Another session")
+            assert other["text"] == "Independent." and other["usage"][0]["calls"] == 1
+            no_write(host, revit)
+        finally:
+            release.set()
+        result = await pending
+        assert result["execution"]["success"] and len(writes(revit)) == 1
+        totals = (await call(client, "status", session_id=sid))["usage"]
+        assert [(r["role"], r["calls"]) for r in totals] == [("planner", 2), ("supervisor", 1)]
+
+
+@pytest.mark.parametrize("language,expected", [("en", "1. Levels?: L2, L1"), ("zh", "1. Levels?：L2、L1")])
+async def test_localized_multiple_answer(server, model, language, expected):
+    q = {**cases.FORM["questions"][0], "multiple": True, "text": "Levels?"}
+    model.script("single", tool_turn(("ask_designer", {"questions": [q]})), text_turn("OK"))
+    async with connect(server()) as client:
+        form = await call(client, "request", message="Choose", profile="single", language=language)
+        assert form["state"] == "form"
+        result = await call(client, "answer", session_id=form["session_id"], answers=["2,1,1"])
+        assert result["text"] == "OK"
+        assert model.requests[-1]["messages"][-1]["content"].splitlines()[0] == expected
+
+
+async def test_preparation_leaves_desktop_selection_and_view_with_designer(server, model, revit):
+    host = server("client")
+    model.script("planner", tool_turn(("open_view", {"name": "Level 1"})),
+                 proposal(spec_for("select_elements", element_ids="10,20")), text_turn("Selection card."))
+    async with connect(host) as client:
+        result = await call(client, "request", message="Select 10 and 20")
+        assert result["card"]["spec"]["action"]["tool"] == "select_elements"
+        assert "designer_action_required" in str(model.requests[1])
+        no_write(host, revit)
+
+
+async def test_confirm_current_plan_step(server, model, revit):
+    host = server("client")
+    model.script("planner", tool_turn(("set_plan", {"steps": cases.STEPS})), proposal(step_id="wall"),
+                 text_turn("Wall card."), text_turn("Which window type?"))
+    model.script("supervisor", json_turn(cases.DONE))
+    async with connect(host) as client:
+        card = await call(client, "request", message=BRIEF)
+        sid = card["session_id"]
+        assert card["plan"]["steps"][0]["id"] == "wall"
+        invalid = await call(client, "confirm", session_id=sid, step_id="window")
+        assert invalid["code"] == "invalid_step"
+        no_write(host, revit)
+        result = await call(client, "confirm", session_id=sid, step_id="wall")
+        assert result["execution"]["success"] and result["plan"]["steps"][0]["status"] == "done"
+        assert cases.DONE["report"] in result["text"]
+        assert (await call(client, "confirm", session_id=sid, step_id="wall"))["state"] == "error"
+        assert len(writes(revit)) == len(Ledger().recent()) == 1
+
+
+@pytest.mark.parametrize("case", ["estimate", "answer-label", "wrong-answer-id", "replaced", "form-after-card"])
+async def test_auto_refusals(server, revit, model, case):
+    card = draft()
+    host = server("auto")
+    brief = BRIEF
+    with_form = case in ("answer-label", "wrong-answer-id")
+    if with_form:
+        q = {"id": "height" if case == "answer-label" else "width", "text": "Which dimension?",
+             "options": [{"label": "310 mm" if case == "answer-label" else "3100 mm", "value": 3100},
+                         {"label": "4000 mm", "value": 4000}]}
+        model.script("planner", tool_turn(("ask_designer", {"questions": [q]})))
+        card["parameters"][-1].update(value=3100, evidence="3100 mm", source="answer")
+        brief = BRIEF.replace(", height=3000", "")
+    elif case == "estimate":
+        card["parameters"][-1].update(value=9000, evidence="model estimate", source="tool")
+    tools = [("propose_spec", {"spec": card})]
+    if case == "replaced":
+        tools.append(("propose_spec", {"spec": draft(task="Replacement")}))
+    if case == "form-after-card":
+        tools.append(("ask_designer", cases.FORM))
+    model.script("planner", tool_turn(*tools), text_turn("Ready."))
+    async with connect(host) as client:
+        result = await call(client, "request", message=brief)
+        sid = result["session_id"]
+        if with_form:
+            assert result["state"] == "form"
+            await call(client, "answer", session_id=sid, answers=["1"])
+        refused = await call(client, "confirm", session_id=sid)
+        assert refused["confirm"]["reason"] == ("not_ready" if case in ("replaced", "form-after-card")
+                                                else "unverified_evidence")
+        await call(client, "decline", session_id=sid)
+        assert "card" not in await call(client, "status", session_id=sid)
+        no_write(host, revit)
+
+
+async def test_busy_and_cancel_during_tool(server, model, monkeypatch):
+    from revit_harness import turn
+    entered, stopped = asyncio.Event(), asyncio.Event()
+
+    async def held_tool(*args, **kwargs):
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    monkeypatch.setattr(turn, "call_tool", held_tool)
+    host = server()
+    model.script("planner", text_turn("Hello"), tool_turn(("query", {"kind": "levels"})), text_turn("Recovered"))
+    async with connect(host) as client:
+        sid = (await call(client, "request", message="Hello"))["session_id"]
+        task = asyncio.create_task(call(client, "request", session_id=sid, message="Levels?"))
+        await asyncio.wait_for(entered.wait(), 5)
+        busy = await call(client, "request", session_id=sid, message="Another")
+        assert (busy["state"], busy["status"], busy["code"]) == ("error", 409, "turn_in_progress")
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.wait_for(stopped.wait(), 5)
+        result = await call(client, "request", session_id=sid, message="Continue")
+        assert result["text"] == "Recovered"
+        assert any(item.get("content") == '{"error":"turn_interrupted"}' for item in model.requests[-1]["messages"])
+        assert not host.h.find_session(sid).bridge_turn.locked()
+
+
+async def test_missing_sdk(server):
+    script = ("import sys; sys.modules['mcp'] = None; from revit_harness.cli import main; "
+              "raise SystemExit(main(['mcp']))")
+    child = subprocess.run([sys.executable, "-I", "-c", script], capture_output=True, timeout=10)
+    out, err = child.stdout, child.stderr
+    assert child.returncode == 2 and not out and len(err.splitlines()) == 1 and b"revit-harness[mcp]" in err
+
+
+async def test_stdio_pipes(server, revit, tmp_path, two_keys):
+    root = Path(__file__).resolve().parents[1]
+    (tmp_path / "sitecustomize.py").write_text(
+        "import httpx, logging, os, warnings\nfrom tests.fake_model import RoleScriptedModel, text_turn, tool_turn\n"
+        "def reply(body):\n"
+        "    key = os.environ['LLM_API_KEY']\n"
+        "    logging.getLogger('revit_bridge').warning('Bridge warning %s', key)\n"
+        "    warnings.warn('Provider warning ' + key)\n"
+        "    return text_turn('Levels ' + key)\n"
+        "fake = RoleScriptedModel()\nfake.script('planner', tool_turn(('query', {'kind': 'levels'})), reply)\n"
+        "client = httpx.AsyncClient\nhttpx.AsyncClient = lambda *a, **kw: client(*a, **kw, transport=fake.transport)\n",
+        encoding="ascii")
+    child = subprocess.Popen([
+        str(Path(sys.executable).with_name("revit-harness" + (".exe" if os.name == "nt" else ""))),
+        "mcp", "--confirm", "client", "--trace", "calls", "--trace-requests", "requests"],
+        env={**os.environ, "PYTHONPATH": os.pathsep.join([str(tmp_path), str(root)])},
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def send(method, params, ident=None):
+        data = {"jsonrpc": "2.0", "method": method, "params": params}
+        if ident is not None:
+            data["id"] = ident
+        child.stdin.write(json.dumps(data).encode() + b"\n")
+        child.stdin.flush()
+
+    async def receive():
+        line = await asyncio.wait_for(asyncio.to_thread(child.stdout.readline), 15)
+        obj = json.loads(line)
+        assert obj["jsonrpc"] == "2.0" and cases.FAKE_KEY.encode() not in line
+        return obj
+
+    try:
+        send("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
+                            "clientInfo": {"name": "pipe-test", "version": "1"}}, 1)
+        assert (await receive())["id"] == 1
+        send("notifications/initialized", {})
+        send("tools/call", {"name": "harness_request", "arguments": {"message": "Levels? " + cases.FAKE_KEY},
+                            "_meta": {"progressToken": 3}}, 2)
+        frame = await receive()
+        while "method" in frame:
+            assert frame["method"] == "notifications/progress"
+            frame = await receive()
+        assert frame["id"] == 2 and frame["result"]["structuredContent"]["text"] == "Levels [redacted]"
+        out, err = child.communicate(timeout=10)
+        assert child.returncode == 0 and not out and cases.FAKE_KEY.encode() not in err
+        assert err.count(b"MCP client confirmation mode") == 1 and revit.requests
+        assert b"Bridge warning [redacted]" in err
+        assert b"Provider warning [redacted]" in err
+        assert all(cases.FAKE_KEY not in p.read_text(encoding="utf8")
+                   for p in [tmp_path / "calls", *(tmp_path / "requests").glob("*.json")])
+    finally:
+        if child.returncode is None:
+            child.kill()
+            child.communicate(timeout=10)

@@ -63,7 +63,9 @@ from stdin. Both `run` and `chat` accept the following options.
 `--confirm ask`, an interactive terminal asks `Run this? [y/N]`. Piped
 input leaves the card pending. With `--confirm yes` or `--yes`, the CLI
 checks readiness, exclusions, assumptions, selection provenance and the
-evidence for every binding before it confirms. The host's permanent deletion
+evidence for every binding before it confirms. A turn that proposes more than
+one card, or proposes a card followed by a form, is refused (`not_ready`
+when the proposals pass the evidence checks). The host's permanent deletion
 exclusions apply. `AUTO_RUN_EXCLUDE` adds comma-separated tool names and
 `AUTO_RUN_MAX_STEPS` accepts 1 through 20 (default 8). A multi-step run
 confirms one card, prints the supervisor report and plan state, and exits.
@@ -162,6 +164,74 @@ built-ins. `single` uses one loop. `roles` enables planner and supervisor.
 `roles_analyst` also enables analyst. A profile can enable additional roles,
 select entries for escalation, and set call and time budgets. Use
 `--harness FILE` or `--models FILE` to inspect a different configuration.
+
+## Use from an MCP client
+
+Install with `uv sync --extra mcp` and register the stdio command
+`revit-harness mcp --confirm ask` in your client. Use the full path to the
+installed executable if it is outside the client's PATH. The client owns the
+server process and its pipes. The models in your harness configuration run
+the analyst, planner, reviewer and supervisor roles.
+
+For Claude Code, place the following entry in the project's `.mcp.json`.
+Set the named variables in the environment that launches the client.
+[Claude Code configuration](https://code.claude.com/docs/en/mcp#environment-variable-expansion-in-mcpjson)
+
+```json
+{
+  "mcpServers": {
+    "revit-harness": {
+      "type": "stdio",
+      "command": "revit-harness",
+      "args": ["mcp", "--confirm", "ask"],
+      "env": {
+        "LLM_BASE_URL": "${LLM_BASE_URL}",
+        "LLM_MODEL": "${LLM_MODEL}",
+        "LLM_API_KEY": "${LLM_API_KEY}"
+      }
+    }
+  }
+}
+```
+
+For Codex, add this table to `config.toml`. To route roles separately, add
+`--models` and the absolute path to your model file to `args`, and forward
+the environment variable names used by its `api_key_env` entries.
+[Codex stdio configuration](https://developers.openai.com/codex/mcp/)
+
+```toml
+[mcp_servers.revit-harness]
+command = "revit-harness"
+args = ["mcp", "--confirm", "ask"]
+env_vars = ["LLM_BASE_URL", "LLM_MODEL", "LLM_API_KEY"]
+```
+
+Only the designer approves a write; do not call harness_confirm unless the designer asked for the change to be made.
+The owner sets the mode when registering the server.
+
+| `--confirm` | What happens when the client calls `harness_confirm` |
+| --- | --- |
+| `ask` (default) | The client shows the designer the task, tool and parameters. Accepting with **yes** executes as `designer:mcp`. A decline, cancellation or unavailable prompt leaves the card pending. |
+| `auto` | The harness applies the same evidence and readiness checks as `run --yes` to the turn that produced this card. A permitted execution records `designer:mcp-auto`. |
+| `client` | The owner configures the client to prompt the designer before **every** confirm call. The server trusts that permission prompt and records `designer:mcp-client`. |
+| `never` | The server displays cards and refuses every execution request. |
+
+An example exchange with a model containing levels L1 and L2:
+
+| Client tool call | Result |
+| --- | --- |
+| `harness_request({"message":"Which levels exist?"})` | One turn returns `state: answered`, text "L1 and L2", a session ID and model usage. |
+| `harness_request({"session_id":"…","message":"Create a 5 m wall, 3 m high."})` | `state: form` includes a base-level question and its options. |
+| `harness_answer({"session_id":"…","answers":["L1"]})` | `state: card` includes the proposed tool, parameters, reconciliation and `confirm.how`. The client shows the card to the designer. |
+| `harness_confirm({"session_id":"…"})` | In `ask` mode the designer approves in the client. The result includes the execution receipt, supervisor's report in `text` and usage for this call. |
+
+Reuse the returned session ID for each follow-up. Sessions live in the
+server's memory. `harness_decline` dismisses a card. `harness_status` takes
+an ID for the pending work and session usage totals, or no arguments for
+model routing, key availability, Revit reachability and the confirmation
+mode. A busy session returns status 409 and code `turn_in_progress`.
+Clients that request progress receive stage and tool names. Diagnostics go
+to stderr and stdout carries JSON-RPC.
 
 ## Use from Python
 

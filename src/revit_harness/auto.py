@@ -255,6 +255,11 @@ def inspect(event, session, user_message, policy=Policy()):
     return None
 
 
+def proposal_message(session, original):
+    # Turn preparation clears designer_message when open form items were verified.
+    return original if session.designer_message else None
+
+
 async def decide(harness, session, turn_events, user_message, policy) -> str | None:
     """Consume a live turn with bound ports. Only its first proposal can authorize a run."""
     first = None
@@ -264,15 +269,13 @@ async def decide(harness, session, turn_events, user_message, policy) -> str | N
         if event.name == "spec":
             if first is None:
                 first = event.data
-                # Turn preparation clears designer_message when the open form's items were verified.
-                if not session.designer_message:
-                    user_message = None
+                user_message = proposal_message(session, user_message)
             else:
                 replaced = True
             refusal = inspect(event.data, session, user_message, policy)
             reason = reason or refusal
     if reason:
         return reason
-    if first is None or replaced or harness.pending(session) != first["spec"]:
+    if first is None or replaced or harness.pending_form(session) or harness.pending(session) != first["spec"]:
         return "not_ready"
     return inspect(first, session, user_message, policy)
