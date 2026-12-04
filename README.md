@@ -1,11 +1,10 @@
 # revit-harness
 
-A standalone Python harness for multi-role Revit work. Version 0.1.0 lets you
-inspect role routing, validate model settings and compare harness profiles from
-the command line. It includes the role hand-offs and an HTTP client for
-OpenAI-compatible Chat Completions and Responses APIs. The CLI commands run
-offline. Python callers can also run a conversation and confirm a proposed
-operation against a local Revit add-in.
+A standalone Python harness for multi-role Revit work. Drive the local Revit
+add-in from a terminal, another program, or Python. The harness streams text,
+tool calls, proposed operations and execution reports. It supports
+OpenAI-compatible Chat Completions and Responses endpoints. The `check` and
+`profiles` commands inspect configuration offline.
 
 ## Install and inspect
 
@@ -20,6 +19,128 @@ uv run revit-harness profiles --harness harness.example.yml
 
 Add `--json` to `check` or `profiles` for machine-readable output. Configuration
 errors exit with status 2. A valid mapping with an unset key reports `missing`.
+
+## Command line
+
+Open the Revit add-in and a model. From an activated environment, run
+`revit-harness` directly. From a checkout, prefix it with `uv run`.
+For a shared xAI endpoint, set `XAI_MODEL` to the model ID from your xAI
+console and supply `XAI_API_KEY` through your environment. In a directory
+without a `models.yml`, these commands use the three `LLM_*` variables.
+
+PowerShell
+
+```powershell
+$env:LLM_BASE_URL = "https://api.x.ai/v1"
+$env:LLM_MODEL = $env:XAI_MODEL
+$env:LLM_API_KEY = $env:XAI_API_KEY
+revit-harness run "Which levels are in this model?"
+```
+
+Bash
+
+```bash
+LLM_BASE_URL=https://api.x.ai/v1 LLM_MODEL="$XAI_MODEL" LLM_API_KEY="$XAI_API_KEY" \
+  revit-harness run "Which levels are in this model?"
+```
+
+`run "MESSAGE"` drives one request. Use `run -` to read the whole message
+from stdin. Both `run` and `chat` accept the following options.
+
+| Option | Effect |
+| --- | --- |
+| `--models FILE`, `--harness FILE` | Load model routing and named profiles. |
+| `--profile NAME` | Select a profile. The default comes from the harness file, falling back to `roles`. |
+| `--lang en\|zh` | Set the response language. The default follows the message's script. |
+| `--host HOST`, `--port PORT` | Override the bridge's Revit endpoint for this process. |
+| `--allow-http` | Allow a plain HTTP model endpoint outside loopback. |
+| `--json` | Exchange UTF-8 JSON lines. Diagnostics go to stderr. |
+| `--label TEXT`, `--trace FILE` | Attach a run label and append one usage row per model call. |
+| `--trace-requests DIR` | Save the conversation sent to each model and the reply. |
+| `--debug` | Include redacted tracebacks in exception diagnostics. |
+
+`run --confirm never` (the default) displays the card and exits. With
+`--confirm ask`, an interactive terminal asks `Run this? [y/N]`. Piped
+input leaves the card pending. With `--confirm yes` or `--yes`, the CLI
+checks readiness, exclusions, assumptions, selection provenance and the
+evidence for every binding before it confirms. The host's permanent deletion
+exclusions apply. `AUTO_RUN_EXCLUDE` adds comma-separated tool names and
+`AUTO_RUN_MAX_STEPS` accepts 1 through 20 (default 8). A multi-step run
+confirms one card, prints the supervisor report and plan state, and exits.
+Start with `chat` to work through an entire plan in one session.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | Answer delivered, card displayed, decision completed, or chat closed. |
+| 2 | Invalid arguments, configuration or input. |
+| 3 | An open form needs input from a designer. |
+| 4 | A model or engine error ended `run`. In `chat`, the error ends the turn. The prompt returns (`ready` in JSON), and quitting exits with 0. |
+| 5 | The Revit add-in is unreachable. |
+| 6 | Unattended confirmation refused the proposal. |
+| 130 | A one-shot run was interrupted. |
+
+In `chat`, type a message or answer the open form, one line per question.
+Enter an option's label or number. Multiple-choice questions accept
+comma-separated choices. Use `/yes` or `y` to confirm a pending card and
+`/no` to decline. `/card` redisplays the pending proposal, `/plan` shows
+step status, and `/usage` totals calls, tokens and time per role and model.
+`/profile NAME` switches subsequent turns. Ctrl-C during a turn cancels it
+and returns to the prompt. Ctrl-C at the prompt, EOF or `/quit` ends chat.
+Sessions live for the lifetime of the process.
+
+### JSON lines
+
+Each stdout line has the shape `{"event":"NAME","data":...}`. Engine events
+include `stage`, `token`, `tool`, `usage`, `questions`, `ask_selection`,
+`review`, `spec`, `plan`, `execution`, `error` and `done`; specialized
+events such as `view_image` use the same envelope. A `done` ends an engine
+turn. Wait for `{"event":"cli","data":{"state":"ready"}}` before sending
+each chat command, including the first.
+
+| Chat command | Action |
+| --- | --- |
+| `{"message":"Which levels exist?"}` | Start a turn. |
+| `{"answers":["L1","2"]}` | Answer the displayed questions in order. |
+| `{"confirm":true}` or `{"confirm":false}` | Confirm or decline the pending card. |
+| `{"profile":"roles_analyst"}` | Switch profiles for subsequent turns. |
+| `{"quit":true}` | End the session. |
+
+The `cli` event's `data.state` identifies configuration (`config`, with
+profile and each role's entry, model and key status), pending input (`card`,
+`form`, `ready`), or a decision (`confirmation`, with decision, confirmer
+and any refusal reason). Other states are `profile`, `plan`, `cancelled`,
+`invalid`, and `final` with `outcome` and `exit_code`. Explicit confirmation
+uses `designer:cli`; unattended confirmation uses `designer:cli-yes`.
+Both appear in the ledger with host `harness` and channel `host_ui`.
+
+```python
+import json, subprocess
+p = subprocess.Popen(["revit-harness", "chat", "--json"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                     text=True, encoding="utf-8", bufsize=1)
+commands = iter([{"message": "Which levels are in this model?"}, {"quit": True}])
+for line in p.stdout:
+    frame = json.loads(line)
+    if frame["event"] == "token":
+        print(frame["data"], end="", flush=True)
+    if frame["event"] == "cli" and frame["data"]["state"] == "ready":
+        print(json.dumps(next(commands)), file=p.stdin, flush=True)
+p.stdin.close()
+raise SystemExit(p.wait())
+```
+
+### Model traces
+
+`--trace calls.jsonl --label trial-1` records UTC time, label, session ID,
+turn, round, role, actual model and entry, profile, plan and step IDs, elapsed
+milliseconds and input, output, cache-read and cache-write tokens. Unknown
+counts are JSON null. Failed or interrupted calls carry `"failed": true` in
+the trace and can have a row without an engine usage event.
+
+`--trace-requests requests` also writes numbered JSON files with the outgoing
+request body, reply text and any returned tool calls. The directory can be
+reused across runs. These files contain prompts, model data and conversation
+history. Only enable them when you intend to retain that content. Headers
+are excluded and configured credentials are redacted on output.
 
 ## Configuration
 
@@ -66,8 +187,12 @@ asyncio.run(main())
 ```
 
 `await harness.collect(harness.message, session, text)` binds the ports and
-returns the events as a list. Pass `answers`, `language`, or `run_label` as
-keywords. After the designer approves a ready card, call
+returns the events as a list. Both `message` and `confirm` accept per-turn
+`profile`, `language` and `run_label`. A harness can supply default values
+for profile and language. Inspect `harness.pending(session)` for the spec or
+`harness.pending_form(session)` for a question form. Use
+`engine.answers_for(form, replies)` as the `answers` keyword on the next
+message. After the designer approves a ready card, call
 `await harness.collect(harness.confirm, session)` to execute it and receive the
 report. Confirmation accepts `confirmed_by` (default `"designer"`), `step_id`,
 and `run_label`. Use `await harness.decline(session)` to dismiss the card.

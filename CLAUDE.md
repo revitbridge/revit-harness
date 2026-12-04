@@ -14,7 +14,13 @@ uv run revit-harness check --models models.example.yml --harness harness.example
 
 - `engine.py` owns the Python driver, turn preparation and confirmation.
   `turn.py` runs the model and tool loops. `roles.py` exposes the role hand-offs.
-  `events.py` defines structured events and their SSE serialization.
+  `events.py` defines structured events and their SSE and JSON-line serialization.
+
+- `cli.py` parses arguments and binds one harness on one event loop.
+  `console.py` drives terminal and JSON-line sessions. `auto.py` checks an
+  unattended proposal against the web host's evidence rules before confirming.
+  `trace.py` records per-call usage and opt-in request bodies. Request tracing
+  observes the final transport payload without access to HTTP headers.
 
 - Keep model-facing handlers in `tools.py` and `direct_reads.py`. Bind their
   dependencies with `ports.use(Ports(...))`. `local.py` supplies the TCP

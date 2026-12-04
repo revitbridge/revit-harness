@@ -6,6 +6,12 @@ This project follows the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/
 
 ### Added
 
+- `run` and `chat` commands with streamed events, terminal forms, designer
+  confirmation, per-turn profile selection and a UTF-8 JSON-lines protocol.
+- Unattended first-card confirmation with the web host's evidence, selection,
+  assumption and exclusion checks.
+- Per-call model traces, optional request and reply files, and session usage totals.
+- Python helpers for pending cards, ordered form answers and JSON-line events.
 - Standalone CLI for offline model configuration checks and profile inspection.
 - Role registry, hand-offs, plan and form data, and OpenAI-compatible model transport.
 - Task-local ports, session and selection state, and a local Revit adapter

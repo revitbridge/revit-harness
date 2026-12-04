@@ -40,6 +40,17 @@ def wall(*additional_calls):
     return tool_turn(("propose_spec", {"spec": spec_for("create_wall", **WALL)}), *additional_calls)
 
 
+def test_message_length_checked_before_turn_lock(harness, runner, model):
+    h = harness()
+    s = h.session()
+    with s.bridge_turn, pytest.raises(ApiError) as caught:
+        runner.run(h.collect(h.message, s, "x" * 8001))
+    assert (caught.value.status, caught.value.payload["error"]) == (422, "invalid_message")
+    assert s.turns == 0 and not model.requests
+    model.script("planner", text_turn("OK"))
+    assert runner.run(h.collect(h.message, s, "x" * 8000))[-1] == Event("done", None)
+
+
 # from tests/test_harness_turns.py::test_budget_stops_before_repair_and_resets_next_request
 def test_call_budget_and_reset(harness, runner, model):
     h = harness("roles_analyst", budget=Budget(model_calls=1), clock=cases.CLOCK)

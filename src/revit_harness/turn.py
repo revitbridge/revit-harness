@@ -6,7 +6,7 @@ import json
 import logging
 import re
 from collections.abc import AsyncGenerator, Callable, Mapping
-from contextlib import aclosing
+from contextlib import AsyncExitStack, aclosing
 from dataclasses import dataclass, replace
 
 from revit_bridge import host_instructions, list_host_functions
@@ -372,16 +372,17 @@ class Turn:
         return Event("tool", {"id": event_id, "role": role, "name": name, "args": args,
                               "status": status, **extra})
 
-    async def usage(self, role: str, model: str, round_no: int, stats: CallStats, started: float) -> Event:
+    async def usage(self, role: str, model: str, round_no: int, stats: CallStats, started: float, *, failed=False) -> Event:
         """The ``usage`` event of one model call; its ``llm_calls`` row is written first."""
         ms = int((ports.current().clock.monotonic() - started) * 1000)
         counts = stats.usage.as_dict()
         plan = self.session.plan if self.bridge else None
         step = plan.current if plan else None
+        trace_fields = {"failed": True} if failed and getattr(self.calls_log, "include_failed", False) else {}
         await asyncio.to_thread(self.calls_log.record_call, session_id=self.session.session_id, turn=self.turn,
                                 round=round_no, role=role, model=model, usage=counts, ms=ms,
                                 run_label=self.run_label, mode=self.mode,
-                                plan_id=plan.id if step else None, step_id=step.id if step else None)
+                                plan_id=plan.id if step else None, step_id=step.id if step else None, **trace_fields)
         return Event("usage", {"role": role, "model": model, "round": round_no, **counts, "ms": ms})
 
     def missing_tool(self):
@@ -572,20 +573,29 @@ class Turn:
             self.round += 1
             this_round = self.round
             try:
-                async for item in ports.current().models.stream(target, context, tools=round_tools,
-                                                                stats=stats, memory=memory):
-                    if isinstance(item, str):
-                        parts.append(item)
-                        if stream:
-                            yield Event("token", item)
-                    else:
-                        calls = item
+                source = ports.current().models.stream(target, context, tools=round_tools, stats=stats, memory=memory)
+                async with AsyncExitStack() as resources:
+                    if close := getattr(source, "aclose", None):
+                        resources.push_async_callback(close)
+                    async for item in source:
+                        if isinstance(item, str):
+                            parts.append(item)
+                            if stream:
+                                yield Event("token", item)
+                        else:
+                            calls = item
             except LLMError as exc:
                 if stats.accepted:          # the endpoint took the call: it may have cost tokens
-                    yield await self.usage(role, llm.model, this_round, stats, started)
+                    yield await self.usage(role, llm.model, this_round, stats, started, failed=True)
+                elif getattr(self.calls_log, "include_failed", False):
+                    await self.usage(role, llm.model, this_round, stats, started, failed=True)
                 if isinstance(exc, OutputLimitError):
                     # The turn ends with the designer's notice: no repair call, no fallback.
                     raise TurnLimitError(self.limit_notice(role, target, exc), status=exc.status) from None
+                raise
+            except BaseException:
+                if getattr(self.calls_log, "include_failed", False):
+                    await self.usage(role, llm.model, this_round, stats, started, failed=True)
                 raise
             yield await self.usage(role, llm.model, this_round, stats, started)
             content = "".join(parts)

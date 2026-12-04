@@ -33,6 +33,7 @@ from revit_harness.turn import (
 )
 
 _log = logging.getLogger(__name__)
+MAX_MESSAGE_CHARS = 8000
 
 # TODO(http): request validation, rate limits, device/admin mode checks, no_model
 # HTTP responses and the clear_captures route belong to a web adapter.
@@ -250,7 +251,7 @@ async def _role_frames(run, targets, text, form_routing, changed_plan):
             yield frame
         yield Event("error", {"detail": str(exc)})
         return
-    except Exception:
+    except (Exception, KeyboardInterrupt, asyncio.CancelledError):
         for frame in run.close():
             yield frame
         for frame in run.capture_events():
@@ -279,7 +280,7 @@ async def _single_frames(run, target, messages, changed_plan):
         yield run.stage(ROLE, target.model, "end")
         yield Event("error", {"detail": str(exc)})
         return
-    except Exception:
+    except (Exception, KeyboardInterrupt, asyncio.CancelledError):
         yield run.stage(ROLE, target.model, "end")
         raise
     yield run.stage(ROLE, target.model, "end")
@@ -395,16 +396,65 @@ async def _drive(profile, options, session, message, *, answers=None, language=N
             plan.reporting = False
 
 
+def answers_for(form: dict, replies: list[str]) -> dict:
+    """Match displayed labels or one-based option numbers, preserving typed values."""
+    questions = (form or {}).get("questions", [])
+    if not questions or len(replies) != len(questions):
+        raise ApiError(422, "invalid_answers", "Supply one reply per question.")
+    items = []
+    for question, reply in zip(questions, replies):
+        if not isinstance(reply, str) or not reply.strip():
+            raise ApiError(422, "invalid_answers", "An answer cannot be empty.")
+        options = question["options"]
+        labels = [o["label"] for o in options]
+        numbered = {str(i): option for i, option in enumerate(options, 1)}
+        reply = reply.strip()
+        choices = reply.split(",") if question.get("multiple") and reply not in labels else [reply]
+        for choice in choices:
+            choice = choice.strip()
+            option = numbered.get(choice)
+            if option is None and choice in labels:
+                if labels.count(choice) != 1:
+                    raise ApiError(422, "invalid_answers", "That label occurs twice. Use an option number.")
+                option = options[labels.index(choice)]
+            if option is None and choice and question.get("allow_other"):
+                option = {"label": choice, "value": choice}
+            if option is None:
+                raise ApiError(422, "invalid_answers", f"Choose a displayed option for {question['id']}.")
+            items.append({"id": question["id"], **option})
+    answers = {"ask_id": form["ask_id"], "items": items}
+    try:
+        verified = DesignerAnswers.model_validate(answers).verified_items(form)
+    except ValidationError:
+        verified = None
+    if verified is None:
+        raise ApiError(422, "invalid_answers", "The replies do not match the open form.")
+    return answers
+
+
 class Harness:
     def __init__(self, ports: Ports, *, profile: HarnessProfile | str = "roles",
-                 harness: profiles.Harness | None = None, options: TurnOptions = TurnOptions()):
+                 harness: profiles.Harness | None = None, options: TurnOptions = TurnOptions(),
+                 language: str | None = None):
         self.ports = ports
-        self.profile = (harness or profiles.Harness()).profile(profile) if isinstance(profile, str) else profile
+        self.registry = harness or profiles.Harness()
+        self.profile = self.registry.profile(profile) if isinstance(profile, str) else profile
+        self.language = language
         self.options = options
         self._sessions = SessionStore(token_time=lambda: current().clock.time())
 
     def session(self, session_id: str | None = None) -> Session:
         return self._sessions.get_or_create(session_id)
+
+    def pending(self, session: Session) -> dict | None:
+        card = session.ready_card
+        return deepcopy(card[1]) if card and card[0] == self.ports.revit.scope else None
+
+    def pending_form(self, session: Session) -> dict | None:
+        return deepcopy(session.pending_form)
+
+    def _profile(self, profile):
+        return self.registry.profile(profile) if isinstance(profile, str) else profile or self.profile
 
     @asynccontextmanager
     async def bound(self):
@@ -435,18 +485,24 @@ class Harness:
             session.bridge_turn.release()
 
     async def message(self, session: Session, text: str, *, answers: DesignerAnswers | dict | None = None,
-                      language: str | None = None, run_label: str | None = None) -> AsyncIterator[Event]:
+                      language: str | None = None, run_label: str | None = None,
+                      profile: HarnessProfile | str | None = None) -> AsyncIterator[Event]:
+        if len(text) > MAX_MESSAGE_CHARS:
+            raise ApiError(422, "invalid_message", f"message exceeds {MAX_MESSAGE_CHARS} characters")
         if not text.strip():
             raise ApiError(422, "invalid_args", "message is empty")
         with self._turn(session):
-            stream = _drive(self.profile, self.options, session, text, answers=answers, language=language, run_label=run_label)
+            stream = _drive(self._profile(profile), self.options, session, text, answers=answers,
+                            language=language or self.language, run_label=run_label)
             async with aclosing(stream):
                 async for event in stream:
                     yield event
 
     async def confirm(self, session: Session, *, confirmed_by: str = "designer",
-                      step_id: str | None = None, run_label: str | None = None) -> AsyncIterator[Event]:
+                      step_id: str | None = None, run_label: str | None = None,
+                      profile: HarnessProfile | str | None = None, language: str | None = None) -> AsyncIterator[Event]:
         with self._turn(session):
+            selected = self._profile(profile)
             plan = session.plan
             step = plan.current if plan else None
             if step_id is not None and (not step or step.id != step_id):
@@ -474,7 +530,7 @@ class Harness:
                 yield Event("execution", execution)
                 yield Event("done", None)
                 return
-            stream = _drive(self.profile, self.options, session, None, language=session.language,
+            stream = _drive(selected, self.options, session, None, language=language or self.language or session.language,
                             run_label=run_label, execution=execution)
             async with aclosing(stream):
                 async for event in stream:

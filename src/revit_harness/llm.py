@@ -410,6 +410,8 @@ class CallStats:
     accepted: bool = False
     asked_usage: bool = False
     retried: bool = False
+    # Opt-in body observer. It receives the exact JSON payload, never HTTP headers.
+    request_bodies: list[dict] | None = field(default=None, repr=False)
 
 
 # The largest count taken as a number: beyond it a value is not a token count (and could
@@ -740,6 +742,8 @@ async def stream_completion(
         async with httpx.AsyncClient(timeout=client_timeout, follow_redirects=False) as client:
             while True:
                 body_json = {**payload, "stream_options": USAGE_OPTION} if ask_usage else payload
+                if stats.request_bodies is not None:
+                    stats.request_bodies.append(body_json)
                 async with contextlib.AsyncExitStack() as stack:
                     try:
                         resp = await _before(deadline, stack.enter_async_context(
@@ -993,6 +997,8 @@ async def stream_responses(
     deadline = asyncio.get_running_loop().time() + limit
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=15.0), follow_redirects=False) as client:
+            if stats.request_bodies is not None:
+                stats.request_bodies.append(payload)
             resp = await _before(deadline, client.post(url, headers=headers, json=payload), limit)
     except UnicodeEncodeError:
         raise LLMError("Cannot encode model request") from None
