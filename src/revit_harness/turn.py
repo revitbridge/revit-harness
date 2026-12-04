@@ -6,7 +6,7 @@ import json
 import logging
 import re
 from collections.abc import AsyncGenerator, Callable, Mapping
-from contextlib import aclosing
+from contextlib import AsyncExitStack, aclosing
 from dataclasses import dataclass, replace
 
 from revit_bridge import host_instructions, list_host_functions
@@ -572,20 +572,29 @@ class Turn:
             self.round += 1
             this_round = self.round
             try:
-                async for item in ports.current().models.stream(target, context, tools=round_tools,
-                                                                stats=stats, memory=memory):
-                    if isinstance(item, str):
-                        parts.append(item)
-                        if stream:
-                            yield Event("token", item)
-                    else:
-                        calls = item
+                source = ports.current().models.stream(target, context, tools=round_tools, stats=stats, memory=memory)
+                async with AsyncExitStack() as resources:
+                    if close := getattr(source, "aclose", None):
+                        resources.push_async_callback(close)
+                    async for item in source:
+                        if isinstance(item, str):
+                            parts.append(item)
+                            if stream:
+                                yield Event("token", item)
+                        else:
+                            calls = item
             except LLMError as exc:
                 if stats.accepted:          # the endpoint took the call: it may have cost tokens
                     yield await self.usage(role, llm.model, this_round, stats, started)
+                elif getattr(self.calls_log, "include_failed", False):
+                    await self.usage(role, llm.model, this_round, stats, started)
                 if isinstance(exc, OutputLimitError):
                     # The turn ends with the designer's notice: no repair call, no fallback.
                     raise TurnLimitError(self.limit_notice(role, target, exc), status=exc.status) from None
+                raise
+            except BaseException:
+                if getattr(self.calls_log, "include_failed", False):
+                    await self.usage(role, llm.model, this_round, stats, started)
                 raise
             yield await self.usage(role, llm.model, this_round, stats, started)
             content = "".join(parts)
