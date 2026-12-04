@@ -389,5 +389,3 @@ def test_review_counts_in_usage_and_compare():
     assert profiles[1]["summary"]["by_role"]["reviewer"]["input"]["median"] == 70
     diff, = compare_runs(*profiles)
     assert diff["tokens"]["calls"]["delta"] == 1 and diff["tokens"]["input"]["delta"] == 70
-
-

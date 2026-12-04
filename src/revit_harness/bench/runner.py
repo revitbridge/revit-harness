@@ -359,4 +359,3 @@ async def run_profile(harness, trace, profile, prefix, tasks, repeat, options, *
             "feedback_policy": FEEDBACK_ONCE if options.execute else FEEDBACK_FOLLOWS,
             "confirm_policy": "once" if options.confirm_once else "never",
             "run": "auto" if options.policy else "confirm", "runs": runs, "summary": summarize(runs)}
-

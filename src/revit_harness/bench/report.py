@@ -197,4 +197,3 @@ def compare_files(args, redactor):
         print(f"Profile {name}")
         codes.append(compare(left.get(name, empty), right.get(name, empty)))
     return 1 if 1 in codes else max(codes)
-

@@ -312,5 +312,3 @@ def test_direct_keyboard_interrupt_preserves_earlier_tasks(bench, model):
     assert data["incomplete"]
     first, interrupted = data["runs"][0]["runs"][0]["tasks"]
     assert first["correct"] and interrupted["error"] == "Task interrupted"
-
-
