@@ -24,6 +24,12 @@ uv run revit-harness check --models models.example.yml --harness harness.example
 - `mcp_server.py` exposes the five stdio tools. Each request binds ports in
   its own task. `driver.py` shares form composition, evidence collection and
   interrupted-turn cleanup with the console.
+- `bench/commands.py` runs task sets using `cli.BuildOptions` and one engine.
+  `bench/runner.py` feeds designer answers and fixture receipts into fresh
+  sessions and cross-checks labeled call traces. `bench/metrics.py` keeps the
+  host's judging rules. `bench/report.py` renders and compares results.
+  `bench/tasks.py` validates the packaged task YAML and custom task files.
+  `Harness.report` reviews a receipt without issuing a token or running a pack.
 
 - Keep model-facing handlers in `tools.py` and `direct_reads.py`. Bind their
   dependencies with `ports.use(Ports(...))`. `local.py` supplies the TCP

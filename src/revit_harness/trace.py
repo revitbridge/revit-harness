@@ -62,13 +62,15 @@ class CallTrace(ports.MemoryCallLog):
     def record_call(self, *, failed=False, **fields):
         with self._record_lock:
             super().record_call(**fields)
+            self.rows[-1].update(entry=self.entry.get(), profile=fields.get("mode"))
             if failed:
                 self.rows[-1]["failed"] = True
             if not self.path:
                 return
             row = self.rows[-1].copy()
             del row["run"]
-            row.update(time=datetime.now(timezone.utc).isoformat(), entry=self.entry.get(), profile=row.pop("mode"))
+            del row["mode"]
+            row["time"] = datetime.now(timezone.utc).isoformat()
             with self.path.open("a", encoding="utf-8") as out:
                 out.write(json.dumps(self.redactor.clean(row), ensure_ascii=False) + "\n")
 
@@ -86,20 +88,22 @@ class CallTrace(ports.MemoryCallLog):
                 data["tool_calls"] = calls
             json.dump(self.redactor.clean(data), out, ensure_ascii=False)
 
-    def totals(self, session_id=None, *, after_turn=0):
+    def totals(self, session_id=None, *, after_turn=0, run_label=None):
+        """Session usage by role/model, or one bench label split by actual model entry as well."""
         groups = defaultdict(lambda: defaultdict(int))
-        with self._lock:
+        with self._record_lock, self._lock:
             rows = [row for row in self.rows if (session_id is None or row["session_id"] == session_id)
-                    and row["turn"] > after_turn]
+                    and (run_label is None or row["run_label"] == run_label) and row["turn"] > after_turn]
         for row in rows:
-            total = groups[row["role"], row["model"]]
+            total = groups[row["role"], row["model"], row["entry"] if run_label is not None else None]
             total["calls"] += 1
             for field in ("input", "output", "cache_read", "cache_write", "ms"):
                 if row[field] is None or total[field] is None:
                     total[field] = None
                 else:
                     total[field] += row[field]
-        return [{"role": role, "model": model, **counts} for (role, model), counts in groups.items()]
+        return [{"role": role, "model": model, **({"entry": entry} if run_label is not None else {}), **counts}
+                for (role, model, entry), counts in groups.items()]
 
 
 @dataclass(frozen=True, kw_only=True)

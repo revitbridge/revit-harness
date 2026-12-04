@@ -88,6 +88,8 @@ async def _ask_selection(args: dict, session: Session) -> ToolOutcome:
 async def _view(name: str, args: dict, session: Session) -> ToolOutcome:
     revit = ports.current().revit
     capture = name == "capture_view_image"
+    if capture and not ports.current().allow_direct_packs:
+        return ToolOutcome({"error": "capture_unavailable", "message": "View capture is unavailable in the bench."})
     if not capture and not ports.current().allow_direct_ui:
         return ToolOutcome({"error": "designer_action_required", "message": "Ask the designer to open the view in Revit."})
     allowed = {"width", "view_id"} if capture else {"name"}
@@ -330,7 +332,7 @@ async def _propose_spec(args: dict, session: Session) -> ToolOutcome:
         return _refused("invalid_step", "The proposal must identify the current unfinished step.")
     if step and (plan.confirmed or plan.reporting):
         return _refused("invalid_step", f"Step {step.id} is awaiting its execution report.")
-    if spec.action.tool:
+    if spec.action.tool and ports.current().allow_direct_packs:
         read_step = step if "step_id" in args and step.tool == spec.action.tool else None
         read = await try_read(spec, session, step=read_step)
         if read is not None:

@@ -170,6 +170,7 @@ class Ports:
     clock: Clock = time
     limit_advice: Callable[[ModelTarget], str] = limit_advice
     allow_direct_ui: bool = True
+    allow_direct_packs: bool = True
 
 
 _current: ContextVar[Ports] = ContextVar("revit_harness_ports")

@@ -291,6 +291,59 @@ def test_plan_receipt_retry_never_reruns(harness, runner, model):
     assert s.plan.current.id == "window" and s.plan.steps[0].status == "done"
 
 
+# from tests/test_multi_step.py::test_wall_result_reaches_window_card_and_final_report
+# from tests/test_multi_step.py::test_closing_the_report_after_its_first_frame_releases_the_session
+# from tests/test_harness_report.py::test_auto_run_report_survives_stopped_retry
+def test_report_checks_plan_card_and_consumed_evidence(harness, runner, model):
+    h = harness()
+    s = h.session()
+    message = cases.script(model, "roles", "plan", spec_for)
+    runner.run(h.collect(h.message, s, message))
+    other = {"success": True, "evidence_id": "another-cards-evidence"}
+    with pytest.raises(ApiError, match="does not match"):
+        runner.run(h.collect(h.report, s, other))
+    assert not h.ports.revit.ledger.recent()
+
+    async def confirm_then_close():
+        async with h.bound(), aclosing(h.confirm(s, step_id="wall")) as stream:
+            return (await anext(stream)).data
+
+    receipt = runner.run(confirm_then_close())
+    calls = len(model.requests)
+    with pytest.raises(ApiError, match="does not match") as caught:
+        runner.run(h.collect(h.report, s, other))
+    assert caught.value.payload["error"] == "invalid_step" and len(model.requests) == calls
+    model.script("supervisor", json_turn(cases.DONE))
+    model.script("planner", text_turn("Next step."))
+    events = runner.run(h.collect(h.report, s, {**receipt, "result": {"untrusted": True}}, run_label="page"))
+    assert events[0] == Event("execution", receipt) and events[-1].name == "done"
+    assert s.plan.current.id == "window"
+    with pytest.raises(ApiError, match="already been used"):
+        runner.run(h.collect(h.report, s, receipt))
+    assert len(h.ports.revit.ledger.recent()) == 1
+
+
+# from tests/test_trace_usage.py::test_an_execution_report_keeps_its_echo_first
+# from tests/test_limits.py::test_an_absurd_execution_report_is_refused
+def test_report_size_and_unconfirmed_feedback(harness, runner, model):
+    from revit_harness.turn import MAX_EXECUTION_CHARS
+    h = harness()
+    s = h.session()
+    with pytest.raises(ApiError, match="too large"):
+        runner.run(h.collect(h.report, s, {"result": "x" * MAX_EXECUTION_CHARS}))
+    assert s.turns == 0 and not model.requests
+    model.script("planner", wall(), text_turn("Card."))
+    runner.run(h.collect(h.message, s, "Build a wall"))
+    receipt = {"success": True, "result": {"fixture": True}}
+    model.script("supervisor", json_turn(cases.DONE))
+    events = runner.run(h.collect(h.report, s, receipt))
+    assert events[0] == Event("execution", receipt) and events[-1].name == "done"
+    sent = model.requests_of("supervisor")[0]["messages"][-1]["content"]
+    assert "proposed_spec" in sent and "confirmed_spec" not in sent
+    assert not h.ports.revit.ledger.recent()
+
+
+
 def test_unconfigured_model_is_an_error_event(local, runner, monkeypatch):
     for name in ("LLM_API_KEY", "LLM_MODEL", "LLM_BASE_URL"):
         monkeypatch.delenv(name, raising=False)
