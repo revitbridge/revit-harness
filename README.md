@@ -214,16 +214,16 @@ The owner sets the mode when registering the server.
 
 | `--confirm` | What happens when the client calls `harness_confirm` |
 | --- | --- |
-| `ask` (default) | The client shows the tool, an indented line for each parameter and a labeled model-written task when present. Accepting with **yes** executes as `designer:mcp`. A decline, cancellation or unavailable prompt leaves the card pending. |
+| `ask` (default) | The client shows the tool, an indented line per parameter and a labeled model-written task when present. String values appear in double quotes, followed by any unit and server annotation. Accepting with **yes** executes as `designer:mcp`. A decline, cancellation or unavailable prompt leaves the card pending. |
 | `auto` | The harness applies the `run --yes` checks and records `designer:mcp-auto` on execution. Only the proposing turn authorizes the card. A later turn makes a retained card `stale`. |
 | `client` | The owner configures the client to prompt the designer before **every** confirm call. The server trusts that permission prompt and records `designer:mcp-client`. |
 | `never` | The server displays cards and refuses every execution request. |
 
-An `ask` prompt for a level shows the pack's default for the omitted floor plan option.
+The level request below omits the floor plan option, so the prompt shows its default. Sending `null` for that option would show `false (default; the request sent null)`.
 
 ```text
 Tool: create_level
-  name = Level 3
+  name = "Level 3"
   elevation = 6000 mm
   create_plan_view = false (default, not set by the request)
 Task (written by the model): Create Level 3 at 6000 mm.

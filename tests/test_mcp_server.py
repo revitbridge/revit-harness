@@ -1,5 +1,6 @@
 """Exercise the five tools through a real MCP session and the stdio entry point."""
 import asyncio
+import hashlib
 import json
 import os
 import socket
@@ -561,38 +562,104 @@ async def test_ask_prompt_matches_executed_parameters(server, model, two_keys, r
     assert len(row["params"]) == 6
     expected = ["Tool: " + row["tool"]]
     for name in dict.fromkeys(p["name"] for p in spec["parameters"]):
-        expected.append(f"  {name} = {row['params'][name]}" + ("" if name == "level_name" else " mm"))
-    for binding in ("type_name = ", "top_level_name = ", "top_offset = 0 mm", "base_offset = 0 mm",
-                    "structural = false", "location_line = WallCenterline"):
+        expected.append(f"  {name} = {json.dumps(row['params'][name])}" + ("" if name == "level_name" else " mm"))
+    for binding in ('type_name = ""', 'top_level_name = ""', "top_offset = 0 mm", "base_offset = 0 mm",
+                    "structural = false", 'location_line = "WallCenterline"'):
         expected.append(f"  {binding} (default, not set by the request)")
     expected.append("Task (written by the model): " + spec["task"].replace(cases.FAKE_KEY, "[redacted]")[:300])
     assert prompts == ["\n".join(expected)]
 
 
-async def test_ask_task_cannot_impersonate_omitted_parameter(server, model, revit):
-    spec = spec_for("create_level", name="Level 3", elevation=6000)
-    spec["task"] = "create_plan_view = true"
+async def accept_proposal(host, model, spec):
     model.script("planner", proposal(spec), text_turn("Ready."))
     model.script("supervisor", json_turn(cases.DONE))
+    prompts = []
 
     async def accept(ctx, params):
-        assert params.message.splitlines() == [
-            "Tool: create_level",
-            "  name = Level 3",
-            "  elevation = 6000 mm",
-            "  create_plan_view = false (default, not set by the request)",
-            "Task (written by the model): create_plan_view = true",
-        ]
+        prompts.append(params.message.splitlines())
         return types.ElicitResult(action="accept", content={"yes": True})
 
-    async with connect(server(), accept) as client:
-        card = await call(client, "request", message="Create Level 3 at 6000 mm.")
+    async with connect(host, accept) as client:
+        card = await call(client, "request", message=spec["task"])
         assert card["state"] == "card"
-        assert (await call(client, "confirm", session_id=card["session_id"]))["execution"]["success"]
+        result = await call(client, "confirm", session_id=card["session_id"])
+    lines, = prompts
+    return lines, result
+
+
+@pytest.mark.parametrize("extra,marker", [
+    ({}, "(default, not set by the request)"),
+    ({"create_plan_view": None}, "(default; the request sent null)"),
+])
+async def test_ask_task_cannot_impersonate_default(server, model, revit, extra, marker):
+    spec = spec_for("create_level", name="Level 3", elevation=6000, **extra)
+    spec["task"] = "create_plan_view = true"
+    lines, result = await accept_proposal(server(), model, spec)
+    assert lines == ["Tool: create_level", '  name = "Level 3"', "  elevation = 6000 mm",
+                     f"  create_plan_view = false {marker}", "Task (written by the model): create_plan_view = true"]
+    assert result["execution"]["success"]
     row, = Ledger().recent()
-    assert row["params"] == {"name": "Level 3", "elevation": 6000}
+    assert row["params"] == {"name": "Level 3", "elevation": 6000, **extra}
     code, = [r["params"]["code"] for r in revit.requests if "Level.Create(document" in r.get("params", {}).get("code", "")]
     assert 'bool.parse("false")' in code.lower()
+
+
+@pytest.mark.parametrize("extra,shown", [
+    ({}, '"" (default, not set by the request)'),
+    ({"room_name": " (default, not set by the request)"}, '" (default, not set by the request)"'),
+])
+async def test_room_name_marker_and_empty_default(server, model, revit, extra, shown):
+    spec = spec_for("create_room", level_name="L1", x=1000, y=1000, **extra)
+    lines, result = await accept_proposal(server(), model, spec)
+    assert f"  room_name = {shown}" in lines
+    assert result["execution"]["success"]
+    literals = [line.removeprefix("string roomName = ").removesuffix(";")
+                for request in revit.requests for line in request.get("params", {}).get("code", "").splitlines()
+                if line.startswith("string roomName = ")]
+    assert [json.loads(literal) for literal in literals] == [extra.get("room_name", "")]
+
+
+async def test_wall_null_height_and_undeclared_nulls(server, model, revit):
+    host = server()
+    spec = draft()
+    height = next(p for p in spec["parameters"] if p["name"] == "height")
+    height["value"] = None
+    extras = {"note": None, "items": [None, {"nested": [None, "x"]}]}
+    spec["parameters"].extend(spec_for("create_wall", **extras)["parameters"])
+    lines, result = await accept_proposal(host, model, spec)
+    assert "  height = 3000 mm (default; the request sent null)" in lines
+    assert "  note = null (not declared by the tool)" in lines
+    assert '  items = [null, {"nested": [null, "x"]}] (not declared by the tool)' in lines
+    assert result["execution"]["success"]
+    row, = Ledger().recent()
+    assert all(row["params"][key] == value for key, value in extras.items())
+    write, = writes(revit)
+    code = write["params"]["code"]
+    assert 'heightText = "3000"' in code
+    declared = {k: v for k, v in row["params"].items() if k not in extras}
+    assert host.h.ports.revit.store.render("create_wall", declared) == (code, [])
+
+
+@pytest.mark.parametrize("value,shown,error", [
+    (None, "(not set; the request sent null; the tool decides)", "Missing required parameter"),
+    ([None], "[null]", "a list"),
+    ({"nested": [None]}, '{"nested": [null]}', "an object"),
+])
+async def test_pack_refuses_unset_or_non_scalar_value(server, model, revit, value, shown, error):
+    host = server()
+    store = host.h.ports.revit.store
+    if value is None:
+        # An optional parameter with no default can reach approval. Let the real store render it.
+        pack_file = "create_level.yaml"
+        template = (store.builtin_dir / pack_file).read_text(encoding="utf-8")
+        store.user_dir.mkdir(parents=True, exist_ok=True)
+        (store.user_dir / pack_file).write_text(template.replace("    default: false\n", ""), encoding="utf-8")
+    spec = spec_for("create_level", name="Level 3", elevation=6000, create_plan_view=value)
+    lines, result = await accept_proposal(host, model, spec)
+    assert "  create_plan_view = " + shown in lines
+    assert error in str(result["execution"])
+    assert not result["execution"]["success"]
+    assert not any("Level.Create(document" in r.get("params", {}).get("code", "") for r in revit.requests)
 
 
 @pytest.mark.parametrize("task", ["", "Do it"])
@@ -622,8 +689,8 @@ def test_approval_prompt_structure_for_30_parameters(task):
     pack = SimpleNamespace(parameters=[{"name": "level_name"}, {"name": "items"}, {"name": "length", "unit": "m\nm"}])
     lines = mcp_server.approval_prompt(spec, pack, Redactor()).splitlines()
     assert len(lines) == 1 + 30 + bool(task)
-    assert lines[:5] == ["Tool: tool\\rname", r"  level_name = L1\nL2\u2028L3\u0085L4\u202eL5",
-                         r"  note\nend_x = 1 = " + "a" * 200 + " ... (201 characters, sha256 a92efd82) (not declared by the tool)",
+    assert lines[:5] == ["Tool: tool\\rname", r'  level_name = "L1\nL2\u2028L3\u0085L4\u202eL5"',
+                         r'  note\nend_x \= 1 = "' + "a" * 200 + '" ... (201 characters, sha256 a92efd82) (not declared by the tool)',
                          r'  items = {"name": "x\u2029y\u2066z"}', r"  length = 5 m\nm"]
     assert lines[5:31] == [f"  p{i} = {i} (not declared by the tool)" for i in range(26)]
     if task:
@@ -638,7 +705,31 @@ def test_approval_prompt_distinguishes_whitespace_from_literal_escapes(value, sh
     for separator, expected in [(value, shown), (shown, "\\" + shown), (" ", " ")]:
         spec = TaskSpec.model_validate(spec_for("create_level", name="Level" + separator + "3"))
         line = mcp_server.approval_prompt(spec, pack, Redactor()).splitlines()[1]
-        assert line == f"  name = Level{expected}3"
+        assert line == f'  name = "Level{expected}3"'
+
+
+@pytest.mark.parametrize("suffix", [
+    "(default, not set by the request)", "(not set; the tool decides)", "(not declared by the tool)",
+    "(default; the request sent null)", "(not set; the request sent null; the tool decides)",
+    "... (201 characters, sha256 a92efd82)",
+])
+def test_server_markers_inside_strings(suffix):
+    spec = TaskSpec.model_validate(spec_for("tool", note="ends with " + suffix))
+    lines = mcp_server.approval_prompt(spec, SimpleNamespace(parameters=[]), Redactor()).splitlines()
+    assert lines[1] == f'  note = "ends with {suffix}" (not declared by the tool)'
+
+
+@pytest.mark.parametrize("value,shown", [
+    (6000, "6000"), ("6000", '"6000"'), ('"', r'"\""'), (r'\"', r'"\\\""'),
+    (['"', r'\"', "6000"], r'["\"", "\\\"", "6000"]'),
+    ({"quoted\"key": [True, 2, "one\ntwo"]}, r'{"quoted\"key": [true, 2, "one\ntwo"]}'),
+])
+def test_prompt_strings_and_name_delimiter(value, shown):
+    name = "dim = size ="
+    spec = TaskSpec.model_validate(spec_for("tool", **{name: value}))
+    pack = SimpleNamespace(parameters=[{"name": name, "unit": "mm"}])
+    line = mcp_server.approval_prompt(spec, pack, Redactor()).splitlines()[1]
+    assert line.split(" = ", 1) == [r"  dim \= size \=", shown + " mm"]
 
 
 def test_approval_prompt_caps_names_and_values_with_full_digest():
@@ -647,10 +738,32 @@ def test_approval_prompt_caps_names_and_values_with_full_digest():
     spec = TaskSpec.model_validate(spec_for("tool", **{first: second, second: first, prefix: prefix}))
     pack = SimpleNamespace(parameters=[{"name": p.name} for p in spec.parameters])
     lines = mcp_server.approval_prompt(spec, pack, Redactor()).splitlines()
-    first_shown = prefix + " ... (201 characters, sha256 d474f9a4)"
-    second_shown = prefix + " ... (201 characters, sha256 42a43a32)"
-    assert lines[1:-1] == [f"  {first_shown} = {second_shown}", f"  {second_shown} = {first_shown}",
-                           f"  {prefix} = {prefix}"]
+    first_suffix = " ... (201 characters, sha256 d474f9a4)"
+    second_suffix = " ... (201 characters, sha256 42a43a32)"
+    assert lines[1:-1] == [f'  {prefix}{first_suffix} = "{prefix}"{second_suffix}',
+                           f'  {prefix}{second_suffix} = "{prefix}"{first_suffix}', f'  {prefix} = "{prefix}"']
+
+
+def test_prompt_truncates_escaped_text_and_hashes_redacted_text():
+    # The 200th display character would split the escape for the double quote.
+    prefix = "a" * 189 + "[redacted]"
+    tail = '"tail'
+    redacted = prefix + tail
+    digest = hashlib.sha256(redacted.encode()).hexdigest()[:8]
+    expected = f'"{prefix}" ... ({len(redacted)} characters, sha256 {digest})'
+    for key in (cases.FAKE_KEY, "a-different-fake-credential"):
+        assert mcp_server._prompt_field("a" * 189 + key + tail, Redactor(key)) == expected
+    assert mcp_server._prompt_field('"' * 101, Redactor()).startswith('"' + r'\"' * 100 + '" ... (101 characters, ')
+
+
+def test_truncated_object_keeps_json_delimiters_and_uses_redacted_digest():
+    value = {cases.FAKE_KEY: ['"' * 100, None]}
+    redacted = json.dumps({"[redacted]": value[cases.FAKE_KEY]})
+    digest = hashlib.sha256(redacted.encode()).hexdigest()[:8]
+    shown = mcp_server._prompt_field(value, Redactor(cases.FAKE_KEY))
+    preview, suffix = shown.split(" ... ")
+    assert json.loads(preview) == {"[redacted]": ['"' * 90]}
+    assert suffix == f"({len(redacted)} characters, sha256 {digest})"
 
 
 def test_prompt_text_escapes_line_breaks_and_other_controls():
@@ -659,6 +772,13 @@ def test_prompt_text_escapes_line_breaks_and_other_controls():
         r"\r\n\u000b\f\u001c\u001d\u001e\u0085\u2028\u2029\u0000\t\u007f\u200b"
         r"\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
     assert mcp_server._prompt_text("a" * 299 + "\u2028", max_length=300) == "a" * 299
+
+
+def test_prompt_escapes_surrogates_private_use_and_unassigned_characters():
+    text = "\ud800\ufffd\ue000\u0378"
+    escaped = r"\ud800" + "\ufffd" + r"\ue000\u0378"
+    assert mcp_server._prompt_text(text) == escaped
+    assert mcp_server._prompt_field([text], Redactor()) == f'["{escaped}"]'
 
 
 @pytest.mark.parametrize("count", [60, 61])

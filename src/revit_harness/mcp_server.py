@@ -155,33 +155,94 @@ def error_result(session_id, exc, output):
             "status": exc.status, "errors": [exc.payload], "usage": []}
 
 
-def _prompt_text(text, *, max_length=None):
+def _prompt_prefix(text, max_length, *, escape="", json_spaces=False):
     parts = []
     for match in re.finditer(r" {2,}|.", text, re.DOTALL):
         ch = match.group()
-        if ch == "\\":
-            ch = r"\\"
+        if ch == "\\" or ch == escape:
+            ch = "\\" + ch
         elif len(ch) > 1:
-            ch = rf"\s{{{len(ch)}}}"
-        elif ch != " " and (ch.isspace() or unicodedata.category(ch) in ("Cc", "Cf")):
+            # Inside JSON, use its standard space escape instead of the display shorthand.
+            if json_spaces and max_length is not None and len(ch) * 6 > max_length:
+                parts.append(r"\u0020" * (max_length // 6))
+                return "".join(parts), False
+            ch = r"\u0020" * len(ch) if json_spaces else rf"\s{{{len(ch)}}}"
+        elif ch != " " and (ch.isspace() or unicodedata.category(ch) in ("Cc", "Cf", "Cs", "Co", "Cn")):
             ch = json.dumps(ch)[1:-1]
         if max_length is not None:
             max_length -= len(ch)
             if max_length < 0:
-                break
+                return "".join(parts), False
         parts.append(ch)
-    return "".join(parts)
+    return "".join(parts), True
 
 
-def _prompt_field(value, redactor):
-    text = redactor.clean(value)
-    if not isinstance(text, str):
-        text = json.dumps(text, ensure_ascii=False)
-    shown = _prompt_text(text[:200])
-    if len(text) > 200:
-        full = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
-        digest = hashlib.sha256(full.encode("utf-8", errors="surrogatepass")).hexdigest()[:8]
-        shown += f" ... ({len(full)} characters, sha256 {digest})"
+def _prompt_text(text, *, max_length=None):
+    return _prompt_prefix(text, max_length)[0]
+
+
+def _prompt_redact(value, redactor):
+    # Redactor.clean also replaces lone surrogates. Keep them distinct until escaping.
+    if isinstance(value, str):
+        for key in sorted(redactor.keys, key=len, reverse=True):
+            value = value.replace(key, "[redacted]")
+    elif isinstance(value, list):
+        return [_prompt_redact(item, redactor) for item in value]
+    elif isinstance(value, dict):
+        return {_prompt_redact(k, redactor): _prompt_redact(v, redactor) for k, v in value.items()}
+    return value
+
+
+def _prompt_literal(value, limit, *, label=False, nested=False):
+    """Return a bounded preview and whether it contains the entire value."""
+    if isinstance(value, str):
+        quote = "" if label else '"'
+        room = limit - 2 * len(quote)
+        if room < 0:
+            return "", False
+        shown, complete = _prompt_prefix(value, room, escape="=" if label else '"', json_spaces=nested)
+        return quote + shown + quote, complete
+    if not isinstance(value, (list, dict)):
+        shown = json.dumps(value)
+        if len(shown) > limit:
+            return "" if nested else shown[:limit], False
+        return shown, True
+
+    # Reserve the closing delimiter so the server's suffix always follows the JSON preview.
+    if limit < 2:
+        return "", False
+    is_object = isinstance(value, dict)
+    start, end = ("{", "}") if is_object else ("[", "]")
+    room = limit - 2
+    parts = []
+    for key, item in value.items() if is_object else enumerate(value):
+        prefix = ", " if parts else ""
+        if is_object:
+            key_text, complete = _prompt_literal(key, room - len(prefix), nested=True)
+            if not complete:
+                break
+            prefix += key_text + ": "
+        if len(prefix) >= room:
+            break
+        shown, complete = _prompt_literal(item, room - len(prefix), nested=True)
+        if shown:
+            parts.append(prefix + shown)
+            room -= len(parts[-1])
+        if not complete:
+            break
+    else:
+        return start + "".join(parts) + end, True
+    return start + "".join(parts) + end, False
+
+
+def _prompt_field(value, redactor, *, label=False):
+    value = _prompt_redact(value, redactor)
+    quoted = isinstance(value, str) and not label
+    shown, complete = _prompt_literal(value, 202 if quoted else 200, label=label)
+    if not complete:
+        text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+        digest = hashlib.sha256(text.encode("utf-8", errors="surrogatepass")).hexdigest()[:8]
+        shown += f" ... ({len(text)} characters, sha256 {digest})"
     return shown
 
 
@@ -195,23 +256,25 @@ def approval_prompt(spec, pack, redactor):
 
     tool_label = "Tool: "
     task_label = "Task (written by the model): "
-    lines = [tool_label + _prompt_field(projection["tool"], redactor)]
+    lines = [tool_label + _prompt_field(projection["tool"], redactor, label=True)]
     for name in names:
         parameter = declared.get(name, {})
-        if name not in params and "default" not in parameter:
-            shown = "(not set; the tool decides)"
+        unset = name in declared and params.get(name) is None
+        sent_null = unset and name in params
+        if unset and "default" not in parameter:
+            shown = "(not set; the request sent null; the tool decides)" if sent_null else "(not set; the tool decides)"
         else:
-            value = params[name] if name in params else parameter["default"]
+            value = parameter["default"] if unset else params[name]
             shown = _prompt_field(value, redactor)
             if unit := parameter.get("unit"):
-                shown += " " + _prompt_text(redactor.clean(unit))
+                shown += " " + _prompt_text(_prompt_redact(unit, redactor))
             if name not in declared:
                 shown += " (not declared by the tool)"
-            elif name not in params:
-                shown += " (default, not set by the request)"
-        lines.append(f"  {_prompt_field(name, redactor)} = {shown}")
+            elif unset:
+                shown += " (default; the request sent null)" if sent_null else " (default, not set by the request)"
+        lines.append(f"  {_prompt_field(name, redactor, label=True)} = {shown}")
     if spec.task:
-        lines.append(task_label + _prompt_text(redactor.clean(spec.task), max_length=300))
+        lines.append(task_label + _prompt_text(_prompt_redact(spec.task, redactor), max_length=300))
     prompt = "\n".join(lines)
     rendered = prompt.splitlines()
     end_params = 1 + len(names)
