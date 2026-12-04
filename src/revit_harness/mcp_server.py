@@ -1,5 +1,6 @@
 """Stdio MCP adapter. Each tools/call handler drives its turn on the requesting task."""
 import json
+import unicodedata
 import warnings
 from dataclasses import dataclass, field
 from typing import Literal
@@ -106,6 +107,14 @@ CONFIG_RESULT = {
         "revit_reachable": {"type": "boolean"}, "confirm_mode": {"enum": list(HOW)},
     },
 }
+STATUS_RESULT = {
+    "type": "object",
+    "oneOf": [CONFIG_RESULT, TURN_RESULT],
+    "properties": {
+        "auto": {"type": "object", "required": ["budget", "used"],
+                 "properties": {"budget": {"type": "integer"}, "used": {"type": "integer"}}},
+    },
+}
 
 
 @dataclass
@@ -137,29 +146,48 @@ def can_ask(ctx):
 def error_result(session_id, exc, output):
     if not isinstance(exc, (ApiError, LLMError, ConfigError)):
         output.diagnostic(f"{type(exc).__name__}: {exc}")
-        message = "The harness failed unexpectedly. See the server's stderr."
-        return {"session_id": session_id, "state": "error", "text": message, "code": "harness_error", "status": 500,
-                "errors": [{"code": "harness_error", "message": message}], "usage": []}
-    if not isinstance(exc, ApiError):
+        exc = ApiError(500, "harness_error", "The harness failed unexpectedly. See the server's stderr.")
+    elif not isinstance(exc, ApiError):
         exc = ApiError(500, "harness_error", str(exc))
     return {"session_id": session_id, "state": "error", "text": str(exc), "code": exc.payload["error"],
             "status": exc.status, "errors": [exc.payload], "usage": []}
 
 
-def approval_prompt(spec, redactor):
-    spec = TaskSpec.model_validate(spec)
+def _prompt_text(text, *, max_length=None):
+    parts = []
+    for ch in text:
+        if unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp"):
+            ch = json.dumps(ch)[1:-1]
+        if max_length is not None:
+            max_length -= len(ch)
+            if max_length < 0:
+                break
+        parts.append(ch)
+    return "".join(parts)
+
+
+def approval_prompt(spec, pack, redactor):
     projection = spec.execution_projection()
-    units = {binding.name: binding.unit for binding in spec.parameters}
-    lines = [redactor.clean(projection["tool"])]
+    units = {p["name"]: p.get("unit") for p in pack.parameters}
+    lines = [_prompt_text(redactor.clean(projection["tool"]))]
     for name, value in projection["params"].items():
-        name, value, unit = redactor.clean([name, value, units[name]])
-        if isinstance(value, str):
-            value = value.replace("\r", r"\r").replace("\n", r"\n")
-        else:
+        value = redactor.clean(value)
+        if not isinstance(value, str):
             value = json.dumps(value, ensure_ascii=False)
-        lines.append(f"{name} = {value}" + (f" {unit}" if unit else ""))
-    lines.append(redactor.clean(spec.task)[:300])
-    return "\n".join(lines)
+        shown = _prompt_text(value[:200])
+        if len(value) > 200:
+            shown += f" ... ({len(value)} characters)"
+        if name not in units:
+            shown += " (not declared by the tool)"
+        elif units[name]:
+            shown += " " + _prompt_text(redactor.clean(units[name]))
+        lines.append(f"{_prompt_text(redactor.clean(name))} = {shown}")
+    if spec.task:
+        lines.append(_prompt_text(redactor.clean(spec.task), max_length=300))
+    prompt = "\n".join(lines)
+    if len(prompt.splitlines()) != 1 + len(projection["params"]) + bool(spec.task):
+        return None
+    return prompt
 
 
 class MCPHost:
@@ -169,6 +197,10 @@ class MCPHost:
         self.mode = options.confirm
         self.label = options.label
         self.policy = auto.Policy.from_env(store=self.h.ports.revit.store) if self.mode == "auto" else None
+        self.budget = None
+        if self.policy is not None:
+            limit = self.policy.max_steps if options.auto_budget is None else options.auto_budget
+            self.budget = auto.ExecutionBudget(limit)
         self.conversations = {}
         self.server = Server("revit-harness", on_list_tools=self.list_tools, on_call_tool=self.call_tool)
 
@@ -177,7 +209,7 @@ class MCPHost:
         for name, model in INPUTS.items():
             schema = model.model_json_schema()
             description = " ".join(schema.pop("description").split()) + " " + RULE
-            output = {"type": "object", "oneOf": [CONFIG_RESULT, TURN_RESULT]} if model is Status else TURN_RESULT
+            output = STATUS_RESULT if model is Status else TURN_RESULT
             tools.append(types.Tool(name=name, description=description, input_schema=schema,
                                     output_schema=output,
                                     annotations=types.ToolAnnotations(read_only_hint=model is Status,
@@ -197,6 +229,8 @@ class MCPHost:
             session_id = args.session_id
             async with self.h.bound():
                 result = await self.dispatch(ctx, args)
+            if isinstance(args, Status) and self.budget is not None:
+                result["auto"] = {"budget": self.budget.limit, "used": self.budget.used}
         except Exception as exc:
             result = error_result(session_id, exc, self.output)
         result = self.redactor.clean(result)
@@ -243,7 +277,9 @@ class MCPHost:
 
     def confirmation(self, ctx, session, conversation):
         reason = None
-        if self.mode == "auto" and conversation.proposal.turn != session.turns:
+        if self.budget is not None and self.budget.exhausted:
+            reason = "auto_budget"
+        elif self.mode == "auto" and conversation.proposal.turn != session.turns:
             reason = "stale"
         elif self.mode == "auto" and conversation.proposal.refusal:
             reason = conversation.proposal.refusal
@@ -302,9 +338,13 @@ class MCPHost:
             if not step or step.id != step_id:
                 raise ApiError(422, "invalid_step", "The card must identify the current unfinished step.")
         reason = await self.approve(ctx, session, conversation)
+        if not reason and self.budget is not None and not self.budget.reserve():
+            reason = "auto_budget"
         if reason:
             result = self.snapshot(ctx, session, conversation)
-            decision = {**result["card"]["confirm"], "allowed": False, "reason": reason}
+            decision = {"allowed": False, "reason": reason}
+            if reason != "prompt_unsafe":
+                decision = {**result["card"]["confirm"], **decision}
             result["card"]["confirm"] = decision
             return {**result, "state": "card", "confirm": decision,
                     "text": f"Confirmation refused ({reason}). The owner can run the same request in "
@@ -315,7 +355,10 @@ class MCPHost:
         who = {"ask": "designer:mcp", "auto": "designer:mcp-auto", "client": "designer:mcp-client"}[self.mode]
         options = dict(confirmed_by=who, step_id=step_id, profile=proposal.profile,
                        language=proposal.language, run_label=self.label)
-        stream = auto.confirm(self.h, session, **options) if self.mode == "auto" else self.h.confirm(session, **options)
+        if self.budget is not None:
+            stream = auto.confirm(self.h, session, reserved_budget=self.budget, **options)
+        else:
+            stream = self.h.confirm(session, **options)
         return await self.turn(ctx, session, conversation, stream)
 
     async def approve(self, ctx, session, conversation):
@@ -328,8 +371,11 @@ class MCPHost:
                     yield event
             return await auto.decide(self.h, session, proposals(), conversation.proposal.user_message, self.policy)
         if self.mode == "ask":
-            spec = conversation.proposal.card["spec"]
-            prompt = approval_prompt(spec, self.redactor)
+            spec = TaskSpec.model_validate(conversation.proposal.card["spec"])
+            pack = self.h.ports.revit.pack_for(spec)
+            prompt = approval_prompt(spec, pack, self.redactor) if pack is not None else None
+            if prompt is None:
+                return "prompt_unsafe"
             schema = {"type": "object", "properties": {"yes": {"type": "boolean", "title": "Execute this change?"}},
                       "required": ["yes"]}
             try:

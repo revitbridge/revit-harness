@@ -81,6 +81,8 @@ def _driving_options(commands):
     mcp = commands.add_parser("mcp", help="serve the harness as MCP tools over stdio")
     mcp.add_argument("--confirm", choices=("ask", "auto", "client", "never"), default="ask",
                      help="ask the designer (default), apply unattended checks, trust a client prompt, or refuse")
+    mcp.add_argument("--auto-budget", type=int, metavar="N",
+                     help="unattended executions per server process (auto mode only, default: AUTO_RUN_MAX_STEPS)")
     mcp.set_defaults(json=False, debug=False)
     for cmd in (run, chat):
         cmd.add_argument("--json", action="store_true", help="write UTF-8 JSON lines")
@@ -190,6 +192,11 @@ def main(argv: list[str] | None = None, *, reader=None) -> int:
         parser.error("subcommand not available in this version")
     try:
         args = parser.parse_args(argv)
+        if args.command == "mcp" and args.auto_budget is not None:
+            if args.confirm != "auto":
+                raise _UsageError("--auto-budget requires --confirm auto.")
+            if args.auto_budget < 0:
+                raise _UsageError("--auto-budget must be a nonnegative integer.")
     except _UsageError as exc:
         print(exc, file=sys.stderr)
         if "--json" in argv and argv[0] != "mcp":

@@ -261,24 +261,47 @@ def proposal_message(session, original):
     return original if session.designer_message else None
 
 
-async def confirm(harness, session, **options):
+@dataclass
+class ExecutionBudget:
+    limit: int
+    used: int = 0
+
+    @property
+    def exhausted(self):
+        return self.used >= self.limit
+
+    def reserve(self):
+        if self.exhausted:
+            return False
+        self.used += 1
+        return True
+
+
+async def confirm(harness, session, *, reserved_budget: ExecutionBudget | None = None, **options):
     """Reserve a step before execution so the report's next proposal sees the updated count."""
     session.auto_count += 1
-    executed = False
+    keep_reservation = False
     pause_for_report = False
     try:
         async with aclosing(harness.confirm(session, **options)) as stream:
             async for event in stream:
                 if event.name == "execution":
-                    executed = True
+                    keep_reservation = True
                     if event.data.get("success") is not True and not session.auto_pause_reason:
                         # A failed plan step stays paused across turns. A standalone run pauses its report.
                         pause_for_report = not (session.plan and session.plan.current)
                         session.auto_pause_reason = "previous_failure"
                 yield event
+    except BaseException as exc:
+        # On interruption or an unexpected error the write may already have reached Revit.
+        if not isinstance(exc, ApiError):
+            keep_reservation = True
+        raise
     finally:
-        if not executed:
+        if not keep_reservation:
             session.auto_count -= 1
+            if reserved_budget is not None:
+                reserved_budget.used -= 1
         if pause_for_report and session.auto_pause_reason == "previous_failure":
             session.auto_pause_reason = None
 

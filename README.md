@@ -194,9 +194,8 @@ Set the named variables in the environment that launches the client.
 }
 ```
 
-For Codex, register the stdio server with the CLI. API keys are passed as
-environment variables set in the shell that starts Codex. For the default
-model, set `LLM_BASE_URL`, `LLM_MODEL` and `LLM_API_KEY`. To route roles
+For Codex, register the stdio server with the CLI. For the default model,
+set `LLM_BASE_URL`, `LLM_MODEL` and `LLM_API_KEY`. To route roles
 separately, append `--models` and the absolute path to your model file to
 the command below and set the variables named by its `api_key_env` entries.
 
@@ -204,15 +203,34 @@ the command below and set the variables named by its `api_key_env` entries.
 codex mcp add revit-harness -- revit-harness mcp --confirm ask
 ```
 
+Codex may start MCP servers with a reduced environment. After registering,
+call `harness_status`. If it reports a key as missing, list the variable
+**names** for the server in Codex's own configuration. Never put a key value
+in a configuration file. See [Codex's documentation on forwarding environment
+variables to a stdio server](https://developers.openai.com/codex/mcp/#stdio-servers).
+
 Only the designer approves a write; do not call harness_confirm unless the designer asked for the change to be made.
 The owner sets the mode when registering the server.
 
 | `--confirm` | What happens when the client calls `harness_confirm` |
 | --- | --- |
 | `ask` (default) | The client shows the designer the task, tool and parameters. Accepting with **yes** executes as `designer:mcp`. A decline, cancellation or unavailable prompt leaves the card pending. |
-| `auto` | The harness applies the `run --yes` checks and records `designer:mcp-auto` on execution. After `AUTO_RUN_MAX_STEPS` executions (default 8), it refuses with `step_limit` until the next designer message. Only the proposing turn authorizes the card. A later turn makes a retained card `stale`. |
+| `auto` | The harness applies the `run --yes` checks and records `designer:mcp-auto` on execution. Only the proposing turn authorizes the card. A later turn makes a retained card `stale`. |
 | `client` | The owner configures the client to prompt the designer before **every** confirm call. The server trusts that permission prompt and records `designer:mcp-client`. |
 | `never` | The server displays cards and refuses every execution request. |
+
+In `auto` mode the step limit and failure pause follow the web host's per-request
+rule. The server refuses with `step_limit` after `AUTO_RUN_MAX_STEPS` executions
+(default 8). A designer message resets the step count. A failed execution
+pauses unattended follow-up work on that request.
+
+Over MCP the calling agent sends the requests, so `--auto-budget N` sets the
+binding limit. It defaults to `AUTO_RUN_MAX_STEPS` and counts unattended
+executions across all sessions in the server process. A cancellation during a
+confirmed write keeps its reservation. Once the budget is exhausted,
+`harness_confirm` refuses with `auto_budget`. Messages, answers and new sessions
+share the same budget. Only restarting the server refills it. `harness_status`
+reports the budget and the number used.
 
 An example exchange with a model containing levels L1 and L2:
 
