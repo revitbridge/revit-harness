@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+dist/
+.pytest_cache/
+.source/
+.env
+.env.*
+!.env.example
+*.token
+.secrets/
