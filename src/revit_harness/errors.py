@@ -11,3 +11,8 @@ class ApiError(Exception):
         if message is not None:
             self.payload["message"] = message
         self.payload.update(extra)
+
+
+def revit_unreachable(exc: BaseException | None = None, **extra) -> ApiError:
+    message = (str(exc) or type(exc).__name__) if exc is not None else "Revit add-in not reachable"
+    return ApiError(503, "revit_unreachable", message, **extra)

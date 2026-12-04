@@ -40,3 +40,20 @@ built-ins. `single` uses one loop. `roles` enables planner and supervisor.
 `roles_analyst` also enables analyst. A profile can enable additional roles,
 select entries for escalation, and set call and time budgets. Use
 `--harness FILE` or `--models FILE` to inspect a different configuration.
+
+## Local tool handlers
+
+Python callers can invoke a model-facing tool directly. For example, this
+lists the local capability packs using the installed `revit_bridge` package.
+Reuse the same `LocalRevit` across sessions that drive the same add-in.
+
+```python
+from revit_harness import ports, tools
+from revit_harness.local import LocalRevit
+from revit_harness.session import Session
+
+async def list_local_tools(revit: LocalRevit):
+    with ports.use(ports.Ports(revit=revit)):
+        outcome = await tools.call_tool("list_tools", {}, Session("example"))
+    return outcome.result
+```

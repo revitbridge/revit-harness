@@ -86,6 +86,7 @@ class ModelTarget:
     timeout_s: int | None = None
     entry_max_tokens: bool = False                 # max_tokens is the entry's own
     vision: bool = False
+    title: str | None = None
 
     @property
     def base_url(self) -> str:
@@ -106,6 +107,7 @@ class ModelTarget:
         ``timeout_s`` goes as ``timeout``."""
         return {name: value for name, value in (("max_tokens", self.max_tokens),
                                                 ("temperature", self.temperature),
+                                                ("title", self.title),
                                                 ("api", self.api),
                                                 ("max_tokens_param", self.max_tokens_param),
                                                 ("reasoning_effort", self.reasoning_effort),

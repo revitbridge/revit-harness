@@ -10,7 +10,15 @@ from uuid import uuid4
 class WorkflowRun(Protocol):
     """TODO(R2): bind the workflow runner here when execution is available."""
 
-    name: str
+    definition: dict
+
+    @property
+    def name(self) -> str: ...
+
+
+def catalogue() -> list[dict]:
+    # TODO(workflows): list the saved workflow definitions when their store is available.
+    return []
 
 
 def same_json(left, right):
