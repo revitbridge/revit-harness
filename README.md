@@ -214,10 +214,20 @@ The owner sets the mode when registering the server.
 
 | `--confirm` | What happens when the client calls `harness_confirm` |
 | --- | --- |
-| `ask` (default) | The client shows the designer the task, tool and parameters. Accepting with **yes** executes as `designer:mcp`. A decline, cancellation or unavailable prompt leaves the card pending. |
+| `ask` (default) | The client shows the tool, an indented line for each parameter and a labeled model-written task when present. Accepting with **yes** executes as `designer:mcp`. A decline, cancellation or unavailable prompt leaves the card pending. |
 | `auto` | The harness applies the `run --yes` checks and records `designer:mcp-auto` on execution. Only the proposing turn authorizes the card. A later turn makes a retained card `stale`. |
 | `client` | The owner configures the client to prompt the designer before **every** confirm call. The server trusts that permission prompt and records `designer:mcp-client`. |
 | `never` | The server displays cards and refuses every execution request. |
+
+An `ask` prompt for a level shows the pack's default for the omitted floor plan option.
+
+```text
+Tool: create_level
+  name = Level 3
+  elevation = 6000 mm
+  create_plan_view = false (default, not set by the request)
+Task (written by the model): Create Level 3 at 6000 mm.
+```
 
 In `auto` mode the step limit and failure pause follow the web host's per-request
 rule. The server refuses with `step_limit` after `AUTO_RUN_MAX_STEPS` executions
@@ -226,8 +236,9 @@ pauses unattended follow-up work on that request.
 
 Over MCP the calling agent sends the requests, so `--auto-budget N` sets the
 binding limit. It defaults to `AUTO_RUN_MAX_STEPS` and counts unattended
-executions across all sessions in the server process. A cancellation during a
-confirmed write keeps its reservation. Once the budget is exhausted,
+executions across all sessions in the server process. Once confirmation starts,
+MCP keeps the reservation on any cancellation or unexpected harness error, including
+errors the web host refunds during its selection check. Once the budget is exhausted,
 `harness_confirm` refuses with `auto_budget`. Messages, answers and new sessions
 share the same budget. Only restarting the server refills it. `harness_status`
 reports the budget and the number used.

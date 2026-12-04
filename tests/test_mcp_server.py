@@ -445,24 +445,42 @@ async def test_auto_budget_released_without_execution_event(server, model, revit
     no_write(host, revit)
 
 
-async def test_auto_cancel_during_confirmed_write_keeps_step_and_budget(server, model, revit, monkeypatch):
+async def test_auto_unexpected_confirm_error_keeps_step_and_budget(server, model, revit, monkeypatch):
+    host = server("auto", auto_budget=1)
+    model.script("planner", proposal(), text_turn("Ready."))
+
+    async def broken_recheck(spec, session):
+        raise RuntimeError("unexpected failure during confirmation")
+
+    async with connect(host) as client:
+        sid = (await call(client, "request", message=BRIEF))["session_id"]
+        monkeypatch.setattr(host.h.ports.revit, "recheck_picks", broken_recheck)
+        assert (await call(client, "confirm", session_id=sid))["code"] == "harness_error"
+        assert host.h.find_session(sid).auto_count == 1
+        assert (await call(client, "status"))["auto"] == {"budget": 1, "used": 1}
+    no_write(host, revit)
+
+
+@pytest.mark.parametrize("after_write", [False, True], ids=["before-write", "after-write"])
+async def test_auto_cancel_during_confirmation_keeps_step_and_budget(server, model, revit, monkeypatch, after_write):
     host = server("auto", auto_budget=1)
     model.script("planner", proposal(), text_turn("First."), proposal(), text_turn("Second."))
     received, stopped = asyncio.Event(), asyncio.Event()
     bridge = await host.h.ports.revit.client()
     send = bridge.send_code
 
-    async def hold_write_reply(code, *args, **kwargs):
-        response = await send(code, *args, **kwargs)
+    async def hold_write(code, *args, **kwargs):
         if "Wall.Create(document" in code:
+            if after_write:
+                await send(code, *args, **kwargs)
             received.set()
             try:
                 await asyncio.Event().wait()
             finally:
                 stopped.set()
-        return response
+        return await send(code, *args, **kwargs)
 
-    monkeypatch.setattr(bridge, "send_code", hold_write_reply)
+    monkeypatch.setattr(bridge, "send_code", hold_write)
     async with connect(host) as client:
         first = (await call(client, "request", message=BRIEF))["session_id"]
         second = (await call(client, "request", message=BRIEF))["session_id"]
@@ -478,7 +496,7 @@ async def test_auto_cancel_during_confirmed_write_keeps_step_and_budget(server, 
         assert host.h.find_session(first).auto_count == 1
         assert (await call(client, "status"))["auto"] == {"budget": 1, "used": 1}
         assert (await call(client, "confirm", session_id=second))["confirm"]["reason"] == "auto_budget"
-    assert len(writes(revit)) == 1
+    assert len(writes(revit)) == int(after_write)
 
 
 @pytest.mark.parametrize("mode", ["ask", "client", "never"])
@@ -541,11 +559,58 @@ async def test_ask_prompt_matches_executed_parameters(server, model, two_keys, r
         assert (await call(client, "confirm", session_id=sid))["execution"]["success"]
     row, = Ledger().recent()
     assert len(row["params"]) == 6
-    expected = [row["tool"]]
+    expected = ["Tool: " + row["tool"]]
     for name in dict.fromkeys(p["name"] for p in spec["parameters"]):
-        expected.append(f"{name} = {row['params'][name]}" + ("" if name == "level_name" else " mm"))
-    expected.append(spec["task"].replace(cases.FAKE_KEY, "[redacted]")[:300])
+        expected.append(f"  {name} = {row['params'][name]}" + ("" if name == "level_name" else " mm"))
+    for binding in ("type_name = ", "top_level_name = ", "top_offset = 0 mm", "base_offset = 0 mm",
+                    "structural = false", "location_line = WallCenterline"):
+        expected.append(f"  {binding} (default, not set by the request)")
+    expected.append("Task (written by the model): " + spec["task"].replace(cases.FAKE_KEY, "[redacted]")[:300])
     assert prompts == ["\n".join(expected)]
+
+
+async def test_ask_task_cannot_impersonate_omitted_parameter(server, model, revit):
+    spec = spec_for("create_level", name="Level 3", elevation=6000)
+    spec["task"] = "create_plan_view = true"
+    model.script("planner", proposal(spec), text_turn("Ready."))
+    model.script("supervisor", json_turn(cases.DONE))
+
+    async def accept(ctx, params):
+        assert params.message.splitlines() == [
+            "Tool: create_level",
+            "  name = Level 3",
+            "  elevation = 6000 mm",
+            "  create_plan_view = false (default, not set by the request)",
+            "Task (written by the model): create_plan_view = true",
+        ]
+        return types.ElicitResult(action="accept", content={"yes": True})
+
+    async with connect(server(), accept) as client:
+        card = await call(client, "request", message="Create Level 3 at 6000 mm.")
+        assert card["state"] == "card"
+        assert (await call(client, "confirm", session_id=card["session_id"]))["execution"]["success"]
+    row, = Ledger().recent()
+    assert row["params"] == {"name": "Level 3", "elevation": 6000}
+    code, = [r["params"]["code"] for r in revit.requests if "Level.Create(document" in r.get("params", {}).get("code", "")]
+    assert 'bool.parse("false")' in code.lower()
+
+
+@pytest.mark.parametrize("task", ["", "Do it"])
+def test_approval_prompt_zero_parameters(task):
+    spec = TaskSpec.model_validate({**spec_for("tool"), "task": task})
+    prompt = mcp_server.approval_prompt(spec, SimpleNamespace(parameters=[]), Redactor())
+    assert prompt == ("Tool: tool\nTask (written by the model): Do it" if task else "Tool: tool")
+
+
+def test_approval_prompt_omitted_parameters_with_and_without_defaults():
+    spec = TaskSpec.model_validate(spec_for("tool"))
+    pack = SimpleNamespace(parameters=[{"name": "thickness", "unit": "mm", "default": 0},
+                                       {"name": "material", "default": None}, {"name": "finish"}])
+    assert mcp_server.approval_prompt(spec, pack, Redactor()).splitlines()[1:-1] == [
+        "  thickness = 0 mm (default, not set by the request)",
+        "  material = null (default, not set by the request)",
+        "  finish = (not set; the tool decides)",
+    ]
 
 
 @pytest.mark.parametrize("task", ["", "Make\none wall" + "!" * 300])
@@ -557,12 +622,35 @@ def test_approval_prompt_structure_for_30_parameters(task):
     pack = SimpleNamespace(parameters=[{"name": "level_name"}, {"name": "items"}, {"name": "length", "unit": "m\nm"}])
     lines = mcp_server.approval_prompt(spec, pack, Redactor()).splitlines()
     assert len(lines) == 1 + 30 + bool(task)
-    assert lines[:5] == [r"tool\rname", r"level_name = L1\nL2\u2028L3\u0085L4\u202eL5",
-                         r"note\nend_x = 1 = " + "a" * 200 + " ... (201 characters) (not declared by the tool)",
-                         r'items = {"name": "x\u2029y\u2066z"}', r"length = 5 m\nm"]
-    assert lines[5:31] == [f"p{i} = {i} (not declared by the tool)" for i in range(26)]
+    assert lines[:5] == ["Tool: tool\\rname", r"  level_name = L1\nL2\u2028L3\u0085L4\u202eL5",
+                         r"  note\nend_x = 1 = " + "a" * 200 + " ... (201 characters, sha256 a92efd82) (not declared by the tool)",
+                         r'  items = {"name": "x\u2029y\u2066z"}', r"  length = 5 m\nm"]
+    assert lines[5:31] == [f"  p{i} = {i} (not declared by the tool)" for i in range(26)]
     if task:
-        assert lines[-1] == task.replace("\n", r"\n")[:300]
+        assert lines[-1] == "Task (written by the model): " + task.replace("\n", r"\n")[:300]
+
+
+@pytest.mark.parametrize("value,shown", [("\n", r"\n"), ("\u2028", r"\u2028"), ("\t", r"\t"),
+                                         ("\u00a0", r"\u00a0"), ("\u2003", r"\u2003"), ("\u3000", r"\u3000"),
+                                         ("  ", r"\s{2}"), ("     ", r"\s{5}")])
+def test_approval_prompt_distinguishes_whitespace_from_literal_escapes(value, shown):
+    pack = SimpleNamespace(parameters=[{"name": "name"}])
+    for separator, expected in [(value, shown), (shown, "\\" + shown), (" ", " ")]:
+        spec = TaskSpec.model_validate(spec_for("create_level", name="Level" + separator + "3"))
+        line = mcp_server.approval_prompt(spec, pack, Redactor()).splitlines()[1]
+        assert line == f"  name = Level{expected}3"
+
+
+def test_approval_prompt_caps_names_and_values_with_full_digest():
+    prefix = "a" * 200
+    first, second = prefix + "\u00e9", prefix + "\u00e8"
+    spec = TaskSpec.model_validate(spec_for("tool", **{first: second, second: first, prefix: prefix}))
+    pack = SimpleNamespace(parameters=[{"name": p.name} for p in spec.parameters])
+    lines = mcp_server.approval_prompt(spec, pack, Redactor()).splitlines()
+    first_shown = prefix + " ... (201 characters, sha256 d474f9a4)"
+    second_shown = prefix + " ... (201 characters, sha256 42a43a32)"
+    assert lines[1:-1] == [f"  {first_shown} = {second_shown}", f"  {second_shown} = {first_shown}",
+                           f"  {prefix} = {prefix}"]
 
 
 def test_prompt_text_escapes_line_breaks_and_other_controls():
@@ -571,6 +659,37 @@ def test_prompt_text_escapes_line_breaks_and_other_controls():
         r"\r\n\u000b\f\u001c\u001d\u001e\u0085\u2028\u2029\u0000\t\u007f\u200b"
         r"\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
     assert mcp_server._prompt_text("a" * 299 + "\u2028", max_length=300) == "a" * 299
+
+
+@pytest.mark.parametrize("count", [60, 61])
+async def test_ask_parameter_line_limit_includes_omitted_defaults(server, model, revit, count):
+    host = server()
+    pack = host.h.ports.revit.store.load("create_wall")
+    spec = draft()
+    extra = {f"p{i}": i for i in range(count - len(pack.parameters))}
+    spec["parameters"].extend(spec_for("create_wall", **extra)["parameters"])
+    model.script("planner", proposal(spec), text_turn("Ready."))
+    prompts = []
+
+    async def decline(ctx, params):
+        prompts.append(params.message)
+        return types.ElicitResult(action="decline")
+
+    async with connect(host, decline) as client:
+        card = await call(client, "request", message=BRIEF)
+        sid = card["session_id"]
+        assert card["card"]["confirm"]["allowed"]
+        result = await call(client, "confirm", session_id=sid)
+        if count == 60:
+            prompt, = prompts
+            assert sum(line.startswith("  ") for line in prompt.splitlines()) == 60
+            assert result["confirm"]["reason"] == "declined"
+        else:
+            assert not prompts
+            assert result["confirm"] == result["card"]["confirm"] == {"allowed": False, "reason": "prompt_unsafe"}
+        assert result["state"] == "card" and "execution" not in result
+        assert (await call(client, "status", session_id=sid))["card"]["spec"] == card["card"]["spec"]
+        no_write(host, revit)
 
 
 async def test_unsafe_prompt_line_count_refuses_before_elicitation(server, model, revit, monkeypatch):

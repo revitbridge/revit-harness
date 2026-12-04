@@ -1,5 +1,7 @@
 """Stdio MCP adapter. Each tools/call handler drives its turn on the requesting task."""
+import hashlib
 import json
+import re
 import unicodedata
 import warnings
 from dataclasses import dataclass, field
@@ -155,8 +157,13 @@ def error_result(session_id, exc, output):
 
 def _prompt_text(text, *, max_length=None):
     parts = []
-    for ch in text:
-        if unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp"):
+    for match in re.finditer(r" {2,}|.", text, re.DOTALL):
+        ch = match.group()
+        if ch == "\\":
+            ch = r"\\"
+        elif len(ch) > 1:
+            ch = rf"\s{{{len(ch)}}}"
+        elif ch != " " and (ch.isspace() or unicodedata.category(ch) in ("Cc", "Cf")):
             ch = json.dumps(ch)[1:-1]
         if max_length is not None:
             max_length -= len(ch)
@@ -166,26 +173,52 @@ def _prompt_text(text, *, max_length=None):
     return "".join(parts)
 
 
+def _prompt_field(value, redactor):
+    text = redactor.clean(value)
+    if not isinstance(text, str):
+        text = json.dumps(text, ensure_ascii=False)
+    shown = _prompt_text(text[:200])
+    if len(text) > 200:
+        full = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+        digest = hashlib.sha256(full.encode("utf-8", errors="surrogatepass")).hexdigest()[:8]
+        shown += f" ... ({len(full)} characters, sha256 {digest})"
+    return shown
+
+
 def approval_prompt(spec, pack, redactor):
     projection = spec.execution_projection()
-    units = {p["name"]: p.get("unit") for p in pack.parameters}
-    lines = [_prompt_text(redactor.clean(projection["tool"]))]
-    for name, value in projection["params"].items():
-        value = redactor.clean(value)
-        if not isinstance(value, str):
-            value = json.dumps(value, ensure_ascii=False)
-        shown = _prompt_text(value[:200])
-        if len(value) > 200:
-            shown += f" ... ({len(value)} characters)"
-        if name not in units:
-            shown += " (not declared by the tool)"
-        elif units[name]:
-            shown += " " + _prompt_text(redactor.clean(units[name]))
-        lines.append(f"{_prompt_text(redactor.clean(name))} = {shown}")
+    params = projection["params"]
+    declared = {p["name"]: p for p in pack.parameters}
+    names = dict.fromkeys((*params, *declared))
+    if len(names) > 60:
+        return None
+
+    tool_label = "Tool: "
+    task_label = "Task (written by the model): "
+    lines = [tool_label + _prompt_field(projection["tool"], redactor)]
+    for name in names:
+        parameter = declared.get(name, {})
+        if name not in params and "default" not in parameter:
+            shown = "(not set; the tool decides)"
+        else:
+            value = params[name] if name in params else parameter["default"]
+            shown = _prompt_field(value, redactor)
+            if unit := parameter.get("unit"):
+                shown += " " + _prompt_text(redactor.clean(unit))
+            if name not in declared:
+                shown += " (not declared by the tool)"
+            elif name not in params:
+                shown += " (default, not set by the request)"
+        lines.append(f"  {_prompt_field(name, redactor)} = {shown}")
     if spec.task:
-        lines.append(_prompt_text(redactor.clean(spec.task), max_length=300))
+        lines.append(task_label + _prompt_text(redactor.clean(spec.task), max_length=300))
     prompt = "\n".join(lines)
-    if len(prompt.splitlines()) != 1 + len(projection["params"]) + bool(spec.task):
+    rendered = prompt.splitlines()
+    end_params = 1 + len(names)
+    if (len(rendered) != end_params + bool(spec.task)
+            or not rendered[0].startswith(tool_label)
+            or any(not line.startswith("  ") for line in rendered[1:end_params])
+            or (spec.task and not rendered[-1].startswith(task_label))):
         return None
     return prompt
 
