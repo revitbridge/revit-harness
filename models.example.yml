@@ -1,0 +1,104 @@
+# Copy to ./models.yml or pass --models FILE. Without a file, every role uses
+# LLM_BASE_URL, LLM_MODEL and LLM_API_KEY from the environment.
+# api_key_env names an environment variable. Its value is read on each call.
+# Use HTTPS for base_url and LLM_BASE_URL unless the host is loopback or you
+# explicitly allow HTTP with LLM_ALLOW_HTTP=1 or the check command's --allow-http flag.
+# Omit credentials, queries and fragments from the URL.
+#
+# Optional entry fields:
+#   max_tokens         output limit including reasoning (default 16384)
+#   temperature        0 to 2 (chat default 0.3, responses sends it only if set)
+#   api                chat (default) or responses
+#   max_tokens_param   max_tokens (default) or max_completion_tokens, chat only
+#   reasoning_effort   low, medium, high or xhigh
+#   timeout_s          read timeout in seconds, 10 to 900 (default 300)
+#   vision             whether the model can take images (default false)
+#
+# Map at least planner. The analyst and supervisor default to the planner entry.
+# Reviewer, looker and optimizer inherit planner. Scout inherits analyst.
+
+models:
+  main:
+    base_url: https://api.example.com/v1
+    model: some-model
+    api_key_env: LLM_API_KEY
+  small:
+    base_url: https://api.example.com/v1
+    model: some-small-model
+    api_key_env: LLM_API_KEY
+    max_tokens: 1024
+  strong:
+    base_url: https://api.example.com/v1
+    model: some-strong-model
+    api_key_env: LLM_API_KEY
+
+roles:
+  analyst: small
+  planner: main
+  supervisor: small
+
+# One model for everything:
+#
+# models:
+#   main: { base_url: https://api.example.com/v1, model: some-model, api_key_env: LLM_API_KEY }
+# roles:
+#   planner: main
+#
+# Two providers, each key in its own variable:
+#
+# models:
+#   strong: { base_url: https://api.example.com/v1, model: some-model, api_key_env: EXAMPLE_API_KEY }
+#   cheap:  { base_url: https://api.example.net/v1, model: some-small-model, api_key_env: OTHER_API_KEY }
+# roles:
+#   analyst: cheap
+#   planner: strong
+#   supervisor: cheap
+#
+# OpenAI on the Responses API for the planner (the model's name as OpenAI lists it):
+#
+# models:
+#   openai:
+#     base_url: https://api.openai.com/v1
+#     model: your-openai-model
+#     api_key_env: OPENAI_API_KEY
+#     api: responses
+#     reasoning_effort: low
+#     max_tokens: 16384
+#   other: { base_url: https://api.example.com/v1, model: some-model, api_key_env: EXAMPLE_API_KEY }
+# roles:
+#   planner: openai
+#   analyst: other
+#   supervisor: other
+#
+# (An OpenAI model on the chat api that refuses max_tokens: max_tokens_param: max_completion_tokens.
+# The chat api sends temperature 0.3 unless the entry sets its own; if the provider rejects the
+# temperature for that model, set temperature: 1.)
+#
+# Gemini through its OpenAI-compatible endpoint (the thought signature Gemini returns with
+# a tool call goes back with it by itself; Gemini's thinking counts toward max_tokens, so it
+# needs a large output limit and time):
+#
+# models:
+#   gemini:
+#     base_url: https://generativelanguage.googleapis.com/v1beta/openai
+#     model: your-gemini-model
+#     api_key_env: GEMINI_API_KEY
+#     max_tokens: 16384
+#     timeout_s: 600
+# roles:
+#   planner: gemini
+
+#
+# xAI Grok (use the model ID available to your account):
+#
+# models:
+#   grok: { base_url: https://api.x.ai/v1, model: your-grok-model, api_key_env: XAI_API_KEY }
+# roles:
+#   planner: grok
+#
+# An OpenAI-compatible relay:
+#
+# models:
+#   relay: { base_url: https://relay.example.org/v1, model: your-relay-model, api_key_env: RELAY_API_KEY }
+# roles:
+#   planner: relay
