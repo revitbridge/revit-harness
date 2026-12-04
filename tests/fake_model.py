@@ -287,7 +287,6 @@ def json_turn(value: dict, *, usage: dict | None = None, wrap: str = "{}") -> di
     return text_turn(text, usage=usage)
 
 
-
 def _split(text: str, pieces: int) -> list[str]:
     if not text:
         return [""]

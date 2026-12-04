@@ -35,7 +35,7 @@ def selection_for_card(spec, pack, session):
 
 
 def reserve_direct_run(session):
-    limit = session.direct_run_limit if session.direct_run_limit is not None else ports.current().revit.direct_run_limit
+    limit = session.direct_run_limit if session.direct_run_limit is not None else ports.TurnOptions.direct_run_limit
     if session.direct_reads >= limit:
         return {"error": "read_limit", "message": "Direct run limit reached for this message. Use the results already returned."}
     session.direct_reads += 1

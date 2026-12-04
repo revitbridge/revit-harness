@@ -219,7 +219,8 @@ def test_recheck_reports_each_bound_pick(local, runner, session):
 def test_direct_read_evidence_and_limit(call, revit, local, session, monkeypatch, caplog):
     key = "fake-r2a-model-key"
     monkeypatch.setenv("LLM_API_KEY", key)
-    local.direct_run_limit = 1
+    limit = ports.TurnOptions.direct_run_limit
+    session.direct_reads = limit - 1
     original = revit.handler
 
     def handler(req):
@@ -241,7 +242,7 @@ def test_direct_read_evidence_and_limit(call, revit, local, session, monkeypatch
     before = len(revit.requests)
     assert call("propose_spec", args).result["error"] == "read_limit"
     assert call("open_view", {"name": "Plan"}).result["error"] == "read_limit"
-    assert len(revit.requests) == before and session.direct_reads == 1
+    assert len(revit.requests) == before and session.direct_reads == limit
 
 
 # from tests/test_direct_reads.py::test_a_user_override_never_gets_direct_execution

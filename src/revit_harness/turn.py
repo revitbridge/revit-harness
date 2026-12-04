@@ -733,7 +733,13 @@ class Turn:
                 if outcome.questions_event is not None:
                     questions = outcome.questions_event
                     stop_reply = outcome.stop_reply
-                # TODO(workflows): dispatch the saved workflow after its tool call.
+                if call.name == "use_workflow" and (offered is None or call.name in offered):
+                    close_remaining(calls[index:])
+                    if not questions:
+                        # TODO(workflows): emit the next card here when a saved workflow is pending.
+                        yield Event("token", outcome.result.get("message") or str(outcome.result))
+                        return
+                    break
             if questions is not None:
                 self.session.pending_form = questions
                 self.session.form_routing = self.routing

@@ -41,6 +41,8 @@ def test_matches_host(mode, kind, local, runner, looker_model, monkeypatch, capl
     if kind == "questions":
         form, = [e.data for e in turns[0] if e.name == "questions"]
         turns.append(runner.run(h.collect(h.message, s, "1. Base level? L1", answers=cases.answer(form))))
+    if kind == "use_workflow":
+        turns.append(runner.run(h.collect(h.message, s, cases.WORKFLOW_FOLLOWUP)))
     expected = GOLD["recordings"][f"{mode}/{kind}"]
     assert not looker_model.left()
     assert [cases.canonical(body).encode("utf-8") for body in looker_model.requests] == [

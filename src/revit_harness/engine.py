@@ -298,7 +298,11 @@ async def _drive(profile, options, session, message, *, answers=None, language=N
     verified = None
     if answers is not None:
         if not (pending or {}).get("selection"):
-            verified = DesignerAnswers.model_validate(answers).verified_items(pending)
+            try:
+                answers = DesignerAnswers.model_validate(answers)
+            except ValidationError:
+                raise ApiError(422, "invalid_answers") from None
+            verified = answers.verified_items(pending)
         if verified is None:
             raise ApiError(422, "invalid_answers", "answers must match this session's open form")
     form_routing = session.form_routing if verified else None
@@ -432,6 +436,8 @@ class Harness:
 
     async def message(self, session: Session, text: str, *, answers: DesignerAnswers | dict | None = None,
                       language: str | None = None, run_label: str | None = None) -> AsyncIterator[Event]:
+        if not text.strip():
+            raise ApiError(422, "invalid_args", "message is empty")
         with self._turn(session):
             stream = _drive(self.profile, self.options, session, text, answers=answers, language=language, run_label=run_label)
             async with aclosing(stream):
@@ -439,7 +445,7 @@ class Harness:
                     yield event
 
     async def confirm(self, session: Session, *, confirmed_by: str = "designer",
-                      step_id: str | None = None) -> AsyncIterator[Event]:
+                      step_id: str | None = None, run_label: str | None = None) -> AsyncIterator[Event]:
         with self._turn(session):
             plan = session.plan
             step = plan.current if plan else None
@@ -468,7 +474,8 @@ class Harness:
                 yield Event("execution", execution)
                 yield Event("done", None)
                 return
-            stream = _drive(self.profile, self.options, session, None, language=session.language, execution=execution)
+            stream = _drive(self.profile, self.options, session, None, language=session.language,
+                            run_label=run_label, execution=execution)
             async with aclosing(stream):
                 async for event in stream:
                     yield event

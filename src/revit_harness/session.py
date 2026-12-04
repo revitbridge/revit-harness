@@ -69,7 +69,7 @@ class Session:
     bridge_turn: threading.Lock = field(default_factory=threading.Lock, repr=False)
     proposed_in_request: bool = False
     direct_reads: int = 0
-    direct_run_limit: int | None = None  # Per-turn override for the device default.
+    direct_run_limit: int | None = None  # Bound from TurnOptions while the turn holds the lock.
     language: str | None = None  # Explicit page preference; older clients retain their spec language.
     chinese: bool = False
     read_results: dict[tuple[str, str], object] = field(default_factory=dict)

@@ -77,11 +77,12 @@ def test_planner_retry_escalates_after_a_failed_execution(harness, runner, model
     model.script("planner", wall(), text_turn("Card."), tool_turn(("query", {"kind": "levels"})), text_turn("Revised."))
     model.script("supervisor", json_turn({"verdict": "retry", "report": "Failed.", "fix": "Try L1."}))
     runner.run(h.collect(h.message, s, "Build the wall"))
-    out = runner.run(h.collect(h.confirm, s, confirmed_by="designer:test"))
+    out = runner.run(h.collect(h.confirm, s, confirmed_by="designer:test", run_label="report"))
     assert out[0].name == "execution" and not out[0].data["success"]
     assert [r["model"] for r in model.requests_of("planner")] == ["main-model"] * 2 + ["vision-model"] * 2
     assert [r["model"] for r in data(out, "usage")] == ["main-model", "vision-model", "vision-model"]
     assert h.ports.revit.ledger.recent()[0]["confirmed_by"] == "designer:test"
+    assert [row["run_label"] for row in h.ports.call_log.rows] == [None, None, "report", "report", "report"]
 
 
 # from tests/test_harness_turns.py::test_json_repair_uses_saved_entry_or_warns_and_falls_back
@@ -183,6 +184,28 @@ def test_history_window(harness, runner, model, mode, role):
     assert messages[-1]["content"].startswith("last")
 
 
+@pytest.mark.parametrize("text", ["", " \t\r\n"])
+def test_empty_message_rejected_before_lock(harness, runner, text):
+    h = harness()
+    s = h.session()
+    with s.bridge_turn, pytest.raises(ApiError) as exc:
+        runner.run(h.collect(h.message, s, text))
+    assert exc.value.status == 422 and exc.value.payload == {"error": "invalid_args", "message": "message is empty"}
+
+
+def test_malformed_answers_release_lock_and_preserve_form(harness, runner, model):
+    h = harness()
+    s = h.session()
+    prompt = cases.script(model, "roles", "questions", spec_for)
+    form, = data(runner.run(h.collect(h.message, s, prompt)), "questions")
+    with pytest.raises(ApiError) as exc:
+        runner.run(h.collect(h.message, s, "L1", answers={"ask_id": form["ask_id"]}))
+    assert exc.value.status == 422 and exc.value.payload["error"] == "invalid_answers"
+    assert not s.bridge_turn.locked() and s.pending_form == form
+    events = runner.run(h.collect(h.message, s, "L1", answers=cases.answer(form)))
+    assert events[-1] == Event("done", None) and not model.left()
+
+
 # from tests/test_sketch.py::test_late_refusal_does_not_store_a_picture_and_retry_shows_it_to_the_planner
 def test_busy_message_and_confirm_do_not_wait(harness, runner, model):
     h = harness()
@@ -279,6 +302,13 @@ def test_optional_role_with_an_unconfigured_target_is_skipped(local, runner, mod
         assert data(out, "spec")[0]["reconcile"]["ready"]
     if role == "looker":
         assert data(out, "image_notice") == [{"reason": "vision_unavailable"}]
+
+
+def test_only_turn_options_accept_direct_run_limit():
+    with pytest.raises(TypeError, match="direct_run_limit"):
+        LocalRevit(direct_run_limit=1)
+    with pytest.raises(ValueError, match="direct_run_limit"):
+        TurnOptions(direct_run_limit=-1)
 
 
 # from tests/test_direct_reads.py::test_limit_is_per_designer_message

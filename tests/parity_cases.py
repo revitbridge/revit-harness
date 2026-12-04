@@ -21,9 +21,11 @@ RECIPES = {
     "revise": "test_reviewer.py::test_one_send_back_closes_calls_and_only_releases_the_second_card",
     "scout": "test_scout.py::test_found_facts_and_private_tool_rounds",
     "looker": "test_looker.py::test_described_pictures_and_private_handoff",
+    "use_workflow": "backend/api/chat.py::Turn.loop (unknown workflow and designer follow-up)",
 }
 CASES = [(mode, kind) for mode in BASES for kind in ("read", "card", "confirm", "questions", "plan")]
 CASES += [("checked", "pass"), ("checked", "revise"), ("research", "scout"), ("pictured", "looker")]
+CASES += [("roles", "use_workflow"), ("single", "use_workflow")]
 PROFILES = {"checked": {"base": "roles", "roles": {"reviewer": True}},
             "research": {"base": "roles_analyst", "roles": {"scout": True}},
             "pictured": {"base": "roles_analyst", "roles": {"looker": True}}}
@@ -38,6 +40,7 @@ STEPS = [{"id": "wall", "title": "Build the wall", "tool": "create_wall"},
          {"id": "window", "title": "Place the window", "tool": "create_window_on_wall"}]
 FORM = {"questions": [{"id": "level", "text": "Base level?", "allow_other": True,
                        "options": [{"value": 1, "label": "L1"}, {"value": 2, "label": "L2"}]}]}
+WORKFLOW_FOLLOWUP = "Which workflow did I ask for?"
 ROUTING_TOOL = {"route": "tool", "tool": "create_wall", "facts_needed": ["end point"], "note": "Ask for the end."}
 ROUTING_QUERY = {"route": "query", "facts_needed": [], "note": "Read the levels."}
 SCOUT_ROUTING = {"route": "query", "facts_needed": ["level names", "grid names"], "note": "Check the model."}
@@ -84,6 +87,10 @@ def script(model, mode, kind, spec_for):
     elif kind == "questions":
         message = "Place the wall"
         model.script(role, tool_turn(("ask_designer", FORM), ("list_tools", {})), text_turn("L1 selected"))
+    elif kind == "use_workflow":
+        message = "Run the missing_layout workflow."
+        model.script(role, tool_turn(("use_workflow", {"name": "missing_layout", "inputs": {}}), ("list_tools", {})),
+                     text_turn("You asked for missing_layout."))
     elif kind == "plan":
         message = "Build a wall then place a window at its end. The sill is 900 mm."
         model.script(role, tool_turn(("set_plan", {"steps": STEPS})),

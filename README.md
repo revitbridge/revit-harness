@@ -69,10 +69,13 @@ asyncio.run(main())
 returns the events as a list. Pass `answers`, `language`, or `run_label` as
 keywords. After the designer approves a ready card, call
 `await harness.collect(harness.confirm, session)` to execute it and receive the
-report. Confirmation accepts `confirmed_by` (default `"designer"`) and an
-optional `step_id`. Use `await harness.decline(session)` to dismiss the card.
-A session with a running turn raises `ApiError` with status 409. When stopping
-a stream early, use `contextlib.aclosing` to release the session immediately.
+report. Confirmation accepts `confirmed_by` (default `"designer"`), `step_id`,
+and `run_label`. Use `await harness.decline(session)` to dismiss the card.
+A stop reply also clears the pending card. Before a turn starts, callers can
+receive an `ApiError` for a busy session (409), invalid input (422), or an
+unreachable Revit add-in on confirm (503), while a missing or failing model
+produces an `error` event in the stream. When stopping a stream early, use
+`contextlib.aclosing` to release the session immediately.
 
 ## Local tool handlers
 

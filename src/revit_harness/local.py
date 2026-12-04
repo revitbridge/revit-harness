@@ -23,15 +23,12 @@ class LocalRevit:
     channel = "host_ui"
 
     def __init__(self, *, client: RevitClient | None = None, store: ToolStore | None = None,
-                 gate: Gate | None = None, ledger: Ledger | None = None, direct_run_limit: int = 10):
-        if direct_run_limit < 0:
-            raise ValueError("direct_run_limit must be non-negative")
+                 gate: Gate | None = None, ledger: Ledger | None = None):
         self._client = client
         self.store = store if store is not None else ToolStore()
         self.gate = gate if gate is not None else Gate()
         self.ledger = ledger if ledger is not None else Ledger()
         self.device_selection = DeviceSelection()
-        self.direct_run_limit = direct_run_limit
 
     async def client(self) -> RevitClient:
         try:

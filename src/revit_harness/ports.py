@@ -36,6 +36,10 @@ class TurnOptions:
     llm_max_tokens: int = llm.DEFAULT_MAX_TOKENS
     direct_run_limit: int = 10
 
+    def __post_init__(self):
+        if self.direct_run_limit < 0:
+            raise ValueError("direct_run_limit must be non-negative")
+
 
 def stream(target: ModelTarget, context: list[dict], *, tools: list[dict] | None,
            stats: CallStats, memory: ProviderMemory | None) -> AsyncIterator[str | list[ToolCall]]:
@@ -90,7 +94,6 @@ class RevitPort(Protocol):
     gate: Gate
     ledger: Ledger
     device_selection: DeviceSelection
-    direct_run_limit: int
 
     async def client(self) -> RevitClient: ...
     async def snapshot_now(self, client: RevitClient, categories: list[str] | None = None) -> ProjectSnapshot: ...
