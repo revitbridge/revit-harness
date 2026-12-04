@@ -113,4 +113,3 @@ def seed_session(session, kind):
 
 def answer(form):
     return {"ask_id": form["ask_id"], "items": [{"id": "level", "value": 1, "label": "L1"}]}
-

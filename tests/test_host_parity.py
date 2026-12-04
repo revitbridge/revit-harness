@@ -63,4 +63,3 @@ def test_matches_host(mode, kind, local, runner, looker_model, monkeypatch, capl
         assert card["task"] == "Second wall" and s.spec == card
         review, = [e.data for e in turns[0] if e.name == "review"]
         assert review == {"verdict": "revise", "note": "Check the wall.", "sent_back": True}
-

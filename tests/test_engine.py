@@ -354,4 +354,3 @@ def test_caller_owns_binding_and_concurrent_scopes(local, runner):
             ports.current()
 
     runner.run(check())
-
