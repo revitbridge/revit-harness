@@ -24,15 +24,21 @@ from .tasks import DEVICE_NAMES, REQUIRE, check_label, is_loopback_host, load_ta
 DEFAULT_OUT = Path("bench-results")
 
 
+def task_file(value):
+    bundled = {"default": "tasks.yml", "supervisor": "tasks-supervisor.yml"}
+    return Path(__file__).with_name(bundled[value]) if value in bundled else Path(value)
+
+
 def add_bench(commands, common_options):
     bench = commands.add_parser("bench", help="measure profiles against a fixed task set")
     sub = bench.add_subparsers(dest="bench_command", required=True)
     run = sub.add_parser("run", help="measure tasks with a new session per task")
     common_options(run)
-    run.add_argument("--label", required=True, help="new result file name")
+    run.add_argument("--label", help="new result file name (required for measurement)")
     run.add_argument("--profile", dest="profiles", action="extend", nargs="+", metavar="NAME",
                      help="profiles to compare, in order (repeatable)")
-    run.add_argument("--tasks", type=Path, default=Path(__file__).with_name("tasks.yml"))
+    run.add_argument("--tasks", type=task_file, default="default", help="default, supervisor or a YAML path")
+    run.add_argument("--list-tasks", action="store_true", help="show selected task ids, kinds and skip reasons")
     run.add_argument("--repeat", type=int, default=1, metavar="N")
     run.add_argument("--only", action="extend", nargs="+", metavar="ID")
     run.add_argument("--execution-fixture", type=Path, metavar="FILE", help="synthetic JSON execution result")
@@ -71,10 +77,23 @@ def validate(args):
         raise ValueError("Choose an --out directory outside the installed package")
     if not args.allow_remote and not is_loopback_host(args.host or RevitSettings.from_env().host):
         raise ValueError("A non-loopback Revit host requires --allow-remote")
-    skip = tuple(name.strip() for value in args.skip_requires or [] for name in value.split(","))
+
+
+def skip_requirements(values):
+    skip = tuple(name.strip() for value in values or [] for name in value.split(","))
     if any(not REQUIRE.fullmatch(name) for name in skip):
         raise ValueError("--skip-requires names use a-z, 0-9 and -")
     return skip
+
+
+def selected_tasks(args):
+    raw = args.tasks.read_bytes()
+    tasks = load_tasks(raw)
+    if args.only:
+        if set(args.only) - {t["id"] for t in tasks}:
+            raise ValueError("--only contains an unknown task ID")
+        tasks = [t for t in tasks if t["id"] in args.only]
+    return raw, tasks
 
 
 @contextmanager
@@ -124,6 +143,20 @@ async def command_run(args, output):
     from revit_harness import auto, cli
     from .runner import DEFAULT_EXECUTION, RunOptions, run_profile, skip_reason
 
+    skip = skip_requirements(args.skip_requires)
+    if args.list_tasks:
+        _, tasks = selected_tasks(args)
+        for task in tasks:
+            reason = skip_reason(task, skip, args.include_placeholder_ids)
+            if args.json:
+                line("task", **output.redactor.clean({"id": task["id"], "kind": task["kind"], "skipped": reason}))
+            else:
+                print(output.redactor.clean(f"{task['id']}  {task['kind']}" + (f"  SKIPPED {reason}" if reason else "")))
+        if args.json:
+            line("final", exit_code=0)
+        return 0
+    if args.label is None:
+        raise ValueError("--label is required for measurement")
     if args.execute and not args.i_understand_this_changes_the_model:
         raise ValueError("--execute requires --i-understand-this-changes-the-model")
     if args.execute and args.execution_fixture:
@@ -131,7 +164,7 @@ async def command_run(args, output):
     redactor = output.redactor
     # Build before diagnosing task data: configured model keys also redact parser errors.
     h, _, trace = cli.build(cli.BuildOptions.from_cli(args), redactor=redactor)
-    skip = validate(args)
+    validate(args)
     names = args.profiles or [h.profile.name]
     try:
         profiles = [h.registry.profile(name).name for name in names]
@@ -142,12 +175,7 @@ async def command_run(args, output):
     prefixes = [f"{args.label}-{p}" if len(profiles) > 1 else args.label for p in profiles]
     for prefix in prefixes:
         check_label(prefix, args.repeat)
-    raw = args.tasks.read_bytes()
-    tasks = load_tasks(raw)
-    if args.only:
-        if set(args.only) - {t["id"] for t in tasks}:
-            raise ValueError("--only contains an unknown task ID")
-        tasks = [t for t in tasks if t["id"] in args.only]
+    raw, tasks = selected_tasks(args)
     fixture = DEFAULT_EXECUTION
     if args.execution_fixture:
         fixture = json.loads(args.execution_fixture.read_text(encoding="utf-8"))
@@ -171,7 +199,8 @@ async def command_run(args, output):
         target = await h.ports.models.resolve(role)
         roles[role] = {"entry": target.entry, "model": target.model}
     result = {"version": 3, "package_version": __version__, "label": args.label, "profiles": profiles,
-              "tasks_file": str(args.tasks), "tasks_sha256": hashlib.sha256(raw).hexdigest(), "repeat": args.repeat,
+              "tasks_file": str(args.tasks), "tasks_sha256": hashlib.sha256(raw.replace(b"\r\n", b"\n")).hexdigest(),
+              "repeat": args.repeat,
               "mode": "execute" if args.execute else "synthetic", "skip_requires": list(skip),
               "include_placeholder_ids": args.include_placeholder_ids, "incomplete": True, "runs": []}
 

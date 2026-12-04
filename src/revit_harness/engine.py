@@ -315,17 +315,22 @@ async def _drive(profile, options, session, message, *, answers=None, language=N
     stop_reply = session.form_stop_reply if decision == "stop" else None
     entries = session.captures.for_scope(scope) if not stop_reply else []
     visible = [item for item in entries if not item.hidden]
-    if execution is not None:
-        execution = _check_report(session, plan, step, execution)
     try:
         targets, form_routing = await _targets(profile, execution, stop_reply, form_routing, visible, options, step)
     except LLMError as exc:
-        # The caller has already run the pack, just as the page had its receipt
-        # before asking for a report. Deliver it even if the model went offline.
+        # A valid receipt still reaches the caller when its report model is
+        # offline. A rejected receipt must not mask the model error or be echoed.
         if execution is not None:
-            yield Event("execution", deepcopy(execution))
+            try:
+                receipt = _check_report(session, plan, step, execution)
+            except ApiError:
+                pass
+            else:
+                yield Event("execution", deepcopy(receipt))
         yield Event("error", {"detail": str(exc)})
         return
+    if execution is not None:
+        execution = _check_report(session, plan, step, execution)
     text = _compose_text(message, execution, verified, pending)
     for item in entries:
         if item.hidden:

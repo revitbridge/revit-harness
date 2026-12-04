@@ -159,8 +159,7 @@ def build(options: BuildOptions, *, output=None, redactor=None):
     trace = CallTrace(options.trace, options.trace_requests, redactor)
     model_port = ObservedModels(models, allow_http=allow_http, trace=trace)
     command = getattr(options, "command", None)
-    ports = Ports(revit, model_port, trace, allow_direct_ui=command not in ("mcp", "bench"),
-                  allow_direct_packs=command != "bench")
+    ports = Ports(revit, model_port, trace, allow_direct_ui=command not in ("mcp", "bench"))
     harness = Driver(ports, harness=registry, profile=profile, language=options.lang)
     return harness, redactor, trace
 

@@ -350,6 +350,7 @@ def test_host_repeat_table(failed, expected):
 # from bench/tests/test_bench.py::test_compare_notes_the_modes_the_host_ran
 @pytest.mark.parametrize("field,left,right,code,notice", [
     ("confirm_policy", "once", "never", 3, "confirmed ready proposals differently"),
+    ("run", "confirm", "auto", 3, "execution policy differs"),
     ("chat", {"modes_seen": ["roles"]}, {"modes_seen": ["single"]}, 0, "ran different chat modes"),
 ])
 def test_compare_policy_notes(tmp_path, capsys, field, left, right, code, notice):
@@ -358,6 +359,33 @@ def test_compare_policy_notes(tmp_path, capsys, field, left, right, code, notice
         path.write_text(json.dumps({**results(summary_task()), field: value}), encoding="utf-8")
     assert main(["bench", "compare", *map(str, paths)]) == code
     assert notice in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("before,after,notice", [
+    ({"tasks_sha256": "aaa"}, {"tasks_sha256": "bbb"}, "task-file hash"),
+    ({"package_version": "0.1.0"}, {"package_version": "0.2.0"}, "package version"),
+    ({"version": 2}, {"version": 3}, "result-file version"),
+    ({"mode": "synthetic"}, {"mode": "execute"}, "execution mode"),
+    ({"incomplete": True}, {}, "incomplete"),
+    ({}, {"incomplete": True}, "incomplete"),
+    ({"incomplete": True}, {"incomplete": True}, "incomplete"),
+])
+@pytest.mark.parametrize("regression", [False, True])
+def test_compare_file_metadata(tmp_path, capsys, before, after, notice, regression):
+    paths = [tmp_path / "before.json", tmp_path / "after.json"]
+    for path, metadata, correct in zip(paths, (before, after), (1, int(not regression))):
+        profile = {"summary": {"tasks": [summary_task(correct=correct)]}}
+        result = (profile if metadata.get("version") == 2 else {"runs": [profile]})
+        path.write_text(json.dumps({"version": 3, **result, **metadata}), encoding="utf-8")
+    assert main(["bench", "compare", *map(str, paths)]) == (1 if regression else 3)
+    assert f"NOTE: {notice}" in capsys.readouterr().out
+
+
+def test_compare_incomplete_before_first_profile(tmp_path, capsys):
+    path = tmp_path / "partial.json"
+    path.write_text(json.dumps({"version": 3, "incomplete": True, "runs": []}), encoding="utf-8")
+    assert main(["bench", "compare", str(path), str(path)]) == 3
+    assert "NOTE: incomplete" in capsys.readouterr().out
 
 
 # from bench/tests/test_bench.py::test_selected_wall_on_a_later_page_is_scored_against_its_id_and_evidence

@@ -9,14 +9,15 @@ from pathlib import Path
 import pytest
 from revit_bridge.evidence.ledger import Ledger
 
-from revit_harness import cli
+from revit_harness import captures, cli, plans, questions, tools
+from revit_harness.bench.commands import task_file
 from revit_harness.errors import ApiError
 from revit_harness.local import LocalRevit
 from revit_harness.trace import CallTrace, ObservedModels
 from tests import parity_cases as cases
 from tests.fake_model import USAGE_SHAPES, json_turn, text_turn, tool_turn
 from tests.reviewer_model import model
-from tests.test_command_line import BRIEF, proposal, writes
+from tests.test_command_line import BRIEF, draft, proposal, writes
 from tests.test_tools import spec_for
 
 CHAT = {"id": "chat", "kind": "chat", "message": "Hello."}
@@ -130,12 +131,12 @@ def test_missing_trace_row(bench, model, monkeypatch):
     assert not run["trace_usage"]["match"] and run["trace_usage"]["mismatches"] and "DIFFERS" in out
 
 
-@pytest.mark.parametrize("failure", ["model", "timeout", "busy"])
+@pytest.mark.parametrize("failure", ["model", "timeout"])
 def test_task_errors_are_isolated(bench, model, monkeypatch, failure):
     if failure == "model":
         model.script("planner", {"finish": "length"})
         reason = "max_tokens"
-    elif failure == "timeout":
+    else:
         stream = ObservedModels.stream
         first = True
         async def delayed(self, *args, **kwargs):
@@ -147,18 +148,52 @@ def test_task_errors_are_isolated(bench, model, monkeypatch, failure):
                 yield item
         monkeypatch.setattr(ObservedModels, "stream", delayed)
         reason = "timed out"
-    else:
-        async def busy(*args, **kwargs):
-            raise ApiError(409, "revit_busy", "Revit is busy")
-        monkeypatch.setattr(LocalRevit, "snapshot_now", busy)
-        model.script("planner", proposal())
-        reason = "busy"
     model.script("planner", text_turn("Recovered", usage=COUNTS))
     flags = ["--timeout", "0.25"] if failure == "timeout" else []
     data, _, _ = bench([WALL, CHAT], *flags)
-    bad, good = data["runs"][0]["runs"][0]["tasks"]
+    run, = data["runs"][0]["runs"]
+    bad, good = run["tasks"]
     assert not bad["correct"] and reason in bad["error"] and good["correct"]
     assert good["session_id"] != bad["session_id"]
+    assert bad["failed_calls"] == run["trace_usage"]["failed_calls"] == 1 and good["failed_calls"] == 0
+    assert run["trace_usage"]["match"] and run["trace_usage"]["host"]["calls"] == 1
+    assert run["totals"]["calls"] == (2 if failure == "model" else 1)
+
+
+@pytest.mark.parametrize("issue", ["revit_busy", "revit_unreachable", "turn_in_progress", "reconcile_error"])
+def test_tool_error_returns_to_model_for_host_scoring(bench, model, monkeypatch, issue):
+    async def unavailable(*args, **kwargs):
+        raise ApiError(503, "revit_unreachable" if issue == "reconcile_error" else issue, "Try again")
+    monkeypatch.setattr(LocalRevit, "snapshot_now", unavailable)
+    first = proposal() if issue == "reconcile_error" else tool_turn(("get_project_snapshot", {}))
+    model.script("planner", first, text_turn("Could not read the model"))
+    data, _, _ = bench([CHAT], "--keep-events")
+    row, = data["runs"][0]["runs"][0]["tasks"]
+    assert row["correct"] and row["error"] is None and row["usage"]["calls"] == 2
+    if issue == "reconcile_error":
+        assert any(e.get("reconcile_error") for e in row["events"])
+    else:
+        assert any(e.get("status") == "error" and issue in e["error"] for e in row["events"])
+
+
+def test_text_answer_after_statement_without_card(bench, model):
+    task = {**WALL, "kind": "ask", "answers": ["Use L1.", "Unused"]}
+    model.script("planner", text_turn("I can place a wall."), proposal(), text_turn("Ready"))
+    model.script("supervisor", json_turn(cases.DONE))
+    data, _, _ = bench([task])
+    row, = data["runs"][0]["runs"][0]["tasks"]
+    assert row["correct"] and row["turns"] == 2 and row["feedback_turns"] == 1
+    assert "Use L1." in str(model.requests[1]) and "Unused" not in str(model.requests)
+
+
+def test_roles_analyst_form_reuses_routing(bench, model):
+    model.script("analyst", json_turn(cases.ROUTING_TOOL))
+    model.script("planner", tool_turn(("ask_designer", cases.FORM)), proposal(), text_turn("Ready"))
+    model.script("supervisor", json_turn(cases.DONE))
+    data, _, _ = bench([{**WALL, "kind": "ask", "answers": ["2"]}], "--profile", "roles_analyst")
+    row, = data["runs"][0]["runs"][0]["tasks"]
+    assert row["correct"] and row["turns"] == 2 and row["by_role"]["analyst"]["calls"] == 1
+    assert "Base level?: L2" in str(model.requests_of("planner")[1])
 
 
 def test_ctrl_c_finishes_active_task_and_persists_partial_file(bench, model):
@@ -172,6 +207,34 @@ def test_ctrl_c_finishes_active_task_and_persists_partial_file(bench, model):
     task, = repeat["tasks"]
     assert task["correct"] and task["text"] == "Completed despite interrupt" and repeat["trace_usage"]["match"]
     assert json.loads(out.splitlines()[-1])["incomplete"]
+
+
+@pytest.mark.parametrize("mode", ["confirm", "auto"])
+def test_ctrl_c_during_proposal_prevents_write(bench, model, revit, mode):
+    def interrupt(body):
+        signal.raise_signal(signal.SIGINT)
+        return proposal()
+    model.script("planner", interrupt, text_turn("Ready"))
+    data, _, _ = bench([WALL, CHAT], *EXECUTE, "--run", mode)
+    row, = data["runs"][0]["runs"][0]["tasks"]
+    assert data["incomplete"] and row["error"] == "interrupted before execution"
+    assert row["execution"] is None and row["feedback_turns"] == 0
+    assert not writes(revit) and not Ledger().recent()
+
+
+def test_ctrl_c_after_first_auto_step_prevents_second_write(bench, model, revit):
+    def interrupt_after_write(body):
+        assert len(writes(revit)) == 1
+        signal.raise_signal(signal.SIGINT)
+        return proposal(step_id="again")
+    steps = [cases.STEPS[0], {"id": "again", "tool": "create_wall", "title": "Another wall"}]
+    model.script("planner", tool_turn(("set_plan", {"steps": steps})), proposal(step_id="wall"), text_turn("First"),
+                 interrupt_after_write, text_turn("Second"))
+    model.script("supervisor", json_turn(cases.DONE))
+    data, _, _ = bench([WALL, CHAT], *EXECUTE, "--run", "auto")
+    row, = data["runs"][0]["runs"][0]["tasks"]
+    assert data["incomplete"] and row["error"] == "interrupted before execution"
+    assert row["execution"]["success"] and row["feedback_turns"] == len(writes(revit)) == len(Ledger().recent()) == 1
 
 
 @pytest.mark.parametrize("flags,reason", [
@@ -190,6 +253,36 @@ def test_unreachable(bench, model):
         sock.bind(("127.0.0.1", 0))
         data, out, err = bench([CHAT], "--port", str(sock.getsockname()[1]), "--json", code=5)
     assert not model.requests and not data and json.loads(out)["exit_code"] == 5
+
+
+@pytest.mark.parametrize("ending", [b"\n", b"\r\n"], ids=["lf", "crlf"])
+def test_task_hash_matches_host_lf_bytes(bench, model, ending):
+    # SHA-256 of bench/tasks.yml at c35d5c8 with LF line endings.
+    host_hash = "066538179120e82031c7b72875c603ca07cdce7efa4f286a6a0c1c491c181792"
+    raw = task_file("default").read_bytes().replace(b"\r\n", b"\n")
+    Path("copy.yml").write_bytes(raw.replace(b"\n", ending))
+    data, _, _ = bench([CHAT], "--tasks", "copy.yml", "--only", "mentioned-level")
+    assert data["tasks_sha256"] == host_hash
+
+
+@pytest.mark.parametrize("name,file", [("default", "tasks.yml"), ("supervisor", "tasks-supervisor.yml")])
+def test_list_bundled_tasks_without_model_or_revit(tmp_path, monkeypatch, capsys, name, file):
+    from revit_harness.bench.tasks import load_tasks
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "build", lambda *a, **kw: pytest.fail("listing built a live harness"))
+    assert cli.main(["bench", "run", "--tasks", name, "--list-tasks"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    tasks = load_tasks(task_file("default").with_name(file))
+    assert [line.split()[:2] for line in lines] == [[t["id"], t["kind"]] for t in tasks]
+    for line, task in zip(lines, tasks):
+        assert ("SKIPPED mentions" in line) == bool(task.get("mentions"))
+    assert not list(tmp_path.iterdir())
+
+
+def test_list_custom_tasks_honors_skip_filters(bench):
+    tasks = [{**CHAT, "requires": ["custom"]}, PICK]
+    data, out, _ = bench(tasks, "--list-tasks", "--skip-requires", "custom", "--only", "chat")
+    assert out.strip() == "chat  chat  SKIPPED requires custom (--skip-requires)" and not data
 
 
 # from bench/tests/test_bench.py::test_execute_reports_once_even_when_a_new_card_comes_back
@@ -235,13 +328,51 @@ def test_fixture_sendbacks_bounded_and_overridden_by_task(bench, model, revit):
     assert not Ledger().recent() and not writes(revit)
 
 
-def test_default_read_pack_uses_fixture(bench, model, revit):
-    model.script("planner", proposal(spec_for("query_levels")), text_turn("Review the levels"))
-    model.script("supervisor", json_turn(cases.DONE))
-    data, _, _ = bench([{**CHAT, "kind": "query"}])
+@pytest.mark.parametrize("tool", ["query_levels", "capture_view_image"])
+def test_direct_read_requests_equal_run(bench, model, revit, monkeypatch, tool):
+    cases.fixed_sources(monkeypatch, plans, questions, tools, captures)
+    if tool == "capture_view_image":
+        original = revit.handler
+        def handler(req):
+            method = "export_view_image_in_revit"
+            if req["method"] == "get_bridge_capabilities":
+                return revit.ok(req["id"], {"protocol": "1", "methods": ["send_code_to_revit", method]})
+            if req["method"] == method:
+                return revit.ok(req["id"], {"png_base64": cases.PNG, "width": 1, "height": 1, "view_name": "Plan"})
+            return original(req)
+        revit.handler = handler
+        first = tool_turn((tool, {}))
+    else:
+        first = proposal(spec_for(tool))
+    message = "Read the current view" if tool == "capture_view_image" else "List the levels in the current model."
+    script = [first, text_turn("Read complete")]
+    model.script("planner", *script)
+    data, _, _ = bench([{**CHAT, "kind": "query", "message": message}])
     row, = data["runs"][0]["runs"][0]["tasks"]
-    assert row["correct"] and row["actual_tool"] == "query_levels" and row["feedback_turns"] == 1
-    assert not Ledger().recent() and not writes(revit)
+    assert row["error"] is row["skipped"] is row["actual_tool"] is None
+    assert not row["correct"]  # The host query rule credits query/get_project_snapshot or an accepted read card.
+    assert (row["requests"], row["feedback_turns"], row["usage"]["calls"]) == (1, 0, 2)
+    evidence, = Ledger().recent()
+    assert evidence["success"] and evidence["confirmed_by"] == "host:read-only" and not writes(revit)
+    assert model.tool_results("propose_spec" if tool == "query_levels" else tool)[0]["success"]
+    model.script("planner", *script)
+    assert cli.main(["run", message]) == 0
+    assert model.requests[:2] == model.requests[2:]
+
+
+def test_auto_write_uses_direct_read_evidence(bench, model, revit):
+    def with_read_evidence(body):
+        read = json.loads(body["messages"][-1]["content"])
+        spec = draft()
+        level = next(p for p in spec["parameters"] if p["name"] == "level_name")
+        level.update(source="tool", evidence=f"result:{read['evidence_id']}#0.Name")
+        return proposal(spec)
+    model.script("planner", proposal(spec_for("query_levels")), with_read_evidence, text_turn("Ready"))
+    model.script("supervisor", json_turn(cases.DONE))
+    data, _, _ = bench([WALL], *EXECUTE, "--run", "auto")
+    row, = data["runs"][0]["runs"][0]["tasks"]
+    assert row["correct"] and row["execution"]["success"] and len(writes(revit)) == 1
+    assert {r["confirmed_by"] for r in Ledger().recent()} == {"host:read-only", "designer:bench"}
 
 
 # from bench/tests/test_bench.py::test_required_and_placeholder_tasks_are_skipped_not_scored
@@ -289,7 +420,8 @@ def test_confirm_once_uses_reconcile_events(bench, model, revit, policy):
 
 # from bench/tests/test_bench.py::test_execute_reports_once_even_when_a_new_card_comes_back
 def test_confirm_once_execution_scores_original_card(bench, model, revit):
-    model.script("single", proposal(), text_turn("Card"), proposal(spec_for("query_levels")), text_turn("New card"))
+    model.script("single", proposal(), text_turn("Card"),
+                 proposal(spec_for("create_level", name="Roof", elevation=6000)), text_turn("New card"))
     data, _, _ = bench([WALL], "--profile", "single", *EXECUTE)
     row, = data["runs"][0]["runs"][0]["tasks"]
     assert row["correct"] and row["actual_tool"] == "create_wall"
@@ -297,18 +429,25 @@ def test_confirm_once_execution_scores_original_card(bench, model, revit):
 
 
 def test_execute_preserves_desktop_selection(bench, model):
-    model.script("single", proposal(spec_for("select_elements", element_ids="10,20")), text_turn("Select them"))
-    data, _, _ = bench([CHAT], "--profile", "single", *EXECUTE)
-    row, = data["runs"][0]["runs"][0]["tasks"]
+    model.script("single", proposal(spec_for("select_elements", element_ids="10,20")), text_turn("Select them"),
+                 text_turn("Hello", usage=COUNTS))
+    data, _, _ = bench([CHAT, {**CHAT, "id": "next"}], "--profile", "single", *EXECUTE)
+    profile, = data["runs"]
+    run, = profile["runs"]
+    row, scored = run["tasks"]
     assert row["skipped"] == "UI-only packs require designer interaction" and not Ledger().recent()
+    assert row["usage"]["calls"] == 2 and scored["usage"] == run["totals"]
+    assert run["by_role"] == scored["by_role"] and run["trace_usage"]["match"]
+    assert profile["summary"]["totals"]["calls"]["median"] == 1
 
 
-def test_direct_keyboard_interrupt_preserves_earlier_tasks(bench, model):
+@pytest.mark.parametrize("flags,error", [([], "Task interrupted"), (EXECUTE, "interrupted before execution")])
+def test_direct_keyboard_interrupt_preserves_earlier_tasks(bench, model, flags, error):
     def interrupt(body):
         raise KeyboardInterrupt
 
     model.script("planner", text_turn("First finished"), interrupt)
-    data, _, _ = bench([CHAT, WALL, PICK])
+    data, _, _ = bench([CHAT, WALL, PICK], *flags)
     assert data["incomplete"]
     first, interrupted = data["runs"][0]["runs"][0]["tasks"]
-    assert first["correct"] and interrupted["error"] == "Task interrupted"
+    assert first["correct"] and interrupted["error"] == error and not Ledger().recent()

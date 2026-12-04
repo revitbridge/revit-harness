@@ -294,12 +294,17 @@ def test_plan_receipt_retry_never_reruns(harness, runner, model):
 # from tests/test_multi_step.py::test_wall_result_reaches_window_card_and_final_report
 # from tests/test_multi_step.py::test_closing_the_report_after_its_first_frame_releases_the_session
 # from tests/test_harness_report.py::test_auto_run_report_survives_stopped_retry
-def test_report_checks_plan_card_and_consumed_evidence(harness, runner, model):
+def test_report_checks_plan_card_and_consumed_evidence(harness, runner, model, monkeypatch):
     h = harness()
     s = h.session()
     message = cases.script(model, "roles", "plan", spec_for)
     runner.run(h.collect(h.message, s, message))
     other = {"success": True, "evidence_id": "another-cards-evidence"}
+    with monkeypatch.context() as patch:
+        patch.delenv("R2B_FAKE_KEY")
+        events = runner.run(h.collect(h.report, s, other))
+        assert events == [Event("error", {"detail": "No model configured for the planner."})]
+        assert s.evidence_id != other["evidence_id"]
     with pytest.raises(ApiError, match="does not match"):
         runner.run(h.collect(h.report, s, other))
     assert not h.ports.revit.ledger.recent()
@@ -309,6 +314,10 @@ def test_report_checks_plan_card_and_consumed_evidence(harness, runner, model):
             return (await anext(stream)).data
 
     receipt = runner.run(confirm_then_close())
+    with monkeypatch.context() as patch:
+        patch.delenv("R2B_FAKE_KEY")
+        events = runner.run(h.collect(h.report, s, {**receipt, "result": {"untrusted": True}}))
+        assert events == [Event("execution", receipt), Event("error", {"detail": "No model configured for the planner."})]
     calls = len(model.requests)
     with pytest.raises(ApiError, match="does not match") as caught:
         runner.run(h.collect(h.report, s, other))

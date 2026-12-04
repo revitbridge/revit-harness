@@ -19,6 +19,7 @@ DEFAULT_EXECUTION = {
 }
 ERROR_TEXT = 500                 # characters of a failed request's reason kept in the result
 CONFIRMED_BY = "designer:bench"
+INTERRUPTED_BEFORE_EXECUTION = "interrupted before execution"
 # Reports per task in the default mode: the first, and one per time the host's supervisor
 # sends the task back (the host does that at most twice).
 MAX_FEEDBACK_TURNS = 3
@@ -185,17 +186,10 @@ class TaskTurn:
             self.events.append({**row, "request": self.requests})
             if event.name == "error":
                 raise ValueError(row.get("detail") or "Engine reported an error")
-            problem = row.get("reconcile_error") or {}
-            if problem.get("error"):
-                raise ValueError(problem.get("message") or problem["error"])
             if event.name == "tool" and row.get("status") == "error":
                 issue = str(row.get("error", ""))
-                if issue.startswith(("busy", "revit_busy", "selection_busy", "revit_unreachable", "turn_in_progress")):
-                    raise ValueError(issue)
                 if issue.startswith("unknown_workflow"):
                     self.skipped = "saved workflows are not supported by this package yet"
-                elif issue.startswith("capture_unavailable"):
-                    self.skipped = "view capture requires a live Revit operation"
                 elif issue.startswith("designer_action_required"):
                     self.skipped = "opening a view requires designer interaction"
 
@@ -207,7 +201,7 @@ class TaskTurn:
         self.refusal = refusal if any(e["type"] == "spec" for e in current) else None
         return [row for row in current if accepted(row)]
 
-    async def run(self, task):
+    async def run(self, task, stop):
         h, s = self.harness, self.session
         language = message_language(task["message"], h.language)
         replies = iter(task.get("answers", []))
@@ -219,6 +213,8 @@ class TaskTurn:
                                                            **self.route))
             if (not cards and self.options.confirm_once and not self.confirm_turns and task["kind"] in ("tool", "ask")
                     and not h.pending_form(s) and waits_for_confirmation(self.events[start:])):
+                if self.options.execute and stop.is_set():
+                    return INTERRUPTED_BEFORE_EXECUTION
                 self.confirm_turns += 1
                 cards = await self.drive(self.designer.message(h, s, "yes", language=language, **self.route))
                 if not cards:
@@ -234,12 +230,12 @@ class TaskTurn:
                 if None in batch:
                     break
                 message, answers = form_reply(form, batch, language)
-            elif s.clarification:
+            else:
                 message, answers = next(replies, None), None
                 if message is None:
                     break
-            else:
-                break
+            if self.options.execute and stop.is_set():
+                return INTERRUPTED_BEFORE_EXECUTION
 
         while cards and not self.skipped:
             if self.options.policy and self.refusal:
@@ -253,6 +249,8 @@ class TaskTurn:
                 if pack is not None and pack.ui_only:
                     self.skipped = "UI-only packs require designer interaction"
                     break
+                if stop.is_set():
+                    return INTERRUPTED_BEFORE_EXECUTION
                 if self.options.policy:
                     stream = auto.confirm(h, s, confirmed_by=CONFIRMED_BY, **self.route)
                 else:
@@ -298,13 +296,13 @@ async def run_task(harness, profile, label, task, options, stop):
     failure = None
     try:
         async with asyncio.timeout(options.timeout):
-            await turn.run(task)
+            failure = await turn.run(task, stop)
     except TimeoutError:
         failure = f"Task timed out after {options.timeout:g} seconds"
     except KeyboardInterrupt:
         # An embedding can interrupt the producer directly instead of delivering SIGINT.
         stop.set()
-        failure = "Task interrupted"
+        failure = INTERRUPTED_BEFORE_EXECUTION if options.execute and not turn.feedback_turns else "Task interrupted"
     except Exception as exc:
         failure = f"{type(exc).__name__}: {exc}"[:ERROR_TEXT]
     return turn.result(task, round((time.perf_counter() - start) * 1000, 3), failure)
@@ -334,6 +332,8 @@ async def run_profile(harness, trace, profile, prefix, tasks, repeat, options, *
             break
         label = f"{prefix}-{index}"
         measured, results = [], []
+        checked_usage = []
+        skipped_sessions = set()
         for task in tasks:
             if stop.is_set():
                 break
@@ -342,16 +342,26 @@ async def run_profile(harness, trace, profile, prefix, tasks, repeat, options, *
                    await run_task(harness, profile, label, task, options, stop))
             # Keep only accounting events until the cross-check. Long model replies
             # and tool previews can be released as soon as the task is finished.
-            measured.append({"events": [e for e in row.get("events", []) if e["type"] == "usage"],
-                             "tools": [{"role": t.get("role")} for t in row.get("tools", [])]})
+            failed = trace.failed_rounds(row.get("session_id"))
+            row["failed_calls"] = len(failed)
+            if not row["skipped"]:
+                usage = [e for e in row["events"] if e["type"] == "usage"]
+                measured.append({"events": usage, "tools": [{"role": t.get("role")} for t in row["tools"]]})
+                # An accepted call can emit usage before failing. Keep its measured
+                # cost, but compare only successful calls on both sides.
+                checked_usage.extend(e for e in usage if (e["request"], e["round"]) not in failed)
+            elif "session_id" in row:
+                skipped_sessions.add(row["session_id"])
             saved = saved_task(row, options.keep_events, trace.redactor)
             results.append(saved)
             finished_task(profile, label, saved)
         totals, by_role = run_totals(measured)
         run = {"label": label, "tasks": results, "totals": totals, "by_role": by_role}
-        parts = trace.totals(run_label=label)
+        parts = trace.totals(run_label=label, exclude_sessions=skipped_sessions)
         logged = {label: {**{f: total([p[f] for p in parts]) for f in ROLE_FIELDS}, "by_role": parts}} if parts else {}
-        run["trace_usage"] = cross_check(run, logged, None)
+        checked = {"label": label, "totals": sum_usage(checked_usage), "by_role": role_usage(checked_usage, [])}
+        run["trace_usage"] = cross_check(checked, logged, None)
+        run["trace_usage"]["failed_calls"] = sum(t["failed_calls"] for t in results if not t["skipped"])
         run["trace_usage"]["by_model"] = parts
         runs.append(run)
     modes = dict.fromkeys(m for run in runs for task in run["tasks"] for m in task.get("modes", []))

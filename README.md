@@ -149,10 +149,12 @@ are excluded and configured credentials are redacted on output.
 Use the same open test model and task file to compare harness profiles. The
 bench drives the engine in process, starts a fresh conversation for each
 task and includes report turns in the model-call, token and time totals.
-The default run reads Revit for context and reconciliation. Accepted cards
-receive a synthetic execution result. No pack runs and the ledger stays
-empty. A supervisor send-back can trigger another fixture report, up to
-three reports per task.
+Built-in read-only packs and view captures run directly, as they do in
+`run`. Without both execution flags, only host-confirmed reads or UI-only
+operations can add ledger rows (`host:read-only` / `host:ui-only`). Write
+packs require both `--execute` and `--i-understand-this-changes-the-model`.
+By default, accepted cards receive a synthetic execution result. A supervisor
+send-back can trigger another fixture report, up to three reports per task.
 
 ```sh
 revit-harness bench run --label baseline --profile single --profile roles --repeat 2
@@ -166,8 +168,10 @@ role and total task time in milliseconds. Repeats show the median and the
 min-max range. A question mark means a count was unavailable. The task
 comparison uses the first profile as its baseline. Each repeat also compares
 its usage events to the independent CallTrace totals under its run label.
-A mismatch names the affected fields. For instance, a failed model call can
-leave a trace row before it emits usage.
+A mismatch names the affected fields. The cross-check compares successful
+calls from scored tasks. Each task records failed trace rows separately as
+`failed_calls`. If a failed call emitted usage, its cost stays in the task
+metrics.
 
 Tasks are a YAML list. Each has a unique `id`, a `kind` (`tool`, `ask`,
 `query`, `chat` or `none`) and a designer `message`. Use `expect.tool` and
@@ -184,19 +188,21 @@ accepted card. An `ask` also needs a second designer turn.
   expect: {tool: create_wall, params: {level_name: L2, height: 3000}, max_turns: 3}
 ```
 
-`answers` supplies replies in order, one per form question or plain-text
-clarification. `expect.max_turns` limits designer messages (default 3).
+`answers` supplies the next text reply after a turn without an accepted
+card. An open form consumes one answer per question.
+`expect.max_turns` limits designer messages (default 3).
 `--only choose-level another-id` selects tasks in file order.
 `--skip-requires NAME` skips tasks listing that requirement. Literal
 placeholder IDs have their own skip unless `--include-placeholder-ids` is
 set. Designer mentions, selection attachments, sketches and saved workflow
 inputs require features outside this package and appear as skipped.
 
-Use `--tasks FILE` to replace the bundled `tasks.yml`. The wheel also ships
-`tasks-supervisor.yml` beside it for report and retry tests. A task's
-`execution: {success: false, ...}` overrides `--execution-fixture FILE`,
+Use `--tasks default` for the bundled `tasks.yml`, `--tasks supervisor` for
+`tasks-supervisor.yml` (report and retry tests), or pass a YAML path.
+`bench run --list-tasks` lists the selected task IDs, kinds and skip reasons.
+A task's `execution: {success: false, ...}` overrides `--execution-fixture FILE`,
 which accepts a JSON object. With `--confirm once`, a tool or ask task can
-receive one “yes” after a ready reconcile without a proposal.
+receive one "yes" after a ready reconcile without a proposal.
 An active plan step requires its own confirmed receipt. Supplying a synthetic
 receipt for that step records the engine's rejection as a task error.
 
@@ -214,8 +220,11 @@ Results go to `./bench-results/<label>.json` or the directory given by
 package version, task-file SHA-256, profiles, role routing, repeat results
 and summary statistics. `--keep-events` includes redacted measurement events.
 `--json` emits one line per finished task and a final status line.
-Ctrl-C finishes the current task and saves the partial result with
-`incomplete: true`. A task error or timeout is recorded and the run continues.
+Ctrl-C saves the partial result with `incomplete: true` and stops new tasks.
+The current synthetic task can finish. In execution mode the current turn
+can finish, including a write already underway. A pending write ends as
+"interrupted before execution", including the next step of an auto plan.
+A task error or timeout is recorded and the run continues.
 
 `bench run` exits 0 when it runs, 2 for invalid input or configuration and
 5 if Revit is unreachable before the first task. `bench compare` accepts
@@ -223,8 +232,24 @@ two files or labels. It compares matching profiles across multi-profile
 files. Exit 1 means a task's correctness rate fell, a previously correct
 task disappeared, or an equally often correct task used over 5% more median
 input tokens. Exit 3 means a comparison was inconclusive, including a change
-of feedback or confirmation policy. A regression takes precedence. Exit 0
-means all comparisons passed.
+of task-file hash, package or result-file version, execution mode, feedback
+or confirmation policy, or either result being incomplete. A regression takes
+precedence. Exit 0 means all comparisons passed.
+
+### Differences from the web host's bench
+
+- The harness drives the engine in process and checks usage against CallTrace.
+  The web bench uses HTTP streams and the host's usage endpoint. In auto
+  execution the harness counts one extra request per confirmed step for its
+  execution and report. The web host handles both in the proposal stream.
+- The harness submits verified form answers and reuses the form's routing.
+  The web bench sends plain text. A form follow-up in `roles_analyst` uses
+  one fewer analyst call here.
+- Designer mentions, selection attachments, sketches and saved workflows are
+  skipped. View changes and UI-only packs that require designer interaction
+  are also skipped.
+- A version 3 file can contain multiple local profiles. The web bench writes
+  one host mode per version 2 file.
 
 ## Configuration
 

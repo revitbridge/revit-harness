@@ -50,6 +50,7 @@ class CallTrace(ports.MemoryCallLog):
         # turn starts while a cancelled call's trace is still being flushed.
         self.entry = ContextVar("cli_model_entry", default=None)
         self._record_lock = threading.Lock()
+        self._failed_rounds = defaultdict(set)
         self.number = 0
         if path:
             with path.open("a", encoding="utf-8"):
@@ -65,6 +66,7 @@ class CallTrace(ports.MemoryCallLog):
             self.rows[-1].update(entry=self.entry.get(), profile=fields.get("mode"))
             if failed:
                 self.rows[-1]["failed"] = True
+                self._failed_rounds[fields["session_id"]].add((fields["turn"], fields["round"]))
             if not self.path:
                 return
             row = self.rows[-1].copy()
@@ -88,12 +90,17 @@ class CallTrace(ports.MemoryCallLog):
                 data["tool_calls"] = calls
             json.dump(self.redactor.clean(data), out, ensure_ascii=False)
 
-    def totals(self, session_id=None, *, after_turn=0, run_label=None):
-        """Session usage by role/model, or one bench label split by actual model entry as well."""
+    def failed_rounds(self, session_id):
+        with self._record_lock:
+            return self._failed_rounds.get(session_id, set()).copy()
+
+    def totals(self, session_id=None, *, after_turn=0, run_label=None, exclude_sessions=()):
+        """Session usage by role/model, or successful calls for a bench label split by entry."""
         groups = defaultdict(lambda: defaultdict(int))
         with self._record_lock, self._lock:
             rows = [row for row in self.rows if (session_id is None or row["session_id"] == session_id)
-                    and (run_label is None or row["run_label"] == run_label) and row["turn"] > after_turn]
+                    and row["session_id"] not in exclude_sessions and row["turn"] > after_turn
+                    and (run_label is None or (row["run_label"] == run_label and not row.get("failed")))]
         for row in rows:
             total = groups[row["role"], row["model"], row["entry"] if run_label is not None else None]
             total["calls"] += 1

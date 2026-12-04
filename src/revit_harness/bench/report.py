@@ -99,7 +99,7 @@ def confirm_policy(result: dict) -> str:
     return policy if policy in ("never", "once") else "never"
 
 
-def compare(before: dict, after: dict) -> int:
+def compare_profiles(before: dict, after: dict) -> int:
     rows = compare_runs(before, after)
     print_comparison(rows, before, after)
     code = compare_exit_code(rows)
@@ -119,6 +119,9 @@ def compare(before: dict, after: dict) -> int:
         # A task that stopped at a ready proposal got one more turn in one of the two runs.
         print(f"NOTE: the runs confirmed ready proposals differently: before --confirm {confirms[0]}, after "
               f"--confirm {confirms[1]}; a task that stopped at a proposal is not comparable.")
+        code = code or 3
+    if "run" in before and "run" in after and before["run"] != after["run"]:
+        print(f"NOTE: execution policy differs: before {before['run']}, after {after['run']}.")
         code = code or 3
     modes = before.get("chat_mode", "auto"), after.get("chat_mode", "auto")
     if modes[0] != modes[1]:
@@ -174,26 +177,42 @@ def print_profiles(profiles):
         print_comparison(compare_runs(profiles[0], other), profiles[0], other)
 
 
-def load_profiles(path, redactor):
+def load_result(path, redactor):
     data = redactor.clean(json.loads(path.read_text(encoding="utf-8")))
     if isinstance(data, dict):
         if data.get("version") == 2 and "summary" in data:
-            return [data]
-        if data.get("version") == 3 and isinstance(data.get("runs"), list) and data["runs"]:
-            return data["runs"]
+            return data
+        if data.get("version") == 3 and isinstance(data.get("runs"), list) and (data["runs"] or data.get("incomplete")):
+            return data
     raise ValueError(f"{path}: expected a version 3 result or a host version 2 result")
 
 
-def compare_files(args, redactor):
-    before = load_profiles(result_path(args.before, args.out), redactor)
-    after = load_profiles(result_path(args.after, args.out), redactor)
-    if len(before) == len(after) == 1:
-        return compare(before[0], after[0])
+def compare(before: dict, after: dict) -> int:
+    code = 0
+    for field, name in (("tasks_sha256", "task-file hash"), ("package_version", "package version"),
+                        ("version", "result-file version"), ("mode", "execution mode")):
+        if before.get(field) != after.get(field):
+            print(f"NOTE: {name} differs: before {before.get(field, 'unknown')}, after {after.get(field, 'unknown')}.")
+            code = 3
+    incomplete = [side for side, data in (("before", before), ("after", after)) if data.get("incomplete")]
+    if incomplete:
+        print(f"NOTE: incomplete results in {' and '.join(incomplete)}.")
+        code = 3
+    old = before["runs"] if before.get("version") == 3 else [before]
+    new = after["runs"] if after.get("version") == 3 else [after]
+    if len(old) == len(new) == 1:
+        return compare_profiles(old[0], new[0]) or code
     left, right = ({p.get("profile", p.get("chat_mode", "auto")): p for p in profiles}
-                   for profiles in (before, after))
+                   for profiles in (old, new))
     empty = {"summary": {"tasks": []}}
-    codes = []
+    codes = [code]
     for name in dict.fromkeys([*left, *right]):
         print(f"Profile {name}")
-        codes.append(compare(left.get(name, empty), right.get(name, empty)))
+        codes.append(compare_profiles(left.get(name, empty), right.get(name, empty)))
     return 1 if 1 in codes else max(codes)
+
+
+def compare_files(args, redactor):
+    before = load_result(result_path(args.before, args.out), redactor)
+    after = load_result(result_path(args.after, args.out), redactor)
+    return compare(before, after)
