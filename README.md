@@ -4,7 +4,8 @@ A standalone Python harness for multi-role Revit work. Version 0.1.0 lets you
 inspect role routing, validate model settings and compare harness profiles from
 the command line. It includes the role hand-offs and an HTTP client for
 OpenAI-compatible Chat Completions and Responses APIs. The CLI commands run
-offline. Task execution and the MCP server are planned for later releases.
+offline. Python callers can also run a conversation and confirm a proposed
+operation against a local Revit add-in.
 
 ## Install and inspect
 
@@ -40,6 +41,38 @@ built-ins. `single` uses one loop. `roles` enables planner and supervisor.
 `roles_analyst` also enables analyst. A profile can enable additional roles,
 select entries for escalation, and set call and time budgets. Use
 `--harness FILE` or `--models FILE` to inspect a different configuration.
+
+## Use from Python
+
+Reuse one harness across turns. `session()` creates a conversation and
+`session(existing_id)` retrieves it from that harness's in-memory store.
+
+```python
+import asyncio
+from pathlib import Path
+from revit_harness.engine import Harness
+from revit_harness.local import LocalRevit
+from revit_harness.models import load_models
+from revit_harness.ports import FileModels, Ports
+
+async def main():
+    models = FileModels(load_models(Path("models.yml")))
+    harness = Harness(Ports(revit=LocalRevit(), models=models))
+    session = harness.session()
+    async with harness.bound():
+        async for event in harness.message(session, "Which levels are in this model?"):
+            print(event.name, event.data)
+asyncio.run(main())
+```
+
+`await harness.collect(harness.message, session, text)` binds the ports and
+returns the events as a list. Pass `answers`, `language`, or `run_label` as
+keywords. After the designer approves a ready card, call
+`await harness.collect(harness.confirm, session)` to execute it and receive the
+report. Confirmation accepts `confirmed_by` (default `"designer"`) and an
+optional `step_id`. Use `await harness.decline(session)` to dismiss the card.
+A session with a running turn raises `ApiError` with status 409. When stopping
+a stream early, use `contextlib.aclosing` to release the session immediately.
 
 ## Local tool handlers
 

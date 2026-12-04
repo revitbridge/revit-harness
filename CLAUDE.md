@@ -12,6 +12,10 @@ uv run revit-harness check --models models.example.yml --harness harness.example
 
 ## Layout
 
+- `engine.py` owns the Python driver, turn preparation and confirmation.
+  `turn.py` runs the model and tool loops. `roles.py` exposes the role hand-offs.
+  `events.py` defines structured events and their SSE serialization.
+
 - Keep model-facing handlers in `tools.py` and `direct_reads.py`. Bind their
   dependencies with `ports.use(Ports(...))`. `local.py` supplies the TCP
   adapter and `packs.py` adapts package lookups and result shapes.
@@ -19,6 +23,10 @@ uv run revit-harness check --models models.example.yml --harness harness.example
   provenance for a Revit device. Handler tests use the TCP fake in `tests/fake_revit.py`.
 
 ## Hard constraints
+
+- The engine reaches models, Revit, time and the call log only through the
+  bound ports. Bind in the consuming task with `Harness.bound()` or
+  `Harness.collect()`. A yielding generator must never own a port binding.
 
 - Keep FastAPI and Starlette out of core modules. Keep the CLI usable without a web host.
 - Use httpx for OpenAI-compatible HTTP. Do not use a vendor LLM SDK.

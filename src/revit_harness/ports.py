@@ -1,6 +1,7 @@
 """Dependencies shared by the handlers in one run."""
 from __future__ import annotations
 
+import os
 import threading
 import time
 from collections.abc import AsyncIterator, Callable, Iterator
@@ -21,10 +22,25 @@ from revit_bridge.spec.models import TaskSpec
 from revit_bridge.spec.rules import SpecError
 
 from revit_harness import llm, models
+from revit_harness.config_file import ConfigError
 from revit_harness.llm import CallStats, ModelTarget, ProviderMemory, ToolCall
 from revit_harness.models import ModelsFile
 from revit_harness.selection import DeviceSelection
 from revit_harness.session import Session
+
+
+@dataclass(frozen=True)
+class TurnOptions:
+    capture_context: bool = True
+    roles_planner_tools: str = "route"
+    llm_max_tokens: int = llm.DEFAULT_MAX_TOKENS
+    direct_run_limit: int = 10
+
+
+def stream(target: ModelTarget, context: list[dict], *, tools: list[dict] | None,
+           stats: CallStats, memory: ProviderMemory | None) -> AsyncIterator[str | list[ToolCall]]:
+    return llm.stream_completion(target.llm, context, tools=tools, stats=stats,
+                                 memory=memory, **target.options)
 
 
 class ModelPort(Protocol):
@@ -33,23 +49,37 @@ class ModelPort(Protocol):
 
     def stream(self, target: ModelTarget, context: list[dict], *, tools: list[dict] | None,
                stats: CallStats, memory: ProviderMemory | None) -> AsyncIterator[str | list[ToolCall]]:
-        return llm.stream_completion(target.llm, context, tools=tools, stats=stats,
-                                     memory=memory, **target.options)
+        return stream(target, context, tools=tools, stats=stats, memory=memory)
 
 
 @dataclass(frozen=True)
-class FileModels(ModelPort):
+class FileModels:
     models: ModelsFile | None = None
     title: str | None = None
     allow_http: bool = False
+    stream = staticmethod(stream)
 
     async def resolve(self, role: str) -> ModelTarget:
-        target = models.resolve(role, self.models, allow_http=self.allow_http)
+        if role not in models.ALL_ROLES:
+            raise llm.LLMError("Unknown model role", 400)
+        if self.models is None and not any(os.environ.get(k) for k in ("LLM_BASE_URL", "LLM_MODEL", "LLM_API_KEY")):
+            return ModelTarget(llm.LLMSettings("", "", ""), title=self.title)
+        try:
+            target = models.resolve(role, self.models, allow_http=self.allow_http)
+        except ConfigError as exc:
+            raise llm.LLMError(str(exc), 400) from None
+        except KeyError:
+            raise llm.LLMError("Cannot resolve the model for this role", 400) from None
         return replace(target, title=self.title)
 
-    async def resolve_entry(self, name: str) -> ModelTarget | None:
-        target = models.resolve_entry(name, self.models, allow_http=self.allow_http)
-        return replace(target, title=self.title) if target is not None else None
+    async def resolve_entry(self, name: str) -> ModelTarget:
+        try:
+            target = models.resolve_entry(name, self.models, allow_http=self.allow_http)
+        except ConfigError as exc:
+            raise llm.LLMError(str(exc), 400) from None
+        if target is None:
+            raise llm.LLMError("Unknown model entry", 400)
+        return replace(target, title=self.title)
 
 
 class RevitPort(Protocol):
@@ -121,8 +151,10 @@ class MemoryCallLog:
 
 class Clock(Protocol):
     def monotonic(self) -> float: ...
+    def time(self) -> float: ...
 
 
+# TODO(limit_advice): a caller can supply guidance for its own model settings.
 def limit_advice(target: ModelTarget) -> str:
     return "Increase the model's output limit or request a shorter response."
 
@@ -140,7 +172,10 @@ _current: ContextVar[Ports] = ContextVar("revit_harness_ports")
 
 
 def current() -> Ports:
-    return _current.get()
+    try:
+        return _current.get()
+    except LookupError:
+        raise RuntimeError("no ports bound: use harness.bound(), harness.collect(), or ports.use()") from None
 
 
 @contextmanager
