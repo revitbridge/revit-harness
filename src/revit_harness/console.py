@@ -12,9 +12,10 @@ from contextlib import aclosing, contextmanager
 
 from revit_harness import auto
 from revit_harness.config_file import ConfigError
-from revit_harness.engine import answers_for
+from revit_harness.engine import MAX_MESSAGE_CHARS, answers_for
 from revit_harness.errors import ApiError
 from revit_harness.events import Event, to_json
+from revit_harness.llm import clean_surrogates
 
 
 def _counts(data):
@@ -28,7 +29,7 @@ class Output:
         self.debug = args.debug
         self.redactor = redactor
         self.in_text = False
-        self.tail = ""
+        self.held_tokens = []
 
     def line(self, text, *, dim=False):
         self.end_text()
@@ -38,19 +39,31 @@ class Output:
         print(text, flush=True)
 
     def token(self, token):
-        # Another configured entry's key could span streamed text deltas.
-        text = self.redactor.clean(self.tail + token)
-        keep = max((i for key in self.redactor.keys for i in range(1, min(len(key), len(text) + 1))
-                    if text.endswith(key[:i])), default=0)
-        self.tail = text[-keep:] if keep else ""
-        sys.stdout.write(text[:len(text) - keep])
-        sys.stdout.flush()
+        self.held_tokens.append(token)
+        self.flush_tokens(final=False)
         self.in_text = True
+
+    def flush_tokens(self, *, final):
+        if not self.held_tokens:
+            return
+        text = "".join(self.held_tokens)
+        safe = self.redactor.clean_text(text, final=final)
+        if safe is None:
+            return
+        if self.json:
+            deltas = self.held_tokens if clean_surrogates(text) == safe else [safe]
+            for delta in deltas:
+                print(to_json(Event("token", delta)), flush=True)
+        else:
+            sys.stdout.write(safe)
+            sys.stdout.flush()
+        self.held_tokens.clear()
 
     def end_text(self):
         if self.in_text:
-            print(self.tail, flush=True)
-            self.tail = ""
+            self.flush_tokens(final=True)
+            if not self.json:
+                print(flush=True)
             self.in_text = False
 
     def state(self, state, **data):
@@ -98,12 +111,13 @@ class Output:
 
     def event(self, event):
         name, data = event.name, event.data
-        if self.json:
+        if name == "token":
+            self.token(data)
+        elif self.json:
+            self.end_text()
             print(to_json(Event(name, self.redactor.clean(data))), flush=True)
             if name == "error":
                 self.diagnostic(data["detail"])
-        elif name == "token":
-            self.token(data)
         elif name == "stage":
             self.line(f"[{data['role']}  {data['model']}] {data['status']}", dim=True)
         elif name == "tool" and data["status"] != "running":
@@ -156,33 +170,35 @@ def _sigint(handler):
         signal.signal(signal.SIGINT, previous)
 
 
-def _input(prompt=""):
-    with _sigint(signal.default_int_handler):
-        if prompt and sys.stdin.isatty():
-            print(prompt, file=sys.stderr, end="", flush=True)
-        line = sys.stdin.readline()
-        if not line:
-            raise EOFError
-        return line.rstrip("\r\n")
-
-
 class Console:
-    def __init__(self, harness, args, output, policy=None):
+    def __init__(self, harness, args, output, reader, policy=None):
         self.h = harness
         self.s = harness.session()
         self.args = args
         self.out = output
+        self.reader = reader
+        if policy is None and getattr(args, "confirm", None) == "yes":
+            policy = auto.Policy.from_env(store=harness.ports.revit.store)
         self.policy = policy
         self.profile = harness.profile
         self.card_event = None
-        self.proposed_this_turn = False
-        self.reason = None
-        self.last_message = ""
+        self.last_message = None
         self.outcome = "answered"
 
-    async def turn(self, stream, *, inspect_message=None, stop_after_plan_report=False):
+    def read_line(self, prompt=""):
+        with _sigint(signal.default_int_handler):
+            if prompt and self.reader.isatty():
+                print(prompt, file=sys.stderr, end="", flush=True)
+            line = self.reader.readline()
+            if not line:
+                raise EOFError
+            return line.rstrip("\r\n")
+
+    async def turn(self, stream, *, message_turn=False, stop_after_plan_report=False):
         stages = []
         code = 0
+        refusal = None
+        proposed = False
         loop = asyncio.get_running_loop()
         task = asyncio.current_task()
         interrupted = False
@@ -192,40 +208,45 @@ class Console:
             interrupted = True
             loop.call_soon_threadsafe(task.cancel)
 
+        async def displayed():
+            nonlocal code, proposed
+            async for event in stream:
+                data = event.data
+                if event.name == "stage":
+                    if data["status"] == "start":
+                        stages.append(data)
+                    else:
+                        stages.pop()
+                if event.name == "spec":
+                    self.card_event = data
+                    proposed = True
+                    if (data.get("reconcile_error") or {}).get("error") == "revit_unreachable":
+                        code = 5
+                if event.name == "error":
+                    code = code or 4
+                if event.name == "execution" and data.get("error") == "revit_unreachable":
+                    code = 5
+                if event.name == "tool" and data["status"] == "error":
+                    try:
+                        result = json.loads(data.get("preview", ""))
+                    except ValueError:
+                        result = {}
+                    if isinstance(result, dict) and result.get("error") == "revit_unreachable":
+                        code = 5
+                self.out.event(event)
+                yield event
+                if stop_after_plan_report and event.name == "token":
+                    # The supervisor has committed its verdict. Close before the next planner segment.
+                    break
+
         try:
             with _sigint(cancel):
-                async with aclosing(stream):
-                    async for event in stream:
-                        data = event.data
-                        if event.name == "stage":
-                            if data["status"] == "start":
-                                stages.append(data)
-                            else:
-                                stages.pop()
-                        if event.name == "spec":
-                            self.card_event = data
-                            self.proposed_this_turn = True
-                            if inspect_message is not None and self.policy:
-                                self.reason = auto.inspect(data, self.s, inspect_message, self.policy)
-                            if (data.get("reconcile_error") or {}).get("error") == "revit_unreachable":
-                                code = 5
-                        if event.name == "error":
-                            code = code or 4
-                        if event.name == "execution" and data.get("error") == "revit_unreachable":
-                            code = 5
-                        if event.name == "tool" and data["status"] == "error":
-                            try:
-                                result = json.loads(data.get("preview", ""))
-                            except ValueError:
-                                result = {}
-                            if isinstance(result, dict) and result.get("error") == "revit_unreachable":
-                                code = 5
-                        self.out.event(event)
-                        if stop_after_plan_report and event.name == "token":
-                            # execution_roles has committed the supervisor verdict and emitted
-                            # the plan. Close before its next planner segment can call tools.
-                            self.out.end_text()
-                            break
+                async with aclosing(stream), aclosing(displayed()) as events:
+                    if message_turn and self.policy is not None:
+                        refusal = await auto.decide(self.h, self.s, events, self.last_message, self.policy)
+                    else:
+                        async for _ in events:
+                            pass
         except (KeyboardInterrupt, asyncio.CancelledError) as exc:
             if isinstance(exc, asyncio.CancelledError):
                 if not interrupted:
@@ -249,6 +270,8 @@ class Console:
             self.out.state("cancelled")
             self.outcome = "cancelled"
             return 130
+        finally:
+            self.out.end_text()
         form = self.h.pending_form(self.s)
         pending = self.h.pending(self.s)
         if code == 5:
@@ -259,19 +282,24 @@ class Console:
             self.out.state("card", **self.card_event)
         if code:
             self.outcome = "error"
+        elif refusal and self.card_event is not None:
+            self.out.state("confirmation", decision="refused", confirmed_by=None, reason=refusal)
+            self.out.diagnostic(f"Unattended confirmation refused ({refusal}).")
+            self.outcome = "refused"
+            return 6
         elif form or pending:
             self.outcome = "form" if form else "card"
         else:
-            self.outcome = "not_ready" if inspect_message is not None and self.proposed_this_turn else "answered"
+            self.outcome = "not_ready" if message_turn and proposed else "answered"
         return code
 
     async def message(self, text, answers=None):
-        self.proposed_this_turn = False
-        self.last_message = text
+        if answers is None:
+            self.last_message = text
         language = self.args.lang or ("zh" if re.search(r"[\u3400-\u9fff]", text) else "en")
         stream = self.h.message(self.s, text, answers=answers, language=language,
                                 profile=self.profile, run_label=self.args.label)
-        return await self.turn(stream, inspect_message=text)
+        return await self.turn(stream, message_turn=True)
 
     async def answer(self, replies):
         form = self.h.pending_form(self.s)
@@ -279,7 +307,7 @@ class Console:
         # Send the visible labels, even when the user typed option numbers.
         text = "\n".join(f"{i}. {q['text']} " + ", ".join(item["label"] for item in answers["items"]
                          if item["id"] == q["id"]) for i, q in enumerate(form["questions"], 1))
-        return await self.message(text, answers)
+        return await self.message(text[:MAX_MESSAGE_CHARS], answers)
 
     async def confirm(self, yes, *, unattended=False):
         plan = self.s.plan
@@ -298,32 +326,21 @@ class Console:
 
     async def answer_forms(self, code):
         while not code and (form := self.h.pending_form(self.s)):
-            if not sys.stdin.isatty() or form.get("selection"):
+            if not self.reader.isatty() or form.get("selection"):
                 return 3
             try:
-                replies = [_input(f"Answer {i + 1}> ") for i in range(len(form["questions"]))]
+                replies = [self.read_line(f"Answer {i + 1}> ") for i in range(len(form["questions"]))]
             except EOFError:
                 return 3
             code = await self.answer(replies)
         return code
 
     async def run(self):
-        text = sys.stdin.read() if self.args.message == "-" else self.args.message
+        text = "".join(iter(self.reader.readline, "")) if self.args.message == "-" else self.args.message
         code = await self.answer_forms(await self.message(text))
         if code or not self.card_event:
             return code
-        pending = self.h.pending(self.s)
         if self.args.confirm == "yes":
-            reason = self.reason
-            if not self.proposed_this_turn or pending != self.card_event["spec"]:
-                reason = reason or "not_ready"
-            if reason is None:
-                reason = auto.inspect(self.card_event, self.s, self.last_message, self.policy)
-            if reason:
-                self.out.state("confirmation", decision="refused", confirmed_by=None, reason=reason)
-                self.out.diagnostic(f"Unattended confirmation refused ({reason}).")
-                self.outcome = "refused"
-                return 6
             plan = self.s.plan if self.s.plan and self.s.plan.current else None
             code = await self.confirm(True, unattended=True)
             if plan and len(plan.steps) > 1 and not code:
@@ -334,9 +351,10 @@ class Console:
                 self.outcome = "plan"
                 return 0
             return await self.answer_forms(code)
-        if pending and self.args.confirm == "ask" and sys.stdin.isatty():
+        pending = self.h.pending(self.s)
+        if pending and self.args.confirm == "ask" and self.reader.isatty():
             try:
-                yes = _input("Run this? [y/N] ").strip().casefold() in ("yes", "y")
+                yes = self.read_line("Run this? [y/N] ").strip().casefold() in ("yes", "y")
             except EOFError:
                 yes = False
             return await self.answer_forms(await self.confirm(yes))
@@ -380,7 +398,7 @@ class Console:
         while True:
             self.out.state("ready")
             try:
-                line = _input("" if self.args.json else "harness> ")
+                line = self.read_line("" if self.args.json else "harness> ")
             except (EOFError, KeyboardInterrupt):
                 return 0
             try:
@@ -400,7 +418,7 @@ class Console:
                 else:
                     self.show(cmd, value)
                     continue
-                if code and code != 130:
+                if code not in (0, 4, 130):
                     return code
             except (ApiError, ConfigError) as exc:
                 code = self.out.failure(exc)

@@ -176,7 +176,9 @@ def test_the_example_file_and_its_commented_examples_are_valid(tmp_path):
     read = [parse_models(yaml.safe_load(text), tmp_path / "x.yml") for text in blocks]
     by_entry = {m.entry("planner").name: m.entry("planner") for m in read}
     assert by_entry["grok"].base_url == "https://api.x.ai/v1" and by_entry["grok"].api_key_env == "XAI_API_KEY"
+    assert by_entry["grok"].model == "YOUR_GROK_MODEL_ID" and by_entry["grok"].api is None
     assert by_entry["relay"].api_key_env == "RELAY_API_KEY"
+    assert by_entry["relay"].model == "YOUR_RELAY_MODEL_ID"
     openai = next(m for m in read if "api.openai.com" in m.entry("planner").base_url)
     assert openai.entry("planner").api == "responses" and openai.entry("planner").reasoning_effort == "low"
     assert openai.entry("supervisor").api is None

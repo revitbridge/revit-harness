@@ -4,6 +4,8 @@ from types import SimpleNamespace
 import pytest
 
 from revit_harness import auto, ports
+from revit_harness.engine import Harness
+from revit_harness.events import Event
 from revit_harness.plans import Plan, Step
 from revit_harness.session import Session
 from tests.test_tools import spec_for
@@ -162,16 +164,35 @@ def test_only_declared_default_needs_no_citation(local, source, height, expected
 
 
 # from tests/test_auto_run.py::test_exclude_adds_to_permanent_deletion_tools
-def test_exclusions_add_to_permanent_list(local, monkeypatch):
-    monkeypatch.setenv("AUTO_RUN_EXCLUDE", "copy_elements,Change_Type")
-    assert auto.Policy.from_env(local.store).excluded == {
+def test_exclusions_add_to_permanent_list(local):
+    policy = auto.Policy.from_env({"AUTO_RUN_EXCLUDE": "copy_elements,Change_Type", "AUTO_RUN_MAX_STEPS": "3"},
+                                  store=local.store)
+    assert policy.max_steps == 3 and policy.excluded == {
         "copy_elements", "change_type", "delete_elements", "delete_selected", "delete_elements_by_category"}
 
 
 # from tests/test_auto_run.py::test_invalid_auto_run_settings_fail_at_startup
 @pytest.mark.parametrize("name,value", [("AUTO_RUN_EXCLUDE", "missing_tool"), ("AUTO_RUN_MAX_STEPS", "0"),
                                        ("AUTO_RUN_MAX_STEPS", "21"), ("AUTO_RUN_MAX_STEPS", "many")])
-def test_invalid_auto_settings(local, monkeypatch, name, value):
-    monkeypatch.setenv(name, value)
+def test_invalid_auto_settings(local, name, value):
     with pytest.raises(auto.ConfigError, match=name):
-        auto.Policy.from_env(local.store)
+        auto.Policy.from_env({name: value}, store=local.store)
+
+
+@pytest.mark.parametrize("supported_at_proposal", [False, True], ids=["late-evidence", "lost-evidence"])
+def test_decide_requires_evidence_at_proposal_and_confirmation(local, runner, supported_at_proposal):
+    session, card = host_case("text")
+    h = Harness(ports.Ports(local))
+    session.ready_card = (local.scope, card["spec"])
+
+    async def turn_events():
+        session.request_text = "height=3100" if supported_at_proposal else ""
+        yield Event("spec", card)
+        session.request_text = "" if supported_at_proposal else "height=3100"
+        yield Event("done", None)
+
+    async def decision():
+        async with h.bound():
+            return await auto.decide(h, session, turn_events(), None, auto.Policy())
+
+    assert runner.run(decision()) == UNVERIFIED

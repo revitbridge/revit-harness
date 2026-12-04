@@ -20,11 +20,16 @@ class Redactor:
     def add(self, *keys):
         self.keys.update(key for key in keys if key)
 
+    def clean_text(self, text, *, final=True):
+        for key in sorted(self.keys, key=len, reverse=True):
+            if not final and any(text.endswith(key[:i]) for i in range(1, min(len(key), len(text) + 1))):
+                return None  # The next delta can still complete a match.
+            text = text.replace(key, "[redacted]")
+        return clean_surrogates(text)
+
     def clean(self, value):
         if isinstance(value, str):
-            for key in sorted(self.keys, key=len, reverse=True):
-                value = value.replace(key, "[redacted]")
-            return clean_surrogates(value)
+            return self.clean_text(value)
         if isinstance(value, dict):
             return {self.clean(k): self.clean(v) for k, v in value.items()}
         if isinstance(value, list):
@@ -54,9 +59,11 @@ class CallTrace(ports.MemoryCallLog):
             self.number = max((int(p.stem) for p in directory.glob("*.json")
                                if p.stem.isascii() and p.stem.isdecimal() and len(p.stem) <= 12), default=0)
 
-    def record_call(self, **fields):
+    def record_call(self, *, failed=False, **fields):
         with self._record_lock:
             super().record_call(**fields)
+            if failed:
+                self.rows[-1]["failed"] = True
             if not self.path:
                 return
             row = self.rows[-1].copy()

@@ -93,51 +93,58 @@ def _driving_options(commands):
         cmd.add_argument("--debug", action="store_true", help="include a redacted traceback on exceptions")
 
 
-async def _drive(args):
+def build(options, *, output=None):
+    """Build the driving ports without opening a connection. The CLI observes setup diagnostics."""
     from revit_bridge.revit import RevitClient, RevitSettings
-    from revit_harness.auto import Policy
-    from revit_harness.console import Console, Output
     from revit_harness.engine import Harness as Driver
     from revit_harness.local import LocalRevit
     from revit_harness.ports import Ports
     from revit_harness.trace import CallTrace, ObservedModels, Redactor
 
-    redactor = Redactor(os.environ.get("LLM_API_KEY", "").strip(), os.environ.get("REVIT_BRIDGE_TOKEN", "").strip())
-    out = Output(args, redactor)
+    redactor = output.redactor if output is not None else Redactor()
+    redactor.add(os.environ.get("LLM_API_KEY", "").strip(), os.environ.get("REVIT_BRIDGE_TOKEN", "").strip())
+    allow_http = options.allow_http or os.environ.get("LLM_ALLOW_HTTP") == "1"
+    models = load_models(options.models or Path("models.yml"), explicit=options.models is not None, allow_http=allow_http)
+    if models:
+        redactor.add(*(entry.api_key() for entry in models.entries.values()))
+    registry = load_harness(options.harness or Path("harness.yml"), explicit=options.harness is not None)
+    _profiles(registry, models)
+    try:
+        profile = registry.profile(options.profile or registry.default or "roles")
+    except KeyError:
+        raise ConfigError("Unknown harness profile.") from None
+    rows = _routing(models, allow_http)
+    if output is not None:
+        output.state("config", profile=profile.name, roles=rows)
+    if rows["planner"]["key"] == "missing":
+        raise ConfigError("Offline chat is not available in this version. Set the planner's API key in the environment.")
+    settings = RevitSettings.from_env()
+    port = settings.port if options.port is None else options.port
+    if not 1 <= port <= 65535:
+        raise ConfigError("Revit port must be between 1 and 65535.")
+    revit = LocalRevit(client=RevitClient(settings=settings, host=options.host, port=port))
+    if options.trace_requests and output is not None:
+        output.diagnostic("Request traces contain the conversation, including model requests and replies.")
+    trace = CallTrace(options.trace, options.trace_requests, redactor)
+    model_port = ObservedModels(models, allow_http=allow_http, trace=trace)
+    harness = Driver(Ports(revit, model_port, trace), harness=registry, profile=profile, language=options.lang)
+    return harness, redactor, trace
+
+
+async def _drive(args, reader):
+    from revit_harness.console import Console, Output
+    from revit_harness.trace import Redactor
+
+    out = Output(args, Redactor())
     client = None
     console = None
     code = 2
     try:
-        allow_http = args.allow_http or os.environ.get("LLM_ALLOW_HTTP") == "1"
-        models = load_models(args.models or Path("models.yml"), explicit=args.models is not None, allow_http=allow_http)
-        if models:
-            redactor.add(*(entry.api_key() for entry in models.entries.values()))
-        registry = load_harness(args.harness or Path("harness.yml"), explicit=args.harness is not None)
-        _profiles(registry, models)
-        try:
-            profile = registry.profile(args.profile or registry.default or "roles")
-        except KeyError:
-            raise ConfigError("Unknown harness profile.") from None
-        rows = _routing(models, allow_http)
-        out.state("config", profile=profile.name, roles=rows)
-        if rows["planner"]["key"] == "missing":
-            raise ConfigError("Offline chat is not available in this version. Set the planner's API key in the environment.")
-        settings = RevitSettings.from_env()
-        port = settings.port if args.port is None else args.port
-        if not 1 <= port <= 65535:
-            raise ConfigError("Revit port must be between 1 and 65535.")
-        client = RevitClient(settings=settings, host=args.host, port=port)
-        revit = LocalRevit(client=client)
-        if args.trace_requests:
-            out.diagnostic("Request traces contain the conversation, including model requests and replies.")
-        log = CallTrace(args.trace, args.trace_requests, redactor)
-        policy = Policy.from_env(revit.store) if getattr(args, "confirm", None) == "yes" else None
-        model_port = ObservedModels(models, allow_http=allow_http, trace=log)
-        h = Driver(Ports(revit, model_port, log), harness=registry, profile=profile, language=args.lang)
+        h, _, _ = build(args, output=out)
         with out.logs():
             async with h.bound():
-                console = Console(h, args, out, policy)
-                await revit.client()
+                console = Console(h, args, out, reader)
+                client = await h.ports.revit.client()
                 code = await (console.run() if args.command == "run" else console.chat())
     except KeyboardInterrupt:
         code = 130
@@ -155,7 +162,7 @@ async def _drive(args):
     return code
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, reader=None) -> int:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="backslashreplace")
@@ -184,11 +191,13 @@ def main(argv: list[str] | None = None) -> int:
             print(to_json(Event("cli", {"state": "final", "outcome": "error", "exit_code": 2})), flush=True)
         return 2
     if args.command in ("run", "chat"):
+        if reader is None:
+            reader = sys.stdin
         if args.json:
-            for stream in (sys.stdin, sys.stdout):
+            for stream in (reader, sys.stdout):
                 if hasattr(stream, "reconfigure") and not stream.isatty():
                     stream.reconfigure(encoding="utf-8", errors="backslashreplace")
-        return asyncio.run(_drive(args))
+        return asyncio.run(_drive(args, reader))
     try:
         harness = load_harness(args.harness or Path("harness.yml"), explicit=args.harness is not None)
         models = None

@@ -33,6 +33,7 @@ from revit_harness.turn import (
 )
 
 _log = logging.getLogger(__name__)
+MAX_MESSAGE_CHARS = 8000
 
 # TODO(http): request validation, rate limits, device/admin mode checks, no_model
 # HTTP responses and the clear_captures route belong to a web adapter.
@@ -486,6 +487,8 @@ class Harness:
     async def message(self, session: Session, text: str, *, answers: DesignerAnswers | dict | None = None,
                       language: str | None = None, run_label: str | None = None,
                       profile: HarnessProfile | str | None = None) -> AsyncIterator[Event]:
+        if len(text) > MAX_MESSAGE_CHARS:
+            raise ApiError(422, "invalid_message", f"message exceeds {MAX_MESSAGE_CHARS} characters")
         if not text.strip():
             raise ApiError(422, "invalid_args", "message is empty")
         with self._turn(session):

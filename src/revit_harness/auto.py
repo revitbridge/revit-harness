@@ -2,9 +2,11 @@
 import json
 import os
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 
+from revit_bridge.capabilities import ToolStore
 from revit_bridge.capabilities.schema import NUMERIC_TYPES
 from revit_bridge.spec.models import Source, TaskSpec
 
@@ -156,12 +158,12 @@ class Policy:
     max_steps: int = 8
 
     @classmethod
-    def from_env(cls, store):
-        extra = {s.strip().casefold() for s in os.environ.get("AUTO_RUN_EXCLUDE", "").split(",") if s.strip()}
-        if extra and extra - {tool.name.casefold() for tool in store.list_tools()}:
+    def from_env(cls, env: Mapping[str, str] = os.environ, *, store=None):
+        extra = {s.strip().casefold() for s in env.get("AUTO_RUN_EXCLUDE", "").split(",") if s.strip()}
+        if extra and extra - {tool.name.casefold() for tool in (store or ToolStore()).list_tools()}:
             raise ConfigError("AUTO_RUN_EXCLUDE contains an unknown tool")
         try:
-            limit = int(os.environ.get("AUTO_RUN_MAX_STEPS", "").strip() or 8)
+            limit = int(env.get("AUTO_RUN_MAX_STEPS", "").strip() or 8)
         except ValueError:
             raise ConfigError("AUTO_RUN_MAX_STEPS must be an integer") from None
         if not 1 <= limit <= 20:
@@ -205,7 +207,7 @@ def inspect(event, session, user_message, policy=Policy()):
         return "unverified_evidence"
     if selection_for_card(spec, pack, session):
         return "unverified_evidence"
-    words = (plan.original_request if plan and plan.current else session.request_text) + "\n" + user_message
+    words = (plan.original_request if plan and plan.current else session.request_text) + "\n" + (user_message or "")
     answers = plan.answers if plan and plan.current else session.request_answers
     declared = {p["name"]: p for p in pack.parameters}
     results = {ident: result for (device, ident), result in session.read_results.items() if device == scope}
@@ -251,3 +253,26 @@ def inspect(event, session, user_message, policy=Policy()):
             continue
         return "unverified_evidence"
     return None
+
+
+async def decide(harness, session, turn_events, user_message, policy) -> str | None:
+    """Consume a live turn with bound ports. Only its first proposal can authorize a run."""
+    first = None
+    reason = None
+    replaced = False
+    async for event in turn_events:
+        if event.name == "spec":
+            if first is None:
+                first = event.data
+                # Turn preparation clears designer_message when the open form's items were verified.
+                if not session.designer_message:
+                    user_message = None
+            else:
+                replaced = True
+            refusal = inspect(event.data, session, user_message, policy)
+            reason = reason or refusal
+    if reason:
+        return reason
+    if first is None or replaced or harness.pending(session) != first["spec"]:
+        return "not_ready"
+    return inspect(first, session, user_message, policy)

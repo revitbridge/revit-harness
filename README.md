@@ -24,8 +24,8 @@ errors exit with status 2. A valid mapping with an unset key reports `missing`.
 
 Open the Revit add-in and a model. From an activated environment, run
 `revit-harness` directly. From a checkout, prefix it with `uv run`.
-For a shared xAI endpoint, set `XAI_MODEL` to a model ID available to your
-account and supply `XAI_API_KEY` through your environment. In a directory
+For a shared xAI endpoint, set `XAI_MODEL` to the model ID from your xAI
+console and supply `XAI_API_KEY` through your environment. In a directory
 without a `models.yml`, these commands use the three `LLM_*` variables.
 
 PowerShell
@@ -74,7 +74,7 @@ Start with `chat` to work through an entire plan in one session.
 | 0 | Answer delivered, card displayed, decision completed, or chat closed. |
 | 2 | Invalid arguments, configuration or input. |
 | 3 | An open form needs input from a designer. |
-| 4 | A model or engine error ended the turn. |
+| 4 | A model or engine error ended `run`. In `chat`, the error ends the turn. The prompt returns (`ready` in JSON), and quitting exits with 0. |
 | 5 | The Revit add-in is unreachable. |
 | 6 | Unattended confirmation refused the proposal. |
 | 130 | A one-shot run was interrupted. |
@@ -133,8 +133,8 @@ raise SystemExit(p.wait())
 `--trace calls.jsonl --label trial-1` records UTC time, label, session ID,
 turn, round, role, actual model and entry, profile, plan and step IDs, elapsed
 milliseconds and input, output, cache-read and cache-write tokens. Unknown
-counts are JSON null. Failed or interrupted calls can have a trace row without
-an engine usage event.
+counts are JSON null. Failed or interrupted calls carry `"failed": true` in
+the trace and can have a row without an engine usage event.
 
 `--trace-requests requests` also writes numbered JSON files with the outgoing
 request body, reply text and any returned tool calls. The directory can be

@@ -9,8 +9,8 @@ from types import SimpleNamespace
 import pytest
 from revit_bridge.evidence.ledger import Ledger
 
-from revit_harness import captures, plans, ports, questions, tools
-from revit_harness.cli import main
+from revit_harness import auto, captures, plans, ports, questions, roles, tools
+from revit_harness.cli import build, main
 from revit_harness.engine import Harness, answers_for
 from revit_harness.events import Event, from_json, to_json
 from revit_harness.trace import ObservedModels
@@ -50,8 +50,8 @@ def cli(tmp_path, revit, monkeypatch, capsys):
         monkeypatch.delenv(var, raising=False)
 
     def invoke(*args, stdin="", tty=False):
-        monkeypatch.setattr(sys, "stdin", (Terminal if tty else io.StringIO)(stdin))
-        code = main(list(args))
+        source = (Terminal if tty else io.StringIO)(stdin)
+        code = main(list(args), reader=SimpleNamespace(readline=source.readline, isatty=source.isatty))
         out, err = capsys.readouterr()
         assert cases.FAKE_KEY not in out + err
         events = [from_json(s) for s in out.splitlines()] if "--json" in args else []
@@ -98,12 +98,13 @@ def test_run_card_modes(cli, model, revit, flags, tty, reply, who):
         assert not rows
 
 
-def test_nonterminal_form_and_error(cli, model):
+def test_nonterminal_form_and_error(cli, model, tmp_path):
     model.script("planner", tool_turn(("ask_designer", cases.FORM)))
     result = cli("run", "place wall")
     assert result.code == 3 and "1. Base level?" in result.out and "2) L2" in result.out
-    failed = cli("run", "hello", "--json")
+    failed = cli("run", "hello", "--json", "--trace", "calls")
     assert failed.code == 4 and "script of planner exhausted" in failed.err
+    assert json.loads((tmp_path / "calls").read_text())["failed"] is True
 
 
 def test_unreachable_and_unknown_profile(cli):
@@ -135,6 +136,23 @@ def test_chat_full_session(cli, model, revit, wire):
         assert "calls=3" in result.out and "calls=1" in result.out and "No plan" in result.out
 
 
+@pytest.mark.parametrize("wire", [False, True])
+def test_chat_resumes_after_error(cli, model, tmp_path, wire):
+    model.script("planner", {"finish": "length"}, text_turn("Recovered."))
+    lines = ['{"message":"first"}', '{"message":"second"}', '{"quit":true}'] if wire else ["first", "second", "/quit"]
+    result = cli("chat", *(["--json"] if wire else []), "--trace", "calls", stdin="\n".join(lines), tty=not wire)
+    assert result.code == 0 and "max_tokens" in result.err
+    if wire:
+        assert "".join(e.data for e in result.events if e.name == "token") == "Recovered."
+        error = next(i for i, e in enumerate(result.events) if e.name == "error")
+        assert result.events[error + 1] == Event("cli", {"state": "ready"})
+        assert result.states[-1]["outcome"] == "quit"
+    else:
+        assert result.err.count("harness> ") == 3 and "Recovered." in result.out
+    failed, recovered = [json.loads(line) for line in (tmp_path / "calls").read_text().splitlines()]
+    assert failed["failed"] is True and not recovered.get("failed")
+
+
 def test_chat_decline_switch_profile_and_default(cli, model, tmp_path, revit):
     (tmp_path / "harness.yml").write_text("profiles: {short: {base: single}}\ndefault: short\n")
     model.script("single", proposal(), text_turn("Card."))
@@ -145,7 +163,7 @@ def test_chat_decline_switch_profile_and_default(cli, model, tmp_path, revit):
     assert not writes(revit) and not Ledger().recent()
 
 
-def test_interrupted_turn_releases_lock_and_closes_stage(cli, model, monkeypatch):
+def test_interrupted_turn_releases_lock_and_closes_stage(cli, model, monkeypatch, tmp_path):
     original = ObservedModels.stream
     once = True
     def interrupt(self, *args, **kwargs):
@@ -156,10 +174,12 @@ def test_interrupted_turn_releases_lock_and_closes_stage(cli, model, monkeypatch
         return original(self, *args, **kwargs)
     monkeypatch.setattr(ObservedModels, "stream", interrupt)
     model.script("planner", text_turn("Still here."))
-    result = cli("chat", "--json", stdin='{"message":"first"}\n{"message":"second"}\n{"quit":true}')
+    result = cli("chat", "--json", "--trace", "calls", stdin='{"message":"first"}\n{"message":"second"}\n{"quit":true}')
     assert result.code == 0 and "".join(e.data for e in result.events if e.name == "token") == "Still here."
     assert [e.data["status"] for e in result.events if e.name == "stage"] == ["start", "end", "start", "end"]
     assert [s["state"] for s in result.states].count("ready") == 3
+    interrupted, recovered = [json.loads(line) for line in (tmp_path / "calls").read_text().splitlines()]
+    assert interrupted["failed"] is True and not recovered.get("failed")
 
 
 def test_json_matches_direct_engine(cli, local, runner, model, monkeypatch):
@@ -209,6 +229,45 @@ def test_redacts_key_in_inputs_diagnostics_and_dumps(cli, model, tmp_path):
                                     for p in [tmp_path / "calls", *(tmp_path / "requests").glob("*.json")])
     result = cli("run", "hi", "--models", cases.FAKE_KEY, "--json", "--debug")
     assert result.code == 2 and "Traceback" in result.err
+
+
+def test_json_tokens_redact_another_entry_across_three_deltas(cli, model, tmp_path, monkeypatch):
+    key = "test-only-secondary-secret"
+    monkeypatch.setenv("EXAMPLE_OTHER_KEY", key)
+    (tmp_path / "models.yml").write_text(
+        "models:\n"
+        "  main: {base_url: https://fake.example/v1, model: main, api_key_env: LLM_API_KEY}\n"
+        "  other: {base_url: https://fake.example/v1, model: other, api_key_env: EXAMPLE_OTHER_KEY}\n"
+        "roles: {planner: main}\n", encoding="ascii")
+    model.pieces = 3
+    model.script("planner", text_turn("[" + key + "] test-"))
+    result = cli("run", "hello", "--json")
+    assert result.code == 0
+    assert "".join(e.data for e in result.events if e.name == "token") == "[[redacted]] test-"
+    assert key not in result.out + result.err
+
+
+def test_json_token_boundaries_when_prefix_is_harmless(capsys):
+    from revit_harness.console import Output
+    from revit_harness.trace import Redactor
+    output = Output(SimpleNamespace(json=True, debug=False), Redactor("test-only-secondary-secret"))
+    events = [Event("token", v) for v in ("a test-", "only-", "example\ud800", "test-")]
+    events += [Event("done", None), Event("token", "tail test-")]
+    for event in events:
+        output.event(event)
+    output.end_text()
+    assert capsys.readouterr().out.splitlines() == [to_json(e) for e in events]
+
+
+def test_build_returns_shared_ports_redactor_and_trace(cli, tmp_path, revit, monkeypatch):
+    monkeypatch.setenv("REVIT_BRIDGE_TOKEN", "fake-bridge-token")
+    options = SimpleNamespace(models=None, harness=None, profile="single", lang="en", host="127.0.0.1",
+                              port=revit.port, allow_http=False, trace=tmp_path / "calls", trace_requests=None)
+    h, redactor, trace = build(options)
+    assert (h.profile.name, h.language) == ("single", "en")
+    assert redactor.keys == {cases.FAKE_KEY, "fake-bridge-token"}
+    assert trace.redactor is redactor and h.ports.call_log is h.ports.models.trace is trace
+    assert trace.path == tmp_path / "calls" and not revit.requests
 
 
 def test_first_plan_card_only(cli, model, revit):
@@ -272,6 +331,64 @@ def test_form_on_terminal_resumes_same_request(cli, model):
     result = cli("run", "Which level?", stdin="2\n", tty=True)
     assert result.code == 0 and "Chose L2." in result.out
     assert "Base level? L2" in str(model.requests[1])
+
+
+def test_long_form_caps_visible_message_and_keeps_all_verified_items(cli, model):
+    options = [{"label": str(i) * 500, "value": i} for i in range(1, 7)]
+    form = {"questions": [{"id": name, "text": "Which options?", "multiple": True, "options": options}
+                          for name in ("first", "second", "third")]}
+    model.script("planner", tool_turn(("ask_designer", form)), text_turn("Received."))
+    result = cli("run", "Choose", tty=True, stdin="1,2,3,4,5,6\n" * 3)
+    assert result.code == 0
+    message = model.requests[1]["messages"][-1]["content"]
+    summary, verified = message.split("\n\n" + roles.ANSWERS_PREFIX + " ")
+    assert len(summary) == 8000 and len(json.loads(verified.splitlines()[0])["items"]) == 18
+
+
+@pytest.mark.parametrize("supported", [False, True])
+def test_yes_form_label_cannot_support_another_binding(cli, model, revit, monkeypatch, supported):
+    inspected_messages = []
+    inspect = auto.inspect
+
+    def record(card, session, user_message, policy):
+        inspected_messages.append(user_message)
+        return inspect(card, session, user_message, policy)
+
+    monkeypatch.setattr(auto, "inspect", record)
+    card = draft()
+    card["parameters"][0]["evidence"] = "L1"
+    message = BRIEF if supported else BRIEF.replace("level_name=L1, ", "")
+    model.script("planner", tool_turn(("ask_designer", cases.FORM)), proposal(card), text_turn("Review."))
+    model.script("supervisor", json_turn(cases.DONE))
+    result = cli("run", message, "--yes", "--json", tty=True, stdin="1\n")
+    assert "Base level? L1" in str(model.requests[1])
+    assert result.code == (0 if supported else 6)
+    assert len(writes(revit)) == len(Ledger().recent()) == int(supported)
+    assert inspected_messages == ([None, None] if supported else [None])
+    if not supported:
+        assert "unverified_evidence" in result.err
+
+
+@pytest.mark.parametrize("bad_index", [0, 1, None], ids=["first-bad", "second-bad", "both-supported"])
+def test_yes_refuses_replaced_card(cli, model, revit, bad_index):
+    cards = [draft(task="First wall"), draft(task="Second wall")]
+    if bad_index is not None:
+        cards[bad_index]["parameters"][3]["evidence"] = "estimated"
+    model.script("planner", tool_turn(*[("propose_spec", {"spec": card}) for card in cards]), text_turn("Review."))
+    result = cli("run", BRIEF, "--yes", "--json")
+    assert [e.data["spec"]["task"] for e in result.events if e.name == "spec"] == ["First wall", "Second wall"]
+    assert result.code == 6 and not writes(revit) and not Ledger().recent()
+    assert ("unverified_evidence" if bad_index is not None else "not_ready") in result.err
+
+
+def test_yes_refusal_ends_run_before_a_later_form(cli, model, revit):
+    card = draft()
+    card["parameters"][3]["evidence"] = "estimated"
+    model.script("planner", tool_turn(("propose_spec", {"spec": card}), ("ask_designer", cases.FORM)))
+    result = cli("run", BRIEF, "--yes", "--json", tty=True, stdin="1\n")
+    assert result.code == 6 and "unverified_evidence" in result.err
+    assert any(e.name == "questions" for e in result.events)
+    assert len(model.requests) == 1 and not writes(revit) and not Ledger().recent()
 
 
 def test_python_profile_and_language_overrides(local, runner, model, monkeypatch):

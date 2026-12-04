@@ -90,10 +90,10 @@ roles:
 
 #
 # xAI Grok. Copy this YAML block into models.yml, remove the comment markers
-# and select the model ID enabled for your account. All roles inherit planner.
+# and take the id from your xAI console. All roles inherit planner.
 #
 # models:
-#   grok: { base_url: https://api.x.ai/v1, model: grok-4.7, api_key_env: XAI_API_KEY, api: responses }
+#   grok: { base_url: https://api.x.ai/v1, model: YOUR_GROK_MODEL_ID, api_key_env: XAI_API_KEY }
 # roles:
 #   planner: grok
 #
@@ -101,6 +101,6 @@ roles:
 # entry alongside grok above and add "analyst: relay" under roles.
 #
 # models:
-#   relay: { base_url: https://openrouter.ai/api/v1, model: openrouter/auto, api_key_env: RELAY_API_KEY }
+#   relay: { base_url: https://openrouter.ai/api/v1, model: YOUR_RELAY_MODEL_ID, api_key_env: RELAY_API_KEY }
 # roles:
 #   planner: relay
