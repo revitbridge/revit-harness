@@ -9,3 +9,5 @@ dist/
 !.env.example
 *.token
 .secrets/
+pytest-cache-files-*/
+.r1-tmp/

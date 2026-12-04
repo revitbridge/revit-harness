@@ -1,0 +1,38 @@
+# Copy to ./harness.yml or pass --harness FILE. Profile names are 1-32
+# lowercase ASCII letters, digits or underscores. Quote names that YAML would
+# read as a boolean or number. Built-in names, auto and mixed are reserved.
+profiles:
+  measured:
+    base: roles_analyst
+    roles:
+      # The reviewer is available on either roles base.
+      scout: off
+      reviewer: off
+      looker: off
+    # Entry names refer to models.yml.
+    # A missing or unconfigured entry falls back to the role's normal target.
+    escalate:
+      planner: main        # A supervisor retry or the next call after a reviewer send-back.
+      analyst: main        # A single repair of malformed JSON.
+      supervisor: main     # A single repair of malformed JSON.
+    budget:
+      model_calls: 24        # 1-200 calls across all roles in one request.
+      seconds: 300           # 10-1800 seconds, checked before each call.
+  brief:
+    base: single
+    budget: {model_calls: 4}
+  # reviewed:
+  #   base: roles
+  #   roles: {reviewer: on}
+  #   escalate: {reviewer: main, planner: main}
+  # researched:
+  #   base: roles_analyst
+  #   roles: {scout: on}
+  #   escalate: {scout: main}  # Only the JSON repair uses this entry.
+  # Map looker to a vision-capable entry in models.yml.
+  # pictured:
+  #   base: roles
+  #   roles: {looker: on}
+
+# Optional default profile.
+# default: measured
