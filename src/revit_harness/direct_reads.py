@@ -60,6 +60,8 @@ async def try_read(spec, session, *, step=None):
     pack = readers.load(name)
     if pack is None or not (pack.read_only or pack.ui_only):
         return None
+    if pack.ui_only and not ports.current().allow_direct_ui:
+        return None  # The host can present a card for this UI action.
     if step and step.status != "pending":
         return {"error": "invalid_step", "message": "Omit step_id for a supporting read or revise the plan."}
     if limit := reserve_direct_run(session):

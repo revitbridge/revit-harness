@@ -16,11 +16,14 @@ uv run revit-harness check --models models.example.yml --harness harness.example
   `turn.py` runs the model and tool loops. `roles.py` exposes the role hand-offs.
   `events.py` defines structured events and their SSE and JSON-line serialization.
 
-- `cli.py` parses arguments and binds one harness on one event loop.
+- `cli.py` parses arguments and builds one harness on one event loop.
   `console.py` drives terminal and JSON-line sessions. `auto.py` checks an
   unattended proposal against the web host's evidence rules before confirming.
   `trace.py` records per-call usage and opt-in request bodies. Request tracing
   observes the final transport payload without access to HTTP headers.
+- `mcp_server.py` exposes the five stdio tools. Each request binds ports in
+  its own task. `driver.py` shares form composition, evidence collection and
+  interrupted-turn cleanup with the console.
 
 - Keep model-facing handlers in `tools.py` and `direct_reads.py`. Bind their
   dependencies with `ports.use(Ports(...))`. `local.py` supplies the TCP
@@ -35,6 +38,12 @@ uv run revit-harness check --models models.example.yml --harness harness.example
   `Harness.collect()`. A yielding generator must never own a port binding.
 
 - Keep FastAPI and Starlette out of core modules. Keep the CLI usable without a web host.
+- Keep MCP SDK imports inside `mcp_server.py`. Only the designer approves a
+  write. Request and answer may read Revit and prepare a card. Only confirm
+  can execute it, under the owner's startup mode. Default to human
+  elicitation and keep the card pending if a prompt fails. Auto must use
+  `auto.decide` on the proposing turn. Client mode requires the owner's
+  per-call permission prompt. Never accept a caller-provided confirmer.
 - Use httpx for OpenAI-compatible HTTP. Do not use a vendor LLM SDK.
 - Access Revit only through the published `revit_bridge` package.
 - Read API keys only from the environment. Never put a key in a file, log, event or trace.

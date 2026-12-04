@@ -169,7 +169,7 @@ def test_missing_explicit_file(cli, option):
     assert result.returncode == 2 and "absent.yml" in result.stderr
 
 
-@pytest.mark.parametrize("name", ["run", "chat", "mcp", "bench", "unknown"])
+@pytest.mark.parametrize("name", ["run", "chat", "bench", "unknown"])
 def test_unavailable_command(cli, name):
     result = cli(name)
     assert result.returncode == 2 and "not available in this version" in result.stderr

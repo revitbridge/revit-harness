@@ -3,16 +3,15 @@ import asyncio
 import json
 import logging
 import os
-import re
 import signal
 import sys
 import threading
 import traceback
-from contextlib import aclosing, contextmanager
+from contextlib import contextmanager
 
 from revit_harness import auto
 from revit_harness.config_file import ConfigError
-from revit_harness.engine import MAX_MESSAGE_CHARS, answers_for
+from revit_harness.driver import DesignerInput, drive_turn, form_reply
 from revit_harness.errors import ApiError
 from revit_harness.events import Event, to_json
 from revit_harness.llm import clean_surrogates
@@ -74,7 +73,7 @@ class Output:
         print(self.redactor.clean(message), file=sys.stderr, flush=True)
 
     @contextmanager
-    def logs(self):
+    def logs(self, *extra_names):
         """Route library warnings, including exception diagnostics, through the same redactor."""
         output = self
 
@@ -83,7 +82,7 @@ class Output:
                 output.diagnostic(self.format(record) if output.debug else record.getMessage())
 
         handler = Handler()
-        loggers = [logging.getLogger(name) for name in ("revit_harness", "revit_bridge")]
+        loggers = [logging.getLogger(name) for name in ("revit_harness", "revit_bridge", *extra_names)]
         previous = [(logger.handlers, logger.propagate) for logger in loggers]
         try:
             for logger in loggers:
@@ -182,7 +181,7 @@ class Console:
         self.policy = policy
         self.profile = harness.profile
         self.card_event = None
-        self.last_message = None
+        self.designer = DesignerInput()
         self.outcome = "answered"
 
     def read_line(self, prompt=""):
@@ -195,7 +194,6 @@ class Console:
             return line.rstrip("\r\n")
 
     async def turn(self, stream, *, message_turn=False, stop_after_plan_report=False):
-        stages = []
         code = 0
         refusal = None
         proposed = False
@@ -208,64 +206,37 @@ class Console:
             interrupted = True
             loop.call_soon_threadsafe(task.cancel)
 
-        async def displayed():
+        async def display(event):
             nonlocal code, proposed
-            async for event in stream:
-                data = event.data
-                if event.name == "stage":
-                    if data["status"] == "start":
-                        stages.append(data)
-                    else:
-                        stages.pop()
-                if event.name == "spec":
-                    self.card_event = data
-                    proposed = True
-                    if (data.get("reconcile_error") or {}).get("error") == "revit_unreachable":
-                        code = 5
-                if event.name == "error":
-                    code = code or 4
-                if event.name == "execution" and data.get("error") == "revit_unreachable":
+            data = event.data
+            if event.name == "spec":
+                self.card_event = data
+                proposed = True
+                if (data.get("reconcile_error") or {}).get("error") == "revit_unreachable":
                     code = 5
-                if event.name == "tool" and data["status"] == "error":
-                    try:
-                        result = json.loads(data.get("preview", ""))
-                    except ValueError:
-                        result = {}
-                    if isinstance(result, dict) and result.get("error") == "revit_unreachable":
-                        code = 5
-                self.out.event(event)
-                yield event
-                if stop_after_plan_report and event.name == "token":
-                    # The supervisor has committed its verdict. Close before the next planner segment.
-                    break
+            if event.name == "error":
+                code = code or 4
+            if event.name == "execution" and data.get("error") == "revit_unreachable":
+                code = 5
+            if event.name == "tool" and data["status"] == "error":
+                try:
+                    result = json.loads(data.get("preview", ""))
+                except ValueError:
+                    result = {}
+                if isinstance(result, dict) and result.get("error") == "revit_unreachable":
+                    code = 5
+            self.out.event(event)
 
         try:
             with _sigint(cancel):
-                async with aclosing(stream), aclosing(displayed()) as events:
-                    if message_turn and self.policy is not None:
-                        refusal = await auto.decide(self.h, self.s, events, self.last_message, self.policy)
-                    else:
-                        async for _ in events:
-                            pass
+                refusal = await drive_turn(self.h, self.s, stream, display,
+                                          policy=self.policy if message_turn else None,
+                                          user_message=self.designer.original, stop_after_plan_report=stop_after_plan_report)
         except (KeyboardInterrupt, asyncio.CancelledError) as exc:
             if isinstance(exc, asyncio.CancelledError):
                 if not interrupted:
                     raise
                 task.uncancel()
-            for stage in reversed(stages):
-                self.out.event(Event("stage", {"role": stage["role"], "model": stage["model"], "status": "end"}))
-            # A provider requires a tool response for every ID in the preceding
-            # assistant message. A cancelled tool can have an unknown outcome.
-            replied = set()
-            for message in reversed(self.s.history):
-                if message["role"] == "tool":
-                    replied.add(message["tool_call_id"])
-                    continue
-                for call in message.get("tool_calls", []):
-                    if call["id"] not in replied:
-                        self.s.add({"role": "tool", "tool_call_id": call["id"],
-                                    "content": '{"error":"turn_interrupted"}'})
-                break
             self.out.diagnostic("Turn cancelled.")
             self.out.state("cancelled")
             self.outcome = "cancelled"
@@ -294,20 +265,15 @@ class Console:
         return code
 
     async def message(self, text, answers=None):
-        if answers is None:
-            self.last_message = text
-        language = self.args.lang or ("zh" if re.search(r"[\u3400-\u9fff]", text) else "en")
-        stream = self.h.message(self.s, text, answers=answers, language=language,
-                                profile=self.profile, run_label=self.args.label)
+        language = self.s.language if answers is not None else self.args.lang
+        stream = self.designer.message(self.h, self.s, text, answers=answers, language=language,
+                                       profile=self.profile, run_label=self.args.label)
         return await self.turn(stream, message_turn=True)
 
     async def answer(self, replies):
         form = self.h.pending_form(self.s)
-        answers = answers_for(form, replies)
-        # Send the visible labels, even when the user typed option numbers.
-        text = "\n".join(f"{i}. {q['text']} " + ", ".join(item["label"] for item in answers["items"]
-                         if item["id"] == q["id"]) for i, q in enumerate(form["questions"], 1))
-        return await self.message(text[:MAX_MESSAGE_CHARS], answers)
+        text, answers = form_reply(form, replies, self.s.language)
+        return await self.message(text, answers)
 
     async def confirm(self, yes, *, unattended=False):
         plan = self.s.plan
@@ -321,7 +287,8 @@ class Console:
             self.card_event = None
             self.outcome = "declined"
             return 0
-        stream = self.h.confirm(self.s, confirmed_by=who, run_label=self.args.label, profile=self.profile)
+        options = dict(confirmed_by=who, run_label=self.args.label, profile=self.profile)
+        stream = auto.confirm(self.h, self.s, **options) if unattended else self.h.confirm(self.s, **options)
         return await self.turn(stream, stop_after_plan_report=bool(unattended and self.s.plan and self.s.plan.current))
 
     async def answer_forms(self, code):

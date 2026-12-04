@@ -8,11 +8,13 @@ from types import SimpleNamespace
 import pytest
 
 from revit_harness import llm, models, ports, roles
+from revit_harness.driver import outcome
 from revit_harness.engine import Harness, TurnOptions
 from revit_harness.errors import ApiError
 from revit_harness.events import Event
 from revit_harness.local import LocalRevit
 from revit_harness.profiles import Budget, HarnessProfile
+from revit_harness.trace import Redactor
 from tests import parity_cases as cases
 from tests.fake_model import json_turn, text_turn, tool_turn
 from tests.fake_revit import model_handler
@@ -38,6 +40,21 @@ def data(events, name):
 
 def wall(*additional_calls):
     return tool_turn(("propose_spec", {"spec": spec_for("create_wall", **WALL)}), *additional_calls)
+
+
+def test_outcome_without_transport(harness, runner, model):
+    h = harness()
+    s = h.session()
+    model.script("planner", wall(), text_turn("Ready."))
+    events = runner.run(h.collect(h.message, s, "Build a wall."))
+    redactor = Redactor(cases.FAKE_KEY)
+    card, = data(events, "spec")
+    assert outcome(h, s, iter(events), redactor=redactor) == {
+        "session_id": s.session_id, "state": "card", "text": "Ready.", "card": card}
+    errors = [Event("error", {"detail": "Earlier failure"}), Event("error", {"detail": cases.FAKE_KEY})]
+    assert outcome(h, s, errors, redactor=redactor) == {
+        "session_id": s.session_id, "state": "error", "text": "[redacted]", "code": "turn_error",
+        "errors": [{"detail": "Earlier failure"}, {"detail": "[redacted]"}]}
 
 
 def test_message_length_checked_before_turn_lock(harness, runner, model):

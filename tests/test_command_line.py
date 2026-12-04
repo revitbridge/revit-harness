@@ -13,6 +13,7 @@ from revit_harness import auto, captures, plans, ports, questions, roles, tools
 from revit_harness.cli import build, main
 from revit_harness.engine import Harness, answers_for
 from revit_harness.events import Event, from_json, to_json
+from revit_harness.session import Session
 from revit_harness.trace import ObservedModels
 from tests import parity_cases as cases
 from tests.fake_model import USAGE_SHAPES, json_turn, text_turn, tool_turn
@@ -127,7 +128,7 @@ def test_chat_full_session(cli, model, revit, wire):
     result = cli("chat", *(["--json"] if wire else []), stdin="\n".join(lines))
     assert result.code == 0 and cases.DONE["report"] in result.out
     assert len(writes(revit)) == 1 and Ledger().recent()[0]["confirmed_by"] == "designer:cli"
-    assert "Base level? L1" in str(model.requests_of("planner")[1])
+    assert "Base level?: L1" in str(model.requests_of("planner")[1])
     if wire:
         assert [s["state"] for s in result.states] == [
             "config", "ready", "profile", "ready", "form", "ready", "card", "ready", "confirmation", "ready", "final"]
@@ -307,16 +308,15 @@ def test_yes_refuses_without_issuing_confirmation(cli, model, revit, monkeypatch
     elif reason == "not_ready":
         spec["parameters"][0].update(value="missing-level")
     else:
-        # A one-shot CLI normally has no previous steps. Seed the two host session guards.
-        original = Harness.session
-        def seeded(h, *args, **kwargs):
-            s = original(h, *args, **kwargs)
+        # Seed the guards after the new designer message resets them.
+        original = Session.next_turn
+        def seeded(s):
             if reason == "step_limit":
                 s.auto_count = 8
             else:
                 s.auto_pause_reason = reason
-            return s
-        monkeypatch.setattr(Harness, "session", seeded)
+            return original(s)
+        monkeypatch.setattr(Session, "next_turn", seeded)
     model.script("planner", proposal(spec), text_turn("Review the card."))
     result = cli("run", BRIEF, "--yes", "--json")
     assert result.code == 6 and any(e.name == "spec" for e in result.events)
@@ -330,7 +330,7 @@ def test_form_on_terminal_resumes_same_request(cli, model):
     model.script("planner", tool_turn(("ask_designer", cases.FORM)), text_turn("Chose L2."))
     result = cli("run", "Which level?", stdin="2\n", tty=True)
     assert result.code == 0 and "Chose L2." in result.out
-    assert "Base level? L2" in str(model.requests[1])
+    assert "Base level?: L2" in str(model.requests[1])
 
 
 def test_long_form_caps_visible_message_and_keeps_all_verified_items(cli, model):
@@ -343,6 +343,18 @@ def test_long_form_caps_visible_message_and_keeps_all_verified_items(cli, model)
     message = model.requests[1]["messages"][-1]["content"]
     summary, verified = message.split("\n\n" + roles.ANSWERS_PREFIX + " ")
     assert len(summary) == 8000 and len(json.loads(verified.splitlines()[0])["items"]) == 18
+
+
+def test_form_limit_counts_browser_utf16_units(cli, model):
+    label = "\U0001f642" * 500
+    options = [{"label": label, "value": i} for i in range(4)]
+    questions = [{"id": str(i), "text": "Choices?", "multiple": True, "options": options} for i in range(2)]
+    model.script("planner", tool_turn(("ask_designer", {"questions": questions})), text_turn("Received."))
+    result = cli("run", "Choose", tty=True, stdin="1,2,3,4\n" * 2)
+    assert result.code == 0
+    summary = model.requests[1]["messages"][-1]["content"].split("\n\n", 1)[0]
+    expected = "\n".join(f"{i}. Choices?: " + ", ".join([label] * 4) for i in (1, 2))
+    assert summary == expected.encode("utf-16-le")[:16000].decode("utf-16-le", errors="replace")
 
 
 @pytest.mark.parametrize("supported", [False, True])
@@ -361,7 +373,7 @@ def test_yes_form_label_cannot_support_another_binding(cli, model, revit, monkey
     model.script("planner", tool_turn(("ask_designer", cases.FORM)), proposal(card), text_turn("Review."))
     model.script("supervisor", json_turn(cases.DONE))
     result = cli("run", message, "--yes", "--json", tty=True, stdin="1\n")
-    assert "Base level? L1" in str(model.requests[1])
+    assert "Base level?: L1" in str(model.requests[1])
     assert result.code == (0 if supported else 6)
     assert len(writes(revit)) == len(Ledger().recent()) == int(supported)
     assert inspected_messages == ([None, None] if supported else [None])
