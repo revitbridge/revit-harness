@@ -288,7 +288,7 @@ def approval_prompt(spec, pack, redactor):
 
 class MCPHost:
     def __init__(self, options, output):
-        self.h, self.redactor, self.trace = cli.build(options, output=output)
+        self.h, self.redactor, self.trace = cli.build(cli.BuildOptions.from_cli(options), output=output)
         self.output = output
         self.mode = options.confirm
         self.label = options.label

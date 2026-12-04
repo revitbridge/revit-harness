@@ -6,6 +6,10 @@ This project follows the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/
 
 ### Added
 
+- In-process task benchmarks across profiles, with per-role usage, trace
+  cross-checks, repeat statistics, partial results and offline comparisons.
+- Synthetic report turns through `Harness.report` and explicit, opt-in
+  bench execution with designer attribution and unattended evidence checks.
 - `run` and `chat` commands with streamed events, terminal forms, designer
   confirmation, per-turn profile selection and a UTF-8 JSON-lines protocol.
 - Unattended first-card confirmation with the web host's evidence, selection,

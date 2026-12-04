@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 from collections.abc import AsyncIterator
@@ -28,7 +29,7 @@ from revit_harness.questions import DesignerAnswers
 from revit_harness.selection import uses_current_selection
 from revit_harness.session import Session, SessionStore
 from revit_harness.turn import (
-    HISTORY_WINDOW, MAX_TOOL_ROUNDS, ROLE, LoopResult, Turn, build_system_prompt,
+    HISTORY_WINDOW, MAX_EXECUTION_CHARS, MAX_TOOL_ROUNDS, ROLE, LoopResult, Turn, build_system_prompt,
     capture_parts, execution_message, execution_roles, message_roles,
 )
 
@@ -317,17 +318,20 @@ async def _drive(profile, options, session, message, *, answers=None, language=N
     try:
         targets, form_routing = await _targets(profile, execution, stop_reply, form_routing, visible, options, step)
     except LLMError as exc:
-        # The caller has already run the pack, just as the page had its receipt
-        # before asking for a report. Deliver it even if the model went offline.
+        # A valid receipt still reaches the caller when its report model is
+        # offline. A rejected receipt must not mask the model error or be echoed.
         if execution is not None:
-            yield Event("execution", deepcopy(execution))
+            try:
+                receipt = _check_report(session, plan, step, execution)
+            except ApiError:
+                pass
+            else:
+                yield Event("execution", deepcopy(receipt))
         yield Event("error", {"detail": str(exc)})
         return
-    text = _compose_text(message, execution, verified, pending)
     if execution is not None:
         execution = _check_report(session, plan, step, execution)
-        if step:
-            text = execution_message(execution)
+    text = _compose_text(message, execution, verified, pending)
     for item in entries:
         if item.hidden:
             item.anchor = None
@@ -506,6 +510,26 @@ class Harness:
                 async for event in stream:
                     yield event
 
+    def _report_turn(self, session, receipt, profile, language, run_label):
+        return _drive(self._profile(profile), self.options, session, None, execution=receipt,
+                      language=language or self.language or session.language, run_label=run_label)
+
+    async def report(self, session: Session, receipt: dict, *, run_label: str | None = None,
+                     profile: HarnessProfile | str | None = None, language: str | None = None) -> AsyncIterator[Event]:
+        """Review a page-style execution result. An active plan requires its own confirmed receipt."""
+        if not isinstance(receipt, dict):
+            raise ApiError(422, "invalid_args", "execution must be a JSON object")
+        try:
+            size = len(json.dumps(receipt, ensure_ascii=False, allow_nan=False))
+        except (ValueError, TypeError, RecursionError):
+            raise ApiError(422, "invalid_args", "execution must be a JSON object") from None
+        if size > MAX_EXECUTION_CHARS:
+            raise ApiError(422, "invalid_args", f"execution is too large: {size} characters as JSON, at most {MAX_EXECUTION_CHARS}")
+        with self._turn(session):
+            async with aclosing(self._report_turn(session, deepcopy(receipt), profile, language, run_label)) as stream:
+                async for event in stream:
+                    yield event
+
     async def confirm(self, session: Session, *, confirmed_by: str = "designer",
                       step_id: str | None = None, run_label: str | None = None,
                       profile: HarnessProfile | str | None = None, language: str | None = None) -> AsyncIterator[Event]:
@@ -538,8 +562,7 @@ class Harness:
                 yield Event("execution", execution)
                 yield Event("done", None)
                 return
-            stream = _drive(selected, self.options, session, None, language=language or self.language or session.language,
-                            run_label=run_label, execution=execution)
+            stream = self._report_turn(session, execution, selected, language, run_label)
             async with aclosing(stream):
                 async for event in stream:
                     yield event

@@ -4,7 +4,7 @@ import asyncio
 import json
 import os
 import sys
-from dataclasses import asdict
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 
 from revit_harness import __version__
@@ -24,6 +24,8 @@ class _DriverParser(argparse.ArgumentParser):
         self.print_usage(sys.stderr)
         if self.prog.endswith(" run") and message.endswith("required: message"):
             raise _UsageError("A default message is not available in this version. Supply a message or - for stdin.")
+        if self.prog.endswith(" bench") and message.endswith("required: bench_command"):
+            raise _UsageError("A default bench action is not available in this version. Choose bench run or bench compare.")
         raise _UsageError(f"Invalid command arguments. See {self.prog} --help.")
 
 
@@ -88,19 +90,41 @@ def _driving_options(commands):
         cmd.add_argument("--json", action="store_true", help="write UTF-8 JSON lines")
         cmd.add_argument("--debug", action="store_true", help="include a redacted traceback on exceptions")
     for cmd in (run, chat, mcp):
-        cmd.add_argument("--models", type=Path, metavar="FILE", help="model routing (default: models.yml or LLM_*)")
-        cmd.add_argument("--harness", type=Path, metavar="FILE", help="profile definitions (default: harness.yml)")
+        _common_options(cmd)
         cmd.add_argument("--profile", metavar="NAME", help="profile (default: configured default or roles)")
-        cmd.add_argument("--lang", choices=("en", "zh"), help="override language detected from the message")
-        cmd.add_argument("--allow-http", action="store_true", help="allow non-loopback HTTP model endpoints")
-        cmd.add_argument("--trace", type=Path, metavar="FILE", help="append a usage row per model call")
-        cmd.add_argument("--trace-requests", type=Path, metavar="DIR", help="save numbered requests and replies")
         cmd.add_argument("--label", metavar="TEXT", help="run label for call traces")
-        cmd.add_argument("--host", help="override the Revit add-in host")
-        cmd.add_argument("--port", type=int, help="override the Revit add-in port")
 
 
-def build(options, *, output=None):
+def _common_options(cmd):
+    cmd.add_argument("--models", type=Path, metavar="FILE", help="model routing (default: models.yml or LLM_*)")
+    cmd.add_argument("--harness", type=Path, metavar="FILE", help="profile definitions (default: harness.yml)")
+    cmd.add_argument("--lang", choices=("en", "zh"), help="override language detected from the message")
+    cmd.add_argument("--allow-http", action="store_true", help="allow non-loopback HTTP model endpoints")
+    cmd.add_argument("--trace", type=Path, metavar="FILE", help="append a usage row per model call")
+    cmd.add_argument("--trace-requests", type=Path, metavar="DIR", help="save numbered requests and replies")
+    cmd.add_argument("--host", help="override the Revit add-in host")
+    cmd.add_argument("--port", type=int, help="override the Revit add-in port")
+
+
+@dataclass(frozen=True, kw_only=True)
+class BuildOptions:
+    models: Path | None = None
+    harness: Path | None = None
+    profile: str | None = None
+    lang: str | None = None
+    host: str | None = None
+    port: int | None = None
+    allow_http: bool = False
+    trace: Path | None = None
+    trace_requests: Path | None = None
+    command: str | None = None
+
+    @classmethod
+    def from_cli(cls, args):
+        return cls(**{f.name: getattr(args, f.name, f.default) for f in fields(cls)})
+
+
+def build(options: BuildOptions, *, output=None, redactor=None):
     """Build the driving ports without opening a connection. The CLI observes setup diagnostics."""
     from revit_bridge.revit import RevitClient, RevitSettings
     from revit_harness.engine import Harness as Driver
@@ -108,7 +132,7 @@ def build(options, *, output=None):
     from revit_harness.ports import Ports
     from revit_harness.trace import CallTrace, ObservedModels, Redactor
 
-    redactor = output.redactor if output is not None else Redactor()
+    redactor = output.redactor if output is not None else redactor or Redactor()
     redactor.add(os.environ.get("LLM_API_KEY", "").strip(), os.environ.get("REVIT_BRIDGE_TOKEN", "").strip())
     allow_http = options.allow_http or os.environ.get("LLM_ALLOW_HTTP") == "1"
     models = load_models(options.models or Path("models.yml"), explicit=options.models is not None, allow_http=allow_http)
@@ -134,7 +158,8 @@ def build(options, *, output=None):
         output.diagnostic("Request traces contain the conversation, including model requests and replies.")
     trace = CallTrace(options.trace, options.trace_requests, redactor)
     model_port = ObservedModels(models, allow_http=allow_http, trace=trace)
-    ports = Ports(revit, model_port, trace, allow_direct_ui=getattr(options, "command", None) != "mcp")
+    command = getattr(options, "command", None)
+    ports = Ports(revit, model_port, trace, allow_direct_ui=command not in ("mcp", "bench"))
     harness = Driver(ports, harness=registry, profile=profile, language=options.lang)
     return harness, redactor, trace
 
@@ -148,7 +173,7 @@ async def _drive(args, reader):
     console = None
     code = 2
     try:
-        h, _, _ = build(args, output=out)
+        h, _, _ = build(BuildOptions.from_cli(args), output=out)
         with out.logs():
             async with h.bound():
                 console = Console(h, args, out, reader)
@@ -175,7 +200,9 @@ def main(argv: list[str] | None = None, *, reader=None) -> int:
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="backslashreplace")
     argv = sys.argv[1:] if argv is None else argv
-    driving = bool(argv and argv[0] in ("run", "chat", "mcp"))
+    from revit_harness.bench.commands import add_bench, command_bench
+
+    driving = bool(argv and argv[0] in ("run", "chat", "mcp", "bench"))
     parser_type = _DriverParser if driving else argparse.ArgumentParser
     parser = parser_type(prog="revit-harness", description=__doc__)
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -188,6 +215,7 @@ def main(argv: list[str] | None = None, *, reader=None) -> int:
         command.add_argument("--harness", type=Path, metavar="FILE")
         command.add_argument("--json", action="store_true", help="print one JSON document")
     _driving_options(commands)
+    add_bench(commands, _common_options)
     if argv and not argv[0].startswith("-") and argv[0] not in commands.choices:
         parser.error("subcommand not available in this version")
     try:
@@ -200,9 +228,14 @@ def main(argv: list[str] | None = None, *, reader=None) -> int:
     except _UsageError as exc:
         print(exc, file=sys.stderr)
         if "--json" in argv and argv[0] != "mcp":
-            from revit_harness.events import Event, to_json
-            print(to_json(Event("cli", {"state": "final", "outcome": "error", "exit_code": 2})), flush=True)
+            if argv[0] == "bench":
+                print(json.dumps({"event": "final", "error": str(exc), "exit_code": 2}), flush=True)
+            else:
+                from revit_harness.events import Event, to_json
+                print(to_json(Event("cli", {"state": "final", "outcome": "error", "exit_code": 2})), flush=True)
         return 2
+    if args.command == "bench":
+        return command_bench(args)
     if args.command == "mcp":
         try:
             from revit_harness.mcp_server import serve
