@@ -590,6 +590,25 @@ def test_incomplete_or_conflicting_assignments(name, value, text):
     assert lean_spec._stated({"name": name, "type": kind, "unit": "mm"}, value, text, {name}) is None
 
 
+@pytest.mark.parametrize("name,phrase", [
+    ("height", "door-height=2100"), ("height", "door.height=2100"), ("height", "door_height=2100"),
+    ("height", "door/height=2100"), ("height", "door'height=2100"), ("offset", "top-offset=300"),
+])
+def test_punctuation_joined_name_cannot_bind(name, phrase):
+    value = int(phrase.split("=")[1])
+    assert lean_spec._stated({"name": name, "type": "double"}, value, phrase, {name}) is None
+
+
+@pytest.mark.parametrize("name,phrase", [
+    ("width", "wide-2 m"), ("width", "200 cm-wide"), ("width", "宽2000"), ("length", "long 2 m"),
+    ("length", "2000长"), ("height", "3.00000000000000000000000000001 m tall"),
+    ("height", "3mhigh 2 m"), ("height", "2-m-high"), ("height", "high -3 m"), ("height", "2.8 m\nhigh"),
+])
+def test_dimension_word_conflicts_with_assignment(name, phrase):
+    p = {"name": name, "type": "double", "unit": "mm"}
+    assert lean_spec._stated(p, 3000, f"{name}=3000, {phrase}", {name}) is None
+
+
 def assert_unattended_refusal(out, *names):
     assert out.code == 6, out.out + out.err
     card, = data(out.events, "spec")
@@ -656,6 +675,11 @@ def test_continued_height_refused(phrase, first, omit, cli, model, revit):
     ("not height=3000", 3000), ("door height 2100 mm", 2100), ("top offset height 3000 mm", 3000),
     ("about height 3 m", 3000), ("2800 high", None), ("2.8 m-high", None), ("2800高", None),
     ("height=2800, height=3000", None), ("not height=3000", None),
+    ("wall height 2800", None), ("高度2800", None), ("墙体高度2800毫米", None),
+    ("the wall's height is 2800", None), ("墙的高度2800", None),
+    ("2.8 m high, height=3000", 3000), ("墙高2800毫米，height=3000", 3000),
+    ("高度2800，height=3000", 3000), ("wall height 2800, height=3000", 3000),
+    ("door-height=2100", 2100), ("door.height=2100", 2100),
 ])
 def test_ambiguous_wall_refused(phrase, height, cli, model, revit):
     params = {k: v for k, v in PARAMS.items() if k != "height"}
@@ -668,7 +692,11 @@ def test_ambiguous_wall_refused(phrase, height, cli, model, revit):
     assert not writes(revit)
 
 
-@pytest.mark.parametrize("phrase,height", [("height=6,000 mm", 6000), ("height=3 m", None)])
+@pytest.mark.parametrize("phrase,height", [
+    ("height=6,000 mm", 6000), ("height=3 m", None), ("height=3000", None),
+    ("3 m high, height=3000", 3000), ('"2.8 m high, 高度2800", height=3000', 3000),
+    ("'wall height 2800, 4 m tall'", None), ("bulkheadheight=2800, 2height=2800", None),
+])
 def test_grouped_number_and_omitted_stated_default(phrase, height, cli, model, revit):
     params = {k: v for k, v in PARAMS.items() if k != "height"}
     if height is not None:
@@ -688,7 +716,7 @@ def test_quantity_continuation_tokens(tail):
 
 @pytest.mark.parametrize("tool,request_text,params,refused", [
     ("create_window_on_wall", "Place a window with a 900 mm sill",
-     {"wall_id": 5, "type_name": "OST_Windows-TypeA", "offset_along_wall": 900}, ["offset_along_wall"]),
+     {"wall_id": 5, "type_name": "OST_Windows-TypeA", "offset_along_wall": 900}, ["offset_along_wall", "sill_height"]),
     ("create_window_on_wall", "Place a window with a 900 mm sill, 1500 mm along the wall",
      {"wall_id": 5, "type_name": "OST_Windows-TypeA", "sill_height": 1500, "offset_along_wall": 900},
      ["sill_height", "offset_along_wall"]),
@@ -772,9 +800,11 @@ def test_omitted_parameter_mentioned(suffix, expected, harness, runner, model):
         assert f"used although the request mentions {expected[0]}" in card["card"]
 
 
-@pytest.mark.parametrize("stated,expected", [("sill height of 900 mm", []), ("sill height of 950 mm", ["sill_height"])])
-def test_omitted_sill_height(stated, expected, harness, runner, model, revit):
-    h = harness("lean")
+@pytest.mark.parametrize("stated,allowed", [
+    ("sill height of 900 mm", True), ("sill height of 950 mm", False), ("window sill height 950 mm", False),
+    ("窗台高950毫米", False), ("窗台高度950", False), ("sill 950 mm", False),
+])
+def test_omitted_sill_height(stated, allowed, cli, model, revit):
     original = revit.handler
 
     def with_wall(request):
@@ -786,11 +816,13 @@ def test_omitted_sill_height(stated, expected, harness, runner, model, revit):
     model.script("planner", tool_turn(("query", {"kind": "elements", "args": {"category": "OST_Walls"}}),
                                       run(params, "create_window_on_wall")))
     brief = "Place a window, offset_along_wall=1000, " + stated
-    card, = data(runner.run(h.collect(h.message, h.session(), brief, unattended=True)), "spec")
-    assert card.get("confirm_interpretations", []) == expected
-    assert (card["run"] == "auto") == (not expected)
-    if expected:
-        assert card["run_reason"] == "unconfirmed_interpretation: sill_height"
+    out = cli("run", "--profile", "lean", "--yes", "--json", brief)
+    placements = [r for r in revit.requests if "NewFamilyInstance" in r.get("params", {}).get("code", "")]
+    if allowed:
+        assert data(out.events, "spec")[0]["run"] == "auto" and len(placements) == 1
+    else:
+        assert_unattended_refusal(out, "sill_height")
+        assert not placements
 
 
 def test_current_selection_needs_a_person(cli, harness, runner, model, revit):

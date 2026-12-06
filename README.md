@@ -208,6 +208,9 @@ the request. Review these values together and confirm the card to execute them.
 An omitted parameter uses its default silently when its name is absent or an
 assignment states that exact default. A dimension word such as "high", "long",
 or "wide" next to a number also counts as a mention for this check.
+Lean reads an assignment in a sentence about two objects ("next to the door
+with height=2100") as this tool's parameter, so unattended callers should send
+only assignments that belong to the requested tool.
 
 Unattended runs also require a person to confirm a tool that
 targets the current selection. One card ends the turn. A second write or

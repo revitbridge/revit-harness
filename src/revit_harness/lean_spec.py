@@ -50,13 +50,12 @@ def _form_values(session, name):
 
 
 _DECIMAL = r"[+-]?(?:{}(?:[.．]\d+)?|[.．]\d+)(?:[eE][+-]?\d+)?"
-_NUMBER = _DECIMAL.format(r"\d+")
 _GROUPED = _DECIMAL.format(r"(?:\d{1,3}(?:[,，]\d{3})+|\d+)")
 _LENGTH_POWER = {"m": 0, "cm": -2, "mm": -3}
 _UNITS = r"mm|cm|m|毫米|厘米|公分|公尺|米"
 _SEPARATORS = str.maketrans({"，": "", ",": "", "．": "."})
 _QUOTED = r'''"(?:\\.|[^"\\\n])*"|(?<![a-zA-Z])'(?:\\.|[^'\\\n])*'|\u201c[^\u201d\n]*\u201d|\u2018[^\u2019\n]*\u2019'''
-_PREFIX = re.compile(r"(?:^|[^\w\s]|[的且并]|\b(?:a|an|the|with|and|at|on|in|to|of)\s+)\s*$", re.I)
+_PREFIX = re.compile(r"(?:^|[^\w\s]|[的且并]|\b(?:a|an|the|with|and|at|on|in|to|of)\s+)\s*(?<![-._/'])$", re.I)
 _MODIFIER = re.compile(r"(?:\b(?:not|no|without|about|around|approx\.?|at most|at least|up to)\s+|"
                        r"(?:不要|不|非|别|大约|约|最高|最多|至少|~)\s*)$", re.I)
 _SEPARATOR = re.compile(r"\s*[=:：为]\s*|\s+(?:is|of)\s+", re.I)
@@ -65,10 +64,15 @@ _LIST_TAIL = re.compile(r"\s*(?:[,;，；]|and|和|及)\s*[+\-.\d]", re.I)
 _FIELD_WORDS = {"height": "high|tall|高", "length": "long|长", "width": "wide|宽"}
 
 
-def _field_pattern(name):
-    aliases = [re.escape(name).replace("_", "[ _]"), *auto._FIELD_NAMES.get(name, ())]
+def _field_pattern(name, *, broad=False):
+    english = re.escape(name).replace("_", "[ _]")
+    aliases = list(auto._FIELD_NAMES.get(name, ()))
     aliases.extend({"elevation": ["标高"], "name": ["名称"]}.get(name, ()))
-    return "(?:" + "|".join(alias.removeprefix(r"(?<!\w)") for alias in aliases) + ")"
+    chinese = [a.removeprefix(r"(?<!\w)") for a in aliases]
+    if broad:
+        english = rf"(?<![^\W_]){english}(?![a-z])"
+        chinese.sort(key=len, reverse=True)  # Match 墙高度 before its prefix 墙高.
+    return "(?:" + "|".join([english, *chinese]) + ")"
 
 
 def _separator(field, after):
@@ -85,14 +89,12 @@ def _names(text, name):
                 yield line, m
 
 
-def _quantity(unit):
+def _quantity_pattern(unit, *, unit_join=r"[ \t]*", unit_end=r"(?![a-z])"):
     units = _UNITS + ("|" + re.escape(unit) if unit else "")
-    return re.compile(rf"(?<![a-zA-Z0-9_.+-])({_GROUPED})(?:[ \t]*({units})(?![a-zA-Z]))?", re.I)
+    return rf"({_GROUPED})(?:{unit_join}({units}){unit_end})?"
 
 
-def _equals_number(match, value, unit):
-    if type(value) not in (int, float):
-        return False
+def _number_in_unit(match, unit):
     unit = auto._UNIT_NAMES.get(unit, unit)
     symbol = match[2].casefold() if match[2] else unit
     symbol = auto._UNIT_NAMES.get(symbol, symbol)
@@ -100,19 +102,53 @@ def _equals_number(match, value, unit):
         number = Decimal(match[1].translate(_SEPARATORS))
         if symbol != unit:
             if symbol not in _LENGTH_POWER or unit not in _LENGTH_POWER:
-                return False
+                return Decimal("NaN")
             sign, digits, exponent = number.as_tuple()
             number = Decimal((sign, digits, exponent + _LENGTH_POWER[symbol] - _LENGTH_POWER[unit]))
-        return number == Decimal(str(value))
+        return number
     except InvalidOperation:
-        return False
+        return Decimal("NaN")
+
+
+def _mentions_with_number(p, text):
+    """Yield adjacent quantities in the declared unit, or None for a name alone."""
+    name, unit = p["name"], p.get("unit")
+    field = _field_pattern(name, broad=True)
+    words = _FIELD_WORDS.get(name)
+    first, _, dimension = name.partition("_")
+    if dimension in _FIELD_WORDS:
+        words = re.escape(first)
+
+    labels = rf"(?P<field>{field})"
+    if words:
+        labels += rf"|(?:{words})(?![a-z])"
+    join = r"\s*(?:-\s*)?"
+    quantity = _quantity_pattern(unit, unit_join=join)
+    after_name = re.compile(rf"\s*(?:(?:[=:：为]|is\b|of\b)\s*)?{quantity}", re.I)
+    after_word = re.compile(rf"(?:-|\s+-\s+)?\s*{quantity}", re.I)
+    # A label can also terminate the unit directly, as in 3mhigh.
+    before = re.compile(rf"(?<![a-z0-9_.+-]){_quantity_pattern(unit, unit_join=join, unit_end='')}{join}\Z", re.I)
+    for part in re.split(_QUOTED, text):
+        previous_end = 0
+        for label in re.finditer(labels, part, re.I):
+            left = before.search(part, previous_end, label.start())
+            previous_end = label.end()
+            if left:
+                yield _number_in_unit(left, unit)
+            elif not label["field"] and label[0].isascii() and part[label.start() - 1:label.start()].isalpha():
+                continue  # "long" inside "along" is not a dimension word.
+            right = (after_name if label["field"] else after_word).match(part, label.end())
+            if right:
+                yield _number_in_unit(right, unit)
+            elif label["field"] and not left:
+                yield None
 
 
 def _value_end(p, value, rhs, fields):
     if p["type"] in NUMERIC_TYPES:
         unit = p.get("unit")
-        m = _quantity(unit).match(rhs)
-        if not m or not _equals_number(m, value, unit):
+        m = re.match(_quantity_pattern(unit), rhs, re.I)
+        if not m or type(value) not in (int, float) or _number_in_unit(m, unit) != Decimal(str(value)):
             return None
         tail = rhs[m.end():]
         if _CONTINUED.match(tail) or re.match(r"[.,，．]\d", tail):
@@ -142,6 +178,10 @@ def _value_end(p, value, rhs, fields):
 
 
 def _stated(p, value, text, fields, answers=()):
+    if p["type"] in NUMERIC_TYPES and type(value) in (int, float):
+        target = Decimal(str(value))
+        if any(n is not None and n != target for n in _mentions_with_number(p, text)):
+            return None
     quote = None
     for line, field in _names(text, p["name"]):
         before, after = line[:field.start()], line[field.end():]
@@ -166,9 +206,12 @@ def _stated(p, value, text, fields, answers=()):
 
 def _mentioned(p, value, text):
     if p["type"] in NUMERIC_TYPES:
+        if type(value) not in (int, float):
+            return None
         unit = p.get("unit")
-        for m in _quantity(unit).finditer(text):
-            if _equals_number(m, value, unit):
+        target = Decimal(str(value))
+        for m in re.finditer(rf"(?<![a-z0-9_.+-]){_quantity_pattern(unit)}", text, re.I):
+            if _number_in_unit(m, unit) == target:
                 return m[0]
     elif value or isinstance(value, bool):
         literal = str(value) if isinstance(value, str) else str(value).lower()
@@ -176,20 +219,13 @@ def _mentioned(p, value, text):
         return match[0] if match else None
 
 
-def _mentions_parameter(text, name):
-    if next(_names(text, name), None):
-        return True
-    if words := _FIELD_WORDS.get(name):
-        quantity = rf"{_NUMBER}(?:\s*(?:{_UNITS}))?"
-        return re.search(rf"(?<![a-z])(?:{words})\s*-?\s*{quantity}|{quantity}\s*-?\s*(?:{words})(?![a-z])", text, re.I)
-
-
 def _literal_citation(quote):
     return "literal:" + quote if looks_like_a_pick(quote) else quote
 
 
 def _disputed_default(p, text, fields, answers):
-    return (answers or _mentions_parameter(text, p["name"])) and not _stated(p, p["default"], text, fields, answers)
+    mentioned = answers or any(True for _ in _mentions_with_number(p, text))
+    return mentioned and not _stated(p, p["default"], text, fields, answers)
 
 
 def inspect_card(card, session, message, policy):
