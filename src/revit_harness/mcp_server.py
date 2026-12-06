@@ -273,7 +273,8 @@ def approval_prompt(spec, pack, redactor, *, interpretations=()):
             elif unset:
                 shown += " (default; the request sent null)" if sent_null else " (default, not set by the request)"
         if name in interpretations:
-            shown += " (chosen by the model)"
+            reading = next(i.text for i in spec.interpretations if i.param == name)
+            shown += " (" + _prompt_text(_prompt_redact(reading.removeprefix(name + ": "), redactor), max_length=200) + ")"
         lines.append(f"  {_prompt_field(name, redactor, label=True)} = {shown}")
     if spec.task:
         lines.append(task_label + _prompt_text(_prompt_redact(spec.task, redactor), max_length=300))

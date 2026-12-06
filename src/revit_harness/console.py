@@ -126,13 +126,12 @@ class Output:
         elif name == "spec":
             self.line(data["card"])
             report = data.get("reconcile") or {}
-            if names := data.get("confirm_interpretations"):
-                self.line(f"Needs your confirmation: {len(names)} value(s) chosen by the model")
-            else:
+            if not data.get("confirm_interpretations"):
                 self.line("Reconcile: " + ("ready" if report.get("ready") else "not ready"))
             for item in [*data["errors"], *report.get("conflicts", []), *report.get("questions", []),
                          *report.get("interpretations_required", [])]:
-                self.line("  " + json.dumps(item, ensure_ascii=False))
+                if not (data.get("confirm_interpretations") and item.get("code") == "unconfirmed_interpretation"):
+                    self.line("  " + json.dumps(item, ensure_ascii=False))
             if data.get("reconcile_error"):
                 self.line("  " + json.dumps(data["reconcile_error"], ensure_ascii=False))
         elif name == "questions":

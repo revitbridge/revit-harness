@@ -180,8 +180,36 @@ The planner can query Revit, run a built-in reader, ask a grounded choice
 question or propose one write. It supplies ordinary parameter values. The
 harness checks types, resolves Revit choices and binds evidence. A unique
 case- or whitespace-insensitive match shows the supplied and resolved
-spellings on the card. A model-chosen value needs the designer's explicit
-confirmation. Unattended runs also require a person to confirm a tool that
+spellings on the card.
+
+For unattended runs, give each non-choice value as an explicit assignment,
+or select it in a verified form answer. For example, this request can run
+unattended when the level and wall type exist in Revit.
+
+```
+Create a wall: level_name=L1, start_x=0, start_y=0, end_x=6000, end_y=0, height=3 m, type_name="Generic - 200mm"
+```
+
+Use the parameter's own name, in any case, with spaces or underscores. Lean
+also recognizes the supported Chinese field names. Separate the name and value
+with `=`, a colon, ` is `, ` of `, or `为`. A space alone works for names
+of at least three characters. Supply a complete number, string, list, or
+boolean. Quote strings that contain punctuation. Numbers use the pack's unit
+unless you give one. Lengths in meters, centimeters, and millimeters convert
+exactly. A digit group such as `6,000` is valid directly after the separator.
+Negation, a longer field name, approximate or continued quantities, and
+conflicting assignments cannot establish a value.
+
+For example, "a 3 m high wall on L1 from (0,0) to (6000,0)" needs a person.
+Prose is ambiguous. Unattended mode is for scripts and agents that can write
+assignments. On the card, "read from your request" shows the text behind an
+interpretation. "Chosen by the model" marks a value that appears nowhere in
+the request. Review these values together and confirm the card to execute them.
+An omitted parameter uses its default silently when its name is absent or an
+assignment states that exact default. A dimension word such as "high", "long",
+or "wide" next to a number also counts as a mention for this check.
+
+Unattended runs also require a person to confirm a tool that
 targets the current selection. One card ends the turn. A second write or
 form in the same message prevents either from being released. After confirmation,
 the harness reports element IDs, validation details, warnings and failed
@@ -398,7 +426,7 @@ The owner sets the mode when registering the server.
 | --- | --- |
 | `ask` (default) | The client shows the tool, an indented line per parameter and a labeled model-written task when present. String values appear in double quotes, followed by any unit and server annotation. Accepting with **yes** executes as `designer:mcp`. A decline, cancellation or unavailable prompt leaves the card pending. |
 | `auto` | The model receives the unattended guidance and the proposal turn stops at its first card. A separate `harness_confirm` applies the `run --yes` checks and records `designer:mcp-auto` on execution. A later turn makes a retained card `stale`. |
-| `client` | The owner configures the client to prompt the designer before **every** confirm call. The server trusts that permission prompt and records `designer:mcp-client`. Lean cards with model-chosen values are refused with `unconfirmed_interpretation` and the parameter names because the permission prompt omits those values. In `ask` mode the prompt labels each such value `(chosen by the model)`. |
+| `client` | The owner configures the client to prompt the designer before **every** confirm call. The server trusts that permission prompt and records `designer:mcp-client`. Lean cards with interpretations are refused with `unconfirmed_interpretation` and the parameter names because the permission prompt omits those readings. In `ask` mode the prompt shows the interpretation beside its value. |
 | `never` | The server displays cards and refuses every execution request. |
 
 The level request below omits the floor plan option, so the prompt shows its default. Sending `null` for that option would show `false (default; the request sent null)`.

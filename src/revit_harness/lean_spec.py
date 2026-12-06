@@ -44,197 +44,182 @@ def _check_params(pack, params):
         raise ValueError(", ".join(problems) + ". Declared parameters: " + ", ".join(declared))
 
 
-def _answer(binding, p, session):
-    for entry in session.request_answers:
-        items = entry.get("answers")
-        if not isinstance(items, list):
-            continue
-        for item in items:
-            if item["id"] != binding.name or not same_json(item["value"], binding.value):
-                continue
-            binding.evidence = item["id"]
-            if auto._supported(binding, session, "", [{"answers": [item]}], p["type"], p.get("unit")):
-                binding.source = Source.answer
-                return True
-    return False
+def _form_values(session, name):
+    return [item["value"] for entry in session.request_answers if isinstance(entry.get("answers"), list)
+            for item in entry["answers"] if item["id"] == name]
 
 
-_NUMBER = re.compile(r"(?<![a-zA-Z0-9_.+-])[+-]?(?:(?:\d{1,3}(?:[,，]\d{3})+|\d+)"
-                     r"(?:[.．]\d+)?|[.．]\d+)(?:[eE][+-]?\d+)?(?![\d_])")
+_DECIMAL = r"[+-]?(?:{}(?:[.．]\d+)?|[.．]\d+)(?:[eE][+-]?\d+)?"
+_NUMBER = _DECIMAL.format(r"\d+")
+_GROUPED = _DECIMAL.format(r"(?:\d{1,3}(?:[,，]\d{3})+|\d+)")
 _LENGTH_POWER = {"m": 0, "cm": -2, "mm": -3}
+_UNITS = r"mm|cm|m|毫米|厘米|公分|公尺|米"
 _SEPARATORS = str.maketrans({"，": "", ",": "", "．": "."})
-_ASSIGNMENT = re.compile(r"""([a-zA-Z_]\w*)\s*[=:：]\s*['"]?$""")
-_FIELD_LIST = re.compile(r"""\b([a-zA-Z_]\w*)\s*[,，]\s*[a-zA-Z_]\w*\s*[=:：]\s*['"]?$""")
-_FIELD_WORDS = {"high": "height", "tall": "height", "高": "height",
-                "long": "length", "长": "length", "wide": "width", "宽": "width"}
-_BEFORE_NUMBER = re.compile(r"([高长宽])\s*$")
-_AFTER_UNIT = re.compile(r"\s*([a-z]+\b|[高长宽])", re.I)
-_CONTINUED_QUANTITY = re.compile(r"\s*(?:(?:[x\u00d7~]|to|or|and|plus|minus|less|by|至|到|或|加|减|和)\s*)?[+\-\d]", re.I)
+_QUOTED = r'''"(?:\\.|[^"\\\n])*"|(?<![a-zA-Z])'(?:\\.|[^'\\\n])*'|\u201c[^\u201d\n]*\u201d|\u2018[^\u2019\n]*\u2019'''
+_PREFIX = re.compile(r"(?:^|[^\w\s]|[的且并]|\b(?:a|an|the|with|and|at|on|in|to|of)\s+)\s*$", re.I)
+_MODIFIER = re.compile(r"(?:\b(?:not|no|without|about|around|approx\.?|at most|at least|up to)\s+|"
+                       r"(?:不要|不|非|别|大约|约|最高|最多|至少|~)\s*)$", re.I)
+_SEPARATOR = re.compile(r"\s*[=:：为]\s*|\s+(?:is|of)\s+", re.I)
+_CONTINUED = re.compile(r"\s*(?:(?:[x\u00d7~/]|to|or|and|plus|minus|less|by|至|到|或|加|减|和)\s*)?(?:[+\-\d]|[.．]\d)", re.I)
+_LIST_TAIL = re.compile(r"\s*(?:[,;，；]|and|和|及)\s*[+\-.\d]", re.I)
+_FIELD_WORDS = {"height": "high|tall|高", "length": "long|长", "width": "wide|宽"}
 
 
-def _field_name(name):
-    names = [r"(?<!\w)" + re.escape(name).replace("_", "[ _]"), *auto._FIELD_NAMES.get(name, ())]
-    if name == "elevation":
-        names.append("标高")
-    return "(?:" + "|".join(names) + ")"
+def _field_pattern(name):
+    aliases = [re.escape(name).replace("_", "[ _]"), *auto._FIELD_NAMES.get(name, ())]
+    aliases.extend({"elevation": ["标高"], "name": ["名称"]}.get(name, ()))
+    return "(?:" + "|".join(alias.removeprefix(r"(?<!\w)") for alias in aliases) + ")"
 
 
-def _field_prefix(names):
-    return re.compile("(?:" + "|".join(_field_name(name) for name in names)
-                      + r""")\s*(?:[=:：]|is\b|of\b|为)?\s*['"]?$""", re.I)
+def _separator(field, after):
+    return _SEPARATOR.match(after) or (len(field) >= 3 and re.match(r"\s+", after))
 
 
-_DIMENSION = _field_prefix((*auto._FIELD_NAMES, "elevation"))
+def _names(text, name):
+    pattern = _field_pattern(name)
+    # Skip quoted literals, which can themselves contain assignment-looking text.
+    for line in text.splitlines():
+        for m in re.finditer(rf"{_QUOTED}|(?P<field>{pattern})(?=为|\W|$)", line, re.I):
+            before = line[:m.start()]
+            if m["field"] and (_PREFIX.search(before) or _MODIFIER.search(before)):
+                yield line, m
 
 
-def _number_quotes(name, field, line, fields, *, named_only=False):
-    """A field can be mentioned even if its quantity is incomplete and cannot be quoted."""
-    claimed_end = 0
-    for match in _NUMBER.finditer(line):
-        before, after = line[:match.start()], line[match.end():]
-        if re.search(r"\d[.,，．]$", before) or re.match(r"[.,，．]\d", after):
-            continue
-        if ("," in match[0] or "，" in match[0]) and (names := _FIELD_LIST.search(before)):
-            previous = before[:names.start()].rstrip()
-            # In "level=L1, height=..." and "width 4 m, height=..." the first
-            # token belongs to the previous value, rather than a field list.
-            if not _ASSIGNMENT.search(previous) and not (previous[-1:].isdigit() and names[1].casefold() in _LENGTH_POWER):
-                continue
-        prefix = field.search(before)
-        # A full field such as "sill height" owns its value ahead of the shorter "height".
-        owners = (pattern.search(before) for pattern in (_DIMENSION, fields) if pattern)
-        if any(owner and (not prefix or owner.start() < prefix.start()) for owner in owners):
-            continue
-        stated = auto._UNIT.match(after)
-        end = match.end() + (stated.end() if stated else 0)
-        tail = line[end:]
-        start = prefix.start() if prefix else match.start()
-        leading = trailing = None
-        if not prefix:
-            if not stated or _ASSIGNMENT.search(before):
-                continue
-            leading = _BEFORE_NUMBER.search(before, claimed_end)
-            if leading:
-                if _FIELD_WORDS[leading[1]] != name:
-                    continue
-                start = leading.start()
-            elif trailing := _AFTER_UNIT.match(tail):
-                claimed_end = end + trailing.end()
-                if _FIELD_WORDS.get(trailing[1].casefold()) != name:
-                    continue
-                end = claimed_end
-            elif named_only or before.strip() or tail.strip():
-                continue
-        complete = (not tail.strip() or trailing or (stated and tail[0].isspace())
-                    or re.match(r"[,，。;；.!?、)\]]", tail.lstrip())
-                    or (leading and tail.startswith(("的", "长", "宽", "高"))))
-        quote = line[start:end] if complete and not (stated and _CONTINUED_QUANTITY.match(tail)) else None
-        yield match[0], stated[1] if stated else None, quote
+def _quantity(unit):
+    units = _UNITS + ("|" + re.escape(unit) if unit else "")
+    return re.compile(rf"(?<![a-zA-Z0-9_.+-])({_GROUPED})(?:[ \t]*({units})(?![a-zA-Z]))?", re.I)
 
 
-def _number_evidence(name, field, value, unit, text, fields):
+def _equals_number(match, value, unit):
     if type(value) not in (int, float):
-        return None  # Some packs use an empty string as the omitted numeric default.
-    wanted = Decimal(str(value))
-    for line in text.splitlines():
-        for raw, stated, quote in _number_quotes(name, field, line, fields):
-            if not quote:
-                continue
-            symbol = auto._UNIT_NAMES.get(stated.casefold(), stated.casefold()) if stated else unit
-            try:
-                number = Decimal(raw.translate(_SEPARATORS))
-                if unit != symbol:
-                    if unit not in _LENGTH_POWER or symbol not in _LENGTH_POWER:
-                        continue
-                    # Shifting the exponent preserves every digit, independent of Decimal's precision.
-                    sign, digits, exponent = number.as_tuple()
-                    shift = _LENGTH_POWER[symbol] - _LENGTH_POWER[unit]
-                    number = Decimal((sign, digits, exponent + shift))
-            except InvalidOperation:
-                continue
-            if number == wanted:
-                return quote
+        return False
+    unit = auto._UNIT_NAMES.get(unit, unit)
+    symbol = match[2].casefold() if match[2] else unit
+    symbol = auto._UNIT_NAMES.get(symbol, symbol)
+    try:
+        number = Decimal(match[1].translate(_SEPARATORS))
+        if symbol != unit:
+            if symbol not in _LENGTH_POWER or unit not in _LENGTH_POWER:
+                return False
+            sign, digits, exponent = number.as_tuple()
+            number = Decimal((sign, digits, exponent + _LENGTH_POWER[symbol] - _LENGTH_POWER[unit]))
+        return number == Decimal(str(value))
+    except InvalidOperation:
+        return False
 
 
-def _designer_evidence(name, value, p, text, fields=None):
-    field = _field_prefix([name])
+def _value_end(p, value, rhs, fields):
     if p["type"] in NUMERIC_TYPES:
-        return _number_evidence(name, field, value, p.get("unit"), text, fields)
-    list_value = isinstance(value, str) and any(c in value for c in ",;，；")
-    if list_value:
-        pattern = re.compile(r"(?<![\d.+\-．])" + re.escape(value) + r"(?!\d|[.．]\d)")
-    else:
-        pattern = auto._value_pattern(value)
-    if pattern is None:
+        unit = p.get("unit")
+        m = _quantity(unit).match(rhs)
+        if not m or not _equals_number(m, value, unit):
+            return None
+        tail = rhs[m.end():]
+        if _CONTINUED.match(tail) or re.match(r"[.,，．]\d", tail):
+            return None
+        if tail.strip() and not (re.match(r"\s*[,，。;；.!?、)\]]", tail) or
+                                 (m[2] and tail[0].isspace()) or re.match(r"\s+(?:and|with)\b", tail, re.I)):
+            return None
+        return m.end()
+    if p["type"] in BOOLEAN_TYPES:
+        value, rhs = str(value).lower(), rhs.lower()
+    elif quoted := re.match(_QUOTED, rhs):
+        tail = rhs[quoted.end():]
+        inner = re.sub(r"""\\(["'\\])""", r"\1", quoted[0][1:-1])
+        if inner == value and not (re.match(r"[\w-]", tail) or _LIST_TAIL.match(tail) or _CONTINUED.match(tail)):
+            return quoted.end()
         return None
-    for line in text.splitlines():
-        for match in pattern.finditer(line):
-            before, after = line[:match.start()], line[match.end():]
-            if list_value and (re.search(r"\d\s*(?:[,;，；]|and|和|及)\s*$", before, re.I) or
-                               re.match(r"\s*(?:[,;，；]|and|和|及)\s*[+\-\d]|\s+\d", after, re.I)):
-                continue
-            if isinstance(value, str) and not list_value and (match[0] != value or re.match(r"-[a-zA-Z0-9]", after)):
-                continue
-            assigned = _ASSIGNMENT.search(before)
-            if assigned and assigned[1].casefold() != name.casefold():
-                continue
-            prefix = field.search(before)
-            return line[prefix.start() if prefix else match.start():match.end()]
+    if value and rhs.startswith(value):
+        tail = rhs[len(value):].strip()
+        if not tail or re.match(r"[。!?]|\.(?!\w)|[,;，；]$", tail):
+            return len(value)
+        if delimiter := re.match(r"(?:[,;，；]|\band\b|\bwith\b)\s*", tail, re.I):
+            rest = tail[delimiter.end():]
+            for name in fields:
+                field = re.match(_field_pattern(name), rest, re.I)
+                if field and _separator(field[0], rest[field.end():]):
+                    return len(value)
+
+
+def _stated(p, value, text, fields, answers=()):
+    quote = None
+    for line, field in _names(text, p["name"]):
+        before, after = line[:field.start()], line[field.end():]
+        sep = _separator(field[0], after)
+        if not sep:
+            continue
+        # A comma between two parameter names introduces a tuple, not a digit group.
+        previous = re.search(r"(?:^|[\s,，])(\w+)\s*[,，]\s*$", before)
+        if previous and previous[1].casefold() in fields:
+            continue
+        if _MODIFIER.search(before):
+            return None
+        start = field.end() + sep.end()
+        end = _value_end(p, value, line[start:], fields)
+        if end is None:
+            return None  # Every assignment of this parameter must agree.
+        quote = quote or line[field.start():start + end]
+    if answers:
+        return p["name"] if all(same_json(v, value) for v in answers) else None
+    return quote
+
+
+def _mentioned(p, value, text):
+    if p["type"] in NUMERIC_TYPES:
+        unit = p.get("unit")
+        for m in _quantity(unit).finditer(text):
+            if _equals_number(m, value, unit):
+                return m[0]
+    elif value or isinstance(value, bool):
+        literal = str(value) if isinstance(value, str) else str(value).lower()
+        match = re.search(re.escape(literal), text, 0 if isinstance(value, str) else re.I)
+        return match[0] if match else None
+
+
+def _mentions_parameter(text, name):
+    if next(_names(text, name), None):
+        return True
+    if words := _FIELD_WORDS.get(name):
+        quantity = rf"{_NUMBER}(?:\s*(?:{_UNITS}))?"
+        return re.search(rf"(?<![a-z])(?:{words})\s*-?\s*{quantity}|{quantity}\s*-?\s*(?:{words})(?![a-z])", text, re.I)
 
 
 def _literal_citation(quote):
-    # Keep literal names such as "Mention Office" distinct from a host pick.
     return "literal:" + quote if looks_like_a_pick(quote) else quote
 
 
-def _designer(binding, p, session, fields=None):
-    if evidence := _designer_evidence(binding.name, binding.value, p, session.request_text, fields):
-        binding.source = Source.designer
-        binding.evidence = _literal_citation(evidence)
-        return True
-    return False
-
-
-def _mentions_parameter(text, name, fields):
-    if re.search(_field_name(name) + r"(?:\s*[=:：为]\s*|\s+|(?=[+\-\d]))"
-                 r"(?!\s*(?:(?:as|is|of|the)\s+)*default\b|\s*默认)"
-                 r"[^\s=:：,;，；]", text, re.I):
-        return True
-    if name in _FIELD_WORDS.values():
-        field = _field_prefix([name])
-        return any(any(_number_quotes(name, field, line, fields, named_only=True)) for line in text.splitlines())
-    return False
+def _disputed_default(p, text, fields, answers):
+    return (answers or _mentions_parameter(text, p["name"])) and not _stated(p, p["default"], text, fields, answers)
 
 
 def inspect_card(card, session, message, policy):
-    """Recheck literal evidence and give the shared policy each value in its declared units."""
+    """Recheck each stated value before giving the shared policy its declared-unit equivalent."""
     spec = card["spec"]
+    if spec.get("interpretations"):
+        return auto.inspect(card, session, message, policy)
     pack = current().revit.store.load(spec["action"]["tool"])
     if pack is None:
         return "excluded_tool"
     parameters = {p["name"]: p for p in pack.parameters}
-    fields = _field_prefix(parameters)
-    bindings = []
-    equivalents = []
+    supplied = {b["name"] for b in spec["parameters"] if b["source"] != "default"}
+    disputed = [name for name, p in parameters.items() if name not in supplied and "default" in p
+                and _disputed_default(p, session.request_text, parameters, _form_values(session, name))]
+    if disputed:
+        return "unconfirmed_interpretation: " + ", ".join(disputed)
+    bindings, equivalents = [], []
     for binding in spec["parameters"]:
         name, value = binding["name"], binding["value"]
-        numeric = type(value) in (int, float)
-        coordinate_list = isinstance(value, str) and any(c in value for c in ",;，；")
-        if binding["source"] == "designer" and (numeric or coordinate_list or binding["evidence"].startswith("literal:")):
-            parameter = parameters.get(name)
-            if not parameter:
-                return "unverified_evidence"
-            quote = _designer_evidence(name, value, parameter, session.request_text, fields)
+        p = parameters.get(name)
+        if not p or (binding["source"] == "default" and not same_json(value, p.get("default"))):
+            return "unverified_evidence"
+        if not choice_source(p) and binding["source"] != "default":
+            quote = _stated(p, value, session.request_text, parameters, _form_values(session, name))
             if not quote or _literal_citation(quote) != binding["evidence"]:
                 return "unverified_evidence"
-            literal = f"{name}={value}"
-            if numeric and parameter.get("unit"):
-                literal += " " + parameter["unit"]
+            literal = f"{name}={value}" + (" " + p["unit"] if p.get("unit") and p["type"] in NUMERIC_TYPES else "")
             equivalents.append(literal)
             binding = {**binding, "evidence": literal}
         bindings.append(binding)
-    # Only the inspection copy uses the declared units. The pending card, its
-    # execution projection and the evidence displayed to the designer stay intact.
     inspection = {**card, "spec": {**spec, "parameters": bindings}}
     return auto.inspect(inspection, session, "\n".join([message or "", *equivalents]), policy)
 
@@ -263,15 +248,16 @@ async def run_pack(args, session, reads):
     if not isinstance(params, dict) or not isinstance(task, str) or not task.strip():
         raise ValueError("run requires a params object and nonempty task text")
     _check_params(pack, params)
-    fields = _field_prefix(p["name"] for p in pack.parameters)
+    fields = {p["name"] for p in pack.parameters}
+    text = session.request_text
     bindings, assumptions, defaults = [], [], []
     for p in pack.parameters:
         key = p["name"]
+        answers = _form_values(session, key)
         if key not in params:
             if "default" not in p:
                 continue
-            if (_mentions_parameter(session.request_text, key, fields)
-                    and not _designer_evidence(key, p["default"], p, session.request_text, fields)):
+            if _disputed_default(p, text, fields, answers):
                 assumptions.append(Interpretation(param=key, text=f"default {compact(p['default'])} used "
                                                    f"although the request mentions {key}"))
             if (p.get("source") == "designer" or choice_source(p)
@@ -289,14 +275,22 @@ async def run_pack(args, session, reads):
             binding.value, evidence = _match(value, await reads.choices(p), key)
             if binding.value != value:
                 binding.display = f"{compact(binding.value)} (from {compact(value)})"
-            if not _answer(binding, p, session):
-                binding.evidence = evidence
-        elif not (_answer(binding, p, session) or _designer(binding, p, session, fields)):
-            binding.source = Source.preference
-            binding.evidence = "preference:model_choice"
-            if not direct_reader:
+            binding.evidence = evidence
+            if any(same_json(v, binding.value) for v in answers) and auto._supported(
+                    binding, session, "", session.request_answers, p["type"], p.get("unit")):
+                binding.source, binding.evidence = Source.answer, key
+        else:
+            stated = _stated(p, value, text, fields, answers)
+            span = stated or _mentioned(p, value, text)
+            if span:
+                binding.source = Source.answer if stated and answers else Source.designer
+                binding.evidence = _literal_citation(span)
+                label = "来自你的请求" if session.chinese else "read from your request"
+            else:
+                binding.source, binding.evidence = Source.preference, "preference:model_choice"
                 label = "模型选择" if session.chinese else "chosen by the model"
-                assumptions.append(Interpretation(param=key, text=f"{key}: {label}: {compact(value)}"))
+            if not stated:
+                assumptions.append(Interpretation(param=key, text=f"{key}: {label}: {span or compact(value)}"))
         bindings.append(binding)
     spec = TaskSpec(task=task, action={"kind": "run_tool", "tool": name}, parameters=bindings,
                     snapshot_fingerprint=reads.snapshot.fingerprint, interpretations=assumptions,

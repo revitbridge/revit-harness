@@ -6,13 +6,12 @@ import pytest
 from mcp import types
 from revit_bridge.evidence.ledger import Ledger
 
-from revit_harness import auto, lean_spec
+from revit_harness import auto, lean, lean_spec
 from revit_harness.engine import answers_for
 from revit_harness.entry import Entry
 from revit_harness.errors import ApiError
 from revit_harness.lean import READ_CHARS
 from revit_harness.lean_context import estimated_tokens, index
-from revit_harness.lean_spec import _designer_evidence
 from revit_harness.ports import TurnOptions
 from revit_harness.profiles import parse_harness
 from tests.fake_model import text_turn, tool_turn
@@ -116,9 +115,46 @@ def test_model_choice_and_manual_confirm(cli, model, revit):
     assert card["spec"]["interpretations"] == [{"param": "height", "text": "height: chosen by the model: 2800", "confirmed": False}]
     manual = cli("run", "--profile", "lean", "--confirm", "ask", brief, tty=True, stdin="y\n")
     assert manual.code == 0 and len(writes(revit)) == 1 and len(model.requests) == 2
-    assert "Needs your confirmation: 1 value(s) chosen by the model" in manual.out
+    assert manual.out.count("chosen by the model: 2800") == 1
     assert "Reconcile: not ready" not in manual.out
     assert Ledger().recent()[0]["confirmed_by"] == "designer:cli"
+
+
+def test_readme_assignment_runs(cli, revit, model):
+    original = revit.handler
+    params = {**PARAMS, "end_x": 6000, "type_name": "Generic - 200mm"}
+
+    def with_wall_type(request):
+        if request["method"] == "get_available_family_types":
+            return FakeRevit.ok(request["id"], [{"FamilyName": "Basic", "TypeName": params["type_name"], "Category": "Walls"}])
+        return original(request)
+
+    revit.handler = with_wall_type
+    model.script("planner", tool_turn(run(params)))
+    request = ('Create a wall: level_name=L1, start_x=0, start_y=0, end_x=6000, end_y=0, height=3 m, '
+               'type_name="Generic - 200mm"')
+    out = cli("run", "--yes", "--json", "--profile", "lean", request)
+    assert out.code == 0 and data(out.events, "spec")[0]["run"] == "auto" and len(writes(revit)) == 1
+
+
+def test_readme_prose_one_card_then_yes(cli, revit, model):
+    request = "a 3 m high wall on L1 from (0,0) to (6000,0)"
+    params = {**WALL, "end_x": 6000}
+    model.script("planner", tool_turn(run(params)), tool_turn(run(params)))
+    out = cli("run", "--profile", "lean", "--yes", "--json", request)
+    spans = {"start_x": "0", "start_y": "0", "end_x": "6000", "end_y": "0", "height": "3 m"}
+    assert_unattended_refusal(out, *spans)
+    card, = data(out.events, "spec")
+    bindings = {b["name"]: b for b in card["spec"]["parameters"]}
+    for name, span in spans.items():
+        assert (bindings[name]["source"], bindings[name]["evidence"]) == ("designer", span)
+        assert f"{name}: read from your request: {span}" in card["card"]
+    manual = cli("chat", "--profile", "lean", stdin=request + "\n/yes\n/quit\n")
+    assert manual.code == 0 and len(model.requests) == 2 and len(writes(revit)) == 1
+    assert manual.out.count("Interpretations:") == 1 and "unconfirmed_interpretation" not in manual.out
+    row, = Ledger().recent()
+    assert row["confirmed_by"] == "designer:cli" and row["params"] == {k: b["value"] for k, b in bindings.items()}
+    assert all(row["params"][k] == v for k, v in params.items())
 
 
 def test_direct_reader(harness, runner, model):
@@ -163,6 +199,19 @@ def test_grounded_form(harness, runner, model):
         {"label": "Invented", "value": "L1"}, {"label": "L2", "value": "L2"}]}]})), text_turn("No options."))
     out = runner.run(h.collect(h.message, s, "Choose another level."))
     assert not data(out, "questions") and "must come from a Revit read" in model.requests[-1]["messages"][-1]["content"]
+
+
+def test_verified_form_states_non_choice(harness, runner, model):
+    h = harness("lean")
+    s = h.session()
+    question = {"id": "start_x", "text": "Which X coordinate?",
+                "options": [{"label": str(n), "value": n} for n in (0, 1)]}
+    model.script("planner", tool_turn(("ask", {"questions": [question]})), tool_turn(run()))
+    form, = data(runner.run(h.collect(h.message, s, BRIEF.replace("start_x=0, ", ""))), "questions")
+    events = runner.run(h.collect(h.message, s, "0", answers=answers_for(form, ["0"]), unattended=True))
+    card, = data(events, "spec")
+    x = next(b for b in card["spec"]["parameters"] if b["name"] == "start_x")
+    assert card["run"] == "auto" and (x["source"], x["evidence"], x["value"]) == ("answer", "start_x", 0)
 
 
 def test_prefix_and_shortlist(harness, runner, model, monkeypatch):
@@ -211,7 +260,7 @@ def test_model_call_limit(harness, runner, model):
 def test_feature_words_in_room_names(room, harness, runner, model):
     h = harness("lean")
     model.script("planner", tool_turn(run({"level_name": "L1", "x": 1, "y": 2, "room_name": room}, "create_room")))
-    events = runner.run(h.collect(h.message, h.session(), f"Create a room named {room} on @L1, x=1, y=2.",
+    events = runner.run(h.collect(h.message, h.session(), f'Create a room on @L1, room_name="{room}", x=1, y=2.',
                                   unattended=True))
     card, = data(events, "spec")
     binding = next(b for b in card["spec"]["parameters"] if b["name"] == "room_name")
@@ -395,7 +444,7 @@ def test_large_reader_reused_without_requery(harness, runner, model, revit):
     revit.handler = types
     model.script("planner", tool_turn(run({"category": "OST_Walls"}, "list_types")),
                  tool_turn(run({**PARAMS, "type_name": names[-1]})))
-    out = runner.run(h.collect(h.message, s, BRIEF, unattended=True))
+    out = runner.run(h.collect(h.message, s, BRIEF + ", category=OST_Walls", unattended=True))
     wire = model.requests[1]["messages"][-1]["content"]
     projected = json.loads(wire)
     assert projected["success"] and projected["truncated"] and len(wire) <= READ_CHARS
@@ -458,29 +507,15 @@ def test_whole_points_value(value, stated, harness, runner, model):
 POINTS = "0,0;5000,0;5000,3000"
 
 
-@pytest.mark.parametrize("request_text,tool,params,designer", [
-    ("创建名为F3的标高", "create_level", {"name": "F3", "elevation": 6000}, ["name"]),
-    ("名称：F3，标高6000", "create_level", {"name": "F3", "elevation": 6000}, ["name", "elevation"]),
-    ("名称为 F3，标高 6000", "create_level", {"name": "F3", "elevation": 6000}, ["name", "elevation"]),
-    ("创建轴网A，从0到10000", "create_grid", {"name": "A", "start_x": 0, "start_y": 0, "end_x": 10000, "end_y": 0}, ["name"]),
-    ("把注释改为“Done”", "set_parameter", {"parameter_name": "Comments", "value": "Done"}, ["value"]),
-    ("Set Comments of wall 5 to Done!", "set_parameter", {"parameter_name": "Comments", "value": "Done"}, ["value"]),
-    ("at point_mm=1000,2000,500, rotation 90", "place_family_instance",
-     {"type_name": "Desk", "level_name": "L1", "point_mm": "1000,2000,500"}, ["point_mm"]),
-    *[(text, "create_walls_by_points", {"level_name": "L1", "points": POINTS}, ["points"]) for text in (
-        f"points={POINTS}, closed=false", f"points={POINTS}; level L1", f"沿点{POINTS}创建墙",
-        f"点：{POINTS}。", f"points={POINTS}.")],
-])
-def test_designer_literals(request_text, tool, params, designer, harness, runner, model):
-    h = harness("lean")
-    model.script("planner", tool_turn(run(params, tool)))
-    card, = data(runner.run(h.collect(h.message, h.session(), request_text, unattended=True)), "spec")
-    bindings = {b["name"]: b for b in card["spec"]["parameters"]}
-    for key in designer:
-        assert bindings[key]["source"] == "designer" and bindings[key]["value"] == params[key]
-        assert bindings[key]["evidence"] in request_text
-    if tool == "create_walls_by_points" or designer == ["name", "elevation"]:
-        assert card["run"] == "auto"
+@pytest.mark.parametrize("request_text", ["name=F3, elevation=6000", "名称：F3，标高为6000"])
+def test_level_assignments(request_text, cli, model):
+    params = {"name": "F3", "elevation": 6000}
+    model.script("planner", tool_turn(run(params, "create_level")))
+    out = cli("run", "--profile", "lean", "--yes", "--json", request_text)
+    card, = data(out.events, "spec")
+    assert out.code == 0 and card["run"] == "auto" and data(out.events, "execution")[0]["success"]
+    assert Ledger().recent()[0]["params"] == params
+    assert all(b["source"] == "designer" and b["evidence"] in request_text for b in card["spec"]["parameters"])
 
 
 @pytest.mark.parametrize("request_text,value", [
@@ -490,41 +525,69 @@ def test_designer_literals(request_text, tool, params, designer, harness, runner
     ("points 0,0;5000,0 和-5000,3000", "0,0;5000,0"), ("points 0,0;5000,0及+5000,3000", "0,0;5000,0"),
     ("points=0,0;5000,0； -5000,3000", "0,0;5000,0"), ("points=0,0 ， 5000,0", "5000,0"),
 ])
-def test_list_continuations(request_text, value):
-    assert _designer_evidence("points", value, {"type": "string"}, request_text) is None
+def test_list_continuations(request_text, value, cli, model, revit):
+    field, pack = "points", "create_walls_by_points"
+    params = {"level_name": "L1"}
+    if request_text.startswith("point_mm"):
+        field, pack = "point_mm", "place_family_instance"
+        request_text += ", type_name=Desk"
+        params["type_name"] = "Desk"
+    model.script("planner", tool_turn(run({**params, field: value}, pack)))
+    out = cli("run", "--profile", "lean", "--yes", "--json", request_text)
+    assert_unattended_refusal(out, field)
+    assert not writes(revit)
 
 
-@pytest.mark.parametrize("phrase,unit,value,evidence", [
-    ("3 m", "mm", 3000, "3 m"), ("14.4 m", "mm", 14400, "14.4 m"),
-    ("(6 m,0)", "mm", 6000, None), ("6,000 mm", "mm", 6000, "6,000 mm"),
-    ("Use 6,000 mm for this dimension.", "mm", 6000, None),
-    ("height=3,000", "mm", 3000, "height=3,000"), ("height=3，000", "mm", 3000, "height=3，000"),
-    ("height=14．4 米", "mm", 14400, "height=14．4 米"), ("20 厘米", "mm", 200, "20 厘米"),
-    ("25 毫米", "m", 0.025, "25 毫米"), ("25 mm", "cm", 2.5, "25 mm"), ("0.3 cm", "mm", 3, "0.3 cm"),
-    ("3 m", "mm", 3, None), ("height=3", "mm", 3000, None), ("6,000", "mm", 6000, None),
-    ("width 3 m", "mm", 3000, None), ("宽度3米", "mm", 3000, None),
-    ("3.00000000000000000000000000001 m", "mm", 3000, None),
+def test_complete_unquoted_list_runs(cli, model, revit):
+    original = revit.handler
+    ids = [4242, 4243]
+
+    def with_created_walls(request):
+        code = request.get("params", {}).get("code", "")
+        if "Wall.Create(document" in code:
+            return FakeRevit.code_result(request["id"], {"Status": "Created", "ElementIds": ids})
+        if "Exists = exists" in code:
+            return FakeRevit.code_result(request["id"], [{"Id": i, "Exists": True, "Matches": True} for i in ids])
+        return original(request)
+
+    revit.handler = with_created_walls
+    params = {"level_name": "L1", "points": POINTS, "closed": False}
+    model.script("planner", tool_turn(run(params, "create_walls_by_points")))
+    out = cli("run", "--profile", "lean", "--yes", "--json", f"points={POINTS}, closed=FALSE")
+    assert out.code == 0 and data(out.events, "execution")[0]["success"] and len(writes(revit)) == 1
+    assert Ledger().recent()[0]["params"]["points"] == POINTS
+
+
+@pytest.mark.parametrize("phrase,unit,value,stated", [
+    ("height=3,000", "mm", 3000, True), ("height=3，000", "mm", 3000, True),
+    ("height=14．4 米", "mm", 14400, True), ("height of 20 厘米", "mm", 200, True),
+    ("height is 25 毫米", "m", 0.025, True), ("height 25 mm", "cm", 2.5, True),
+    ("height=0.3 公分", "mm", 3, True), ("height=2 公尺", "mm", 2000, True), ("height=2 m", "厘米", 200, True),
+    ("height=3 m", "mm", 3, False), ("height=3", "mm", 3000, False),
+    ("height=3.00000000000000000000000000001 m", "mm", 3000, False),
+    ("height=3 m, the HEIGHT is 3000 mm", "mm", 3000, True),
+    ("height=3 km", "mm", 3, False), ("(6 m,0)", "mm", 6000, False),
+    ("height=about 3 m", "mm", 3000, False), ("up to height=3 m", "mm", 3000, False),
+    ("的高度：3米", "mm", 3000, True), ("不要高度：3米", "mm", 3000, False),
+    ("Use 6,000 mm for this dimension.", "mm", 6000, False), ("width 3 m", "mm", 3000, False),
+    ("宽度3米", "mm", 3000, False), ("sill height 3 m", "mm", 3000, False),
+    ("标高3米", "mm", 3000, False), ("窗台高3米", "mm", 3000, False),
+    ("3米高 4米", "mm", 4000, False), ("high 3 m", "mm", 3000, False),
 ])
-def test_numeric_evidence(phrase, unit, value, evidence):
-    assert _designer_evidence("height", value, {"type": "double", "unit": unit}, phrase) == evidence
+def test_numeric_assignments(phrase, unit, value, stated):
+    p = {"name": "height", "type": "double", "unit": unit}
+    assert bool(lean_spec._stated(p, value, phrase, {"height"})) == stated
 
 
-@pytest.mark.parametrize("text,name,value,evidence", [
-    ("3 m tall and 4 m wide", "height", 3000, "3 m tall"), ("3 m tall and 4 m wide", "width", 4000, "4 m wide"),
-    ("6 m long", "length", 6000, "6 m long"), ("长 6000 毫米", "length", 6000, "长 6000 毫米"),
-    ("宽4000mm", "width", 4000, "宽4000mm"), ("3米高", "height", 3000, "3米高"),
-    ("建一面高3米的墙", "height", 3000, "高3米"), ("sill height 3 m", "height", 3000, None),
-    ("标高3米", "height", 3000, None), ("窗台高3米", "height", 3000, None),
-    ("6米长", "length", 6000, "6米长"), ("4米宽", "width", 4000, "4米宽"),
-    ("3米高 4米", "height", 4000, None), ("high 3 m", "height", 3000, None),
-    ("height 3000 mm on L1", "height", 3000, "height 3000 mm"),
-    ("height 3000 mm, type A", "height", 3000, "height 3000 mm"),
-    ("level=L1, height=3,000 mm", "height", 3000, "height=3,000 mm"),
-    ("width 4 m, height=3,000 mm", "height", 3000, "height=3,000 mm"),
-    ("from 0 to 5 m", "x", 0, None), ("from 0 to 5 m", "x", 5000, None),
+@pytest.mark.parametrize("name,value,text", [
+    ("x", 2, "x 2"), ("x", 0, "from 0 to 5 m"), ("x", 5000, "from 0 to 5 m"),
+    ("name", "F3", "name=F3, name=F4"), ("names", "A,B", "names=A,B,C"),
+    ("structural", False, "structural=true, structural=false"),
+    ("height", 3000, 'name="Room, height=3000 mm"'),
 ])
-def test_field_word_evidence(text, name, value, evidence):
-    assert _designer_evidence(name, value, {"type": "double", "unit": "mm"}, text) == evidence
+def test_incomplete_or_conflicting_assignments(name, value, text):
+    kind = "bool" if isinstance(value, bool) else "string" if isinstance(value, str) else "double"
+    assert lean_spec._stated({"name": name, "type": kind, "unit": "mm"}, value, text, {name}) is None
 
 
 def assert_unattended_refusal(out, *names):
@@ -535,13 +598,13 @@ def assert_unattended_refusal(out, *names):
     assert card["run"] == "confirm" and not data(out.events, "execution") and not Ledger().recent()
 
 
-@pytest.mark.parametrize("phrase,offset", [("3 m high", "base_offset"), ("3000 mm high", "top_offset"),
+@pytest.mark.parametrize("phrase,offset", [("3 m high", "base_offset"), ("3000 mm high", "top_offset"), ("\n3 m\n", "base_offset"),
                                           ("高3米", "base_offset"), ("from 0 to 5 m", "base_offset")])
 def test_wall_offset_refused(phrase, offset, cli, model, revit):
-    params = {k: v for k, v in PARAMS.items() if k != "height"}
+    params = dict(PARAMS)
     params[offset] = 5000 if phrase == "from 0 to 5 m" else 3000
     model.script("planner", tool_turn(run(params)))
-    out = cli("run", "--profile", "lean", "--yes", "--json", BRIEF.replace("height=3000", phrase))
+    out = cli("run", "--profile", "lean", "--yes", "--json", BRIEF + ", " + phrase)
     assert_unattended_refusal(out, offset)
     assert not writes(revit)
 
@@ -549,24 +612,20 @@ def test_wall_offset_refused(phrase, offset, cli, model, revit):
 def test_unattended_rechecks_designer_quote(cli, model, revit, monkeypatch):
     # Simulate a stale card that cites a height as the offset. Shared auto policy
     # accepts the offset's default (zero), so lean must reject the citation itself.
-    bind = lean_spec._designer
+    async def stale_quote(args, session, reads):
+        outcome = await lean_spec.run_pack(args, session, reads)
+        session.request_text = BRIEF + ", 0 mm high"
+        return outcome
 
-    def stale_quote(binding, parameter, session, fields):
-        if binding.name == "base_offset":
-            binding.source = lean_spec.Source.designer
-            binding.evidence = "0 mm"
-            return True
-        return bind(binding, parameter, session, fields)
-
-    monkeypatch.setattr(lean_spec, "_designer", stale_quote)
+    monkeypatch.setattr(lean, "run_pack", stale_quote)
     model.script("planner", tool_turn(run({**PARAMS, "base_offset": 0})))
-    out = cli("run", "--profile", "lean", "--yes", "--json", BRIEF + ", 0 mm high")
+    out = cli("run", "--profile", "lean", "--yes", "--json", BRIEF + ", base_offset=0 mm")
     card, = data(out.events, "spec")
     assert out.code == 6 and card["run_reason"] == "unverified_evidence" and "unverified_evidence" in out.err
     assert not writes(revit) and not data(out.events, "execution")
 
 
-@pytest.mark.parametrize("phrase", ["3 m high", "3000 mm high", "高3米", "height 3 m", "height=3000"])
+@pytest.mark.parametrize("phrase", ["height: 3 m", "高度：3000", "height 3 m", "height=3000"])
 def test_wall_height_runs_unattended(phrase, cli, model, revit):
     model.script("planner", tool_turn(run()))
     out = cli("run", "--profile", "lean", "--yes", "--json", BRIEF.replace("height=3000", phrase))
@@ -590,17 +649,41 @@ def test_continued_height_refused(phrase, first, omit, cli, model, revit):
     assert not writes(revit)
 
 
-@pytest.mark.parametrize("tail", ["2", "-2", "+ 2", "x-2", "×2", "~2", "and 2", "minus 2", "less 2", "by 2",
+@pytest.mark.parametrize("phrase,height", [
+    ("3 to 4 m high", 4000), ("between 3 and 4 m high", 4000), ("3到4米高", 4000),
+    ("2 m 80 cm high", 2800), ("3 m or 4 m high", 3000), ("2.8 m high, not 3 m high", 3000),
+    ("height=2800, height=3000", 2800), ("height=2800, height=3000", 3000),
+    ("not height=3000", 3000), ("door height 2100 mm", 2100), ("top offset height 3000 mm", 3000),
+    ("about height 3 m", 3000), ("2800 high", None), ("2.8 m-high", None), ("2800高", None),
+    ("height=2800, height=3000", None), ("not height=3000", None),
+])
+def test_ambiguous_wall_refused(phrase, height, cli, model, revit):
+    params = {k: v for k, v in PARAMS.items() if k != "height"}
+    if height is not None:
+        params["height"] = height
+    model.script("planner", tool_turn(run(params)))
+    out = cli("run", "--profile", "lean", "--yes", "--json", BRIEF.replace("height=3000", phrase))
+    names = ["height", "top_offset"] if phrase.startswith("top offset") else ["height"]
+    assert_unattended_refusal(out, *names)
+    assert not writes(revit)
+
+
+@pytest.mark.parametrize("phrase,height", [("height=6,000 mm", 6000), ("height=3 m", None)])
+def test_grouped_number_and_omitted_stated_default(phrase, height, cli, model, revit):
+    params = {k: v for k, v in PARAMS.items() if k != "height"}
+    if height is not None:
+        params["height"] = height
+    model.script("planner", tool_turn(run(params)))
+    other_assignments = BRIEF.split(", ", 1)[1].replace(", height=3000", "")
+    out = cli("run", "--profile", "lean", "--yes", "--json", f"Create a wall, {phrase}, {other_assignments}")
+    assert out.code == 0 and data(out.events, "spec")[0]["run"] == "auto" and len(writes(revit)) == 1
+
+
+@pytest.mark.parametrize("tail", ["2", "-2", "+ 2", "x-2", "×2", "~2", "/2", "plus .5", "and 2", "minus 2", "less 2", "by 2",
                                   "至2", "到2", "或2", "加2", "减2", "和2"])
 def test_quantity_continuation_tokens(tail):
-    assert _designer_evidence("height", 3000, {"type": "double", "unit": "mm"}, "height 3000 mm " + tail) is None
-
-
-@pytest.mark.parametrize("assignment,name,value", [("x,y = 100,200 mm", "y", 100200),
-                                                   ("x,y,z = 100,200,300 mm", "z", 100200300),
-                                                   ("x，y：100，200 mm", "y", 100200)])
-def test_grouped_field_assignment(assignment, name, value):
-    assert _designer_evidence(name, value, {"type": "double", "unit": "mm"}, assignment) is None
+    p = {"name": "height", "type": "double", "unit": "mm"}
+    assert lean_spec._stated(p, 3000, "height 3000 mm " + tail, {"height"}) is None
 
 
 @pytest.mark.parametrize("tool,request_text,params,refused", [
@@ -612,7 +695,14 @@ def test_grouped_field_assignment(assignment, name, value):
     ("create_floor", "Create a floor 6 m by 4 m, y=0",
      {"level_name": "L1", "type_name": "Slab", "width": 6000, "length": 4000, "offset": 4000, "x": 6000, "y": 0},
      ["width", "length", "offset", "x"]),
-    ("create_level", "Create Upper 3 m above L1", {"name": "Upper", "elevation": 3000}, ["elevation"]),
+    ("create_level", "Create Upper 3 m above L1", {"name": "Upper", "elevation": 3000}, ["name", "elevation"]),
+    ("create_floor", "floor 6000 x 4000 mm, width=6000, length=4000, y=0",
+     {"level_name": "L1", "type_name": "Slab", "width": 6000, "length": 4000, "x": 4000, "y": 0}, ["x"]),
+    ("move_elements", "move it 1000 x 2, y=0, z=0", {"element_ids": "5", "x": 2, "y": 0, "z": 0}, ["x"]),
+    ("move_elements", "y=0, 5000 x 3000, z=0", {"element_ids": "5", "x": 3000, "y": 0, "z": 0}, ["x"]),
+    ("move_elements", "x,y = 100,200 mm, z=0", {"element_ids": "5", "x": 100, "y": 100200, "z": 0}, ["x", "y"]),
+    ("move_elements", "x，y：100，200 mm, z=0", {"element_ids": "5", "x": 100, "y": 100200, "z": 0}, ["x", "y"]),
+    ("move_elements", "x,y,z = 100,200,300 mm", {"element_ids": "5", "x": 100, "y": 200, "z": 100200300}, ["x", "y", "z"]),
     ("move_elements", "Move it up 1000 mm, y=0, z=0", {"element_ids": "5", "x": 1000, "y": 0, "z": 0}, ["x"]),
 ])
 def test_unlabelled_dimensions_refused(tool, request_text, params, refused, cli, model, revit):
@@ -669,7 +759,7 @@ def test_whole_number(height, stated, harness, runner, model):
 @pytest.mark.parametrize("suffix,expected", [
     (", height=2800", ["height"]), (", HEIGHT: 2800", ["height"]), (", height 2800", ["height"]),
     (", height 3000 mm", []), (", height 3 m", []), (", 4 m tall", ["height"]), (", 高4米的墙", ["height"]),
-    (", keep the height as default", []),
+    (", keep the height as default", ["height"]),
     (", height unclear", ["height"]), (", 墙高: 2800", ["height"]), (", top_level_name=L2", ["top_level_name"]), ("", []),
 ])
 def test_omitted_parameter_mentioned(suffix, expected, harness, runner, model):
@@ -719,8 +809,11 @@ def test_current_selection_needs_a_person(cli, harness, runner, model, revit):
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("mode", ["ask", "client"])
-async def test_mcp_interpreted_values(mode, server, model, revit):
+@pytest.mark.parametrize("mode,phrase,label", [
+    ("ask", "", "chosen by the model: 3000"), ("client", "", ""),
+    ("ask", ", 3 m high", "read from your request: 3 m"),
+])
+async def test_mcp_interpreted_values(mode, phrase, label, server, model, revit):
     model.script("planner", tool_turn(run()))
     prompts = []
 
@@ -729,7 +822,7 @@ async def test_mcp_interpreted_values(mode, server, model, revit):
         return types.ElicitResult(action="accept", content={"yes": True})
 
     async with connect(server(mode, profile="lean"), accept) as client:
-        card = await call(client, "request", message=BRIEF.replace(", height=3000", ""))
+        card = await call(client, "request", message=BRIEF.replace(", height=3000", phrase))
         result = await call(client, "confirm", session_id=card["session_id"])
         if mode == "client":
             decision = card["card"]["confirm"]
@@ -737,7 +830,7 @@ async def test_mcp_interpreted_values(mode, server, model, revit):
             assert result["confirm"] == decision and not writes(revit) and not prompts
         else:
             assert card["card"]["confirm"]["allowed"] and result["execution"]["success"]
-            assert any("height = 3000 mm (chosen by the model)" in p for p in prompts)
+            assert any(f"height = 3000 mm ({label})" in p for p in prompts)
 
 
 @pytest.mark.parametrize("validation", ["passed", {"passed": 1}, {"validator": "count_delta"}])
