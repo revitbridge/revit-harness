@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from revit_bridge.spec.gate import GateError
 
 from revit_harness.captures import CaptureContext
+from revit_harness.entry import Entry
 from revit_harness.handoffs import RoleTask, Routing
 from revit_harness.llm import ProviderMemory, call_keys
 from revit_harness.mention_check import mention_evidence
@@ -69,6 +70,7 @@ class Session:
     bridge_turn: threading.Lock = field(default_factory=threading.Lock, repr=False)
     proposed_in_request: bool = False
     direct_reads: int = 0
+    entry: Entry = Entry.neutral()
     direct_run_limit: int | None = None  # Bound from TurnOptions while the turn holds the lock.
     language: str | None = None  # Explicit page preference; older clients retain their spec language.
     chinese: bool = False

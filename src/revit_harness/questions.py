@@ -5,7 +5,9 @@ import json
 from typing import Annotated, Literal
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationInfo, field_validator, model_validator
+
+from revit_harness.entry import Entry
 
 
 Label = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
@@ -29,9 +31,10 @@ class Option(BaseModel):
 
     @field_validator("value")
     @classmethod
-    def browser_safe_integer(cls, value):
+    def safe_integer(cls, value, info: ValidationInfo):
         if type(value) in (int, float) and abs(value) > 2**53 - 1:
-            raise ValueError("integer option values must be in the browser's safe integer range")
+            entry = info.context if isinstance(info.context, Entry) else Entry.neutral()
+            raise ValueError(entry.integer_range_error)
         return value
 
     @property

@@ -8,7 +8,9 @@ import re
 from collections.abc import AsyncIterator
 from contextlib import aclosing, asynccontextmanager, contextmanager
 from copy import deepcopy
+from dataclasses import replace
 from datetime import datetime
+from functools import partial
 
 from pydantic import ValidationError
 from revit_bridge.spec.gate import GateError, confirmation_invalid, confirmation_required
@@ -16,7 +18,6 @@ from revit_bridge.spec.models import TaskSpec, projection_hash
 from revit_bridge.spec.rules import validate_spec
 
 from revit_harness import ports, profiles, roles
-from revit_harness.catalogue import TOOL_DEFINITIONS
 from revit_harness.errors import ApiError, turn_in_progress
 from revit_harness.events import Event
 from revit_harness.handoffs import handoff_json, has_host_marker, quote_marked_json
@@ -145,8 +146,8 @@ async def _execute_pack(sessions, name, params, token):
                 plan.running = False
 
 
-def _compose_text(message, execution, verified, pending):
-    text = message if message is not None else execution_message(execution)
+def _compose_text(message, execution, verified, pending, entry):
+    text = message if message is not None else execution_message(execution, entry=entry)
     if message and has_host_marker(text):
         text = "Designer wrote: " + quote_marked_json(text)
     if verified:
@@ -176,7 +177,7 @@ async def _targets(profile, execution, stop_reply, form_routing, visible, option
                  else roles.ANALYST if profile.base == profiles.ROLES_ANALYST and form_routing is None else None)
         if first is not None:
             targets[first] = await resolve(first)
-    elif step and execution is not None:
+    elif execution is not None and (step or options.unattended):
         targets[roles.SUPERVISOR] = target
     return targets, form_routing
 
@@ -275,7 +276,7 @@ async def _single_frames(run, target, messages, changed_plan):
         yield Event("execution", execution)
     yield run.stage(ROLE, target.model, "start")
     try:
-        rounds = run.loop(ROLE, target, messages, TOOL_DEFINITIONS, max_rounds=MAX_TOOL_ROUNDS, stream=True,
+        rounds = run.loop(ROLE, target, messages, run.tools, max_rounds=MAX_TOOL_ROUNDS, stream=True,
                           keep=session.add, offered=None, out=LoopResult())
         async with aclosing(rounds):
             async for frame in rounds:
@@ -331,7 +332,7 @@ async def _drive(profile, options, session, message, *, answers=None, language=N
         return
     if execution is not None:
         execution = _check_report(session, plan, step, execution)
-    text = _compose_text(message, execution, verified, pending)
+    text = _compose_text(message, execution, verified, pending, options.entry)
     for item in entries:
         if item.hidden:
             item.anchor = None
@@ -369,11 +370,12 @@ async def _drive(profile, options, session, message, *, answers=None, language=N
             yield Event("done", None)
             return
 
-        if profile.base != profiles.SINGLE or (step and execution is not None):
+        if profile.base != profiles.SINGLE or (execution is not None and (step or options.unattended)):
             generate = _role_frames(run, targets, text, form_routing, changed_plan)
         else:
             run.add_designer_message(text)
-            messages = [{"role": "system", "content": session.system_prompt(True, build_system_prompt)}]
+            prompt = session.system_prompt(True, partial(build_system_prompt, entry=options.entry))
+            messages = [{"role": "system", "content": prompt}]
             messages.extend(session.window(HISTORY_WINDOW))
             generate = _single_frames(run, targets[ROLE], messages, changed_plan)
 
@@ -468,6 +470,9 @@ class Harness:
     def _profile(self, profile):
         return self.registry.profile(profile) if isinstance(profile, str) else profile or self.profile
 
+    def _options(self, unattended):
+        return self.options if unattended is None else replace(self.options, unattended=unattended)
+
     @asynccontextmanager
     async def bound(self):
         with ports.use(self.ports):
@@ -488,6 +493,10 @@ class Harness:
         try:
             device.streams += 1
             device.last_read = 0.0
+            if session.entry != self.options.entry:
+                session.system_prompts.clear()
+                session.role_prompts.clear()
+                session.entry = self.options.entry
             session.direct_run_limit = self.options.direct_run_limit
             yield
         finally:
@@ -498,24 +507,26 @@ class Harness:
 
     async def message(self, session: Session, text: str, *, answers: DesignerAnswers | dict | None = None,
                       language: str | None = None, run_label: str | None = None,
-                      profile: HarnessProfile | str | None = None) -> AsyncIterator[Event]:
+                      profile: HarnessProfile | str | None = None,
+                      unattended: bool | None = None) -> AsyncIterator[Event]:
         if len(text) > MAX_MESSAGE_CHARS:
             raise ApiError(422, "invalid_message", f"message exceeds {MAX_MESSAGE_CHARS} characters")
         if not text.strip():
             raise ApiError(422, "invalid_args", "message is empty")
         with self._turn(session):
-            stream = _drive(self._profile(profile), self.options, session, text, answers=answers,
+            stream = _drive(self._profile(profile), self._options(unattended), session, text, answers=answers,
                             language=language or self.language, run_label=run_label)
             async with aclosing(stream):
                 async for event in stream:
                     yield event
 
-    def _report_turn(self, session, receipt, profile, language, run_label):
-        return _drive(self._profile(profile), self.options, session, None, execution=receipt,
+    def _report_turn(self, session, receipt, profile, language, run_label, unattended):
+        return _drive(self._profile(profile), self._options(unattended), session, None, execution=receipt,
                       language=language or self.language or session.language, run_label=run_label)
 
     async def report(self, session: Session, receipt: dict, *, run_label: str | None = None,
-                     profile: HarnessProfile | str | None = None, language: str | None = None) -> AsyncIterator[Event]:
+                     profile: HarnessProfile | str | None = None, language: str | None = None,
+                     unattended: bool | None = None) -> AsyncIterator[Event]:
         """Review a page-style execution result. An active plan requires its own confirmed receipt."""
         if not isinstance(receipt, dict):
             raise ApiError(422, "invalid_args", "execution must be a JSON object")
@@ -526,13 +537,15 @@ class Harness:
         if size > MAX_EXECUTION_CHARS:
             raise ApiError(422, "invalid_args", f"execution is too large: {size} characters as JSON, at most {MAX_EXECUTION_CHARS}")
         with self._turn(session):
-            async with aclosing(self._report_turn(session, deepcopy(receipt), profile, language, run_label)) as stream:
+            stream = self._report_turn(session, deepcopy(receipt), profile, language, run_label, unattended)
+            async with aclosing(stream):
                 async for event in stream:
                     yield event
 
     async def confirm(self, session: Session, *, confirmed_by: str = "designer",
                       step_id: str | None = None, run_label: str | None = None,
-                      profile: HarnessProfile | str | None = None, language: str | None = None) -> AsyncIterator[Event]:
+                      profile: HarnessProfile | str | None = None, language: str | None = None,
+                      unattended: bool | None = None) -> AsyncIterator[Event]:
         with self._turn(session):
             selected = self._profile(profile)
             plan = session.plan
@@ -562,7 +575,7 @@ class Harness:
                 yield Event("execution", execution)
                 yield Event("done", None)
                 return
-            stream = self._report_turn(session, execution, selected, language, run_label)
+            stream = self._report_turn(session, execution, selected, language, run_label, unattended)
             async with aclosing(stream):
                 async for event in stream:
                     yield event

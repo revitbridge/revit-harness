@@ -8,14 +8,16 @@ import re
 from collections.abc import AsyncGenerator, Callable, Mapping
 from contextlib import AsyncExitStack, aclosing
 from dataclasses import dataclass, replace
+from functools import partial
 
-from revit_bridge import host_instructions, list_host_functions
+from revit_bridge import list_host_functions
 from revit_bridge.mentions import mention_block
 from revit_bridge.snapshot import snapshot_digest
 
-from revit_harness import ports, roles
+from revit_harness import auto, ports, roles
 from revit_harness.captures import Capture
-from revit_harness.catalogue import PROPOSE_SPEC, TOOL_DEFINITIONS, WORKBENCH_LINK
+from revit_harness.catalogue import PROPOSE_SPEC, tool_definitions
+from revit_harness.entry import Entry
 from revit_harness.config_file import SHOWN_ENTRY_MAX
 from revit_harness.errors import ApiError
 from revit_harness.events import Event
@@ -25,7 +27,7 @@ from revit_harness.ports import TurnOptions
 from revit_harness.profiles import BUILTINS, SINGLE as MODE_SINGLE, ROLES_ANALYST as MODE_ROLES_ANALYST, HarnessProfile
 from revit_harness.questions import DesignerForm
 from revit_harness.session import Session
-from revit_harness.spec import REGISTRY, WORKBENCH_LINE, RoleSpec
+from revit_harness.spec import REGISTRY, RoleSpec
 from revit_harness.tools import ToolOutcome, call_tool, parse_arguments, proposal_checkpoint
 
 _log = logging.getLogger(__name__)
@@ -42,17 +44,11 @@ ELISION_NOTE = "[tool result elided after {kept} characters; the model saw all {
 # MAX_EXECUTION_CHARS - no legitimate result, protection against abuse - is refused (422).
 EXECUTION_KEEP = 16_384
 MAX_EXECUTION_CHARS = 4_194_304
-EXECUTION_ELISION_NOTE = ("[execution result elided after {kept} characters; the page received all "
+EXECUTION_ELISION_NOTE = ("[execution result elided after {kept} characters; the {recipient} received all "
                           "{total} and the evidence ledger keeps the record]")
 
 # The user message that carries an execution result back to the model (spec 10.8).
 EXECUTION_PREFIX = "Execution result from the host (the designer did not write this):"
-
-# The package's text for a host whose model writes no code (no execute_code, snippet
-# contract or blocked_code; "Write code" is on its never-list), with the rule for the
-# "Designer's selections" block: a session's prompt is fixed at its first turn and picks
-# may come on any later one, so the rule is always in it.
-INSTRUCTIONS = {"code": False, "mentions": True}
 
 # bridge: false - the comparison baseline: no bridge instructions, no tools, no skills.
 BASE_PROMPT = (
@@ -62,8 +58,6 @@ BASE_PROMPT = (
 
 # The role of the one loop (LLM_SINGLE_MODEL=1, and bridge: false): the planner's.
 ROLE = roles.PLANNER
-# The roles' texts: the package's, for a host whose model writes no code.
-ROLE_INSTRUCTIONS = {"code": False}
 # Seconds the analyst's digest may take to read (a snapshot); past that it is "not available".
 DIGEST_TIMEOUT = 15.0
 TOOL_PREVIEW = 2000          # characters of a tool result in its closing ``tool`` event
@@ -98,21 +92,17 @@ def tool_error_text(result) -> str | None:
     return text[:TOOL_ERROR_TEXT]
 
 
-def build_system_prompt(bridge: bool = True) -> str:
-    """The package's host instructions without code and with the selections rule, then
-    ``WORKBENCH_LINE``; the base prompt without the bridge. No skills, no lessons."""
+def build_system_prompt(bridge: bool = True, *, entry: Entry = Entry.neutral()) -> str:
     if not bridge:
         return BASE_PROMPT
-    return host_instructions(**INSTRUCTIONS).rstrip("\n") + "\n" + WORKBENCH_LINE
+    return "\n".join((entry.instructions(mentions=True).rstrip("\n"), *entry.host_lines(None)))
 
 
-def build_role_prompt(role: str) -> str:
-    """The package text with the chat role's host lines, including any paragraph break."""
+def build_role_prompt(role: str, *, entry: Entry = Entry.neutral()) -> str:
     spec = REGISTRY.get(role)
-    if spec is None or spec.package_role is None:
-        return host_instructions(role=role, **ROLE_INSTRUCTIONS)
-    text = host_instructions(role=spec.package_role, **ROLE_INSTRUCTIONS)
-    return "\n".join((text.rstrip("\n"), *spec.host_lines)) if spec.host_lines else text
+    text = entry.instructions(spec.package_role if spec and spec.package_role else role)
+    lines = entry.host_lines(role)
+    return "\n".join((text.rstrip("\n"), *lines)) if lines else text
 
 
 async def model_digest(session: Session, scope: str) -> str:
@@ -152,24 +142,25 @@ async def model_digest(session: Session, scope: str) -> str:
     return session.digests[scope]
 
 
-def execution_message(execution: dict, keep: int = EXECUTION_KEEP) -> str:
+def execution_message(execution: dict, keep: int = EXECUTION_KEEP, *, entry: Entry = Entry.neutral()) -> str:
     """The fixed first line, then the ExecutionResult JSON as the page received it - at
     most ``keep`` characters of it. Past that the ``result`` field becomes its head plus
     ``EXECUTION_ELISION_NOTE`` (a string), so success, error, validation, evidence_id
     and warnings reach the model whole and the text is still JSON; only a report whose
     other fields alone are too long is cut as text."""
     text = json.dumps(execution, ensure_ascii=False)
+    note_format = EXECUTION_ELISION_NOTE.replace("{recipient}", entry.result_recipient)
     if len(text) > keep and "result" in execution:
         result = json.dumps(execution["result"], ensure_ascii=False)
-        room = max(0, keep - (len(text) - len(result)) - len(EXECUTION_ELISION_NOTE) - 16)
+        room = max(0, keep - (len(text) - len(result)) - len(note_format) - 16)
         for _ in range(8):           # escaping the head as a JSON string makes it longer
-            note = EXECUTION_ELISION_NOTE.format(kept=room, total=len(result))
+            note = note_format.format(kept=room, total=len(result))
             text = json.dumps({**execution, "result": f"{result[:room]} {note}"}, ensure_ascii=False)
             if len(text) <= keep or room == 0:
                 break
             room = max(0, room - (len(text) - keep))
     if len(text) > keep:
-        note = EXECUTION_ELISION_NOTE.format(kept=keep, total=len(text))
+        note = note_format.format(kept=keep, total=len(text))
         text = f"{text[:keep]}\n{note}"
     return f"{EXECUTION_PREFIX}\n{text}"
 
@@ -230,6 +221,7 @@ class Turn:
         self.started = ports.current().clock.monotonic()
         self.warned_roles: set[str] = set()
         self.options = options
+        self.tools = tool_definitions(options.entry)
         self.designer_text = designer_text
         self.review_sent_back = False
         self.card_withheld = False
@@ -248,6 +240,9 @@ class Turn:
         self.round = 0
         self.open_stages: list[tuple[str, str]] = []
         self.ran: dict[str, str] = {}                   # role -> model, in the order the roles ran
+
+    def role_prompt(self, role):
+        return self.session.role_prompt(role, partial(build_role_prompt, entry=self.options.entry))
 
     def limit_notice(self, role: str, target: ModelTarget, exc: OutputLimitError) -> str:
         """The ``error`` event's text when ``role``'s reply used up its output limit: who and which
@@ -273,9 +268,9 @@ class Turn:
                     "The planner proposed a card, but its review did not finish, so the card was not shown.")
         if self.session.chinese:
             if self.execution is not None:
-                return "页面保留了执行结果，可以在下一条消息中说明执行情况。"
+                return self.options.entry.retained_result_zh
             if self.card == "ready":
-                return "本轮任务卡已保留，仍可确认并执行。"
+                return self.options.entry.ready_notice_zh
             if self.card:
                 return "本轮任务卡已保留，仍需处理待解决的问题。"
             return "本轮未生成任务卡。"
@@ -287,7 +282,7 @@ class Turn:
         if self.execution is not None:
             evidence = self.execution.get("evidence_id")
             where = f" (evidence {evidence})" if isinstance(evidence, str) and evidence else ""
-            run = f"The run you reported and its result{where} stay as the page received them."
+            run = f"The run you reported and its result{where} stay as the {self.options.entry.result_recipient} received them."
             if role == roles.SUPERVISOR:
                 # execution_roles: the confirmed spec is used up, no verdict is pending and the run
                 # is not in the planner's history - nothing of it reaches the planner.
@@ -389,10 +384,8 @@ class Turn:
         zh = self.session.chinese
         return Event("missing_tool", {
             "request": self.session.request_text or self.session.designer_message,
-            "question": "没有现成的工具能完成这件事，要现在添加吗？" if zh else "No existing tool can do this. Add one now?",
-            "choices": {"authoring": "去工具编写页" if zh else "Open tool authoring",
-                        "remote_mcp": "用远程 MCP 让外部代理试写" if zh else "Draft with an external agent via Remote MCP",
-                        "dismiss": "不添加" if zh else "Not now"},
+            "question": self.options.entry.missing_tool_question(zh),
+            "choices": self.options.entry.missing_tool_choices(zh),
         })
 
     def add_designer_message(self, text: str):
@@ -413,6 +406,14 @@ class Turn:
                            "Use the original request, verified form answers and previous results throughout the plan.")
             context[index] = {**context[index], "content": context[index]["content"] +
                               f"\n\nPlan {roles.FROM_HOST}: {instruction}\n{data}"}
+        if self.options.unattended and role in (roles.PLANNER, roles.SUPERVISOR):
+            guidance = ("\nThe host automatically runs eligible ready cards. Do not ask for a click "
+                        "unless the host requires manual confirmation. Ask whenever information is missing.")
+            if role != roles.SUPERVISOR:
+                guidance += (" For a value from a read in this message or a completed step in this plan, cite "
+                             "result:<evidence_id>#<path> (e.g. result:ev_123#Items.0.Mid.X). Use the exact leaf "
+                             "value and source tool. Designer and answer need the designer's words or form answer.")
+            context[0] = {**context[0], "content": context[0]["content"] + guidance}
         if vision and role == roles.PLANNER and self.capture_context:
             # Context frames are ephemeral. Anchor each at the first planner turn
             # that saw it, so later messages append to the same prefix.
@@ -428,8 +429,6 @@ class Turn:
                 expanded.extend(frames.get(index, ()))
             context = expanded
         return context
-
-    # TODO(auto_run): inspect and execute eligible cards.
 
     def show_form(self, form):
         self.session.pending_form = form
@@ -465,7 +464,7 @@ class Turn:
         for item in self.capture_entries:
             if not item.hidden and item.png:
                 parts.extend(capture_parts(item))
-        messages = [{"role": "system", "content": self.session.role_prompt(roles.LOOKER, build_role_prompt)},
+        messages = [{"role": "system", "content": self.role_prompt(roles.LOOKER)},
                     {"role": "user", "content": parts}]
         yield self.stage(roles.LOOKER, target.model, "start")
         try:
@@ -486,7 +485,7 @@ class Turn:
             if not target.llm.configured:
                 _log.warning("Harness profile %s: scout has no configured model; skipping scout", self.mode)
                 return
-            messages = [{"role": "system", "content": self.session.role_prompt(roles.SCOUT, build_role_prompt)},
+            messages = [{"role": "system", "content": self.role_prompt(roles.SCOUT)},
                         {"role": "user", "content": roles.scout_message(needs, digest, self.designer_text)}]
             stage_model = target.model
             yield self.stage(roles.SCOUT, stage_model, "start")
@@ -512,7 +511,7 @@ class Turn:
             brief = self.session.request_text if self.session.role_task else ""
             if plan and plan.current:
                 brief = plan.original_request
-            messages = [{"role": "system", "content": self.session.role_prompt(roles.REVIEWER, build_role_prompt)},
+            messages = [{"role": "system", "content": self.role_prompt(roles.REVIEWER)},
                         {"role": "user", "content": roles.reviewer_message(
                             self.designer_text, outcome.spec_event["spec"], outcome.result["reconcile"],
                             designer_request=brief)}]
@@ -611,7 +610,8 @@ class Turn:
                     keep({"role": "assistant", "content": content})
                 break
             if not calls:
-                if self.bridge and role == roles.PLANNER and WORKBENCH_LINK in content:
+                link = self.options.entry.workbench_link
+                if self.bridge and role == roles.PLANNER and link and link in content:
                     yield self.missing_tool()
                 if content and keep is not None:
                     keep(assistant_message(content))
@@ -650,7 +650,13 @@ class Turn:
                         if call.name == PROPOSE_SPEC and role == roles.PLANNER and roles.REVIEWER in self.profile.roles:
                             before_proposal = proposal_checkpoint(self.session)
                         outcome = await call_tool(call.name, args, self.session)
-                    # TODO(auto_run): inspect a proposed card before review and delivery.
+                    if self.options.unattended and outcome.spec_event is not None:
+                        reason = auto.inspect(outcome.spec_event, self.session,
+                                              self.session.designer_message or None,
+                                              self.options.auto_policy or auto.Policy())
+                        outcome.spec_event["run"] = "confirm" if reason else "auto"
+                        if reason:
+                            outcome.spec_event["run_reason"] = reason
                     accepted = isinstance(outcome.result, dict) and outcome.result.get("accepted") is True
                     release = None
                     if before_proposal and outcome.spec_event is not None and accepted:
@@ -737,6 +743,13 @@ class Turn:
                     # The page shows this card instead of any earlier one: the turn's card is the last.
                     # A refusal that sends no card (no spec event) leaves it as it was.
                     self.card = "ready" if accepted else "not_ready"
+                    if self.options.unattended:
+                        # A consumer can stop reading at the card. Close the history first.
+                        record_tool(reply)
+                        close_remaining(calls[index:])
+                        yield Event("spec", outcome.spec_event)
+                        # TODO(auto_run): execute eligible cards inline if the host gains same-stream execution.
+                        return
                     yield Event("spec", outcome.spec_event)
                 # The session keeps at most the head; this turn sees all of it.
                 record_tool(reply)
@@ -765,7 +778,7 @@ class Turn:
                        route: str = roles.TOOL, **parse_context) -> AsyncGenerator[Event, None]:
         """Run one chat role with its tool subset. A malformed JSON hand-off gets one repair."""
         offered = spec.tools[route] if isinstance(spec.tools, Mapping) else spec.tools
-        tools = roles.definitions(offered, TOOL_DEFINITIONS) if offered else None
+        tools = roles.definitions(offered, self.tools) if offered else None
         keep = self.session.add if spec.keeps_history else None
         rounds = self.loop(spec.name, target, messages, tools, max_rounds=spec.max_rounds,
                            stream=spec.stream, keep=keep, offered=offered or None, out=out)
@@ -799,7 +812,7 @@ class Turn:
         under the planner's prompt, with the route's tools - or all planner tools on every route with
         ``ROLES_PLANNER_TOOLS=all``, every one of them offered and run."""
         session = self.session
-        messages = [{"role": "system", "content": session.role_prompt(roles.PLANNER, build_role_prompt)}]
+        messages = [{"role": "system", "content": self.role_prompt(roles.PLANNER)}]
         messages.extend(session.window(HISTORY_WINDOW))
         if self.options.roles_planner_tools == "all":
             route = roles.TOOL                    # the tool route offers the full planner tool list
@@ -828,7 +841,7 @@ async def message_roles(run: Turn, targets: dict[str, ModelTarget], text: str, s
         # TODO(workflows): include saved workflows in the analyst catalogue.
         names = [p["name"] for p in packs if isinstance(p, dict) and isinstance(p.get("name"), str)]
         digest = await model_digest(session, scope)
-        messages = [{"role": "system", "content": session.role_prompt(roles.ANALYST, build_role_prompt)},
+        messages = [{"role": "system", "content": run.role_prompt(roles.ANALYST)},
                     {"role": "user", "content": roles.analyst_message(roles.tool_lines(packs), digest,
                                                                        session.role_task, text)}]
         out = LoopResult()
@@ -837,7 +850,7 @@ async def message_roles(run: Turn, targets: dict[str, ModelTarget], text: str, s
         routing = out.parsed or roles.FALLBACK_ROUTING
         yield run.stage(roles.ANALYST, analyst.model, "end")
         if routing.route in roles.ANSWERED_BY_ANALYST:
-            yield Event("token", roles.analyst_reply(routing))
+            yield Event("token", roles.analyst_reply(routing, run.options.entry))
             if routing.route == roles.NONE:
                 yield run.missing_tool()
             return
@@ -899,7 +912,7 @@ async def execution_roles(run: Turn, targets: dict[str, ModelTarget], execution:
     if not step:
         session.confirmed_spec = None
     yield run.stage(roles.SUPERVISOR, supervisor.model, "start")
-    messages = [{"role": "system", "content": session.role_prompt(roles.SUPERVISOR, build_role_prompt)},
+    messages = [{"role": "system", "content": run.role_prompt(roles.SUPERVISOR)},
                 {"role": "user", "content": roles.supervisor_message(spec, execution, task.retries,
                                                                      confirmed=confirmed)}]
     out = LoopResult()

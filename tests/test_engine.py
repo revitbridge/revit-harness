@@ -155,6 +155,22 @@ def test_reviewer_fails_open(harness, runner, reviewer_model, caplog):
     assert out[-1].name == "done" and "reviewer unavailable (LLMError)" in caplog.text
 
 
+def test_unattended_stops_on_release_and_does_not_change_cached_role_prompts(harness, runner, reviewer_model):
+    h = harness("roles_analyst", extra=("reviewer",))
+    session = h.session()
+    reviewer_model.script("analyst", json_turn(cases.ROUTING_TOOL), json_turn(cases.ROUTING_QUERY))
+    reviewer_model.script("planner", wall(), wall(), text_turn("L1."))
+    reviewer_model.script("reviewer", json_turn({"verdict": "revise", "note": "Check again.", "fix": "Use L1."}),
+                          json_turn({"verdict": "pass", "note": ""}))
+    turn = runner.run(h.collect(h.message, session, "Build a wall.", unattended=True))
+    assert len(data(turn, "spec")) == 1 and data(turn, "review")[0]["sent_back"]
+    runner.run(h.collect(h.message, session, "Which levels exist?"))
+    marker = "automatically runs eligible ready cards"
+    assert [marker in r["messages"][0]["content"] for r in reviewer_model.requests] == [
+        False, True, False, True, False, False, False]
+    assert not reviewer_model.left()
+
+
 # from tests/test_scout.py::test_four_tool_rounds_refuse_every_unoffered_call
 def test_scout_ceiling_and_facts_line(harness, runner, scout_model):
     h = harness("roles_analyst", extra=("scout",))

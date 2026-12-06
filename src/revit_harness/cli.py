@@ -118,18 +118,29 @@ class BuildOptions:
     trace: Path | None = None
     trace_requests: Path | None = None
     command: str | None = None
+    entry: str = "neutral"
+    unattended: bool = False
 
     @classmethod
     def from_cli(cls, args):
-        return cls(**{f.name: getattr(args, f.name, f.default) for f in fields(cls)})
+        values = {f.name: getattr(args, f.name, f.default) for f in fields(cls)}
+        command = values["command"]
+        if command in ("run", "chat"):
+            values["entry"] = "terminal"
+        elif command == "mcp":
+            values["entry"] = "mcp"
+        values["unattended"] = (getattr(args, "confirm", None) in ("yes", "auto")
+                                or getattr(args, "run", None) == "auto")
+        return cls(**values)
 
 
 def build(options: BuildOptions, *, output=None, redactor=None):
     """Build the driving ports without opening a connection. The CLI observes setup diagnostics."""
     from revit_bridge.revit import RevitClient, RevitSettings
+    from revit_harness.auto import Policy
     from revit_harness.engine import Harness as Driver
     from revit_harness.local import LocalRevit
-    from revit_harness.ports import Ports
+    from revit_harness.ports import Entry, Ports, TurnOptions
     from revit_harness.trace import CallTrace, ObservedModels, Redactor
 
     redactor = output.redactor if output is not None else redactor or Redactor()
@@ -160,7 +171,11 @@ def build(options: BuildOptions, *, output=None, redactor=None):
     model_port = ObservedModels(models, allow_http=allow_http, trace=trace)
     command = getattr(options, "command", None)
     ports = Ports(revit, model_port, trace, allow_direct_ui=command not in ("mcp", "bench"))
-    harness = Driver(ports, harness=registry, profile=profile, language=options.lang)
+    entries = {"terminal": Entry.terminal, "mcp": Entry.mcp, "web": Entry.web, "neutral": Entry.neutral}
+    unattended = getattr(options, "unattended", False)
+    turn = TurnOptions(entry=entries[getattr(options, "entry", "neutral")](), unattended=unattended,
+                       auto_policy=Policy.from_env(store=revit.store) if unattended else None)
+    harness = Driver(ports, harness=registry, profile=profile, language=options.lang, options=turn)
     return harness, redactor, trace
 
 

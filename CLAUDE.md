@@ -39,6 +39,10 @@ uv run revit-harness check --models models.example.yml --harness harness.example
 
 ## Hard constraints
 
+- Keep web-page wording out of engine strings. The entry supplies approval
+  instructions, button labels, workbench links and other adapter-specific text.
+  Use the web entry for the host parity recordings.
+
 - The engine reaches models, Revit, time and the call log only through the
   bound ports. Bind in the consuming task with `Harness.bound()` or
   `Harness.collect()`. A yielding generator must never own a port binding.

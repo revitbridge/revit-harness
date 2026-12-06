@@ -194,6 +194,10 @@ def compare(before: dict, after: dict) -> int:
         if before.get(field) != after.get(field):
             print(f"NOTE: {name} differs: before {before.get(field, 'unknown')}, after {after.get(field, 'unknown')}.")
             code = 3
+    old_entry, new_entry = before.get("entry", "web"), after.get("entry", "web")
+    if old_entry != new_entry:
+        print(f"NOTE: entry differs: before {old_entry}, after {new_entry}.")
+        code = 3
     incomplete = [side for side, data in (("before", before), ("after", after)) if data.get("incomplete")]
     if incomplete:
         print(f"NOTE: incomplete results in {' and '.join(incomplete)}.")

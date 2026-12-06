@@ -15,7 +15,7 @@ from revit_bridge.spec.models import TaskSpec
 from revit_bridge.spec.rules import missing_params, reconcile, validate_spec
 
 from revit_harness import ports
-from revit_harness.catalogue import CODE_NOT_OFFERED, CODE_NOT_OFFERED_MESSAGE, PROPOSE_SPEC, TOOL_NAMES
+from revit_harness.catalogue import CODE_NOT_OFFERED, PROPOSE_SPEC, TOOL_NAMES
 from revit_harness.direct_reads import reserve_direct_run, selection_for_card, try_read
 from revit_harness.errors import ApiError
 from revit_harness.handoffs import step_result
@@ -70,7 +70,7 @@ async def call_tool(name: str, arguments: dict | None, session: Session) -> Tool
 
 async def _ask_designer(args: dict, session: Session) -> ToolOutcome:
     try:
-        event = DesignerForm.model_validate(args).event()
+        event = DesignerForm.model_validate(args, context=session.entry).event()
     except ValidationError as exc:
         return ToolOutcome({"error": "invalid_questions", "message": str(exc)})
     return ToolOutcome(event, questions_event=event)
@@ -320,7 +320,7 @@ async def _propose_spec(args: dict, session: Session) -> ToolOutcome:
         # the model only and the session's last spec stays what it was.
         return _refused("invalid_spec", str(exc))
     if spec.action.kind == "execute_code":
-        return _refused(CODE_NOT_OFFERED, CODE_NOT_OFFERED_MESSAGE)
+        return _refused(CODE_NOT_OFFERED, session.entry.code_not_offered)
     if spec.action.tool:
         try:
             revit.require_tool_name(spec.action.tool)

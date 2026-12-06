@@ -1,21 +1,22 @@
 """OpenAI-compatible tool descriptions for the role registry."""
 from revit_bridge import list_host_functions
 
+from revit_harness.entry import Entry
+
 
 PROPOSE_SPEC = "propose_spec"
 
-# The workbench page, where a person tries code and saves it as a tool. The host's
-# line in the system prompt (revit_harness.spec.WORKBENCH_LINE) and the code_not_offered
-# verdict both name it.
-WORKBENCH_PATH = "/capabilities/authoring"
-WORKBENCH_LINK = f"[workbench]({WORKBENCH_PATH})"
 CODE_NOT_OFFERED = "code_not_offered"
-CODE_NOT_OFFERED_MESSAGE = (
-    "This host runs only saved tools: it never runs code the model writes, so an execute_code "
-    "spec is not shown to the designer. Propose a run_tool spec with a tool from list_tools. If "
-    "no saved tool fits, write no code: tell the designer that no tool here does this, describe "
-    f"in one sentence the tool they would need, and that a new one can be made in the {WORKBENCH_LINK}."
-)
+
+
+def _proposal_description(entry):
+    return ("Propose the TaskSpec to the designer: the host validates and reconciles it, "
+            "shows the spec card in its interface and answers {accepted, errors, "
+            "reconcile}. accepted is true only with no errors and reconcile.ready; "
+            "otherwise fix the spec or ask the designer, then propose again. "
+            f"{entry.confirm_step} A declared built-in reader returns its result "
+            "here. Omit step_id for a supporting read and continue with its result.")
+
 
 # OpenAI-compatible function definitions; the descriptions are the MCP tools' own.
 TOOL_DEFINITIONS: list[dict] = [
@@ -90,12 +91,7 @@ TOOL_DEFINITIONS: list[dict] = [
     }},
     {"type": "function", "function": {
         "name": PROPOSE_SPEC,
-        "description": "Propose the TaskSpec to the designer: the host validates and reconciles it, "
-                       "shows the spec card in its interface and answers {accepted, errors, "
-                       "reconcile}. accepted is true only with no errors and reconcile.ready; "
-                       "otherwise fix the spec or ask the designer, then propose again. "
-                       "Ask the designer to click a write card. A declared built-in reader returns its result "
-                       "here. Omit step_id for a supporting read and continue with its result.",
+        "description": _proposal_description(Entry.neutral()),
         "parameters": {"type": "object", "properties": {"spec": {"type": "object"},
                        "step_id": {"type": "string", "description": "Identify the first unfinished step. A reader completes it only when the step explicitly names that reader. Omit for supporting reads."}},
                        "required": ["spec"]},
@@ -158,3 +154,14 @@ TOOL_DEFINITIONS.append({"type": "function", "function": {
                    "properties": {"name": {"type": "string"}, "inputs": {"type": "object"}}},
 }})
 TOOL_NAMES = frozenset(t["function"]["name"] for t in TOOL_DEFINITIONS)
+
+
+def tool_definitions(entry: Entry):
+    """Keep the wire schema and catalogue order across adapters."""
+    definitions = []
+    for item in TOOL_DEFINITIONS:
+        function = item["function"]
+        if function["name"] == PROPOSE_SPEC:
+            item = {**item, "function": {**function, "description": _proposal_description(entry)}}
+        definitions.append(item)
+    return definitions

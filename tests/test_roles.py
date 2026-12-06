@@ -3,8 +3,8 @@ import json
 import pytest
 
 from revit_harness import handoffs as roles
-from revit_harness.catalogue import TOOL_DEFINITIONS, WORKBENCH_LINK
-from revit_harness.spec import WORKBENCH_LINE
+from revit_harness.catalogue import TOOL_DEFINITIONS
+from revit_harness.entry import Entry
 
 
 FAILED = {"success": False, "tool": "create_wall", "error": "Level 'L9' not found", "evidence_id": "ev_1",
@@ -29,7 +29,8 @@ OK = {"success": True, "tool": "create_wall", "error": None, "evidence_id": "ev_
 
 
 def test_workbench_instruction_requires_the_exact_link():
-    assert f"with exactly this Markdown link: {WORKBENCH_LINK}" in WORKBENCH_LINE
+    web = Entry.web()
+    assert f"with exactly this Markdown link: {web.workbench_link}" in web.host_lines("planner")[0]
 
 
 @pytest.mark.parametrize("verdict, execution, phrase", [

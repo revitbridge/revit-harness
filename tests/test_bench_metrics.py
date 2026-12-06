@@ -362,6 +362,7 @@ def test_compare_policy_notes(tmp_path, capsys, field, left, right, code, notice
 
 
 @pytest.mark.parametrize("before,after,notice", [
+    ({}, {"entry": "mcp"}, "entry"),
     ({"tasks_sha256": "aaa"}, {"tasks_sha256": "bbb"}, "task-file hash"),
     ({"package_version": "0.1.0"}, {"package_version": "0.2.0"}, "package version"),
     ({"version": 2}, {"version": 3}, "result-file version"),

@@ -292,7 +292,7 @@ class MCPHost:
         self.output = output
         self.mode = options.confirm
         self.label = options.label
-        self.policy = auto.Policy.from_env(store=self.h.ports.revit.store) if self.mode == "auto" else None
+        self.policy = self.h.options.auto_policy
         self.budget = None
         if self.policy is not None:
             limit = self.policy.max_steps if options.auto_budget is None else options.auto_budget

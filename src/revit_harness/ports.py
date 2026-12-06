@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from revit_bridge.capabilities import ToolStore
 from revit_bridge.capabilities.store import SolidifiedTool
@@ -23,10 +23,15 @@ from revit_bridge.spec.rules import SpecError
 
 from revit_harness import llm, models
 from revit_harness.config_file import ConfigError
+from revit_harness.entry import Entry
 from revit_harness.llm import CallStats, ModelTarget, ProviderMemory, ToolCall
 from revit_harness.models import ModelsFile
 from revit_harness.selection import DeviceSelection
 from revit_harness.session import Session
+
+
+if TYPE_CHECKING:
+    from revit_harness.auto import Policy
 
 
 @dataclass(frozen=True)
@@ -35,6 +40,9 @@ class TurnOptions:
     roles_planner_tools: str = "route"
     llm_max_tokens: int = llm.DEFAULT_MAX_TOKENS
     direct_run_limit: int = 10
+    entry: Entry = Entry.neutral()
+    unattended: bool = False
+    auto_policy: Policy | None = None
 
     def __post_init__(self):
         if self.direct_run_limit < 0:
