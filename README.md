@@ -85,7 +85,8 @@ from stdin. Both `run` and `chat` accept the following options.
 input leaves the card pending. With `--confirm yes` or `--yes`, the CLI
 gives the model unattended instructions to ask for missing information and
 cite exact values from reads. The proposal turn stops at the first card.
-The CLI checks readiness, exclusions, assumptions, selection provenance and
+Lean write cards require a person. For other profiles, the CLI checks
+readiness, exclusions, assumptions, selection provenance and
 the evidence for every binding before it confirms. The host's permanent deletion
 exclusions apply. `AUTO_RUN_EXCLUDE` adds comma-separated tool names and
 `AUTO_RUN_MAX_STEPS` accepts 1 through 20 (default 8). A multi-step run
@@ -96,12 +97,13 @@ Start with `chat` to work through an entire plan in one session.
 | --- | --- |
 | 0 | Answer delivered, card displayed, decision completed, or chat closed. |
 | 2 | Invalid arguments, configuration or input. |
-| 3 | An open form needs input from a designer. |
-| 4 | A model or engine error ended `run`. In `chat`, the error ends the turn. The prompt returns (`ready` in JSON), and quitting exits with 0. |
+| 3 | A form needs designer input, or a structured call has an unknown or ambiguous Revit choice. |
+| 4 | A structured call failed execution or validation, or a model or engine error ended `run`. In `chat`, the error ends the turn. The prompt returns (`ready` in JSON), and quitting exits with 0. |
 | 5 | The Revit add-in is unreachable. |
 | 6 | Unattended confirmation refused the proposal. |
 | 130 | A one-shot run was interrupted. |
 
+`chat --confirm yes` and `chat --confirm auto` apply the unattended checks to each proposal.
 In `chat`, type a message or answer the open form, one line per question.
 Enter an option's label or number. Multiple-choice questions accept
 comma-separated choices. Use `/yes` or `y` to confirm a pending card and
@@ -182,42 +184,44 @@ harness checks types, resolves Revit choices and binds evidence. A unique
 case- or whitespace-insensitive match shows the supplied and resolved
 spellings on the card.
 
-For unattended runs, give each non-choice value as an explicit assignment,
-or select it in a verified form answer. For example, this request can run
-unattended when the level and wall type exist in Revit.
+On a lean card, each supplied non-choice value is labeled "from your request"
+when its literal or number appears in the request or a form answer, or "chosen
+by the model" otherwise. The card also shows the pack defaults that will apply
+and the Revit read behind each resolved choice. The terminal shows the parameter
+ID beside each form question.
 
+A person must confirm every lean write card prepared by a model. Request text
+cannot reliably establish which value belongs to which parameter, even when
+it looks like a list of assignments. Review the card and type `/yes` in chat
+or approve the MCP server's `ask` prompt. Unattended confirmation and MCP
+`client` mode refuse these cards with `lean_needs_person`. Built-in readers
+still return results directly.
+
+When you already have the tool and exact values, use `call`. Each `--param`
+uses the pack's declared type and unit. For example, this creates a level at
+6000 mm in the open model.
+
+```sh
+revit-harness call create_level --param name=L3 --param elevation=6000
 ```
-Create a wall: level_name=L1, start_x=0, start_y=0, end_x=6000, end_y=0, height=3 m, type_name="Generic - 200mm"
+
+Add `--dry-run` to preview the write card or `--json` for JSON-line events.
+`--params-json FILE` reads a typed JSON object and `--params-json -` reads
+one from stdin. You can add other named parameters with `--param`. A selection
+target requires explicit element IDs. Writes print the card and the receipt's
+coded report. A read-only call prints its result.
+
+An MCP client with those same values can make a structured call in one request.
+
+```text
+harness_call({"tool":"create_level","params":{"name":"L3","elevation":6000}})
 ```
 
-Separate assignments with a newline, comma, or semicolon. Space-separated
-assignments such as `start_x=0 height=3000` require confirmation. Use the
-parameter's own name, in any case, with spaces or underscores. Lean also
-recognizes the supported Chinese field names. For one-letter names such as
-`x`, use `=` or a colon before the value. Other names also accept ` is `,
-` of `, or `为`. A space between a name and its value works for names
-of at least three characters. Supply a complete number, string, list, or
-boolean. Quote strings that contain punctuation. Numbers use the pack's unit
-unless you give one. Lengths in meters, centimeters, and millimeters convert
-exactly. A digit group such as `6,000` is valid directly after the separator.
-Negation, a longer field name, approximate or continued quantities, and
-conflicting assignments cannot establish a value. A verified form answer
-supersedes an earlier value in the request for that parameter.
+Both interfaces check the pack schema, resolve Revit choices against a fresh
+read, and use the bridge validation, confirmation token and ledger. Neither
+needs a model request. MCP applies the owner's confirmation mode to the call.
 
-For example, "a 3 m high wall on L1 from (0,0) to (6000,0)" needs a person.
-Prose is ambiguous. Unattended mode is for scripts and agents that can write
-assignments. On the card, "read from your request" shows the text behind an
-interpretation. "Chosen by the model" marks a value that appears nowhere in
-the request. Review these values together and confirm the card to execute them.
-An omitted parameter uses its default silently when its name is absent or an
-assignment states that exact default. A dimension word such as "high", "long",
-or "wide" next to a number also counts as a mention for this check.
-Lean reads an assignment in a sentence about two objects ("next to the door
-with height=2100") as this tool's parameter, so unattended callers should send
-only assignments that belong to the requested tool.
-
-Unattended runs also require a person to confirm a tool that
-targets the current selection. One card ends the turn. A second write or
+One card ends the turn. A second write or
 form in the same message prevents either from being released. After confirmation,
 the harness reports element IDs, validation details, warnings and failed
 preconditions directly from the receipt.
@@ -314,8 +318,8 @@ For **real execution**, use a disposable model and pass both `--execute` and
 `--i-understand-this-changes-the-model`. The default `--run confirm` executes
 one accepted card per task. `--run auto` supplies the unattended model guidance
 and ends each proposal turn at its first card, including in fixture runs.
-In every profile, auto mode checks each live proposal against the evidence
-rules and step limit. An excluded card can still earn credit for proposing
+The bench refuses lean writes with `lean_needs_person` and exits 6. Other
+profiles apply their existing evidence rules and step limit in auto mode. An excluded card can still earn credit for proposing
 the expected tool. Cards whose only errors are unconfirmed interpretations
 are scored for their tool and parameters. The summary counts correct answers
 that need confirmation. Real confirmations
@@ -429,11 +433,11 @@ variables to a stdio server](https://developers.openai.com/codex/mcp/#stdio-serv
 Only the designer approves a write; do not call harness_confirm unless the designer asked for the change to be made.
 The owner sets the mode when registering the server.
 
-| `--confirm` | What happens when the client calls `harness_confirm` |
+| `--confirm` | Approval for `harness_call` writes and `harness_confirm` proposals |
 | --- | --- |
-| `ask` (default) | The client shows the tool, an indented line per parameter and a labeled model-written task when present. String values appear in double quotes, followed by any unit and server annotation. Accepting with **yes** executes as `designer:mcp`. A decline, cancellation or unavailable prompt leaves the card pending. |
-| `auto` | The model receives the unattended guidance and the proposal turn stops at its first card. A separate `harness_confirm` applies the `run --yes` checks and records `designer:mcp-auto` on execution. A later turn makes a retained card `stale`. |
-| `client` | The owner configures the client to prompt the designer before **every** confirm call. The server trusts that permission prompt and records `designer:mcp-client`. Lean cards with interpretations are refused with `unconfirmed_interpretation` and the parameter names because the permission prompt omits those readings. In `ask` mode the prompt shows the interpretation beside its value. |
+| `ask` (default) | The client shows the tool, an indented line per parameter and a labeled task when present. String values appear in double quotes, followed by any unit and server annotation. Accepting with **yes** executes as `designer:mcp`. A decline, cancellation or unavailable prompt leaves the card pending. |
+| `auto` | The model receives the unattended guidance and the proposal turn stops at its first card. A separate `harness_confirm` applies the `run --yes` checks and records `designer:mcp-auto` on execution. Lean model cards are refused with `lean_needs_person`. Structured calls can execute within the server budget. A later turn makes a retained card `stale`. |
+| `client` | The owner configures the client to prompt the designer before every `harness_call` and `harness_confirm`. Structured writes record `designer:mcp-client`. A lean model card requires `ask` and returns `lean_needs_person` in client mode. |
 | `never` | The server displays cards and refuses every execution request. |
 
 The level request below omits the floor plan option, so the prompt shows its default. Sending `null` for that option would show `false (default; the request sent null)`.
@@ -456,7 +460,7 @@ binding limit. It defaults to `AUTO_RUN_MAX_STEPS` and counts unattended
 executions across all sessions in the server process. Once confirmation starts,
 MCP keeps the reservation on any cancellation or unexpected harness error, including
 errors the web host refunds during its selection check. Once the budget is exhausted,
-`harness_confirm` refuses with `auto_budget`. Messages, answers and new sessions
+structured writes and eligible proposals receive `auto_budget`. Messages, answers and new sessions
 share the same budget. Only restarting the server refills it. `harness_status`
 reports the budget and the number used.
 

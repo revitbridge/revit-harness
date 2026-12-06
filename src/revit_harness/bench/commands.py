@@ -212,6 +212,9 @@ async def command_run(args, output):
         nonlocal exit_code
         if task["skipped"] == "revit_unreachable":
             exit_code = 5
+        elif task.get("auto_refusal") == "lean_needs_person" and exit_code != 5:
+            exit_code = 6
+            output.diagnostic(f"{label}  {task['id']}  lean_needs_person")
         if args.json:
             line("task", profile=redactor.clean(profile), label=redactor.clean(label), task=task)
         else:

@@ -5,11 +5,10 @@ from dataclasses import replace
 
 from revit_bridge.validators.base import extract_ids
 
-from revit_harness import auto
 from revit_harness.errors import ApiError
 from revit_harness.events import Event
 from revit_harness.lean_context import Reads, compact, index, one_line, pack_line
-from revit_harness.lean_spec import inspect_card, run_pack
+from revit_harness.lean_spec import run_pack
 from revit_harness.llm import LLMError, assistant_message, tool_message
 from revit_harness.names import PLANNER
 from revit_harness.ports import current
@@ -128,7 +127,7 @@ async def _dispatch(name, args, reads, lines, shortened):
         reads.values.update(_options(data.get("items", [])))
         return ToolOutcome(_project({**data, "evidence_id": ident}))
     if name == "run":
-        outcome = await run_pack(args, session, reads)
+        outcome = await run_pack(args.get("tool"), args.get("params"), args.get("task"), session, reads=reads)
         if outcome.read_tool and outcome.result.get("success"):
             reads.values.update(_options(outcome.result.get("result")))
         outcome.result = _project(outcome.result)
@@ -239,12 +238,7 @@ async def planner(run, target, text):
                 session.spec = card["spec"]
                 session.card_selection = ((revit.scope, session.selection_messages[revit.scope][1])
                                           if card.get("selection_reference") else None)
-                if run.options.unattended:
-                    reason = ("selection_target" if card.get("selection_target") else
-                              inspect_card(card, session, session.designer_message, run.options.auto_policy or auto.Policy()))
-                    card["run"] = "confirm" if reason else "auto"
-                    if reason:
-                        card["run_reason"] = reason
+                card.update(run="confirm", run_reason="lean_needs_person")
                 yield Event("spec", card)
             else:
                 session.pending_form = terminal.questions_event
@@ -267,6 +261,12 @@ async def frames(run, target, text):
         return
     yield run.stage(PLANNER, target.model, "end")
     yield Event("done", None)
+
+
+def execution_ok(receipt):
+    validation = receipt.get("validation")
+    return receipt.get("success") is True and (validation is None or
+                                               isinstance(validation, dict) and validation.get("passed") is True)
 
 
 def report(receipt, session):

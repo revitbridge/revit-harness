@@ -150,7 +150,8 @@ def evaluate(task: dict, specs: list[dict], tools: list[dict], text: str, turns:
     return {
         "correct": correct, "tool_correct": tool_correct, "params_correct": params_correct,
         "param_checks": checks, "expected_tool": expected_tool, "actual_tool": actual_tool,
-        "actual_params": actual_params, "needs_confirmation": bool(specs and specs[-1].get("errors")),
+        "actual_params": actual_params,
+        "needs_confirmation": bool(specs and (specs[-1].get("errors") or specs[-1].get("run_reason") == "lean_needs_person")),
     }
 
 

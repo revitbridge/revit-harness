@@ -21,8 +21,8 @@ uv run revit-harness check --models models.example.yml --harness harness.example
   unattended proposal against the web host's evidence rules before confirming.
   `trace.py` records per-call usage and opt-in request bodies. Request tracing
   observes the final transport payload without access to HTTP headers.
-- `mcp_server.py` exposes the five stdio tools. Each request binds ports in
-  its own task. `driver.py` shares form composition, evidence collection and
+- `mcp_server.py` exposes the stdio tools. Each request binds ports in
+  its own task. `driver.py` shares form composition, proposal handling and
   interrupted-turn cleanup with the console.
 - `bench/commands.py` runs task sets using `cli.BuildOptions` and one engine.
   `bench/runner.py` feeds designer answers and fixture receipts into fresh
@@ -42,6 +42,9 @@ uv run revit-harness check --models models.example.yml --harness harness.example
 
 ## Hard constraints
 
+- In the lean loop, no code decides from request text that an unattended write is authorised.
+  Only a structured call supplies the tool and values for unattended execution.
+
 - Keep web-page wording out of engine strings. The entry supplies approval
   instructions, button labels, workbench links and other adapter-specific text.
   Use the web entry for the host parity recordings.
@@ -52,11 +55,11 @@ uv run revit-harness check --models models.example.yml --harness harness.example
 
 - Keep FastAPI and Starlette out of core modules. Keep the CLI usable without a web host.
 - Keep MCP SDK imports inside `mcp_server.py`. Only the designer approves a
-  write. Request and answer may read Revit and prepare a card. Only confirm
-  can execute it, under the owner's startup mode. Default to human
-  elicitation and keep the card pending if a prompt fails. Auto must use
-  `auto.decide` on the proposing turn. Client mode requires the owner's
-  per-call permission prompt. Never accept a caller-provided confirmer.
+  write. Request and answer may read Revit and prepare a card. A lean model card
+  requires a human prompt. Structured calls follow the owner's startup mode and share the process-wide auto budget.
+  Keep the card pending if a prompt fails. For other model profiles, auto
+  must use `auto.decide` on the proposing turn. Client mode requires the
+  owner's per-call permission prompt. Never accept a caller-provided confirmer.
 - Use httpx for OpenAI-compatible HTTP. Do not use a vendor LLM SDK.
 - Access Revit only through the published `revit_bridge` package.
 - Read API keys only from the environment. Never put a key in a file, log, event or trace.

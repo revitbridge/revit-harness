@@ -17,7 +17,7 @@ from revit_bridge.spec.gate import GateError, confirmation_invalid, confirmation
 from revit_bridge.spec.models import TaskSpec, projection_hash
 from revit_bridge.spec.rules import validate_spec
 
-from revit_harness import lean, ports, profiles, roles
+from revit_harness import lean, lean_spec, ports, profiles, roles
 from revit_harness.errors import ApiError, turn_in_progress
 from revit_harness.events import Event
 from revit_harness.handoffs import handoff_json, has_host_marker, quote_marked_json
@@ -431,9 +431,8 @@ async def _drive(profile, options, session, message, *, answers=None, language=N
             async for frame in frames:
                 if frame.name == "spec":
                     ready = not frame.data["errors"] and (frame.data["reconcile"] or {}).get("ready")
-                    confirmable = ready or (profile.base == profiles.LEAN and frame.data.get("confirm_interpretations"))
-                    session.ready_card = (scope, deepcopy(frame.data["spec"])) if confirmable else None
-                    session.lean_card_profile = profile if confirmable and profile.base == profiles.LEAN else None
+                    session.ready_card = (scope, deepcopy(frame.data["spec"])) if ready else None
+                    session.lean_card_profile = profile if ready and profile.base == profiles.LEAN else None
                 yield deepcopy(frame)
     finally:
         if run is not None:
@@ -557,6 +556,28 @@ class Harness:
                 async for event in stream:
                     yield event
 
+    async def prepare_call(self, session, tool, params, task=None):
+        """Prepare a structured call on its own session, without resolving a model."""
+        with self._turn(session):
+            if session.turns:
+                raise ApiError(409, "invalid_session", "Start a new session for a structured call.")
+            session.next_turn()
+            session.chinese = _prefers_chinese(self.language or "en")
+            session.language = "zh" if session.chinese else "en"
+            try:
+                result = await lean_spec.run_pack(tool, params, tool if task is None else task, session, direct=True)
+            except ValueError as exc:
+                raise ApiError(422, "invalid_args", str(exc)) from None
+            if result.spec_event:
+                session.spec = result.spec_event["spec"]
+                session.ready_card = (self.ports.revit.scope, deepcopy(session.spec))
+                yield Event("spec", result.spec_event)
+            elif result.read_tool:
+                yield Event("execution", result.result)
+            else:
+                raise ApiError(422, "invalid_spec", json.dumps(result.result, ensure_ascii=False))
+            yield Event("done", None)
+
     def _report_turn(self, session, receipt, profile, language, run_label, unattended):
         selected = self._profile(profile or (session.lean_card_profile if session.ready_card else None))
         return _drive(selected, self._options(unattended), session, None, execution=receipt,
@@ -605,18 +626,7 @@ class Harness:
                 given = card[1]
                 selected = session.lean_card_profile or selected
                 if session.lean_card_profile and self._options(unattended).unattended:
-                    spec = TaskSpec.model_validate(given)
-                    if uses_current_selection(spec, self.ports.revit.pack_for(spec)):
-                        raise ApiError(422, "selection_target", "The designer must confirm the current selection.")
-                if session.lean_card_profile and any(not i["confirmed"] for i in given["interpretations"]):
-                    # Only lean releases a card with outstanding interpretations. The
-                    # designer's confirm covers the readings displayed on that card.
-                    if self._options(unattended).unattended:
-                        names = [i["param"] for i in given["interpretations"] if not i["confirmed"]]
-                        raise ApiError(422, "unconfirmed_interpretation", ", ".join(names))
-                    given = deepcopy(given)
-                    for item in given["interpretations"]:
-                        item["confirmed"] = True
+                    raise ApiError(422, "lean_needs_person", "A person must confirm this lean proposal.")
                 projection, token = await _issue_spec(session, self._sessions, given, confirmed_by)
                 session.ready_card = None
                 try:

@@ -4,9 +4,11 @@ import re
 from textwrap import shorten
 from uuid import uuid4
 
+from revit_bridge.capabilities.schema import optional_element_pick
+from revit_bridge.mention_elements import SELECTION_LIMIT, items_by_id
 from revit_bridge.snapshot import RevitQueryExecutor
 from revit_bridge.snapshot.project import DEFAULT_CATEGORIES, TypeSummary
-from revit_bridge.snapshot.query import OST_REFERENCE, element_id_or_none
+from revit_bridge.snapshot.query import OST_REFERENCE, RevitQueryError, element_id_or_none
 
 from revit_harness.errors import ApiError
 from revit_harness.ports import current
@@ -63,7 +65,7 @@ def index(packs, entry, request):
         "You are the planner for a Revit designer. Reply in their language.",
         "Use run(tool, params, task) with plain JSON values in the listed units. Omit defaults.",
         "Readers return data immediately. A write proposes one card and ends the turn.",
-        "Use exact Revit choices. Query facts together. Ask for missing intent, especially in unattended mode.",
+        "Use exact Revit choices. Query facts together. Ask for missing intent. A person must confirm every write.",
         "In forms, copy option values and labels from Revit reads. Use the parameter name as the question id.",
         "You cannot confirm or run a write yourself.",
         "Never say a write was done before the host reports it.",
@@ -153,7 +155,31 @@ class Reads:
                 "level_count": len(snap.levels), "counts": counts, "selection_count": snap.selection_count,
                 "warnings": snap.warnings[:8]}
 
-    async def choices(self, p):
+    async def explicit_ids(self, p, value):
+        # Supplemental pickers also accept IDs outside the current selection or suggestion page.
+        parts = value.split(",") if p["name"] == "element_ids" and isinstance(value, str) else [value]
+        ids = [element_id_or_none(part) for part in parts]
+        if None in ids:
+            return None
+        category = choice_source(p).partition(":")[2]
+        executor = RevitQueryExecutor(await current().revit.client())
+        found = set()
+        try:
+            for start in range(0, len(ids), SELECTION_LIMIT):
+                rows, _ = await items_by_id(executor, ids[start:start + SELECTION_LIMIT])
+                found.update(row["id"] for row in rows if not category or row["category"] == category)
+        except RevitQueryError as exc:
+            raise ApiError(422, "invalid_spec", str(exc)) from None
+        if found.issuperset(ids):
+            ident, _ = self.record({"ids": ids, "value": value})
+            return [(value, f"result:{ident}#value")]
+
+    async def choices(self, p, *, supplied=None):
+        if supplied is not None and optional_element_pick(p):
+            verified = await self.explicit_ids(p, supplied)
+            if verified:
+                return verified
+            # List the available suggestions when the supplied IDs did not resolve.
         source = choice_source(p)
         key = source, p["type"]
         if key in self.choices_cache:

@@ -7,7 +7,6 @@ from dataclasses import dataclass
 from revit_harness import auto
 from revit_harness.engine import MAX_MESSAGE_CHARS, answers_for
 from revit_harness.events import Event
-from revit_harness.lean_spec import inspect_card
 
 
 def message_language(text, language):
@@ -61,41 +60,15 @@ def outcome(harness, session, turn_events, *, redactor) -> dict:
     return redactor.clean(result) if redactor is not None else result
 
 
-async def decide(harness, session, events, user_message, policy):
-    lean_card = None
-    proposals = 0
-    initial_reason = None
-
-    async def observed():
-        nonlocal lean_card, proposals, initial_reason
-        async for event in events:
-            if event.name == "spec":
-                proposals += 1
-                if session.lean_card_profile:
-                    lean_card = event.data
-                    initial_reason = inspect_card(lean_card, session, auto.proposal_message(session, user_message), policy)
-            yield event
-
-    async with aclosing(observed()) as frames:
-        reason = await auto.decide(harness, session, frames, user_message, policy)
-    if not lean_card or reason not in (None, "unverified_evidence"):
-        return reason
-    if initial_reason:
-        return initial_reason
-    if (not session.lean_card_profile or proposals != 1 or harness.pending_form(session)
-            or harness.pending(session) != lean_card["spec"]):
-        return reason or "not_ready"
-    return inspect_card(lean_card, session, auto.proposal_message(session, user_message), policy)
-
-
 async def drive_turn(harness, session, stream, observe, *, policy=None, user_message=None,
                      stop_after_plan_report=False):
     """Consume in the caller's task, inspecting proposals while their evidence is current."""
     stages = []
     selection_target = False
+    lean_proposal = False
 
     async def events():
-        nonlocal selection_target
+        nonlocal selection_target, lean_proposal
         async for event in stream:
             if event.name == "spec" and event.data.get("selection_target"):
                 selection_target = True
@@ -105,6 +78,9 @@ async def drive_turn(harness, session, stream, observe, *, policy=None, user_mes
                 else:
                     stages.pop()
             await observe(event)
+            if event.name == "spec" and session.lean_card_profile:
+                lean_proposal = True
+                continue
             yield event
             if stop_after_plan_report and event.name == "token":
                 break
@@ -112,7 +88,9 @@ async def drive_turn(harness, session, stream, observe, *, policy=None, user_mes
     try:
         async with aclosing(stream), aclosing(events()) as frames:
             if policy is not None:
-                refusal = await decide(harness, session, frames, user_message, policy)
+                refusal = await auto.decide(harness, session, frames, user_message, policy)
+                if lean_proposal:
+                    return "lean_needs_person"
                 return "selection_target" if selection_target else refusal
             async for _ in frames:
                 pass

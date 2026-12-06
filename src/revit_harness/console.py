@@ -8,12 +8,17 @@ import sys
 import threading
 import traceback
 from contextlib import contextmanager
+from pathlib import Path
+
+from revit_bridge.capabilities.scalars import BOOLEAN_TYPES, NUMERIC_TYPES
 
 from revit_harness import auto
 from revit_harness.config_file import ConfigError
 from revit_harness.driver import DesignerInput, drive_turn, form_reply
 from revit_harness.errors import ApiError
 from revit_harness.events import Event, to_json
+from revit_harness.lean import execution_ok
+from revit_harness.lean_spec import load_pack
 from revit_harness.llm import clean_surrogates
 
 
@@ -126,17 +131,15 @@ class Output:
         elif name == "spec":
             self.line(data["card"])
             report = data.get("reconcile") or {}
-            if not data.get("confirm_interpretations"):
-                self.line("Reconcile: " + ("ready" if report.get("ready") else "not ready"))
+            self.line("Reconcile: " + ("ready" if report.get("ready") else "not ready"))
             for item in [*data["errors"], *report.get("conflicts", []), *report.get("questions", []),
                          *report.get("interpretations_required", [])]:
-                if not (data.get("confirm_interpretations") and item.get("code") == "unconfirmed_interpretation"):
-                    self.line("  " + json.dumps(item, ensure_ascii=False))
+                self.line("  " + json.dumps(item, ensure_ascii=False))
             if data.get("reconcile_error"):
                 self.line("  " + json.dumps(data["reconcile_error"], ensure_ascii=False))
         elif name == "questions":
             for i, q in enumerate(data["questions"], 1):
-                self.line(f"{i}. {q['text']}")
+                self.line(f"{i}. {q['text']} [{q['id']}]")
                 for j, opt in enumerate(q["options"], 1):
                     self.line(f"   {j}) {opt['label']}")
                 if q.get("multiple"):
@@ -178,7 +181,7 @@ class Console:
         self.args = args
         self.out = output
         self.reader = reader
-        if policy is None and getattr(args, "confirm", None) == "yes":
+        if policy is None and getattr(args, "confirm", None) in ("yes", "auto"):
             policy = harness.options.auto_policy or auto.Policy.from_env(store=harness.ports.revit.store)
         self.policy = policy
         self.profile = harness.profile
@@ -218,8 +221,11 @@ class Console:
                     code = 5
             if event.name == "error":
                 code = code or (5 if data.get("error") == "revit_unreachable" else 4)
-            if event.name == "execution" and data.get("error") == "revit_unreachable":
-                code = 5
+            if event.name == "execution":
+                if self.args.command == "call" and not execution_ok(data):
+                    code = 4
+                elif data.get("error") == "revit_unreachable":
+                    code = 5
             if event.name == "tool" and data["status"] == "error":
                 try:
                     result = json.loads(data.get("preview", ""))
@@ -260,6 +266,8 @@ class Console:
             self.out.diagnostic(f"Unattended confirmation refused ({refusal}).")
             self.outcome = "refused"
             return 6
+        elif proposed and pending and message_turn and self.args.command == "chat" and self.policy:
+            return await self.confirm(True, unattended=True)
         elif form or pending:
             self.outcome = "form" if form else "card"
         else:
@@ -303,6 +311,49 @@ class Console:
                 return 3
             code = await self.answer(replies)
         return code
+
+    def call_params(self):
+        args = self.args
+        params = {}
+        if args.params_json is not None:
+            raw = ("".join(iter(self.reader.readline, "")) if args.params_json == "-" else
+                   Path(args.params_json).read_text(encoding="utf-8-sig"))
+            params = json.loads(raw)
+            if not isinstance(params, dict):
+                raise ValueError("--params-json requires a JSON object")
+        if args.param:
+            kinds = {p["name"]: p["type"] for p in load_pack(args.tool).parameters}
+            for arg in args.param:
+                name, sep, raw = arg.partition("=")
+                if not sep or not name or name in params:
+                    raise ValueError("Supply each parameter once as name=value.")
+                kind, value = kinds.get(name), raw
+                if kind in NUMERIC_TYPES:
+                    try:
+                        integer = kind in ("int", "integer") or raw.strip().lstrip("+-").isdigit()
+                        value = int(raw) if integer else float(raw)
+                    except ValueError:
+                        pass  # The shared type check reports the expected type and declared parameters.
+                elif kind in BOOLEAN_TYPES and raw.lower() in ("true", "false"):
+                    value = raw.lower() == "true"
+                params[name] = value
+        return params
+
+    async def call(self):
+        args = self.args
+        try:
+            code = await self.turn(self.h.prepare_call(self.s, args.tool, self.call_params(), args.task))
+            if code or not self.card_event or args.dry_run:
+                return code
+            who = "designer:cli-call"
+            self.out.state("confirmation", decision="confirm", confirmed_by=who)
+            return await self.turn(self.h.confirm(self.s, confirmed_by=who, profile="lean"))
+        except (ApiError, OSError, ValueError) as exc:
+            error = exc.payload["error"] if isinstance(exc, ApiError) else "invalid_args"
+            self.outcome = "refused" if error == "selection_target" else "error"
+            self.out.event(Event("error", {"detail": str(exc), "error": error}))
+            codes = {"invalid_choice": 3, "invalid_spec": 4, "revit_unreachable": 5, "selection_target": 6}
+            return codes.get(error, 4 if self.card_event else 2)
 
     async def run(self):
         text = "".join(iter(self.reader.readline, "")) if self.args.message == "-" else self.args.message

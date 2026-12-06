@@ -226,6 +226,9 @@ class TaskTurn:
                 if not cards:
                     break
             self.proposals.extend(cards)
+            if cards and self.options.execute and s.lean_card_profile:
+                self.refusal = "lean_needs_person"
+                return
             form = h.pending_form(s)
             if form and form.get("selection"):
                 self.skipped = "designer selection attachments are not supported by this package yet"
@@ -291,7 +294,7 @@ class TaskTurn:
                   "usage": sum_usage(usage), "tool_calls": len(tools), "by_role": role_usage(usage, tools),
                   "models": models_by_role(events), "modes": turn_modes(events), "elapsed_ms": elapsed_ms,
                   "text": text, "events": events, "tools": tools}
-        if self.options.policy and self.refusal:
+        if self.refusal:
             result["auto_refusal"] = self.refusal
         if self.options.execute:
             receipts = [e for e in events if e["type"] == "execution"]

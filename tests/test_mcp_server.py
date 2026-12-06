@@ -1,4 +1,4 @@
-"""Exercise the five tools through a real MCP session and the stdio entry point."""
+"""Exercise the stdio tools through a real MCP session and the stdio entry point."""
 import asyncio
 import hashlib
 import json
@@ -95,7 +95,7 @@ async def test_list_and_status(server, monkeypatch):
     monkeypatch.delenv("LLM_API_KEY")
     async with connect(server()) as client:
         tools = {tool.name: tool for tool in (await client.list_tools()).tools}
-        fields = {"request": ["message", "session_id", "profile", "language"], "answer": ["answers", "session_id"],
+        fields = {"call": ["tool", "params", "task"], "request": ["message", "session_id", "profile", "language"], "answer": ["answers", "session_id"],
                   "confirm": ["session_id", "step_id"], "decline": ["session_id"], "status": ["session_id"]}
         assert set(tools) == {"harness_" + name for name in fields}
         for name, keys in fields.items():
@@ -104,7 +104,7 @@ async def test_list_and_status(server, monkeypatch):
             properties = tool.input_schema["properties"]
             assert set(properties) == set(keys) and all(p["description"] for p in properties.values())
             assert tool.annotations.read_only_hint is (name == "status")
-            assert tool.annotations.destructive_hint is (name == "confirm")
+            assert tool.annotations.destructive_hint is (name in ("confirm", "call"))
         status = await call(client, "status")
         assert "auto" not in status
         assert status["confirm_mode"] == "ask" and status["revit_reachable"] is True
