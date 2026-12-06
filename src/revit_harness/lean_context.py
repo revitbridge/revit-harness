@@ -1,0 +1,167 @@
+"""The cacheable planner prefix and the live, turn-local Revit reads."""
+import json
+import re
+from textwrap import shorten
+from uuid import uuid4
+
+from revit_bridge.snapshot import RevitQueryExecutor
+from revit_bridge.snapshot.project import DEFAULT_CATEGORIES, TypeSummary
+from revit_bridge.snapshot.query import OST_REFERENCE, element_id_or_none
+
+from revit_harness.ports import current
+from revit_harness.tools import call_tool
+
+
+def compact(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def choice_source(parameter):
+    return parameter.get("choices_from") or parameter.get("source", "").partition("tool:")[2]
+
+
+def pack_line(pack):
+    params = []
+    for p in pack["parameters"]:
+        token = p["name"] + ":" + p["type"]
+        if p.get("unit"):
+            token += "[" + p["unit"] + "]"
+        if choice_source(p):
+            token += "<choices>"
+        if "default" in p:
+            token += "=" + compact(p["default"])
+        if not p.get("required", "default" not in p):
+            token += "?"
+        params.append(token)
+    description = re.sub(r"^(Read only|View only)\.\s*", "", " ".join(pack["description"].split()))
+    sentence = re.split(r"(?<!e\.g\.)(?<=[.!?\u3002])\s+|[;\uff1b]", description, maxsplit=1)[0]
+    marker = " [read-only]" if pack["read_only"] else " [UI]" if pack.get("ui_only") else ""
+    return f"{pack['name']}({', '.join(params)}){marker} {shorten(sentence, 100, placeholder='...')}".rstrip()
+
+
+def estimated_tokens(text):
+    # Allow for identifiers, punctuation and multibyte names. No tokenizer dependency.
+    return (len(text.encode("utf-8")) + 2) // 3
+
+
+def index(packs, entry, request):
+    lines = {p["name"]: pack_line(p) for p in sorted(packs, key=lambda p: p["name"])}
+    header = "\n".join((
+        "You are the planner for a Revit designer. Reply in their language.",
+        "Use run(tool, params, task) with plain JSON values in the listed units. Omit defaults.",
+        "Readers return data immediately. A write proposes one card and ends the turn.",
+        "Use exact Revit choices. Query facts together. Ask for missing intent, especially in unattended mode.",
+        "In forms, copy option values and labels from Revit reads. Use the parameter name as the question id.",
+        "A model-chosen value needs human confirmation. Never claim a proposal has executed.",
+        "If a request needs multiple writes, call run with tool multi_step_plan. For mentions, sketches, saved workflows, reviewer, looker or analyst, use the feature name as tool.",
+        entry.confirm_step,
+        "Installed tools:",
+    ))
+    full = "\n".join([header, *lines.values()])
+    if estimated_tokens(full) < 6000:
+        return full, lines, None
+    # The prefix remains identical across requests. Full matching entries travel in the user block.
+    words = set(re.findall(r"[a-z0-9]+|[\u3400-\u9fff]", request.casefold()))
+    ranked = []
+    for p in packs:
+        sources = [choice_source(param) for param in p["parameters"]]
+        categories = [OST_REFERENCE.get(source.partition(":")[2], "") for source in sources]
+        haystack = " ".join([lines[p["name"]], p.get("display_name") or "", *p.get("applies_when", []), *categories])
+        score = len(words.intersection(re.findall(r"[a-z0-9]+|[\u3400-\u9fff]", haystack.casefold())))
+        if score:
+            ranked.append((-score, p["name"]))
+    matches = "\n".join(lines[name] for _, name in sorted(ranked)[:12])
+    return "\n".join([header, "Use describe(tool) for parameter details.", *lines]), lines, matches
+
+
+class Reads:
+    def __init__(self, session, snapshot):
+        self.session = session
+        self.snapshot = snapshot
+        self.cache = {}
+        self.values = set()
+        self.choices_cache = {}
+        self.levels = self.record({"kind": "levels", "items": [lv.model_dump() for lv in snapshot.levels]})
+
+    def record(self, data):
+        ident = "read_" + uuid4().hex
+        self.session.read_results[current().revit.scope, ident] = data
+        return ident, data
+
+    def record_reader(self, name, receipt):
+        ident, data = receipt["evidence_id"], receipt["result"]
+        self.session.read_results[current().revit.scope, ident] = data
+        if name == "list_types" and isinstance(data, dict) and data.get("Truncated") is False:
+            rows = data.get("Items", [])
+            self.choices_cache["family_types:" + str(data.get("Category")), "string"] = [
+                (r["Name"], f"result:{ident}#Items.{i}.Name") for i, r in enumerate(rows) if isinstance(r, dict) and "Name" in r]
+        if name == "query_levels" and isinstance(data, list):
+            self.choices_cache["levels", "string"] = [
+                (r["Name"], f"result:{ident}#{i}.Name") for i, r in enumerate(data) if isinstance(r, dict) and "Name" in r]
+
+    def element_choices(self, source, ids):
+        # Some add-ins serialize ElementId as decimal text. Preserve the pack's
+        # declared JSON type in the recorded projection as well as in the binding.
+        numbers = [n for raw in ids if (n := element_id_or_none(raw)) is not None]
+        ident, _ = self.record({"ids": numbers, "text": [str(n) for n in numbers]})
+        for typ in ("int", "integer", "string"):
+            field = "text" if typ == "string" else "ids"
+            self.choices_cache[source, typ] = [
+                (str(n) if typ == "string" else n, f"result:{ident}#{field}.{i}") for i, n in enumerate(numbers)]
+
+    async def query(self, kind, args):
+        if kind not in ("levels", "family_types", "counts", "elements") or not isinstance(args, dict):
+            raise ValueError("query needs levels, family_types, counts or elements and an args object")
+        if kind == "levels" and not args and not self.snapshot.warnings:
+            return self.levels
+        key = kind, compact(sorted(args.items()))
+        if key not in self.cache:
+            result = (await call_tool("query", {"kind": kind, "args": args}, self.session)).result
+            if "error" in result:
+                raise ValueError(compact(result))
+            self.cache[key] = self.record(result)
+            if kind == "elements" and "link_id" not in args and result["total"] == len(result["items"]):
+                self.element_choices("elements:" + result["category"], [r["id"] for r in result["items"]])
+        return self.cache[key]
+
+    async def context(self):
+        snap = self.snapshot
+        try:
+            _, result = await self.query("counts", {"categories": list(DEFAULT_CATEGORIES)})
+            counts = {r["category"]: r.get("error") or r["count"] for r in result["items"]}
+        except ValueError as exc:
+            counts = {"error": str(exc)}
+        return {"title": snap.document.get("title"), "active_view": snap.active_view and snap.active_view.model_dump(),
+                "levels_mm": [[lv.name, lv.elevation_mm] for lv in snap.levels[:60]],
+                "level_count": len(snap.levels), "counts": counts, "selection_count": snap.selection_count,
+                "warnings": snap.warnings[:8]}
+
+    async def choices(self, p):
+        source = choice_source(p)
+        key = source, p["type"]
+        if key in self.choices_cache:
+            return self.choices_cache[key]
+        if source == "levels":
+            ident, data = await self.query("levels", {})
+            field = "name"
+        elif source.startswith("family_types:"):
+            category = source.split(":")[1]
+            ident, data = await self.query("family_types", {"categories": [category]})
+            field = "name"
+            # Reconcile can now check even a name beyond the snapshot's 50-name sample.
+            names = [row[field] for row in data["items"]]
+            summaries = [t for t in self.snapshot.family_types if t.category != category]
+            self.snapshot.family_types = [*summaries, TypeSummary(category=category, names=names, count=len(names))]
+        else:
+            executor = RevitQueryExecutor(await current().revit.client())
+            options = await executor.get_tool_choices([{**p, "choices_from": source}])
+            self.values.update((compact(row["value"]), row["label"]) for row in options[p["name"]])
+            if source.partition(":")[0] == "elements":
+                self.element_choices(source, [row["value"] for row in options[p["name"]]])
+                return self.choices_cache.get(key, [])
+            ident, data = self.record({"items": options[p["name"]]})
+            field = "value"
+        options = [(row[field], f"result:{ident}#items.{i}.{field}") for i, row in enumerate(data["items"])]
+        self.values.update((compact(v), v if isinstance(v, str) else compact(v)) for v, _ in options)
+        self.choices_cache[key] = options
+        return options

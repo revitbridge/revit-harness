@@ -31,7 +31,7 @@ class _DriverParser(argparse.ArgumentParser):
 
 def _profiles(harness: Harness, models: ModelsFile | None) -> list[dict]:
     profiles = []
-    for profile in (*BUILTINS.values(), *harness.profiles.values()):
+    for profile in (BUILTINS | harness.profiles).values():
         escalate = {}
         for position, (role, name) in enumerate(profile.escalate.items(), 1):
             if models is None:
@@ -63,9 +63,9 @@ def _text(report: dict) -> str:
     return "\n".join(lines)
 
 
-def routing(models, allow_http):
+def routing(models, allow_http, roles=ALL_ROLES):
     rows = {}
-    for role in ALL_ROLES:
+    for role in roles:
         target = resolve(role, models, allow_http=allow_http)
         rows[role] = {"entry": models.entry(role).label if models else target.entry, "model": target.model,
                       "key": "set" if target.api_key else "missing"}
@@ -155,7 +155,7 @@ def build(options: BuildOptions, *, output=None, redactor=None):
         profile = registry.profile(options.profile or registry.default or "roles")
     except KeyError:
         raise ConfigError("Unknown harness profile.") from None
-    rows = routing(models, allow_http)
+    rows = routing(models, allow_http, profile.model_roles)
     if output is not None:
         output.state("config", profile=profile.name, roles=rows)
     if rows["planner"]["key"] == "missing" and getattr(options, "command", None) != "mcp":

@@ -140,7 +140,11 @@ def evaluate(task: dict, specs: list[dict], tools: list[dict], text: str, turns:
         correct = tool_correct and params_correct and replied
         if task["kind"] == "query":
             correct = correct and any(
-                event.get("status") == "ok" and event.get("name") in READ_TOOLS for event in tools
+                event.get("status") == "ok" and (
+                    event.get("name") in READ_TOOLS or
+                    (event.get("name") == "run" and event.get("read")
+                     and event["read"]["result"].get("success") is True))
+                for event in tools
             )
     if task["kind"] == "ask":
         correct = correct and turns > 1

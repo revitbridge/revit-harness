@@ -128,7 +128,7 @@ def test_check_labels_long_entry_names_in_roles_and_escalations(cli, tmp_path):
 
 
 def test_profiles(cli, tmp_path):
-    assert len(json.loads(cli("profiles", "--json").stdout)["profiles"]) == 3
+    assert len(json.loads(cli("profiles", "--json").stdout)["profiles"]) == 4
     path = tmp_path / "custom.yml"
     path.write_text("profiles:\n  audited:\n    base: roles_analyst\n    roles: {reviewer: on, scout: on}\n"
                     "    escalate: {planner: strong}\n    budget: {model_calls: 9, seconds: 90}\n"
@@ -138,7 +138,8 @@ def test_profiles(cli, tmp_path):
     document = json.loads(result.stdout)
     assert document["default"] == "audited"
     profiles = {p["name"]: p for p in document["profiles"]}
-    assert set(profiles) == {"single", "roles", "roles_analyst", "audited"}
+    assert set(profiles) == {"single", "roles", "roles_analyst", "lean", "audited"}
+    assert profiles["lean"]["roles"] == ["planner"]
     audited = profiles["audited"]
     assert audited["base"] == "roles_analyst"
     assert set(audited["roles"]) == {"analyst", "planner", "supervisor", "reviewer", "scout"}

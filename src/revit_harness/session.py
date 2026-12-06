@@ -14,6 +14,7 @@ from revit_harness.handoffs import RoleTask, Routing
 from revit_harness.llm import ProviderMemory, call_keys
 from revit_harness.mention_check import mention_evidence
 from revit_harness.plans import Plan, WorkflowRun
+from revit_harness.profiles import HarnessProfile
 from revit_harness.selection import SelectionReference
 
 TTL_SECONDS = 2 * 60 * 60
@@ -37,6 +38,7 @@ class Session:
     snapshot_fingerprint: str | None = None
     spec: dict | None = None
     ready_card: tuple[str, dict] | None = None  # Released, confirmable card and its device.
+    lean_card_profile: HarnessProfile | None = None  # Keep the coded report with the proposing loop.
     evidence_id: str | None = None
     # bridge (True / False) -> the system prompt of this session's first turn in that mode
     system_prompts: dict[bool, str] = field(default_factory=dict)

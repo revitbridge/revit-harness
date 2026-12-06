@@ -9,6 +9,7 @@ import sys
 import tempfile
 import threading
 from contextlib import contextmanager
+from dataclasses import replace
 from importlib.metadata import version
 from pathlib import Path
 
@@ -17,7 +18,6 @@ import yaml
 from revit_harness import __version__
 from revit_harness.config_file import ConfigError
 from revit_harness.errors import ApiError
-from revit_harness.names import ALL_ROLES
 from .report import compare_files, print_profiles
 from .tasks import DEVICE_NAMES, REQUIRE, check_label, is_loopback_host, load_tasks
 
@@ -197,7 +197,8 @@ async def command_run(args, output):
     if args.trace_requests:
         output.diagnostic("Request traces contain the conversation, model requests and replies.")
     roles = {}
-    for role in ALL_ROLES:
+    role_names = {p: h.registry.profile(p).model_roles for p in profiles}
+    for role in dict.fromkeys(role for names in role_names.values() for role in names):
         target = await h.ports.models.resolve(role)
         roles[role] = {"entry": target.entry, "model": target.model}
     result = {"version": 3, "package_version": __version__, "label": args.label, "profiles": profiles,
@@ -231,9 +232,11 @@ async def command_run(args, output):
                 for profile, prefix in zip(profiles, prefixes):
                     if stop.is_set():
                         break
-                    record = await run_profile(h, trace, profile, prefix, tasks, args.repeat, options,
+                    trial_options = (replace(options, policy=h.options.auto_policy)
+                                     if h.registry.profile(profile).base == "lean" else options)
+                    record = await run_profile(h, trace, profile, prefix, tasks, args.repeat, trial_options,
                                                stop=stop, finished_task=finished)
-                    result["runs"].append({**record, "roles": roles, "host": host})
+                    result["runs"].append({**record, "roles": {r: roles[r] for r in role_names[profile]}, "host": host})
                 result["incomplete"] = stop.is_set()
     finally:
         await h.ports.revit.disconnect()

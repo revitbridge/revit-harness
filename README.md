@@ -165,6 +165,45 @@ reused across runs. These files contain prompts, model data and conversation
 history. Only enable them when you intend to retain that content. Headers
 are excluded and configured credentials are redacted on output.
 
+## The lean loop
+
+Select `--profile lean` in `run`, `chat`, MCP or the bench. One planner sees
+a stable index of installed packs. The harness reads the model title, active
+view, level elevations, instance counts for the bridge's default categories
+and selection count before calling the planner. These live facts travel in
+the user message. With a large pack library, the stable index lists names
+and the user message includes matching signatures. The planner can request
+any remaining signature with `describe`.
+
+The planner can query Revit, run a built-in reader, ask a grounded choice
+question or propose one write. It supplies ordinary parameter values. The
+harness checks types, resolves Revit choices and binds evidence. A unique
+case- or whitespace-insensitive match shows the supplied and resolved
+spellings on the card. A model-chosen value needs the designer's explicit
+confirmation. Unattended runs use the same evidence and exclusion checks
+as the other profiles. The first card ends the turn. After confirmation,
+the harness reports element IDs, validation details, warnings and failed
+preconditions directly from the receipt.
+
+Lean supports one operation per card. Mentions, sketches, saved workflows,
+multi-step plans and specialist roles produce a `lean_unsupported` error.
+The planner has up to four model requests per designer turn. To lower that
+limit for `--profile lean`, set its budget in the harness file.
+
+```yaml
+profiles:
+  lean: {base: lean, budget: {model_calls: 2}}
+default: lean
+```
+
+Compare the two profiles on the same open test model and task set. The
+default bench supplies fixture receipts for writes. The execution flags
+in the Bench section enable real writes.
+
+```sh
+revit-harness bench run --profile roles --profile lean --label lean-comparison
+```
+
 ## Bench
 
 Use the same open test model and task file to compare harness profiles. The
@@ -291,8 +330,9 @@ holds the **name** of its variable. Resolution reads its value on each call.
 The HTTP client's `stream_completion(..., title="my-app")` overrides the
 default `X-Title` of `revit-harness` for either API.
 
-Copy `harness.example.yml` to `harness.yml` to add named profiles to the three
-built-ins. `single` uses one loop. `roles` enables planner and supervisor.
+Copy `harness.example.yml` to `harness.yml` to add named profiles to the four
+built-ins. `single` uses one loop. `lean` builds specs and reports in code.
+`roles` enables planner and supervisor.
 `roles_analyst` also enables analyst. A profile can enable additional roles,
 select entries for escalation, and set call and time budgets. Use
 `--harness FILE` or `--models FILE` to inspect a different configuration.

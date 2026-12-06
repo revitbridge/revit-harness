@@ -215,7 +215,7 @@ class Console:
                 if (data.get("reconcile_error") or {}).get("error") == "revit_unreachable":
                     code = 5
             if event.name == "error":
-                code = code or 4
+                code = code or (5 if data.get("error") == "revit_unreachable" else 4)
             if event.name == "execution" and data.get("error") == "revit_unreachable":
                 code = 5
             if event.name == "tool" and data["status"] == "error":

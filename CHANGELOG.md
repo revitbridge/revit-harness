@@ -6,6 +6,9 @@ This project follows the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/
 
 ### Added
 
+- A `lean` profile with a compact pack index, a bounded planner loop,
+  Revit-derived parameter evidence and receipt reports in English and Chinese.
+  CLI, MCP and bench support the same profile and confirmation policies.
 - Host entries for terminal, MCP, web and adapter-defined confirmation steps.
   Python defaults to neutral. Bench records its entry and flags changes in comparisons.
 - Unattended proposal instructions, a stop at the first card and recorded host

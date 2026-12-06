@@ -246,7 +246,7 @@ def _prompt_field(value, redactor, *, label=False):
     return shown
 
 
-def approval_prompt(spec, pack, redactor):
+def approval_prompt(spec, pack, redactor, *, interpretations=()):
     projection = spec.execution_projection()
     params = projection["params"]
     declared = {p["name"]: p for p in pack.parameters}
@@ -272,6 +272,8 @@ def approval_prompt(spec, pack, redactor):
                 shown += " (not declared by the tool)"
             elif unset:
                 shown += " (default; the request sent null)" if sent_null else " (default, not set by the request)"
+        if name in interpretations:
+            shown += " (chosen by the model)"
         lines.append(f"  {_prompt_field(name, redactor, label=True)} = {shown}")
     if spec.task:
         lines.append(task_label + _prompt_text(_prompt_redact(spec.task, redactor), max_length=300))
@@ -336,7 +338,7 @@ class MCPHost:
     async def dispatch(self, ctx, args):
         if isinstance(args, Status) and args.session_id is None:
             models = self.h.ports.models
-            rows = cli.routing(models.models, models.allow_http)
+            rows = cli.routing(models.models, models.allow_http, self.h.profile.model_roles)
             try:
                 await self.h.ports.revit.client()
                 reachable = True
@@ -469,7 +471,8 @@ class MCPHost:
         if self.mode == "ask":
             spec = TaskSpec.model_validate(conversation.proposal.card["spec"])
             pack = self.h.ports.revit.pack_for(spec)
-            prompt = approval_prompt(spec, pack, self.redactor) if pack is not None else None
+            assumptions = conversation.proposal.card.get("confirm_interpretations", ())
+            prompt = approval_prompt(spec, pack, self.redactor, interpretations=assumptions) if pack is not None else None
             if prompt is None:
                 return "prompt_unsafe"
             schema = {"type": "object", "properties": {"yes": {"type": "boolean", "title": "Execute this change?"}},
@@ -493,7 +496,10 @@ class MCPHost:
             if event.name == "stage" and data["status"] == "start":
                 name = data["model"]
             elif event.name == "tool" and data["status"] == "running":
-                name = data["name"] if data["name"] in TOOL_NAMES else "unknown_tool"
+                known = TOOL_NAMES
+                if self.h.registry.profile(conversation.profile).base == "lean":
+                    known = known.union(("run", "describe", "ask"))
+                name = data["name"] if data["name"] in known else "unknown_tool"
             else:
                 return
             progress += 1
