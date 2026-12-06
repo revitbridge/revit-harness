@@ -3,6 +3,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import signal
 import sys
 import threading
@@ -25,6 +26,21 @@ from revit_harness.llm import clean_surrogates
 def _counts(data):
     return "  ".join(f"{k}={data[k] if data[k] is not None else '?'}"
                      for k in ("calls", "input", "output", "cache_read", "cache_write", "ms") if k in data)
+
+
+def _call_number(raw):
+    if not re.fullmatch(r"[+-]?[0-9]+(?:\.[0-9]+)?", raw):
+        raise ValueError(f"Expected a plain ASCII decimal, got {raw!r}.")
+    return float(raw) if "." in raw else int(raw)
+
+
+def _unique_params(pairs):
+    params = {}
+    for name, value in pairs:
+        if name in params:
+            raise ValueError(f"Duplicate parameter {name!r}.")
+        params[name] = value
+    return params
 
 
 class Output:
@@ -262,9 +278,7 @@ class Console:
         if code:
             self.outcome = "error"
         elif refusal and self.card_event is not None:
-            self.out.state("confirmation", decision="refused", confirmed_by=None, reason=refusal)
-            self.out.diagnostic(f"Unattended confirmation refused ({refusal}).")
-            self.outcome = "refused"
+            self.refuse_confirmation(refusal, "Unattended confirmation refused")
             return 6
         elif proposed and pending and message_turn and self.args.command == "chat" and self.policy:
             return await self.confirm(True, unattended=True)
@@ -284,6 +298,11 @@ class Console:
         form = self.h.pending_form(self.s)
         text, answers = form_reply(form, replies, self.s.language)
         return await self.message(text, answers)
+
+    def refuse_confirmation(self, reason, message):
+        self.out.state("confirmation", decision="refused", confirmed_by=None, reason=reason)
+        self.out.diagnostic(f"{message} ({reason}).")
+        self.outcome = "refused"
 
     async def confirm(self, yes, *, unattended=False):
         plan = self.s.plan
@@ -318,7 +337,7 @@ class Console:
         if args.params_json is not None:
             raw = ("".join(iter(self.reader.readline, "")) if args.params_json == "-" else
                    Path(args.params_json).read_text(encoding="utf-8-sig"))
-            params = json.loads(raw)
+            params = json.loads(raw, object_pairs_hook=_unique_params, parse_float=_call_number, parse_constant=_call_number)
             if not isinstance(params, dict):
                 raise ValueError("--params-json requires a JSON object")
         if args.param:
@@ -329,11 +348,9 @@ class Console:
                     raise ValueError("Supply each parameter once as name=value.")
                 kind, value = kinds.get(name), raw
                 if kind in NUMERIC_TYPES:
-                    try:
-                        integer = kind in ("int", "integer") or raw.strip().lstrip("+-").isdigit()
-                        value = int(raw) if integer else float(raw)
-                    except ValueError:
-                        pass  # The shared type check reports the expected type and declared parameters.
+                    value = _call_number(raw)
+                    if kind in ("int", "integer") and isinstance(value, float):
+                        raise ValueError(f"{name} expects {kind}, got {raw!r}.")
                 elif kind in BOOLEAN_TYPES and raw.lower() in ("true", "false"):
                     value = raw.lower() == "true"
                 params[name] = value
@@ -434,6 +451,9 @@ class Console:
                     replies.clear()
                     code = await self.message(value)
                 elif cmd == "confirm":
+                    if value and self.s.lean_card_profile and not self.reader.isatty():
+                        self.refuse_confirmation("lean_needs_person", "Confirm this lean card from a terminal")
+                        continue
                     code = await self.confirm(value)
                 else:
                     self.show(cmd, value)

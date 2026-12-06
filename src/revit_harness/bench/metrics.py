@@ -147,11 +147,15 @@ def evaluate(task: dict, specs: list[dict], tools: list[dict], text: str, turns:
             )
     if task["kind"] == "ask":
         correct = correct and turns > 1
+    errors = specs[-1].get("errors", []) if specs else []
+    needs_confirmation = (any(error["code"] == "unconfirmed_interpretation" for error in errors)
+                          or any(b.get("source") == "preference" and b.get("evidence") == "preference:model_choice"
+                                 for b in bindings.values()))
     return {
         "correct": correct, "tool_correct": tool_correct, "params_correct": params_correct,
         "param_checks": checks, "expected_tool": expected_tool, "actual_tool": actual_tool,
         "actual_params": actual_params,
-        "needs_confirmation": bool(specs and (specs[-1].get("errors") or specs[-1].get("run_reason") == "lean_needs_person")),
+        "needs_confirmation": needs_confirmation,
     }
 
 

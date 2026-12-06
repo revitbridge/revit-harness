@@ -62,6 +62,25 @@ def test_chat_unattended(mode, cli, revit, model):
     assert out.code == 6 and "lean_needs_person" in out.err and not Ledger().recent()
 
 
+@pytest.mark.parametrize("wire", [False, True])
+def test_piped_chat_cannot_confirm_lean_card(wire, cli, model, revit):
+    model.script("planner", tool_turn(run()))
+    commands = [BRIEF, "/profile roles", "/yes", "/card", "/no", "/quit"]
+    if wire:
+        commands = list(map(json.dumps, [{"message": BRIEF}, {"profile": "roles"}, {"confirm": True},
+                                         {"confirm": False}, {"quit": True}]))
+    out = cli("chat", "--profile", "lean", *(["--json"] if wire else []), stdin="\n".join(commands))
+    assert out.code == 0 and "lean_needs_person" in out.err
+    assert not writes(revit) and not Ledger().recent()
+    if wire:
+        refused, declined = [s for s in out.states if s["state"] == "confirmation"]
+        assert refused == {"state": "confirmation", "decision": "refused", "confirmed_by": None,
+                           "reason": "lean_needs_person"}
+        assert declined["decision"] == "decline"
+    else:
+        assert out.out.count("Reconcile: ready") == 2
+
+
 @pytest.mark.parametrize("change,error", [
     ({"other": 0}, "undeclared parameter other"), ({"end_x": None}, "missing required parameter end_x"),
     ({"start_y": "0"}, "start_y expects double"), ({"height": True}, "height expects double"),
@@ -106,7 +125,7 @@ def test_human_confirms_displayed_values(cli, model, revit):
     message = "Draw a wall on L1 from (0,0) to (5000,0), 2.8 m high"
     model.script("planner", tool_turn(run({**PARAMS, "height": 2800, "base_offset": -100})))
     commands = [{"message": message}, {"confirm": True}, {"quit": True}]
-    out = cli("chat", "--profile", "lean", "--json", stdin="\n".join(map(json.dumps, commands)))
+    out = cli("chat", "--profile", "lean", "--json", stdin="\n".join(map(json.dumps, commands)), tty=True)
     card, = data(out.events, "spec")
     bindings = {p["name"]: p for p in card["spec"]["parameters"]}
     assert bindings["height"]["display"] == "2800 mm (from your request)"
@@ -121,7 +140,7 @@ def test_human_confirms_displayed_values(cli, model, revit):
 
 def test_terminal_yes_runs_pending_lean_card(cli, model, revit):
     model.script("planner", tool_turn(run()))
-    out = cli("chat", "--profile", "lean", stdin="Draw a wall\nyes\n/yes\n/quit\n")
+    out = cli("chat", "--profile", "lean", stdin="Draw a wall\nyes\n/yes\n/quit\n", tty=True)
     assert out.code == 0 and "4242" in out.out and len(model.requests) == len(writes(revit)) == 1
     assert Ledger().recent()[0]["confirmed_by"] == "designer:cli"
 
@@ -323,7 +342,9 @@ def test_bench_auto(bench, model, revit):
     assert set(report["runs"][0]["roles"]) == {"planner"}
     assert trial["trace_usage"]["match"] and trial["totals"]["calls"] == 3
     assert all(task["correct"] for task in trial["tasks"])
-    assert trial["tasks"][0]["auto_refusal"] == "lean_needs_person" and not writes(revit)
+    wall = trial["tasks"][0]
+    assert wall["auto_refusal"] == "lean_needs_person" and wall["execution"] is None and not writes(revit)
+    assert wall["needs_confirmation"] is False
 
 
 @pytest.mark.parametrize("profile", ["single", "roles", "lean"])

@@ -28,9 +28,9 @@ from revit_harness.llm import LLMError
 from revit_harness.trace import Redactor
 
 
-RULE = ("Only the designer approves a write; do not call harness_confirm unless the designer asked "
-        "for the change to be made. Use harness_call with exact parameter values. Use harness_request "
-        "when the designer's wish needs interpreting. A person confirms the resulting lean card.")
+RULE = ("Only the designer approves a write. Call harness_call or harness_confirm only for a change the "
+        "designer asked for. Use harness_call only with values the designer stated exactly; if you "
+        "interpreted, converted or chose any value, use harness_request so a person confirms the card.")
 HOW = {
     "ask": "Calling harness_confirm opens a yes/no prompt for the designer in the MCP client.",
     "auto": "Structured calls use the server execution budget. Model proposals follow the run --yes rule.",
@@ -55,7 +55,8 @@ class Request(Arguments):
 
 
 class Call(Arguments):
-    """Call one installed pack with exact values in its declared units. A write follows the server confirmation mode."""
+    """Call one installed pack with values the designer stated in the pack's declared units.
+    A write follows the server confirmation mode."""
 
     tool: str = Field(description="Installed pack name.")
     params: dict = Field(description="Named, typed parameter values in the pack's declared units.")
@@ -247,12 +248,10 @@ def _prompt_literal(value, limit, *, label=False, nested=False):
     return start + "".join(parts) + end, False
 
 
-def _prompt_field(value, redactor, *, label=False, exact=False):
+def _prompt_field(value, redactor, *, label=False):
     value = _prompt_redact(value, redactor)
     quoted = isinstance(value, str) and not label
     limit = 202 if quoted else 200
-    if exact:
-        limit = 8 * len(json.dumps(value)) + 2
     shown, complete = _prompt_literal(value, limit, label=label)
     if not complete:
         text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
@@ -265,6 +264,7 @@ def approval_prompt(spec, pack, redactor, *, structured=False, lean_model=False)
     projection = spec.execution_projection()
     params = projection["params"]
     declared = {p["name"]: p for p in pack.parameters}
+    bindings = {b.name: b for b in spec.parameters}
     names = dict.fromkeys((*params, *declared))
     if len(names) > 60:
         return None
@@ -274,23 +274,24 @@ def approval_prompt(spec, pack, redactor, *, structured=False, lean_model=False)
     lines = [tool_label + _prompt_field(projection["tool"], redactor, label=True)]
     for name in names:
         parameter = declared.get(name, {})
+        binding = bindings.get(name)
         unset = name in declared and params.get(name) is None
         sent_null = unset and name in params
         if unset and "default" not in parameter:
             shown = "(not set; the request sent null; the tool decides)" if sent_null else "(not set; the tool decides)"
         else:
             value = parameter["default"] if unset else params[name]
-            shown = _prompt_field(value, redactor, exact=structured)
+            shown = _prompt_field(value, redactor)
             if unit := parameter.get("unit"):
                 shown += " " + _prompt_text(_prompt_redact(unit, redactor))
             if name not in declared:
                 shown += " (not declared by the tool)"
-            elif unset:
-                shown += " (default; the request sent null)" if sent_null else " (default, not set by the request)"
-        if lean_model:
-            binding = next((b for b in spec.parameters if b.name == name), None)
-            if binding and binding.source in ("designer", "preference"):
-                shown += " (" + request_label(binding.source, spec.language == "zh") + ")"
+            elif sent_null:
+                shown += " (default; the request sent null)"
+            elif unset or (structured and binding.source == "default"):
+                shown += " (default, not set by the request)"
+        if lean_model and binding and binding.source in ("designer", "preference"):
+            shown += " (" + request_label(binding.source, spec.language == "zh") + ")"
         lines.append(f"  {_prompt_field(name, redactor, label=True)} = {shown}")
     if spec.task:
         lines.append(task_label + _prompt_text(_prompt_redact(spec.task, redactor), max_length=300))
@@ -419,6 +420,10 @@ class MCPHost:
 
     async def action(self, ctx, session, conversation, args):
         if isinstance(args, Call):
+            if self.mode == "auto" and args.tool.casefold() in self.policy.excluded:
+                error = ApiError(403, "excluded_tool", f"{args.tool} is excluded from unattended execution.")
+                return error_result(session.session_id, error, self.output) | {
+                    "confirm": {"allowed": False, "reason": "excluded_tool"}}
             conversation.profile = "lean"
             stream = self.h.prepare_call(session, args.tool, args.params, args.task)
             prepared = await self.turn(ctx, session, conversation, stream, structured=True)
@@ -482,7 +487,9 @@ class MCPHost:
 
         proposal = conversation.proposal
         conversation.profile = proposal.profile
-        who = {"ask": "designer:mcp", "auto": "designer:mcp-auto", "client": "designer:mcp-client"}[self.mode]
+        who = "designer:mcp-call" if proposal.structured else "designer:mcp"
+        if self.mode != "ask":
+            who += "-" + self.mode
         options = dict(confirmed_by=who, step_id=step_id, profile=proposal.profile,
                        language=proposal.language, run_label=self.label)
         if self.budget is not None:

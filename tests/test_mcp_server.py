@@ -22,7 +22,7 @@ from revit_harness.console import Output
 from revit_harness.errors import ApiError
 from revit_harness.events import Event
 from revit_harness.llm import LLMError
-from revit_harness.mcp_server import MCPHost, RULE
+from revit_harness.mcp_server import MCPHost
 from revit_harness.trace import Redactor
 from tests import parity_cases as cases
 from tests.fake_model import json_turn, text_turn, tool_turn
@@ -98,9 +98,12 @@ async def test_list_and_status(server, monkeypatch):
         fields = {"call": ["tool", "params", "task"], "request": ["message", "session_id", "profile", "language"], "answer": ["answers", "session_id"],
                   "confirm": ["session_id", "step_id"], "decline": ["session_id"], "status": ["session_id"]}
         assert set(tools) == {"harness_" + name for name in fields}
+        rule = ("Only the designer approves a write. Call harness_call or harness_confirm only for a change the "
+                "designer asked for. Use harness_call only with values the designer stated exactly; if you "
+                "interpreted, converted or chose any value, use harness_request so a person confirms the card.")
         for name, keys in fields.items():
             tool = tools["harness_" + name]
-            assert RULE in tool.description and tool.output_schema["type"] == "object"
+            assert tool.description.endswith(rule) and tool.output_schema["type"] == "object"
             properties = tool.input_schema["properties"]
             assert set(properties) == set(keys) and all(p["description"] for p in properties.values())
             assert tool.annotations.read_only_hint is (name == "status")

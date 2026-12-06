@@ -104,6 +104,7 @@ Start with `chat` to work through an entire plan in one session.
 | 130 | A one-shot run was interrupted. |
 
 `chat --confirm yes` and `chat --confirm auto` apply the unattended checks to each proposal.
+A refusal ends chat with exit code 6.
 In `chat`, type a message or answer the open form, one line per question.
 Enter an option's label or number. Multiple-choice questions accept
 comma-separated choices. Use `/yes` or `y` to confirm a pending card and
@@ -192,10 +193,16 @@ ID beside each form question.
 
 A person must confirm every lean write card prepared by a model. Request text
 cannot reliably establish which value belongs to which parameter, even when
-it looks like a list of assignments. Review the card and type `/yes` in chat
+it looks like a list of assignments. Review the card and type `/yes` in a terminal chat
 or approve the MCP server's `ask` prompt. Unattended confirmation and MCP
 `client` mode refuse these cards with `lean_needs_person`. Built-in readers
 still return results directly.
+
+In the default `chat` mode, reading `/yes`, `y` or `{"confirm":true}`
+from a pipe or other non-terminal input returns `lean_needs_person` for a
+lean card. The card stays pending and the session continues. With `--json`,
+the CLI emits a `confirmation` event with decision `refused`. Scripts with
+exact values should use `call`.
 
 When you already have the tool and exact values, use `call`. Each `--param`
 uses the pack's declared type and unit. For example, this creates a level at
@@ -205,9 +212,12 @@ uses the pack's declared type and unit. For example, this creates a level at
 revit-harness call create_level --param name=L3 --param elevation=6000
 ```
 
-Add `--dry-run` to preview the write card or `--json` for JSON-line events.
+`call` executes a write immediately, including a deletion. Add `--dry-run`
+to preview the write card or `--json` for JSON-line events.
 `--params-json FILE` reads a typed JSON object and `--params-json -` reads
-one from stdin. You can add other named parameters with `--param`. A selection
+one from stdin. You can add other named parameters with `--param`. Supply
+each name once. Write numbers as plain ASCII decimals, such as `-300` or
+`3.5`. To use an empty-string default, omit that parameter. A selection
 target requires explicit element IDs. Writes print the card and the receipt's
 coded report. A read-only call prints its result.
 
@@ -242,9 +252,8 @@ profiles:
 default: lean
 ```
 
-Compare the two profiles on the same open test model and task set. The
-default bench supplies fixture receipts for writes. The execution flags
-in the Bench section enable real writes.
+Compare the two profiles' proposals on the same open test model and task
+set. The default bench supplies fixture receipts for writes.
 
 ```sh
 revit-harness bench run --profile roles --profile lean --label lean-comparison
@@ -316,14 +325,18 @@ receipt for that step records the engine's rejection as a task error.
 
 For **real execution**, use a disposable model and pass both `--execute` and
 `--i-understand-this-changes-the-model`. The default `--run confirm` executes
-one accepted card per task. `--run auto` supplies the unattended model guidance
+one eligible card per task. `--run auto` supplies the unattended model guidance
 and ends each proposal turn at its first card, including in fixture runs.
-The bench refuses lean writes with `lean_needs_person` and exits 6. Other
-profiles apply their existing evidence rules and step limit in auto mode. An excluded card can still earn credit for proposing
-the expected tool. Cards whose only errors are unconfirmed interpretations
-are scored for their tool and parameters. The summary counts correct answers
-that need confirmation. Real confirmations
-record `designer:bench`. A remote Revit endpoint requires `--allow-remote`.
+With `--execute`, lean write cards need a person. The bench leaves them
+unexecuted, reports `lean_needs_person` and exits 6. Executed-result
+comparison between lean and the other profiles is therefore unavailable.
+Other profiles apply their existing evidence rules and step limit in auto mode.
+An excluded card can still earn credit for proposing the expected tool.
+Cards whose only errors are unconfirmed interpretations
+are scored for their tool and parameters. Across profiles, `needs_confirmation`
+means the card carries an unconfirmed interpretation, including a value marked
+"chosen by the model". The summary counts correct answers with that flag.
+Real confirmations record `designer:bench`. A remote Revit endpoint requires `--allow-remote`.
 Live view changes and UI-only packs that would take over selection or focus
 are skipped when they require designer interaction.
 
@@ -430,15 +443,34 @@ call `harness_status`. If it reports a key as missing, list the variable
 in a configuration file. See [Codex's documentation on forwarding environment
 variables to a stdio server](https://developers.openai.com/codex/mcp/#stdio-servers).
 
-Only the designer approves a write; do not call harness_confirm unless the designer asked for the change to be made.
+> Only the designer approves a write. Call harness_call or harness_confirm only for a change the designer asked for. Use harness_call only with values the designer stated exactly; if you interpreted, converted or chose any value, use harness_request so a person confirms the card.
+
 The owner sets the mode when registering the server.
 
 | `--confirm` | Approval for `harness_call` writes and `harness_confirm` proposals |
 | --- | --- |
-| `ask` (default) | The client shows the tool, an indented line per parameter and a labeled task when present. String values appear in double quotes, followed by any unit and server annotation. Accepting with **yes** executes as `designer:mcp`. A decline, cancellation or unavailable prompt leaves the card pending. |
-| `auto` | The model receives the unattended guidance and the proposal turn stops at its first card. A separate `harness_confirm` applies the `run --yes` checks and records `designer:mcp-auto` on execution. Lean model cards are refused with `lean_needs_person`. Structured calls can execute within the server budget. A later turn makes a retained card `stale`. |
-| `client` | The owner configures the client to prompt the designer before every `harness_call` and `harness_confirm`. Structured writes record `designer:mcp-client`. A lean model card requires `ask` and returns `lean_needs_person` in client mode. |
+| `ask` (default) | The client shows the tool, an indented line per parameter and a labeled task when present. String values appear in double quotes, followed by any unit and server annotation. Accepting with **yes** executes the change. A decline, cancellation or unavailable prompt leaves the card pending. |
+| `auto` | With `harness_call`, the calling agent is responsible for the values it passes. The harness checks types, Revit choices and the exclusion list. It cannot tell whether the designer meant those values. Eligible writes use the server budget. For model proposals, the turn stops at its first card and `harness_confirm` applies the `run --yes` checks. Lean model cards receive `lean_needs_person`. A later turn makes a retained card `stale`. |
+| `client` | The owner configures the client to prompt the designer before every `harness_call` and `harness_confirm`. A lean model card requires `ask` and returns `lean_needs_person` in client mode. |
 | `never` | The server displays cards and refuses every execution request. |
+
+The ledger records the execution route in `confirmed_by`.
+
+| `confirmed_by` | Execution route |
+| --- | --- |
+| `designer:cli` | Explicit confirmation in `chat` or at the `run --confirm ask` prompt. |
+| `designer:cli-yes` | Unattended CLI confirmation. |
+| `designer:cli-call` | Structured CLI `call`. |
+| `designer:mcp` | Model proposal approved in the MCP `ask` prompt. |
+| `designer:mcp-auto` | Model proposal approved by the MCP unattended policy. |
+| `designer:mcp-client` | Model proposal approved through the owner's MCP client. |
+| `designer:mcp-call` | Structured MCP call approved in the `ask` prompt. |
+| `designer:mcp-call-auto` | Structured MCP call executed in `auto` mode. |
+| `designer:mcp-call-client` | Structured MCP call approved through the owner's client. |
+| `designer:bench` | Bench execution. |
+| `host:read-only` | Direct read-only pack execution. |
+| `host:ui-only` | Direct UI-only pack execution. |
+| `designer` | Default for the Python `Harness.confirm` API. An embedding application can supply its own identity. |
 
 The level request below omits the floor plan option, so the prompt shows its default. Sending `null` for that option would show `false (default; the request sent null)`.
 

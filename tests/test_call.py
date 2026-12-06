@@ -1,7 +1,9 @@
 """Structured calls through the public CLI and MCP against the TCP fake."""
+import hashlib
 import json
 
 import pytest
+import yaml
 from mcp import types
 from revit_bridge.evidence.ledger import Ledger
 
@@ -38,6 +40,7 @@ def test_cli_call(cli, revit, monkeypatch):
     assert "4242" in "".join(data(out.events, "token")) and "count_delta: passed" in out.out
     row, = Ledger().recent()
     assert row["confirmed_by"] == "designer:cli-call" and row["params"] == {k: b["value"] for k, b in bindings.items()}
+    assert "top_level_name" not in row["params"]
     assert len(writes(revit)) == 1
 
 
@@ -89,7 +92,7 @@ def test_ambiguous_choice_lists_twenty_and_exact_wins(cli, revit):
 
 
 def test_cli_typed_flags_and_explicit_ids(cli, revit):
-    out = cli("call", "create_level", "--param", "name=002", "--param", "elevation=3.5",
+    out = cli("call", "create_level", "--param", "name=002", "--param", "elevation=+3.5",
               "--param", "create_plan_view=false", "--dry-run", "--json")
     values = {b["name"]: b["value"] for b in data(out.events, "spec")[0]["spec"]["parameters"]}
     assert values == {"name": "002", "elevation": 3.5, "create_plan_view": False}
@@ -109,6 +112,36 @@ def test_cli_typed_flags_and_explicit_ids(cli, revit):
     assert unknown.code == 3 and "Valid values:" in unknown.err
 
 
+def test_cli_deletion_with_and_without_dry_run(cli, revit):
+    revit.handler = model_handler(walls_after=0, result={"Status": "Deleted", "Count": 1})
+    args = ("call", "delete_elements_by_category", "--param", "category=OST_Walls", "--param", "delta=-1", "--json")
+    preview = cli(*args, "--dry-run")
+    assert preview.code == 0 and not data(preview.events, "execution") and not Ledger().recent()
+    result = cli(*args)
+    assert result.code == 0 and data(result.events, "execution")[0]["success"]
+    row, = Ledger().recent()
+    assert row["confirmed_by"] == "designer:cli-call" and row["params"]["delta"] == -1
+
+
+@pytest.mark.parametrize("raw", ["1e3", "1_000", "\u0661", "inf", "-Infinity", "nan", "0x10", ".5", "1.", " 3"])
+def test_cli_rejects_non_decimal_flag(raw, cli, revit):
+    out = cli("call", "create_level", "--param", "name=L3", "--param", "elevation=" + raw)
+    assert out.code == 2 and "plain ASCII decimal" in out.err
+    assert not revit.requests and not Ledger().recent()
+
+
+@pytest.mark.parametrize("token,reason", [
+    ("1e3", "plain ASCII decimal"), ("NaN", "plain ASCII decimal"),
+    ('12, "elevation": 34', "Duplicate parameter 'elevation'"),
+])
+def test_cli_rejects_invalid_json_params_file(token, reason, cli, tmp_path, revit):
+    path = tmp_path / "params.json"
+    path.write_text('{"name":"L3","elevation":' + token + '}', encoding="utf-8")
+    out = cli("call", "create_level", "--params-json", str(path))
+    assert out.code == 2 and reason in out.err
+    assert not revit.requests and not Ledger().recent()
+
+
 def test_read_only_and_failed_validation(cli, revit):
     out = cli("call", "query_levels", "--dry-run", "--json")
     assert out.code == 0 and data(out.events, "execution")[0]["result"][1]["Name"] == "L2"
@@ -119,10 +152,12 @@ def test_read_only_and_failed_validation(cli, revit):
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("mode,who", [("ask", "designer:mcp"), ("auto", "designer:mcp-auto"),
-                                     ("client", "designer:mcp-client"), ("never", None)])
-async def test_mcp_call(server, revit, mode, who):
+@pytest.mark.parametrize("mode,who", [("ask", "designer:mcp-call"), ("auto", "designer:mcp-call-auto"),
+                                     ("client", "designer:mcp-call-client"), ("never", None)])
+async def test_mcp_call(server, revit, monkeypatch, mode, who):
     prompts = []
+    if mode in ("ask", "client"):
+        monkeypatch.setenv("AUTO_RUN_EXCLUDE", "create_wall")
 
     async def accept(ctx, params):
         prompts.append(params.message)
@@ -138,9 +173,60 @@ async def test_mcp_call(server, revit, mode, who):
             assert result["confirm"]["reason"] == "never" and not writes(revit) and not Ledger().recent()
         if mode == "ask":
             prompt, = prompts
-            assert '  level_name = "L1"' in prompt and "  height = 3000 mm" in prompt and "Task: One wall" in prompt
+            lines = prompt.splitlines()
+            assert '  level_name = "L1"' in lines and "  height = 3000 mm" in lines and "Task: One wall" in lines
+            assert "  structural = false (default, not set by the request)" in lines
+            assert '  top_level_name = "" (default, not set by the request)' in lines
         else:
             assert not prompts
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("tool,params", [
+    ("delete_elements", {"element_ids": "101"}), ("delete_selected", {}),
+    ("delete_elements_by_category", {"category": "OST_Walls", "delta": -1}),
+    ("create_wall", PARAMS), ("CREATE_WALL", PARAMS),
+])
+async def test_mcp_auto_excludes_before_revit(tool, params, server, monkeypatch, revit):
+    monkeypatch.setenv("AUTO_RUN_EXCLUDE", "Create_Wall")
+    host = server("auto")
+    async with connect(host) as client:
+        result = await call(client, "call", tool=tool, params=params)
+    assert result["confirm"] == {"allowed": False, "reason": "excluded_tool"}
+    assert not revit.requests and not Ledger().recent() and host.budget.used == 0
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("count", [60, 61])
+async def test_mcp_call_ask_prompt_limits(count, server):
+    host = server()
+    store = host.h.ports.revit.store
+    path = store.path_of("create_level")
+    pack = yaml.safe_load(path.read_text(encoding="utf-8"))
+    parameters = pack["parameters"]
+    parameters.extend({"name": f"p{i}", "type": "string", "default": "abc"}
+                      for i in range(count - len(parameters)))
+    store.user_dir.mkdir(parents=True, exist_ok=True)
+    (store.user_dir / path.name).write_text(yaml.safe_dump(pack), encoding="utf-8")
+    name = "a" * 201
+    prompts = []
+
+    async def decline(ctx, params):
+        prompts.append(params.message.splitlines())
+        return types.ElicitResult(action="decline")
+
+    async with connect(host, decline) as client:
+        result = await call(client, "call", tool="create_level", params={"name": name, "elevation": 6000})
+    if count == 60:
+        lines, = prompts
+        digest = hashlib.sha256(name.encode()).hexdigest()[:8]
+        assert f'  name = "{name[:200]}" ... (201 characters, sha256 {digest})' in lines
+        assert "  create_plan_view = false (default, not set by the request)" in lines
+        assert sum(line.startswith("  ") for line in lines) == count
+        assert result["confirm"]["reason"] == "declined"
+    else:
+        assert not prompts and result["confirm"]["reason"] == "prompt_unsafe"
+    assert not Ledger().recent()
 
 
 @pytest.mark.anyio
