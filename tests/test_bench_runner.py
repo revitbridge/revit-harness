@@ -161,20 +161,41 @@ def test_task_errors_are_isolated(bench, model, monkeypatch, failure):
     assert run["totals"]["calls"] == (2 if failure == "model" else 1)
 
 
-@pytest.mark.parametrize("issue", ["revit_busy", "revit_unreachable", "turn_in_progress", "reconcile_error"])
+@pytest.mark.parametrize("issue", ["revit_busy", "turn_in_progress"])
 def test_tool_error_returns_to_model_for_host_scoring(bench, model, monkeypatch, issue):
     async def unavailable(*args, **kwargs):
-        raise ApiError(503, "revit_unreachable" if issue == "reconcile_error" else issue, "Try again")
+        raise ApiError(503, issue, "Try again")
     monkeypatch.setattr(LocalRevit, "snapshot_now", unavailable)
-    first = proposal() if issue == "reconcile_error" else tool_turn(("get_project_snapshot", {}))
-    model.script("planner", first, text_turn("Could not read the model"))
+    model.script("planner", tool_turn(("get_project_snapshot", {})), text_turn("Could not read the model"))
     data, _, _ = bench([CHAT], "--keep-events")
     row, = data["runs"][0]["runs"][0]["tasks"]
     assert row["correct"] and row["error"] is None and row["usage"]["calls"] == 2
-    if issue == "reconcile_error":
-        assert any(e.get("reconcile_error") for e in row["events"])
+    assert any(e.get("status") == "error" and issue in e["error"] for e in row["events"])
+
+
+@pytest.mark.parametrize("source", ["snapshot", "reconcile", "direct_read"])
+def test_disconnect_saves_partial_run(bench, model, monkeypatch, source):
+    async def unavailable(*args, **kwargs):
+        raise ApiError(503, "revit_unreachable", "Disconnected")
+
+    if source == "direct_read":
+        async def refused(*args, **kwargs):
+            return {"success": False, "error": "revit_unreachable"}
+        monkeypatch.setattr(tools, "try_read", refused)
+        attempt = proposal(spec_for("query_levels"))
     else:
-        assert any(e.get("status") == "error" and issue in e["error"] for e in row["events"])
+        monkeypatch.setattr(LocalRevit, "snapshot_now", unavailable)
+        attempt = proposal() if source == "reconcile" else tool_turn(("get_project_snapshot", {}))
+    model.script("planner", text_turn("Hello", usage=COUNTS), attempt)
+    result, out, _ = bench([CHAT, WALL, {**CHAT, "id": "later"}], "--profile", "roles", "lean", "--repeat", "2",
+                           "--json", code=5)
+    assert result["incomplete"] and json.loads(out.splitlines()[-1])["exit_code"] == 5
+    profile, = result["runs"]
+    trial, = profile["runs"]
+    good, skipped = trial["tasks"]
+    assert good["correct"] and skipped["id"] == "wall" and skipped["skipped"] == "revit_unreachable"
+    assert skipped["correct"] is None and profile["summary"]["scored"]["median"] == 1
+    assert trial["trace_usage"]["match"] and trial["totals"]["calls"] == 1 and len(model.requests) == 2
 
 
 def test_text_answer_after_statement_without_card(bench, model):
@@ -352,7 +373,7 @@ def test_direct_read_requests_equal_run(bench, model, revit, monkeypatch, tool):
     assert data["entry"] == "terminal"
     row, = data["runs"][0]["runs"][0]["tasks"]
     assert row["error"] is row["skipped"] is row["actual_tool"] is None
-    assert not row["correct"]  # The host query rule credits query/get_project_snapshot or an accepted read card.
+    assert row["correct"]
     assert (row["requests"], row["feedback_turns"], row["usage"]["calls"]) == (1, 0, 2)
     evidence, = Ledger().recent()
     assert evidence["success"] and evidence["confirmed_by"] == "host:read-only" and not writes(revit)

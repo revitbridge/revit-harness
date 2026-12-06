@@ -168,7 +168,8 @@ are excluded and configured credentials are redacted on output.
 ## The lean loop
 
 Select `--profile lean` in `run`, `chat`, MCP or the bench. One planner sees
-a stable index of installed packs. The harness reads the model title, active
+a stable index of built-in packs. User-installed tools and overrides appear
+as data in the per-turn user message. The harness reads the model title, active
 view, level elevations, instance counts for the bridge's default categories
 and selection count before calling the planner. These live facts travel in
 the user message. With a large pack library, the stable index lists names
@@ -180,8 +181,9 @@ question or propose one write. It supplies ordinary parameter values. The
 harness checks types, resolves Revit choices and binds evidence. A unique
 case- or whitespace-insensitive match shows the supplied and resolved
 spellings on the card. A model-chosen value needs the designer's explicit
-confirmation. Unattended runs use the same evidence and exclusion checks
-as the other profiles. The first card ends the turn. After confirmation,
+confirmation. Unattended runs also require a person to confirm a tool that
+targets the current selection. One card ends the turn. A second write or
+form in the same message prevents either from being released. After confirmation,
 the harness reports element IDs, validation details, warnings and failed
 preconditions directly from the receipt.
 
@@ -272,9 +274,11 @@ For **real execution**, use a disposable model and pass both `--execute` and
 `--i-understand-this-changes-the-model`. The default `--run confirm` executes
 one accepted card per task. `--run auto` supplies the unattended model guidance
 and ends each proposal turn at its first card, including in fixture runs.
-With the execution flags, it checks each live proposal against the evidence
-rules and step limit. An excluded
-card can still earn credit for proposing the expected tool. Real confirmations
+In every profile, auto mode checks each live proposal against the evidence
+rules and step limit. An excluded card can still earn credit for proposing
+the expected tool. Cards whose only errors are unconfirmed interpretations
+are scored for their tool and parameters. The summary counts correct answers
+that need confirmation. Real confirmations
 record `designer:bench`. A remote Revit endpoint requires `--allow-remote`.
 Live view changes and UI-only packs that would take over selection or focus
 are skipped when they require designer interaction.
@@ -288,10 +292,11 @@ Ctrl-C saves the partial result with `incomplete: true` and stops new tasks.
 The current synthetic task can finish. In execution mode the current turn
 can finish, including a write already underway. A pending write ends as
 "interrupted before execution", including the next step of an auto plan.
-A task error or timeout is recorded and the run continues.
+A Revit disconnect skips the affected task, saves the incomplete result and
+stops the run. Other task errors and timeouts are recorded and the run continues.
 
 `bench run` exits 0 when it runs, 2 for invalid input or configuration and
-5 if Revit is unreachable before the first task. `bench compare` accepts
+5 if Revit is unreachable before or during a task. `bench compare` accepts
 two files or labels. It compares matching profiles across multi-profile
 files. Exit 1 means a task's correctness rate fell, a previously correct
 task disappeared, or an equally often correct task used over 5% more median
@@ -388,7 +393,7 @@ The owner sets the mode when registering the server.
 | --- | --- |
 | `ask` (default) | The client shows the tool, an indented line per parameter and a labeled model-written task when present. String values appear in double quotes, followed by any unit and server annotation. Accepting with **yes** executes as `designer:mcp`. A decline, cancellation or unavailable prompt leaves the card pending. |
 | `auto` | The model receives the unattended guidance and the proposal turn stops at its first card. A separate `harness_confirm` applies the `run --yes` checks and records `designer:mcp-auto` on execution. A later turn makes a retained card `stale`. |
-| `client` | The owner configures the client to prompt the designer before **every** confirm call. The server trusts that permission prompt and records `designer:mcp-client`. |
+| `client` | The owner configures the client to prompt the designer before **every** confirm call. The server trusts that permission prompt and records `designer:mcp-client`. Lean cards with model-chosen values are refused with `unconfirmed_interpretation` and the parameter names because the permission prompt omits those values. In `ask` mode the prompt labels each such value `(chosen by the model)`. |
 | `never` | The server displays cards and refuses every execution request. |
 
 The level request below omits the floor plan option, so the prompt shows its default. Sending `null` for that option would show `false (default; the request sent null)`.

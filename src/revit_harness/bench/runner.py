@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 from revit_harness import auto
 from revit_harness.driver import DesignerInput, drive_turn, form_reply, message_language
+from revit_harness.errors import ApiError
 from .metrics import (
     ROLE_FIELDS, accepted, evaluate, merge_tools, models_by_role, role_usage, run_totals, sum_usage, summarize, total,
 )
@@ -42,7 +43,7 @@ def validate_event(event: dict) -> None:
     if kind == "tool":
         if not isinstance(event.get("id"), str) or not event["id"]:
             raise ValueError("Invalid tool event id")
-        if event.get("status") not in ("running", "ok", "error"):
+        if event.get("status") not in ("running", "ok", "error", "skipped"):
             raise ValueError("Invalid tool event status")
     if kind == "spec" and accepted(event):
         value = event["spec"]
@@ -184,6 +185,11 @@ class TaskTurn:
                 return
             validate_event(row)
             self.events.append({**row, "request": self.requests})
+            issue = str(row.get("error", "")).partition(":")[0]
+            read = (row.get("read") or {}).get("result") or {}
+            reconcile_error = row.get("reconcile_error") or {}
+            if "revit_unreachable" in (issue, read.get("error"), reconcile_error.get("error")):
+                raise ApiError(503, "revit_unreachable")
             if event.name == "error":
                 raise ValueError(row.get("detail") or "Engine reported an error")
             if event.name == "tool" and row.get("status") == "error":
@@ -238,6 +244,8 @@ class TaskTurn:
                 return INTERRUPTED_BEFORE_EXECUTION
 
         while cards and not self.skipped:
+            if cards[-1]["errors"]:
+                break  # Score the proposed values. The bench cannot approve interpretations.
             if self.options.policy and self.refusal:
                 break
             if self.options.execute:
@@ -299,6 +307,12 @@ async def run_task(harness, profile, label, task, options, stop):
             failure = await turn.run(task, stop)
     except TimeoutError:
         failure = f"Task timed out after {options.timeout:g} seconds"
+    except ApiError as exc:
+        if exc.payload.get("error") == "revit_unreachable":
+            turn.skipped = "revit_unreachable"
+            stop.set()
+        else:
+            failure = f"{type(exc).__name__}: {exc}"[:ERROR_TEXT]
     except KeyboardInterrupt:
         # An embedding can interrupt the producer directly instead of delivering SIGINT.
         stop.set()

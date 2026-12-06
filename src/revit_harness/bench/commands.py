@@ -9,7 +9,6 @@ import sys
 import tempfile
 import threading
 from contextlib import contextmanager
-from dataclasses import replace
 from importlib.metadata import version
 from pathlib import Path
 
@@ -183,7 +182,7 @@ async def command_run(args, output):
         fixture = json.loads(args.execution_fixture.read_text(encoding="utf-8"))
         if not isinstance(fixture, dict):
             raise ValueError("Execution fixture must be a JSON object")
-    policy = h.options.auto_policy if args.execute else None
+    policy = h.options.auto_policy if args.run == "auto" else None
     options = RunOptions(fixture=fixture, timeout=args.timeout, execute=args.execute, policy=policy,
                          skip_requires=skip, include_placeholder_ids=args.include_placeholder_ids,
                          keep_events=args.keep_events, confirm_once=args.confirm == "once")
@@ -207,7 +206,12 @@ async def command_run(args, output):
               "mode": "execute" if args.execute else "synthetic", "skip_requires": list(skip),
               "include_placeholder_ids": args.include_placeholder_ids, "incomplete": True, "runs": []}
 
+    exit_code = 0
+
     def finished(profile, label, task):
+        nonlocal exit_code
+        if task["skipped"] == "revit_unreachable":
+            exit_code = 5
         if args.json:
             line("task", profile=redactor.clean(profile), label=redactor.clean(label), task=task)
         else:
@@ -232,9 +236,7 @@ async def command_run(args, output):
                 for profile, prefix in zip(profiles, prefixes):
                     if stop.is_set():
                         break
-                    trial_options = (replace(options, policy=h.options.auto_policy)
-                                     if h.registry.profile(profile).base == "lean" else options)
-                    record = await run_profile(h, trace, profile, prefix, tasks, args.repeat, trial_options,
+                    record = await run_profile(h, trace, profile, prefix, tasks, args.repeat, options,
                                                stop=stop, finished_task=finished)
                     result["runs"].append({**record, "roles": {r: roles[r] for r in role_names[profile]}, "host": host})
                 result["incomplete"] = stop.is_set()
@@ -243,13 +245,13 @@ async def command_run(args, output):
     result = redactor.clean(result)
     path = redactor.clean(str(save(result, destination, output)))
     if args.json:
-        line("final", exit_code=0, path=path, incomplete=result["incomplete"],
+        line("final", exit_code=exit_code, path=path, incomplete=result["incomplete"],
              runs=[{"profile": p["profile"], "summary": p["summary"],
                     "cross_checks": [r["trace_usage"] for r in p["runs"]]} for p in result["runs"]])
     else:
         print_profiles(result["runs"])
         print(("Interrupted. Partial results saved to " if result["incomplete"] else "Saved to ") + path)
-    return 0
+    return exit_code
 
 
 def command_bench(args):

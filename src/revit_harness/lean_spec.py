@@ -61,22 +61,51 @@ def _answer(binding, p, session):
 def _designer(binding, p, session):
     # Cite the literal as written, including its stated unit. The support check
     # examines the original line (e.g. which coordinate a zero belongs to).
-    words = session.request_text
-    for line in words.splitlines():
-        numeric = p["type"] in NUMERIC_TYPES
-        pattern = None if numeric else auto._value_pattern(binding.value)
+    numeric = p["type"] in NUMERIC_TYPES
+    pattern = None if numeric else auto._value_pattern(binding.value)
+    list_value = isinstance(binding.value, str) and ("," in binding.value or ";" in binding.value)
+    if isinstance(binding.value, str) and binding.value:
+        delimiters = r"""\s'"\[\](){}=:"""
+        if not list_value:
+            delimiters += ",;"
+        pattern = re.compile(f"(?<![^{delimiters}])" + re.escape(binding.value) + f"(?![^{delimiters}])")
+    names = [r"(?<!\w)" + re.escape(binding.name).replace("_", "[ _]"), *auto._FIELD_NAMES.get(binding.name, ())]
+    field = re.compile(r"(?:" + "|".join(names) + r""")\s*(?:[=:\uff1a]|is\b|of\b|为)?\s*['"]?$""", re.I)
+    for line in session.request_text.splitlines():
         matches = auto._numeric_matches(line, binding.value) if numeric else (pattern.finditer(line) if pattern else ())
         for match in matches:
-            unit = auto._UNIT.match(line[match.end():]) if numeric else None
+            before, after = line[:match.start()], line[match.end():]
+            if list_value and (before.rstrip().endswith((",", ";")) or after.lstrip().startswith((",", ";"))):
+                continue
+            prefix = field.search(before)
+            if numeric:
+                if (before.strip() and not prefix) or re.search(r"\d[.,]$", before) or re.match(r"[.,]\d", after):
+                    continue
+            else:
+                assigned = re.search(r"""([a-zA-Z_]\w*)\s*[=:\uff1a]\s*['"]?$""", before)
+                if assigned and assigned[1].casefold() != binding.name.casefold():
+                    continue
+            unit = auto._UNIT.match(after) if numeric else None
             end = match.end() + (unit.end() if unit else 0)
-            # Include an adjacent field name so identical numbers are distinguishable on the card.
-            prefix = re.search(re.escape(binding.name).replace("_", "[ _]") + r"\s*[=:]?\s*$",
-                               line[:match.start()], re.I)
             binding.evidence = line[prefix.start() if prefix else match.start():end]
-            if auto._supported(binding, session, line, [], p["type"], p.get("unit")):
+            # Check this occurrence and its trailing delimiter. An identical numeral
+            # elsewhere on the line cannot validate a partial or misattributed match.
+            context = binding.evidence + line[end:].lstrip()[:1]
+            if not numeric or auto._text_supports(binding, context, binding.evidence, p["type"], p.get("unit")):
                 binding.source = Source.designer
                 return True
     return False
+
+
+def _mentions_parameter(text, parameter):
+    name = parameter["name"]
+    aliases = parameter.get("aliases", ())
+    if isinstance(aliases, str):
+        aliases = (aliases,)
+    names = [r"(?<!\w)" + re.escape(n).replace("_", "[ _]") for n in (name, *aliases)]
+    names.extend(auto._FIELD_NAMES.get(name, ()))
+    return re.search(r"(?:" + "|".join(names) + r")(?:\s*[=:\uff1a]\s*|\s+)[^\s=:\uff1a,;]",
+                     text, re.I)
 
 
 def _match(value, options, name):
@@ -109,6 +138,9 @@ async def run_pack(args, session, reads):
         if key not in params:
             if "default" not in p:
                 continue
+            if _mentions_parameter(session.request_text, p):
+                assumptions.append(Interpretation(param=key, text=f"default {compact(p['default'])} used "
+                                                   f"although the request mentions {key}"))
             if (p.get("source") == "designer" or choice_source(p)
                     or (p["type"] in NUMERIC_TYPES and isinstance(p["default"], str))):
                 # An omitted optional choice (often "") is a sentinel, not a Revit name.
@@ -145,7 +177,8 @@ async def run_pack(args, session, reads):
             or report.questions or report.interpretations_required):
         return ToolOutcome({"error": "invalid_spec", "errors": [e.model_dump() for e in errors],
                             "reconcile": report.model_dump()})
-    if direct_reader:
+    selection_target = uses_current_selection(spec, pack)
+    if direct_reader and not selection_target and not assumptions:
         result = await try_read(spec, session)
         if result is None:
             raise ValueError(f"{name} is unavailable for direct read on this device")
@@ -157,18 +190,18 @@ async def run_pack(args, session, reads):
     lines = spec.card().splitlines()[:-1]  # The entry supplies the last (confirmation) line.
     if defaults:
         lines.append(("工具默认值: " if session.chinese else "Pack defaults: ") + ", ".join(defaults))
-    card = "\n".join([*lines, session.entry.confirm_step])
+    if session.entry.card_hint:
+        lines.append(session.entry.card_hint)
+    card = "\n".join(lines)
     event = {"spec": normalized, "card": card, "errors": [e.model_dump() for e in errors],
              "reconcile": report.model_dump(mode="json")}
     if assumptions:
         event["confirm_interpretations"] = [i.param for i in assumptions]
-    session.proposed_in_request = True
-    session.spec = normalized
     _, reference = session.selection_messages.get(revit.scope, (None, None))
-    session.card_selection = None
-    if reference and uses_current_selection(spec, pack):
-        session.card_selection = (revit.scope, reference)
-        event["selection_reference"] = reference.model_dump(exclude_defaults=True)
+    if selection_target:
+        event["selection_target"] = True
+        if reference:
+            event["selection_reference"] = reference.model_dump(exclude_defaults=True)
     if selection := selection_for_card(spec, pack, session):
         event["assistant_selection"] = selection
     return ToolOutcome({"accepted": report.ready}, spec_event=event)

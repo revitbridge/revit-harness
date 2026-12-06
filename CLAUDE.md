@@ -26,12 +26,15 @@ uv run revit-harness check --models models.example.yml --harness harness.example
   interrupted-turn cleanup with the console.
 - `bench/commands.py` runs task sets using `cli.BuildOptions` and one engine.
   `bench/runner.py` feeds designer answers and fixture receipts into fresh
-  sessions and cross-checks labeled call traces. `bench/metrics.py` keeps the
-  host's judging rules. `bench/report.py` renders and compares results.
+  sessions and cross-checks labeled call traces. `bench/metrics.py` scores
+  proposals, direct reads and replies by the same rules for every profile and
+  counts correct proposals that need confirmation. `bench/report.py` renders and compares results.
   `bench/tasks.py` validates the packaged task YAML and custom task files.
   `Harness.report` reviews a receipt without issuing a token or running a pack.
 
-- Keep model-facing handlers in `tools.py` and `direct_reads.py`. Bind their
+- Model-facing handlers live in `tools.py` and `direct_reads.py`. The lean loop
+  dispatches functions in `lean.py`, builds context and reads in `lean_context.py`,
+  and binds pack calls to specs in `lean_spec.py`. Bind their
   dependencies with `ports.use(Ports(...))`. `local.py` supplies the TCP
   adapter and `packs.py` adapts package lookups and result shapes.
 - `session.py` owns conversation state. `selection.py` tracks selection

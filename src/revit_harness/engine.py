@@ -302,6 +302,11 @@ async def _drive(profile, options, session, message, *, answers=None, language=N
         raise ApiError(409, "step_in_progress", "The current execution report is already being reviewed.")
     pending = session.pending_form
     if profile.base == profiles.LEAN:
+        if (message is not None and answers is None and session.lean_card_profile and session.ready_card
+                and session.ready_card[0] == scope and lean.affirmation(message)):
+            yield Event("token", session.entry.pending_hint)
+            yield Event("done", None)
+            return
         feature = "multi-step plans" if step else None
         if message is not None:
             feature = feature or lean.unsupported_request(session, scope, message, profile)
@@ -318,7 +323,7 @@ async def _drive(profile, options, session, message, *, answers=None, language=N
             if language:
                 session.chinese = _prefers_chinese(language)
             report = lean.report(receipt, session)
-            session.add_message("assistant", report)
+            session.lean_last_execution = report
             yield Event("execution", deepcopy(receipt))
             yield Event("token", report)
             yield Event("done", None)
@@ -597,6 +602,10 @@ class Harness:
                     raise ApiError(422, "invalid_spec", "There is no ready card for this device.")
                 given = card[1]
                 selected = session.lean_card_profile or selected
+                if session.lean_card_profile and self._options(unattended).unattended:
+                    spec = TaskSpec.model_validate(given)
+                    if uses_current_selection(spec, self.ports.revit.pack_for(spec)):
+                        raise ApiError(422, "selection_target", "The designer must confirm the current selection.")
                 if session.lean_card_profile and any(not i["confirmed"] for i in given["interpretations"]):
                     # Only lean releases a card with outstanding interpretations. The
                     # designer's confirm covers the readings displayed on that card.

@@ -158,6 +158,7 @@ def print_profiles(profiles):
                 details.append(["", "", "", role, *[show_stat(counts[f]) for f in METRIC_FIELDS], ""])
         print(profile["profile"])
         print(table(details))
+        print("Right answers needing confirmation: " + show_stat(summary["needs_confirmation"]))
         tasks = [[t for t in run["tasks"] if not t.get("skipped")] for run in profile["runs"]]
         turns = stat([sum(t["turns"] for t in batch) for batch in tasks])
         elapsed = stat([sum(t["elapsed_ms"] for t in batch) for batch in tasks])

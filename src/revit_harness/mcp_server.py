@@ -385,6 +385,8 @@ class MCPHost:
             reason = "not_ready"
         elif self.mode == "never":
             reason = "never"
+        elif self.mode == "client" and (names := conversation.proposal.card.get("confirm_interpretations")):
+            reason = "unconfirmed_interpretation: " + ", ".join(names)
         elif self.mode == "ask" and not can_ask(ctx):
             reason = "client_cannot_ask"
         if reason == "stale":
@@ -517,7 +519,10 @@ class MCPHost:
             if (previous and (completed or self.mode == "auto") and "execution" not in latest
                     and self.h.pending(session) == previous.card["spec"]):
                 conversation.proposal = previous
-                if self.mode == "auto" and events:
+                # A lean confirmation hint leaves the proposing turn and its evidence intact.
+                kept_turn = (completed and session.lean_card_profile and session.turns == previous.turn
+                             and latest.keys() == {"token", "done"})
+                if self.mode == "auto" and events and not kept_turn:
                     previous.refusal = "stale"
         if "spec" in latest:
             refusal = "not_ready" if "error" in latest else refusal

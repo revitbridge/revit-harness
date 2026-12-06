@@ -39,6 +39,7 @@ class Session:
     spec: dict | None = None
     ready_card: tuple[str, dict] | None = None  # Released, confirmable card and its device.
     lean_card_profile: HarnessProfile | None = None  # Keep the coded report with the proposing loop.
+    lean_last_execution: str | None = None
     evidence_id: str | None = None
     # bridge (True / False) -> the system prompt of this session's first turn in that mode
     system_prompts: dict[bool, str] = field(default_factory=dict)

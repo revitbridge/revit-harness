@@ -8,6 +8,7 @@ from revit_bridge.snapshot import RevitQueryExecutor
 from revit_bridge.snapshot.project import DEFAULT_CATEGORIES, TypeSummary
 from revit_bridge.snapshot.query import OST_REFERENCE, element_id_or_none
 
+from revit_harness.errors import ApiError
 from revit_harness.ports import current
 from revit_harness.tools import call_tool
 
@@ -16,27 +17,38 @@ def compact(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
+def one_line(value, limit):
+    text = " ".join(re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", str(value)).split())
+    return text if len(text) <= limit else text[:limit - 3] + "..."
+
+
 def choice_source(parameter):
     return parameter.get("choices_from") or parameter.get("source", "").partition("tool:")[2]
 
 
 def pack_line(pack):
+    builtin = pack["origin"] == "builtin"
     params = []
     for p in pack["parameters"]:
-        token = p["name"] + ":" + p["type"]
+        token = one_line(p["name"], 80) + ":" + one_line(p["type"], 80)
         if p.get("unit"):
-            token += "[" + p["unit"] + "]"
+            token += "[" + one_line(p["unit"], 80) + "]"
         if choice_source(p):
             token += "<choices>"
         if "default" in p:
-            token += "=" + compact(p["default"])
+            default = p["default"]
+            if not builtin and isinstance(default, str):
+                default = one_line(default, 80)
+            shown = compact(default)
+            token += "=" + (shown if builtin or isinstance(default, str) else one_line(shown, 80))
         if not p.get("required", "default" not in p):
             token += "?"
         params.append(token)
     description = re.sub(r"^(Read only|View only)\.\s*", "", " ".join(pack["description"].split()))
     sentence = re.split(r"(?<!e\.g\.)(?<=[.!?\u3002])\s+|[;\uff1b]", description, maxsplit=1)[0]
     marker = " [read-only]" if pack["read_only"] else " [UI]" if pack.get("ui_only") else ""
-    return f"{pack['name']}({', '.join(params)}){marker} {shorten(sentence, 100, placeholder='...')}".rstrip()
+    description = shorten(sentence, 100, placeholder="...") if builtin else one_line(sentence, 80)
+    return f"{one_line(pack['name'], 80)}({', '.join(params)}){marker} {description}".rstrip()
 
 
 def estimated_tokens(text):
@@ -45,6 +57,7 @@ def estimated_tokens(text):
 
 
 def index(packs, entry, request):
+    packs = [p for p in packs if p["origin"] == "builtin"]
     lines = {p["name"]: pack_line(p) for p in sorted(packs, key=lambda p: p["name"])}
     header = "\n".join((
         "You are the planner for a Revit designer. Reply in their language.",
@@ -52,10 +65,12 @@ def index(packs, entry, request):
         "Readers return data immediately. A write proposes one card and ends the turn.",
         "Use exact Revit choices. Query facts together. Ask for missing intent, especially in unattended mode.",
         "In forms, copy option values and labels from Revit reads. Use the parameter name as the question id.",
-        "A model-chosen value needs human confirmation. Never claim a proposal has executed.",
+        "A model-chosen value needs human confirmation. You cannot confirm or run a write yourself.",
+        "Never say a write was done before the host reports it.",
+        "If the designer says yes in chat, do not propose the card again. Only the entry's confirmation step can run it.",
         "If a request needs multiple writes, call run with tool multi_step_plan. For mentions, sketches, saved workflows, reviewer, looker or analyst, use the feature name as tool.",
         entry.confirm_step,
-        "Installed tools:",
+        "Built-in tools:",
     ))
     full = "\n".join([header, *lines.values()])
     if estimated_tokens(full) < 6000:
@@ -117,6 +132,8 @@ class Reads:
         key = kind, compact(sorted(args.items()))
         if key not in self.cache:
             result = (await call_tool("query", {"kind": kind, "args": args}, self.session)).result
+            if result.get("error") == "revit_unreachable":
+                raise ApiError(503, "revit_unreachable", result.get("message"))
             if "error" in result:
                 raise ValueError(compact(result))
             self.cache[key] = self.record(result)

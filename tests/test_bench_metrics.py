@@ -308,6 +308,22 @@ def test_host_judging_table(case):
     assert evaluate(*synthetic_case(case))["correct"] is case[-1]
 
 
+@pytest.mark.parametrize("function", ["propose_spec", "run"])
+@pytest.mark.parametrize("success", [True, False, 1, "true"])
+def test_query_credits_direct_read_receipt(function, success):
+    tool = {"name": function, "status": "ok", "read": {"name": "query_levels", "result": {"success": success}}}
+    verdict = evaluate({"kind": "query"}, [], [tool], "Two levels.", 1)
+    assert verdict["correct"] is (success is True)
+
+
+def test_only_interpretations_count_as_a_proposed_card():
+    errors = [{"code": "unconfirmed_interpretation", "param": "height"}]
+    event = {"type": "spec", **spec(errors=errors, reconcile={"ready": False})}
+    assert accepted(event)
+    assert not accepted({**event, "errors": [*errors, {"code": "missing_parameter"}]})
+    assert not accepted({**event, "reconcile": {"ready": False, "conflicts": ["wrong level"]}})
+
+
 # from bench/tests/test_bench.py::test_tool_ids_are_scoped_per_request_and_errors_remain_visible
 def test_merge_tool_states():
     row = {"id": "same", "name": "query", "role": "planner", "request": 1}
