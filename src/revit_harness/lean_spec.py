@@ -9,7 +9,7 @@ from revit_bridge.spec.rules import reconcile, validate_spec
 from revit_harness import auto
 from revit_harness.direct_reads import selection_for_card, try_read
 from revit_harness.lean_context import choice_source, compact
-from revit_harness.mention_check import mention_errors
+from revit_harness.mention_check import looks_like_a_pick, mention_errors
 from revit_harness.plans import same_json
 from revit_harness.ports import current
 from revit_harness.selection import uses_current_selection
@@ -64,6 +64,12 @@ _NUMBER = re.compile(r"(?<![a-zA-Z0-9_.+-])[+-]?(?:(?:\d{1,3}(?:[,，]\d{3})+|\d
 _LENGTH_POWER = {"m": 0, "cm": -2, "mm": -3}
 _SEPARATORS = str.maketrans({"，": "", ",": "", "．": "."})
 _ASSIGNMENT = re.compile(r"""([a-zA-Z_]\w*)\s*[=:：]\s*['"]?$""")
+_FIELD_LIST = re.compile(r"""\b([a-zA-Z_]\w*)\s*[,，]\s*[a-zA-Z_]\w*\s*[=:：]\s*['"]?$""")
+_FIELD_WORDS = {"high": "height", "tall": "height", "高": "height",
+                "long": "length", "长": "length", "wide": "width", "宽": "width"}
+_BEFORE_NUMBER = re.compile(r"([高长宽])\s*$")
+_AFTER_UNIT = re.compile(r"\s*([a-z]+\b|[高长宽])", re.I)
+_CONTINUED_QUANTITY = re.compile(r"\s*(?:(?:[x\u00d7~]|to|or|and|plus|minus|less|by|至|到|或|加|减|和)\s*)?[+\-\d]", re.I)
 
 
 def _field_name(name):
@@ -81,56 +87,79 @@ def _field_prefix(names):
 _DIMENSION = _field_prefix((*auto._FIELD_NAMES, "elevation"))
 
 
-def _number_evidence(line, field, value, unit, named, fields):
-    if type(value) not in (int, float):
-        return None  # Some packs use an empty string as the omitted numeric default.
-    wanted = Decimal(str(value))
+def _number_quotes(name, field, line, fields, *, named_only=False):
+    """A field can be mentioned even if its quantity is incomplete and cannot be quoted."""
+    claimed_end = 0
     for match in _NUMBER.finditer(line):
         before, after = line[:match.start()], line[match.end():]
         if re.search(r"\d[.,，．]$", before) or re.match(r"[.,，．]\d", after):
             continue
+        if ("," in match[0] or "，" in match[0]) and (names := _FIELD_LIST.search(before)):
+            previous = before[:names.start()].rstrip()
+            # In "level=L1, height=..." and "width 4 m, height=..." the first
+            # token belongs to the previous value, rather than a field list.
+            if not _ASSIGNMENT.search(previous) and not (previous[-1:].isdigit() and names[1].casefold() in _LENGTH_POWER):
+                continue
         prefix = field.search(before)
+        # A full field such as "sill height" owns its value ahead of the shorter "height".
+        owners = (pattern.search(before) for pattern in (_DIMENSION, fields) if pattern)
+        if any(owner and (not prefix or owner.start() < prefix.start()) for owner in owners):
+            continue
         stated = auto._UNIT.match(after)
-        end = match.end()
-        symbol = unit
-        if stated:
-            symbol = stated[1].casefold()
-            symbol = auto._UNIT_NAMES.get(symbol, symbol)
-            end += stated.end()
-        if not prefix:
-            # A length can stand alone in prose or a tuple, unless a field owns it.
-            if named or not stated or _ASSIGNMENT.search(before):
-                continue
-            if _DIMENSION.search(before) or (fields and fields.search(before)):
-                continue
-            if before.strip() and symbol not in _LENGTH_POWER:
-                continue
+        end = match.end() + (stated.end() if stated else 0)
         tail = line[end:]
-        if tail.strip() and not (stated and tail[0].isspace() or re.match(r"[,，。;；.!?、)\]]", tail.lstrip())):
-            continue
-        try:
-            number = Decimal(match[0].translate(_SEPARATORS))
-            if unit != symbol:
-                if unit not in _LENGTH_POWER or symbol not in _LENGTH_POWER:
+        start = prefix.start() if prefix else match.start()
+        leading = trailing = None
+        if not prefix:
+            if not stated or _ASSIGNMENT.search(before):
+                continue
+            leading = _BEFORE_NUMBER.search(before, claimed_end)
+            if leading:
+                if _FIELD_WORDS[leading[1]] != name:
                     continue
-                # Shifting the exponent preserves every digit, independent of Decimal's precision.
-                sign, digits, exponent = number.as_tuple()
-                shift = _LENGTH_POWER[symbol] - _LENGTH_POWER[unit]
-                number = Decimal((sign, digits, exponent + shift))
-        except InvalidOperation:
-            continue
-        if number == wanted:
-            return line[prefix.start() if prefix else match.start():end]
+                start = leading.start()
+            elif trailing := _AFTER_UNIT.match(tail):
+                claimed_end = end + trailing.end()
+                if _FIELD_WORDS.get(trailing[1].casefold()) != name:
+                    continue
+                end = claimed_end
+            elif named_only or before.strip() or tail.strip():
+                continue
+        complete = (not tail.strip() or trailing or (stated and tail[0].isspace())
+                    or re.match(r"[,，。;；.!?、)\]]", tail.lstrip())
+                    or (leading and tail.startswith(("的", "长", "宽", "高"))))
+        quote = line[start:end] if complete and not (stated and _CONTINUED_QUANTITY.match(tail)) else None
+        yield match[0], stated[1] if stated else None, quote
+
+
+def _number_evidence(name, field, value, unit, text, fields):
+    if type(value) not in (int, float):
+        return None  # Some packs use an empty string as the omitted numeric default.
+    wanted = Decimal(str(value))
+    for line in text.splitlines():
+        for raw, stated, quote in _number_quotes(name, field, line, fields):
+            if not quote:
+                continue
+            symbol = auto._UNIT_NAMES.get(stated.casefold(), stated.casefold()) if stated else unit
+            try:
+                number = Decimal(raw.translate(_SEPARATORS))
+                if unit != symbol:
+                    if unit not in _LENGTH_POWER or symbol not in _LENGTH_POWER:
+                        continue
+                    # Shifting the exponent preserves every digit, independent of Decimal's precision.
+                    sign, digits, exponent = number.as_tuple()
+                    shift = _LENGTH_POWER[symbol] - _LENGTH_POWER[unit]
+                    number = Decimal((sign, digits, exponent + shift))
+            except InvalidOperation:
+                continue
+            if number == wanted:
+                return quote
 
 
 def _designer_evidence(name, value, p, text, fields=None):
     field = _field_prefix([name])
     if p["type"] in NUMERIC_TYPES:
-        named = _mentions_parameter(text, name)
-        for line in text.splitlines():
-            if quote := _number_evidence(line, field, value, p.get("unit"), named, fields):
-                return quote
-        return None
+        return _number_evidence(name, field, value, p.get("unit"), text, fields)
     list_value = isinstance(value, str) and any(c in value for c in ",;，；")
     if list_value:
         pattern = re.compile(r"(?<![\d.+\-．])" + re.escape(value) + r"(?!\d|[.．]\d)")
@@ -141,8 +170,8 @@ def _designer_evidence(name, value, p, text, fields=None):
     for line in text.splitlines():
         for match in pattern.finditer(line):
             before, after = line[:match.start()], line[match.end():]
-            if list_value and (re.search(r"\d\s*[,;，；]\s*$", before) or
-                               re.match(r"\s*[,;，；]\s*[+\-\d]|\s+\d", after)):
+            if list_value and (re.search(r"\d\s*(?:[,;，；]|and|和|及)\s*$", before, re.I) or
+                               re.match(r"\s*(?:[,;，；]|and|和|及)\s*[+\-\d]|\s+\d", after, re.I)):
                 continue
             if isinstance(value, str) and not list_value and (match[0] != value or re.match(r"-[a-zA-Z0-9]", after)):
                 continue
@@ -153,18 +182,28 @@ def _designer_evidence(name, value, p, text, fields=None):
             return line[prefix.start() if prefix else match.start():match.end()]
 
 
+def _literal_citation(quote):
+    # Keep literal names such as "Mention Office" distinct from a host pick.
+    return "literal:" + quote if looks_like_a_pick(quote) else quote
+
+
 def _designer(binding, p, session, fields=None):
     if evidence := _designer_evidence(binding.name, binding.value, p, session.request_text, fields):
         binding.source = Source.designer
-        binding.evidence = evidence
+        binding.evidence = _literal_citation(evidence)
         return True
     return False
 
 
-def _mentions_parameter(text, name):
-    return re.search(_field_name(name) + r"(?:\s*[=:：为]\s*|\s+|(?=[+\-\d]))"
-                     r"(?!\s*(?:(?:as|is|of|the)\s+)*default\b|\s*默认)"
-                     r"[^\s=:：,;，；]", text, re.I)
+def _mentions_parameter(text, name, fields):
+    if re.search(_field_name(name) + r"(?:\s*[=:：为]\s*|\s+|(?=[+\-\d]))"
+                 r"(?!\s*(?:(?:as|is|of|the)\s+)*default\b|\s*默认)"
+                 r"[^\s=:：,;，；]", text, re.I):
+        return True
+    if name in _FIELD_WORDS.values():
+        field = _field_prefix([name])
+        return any(any(_number_quotes(name, field, line, fields, named_only=True)) for line in text.splitlines())
+    return False
 
 
 def inspect_card(card, session, message, policy):
@@ -181,12 +220,12 @@ def inspect_card(card, session, message, policy):
         name, value = binding["name"], binding["value"]
         numeric = type(value) in (int, float)
         coordinate_list = isinstance(value, str) and any(c in value for c in ",;，；")
-        if binding["source"] == "designer" and (numeric or coordinate_list):
+        if binding["source"] == "designer" and (numeric or coordinate_list or binding["evidence"].startswith("literal:")):
             parameter = parameters.get(name)
             if not parameter:
                 return "unverified_evidence"
             quote = _designer_evidence(name, value, parameter, session.request_text, fields)
-            if quote != binding["evidence"]:
+            if not quote or _literal_citation(quote) != binding["evidence"]:
                 return "unverified_evidence"
             literal = f"{name}={value}"
             if numeric and parameter.get("unit"):
@@ -231,7 +270,7 @@ async def run_pack(args, session, reads):
         if key not in params:
             if "default" not in p:
                 continue
-            if (_mentions_parameter(session.request_text, key)
+            if (_mentions_parameter(session.request_text, key, fields)
                     and not _designer_evidence(key, p["default"], p, session.request_text, fields)):
                 assumptions.append(Interpretation(param=key, text=f"default {compact(p['default'])} used "
                                                    f"although the request mentions {key}"))

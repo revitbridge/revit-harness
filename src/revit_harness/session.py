@@ -48,6 +48,7 @@ class Session:
     # (device scope, the evidence a spec gives for them, "mention:<kind>#<id>"); the latest
     # reading of each. An id means something only in the model it was read from.
     picks: dict[tuple[str, str], dict] = field(default_factory=dict)
+    mention_turns: dict[str, int] = field(default_factory=dict)  # Latest message carrying explicit picks per device.
     # The roles (revit_harness.handoffs): each role's system prompt of the session's first turn that
     # used it; the task the next message may continue (tool, how often it was sent back,
     # the last message the designer got); the analyst's digest of the open model per device
@@ -117,6 +118,8 @@ class Session:
                 # An unchanged explicit @ pick also has an independent, session-long origin.
                 if previous != item:
                     item = {**item, "selection_turn": turn}
+            else:
+                self.mention_turns[scope] = self.turns + 1 if turn is None else turn
             self.picks[key] = item
         while len(self.picks) > MAX_SESSION_PICKS:
             del self.picks[next(iter(self.picks))]

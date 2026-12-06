@@ -302,19 +302,19 @@ async def _drive(profile, options, session, message, *, answers=None, language=N
         raise ApiError(409, "step_in_progress", "The current execution report is already being reviewed.")
     pending = session.pending_form
     if profile.base == profiles.LEAN:
-        if (message is not None and answers is None and session.lean_card_profile and session.ready_card
-                and session.ready_card[0] == scope and lean.affirmation(message)):
-            yield Event("token", session.entry.pending_hint_for(session.chinese))
-            yield Event("done", None)
-            return
         feature = "multi-step plans" if step else None
         if message is not None:
-            feature = feature or lean.unsupported_request(session, scope, message, profile)
+            feature = feature or lean.unsupported_request(session, scope, profile)
         if feature:
             if not step and message is not None:
                 session.next_turn()
                 session.ready_card = session.lean_card_profile = session.spec = session.pending_form = None
             yield lean.feature_error(feature)
+            yield Event("done", None)
+            return
+        if (message is not None and answers is None and session.lean_card_profile and session.ready_card
+                and session.ready_card[0] == scope and lean.affirmation(message)):
+            yield Event("token", session.entry.pending_hint_for(session.chinese))
             yield Event("done", None)
             return
         if execution is not None:

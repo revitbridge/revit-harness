@@ -108,7 +108,7 @@ class _WebEntry(Entry):
 
     def pending_hint_for(self, chinese):
         if chinese:
-            return f"请在待执行的任务卡上点击“{self.button_label}”。"
+            return f'请在待执行的任务卡上点击"{self.button_label}"。'
         return f'Click "{self.button_label}" on the pending card.'
 
     def instructions(self, role=None, *, mentions=False):

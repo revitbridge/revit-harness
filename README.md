@@ -190,7 +190,10 @@ preconditions directly from the receipt.
 For a request with several writes, the model's tool calls determine the outcome.
 Lean releases one card at a time, or returns `lean_unsupported` if the model
 calls `run` with `multi_step_plan` or proposes multiple writes in one message.
-Mentions, sketches, saved workflows and specialist roles also produce this error.
+Lean also returns this error for attached mentions, selections or sketches,
+a selected workflow, enabled specialist roles, or a `run` call naming one of
+these features. Feature words in ordinary request text are allowed, including
+room names such as `Analyst Office`.
 The planner has up to four model requests per designer turn. To lower that
 limit for `--profile lean`, set its budget in the harness file.
 

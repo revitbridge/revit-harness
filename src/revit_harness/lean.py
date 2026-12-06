@@ -21,29 +21,27 @@ from revit_harness.turn import TOOL_PREVIEW, shown_arguments, tool_error_text
 
 READ_CHARS = 4000
 FEATURES = {
-    "mentions": r"(?<![a-z0-9._+-])@(?=\S)|\bmentions?\b|mention:",
-    "sketches": r"\bsketch(?:es)?\b|草图",
-    "saved workflows": r"\bworkflows?\b|use_workflow|saved_workflow|工作流",
-    "reviewer": r"\breviewer\b|审阅者",
-    "looker": r"\blooker\b|看图角色",
-    "analyst": r"\banalyst\b|分析师",
+    "mention": "mentions", "mentions": "mentions", "sketch": "sketches", "sketches": "sketches", "草图": "sketches",
+    "workflow": "saved workflows", "workflows": "saved workflows", "use_workflow": "saved workflows",
+    "saved_workflow": "saved workflows", "工作流": "saved workflows",
+    "reviewer": "reviewer", "审阅者": "reviewer", "looker": "looker", "看图角色": "looker",
+    "analyst": "analyst", "分析师": "analyst",
 }
 
 
-def unsupported(text):
-    return next((name for name, pattern in FEATURES.items() if re.search(pattern, text, re.I)), None)
-
-
-def unsupported_request(session, scope, message, profile):
+def unsupported_request(session, scope, profile):
     if profile.roles:
         return profile.roles[0]
     if session.pending_workflow:
         return "saved workflows"
     if any(not capture.hidden for capture in session.captures.for_scope(scope)):
         return "sketches"
-    if (session.pending_form or {}).get("selection"):
+    next_turn = session.turns + 1
+    if session.mention_turns.get(scope) == next_turn:
+        return "mentions"
+    selection = session.selection_messages.get(scope)
+    if (session.pending_form or {}).get("selection") or (selection and selection[0] == next_turn):
         return "selection attachments"
-    return unsupported(message)
 
 
 def feature_error(feature):
@@ -191,7 +189,9 @@ async def planner(run, target, text):
         for i, call in enumerate(calls, 1):
             args = parse_arguments(call.arguments)
             tool = (args or {}).get("tool") if call.name == "run" else call.name
-            feature = "multi-step plans" if tool in ("multi_step_plan", "set_plan") else unsupported(str(tool))
+            feature = "multi-step plans" if tool in ("multi_step_plan", "set_plan") else None
+            if call.name == "run" and isinstance(tool, str):
+                feature = feature or FEATURES.get(tool.casefold())
             if feature:
                 yield feature_error(feature)
                 return

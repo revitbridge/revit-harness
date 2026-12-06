@@ -78,10 +78,14 @@ async def decide(harness, session, events, user_message, policy):
 
     async with aclosing(observed()) as frames:
         reason = await auto.decide(harness, session, frames, user_message, policy)
-    if (reason in (None, "unverified_evidence") and lean_card and session.lean_card_profile and proposals == 1
-            and not harness.pending_form(session) and harness.pending(session) == lean_card["spec"]):
-        return initial_reason or inspect_card(lean_card, session, auto.proposal_message(session, user_message), policy)
-    return reason
+    if not lean_card or reason not in (None, "unverified_evidence"):
+        return reason
+    if initial_reason:
+        return initial_reason
+    if (not session.lean_card_profile or proposals != 1 or harness.pending_form(session)
+            or harness.pending(session) != lean_card["spec"]):
+        return reason or "not_ready"
+    return inspect_card(lean_card, session, auto.proposal_message(session, user_message), policy)
 
 
 async def drive_turn(harness, session, stream, observe, *, policy=None, user_message=None,
