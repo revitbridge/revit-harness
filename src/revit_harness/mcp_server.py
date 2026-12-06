@@ -18,7 +18,7 @@ from revit_harness import auto, cli
 from revit_harness.catalogue import TOOL_NAMES
 from revit_harness.config_file import ConfigError
 from revit_harness.console import Output
-from revit_harness.driver import DesignerInput, drive_turn, form_reply, outcome
+from revit_harness.driver import DesignerInput, decide, drive_turn, form_reply, outcome
 from revit_harness.engine import MAX_MESSAGE_CHARS
 from revit_harness.errors import ApiError, turn_in_progress
 from revit_harness.events import Event
@@ -469,7 +469,7 @@ class MCPHost:
             async def proposals():
                 for event in conversation.proposal.events:
                     yield event
-            return await auto.decide(self.h, session, proposals(), conversation.proposal.user_message, self.policy)
+            return await decide(self.h, session, proposals(), conversation.proposal.user_message, self.policy)
         if self.mode == "ask":
             spec = TaskSpec.model_validate(conversation.proposal.card["spec"])
             pack = self.h.ports.revit.pack_for(spec)

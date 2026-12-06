@@ -9,12 +9,13 @@ from revit_harness import auto
 from revit_harness.errors import ApiError
 from revit_harness.events import Event
 from revit_harness.lean_context import Reads, compact, index, one_line, pack_line
-from revit_harness.lean_spec import run_pack
+from revit_harness.lean_spec import inspect_card, run_pack
 from revit_harness.llm import LLMError, assistant_message, tool_message
 from revit_harness.names import PLANNER
 from revit_harness.ports import current
 from revit_harness.profiles import LEAN_MAX_CALLS
 from revit_harness.questions import DesignerForm
+from revit_harness.selection import targets_current_selection
 from revit_harness.tools import ToolOutcome, parse_arguments
 from revit_harness.turn import TOOL_PREVIEW, shown_arguments, tool_error_text
 
@@ -23,7 +24,6 @@ FEATURES = {
     "mentions": r"(?<![a-z0-9._+-])@(?=\S)|\bmentions?\b|mention:",
     "sketches": r"\bsketch(?:es)?\b|草图",
     "saved workflows": r"\bworkflows?\b|use_workflow|saved_workflow|工作流",
-    "multi-step plans": r"multi[ _-]step|set_plan|多步|分步计划|(?:,?\s+then\s+|然后|接着)(?:create|place|delete|move|创建|放置|删除|移动)",
     "reviewer": r"\breviewer\b|审阅者",
     "looker": r"\blooker\b|看图角色",
     "analyst": r"\banalyst\b|分析师",
@@ -57,13 +57,15 @@ def affirmation(text):
                         r"[\s.!?\u3002\uff01\uff1f]*", text, re.I)
 
 
-def additional_write(call, writers):
+def additional_write(call, readers):
     if call.name == "ask":
         return True
     if call.name != "run":
         return False
-    name = (parse_arguments(call.arguments) or {}).get("tool")
-    return isinstance(name, str) and name in writers
+    args = parse_arguments(call.arguments) or {}
+    name, params = args.get("tool"), args.get("params")
+    return (not isinstance(name, str) or name not in readers or not isinstance(params, dict)
+            or targets_current_selection(name, readers[name], params))
 
 
 def _function(name, description, properties):
@@ -154,7 +156,7 @@ async def planner(run, target, text):
     reads.values.update(_options([n for n in context["counts"].values() if type(n) is int and n >= 0]))
     packs = revit.list_packs(catalog=True)
     prompt, lines, matches = index(packs, session.entry, session.request_text)
-    writers = {p["name"] for p in packs if not p["read_only"]}
+    readers = {p["name"]: p["parameters"] for p in packs if p["read_only"] and p["origin"] == "builtin"}
     shortened = matches is not None
     tools = functions(shortened)
     block = {"project": context, "language": session.language, "unattended": run.options.unattended}
@@ -188,7 +190,8 @@ async def planner(run, target, text):
         terminal = None
         for i, call in enumerate(calls, 1):
             args = parse_arguments(call.arguments)
-            feature = unsupported(str((args or {}).get("tool", "")) if call.name == "run" else call.name)
+            tool = (args or {}).get("tool") if call.name == "run" else call.name
+            feature = "multi-step plans" if tool in ("multi_step_plan", "set_plan") else unsupported(str(tool))
             if feature:
                 yield feature_error(feature)
                 return
@@ -202,7 +205,7 @@ async def planner(run, target, text):
                 outcome = ToolOutcome(exc.payload if isinstance(exc, ApiError) else {"error": "invalid_args", "message": str(exc)})
             remaining = calls[i:] if outcome.spec_event or outcome.questions_event else ()
             rejection = None
-            if any(additional_write(later, writers) for later in remaining):
+            if any(additional_write(later, readers) for later in remaining):
                 rejection = feature_error("more than one write in one message")
                 outcome.result = {"error": rejection.data["code"], "message": rejection.data["feature"]}
             payload = outcome.result if isinstance(outcome.result, str) else compact(outcome.result)
@@ -238,7 +241,7 @@ async def planner(run, target, text):
                                           if card.get("selection_reference") else None)
                 if run.options.unattended:
                     reason = ("selection_target" if card.get("selection_target") else
-                              auto.inspect(card, session, session.designer_message, run.options.auto_policy or auto.Policy()))
+                              inspect_card(card, session, session.designer_message, run.options.auto_policy or auto.Policy()))
                     card["run"] = "confirm" if reason else "auto"
                     if reason:
                         card["run_reason"] = reason
@@ -280,10 +283,13 @@ def report(receipt, session):
     overall = False if success is False or verified is False else verified if success is True else None
     spec = session.confirmed_spec or session.spec or {}
     name = receipt.get("tool") or spec.get("action", {}).get("tool", "?")
-    lines = [f"{one_line(name, 160)}: {status(overall)}"]
+    no_check = success is True and receipt.get("validation") is None
+    summary = ("已执行；未定义检查" if zh else "executed; no check was defined") if no_check else status(overall)
+    lines = [f"{one_line(name, 160)}: {summary}"]
     if ids := extract_ids(receipt.get("result")):
         lines.append(("元素 ID: " if zh else "Element IDs: ") + one_line(", ".join(map(str, ids)), 240))
-    lines.append(f"{one_line(validation.get('validator', 'validation'), 160)}: {status(verified)}")
+    if not no_check:
+        lines.append(f"{one_line(validation.get('validator', 'validation'), 160)}: {status(verified)}")
     checks = validation.get("checks")
     if isinstance(checks, list):
         for check in checks:

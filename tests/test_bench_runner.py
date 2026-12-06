@@ -111,7 +111,8 @@ def test_comparison_printed_and_events_opt_in(bench, model, capsys):
     model.script("single", text_turn("Hello", usage=COUNTS))
     model.script("planner", text_turn("Hello", usage=COUNTS))
     data, out, _ = bench([CHAT], "--profile", "single", "--profile", "roles")
-    for word in ("Right/scored", "Turns", "Cache read", "Cache write", "Wall ms", "single -> roles", "1/1 -> 1/1"):
+    for word in ("Right/scored", "Turns", "Cache read", "Cache write", "Wall ms", "single -> roles",
+                 "1/1 (0 need confirmation) -> 1/1 (0 need confirmation)"):
         assert word in out
     assert data["entry"] == "web"
     assert all("events" not in p["runs"][0]["tasks"][0] for p in data["runs"])
@@ -348,6 +349,16 @@ def test_fixture_sendbacks_bounded_and_overridden_by_task(bench, model, revit):
     assert row["correct"] and row["feedback_turns"] == 3
     assert [e["error"] for e in row["events"] if e["type"] == "execution"] == ["specific to task"] * 3
     assert not Ledger().recent() and not writes(revit)
+
+
+def test_scripted_answer_after_interpreted_feedback(bench, model):
+    interpreted = draft(interpretations=[{"param": "height", "text": "Assumed height", "confirmed": False}])
+    model.script("single", proposal(), text_turn("Ready"), proposal(interpreted), text_turn("Check height"),
+                 proposal(), text_turn("Ready"), text_turn("Reported"))
+    report, _, _ = bench([{**WALL, "answers": ["Use height 3000 mm"]}], "--profile", "single")
+    row, = report["runs"][0]["runs"][0]["tasks"]
+    assert row["correct"] and not row["needs_confirmation"]
+    assert row["turns"] == 2 and row["feedback_turns"] == 2
 
 
 @pytest.mark.parametrize("tool", ["query_levels", "capture_view_image"])

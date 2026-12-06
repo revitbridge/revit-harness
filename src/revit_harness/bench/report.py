@@ -42,26 +42,42 @@ def task_turns(profile):
     return {name: stat(turns) for name, turns in values.items()}
 
 
+def correct_score(correct, scored, confirmations):
+    score = f"{correct}/{scored}"
+    return score if confirmations is None else f"{score} ({confirmations} need confirmation)"
+
+
 def print_comparison(rows: list[dict], before: dict, after: dict) -> None:
-    def side(value: dict | None) -> str:
+    def side(value: dict | None, confirmations) -> str:
         if value is None:
             return "missing"
         if value["skipped"] or not value["runs"]:
             return "skipped"
-        return f"{value['correct']}/{value['runs']}"
+        count = value.get("needs_confirmation")
+        return correct_score(value["correct"], value["runs"], confirmations if count is None else count)
 
     def number(value: object, ran: bool) -> str:
         return show(value) if ran else "-"
 
     times = []
+    confirmations = []
     for profile in (before, after):
+        counts = {}
+        for run in profile.get("runs", []):
+            for task in run["tasks"]:
+                if "needs_confirmation" in task and not task.get("skipped"):
+                    counts.setdefault(task["id"], 0)
+                    if task.get("correct") and task["needs_confirmation"]:
+                        counts[task["id"]] += 1
+        confirmations.append(counts)
         turns = task_turns(profile)
         times.append({t["id"]: {**t["metrics"], "turns": turns[t["id"]]} for t in profile["summary"]["tasks"]
                       if t["id"] in turns})
     timing = ["Turns", "Model ms", "Wall ms"] if any(times) else []
     lines = [["Task", "Correct", "Calls", "Input", "Output", "Cache read", "Cache write", *timing, "Status"]]
     for row in rows:
-        old, new = side(row["before"]), side(row["after"])
+        old, new = (side(row[key], counts.get(row["id"]))
+                    for key, counts in zip(("before", "after"), confirmations))
         ran = [old not in ("skipped", "missing"), new not in ("skipped", "missing")]
         cells = [f"{number(row['tokens'][field]['before'], ran[0])} -> {number(row['tokens'][field]['after'], ran[1])}"
                  for field in ("calls", *TOKEN_FIELDS)]
@@ -158,11 +174,12 @@ def print_profiles(profiles):
                 details.append(["", "", "", role, *[show_stat(counts[f]) for f in METRIC_FIELDS], ""])
         print(profile["profile"])
         print(table(details))
-        print("Right answers needing confirmation: " + show_stat(summary["needs_confirmation"]))
         tasks = [[t for t in run["tasks"] if not t.get("skipped")] for run in profile["runs"]]
         turns = stat([sum(t["turns"] for t in batch) for batch in tasks])
         elapsed = stat([sum(t["elapsed_ms"] for t in batch) for batch in tasks])
-        rows.append([profile["profile"], show_stat(summary["correct"]) + "/" + show_stat(summary["scored"]),
+        score = correct_score(show_stat(summary["correct"]), show_stat(summary["scored"]),
+                              show_stat(summary["needs_confirmation"]))
+        rows.append([profile["profile"], score,
                      show_stat(turns), "all", *[show_stat(summary["totals"][f]) for f in METRIC_FIELDS],
                      show_stat(elapsed)])
         for role, counts in summary["by_role"].items():

@@ -12,6 +12,7 @@ from revit_harness.entry import Entry
 from revit_harness.errors import ApiError
 from revit_harness.lean import READ_CHARS
 from revit_harness.lean_context import estimated_tokens, index
+from revit_harness.lean_spec import _designer_evidence
 from revit_harness.ports import TurnOptions
 from revit_harness.profiles import parse_harness
 from tests.fake_model import text_turn, tool_turn
@@ -203,8 +204,7 @@ def test_limit_and_unsupported(harness, runner, model):
         out = runner.run(h.collect(h.message, s, "Read more", profile=route))
         assert len(data(out, "usage")) == limit and f"limit of {limit}" in "".join(data(out, "token"))
     for brief, feature in (("Use @L1", "mentions"), ("Use my sketch", "sketches"),
-                           ("Run a saved workflow", "saved workflows"), ("Use the reviewer", "reviewer"),
-                           ("Make a multi-step plan", "multi-step plans")):
+                           ("Run a saved workflow", "saved workflows"), ("Use the reviewer", "reviewer")):
         out = runner.run(h.collect(h.message, s, brief))
         assert data(out, "error")[0]["feature"] == feature and data(out, "error")[0]["code"] == "lean_unsupported"
     assert len(model.requests) == 6
@@ -223,11 +223,33 @@ def test_report_failed_validation_and_preconditions(harness, runner, model):
     assert not model.requests and not data(events, "usage")
 
 
+@pytest.mark.parametrize("tool,event", [("create_wall", "spec"), ("multi_step_plan", "error")])
+def test_multi_step_request_follows_tool_calls(tool, event, harness, runner, model):
+    h = harness("lean")
+    model.script("planner", tool_turn(run(name=tool)))
+    events = runner.run(h.collect(h.message, h.session(), "Make a multi-step plan: create a wall, then create a grid."))
+    assert len(model.requests) == 1
+    result, = data(events, event)
+    if event == "error":
+        assert result["code"] == "lean_unsupported" and not data(events, "spec")
+
+
+def test_later_overridden_reader_blocks_card(harness, runner, model):
+    h = harness("lean")
+    store = h.ports.revit.store
+    original = store.path_of("query_levels")
+    store.user_dir.mkdir(parents=True, exist_ok=True)
+    (store.user_dir / original.name).write_bytes(original.read_bytes())
+    model.script("planner", tool_turn(run(), run({}, "query_levels")))
+    events = runner.run(h.collect(h.message, h.session(), BRIEF))
+    assert data(events, "error")[0]["code"] == "lean_unsupported" and not data(events, "spec")
+
+
 @pytest.mark.anyio
 async def test_mcp_auto(server, model, revit):
-    model.script("planner", tool_turn(run()), tool_turn(run()))
+    model.script("planner", tool_turn(run({**PARAMS, "height": 14400})), tool_turn(run()))
     async with connect(server("auto", profile="lean")) as client:
-        card = await call(client, "request", message=BRIEF)
+        card = await call(client, "request", message=BRIEF.replace("height=3000", "height=14.4 m"))
         assert card["state"] == "card" and card["card"]["confirm"]["allowed"]
         hint = await call(client, "request", session_id=card["session_id"], message="yes")
         assert hint["card"] == card["card"] and hint["text"] == Entry.mcp().pending_hint
@@ -253,6 +275,16 @@ def test_bench_auto(bench, model, revit):
     assert len(writes(revit)) == 1
 
 
+def test_bench_answers_interpreted_card(bench, model, revit):
+    model.script("planner", tool_turn(run({**PARAMS, "height": 2800})), tool_turn(run()))
+    task = {"id": "wall", "kind": "ask", "message": "Create a wall", "answers": [BRIEF],
+            "expect": {"tool": "create_wall", "params": {"height": 3000}}}
+    report, _, _ = bench([task], "--profile", "lean", "--run", "auto", *EXECUTE)
+    row, = report["runs"][0]["runs"][0]["tasks"]
+    assert row["correct"] and row["turns"] == 2 and row["feedback_turns"] == 1
+    assert not row["needs_confirmation"] and len(writes(revit)) == 1
+
+
 @pytest.mark.parametrize("profile", ["single", "roles", "lean"])
 def test_bench_scores_interpretations(profile, bench, model, revit):
     if profile == "lean":
@@ -265,7 +297,7 @@ def test_bench_scores_interpretations(profile, bench, model, revit):
     report, out, _ = bench([task], "--profile", profile)
     row, = report["runs"][0]["runs"][0]["tasks"]
     assert row["correct"] and row["needs_confirmation"] is True and row["feedback_turns"] == 0
-    assert "Right answers needing confirmation: 1" in out and not writes(revit)
+    assert re.search(rf"^{profile}\s+1/1 \(1 need confirmation\)", out, re.M) and not writes(revit)
 
 
 @pytest.mark.parametrize("mode", ["confirm", "auto"])
@@ -345,7 +377,8 @@ ASK = ("ask", {"questions": [{"id": "level_name", "text": "Which level?",
 
 
 @pytest.mark.parametrize("first", [run(), ASK])
-@pytest.mark.parametrize("later", [run(), ASK])
+@pytest.mark.parametrize("later", [run(), ASK, run({}, "multi_step_plan"), run({}, "saved_workflow"),
+                                   run({}, "unknown_tool"), run({}, "get_element_geometry"), ("run", {"tool": []})])
 def test_conflicting_calls_release_nothing(first, later, harness, runner, model):
     h = harness("lean")
     s = h.session()
@@ -381,6 +414,69 @@ def test_whole_points_value(value, stated, harness, runner, model):
     assert (card["run"] == "auto") is stated
 
 
+POINTS = "0,0;5000,0;5000,3000"
+
+
+@pytest.mark.parametrize("request_text,tool,params,designer", [
+    ("创建名为F3的标高", "create_level", {"name": "F3", "elevation": 6000}, ["name"]),
+    ("名称：F3，标高6000", "create_level", {"name": "F3", "elevation": 6000}, ["name", "elevation"]),
+    ("名称为 F3，标高 6000", "create_level", {"name": "F3", "elevation": 6000}, ["name", "elevation"]),
+    ("创建轴网A，从0到10000", "create_grid", {"name": "A", "start_x": 0, "start_y": 0, "end_x": 10000, "end_y": 0}, ["name"]),
+    ("把注释改为“Done”", "set_parameter", {"parameter_name": "Comments", "value": "Done"}, ["value"]),
+    ("Set Comments of wall 5 to Done!", "set_parameter", {"parameter_name": "Comments", "value": "Done"}, ["value"]),
+    ("at point_mm=1000,2000,500, rotation 90", "place_family_instance",
+     {"type_name": "Desk", "level_name": "L1", "point_mm": "1000,2000,500"}, ["point_mm"]),
+    *[(text, "create_walls_by_points", {"level_name": "L1", "points": POINTS}, ["points"]) for text in (
+        f"points={POINTS}, closed=false", f"points={POINTS}; level L1", f"沿点{POINTS}创建墙",
+        f"点：{POINTS}。", f"points={POINTS}.")],
+])
+def test_designer_literals(request_text, tool, params, designer, harness, runner, model):
+    h = harness("lean")
+    model.script("planner", tool_turn(run(params, tool)))
+    card, = data(runner.run(h.collect(h.message, h.session(), request_text, unattended=True)), "spec")
+    bindings = {b["name"]: b for b in card["spec"]["parameters"]}
+    for key in designer:
+        assert bindings[key]["source"] == "designer" and bindings[key]["value"] == params[key]
+        assert bindings[key]["evidence"] in request_text
+    if tool == "create_walls_by_points" or designer == ["name", "elevation"]:
+        assert card["run"] == "auto"
+
+
+@pytest.mark.parametrize("request_text,value", [
+    (f"points={POINTS}", "0;5000"), ("point_mm=1000,2000,500", "2000,500"),
+    ("points=0,0;5000,0 5000,3000", "0,0;5000,0"),
+    ("points=0,0;5000,0； -5000,3000", "0,0;5000,0"), ("points=0,0 ， 5000,0", "5000,0"),
+])
+def test_list_continuations(request_text, value):
+    assert _designer_evidence("points", value, {"type": "string"}, request_text) is None
+
+
+@pytest.mark.parametrize("phrase,unit,value,evidence", [
+    ("3 m", "mm", 3000, "3 m"), ("14.4 m", "mm", 14400, "14.4 m"),
+    ("(6 m,0)", "mm", 6000, "6 m"), ("6,000 mm", "mm", 6000, "6,000 mm"),
+    ("Use 6,000 mm for this dimension.", "mm", 6000, "6,000 mm"),
+    ("height=3,000", "mm", 3000, "height=3,000"), ("height=3，000", "mm", 3000, "height=3，000"),
+    ("height=14．4 米", "mm", 14400, "height=14．4 米"), ("20 厘米", "mm", 200, "20 厘米"),
+    ("25 毫米", "m", 0.025, "25 毫米"), ("25 mm", "cm", 2.5, "25 mm"), ("0.3 cm", "mm", 3, "0.3 cm"),
+    ("3 m", "mm", 3, None), ("height=3", "mm", 3000, None), ("6,000", "mm", 6000, None),
+    ("width 3 m", "mm", 3000, None), ("宽度3米", "mm", 3000, None),
+    ("3.00000000000000000000000000001 m", "mm", 3000, None),
+])
+def test_numeric_evidence(phrase, unit, value, evidence):
+    assert _designer_evidence("height", value, {"type": "double", "unit": unit}, phrase) == evidence
+
+
+@pytest.mark.parametrize("phrase", ["14.4 m", "14,400 mm", "14,400"])
+def test_converted_height_runs_unattended(phrase, cli, model, revit):
+    model.script("planner", tool_turn(run({**PARAMS, "height": 14400})))
+    brief = BRIEF.replace("height=3000", "height=" + phrase)
+    out = cli("run", "--profile", "lean", "--yes", "--json", brief)
+    card, = data(out.events, "spec")
+    binding = next(b for b in card["spec"]["parameters"] if b["name"] == "height")
+    assert (binding["source"], binding["value"], binding["evidence"]) == ("designer", 14400, "height=" + phrase)
+    assert card["run"] == "auto" and out.code == 0 and len(writes(revit)) == 1
+
+
 @pytest.mark.parametrize("name,stated", [("West", False), ("west-wing", False), ("West-Wing", True)])
 def test_whole_string_value(name, stated, harness, runner, model):
     h = harness("lean")
@@ -392,7 +488,7 @@ def test_whole_string_value(name, stated, harness, runner, model):
 
 
 @pytest.mark.parametrize("height,stated", [
-    ("3,000", False), ("3.000,5", False), ("3,5 m", False), ("0,3 mm", False), ("3 mm", True),
+    ("3,000", False), ("3，000", False), ("3．5", False), ("0，3 mm", False), ("3 m", False), ("3.000,5", False), ("3,5 m", False), ("0,3 mm", False), ("3 mm", True),
 ])
 def test_whole_number(height, stated, harness, runner, model):
     h = harness("lean")
@@ -406,7 +502,8 @@ def test_whole_number(height, stated, harness, runner, model):
 
 @pytest.mark.parametrize("suffix,expected", [
     (", height=2800", ["height"]), (", HEIGHT: 2800", ["height"]), (", height 2800", ["height"]),
-    (", 墙高: 2800", ["height"]), (", top_level_name=L2", ["top_level_name"]), ("", []),
+    (", height 3000 mm", []), (", height 3 m", []), (", keep the height as default", []),
+    (", height unclear", ["height"]), (", 墙高: 2800", ["height"]), (", top_level_name=L2", ["top_level_name"]), ("", []),
 ])
 def test_omitted_parameter_mentioned(suffix, expected, harness, runner, model):
     h = harness("lean")
@@ -418,24 +515,25 @@ def test_omitted_parameter_mentioned(suffix, expected, harness, runner, model):
         assert f"used although the request mentions {expected[0]}" in card["card"]
 
 
-def test_omitted_parameter_declared_alias(harness, runner, model, monkeypatch):
+@pytest.mark.parametrize("stated,expected", [("sill height of 900 mm", []), ("sill height of 950 mm", ["sill_height"])])
+def test_omitted_sill_height(stated, expected, harness, runner, model, revit):
     h = harness("lean")
-    load = h.ports.revit.store.load
+    original = revit.handler
 
-    def with_alias(name):
-        pack = load(name)
-        if name == "create_wall":
-            for p in pack.parameters:
-                if p["name"] == "height":
-                    p["aliases"] = ["rise"]
-        return pack
-
-    monkeypatch.setattr(h.ports.revit.store, "load", with_alias)
-    model.script("planner", tool_turn(run({k: v for k, v in PARAMS.items() if k != "height"})))
-    request = BRIEF.replace("height=3000", "rise: 2800")
-    card, = data(runner.run(h.collect(h.message, h.session(), request, unattended=True)), "spec")
-    assert card["run_reason"] == "unconfirmed_interpretation: height"
-    assert "default 3000 used although the request mentions height" in card["card"]
+    def with_wall(request):
+        if "Total = total, Items = items" in request.get("params", {}).get("code", ""):
+            return FakeRevit.code_result(request["id"], {"Total": 1, "Items": [{"Id": 5, "Name": "Wall"}]})
+        return original(request)
+    revit.handler = with_wall
+    params = {"wall_id": 5, "type_name": "OST_Windows-TypeA", "offset_along_wall": 1000}
+    model.script("planner", tool_turn(("query", {"kind": "elements", "args": {"category": "OST_Walls"}}),
+                                      run(params, "create_window_on_wall")))
+    brief = "Place a window, offset_along_wall=1000, " + stated
+    card, = data(runner.run(h.collect(h.message, h.session(), brief, unattended=True)), "spec")
+    assert card.get("confirm_interpretations", []) == expected
+    assert (card["run"] == "auto") == (not expected)
+    if expected:
+        assert card["run_reason"] == "unconfirmed_interpretation: sill_height"
 
 
 def test_current_selection_needs_a_person(cli, harness, runner, model, revit):
@@ -475,12 +573,32 @@ async def test_mcp_interpreted_values(mode, server, model, revit):
             assert any("height = 3000 mm (chosen by the model)" in p for p in prompts)
 
 
-@pytest.mark.parametrize("validation", [None, "passed", {"passed": 1}, {"validator": "count_delta"}])
+@pytest.mark.parametrize("validation", ["passed", {"passed": 1}, {"validator": "count_delta"}])
 def test_report_requires_boolean_validation(validation, harness, runner):
     h = harness("lean")
     receipt = {"tool": "move", "success": True, "validation": validation}
     report, = data(runner.run(h.collect(h.report, h.session(), receipt)), "token")
     assert report.splitlines()[0] == "move: not verified" and report.endswith(": not verified")
+
+
+@pytest.mark.parametrize("language,status", [("en", "executed; no check was defined"), ("zh", "已执行；未定义检查")])
+@pytest.mark.parametrize("fields", [{}, {"validation": None}])
+def test_report_without_validator(language, status, fields, harness, runner):
+    h = harness("lean")
+    receipt = {"tool": "move", "success": True, **fields}
+    text, = data(runner.run(h.collect(h.report, h.session(), receipt, language=language)), "token")
+    assert text == f"move: {status}"
+
+
+def test_other_profile_clears_last_execution(harness, runner, model):
+    h = harness("lean")
+    s = h.session()
+    runner.run(h.collect(h.report, s, {"tool": "move", "success": True}))
+    model.script("single", text_turn("OK"))
+    runner.run(h.collect(h.message, s, "Hello", profile="single"))
+    model.script("planner", text_turn("OK"))
+    runner.run(h.collect(h.message, s, "Continue"))
+    assert "last_execution" not in model.requests[-1]["messages"][-1]["content"]
 
 
 def test_report_fields_and_next_request(harness, runner, model):
@@ -534,3 +652,16 @@ def test_card_hint_and_chat_affirmation(entry, hint, harness, runner, model):
     assert len(model.requests) == 1 and not Ledger().recent()
     runner.run(h.collect(h.message, s, "Yes, change the height first."))
     assert len(model.requests) == 2 and not h.pending(s)
+
+
+@pytest.mark.parametrize("entry,hint", [(Entry.terminal(), "输入 /yes 执行，或输入 /no 拒绝。"),
+                                        (Entry.mcp(), "请在客户端提示时批准执行。"),
+                                        (Entry.neutral(), "请在宿主应用中确认待执行的任务卡。"),
+                                        (Entry.web("运行"), "请在待执行的任务卡上点击“运行”。")])
+def test_pending_hint_uses_card_language(entry, hint, harness, runner, model):
+    h = harness("lean", options=TurnOptions(entry=entry))
+    s = h.session()
+    model.script("planner", tool_turn(run()))
+    runner.run(h.collect(h.message, s, BRIEF, language="zh"))
+    events = runner.run(h.collect(h.message, s, "yes"))
+    assert data(events, "token") == [hint] and len(model.requests) == 1

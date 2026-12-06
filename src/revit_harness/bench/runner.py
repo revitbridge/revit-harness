@@ -229,8 +229,40 @@ class TaskTurn:
             form = h.pending_form(s)
             if form and form.get("selection"):
                 self.skipped = "designer selection attachments are not supported by this package yet"
-            if cards or self.skipped:
+            if self.skipped:
                 break
+            # Only ready cards can receive an execution or a fixture report.
+            # A card with unconfirmed interpretations can still take the next scripted answer.
+            while cards and not cards[-1]["errors"]:
+                if not self.options.execute and self.feedback_turns >= MAX_FEEDBACK_TURNS:
+                    return
+                if self.options.policy and self.refusal:
+                    return
+                if self.options.execute:
+                    card = cards[-1]["spec"]
+                    action = card["action"]
+                    if action.get("kind") != "run_tool" or not action.get("tool") or h.pending(s) != card:
+                        raise ValueError("Only the pending accepted run_tool card can be executed")
+                    pack = h.ports.revit.store.load(action["tool"])
+                    if pack is not None and pack.ui_only:
+                        self.skipped = "UI-only packs require designer interaction"
+                        return
+                    if stop.is_set():
+                        return INTERRUPTED_BEFORE_EXECUTION
+                    if self.options.policy:
+                        stream = auto.confirm(h, s, confirmed_by=CONFIRMED_BY, **self.route)
+                    else:
+                        stream = h.confirm(s, confirmed_by=CONFIRMED_BY, **self.route)
+                else:
+                    stream = h.report(s, task.get("execution", self.options.fixture), **self.route)
+                self.feedback_turns += 1
+                cards = await self.drive(stream)
+                if self.options.execute and not self.options.policy:
+                    return  # The host bench explicitly confirms once, even on a send-back.
+                self.proposals.extend(cards)
+                if not cards or self.skipped:
+                    return
+            form = h.pending_form(s)
             if form:
                 batch = [next(replies, None) for q in form["questions"]]
                 if None in batch:
@@ -242,36 +274,6 @@ class TaskTurn:
                     break
             if self.options.execute and stop.is_set():
                 return INTERRUPTED_BEFORE_EXECUTION
-
-        while cards and not self.skipped:
-            if cards[-1]["errors"]:
-                break  # Score the proposed values. The bench cannot approve interpretations.
-            if self.options.policy and self.refusal:
-                break
-            if self.options.execute:
-                card = cards[-1]["spec"]
-                action = card["action"]
-                if action.get("kind") != "run_tool" or not action.get("tool") or h.pending(s) != card:
-                    raise ValueError("Only the pending accepted run_tool card can be executed")
-                pack = h.ports.revit.store.load(action["tool"])
-                if pack is not None and pack.ui_only:
-                    self.skipped = "UI-only packs require designer interaction"
-                    break
-                if stop.is_set():
-                    return INTERRUPTED_BEFORE_EXECUTION
-                if self.options.policy:
-                    stream = auto.confirm(h, s, confirmed_by=CONFIRMED_BY, **self.route)
-                else:
-                    stream = h.confirm(s, confirmed_by=CONFIRMED_BY, **self.route)
-            else:
-                stream = h.report(s, task.get("execution", self.options.fixture), **self.route)
-            self.feedback_turns += 1
-            cards = await self.drive(stream)
-            if self.options.execute and not self.options.policy:
-                break  # The host bench explicitly confirms once, even on a send-back.
-            self.proposals.extend(cards)
-            if not self.options.execute and self.feedback_turns >= MAX_FEEDBACK_TURNS:
-                break
 
     def result(self, task, elapsed_ms, failure):
         events = self.events

@@ -187,8 +187,10 @@ form in the same message prevents either from being released. After confirmation
 the harness reports element IDs, validation details, warnings and failed
 preconditions directly from the receipt.
 
-Lean supports one operation per card. Mentions, sketches, saved workflows,
-multi-step plans and specialist roles produce a `lean_unsupported` error.
+For a request with several writes, the model's tool calls determine the outcome.
+Lean releases one card at a time, or returns `lean_unsupported` if the model
+calls `run` with `multi_step_plan` or proposes multiple writes in one message.
+Mentions, sketches, saved workflows and specialist roles also produce this error.
 The planner has up to four model requests per designer turn. To lower that
 limit for `--profile lean`, set its budget in the harness file.
 

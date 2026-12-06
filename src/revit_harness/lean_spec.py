@@ -1,5 +1,6 @@
 """Bind plain planner arguments to bridge specs and host-owned evidence."""
 import re
+from decimal import Decimal, InvalidOperation
 
 from revit_bridge.capabilities.scalars import BOOLEAN_TYPES, NUMERIC_TYPES, bare_literal
 from revit_bridge.spec.models import Interpretation, ParamBinding, Source, TaskSpec
@@ -58,54 +59,145 @@ def _answer(binding, p, session):
     return False
 
 
-def _designer(binding, p, session):
-    # Cite the literal as written, including its stated unit. The support check
-    # examines the original line (e.g. which coordinate a zero belongs to).
-    numeric = p["type"] in NUMERIC_TYPES
-    pattern = None if numeric else auto._value_pattern(binding.value)
-    list_value = isinstance(binding.value, str) and ("," in binding.value or ";" in binding.value)
-    if isinstance(binding.value, str) and binding.value:
-        delimiters = r"""\s'"\[\](){}=:"""
-        if not list_value:
-            delimiters += ",;"
-        pattern = re.compile(f"(?<![^{delimiters}])" + re.escape(binding.value) + f"(?![^{delimiters}])")
-    names = [r"(?<!\w)" + re.escape(binding.name).replace("_", "[ _]"), *auto._FIELD_NAMES.get(binding.name, ())]
-    field = re.compile(r"(?:" + "|".join(names) + r""")\s*(?:[=:\uff1a]|is\b|of\b|为)?\s*['"]?$""", re.I)
-    for line in session.request_text.splitlines():
-        matches = auto._numeric_matches(line, binding.value) if numeric else (pattern.finditer(line) if pattern else ())
-        for match in matches:
+_NUMBER = re.compile(r"(?<![a-zA-Z0-9_.+-])[+-]?(?:(?:\d{1,3}(?:[,，]\d{3})+|\d+)"
+                     r"(?:[.．]\d+)?|[.．]\d+)(?:[eE][+-]?\d+)?(?![\d_])")
+_LENGTH_POWER = {"m": 0, "cm": -2, "mm": -3}
+_SEPARATORS = str.maketrans({"，": "", ",": "", "．": "."})
+_ASSIGNMENT = re.compile(r"""([a-zA-Z_]\w*)\s*[=:：]\s*['"]?$""")
+
+
+def _field_name(name):
+    names = [r"(?<!\w)" + re.escape(name).replace("_", "[ _]"), *auto._FIELD_NAMES.get(name, ())]
+    if name == "elevation":
+        names.append("标高")
+    return "(?:" + "|".join(names) + ")"
+
+
+def _field_prefix(names):
+    return re.compile("(?:" + "|".join(_field_name(name) for name in names)
+                      + r""")\s*(?:[=:：]|is\b|of\b|为)?\s*['"]?$""", re.I)
+
+
+_DIMENSION = _field_prefix((*auto._FIELD_NAMES, "elevation"))
+
+
+def _number_evidence(line, field, value, unit, named, fields):
+    if type(value) not in (int, float):
+        return None  # Some packs use an empty string as the omitted numeric default.
+    wanted = Decimal(str(value))
+    for match in _NUMBER.finditer(line):
+        before, after = line[:match.start()], line[match.end():]
+        if re.search(r"\d[.,，．]$", before) or re.match(r"[.,，．]\d", after):
+            continue
+        prefix = field.search(before)
+        stated = auto._UNIT.match(after)
+        end = match.end()
+        symbol = unit
+        if stated:
+            symbol = stated[1].casefold()
+            symbol = auto._UNIT_NAMES.get(symbol, symbol)
+            end += stated.end()
+        if not prefix:
+            # A length can stand alone in prose or a tuple, unless a field owns it.
+            if named or not stated or _ASSIGNMENT.search(before):
+                continue
+            if _DIMENSION.search(before) or (fields and fields.search(before)):
+                continue
+            if before.strip() and symbol not in _LENGTH_POWER:
+                continue
+        tail = line[end:]
+        if tail.strip() and not (stated and tail[0].isspace() or re.match(r"[,，。;；.!?、)\]]", tail.lstrip())):
+            continue
+        try:
+            number = Decimal(match[0].translate(_SEPARATORS))
+            if unit != symbol:
+                if unit not in _LENGTH_POWER or symbol not in _LENGTH_POWER:
+                    continue
+                # Shifting the exponent preserves every digit, independent of Decimal's precision.
+                sign, digits, exponent = number.as_tuple()
+                shift = _LENGTH_POWER[symbol] - _LENGTH_POWER[unit]
+                number = Decimal((sign, digits, exponent + shift))
+        except InvalidOperation:
+            continue
+        if number == wanted:
+            return line[prefix.start() if prefix else match.start():end]
+
+
+def _designer_evidence(name, value, p, text, fields=None):
+    field = _field_prefix([name])
+    if p["type"] in NUMERIC_TYPES:
+        named = _mentions_parameter(text, name)
+        for line in text.splitlines():
+            if quote := _number_evidence(line, field, value, p.get("unit"), named, fields):
+                return quote
+        return None
+    list_value = isinstance(value, str) and any(c in value for c in ",;，；")
+    if list_value:
+        pattern = re.compile(r"(?<![\d.+\-．])" + re.escape(value) + r"(?!\d|[.．]\d)")
+    else:
+        pattern = auto._value_pattern(value)
+    if pattern is None:
+        return None
+    for line in text.splitlines():
+        for match in pattern.finditer(line):
             before, after = line[:match.start()], line[match.end():]
-            if list_value and (before.rstrip().endswith((",", ";")) or after.lstrip().startswith((",", ";"))):
+            if list_value and (re.search(r"\d\s*[,;，；]\s*$", before) or
+                               re.match(r"\s*[,;，；]\s*[+\-\d]|\s+\d", after)):
+                continue
+            if isinstance(value, str) and not list_value and (match[0] != value or re.match(r"-[a-zA-Z0-9]", after)):
+                continue
+            assigned = _ASSIGNMENT.search(before)
+            if assigned and assigned[1].casefold() != name.casefold():
                 continue
             prefix = field.search(before)
-            if numeric:
-                if (before.strip() and not prefix) or re.search(r"\d[.,]$", before) or re.match(r"[.,]\d", after):
-                    continue
-            else:
-                assigned = re.search(r"""([a-zA-Z_]\w*)\s*[=:\uff1a]\s*['"]?$""", before)
-                if assigned and assigned[1].casefold() != binding.name.casefold():
-                    continue
-            unit = auto._UNIT.match(after) if numeric else None
-            end = match.end() + (unit.end() if unit else 0)
-            binding.evidence = line[prefix.start() if prefix else match.start():end]
-            # Check this occurrence and its trailing delimiter. An identical numeral
-            # elsewhere on the line cannot validate a partial or misattributed match.
-            context = binding.evidence + line[end:].lstrip()[:1]
-            if not numeric or auto._text_supports(binding, context, binding.evidence, p["type"], p.get("unit")):
-                binding.source = Source.designer
-                return True
+            return line[prefix.start() if prefix else match.start():match.end()]
+
+
+def _designer(binding, p, session, fields=None):
+    if evidence := _designer_evidence(binding.name, binding.value, p, session.request_text, fields):
+        binding.source = Source.designer
+        binding.evidence = evidence
+        return True
     return False
 
 
-def _mentions_parameter(text, parameter):
-    name = parameter["name"]
-    aliases = parameter.get("aliases", ())
-    if isinstance(aliases, str):
-        aliases = (aliases,)
-    names = [r"(?<!\w)" + re.escape(n).replace("_", "[ _]") for n in (name, *aliases)]
-    names.extend(auto._FIELD_NAMES.get(name, ()))
-    return re.search(r"(?:" + "|".join(names) + r")(?:\s*[=:\uff1a]\s*|\s+)[^\s=:\uff1a,;]",
-                     text, re.I)
+def _mentions_parameter(text, name):
+    return re.search(_field_name(name) + r"(?:\s*[=:：为]\s*|\s+|(?=[+\-\d]))"
+                     r"(?!\s*(?:(?:as|is|of|the)\s+)*default\b|\s*默认)"
+                     r"[^\s=:：,;，；]", text, re.I)
+
+
+def inspect_card(card, session, message, policy):
+    """Recheck literal evidence and give the shared policy each value in its declared units."""
+    spec = card["spec"]
+    pack = current().revit.store.load(spec["action"]["tool"])
+    if pack is None:
+        return "excluded_tool"
+    parameters = {p["name"]: p for p in pack.parameters}
+    fields = _field_prefix(parameters)
+    bindings = []
+    equivalents = []
+    for binding in spec["parameters"]:
+        name, value = binding["name"], binding["value"]
+        numeric = type(value) in (int, float)
+        coordinate_list = isinstance(value, str) and any(c in value for c in ",;，；")
+        if binding["source"] == "designer" and (numeric or coordinate_list):
+            parameter = parameters.get(name)
+            if not parameter:
+                return "unverified_evidence"
+            quote = _designer_evidence(name, value, parameter, session.request_text, fields)
+            if quote != binding["evidence"]:
+                return "unverified_evidence"
+            literal = f"{name}={value}"
+            if numeric and parameter.get("unit"):
+                literal += " " + parameter["unit"]
+            equivalents.append(literal)
+            binding = {**binding, "evidence": literal}
+        bindings.append(binding)
+    # Only the inspection copy uses the declared units. The pending card, its
+    # execution projection and the evidence displayed to the designer stay intact.
+    inspection = {**card, "spec": {**spec, "parameters": bindings}}
+    return auto.inspect(inspection, session, "\n".join([message or "", *equivalents]), policy)
 
 
 def _match(value, options, name):
@@ -132,13 +224,15 @@ async def run_pack(args, session, reads):
     if not isinstance(params, dict) or not isinstance(task, str) or not task.strip():
         raise ValueError("run requires a params object and nonempty task text")
     _check_params(pack, params)
+    fields = _field_prefix(p["name"] for p in pack.parameters)
     bindings, assumptions, defaults = [], [], []
     for p in pack.parameters:
         key = p["name"]
         if key not in params:
             if "default" not in p:
                 continue
-            if _mentions_parameter(session.request_text, p):
+            if (_mentions_parameter(session.request_text, key)
+                    and not _designer_evidence(key, p["default"], p, session.request_text, fields)):
                 assumptions.append(Interpretation(param=key, text=f"default {compact(p['default'])} used "
                                                    f"although the request mentions {key}"))
             if (p.get("source") == "designer" or choice_source(p)
@@ -158,7 +252,7 @@ async def run_pack(args, session, reads):
                 binding.display = f"{compact(binding.value)} (from {compact(value)})"
             if not _answer(binding, p, session):
                 binding.evidence = evidence
-        elif not (_answer(binding, p, session) or _designer(binding, p, session)):
+        elif not (_answer(binding, p, session) or _designer(binding, p, session, fields)):
             binding.source = Source.preference
             binding.evidence = "preference:model_choice"
             if not direct_reader:

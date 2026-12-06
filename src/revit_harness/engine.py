@@ -304,7 +304,7 @@ async def _drive(profile, options, session, message, *, answers=None, language=N
     if profile.base == profiles.LEAN:
         if (message is not None and answers is None and session.lean_card_profile and session.ready_card
                 and session.ready_card[0] == scope and lean.affirmation(message)):
-            yield Event("token", session.entry.pending_hint)
+            yield Event("token", session.entry.pending_hint_for(session.chinese))
             yield Event("done", None)
             return
         feature = "multi-step plans" if step else None
@@ -342,6 +342,8 @@ async def _drive(profile, options, session, message, *, answers=None, language=N
             raise ApiError(422, "invalid_answers", "answers must match this session's open form")
     if profile.base == profiles.LEAN:
         session.ready_card = session.lean_card_profile = session.spec = session.confirmed_spec = None
+    else:
+        session.lean_last_execution = None
     form_routing = session.form_routing if verified else None
     decision = verified[0]["value"] if verified and session.form_stop_reply and not verified[0].get("other") else None
     stop_reply = session.form_stop_reply if decision == "stop" else None

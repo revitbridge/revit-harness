@@ -209,6 +209,7 @@ def summarize(runs: list[dict]) -> dict:
         entry = {"id": task_id, "kind": first["kind"], "requires": first.get("requires", []),
                  "skipped": first.get("skipped") if not scored else None,
                  "runs": len(scored), "correct": sum(1 for result in scored if result["correct"]),
+                 "needs_confirmation": sum(1 for r in scored if r["correct"] and r.get("needs_confirmation")),
                  "failed": sum(1 for result in scored if result.get("error")),
                  "errors": [result["error"] for result in scored if result.get("error")],
                  # runs in which a ready proposal got the bench's one "yes" (--confirm once)
@@ -298,9 +299,10 @@ def compare_runs(before: dict, after: dict) -> list[dict]:
             a = left["metrics"][field]["median"] if ran_before else None
             b = right["metrics"][field]["median"] if ran_after else None
             tokens[field] = {"before": a, "after": b, "delta": difference(a, b)}
+        fields = ("runs", "correct", "needs_confirmation", "failed", "skipped")
         rows.append({"id": task_id,
-                     "before": {key: left[key] for key in ("runs", "correct", "failed", "skipped")} if left else None,
-                     "after": {key: right[key] for key in ("runs", "correct", "failed", "skipped")} if right else None,
+                     "before": {key: left.get(key) for key in fields} if left else None,
+                     "after": {key: right.get(key) for key in fields} if right else None,
                      "status": status, "reasons": reasons, "tokens": tokens})
     return rows
 

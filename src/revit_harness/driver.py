@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from revit_harness import auto
 from revit_harness.engine import MAX_MESSAGE_CHARS, answers_for
 from revit_harness.events import Event
+from revit_harness.lean_spec import inspect_card
 
 
 def message_language(text, language):
@@ -60,6 +61,29 @@ def outcome(harness, session, turn_events, *, redactor) -> dict:
     return redactor.clean(result) if redactor is not None else result
 
 
+async def decide(harness, session, events, user_message, policy):
+    lean_card = None
+    proposals = 0
+    initial_reason = None
+
+    async def observed():
+        nonlocal lean_card, proposals, initial_reason
+        async for event in events:
+            if event.name == "spec":
+                proposals += 1
+                if session.lean_card_profile:
+                    lean_card = event.data
+                    initial_reason = inspect_card(lean_card, session, auto.proposal_message(session, user_message), policy)
+            yield event
+
+    async with aclosing(observed()) as frames:
+        reason = await auto.decide(harness, session, frames, user_message, policy)
+    if (reason in (None, "unverified_evidence") and lean_card and session.lean_card_profile and proposals == 1
+            and not harness.pending_form(session) and harness.pending(session) == lean_card["spec"]):
+        return initial_reason or inspect_card(lean_card, session, auto.proposal_message(session, user_message), policy)
+    return reason
+
+
 async def drive_turn(harness, session, stream, observe, *, policy=None, user_message=None,
                      stop_after_plan_report=False):
     """Consume in the caller's task, inspecting proposals while their evidence is current."""
@@ -84,7 +108,7 @@ async def drive_turn(harness, session, stream, observe, *, policy=None, user_mes
     try:
         async with aclosing(stream), aclosing(events()) as frames:
             if policy is not None:
-                refusal = await auto.decide(harness, session, frames, user_message, policy)
+                refusal = await decide(harness, session, frames, user_message, policy)
                 return "selection_target" if selection_target else refusal
             async for _ in frames:
                 pass

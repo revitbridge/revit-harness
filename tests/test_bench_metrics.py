@@ -221,6 +221,15 @@ def test_compare_cli_exit_codes_and_table(tmp_path, capsys, old, new, code):
         assert "uncomparable: input tokens unknown (after)" in out and "100 -> ?" in out
 
 
+def test_compare_shows_confirmation_count_on_each_side(tmp_path, capsys):
+    paths = [tmp_path / "before.json", tmp_path / "after.json"]
+    for path, count in zip(paths, (2, 1)):
+        task = {**summary_task(correct=8, runs=9), "needs_confirmation": count}
+        path.write_text(json.dumps(results(task)), encoding="utf-8")
+    assert main(["bench", "compare", *map(str, paths)]) == 0
+    assert "8/9 (2 need confirmation) -> 8/9 (1 need confirmation)" in capsys.readouterr().out
+
+
 # from bench/tests/test_bench.py::test_compare_flags_runs_that_fed_results_back_differently
 def test_compare_flags_runs_that_fed_results_back_differently(tmp_path, capsys):
     old, new = results(summary_task()), {**results(summary_task()), "feedback_policy": FEEDBACK_FOLLOWS}
@@ -352,9 +361,12 @@ def synthetic_run(inputs, *, failed=False):
 def test_host_repeat_table(failed, expected):
     runs = [synthetic_run([[("planner", a), ("supervisor", b)], [("planner", c)]], failed=failed and i == 1)
             for i, (a, b, c) in enumerate([(100, 10, 50), (None, 30, 70), (300, 20, 60)])]
+    for run in runs[:2]:
+        run["tasks"][0]["needs_confirmation"] = True
     summary = summarize(runs)
     wall, none = summary["tasks"]
     assert wall["runs"] == 3 and wall["correct"] == 3 - int(failed)
+    assert wall["needs_confirmation"] == 2 - int(failed)
     assert wall["metrics"]["input"] == {"median": None, "min": None, "max": None}
     assert none["metrics"]["input"] == expected
     assert none["failed"] == int(failed)
