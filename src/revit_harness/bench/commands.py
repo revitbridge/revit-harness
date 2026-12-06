@@ -42,6 +42,8 @@ def add_bench(commands, common_options):
     run.add_argument("--repeat", type=int, default=1, metavar="N")
     run.add_argument("--only", action="extend", nargs="+", metavar="ID")
     run.add_argument("--execution-fixture", type=Path, metavar="FILE", help="synthetic JSON execution result")
+    run.add_argument("--entry", choices=("web", "terminal", "mcp", "neutral"), default="web",
+                     help="measure this host adapter (default: web)")
     run.add_argument("--run", choices=("confirm", "auto"), default="confirm",
                      help="with --execute, confirm once or apply unattended evidence and step checks")
     run.add_argument("--confirm", choices=("never", "once"), default="never",
@@ -140,7 +142,7 @@ def save(result, destination, output):
 
 async def command_run(args, output):
     from revit_bridge.revit.probe import check_connection
-    from revit_harness import auto, cli
+    from revit_harness import cli
     from .runner import DEFAULT_EXECUTION, RunOptions, run_profile, skip_reason
 
     skip = skip_requirements(args.skip_requires)
@@ -181,7 +183,7 @@ async def command_run(args, output):
         fixture = json.loads(args.execution_fixture.read_text(encoding="utf-8"))
         if not isinstance(fixture, dict):
             raise ValueError("Execution fixture must be a JSON object")
-    policy = auto.Policy.from_env(store=h.ports.revit.store) if args.execute and args.run == "auto" else None
+    policy = h.options.auto_policy if args.execute else None
     options = RunOptions(fixture=fixture, timeout=args.timeout, execute=args.execute, policy=policy,
                          skip_requires=skip, include_placeholder_ids=args.include_placeholder_ids,
                          keep_events=args.keep_events, confirm_once=args.confirm == "once")
@@ -200,7 +202,7 @@ async def command_run(args, output):
         roles[role] = {"entry": target.entry, "model": target.model}
     result = {"version": 3, "package_version": __version__, "label": args.label, "profiles": profiles,
               "tasks_file": str(args.tasks), "tasks_sha256": hashlib.sha256(raw.replace(b"\r\n", b"\n")).hexdigest(),
-              "repeat": args.repeat,
+              "repeat": args.repeat, "entry": args.entry,
               "mode": "execute" if args.execute else "synthetic", "skip_requires": list(skip),
               "include_placeholder_ids": args.include_placeholder_ids, "incomplete": True, "runs": []}
 

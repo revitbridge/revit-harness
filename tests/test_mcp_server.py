@@ -328,8 +328,8 @@ async def test_auto_plan_step_limit(server, model, revit, count_walls, monkeypat
         monkeypatch.setenv("AUTO_RUN_MAX_STEPS", str(limit))
     host = server("auto", auto_budget=2 if limit else None)
     steps = [{"id": name, "title": name, "tool": "create_wall"} for name in ("first", "second")]
-    model.script("planner", tool_turn(("set_plan", {"steps": steps})), proposal(step_id="first"), text_turn("First."),
-                 proposal(step_id="second"), text_turn("Second."))
+    model.script("planner", tool_turn(("set_plan", {"steps": steps})), proposal(step_id="first"),
+                 proposal(step_id="second"))
     model.script("supervisor", json_turn(cases.DONE), json_turn(cases.DONE))
     async with connect(host) as client:
         sid = (await call(client, "request", message=BRIEF))["session_id"]
@@ -358,8 +358,7 @@ async def test_auto_failure_pauses_until_new_request(server, model, revit):
 
     revit.handler = fail_wall
     model.script("planner", tool_turn(("set_plan", {"steps": cases.STEPS})), proposal(step_id="wall"),
-                 text_turn("Ready."), tool_turn(("set_plan", {"steps": []})), proposal(), text_turn("Try again."),
-                 proposal(), text_turn("Fresh request."))
+                 tool_turn(("set_plan", {"steps": []})), proposal(), proposal())
     model.script("supervisor", json_turn({"verdict": "ask", "report": "Wall failed.", "question": "Retry?"}),
                  json_turn(cases.DONE))
     async with connect(host) as client:
@@ -403,7 +402,7 @@ async def test_auto_pre_execution_error_releases_step(server, model, revit, monk
 async def test_auto_budget_shared_across_sessions_messages_and_answers(server, model, revit, count_walls):
     host = server("auto", auto_budget=2)
     for _ in range(3):
-        model.script("planner", proposal(), text_turn("Ready."))
+        model.script("planner", proposal())
     model.script("planner", tool_turn(("ask_designer", cases.FORM)), proposal(), text_turn("Ready again."))
     model.script("supervisor", json_turn(cases.DONE), json_turn(cases.DONE))
     async with connect(host) as client:
@@ -465,7 +464,7 @@ async def test_auto_unexpected_confirm_error_keeps_step_and_budget(server, model
 @pytest.mark.parametrize("after_write", [False, True], ids=["before-write", "after-write"])
 async def test_auto_cancel_during_confirmation_keeps_step_and_budget(server, model, revit, monkeypatch, after_write):
     host = server("auto", auto_budget=1)
-    model.script("planner", proposal(), text_turn("First."), proposal(), text_turn("Second."))
+    model.script("planner", proposal(), proposal())
     received, stopped = asyncio.Event(), asyncio.Event()
     bridge = await host.h.ports.revit.client()
     send = bridge.send_code
@@ -880,7 +879,7 @@ async def test_expected_port_error_preserves_message(server, monkeypatch, error)
     assert result["state"] == "error" and result["text"] == str(error)
 
 
-@pytest.mark.parametrize("case", ["estimate", "answer-label", "wrong-answer-id", "replaced", "form-after-card"])
+@pytest.mark.parametrize("case", ["estimate", "answer-label", "wrong-answer-id"])
 async def test_auto_refusals(server, revit, model, case):
     card = draft()
     host = server("auto")
@@ -895,12 +894,7 @@ async def test_auto_refusals(server, revit, model, case):
         brief = BRIEF.replace(", height=3000", "")
     elif case == "estimate":
         card["parameters"][-1].update(value=9000, evidence="model estimate", source="tool")
-    tools = [("propose_spec", {"spec": card})]
-    if case == "replaced":
-        tools.append(("propose_spec", {"spec": draft(task="Replacement")}))
-    if case == "form-after-card":
-        tools.append(("ask_designer", cases.FORM))
-    model.script("planner", tool_turn(*tools), text_turn("Ready."))
+    model.script("planner", proposal(card))
     async with connect(host) as client:
         result = await call(client, "request", message=brief)
         sid = result["session_id"]
@@ -908,12 +902,25 @@ async def test_auto_refusals(server, revit, model, case):
             assert result["state"] == "form"
             await call(client, "answer", session_id=sid, answers=["1"])
         refused = await call(client, "confirm", session_id=sid)
-        assert refused["confirm"]["reason"] == ("not_ready" if case in ("replaced", "form-after-card")
-                                                else "unverified_evidence")
+        assert refused["confirm"]["reason"] == "unverified_evidence"
         assert (await call(client, "status"))["auto"] == {"budget": 8, "used": 0}
         await call(client, "decline", session_id=sid)
         assert "card" not in await call(client, "status", session_id=sid)
         no_write(host, revit)
+
+
+@pytest.mark.parametrize("later", [("propose_spec", {"spec": draft(task="Replacement")}), ("ask_designer", cases.FORM)])
+async def test_auto_confirm_uses_first_card(server, model, revit, later):
+    host = server("auto")
+    model.script("planner", tool_turn(("propose_spec", {"spec": draft(task="First wall")}), later))
+    model.script("supervisor", json_turn(cases.DONE))
+    async with connect(host) as client:
+        result = await call(client, "request", message=BRIEF)
+        assert result["state"] == "card" and result["card"]["spec"]["task"] == "First wall"
+        system = model.requests[0]["messages"][0]["content"]
+        assert "MCP client" in system and "calling agent" in system and "automatically runs" in system
+        assert (await call(client, "confirm", session_id=result["session_id"]))["execution"]["success"]
+        assert len(writes(revit)) == len(Ledger().recent()) == 1
 
 
 async def test_busy_and_cancel_during_tool(server, model, monkeypatch):

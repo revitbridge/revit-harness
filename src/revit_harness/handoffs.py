@@ -2,8 +2,7 @@
 
 Messages and execution reports have the following role hand-offs:
 
-- **analyst** (``host_instructions(role="analyst", code=False)`` plus one host line,
-  ``ANALYST_WORKBENCH_LINE``): no tools. Its one user message is the tool list (a name
+- **analyst** (``host_instructions(role="analyst", code=False)`` with the entry's host instructions): no tools. Its one user message is the tool list (a name
   and one line each, ``tool_lines``), the digest of the open model (the package's
   ``snapshot_digest``), the open task when there is one (``open_task_block``) and the
   designer's message with the selections block. It answers ONE JSON object
@@ -12,8 +11,7 @@ Messages and execution reports have the following role hand-offs:
   lacks it) and the turn ends.
 - **scout** reads the open model for the analyst's requested facts in profiles
   that enable it. Only its bounded facts hand-off reaches the planner.
-- **planner** (``host_instructions(role="planner", code=False)`` plus
-  ``chat.WORKBENCH_LINE``): the tools of the route (``ROUTE_TOOLS``; all planner tools on every
+- **planner** (``host_instructions(role="planner", code=False)`` with the entry's host instructions): the tools of the route (``ROUTE_TOOLS``; all planner tools on every
   route with ``ROLES_PLANNER_TOOLS=all``), the session's conversation, and this turn's
   message with the analyst's routing after it (``planner_message``) - not the analyst's
   prompt, digest or tool list. With ``ROLES_ANALYST=off`` every message comes to it with
@@ -47,7 +45,8 @@ import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 
-from revit_harness.catalogue import TOOL_DEFINITIONS, WORKBENCH_LINK, WORKBENCH_PATH
+from revit_harness.catalogue import TOOL_DEFINITIONS
+from revit_harness.entry import Entry
 from revit_harness.llm import clean_surrogates
 
 CHAT, QUERY, TOOL, NONE = "chat", "query", "tool", "none"
@@ -111,13 +110,6 @@ def definitions(names: tuple[str, ...], catalogue: list[dict] | None = None) -> 
 
 ROUTE_DEFINITIONS = {route: definitions(names) for route, names in ROUTE_TOOLS.items()}
 SUPERVISOR_DEFINITIONS = definitions(SUPERVISOR_TOOLS)
-
-# The analyst's one host line (after the package's text, a paragraph of its own: the text
-# ends with its never-list): where a tool that does not exist yet is made.
-ANALYST_WORKBENCH_LINE = (
-    "With route none, end `note` with exactly this Markdown link to where a new tool is tried "
-    f"and saved: {WORKBENCH_LINK}."
-)
 
 REPAIR_INSTRUCTION = (
     "Your reply was not the one JSON object your instructions ask for. Reply again with exactly "
@@ -255,11 +247,11 @@ def parse_routing(text: str, tool_names) -> Routing:
     return Routing(route=route, tool=tool, facts_needed=[f.strip() for f in facts if f.strip()], note=note)
 
 
-def analyst_reply(routing: Routing) -> str:
+def analyst_reply(routing: Routing, entry: Entry = Entry.neutral()) -> str:
     """What the designer sees of a chat or none routing: the note; with none, the workbench
     link when the note does not carry it."""
-    if routing.route == NONE and WORKBENCH_PATH not in routing.note:
-        return f"{routing.note}\n\n{WORKBENCH_LINK}"
+    if routing.route == NONE and entry.workbench_link and entry.workbench_path not in routing.note:
+        return f"{routing.note}\n\n{entry.workbench_link}"
     return routing.note
 
 

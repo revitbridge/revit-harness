@@ -20,6 +20,27 @@ uv run revit-harness profiles --harness harness.example.yml
 Add `--json` to `check` or `profiles` for machine-readable output. Configuration
 errors exit with status 2. A valid mapping with an unset key reports `missing`.
 
+## Entries
+
+An entry tells the model how the designer approves a proposal. The web page's
+card presentation, confirmation button and workbench link belong to the web
+adapter. Python defaults to `Entry.neutral()`, which leaves approval to the
+host application. `Entry.terminal()` describes chat's `/yes` and the
+`run --confirm ask` prompt. `Entry.mcp()` directs approval to the designer
+in their MCP client. `Entry.web(button_label="确认并执行")` uses the web host's
+original wording and accepts a custom button label.
+
+A host adapter can pass its own confirmation step when constructing the harness.
+
+```python
+from revit_harness.engine import Harness
+from revit_harness.ports import Entry, Ports, TurnOptions
+
+def studio_harness(ports: Ports):
+    entry = Entry("studio", "The designer approves the proposal in the review panel.")
+    return Harness(ports, options=TurnOptions(entry=entry))
+```
+
 ## Command line
 
 Open the Revit add-in and a model. From an activated environment, run
@@ -62,10 +83,10 @@ from stdin. Both `run` and `chat` accept the following options.
 `run --confirm never` (the default) displays the card and exits. With
 `--confirm ask`, an interactive terminal asks `Run this? [y/N]`. Piped
 input leaves the card pending. With `--confirm yes` or `--yes`, the CLI
-checks readiness, exclusions, assumptions, selection provenance and the
-evidence for every binding before it confirms. A turn that proposes more than
-one card, or proposes a card followed by a form, is refused (`not_ready`
-when the proposals pass the evidence checks). The host's permanent deletion
+gives the model unattended instructions to ask for missing information and
+cite exact values from reads. The proposal turn stops at the first card.
+The CLI checks readiness, exclusions, assumptions, selection provenance and
+the evidence for every binding before it confirms. The host's permanent deletion
 exclusions apply. `AUTO_RUN_EXCLUDE` adds comma-separated tool names and
 `AUTO_RUN_MAX_STEPS` accepts 1 through 20 (default 8). A multi-step run
 confirms one card, prints the supervisor report and plan state, and exits.
@@ -153,7 +174,9 @@ Built-in read-only packs and view captures run directly, as they do in
 `run`. Without both execution flags, only host-confirmed reads or UI-only
 operations can add ledger rows (`host:read-only` / `host:ui-only`). Write
 packs require both `--execute` and `--i-understand-this-changes-the-model`.
-By default, accepted cards receive a synthetic execution result. A supervisor
+Use `--entry web|terminal|mcp|neutral` to select the adapter being measured.
+The default is `web` for comparability with previous runs. Each result records
+its entry. By default, accepted cards receive a synthetic execution result. A supervisor
 send-back can trigger another fixture report, up to three reports per task.
 
 ```sh
@@ -208,8 +231,10 @@ receipt for that step records the engine's rejection as a task error.
 
 For **real execution**, use a disposable model and pass both `--execute` and
 `--i-understand-this-changes-the-model`. The default `--run confirm` executes
-one accepted card per task. `--run auto` with those flags checks each live
-proposal with the unattended evidence rules and step limit. An excluded
+one accepted card per task. `--run auto` supplies the unattended model guidance
+and ends each proposal turn at its first card, including in fixture runs.
+With the execution flags, it checks each live proposal against the evidence
+rules and step limit. An excluded
 card can still earn credit for proposing the expected tool. Real confirmations
 record `designer:bench`. A remote Revit endpoint requires `--allow-remote`.
 Live view changes and UI-only packs that would take over selection or focus
@@ -232,7 +257,7 @@ two files or labels. It compares matching profiles across multi-profile
 files. Exit 1 means a task's correctness rate fell, a previously correct
 task disappeared, or an equally often correct task used over 5% more median
 input tokens. Exit 3 means a comparison was inconclusive, including a change
-of task-file hash, package or result-file version, execution mode, feedback
+of entry, task-file hash, package or result-file version, execution mode, feedback
 or confirmation policy, or either result being incomplete. A regression takes
 precedence. Exit 0 means all comparisons passed.
 
@@ -322,7 +347,7 @@ The owner sets the mode when registering the server.
 | `--confirm` | What happens when the client calls `harness_confirm` |
 | --- | --- |
 | `ask` (default) | The client shows the tool, an indented line per parameter and a labeled model-written task when present. String values appear in double quotes, followed by any unit and server annotation. Accepting with **yes** executes as `designer:mcp`. A decline, cancellation or unavailable prompt leaves the card pending. |
-| `auto` | The harness applies the `run --yes` checks and records `designer:mcp-auto` on execution. Only the proposing turn authorizes the card. A later turn makes a retained card `stale`. |
+| `auto` | The model receives the unattended guidance and the proposal turn stops at its first card. A separate `harness_confirm` applies the `run --yes` checks and records `designer:mcp-auto` on execution. A later turn makes a retained card `stale`. |
 | `client` | The owner configures the client to prompt the designer before **every** confirm call. The server trusts that permission prompt and records `designer:mcp-client`. |
 | `never` | The server displays cards and refuses every execution request. |
 
@@ -393,7 +418,13 @@ asyncio.run(main())
 `await harness.collect(harness.message, session, text)` binds the ports and
 returns the events as a list. Both `message` and `confirm` accept per-turn
 `profile`, `language` and `run_label`. A harness can supply default values
-for profile and language. Inspect `harness.pending(session)` for the spec or
+for profile and language. `TurnOptions(unattended=True)` enables the automatic
+proposal instructions and first-card boundary. `message`, `confirm` and `report`
+also accept a per-call `unattended` override. A proposal alone never executes a
+write. For a citable model value, propose a built-in read-only pack such as
+`query_levels` or `list_types` and bind the returned leaf with source `tool`
+and evidence `result:<evidence_id>#<path>`. Plain `query` supplies values
+without an evidence ID. Inspect `harness.pending(session)` for the spec or
 `harness.pending_form(session)` for a question form. Use
 `engine.answers_for(form, replies)` as the `answers` keyword on the next
 message. After the designer approves a ready card, call

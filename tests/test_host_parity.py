@@ -30,7 +30,8 @@ def test_matches_host(mode, kind, local, runner, looker_model, monkeypatch, capl
     log = ports.MemoryCallLog()
     library = models.parse_models(cases.MODELS, Path("models.yml"))
     registry = profiles.parse_harness({"profiles": cases.PROFILES}, Path("harness.yml"))
-    h = Harness(ports.Ports(local, ports.FileModels(library), log, cases.CLOCK), profile=mode, harness=registry)
+    h = Harness(ports.Ports(local, ports.FileModels(library), log, cases.CLOCK), profile=mode, harness=registry,
+                options=ports.TurnOptions(entry=ports.Entry.web()))
     s = h.session()
     cases.seed_session(s, kind)
     message = cases.script(looker_model, mode, kind, spec_for)

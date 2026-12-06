@@ -376,21 +376,25 @@ def test_yes_form_label_cannot_support_another_binding(cli, model, revit, monkey
     assert "Base level?: L1" in str(model.requests[1])
     assert result.code == (0 if supported else 6)
     assert len(writes(revit)) == len(Ledger().recent()) == int(supported)
-    assert inspected_messages == ([None, None] if supported else [None])
+    assert inspected_messages and all(message is None for message in inspected_messages)
     if not supported:
         assert "unverified_evidence" in result.err
 
 
 @pytest.mark.parametrize("bad_index", [0, 1, None], ids=["first-bad", "second-bad", "both-supported"])
-def test_yes_refuses_replaced_card(cli, model, revit, bad_index):
+def test_yes_stops_at_first_card(cli, model, revit, bad_index):
     cards = [draft(task="First wall"), draft(task="Second wall")]
     if bad_index is not None:
         cards[bad_index]["parameters"][3]["evidence"] = "estimated"
-    model.script("planner", tool_turn(*[("propose_spec", {"spec": card}) for card in cards]), text_turn("Review."))
+    model.script("planner", tool_turn(*[("propose_spec", {"spec": card}) for card in cards]))
+    if bad_index != 0:
+        model.script("supervisor", json_turn(cases.DONE))
     result = cli("run", BRIEF, "--yes", "--json")
-    assert [e.data["spec"]["task"] for e in result.events if e.name == "spec"] == ["First wall", "Second wall"]
-    assert result.code == 6 and not writes(revit) and not Ledger().recent()
-    assert ("unverified_evidence" if bad_index is not None else "not_ready") in result.err
+    assert [e.data["spec"]["task"] for e in result.events if e.name == "spec"] == ["First wall"]
+    assert len(writes(revit)) == len(Ledger().recent()) == int(bad_index != 0)
+    assert result.code == (6 if bad_index == 0 else 0)
+    assert ("unverified_evidence" in result.err) == (bad_index == 0)
+    assert not model.left()
 
 
 def test_yes_refusal_ends_run_before_a_later_form(cli, model, revit):
@@ -399,8 +403,48 @@ def test_yes_refusal_ends_run_before_a_later_form(cli, model, revit):
     model.script("planner", tool_turn(("propose_spec", {"spec": card}), ("ask_designer", cases.FORM)))
     result = cli("run", BRIEF, "--yes", "--json", tty=True, stdin="1\n")
     assert result.code == 6 and "unverified_evidence" in result.err
-    assert any(e.name == "questions" for e in result.events)
+    assert not any(e.name == "questions" for e in result.events)
     assert len(model.requests) == 1 and not writes(revit) and not Ledger().recent()
+
+
+@pytest.mark.parametrize("cite_result", [True, False])
+def test_yes_wall_from_level_and_type_reads(cli, model, revit, cite_result):
+    original = revit.handler
+    wall_type = "OST_Walls-TypeA"
+    def handler(request):
+        if "types.Take(limit)" in request.get("params", {}).get("code", ""):
+            return revit.code_result(request["id"], {"Category": "OST_Walls", "Total": 1, "Returned": 1,
+                                                     "Items": [{"Family": "Basic", "Name": wall_type, "Id": 9}]})
+        return original(request)
+    revit.handler = handler
+
+    def wall_from_reads(body):
+        reads = [json.loads(m["content"]) for m in body["messages"] if m["role"] == "tool"]
+        levels, types = reads
+        assert levels["success"] and types["success"]
+        wall = draft()
+        for binding in wall["parameters"][1:]:
+            binding["source"] = "designer"
+        wall["parameters"][0].update(value=levels["result"][0]["Name"], source="tool",
+                                     evidence=f"result:{levels['evidence_id']}#0.Name" if cite_result else "tool:query:levels")
+        wall["parameters"].append({"name": "type_name", "value": types["result"]["Items"][0]["Name"],
+                                   "source": "tool", "evidence": f"result:{types['evidence_id']}#Items.0.Name"})
+        return proposal(wall)
+
+    model.script("planner", tool_turn(("propose_spec", {"spec": spec_for("query_levels")}),
+                                      ("propose_spec", {"spec": spec_for("list_types", category="OST_Walls")})),
+                 wall_from_reads)
+    if cite_result:
+        model.script("supervisor", json_turn(cases.DONE))
+    result = cli("run", BRIEF.replace("level_name=L1, ", ""), "--yes", "--json")
+    assert not model.left()
+    assert result.code == (0 if cite_result else 6)
+    assert ("unverified_evidence" in result.err) != cite_result
+    rows = Ledger().recent()
+    assert sorted(row["confirmed_by"] for row in rows) == sorted(
+        ["host:read-only"] * 2 + (["designer:cli-yes"] if cite_result else []))
+    assert len(writes(revit)) == int(cite_result)
+    assert "/yes" in model.requests[0]["messages"][0]["content"]
 
 
 def test_python_profile_and_language_overrides(local, runner, model, monkeypatch):

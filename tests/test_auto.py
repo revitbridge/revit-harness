@@ -196,3 +196,22 @@ def test_decide_requires_evidence_at_proposal_and_confirmation(local, runner, su
             return await auto.decide(h, session, turn_events(), None, auto.Policy())
 
     assert runner.run(decision()) == UNVERIFIED
+
+
+def test_decide_refuses_replacement_even_when_both_cards_are_supported(local, runner):
+    session, card = host_case("text")
+    h = Harness(ports.Ports(local))
+    session.request_text = "height=3100"
+    session.ready_card = (local.scope, card["spec"])
+
+    async def manual_turn():
+        yield Event("spec", card)
+        yield Event("spec", card)
+        yield Event("done", None)
+
+    async def decision():
+        async with h.bound():
+            assert auto.inspect(card, session, None) is None
+            return await auto.decide(h, session, manual_turn(), None, auto.Policy())
+
+    assert runner.run(decision()) == "not_ready"

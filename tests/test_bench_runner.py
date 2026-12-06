@@ -113,6 +113,7 @@ def test_comparison_printed_and_events_opt_in(bench, model, capsys):
     data, out, _ = bench([CHAT], "--profile", "single", "--profile", "roles")
     for word in ("Right/scored", "Turns", "Cache read", "Cache write", "Wall ms", "single -> roles", "1/1 -> 1/1"):
         assert word in out
+    assert data["entry"] == "web"
     assert all("events" not in p["runs"][0]["tasks"][0] for p in data["runs"])
     assert cli.main(["bench", "compare", "trial", "trial"]) == 0
     assert "Profile single" in capsys.readouterr().out
@@ -228,8 +229,8 @@ def test_ctrl_c_after_first_auto_step_prevents_second_write(bench, model, revit)
         signal.raise_signal(signal.SIGINT)
         return proposal(step_id="again")
     steps = [cases.STEPS[0], {"id": "again", "tool": "create_wall", "title": "Another wall"}]
-    model.script("planner", tool_turn(("set_plan", {"steps": steps})), proposal(step_id="wall"), text_turn("First"),
-                 interrupt_after_write, text_turn("Second"))
+    model.script("planner", tool_turn(("set_plan", {"steps": steps})), proposal(step_id="wall"),
+                 interrupt_after_write)
     model.script("supervisor", json_turn(cases.DONE))
     data, _, _ = bench([WALL, CHAT], *EXECUTE, "--run", "auto")
     row, = data["runs"][0]["runs"][0]["tasks"]
@@ -309,8 +310,8 @@ def test_execution_and_auto_refusal(bench, model, revit, mode, excluded, monkeyp
 def test_auto_step_counter(bench, model, revit, monkeypatch):
     monkeypatch.setenv("AUTO_RUN_MAX_STEPS", "1")
     steps = [cases.STEPS[0], {"id": "again", "tool": "create_wall", "title": "Another wall"}]
-    model.script("planner", tool_turn(("set_plan", {"steps": steps})), proposal(step_id="wall"), text_turn("First"),
-                 proposal(step_id="again"), text_turn("Second"))
+    model.script("planner", tool_turn(("set_plan", {"steps": steps})), proposal(step_id="wall"),
+                 proposal(step_id="again"))
     model.script("supervisor", json_turn(cases.DONE))
     data, _, _ = bench([WALL], *EXECUTE, "--run", "auto")
     task, = data["runs"][0]["runs"][0]["tasks"]
@@ -347,7 +348,8 @@ def test_direct_read_requests_equal_run(bench, model, revit, monkeypatch, tool):
     message = "Read the current view" if tool == "capture_view_image" else "List the levels in the current model."
     script = [first, text_turn("Read complete")]
     model.script("planner", *script)
-    data, _, _ = bench([{**CHAT, "kind": "query", "message": message}])
+    data, _, _ = bench([{**CHAT, "kind": "query", "message": message}], "--entry", "terminal")
+    assert data["entry"] == "terminal"
     row, = data["runs"][0]["runs"][0]["tasks"]
     assert row["error"] is row["skipped"] is row["actual_tool"] is None
     assert not row["correct"]  # The host query rule credits query/get_project_snapshot or an accepted read card.

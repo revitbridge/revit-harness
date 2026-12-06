@@ -6,6 +6,10 @@ This project follows the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/
 
 ### Added
 
+- Host entries for terminal, MCP, web and adapter-defined confirmation steps.
+  Python defaults to neutral. Bench records its entry and flags changes in comparisons.
+- Unattended proposal instructions, a stop at the first card and recorded host
+  request parity for reads, refusals and accepted proposals with supervisor reports.
 - In-process task benchmarks across profiles, with per-role usage, trace
   cross-checks, repeat statistics, partial results and offline comparisons.
 - Synthetic report turns through `Harness.report` and explicit, opt-in

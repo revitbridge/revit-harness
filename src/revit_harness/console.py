@@ -177,7 +177,7 @@ class Console:
         self.out = output
         self.reader = reader
         if policy is None and getattr(args, "confirm", None) == "yes":
-            policy = auto.Policy.from_env(store=harness.ports.revit.store)
+            policy = harness.options.auto_policy or auto.Policy.from_env(store=harness.ports.revit.store)
         self.policy = policy
         self.profile = harness.profile
         self.card_event = None

@@ -310,6 +310,7 @@ async def decide(harness, session, turn_events, user_message, policy) -> str | N
     """Consume a live turn with bound ports. Only its first proposal can authorize a run."""
     first = None
     reason = None
+    # A caller may supply an ordinary interactive turn, which can replace its card.
     replaced = False
     async for event in turn_events:
         if event.name == "spec":

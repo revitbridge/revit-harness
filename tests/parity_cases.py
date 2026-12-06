@@ -120,3 +120,30 @@ def seed_session(session, kind):
 
 def answer(form):
     return {"ask_id": form["ask_id"], "items": [{"id": "level", "value": 1, "label": "L1"}]}
+
+AUTO_CASES = [(mode, kind) for mode in ("roles", "single") for kind in ("read", "refused", "accepted")]
+
+
+def auto_script(model, mode, kind, spec_for):
+    if kind == "read":
+        return script(model, mode, kind, spec_for)
+    wall = spec_for("create_wall", **WALL)
+    for binding in wall["parameters"]:
+        binding.update(evidence=f"{binding['name']}={binding['value']}")
+    if kind == "refused":
+        wall["parameters"][0].update(source="tool", evidence="tool:query:levels")
+    role = "single" if mode == "single" else "planner"
+    model.script(role, tool_turn(("propose_spec", {"spec": wall}), ("query", {"kind": "levels"})))
+    if kind == "accepted":
+        model.script("supervisor", json_turn(DONE))
+    return "Build a wall, " + ", ".join(f"{key}={value}" for key, value in WALL.items())
+
+
+def capture_wire(model):
+    import httpx
+    bodies = []
+    def handle(request):
+        bodies.append(request.content.decode("utf-8"))
+        return model._handle(request)
+    model.transport = httpx.MockTransport(handle)
+    return bodies
