@@ -190,15 +190,19 @@ unattended when the level and wall type exist in Revit.
 Create a wall: level_name=L1, start_x=0, start_y=0, end_x=6000, end_y=0, height=3 m, type_name="Generic - 200mm"
 ```
 
-Use the parameter's own name, in any case, with spaces or underscores. Lean
-also recognizes the supported Chinese field names. Separate the name and value
-with `=`, a colon, ` is `, ` of `, or `为`. A space alone works for names
+Separate assignments with a newline, comma, or semicolon. Space-separated
+assignments such as `start_x=0 height=3000` require confirmation. Use the
+parameter's own name, in any case, with spaces or underscores. Lean also
+recognizes the supported Chinese field names. For one-letter names such as
+`x`, use `=` or a colon before the value. Other names also accept ` is `,
+` of `, or `为`. A space between a name and its value works for names
 of at least three characters. Supply a complete number, string, list, or
 boolean. Quote strings that contain punctuation. Numbers use the pack's unit
 unless you give one. Lengths in meters, centimeters, and millimeters convert
 exactly. A digit group such as `6,000` is valid directly after the separator.
 Negation, a longer field name, approximate or continued quantities, and
-conflicting assignments cannot establish a value.
+conflicting assignments cannot establish a value. A verified form answer
+supersedes an earlier value in the request for that parameter.
 
 For example, "a 3 m high wall on L1 from (0,0) to (6000,0)" needs a person.
 Prose is ambiguous. Unattended mode is for scripts and agents that can write

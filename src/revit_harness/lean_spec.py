@@ -55,22 +55,27 @@ _LENGTH_POWER = {"m": 0, "cm": -2, "mm": -3}
 _UNITS = r"mm|cm|m|毫米|厘米|公分|公尺|米"
 _SEPARATORS = str.maketrans({"，": "", ",": "", "．": "."})
 _QUOTED = r'''"(?:\\.|[^"\\\n])*"|(?<![a-zA-Z])'(?:\\.|[^'\\\n])*'|\u201c[^\u201d\n]*\u201d|\u2018[^\u2019\n]*\u2019'''
+_UNIT_MARK = r"""\d[ \t]*['"]"""
 _PREFIX = re.compile(r"(?:^|[^\w\s]|[的且并]|\b(?:a|an|the|with|and|at|on|in|to|of)\s+)\s*(?<![-._/'])$", re.I)
 _MODIFIER = re.compile(r"(?:\b(?:not|no|without|about|around|approx\.?|at most|at least|up to)\s+|"
                        r"(?:不要|不|非|别|大约|约|最高|最多|至少|~)\s*)$", re.I)
 _SEPARATOR = re.compile(r"\s*[=:：为]\s*|\s+(?:is|of)\s+", re.I)
-_CONTINUED = re.compile(r"\s*(?:(?:[x\u00d7~/]|to|or|and|plus|minus|less|by|至|到|或|加|减|和)\s*)?(?:[+\-\d]|[.．]\d)", re.I)
+_CONTINUED = re.compile(r"\s*(?:(?:[x\u00d7~/]|=>|[\u2192\u21d2\u2794\u2799\u279b-\u27af\u27f6\u27f9]\ufe0f?|"
+                        r"to|or|and|plus|minus|less|by|至|到|或|加|减|和)\s*)?(?:[+\-\d]|[.．]\d)", re.I)
 _LIST_TAIL = re.compile(r"\s*(?:[,;，；]|and|和|及)\s*[+\-.\d]", re.I)
-_FIELD_WORDS = {"height": "high|tall|高", "length": "long|长", "width": "wide|宽"}
+_FIELD_WORDS = {"height": "high|tall|(?<!标)高", "length": "long|长", "width": "wide|宽"}
+_ASSIGNMENT_END = re.compile(r"[=:：为][ \t]*\Z")
 
 
 def _field_pattern(name, *, broad=False):
-    english = re.escape(name).replace("_", "[ _]")
+    english = r"(?<!\w)" + re.escape(name).replace("_", "[ _]")
+    if len(name) == 1:
+        english += r"(?=[ \t]*[=:：])"
     aliases = list(auto._FIELD_NAMES.get(name, ()))
     aliases.extend({"elevation": ["标高"], "name": ["名称"]}.get(name, ()))
     chinese = [a.removeprefix(r"(?<!\w)") for a in aliases]
     if broad:
-        english = rf"(?<![^\W_]){english}(?![a-z])"
+        english += r"(?![a-z])"
         chinese.sort(key=len, reverse=True)  # Match 墙高度 before its prefix 墙高.
     return "(?:" + "|".join([english, *chinese]) + ")"
 
@@ -89,9 +94,17 @@ def _names(text, name):
                 yield line, m
 
 
-def _quantity_pattern(unit, *, unit_join=r"[ \t]*", unit_end=r"(?![a-z])"):
-    units = _UNITS + ("|" + re.escape(unit) if unit else "")
+def _quantity_pattern(unit, *, units=_UNITS, unit_join=r"[ \t]*", unit_end=r"(?![a-z])"):
+    if unit:
+        units += "|" + re.escape(unit)
     return rf"({_GROUPED})(?:{unit_join}({units}){unit_end})?"
+
+
+def _preceding_quantity(unit, units):
+    join = r"[ \t]*(?:-[ \t]*)?"
+    # A label can terminate the unit directly, as in 3mhigh.
+    quantity = _quantity_pattern(unit, units=units, unit_join=join, unit_end="")
+    return re.compile(rf"(?<![a-z0-9_.+-]){quantity}{join}\Z", re.I)
 
 
 def _number_in_unit(match, unit):
@@ -126,17 +139,26 @@ def _mentions_with_number(p, text):
     quantity = _quantity_pattern(unit, unit_join=join)
     after_name = re.compile(rf"\s*(?:(?:[=:：为]|is\b|of\b)\s*)?{quantity}", re.I)
     after_word = re.compile(rf"(?:-|\s+-\s+)?\s*{quantity}", re.I)
-    # A label can also terminate the unit directly, as in 3mhigh.
-    before = re.compile(rf"(?<![a-z0-9_.+-]){_quantity_pattern(unit, unit_join=join, unit_end='')}{join}\Z", re.I)
-    for part in re.split(_QUOTED, text):
+    before_name = _preceding_quantity(unit, _UNITS)
+    before_word = _preceding_quantity(unit, _UNITS + r"""|[A-Za-z]+\.?|['"\u2032\u2033]|英尺|英寸""")
+    # Preserve foot and inch marks. A quoted literal separates the text on either side.
+    unquoted = re.sub(rf"({_UNIT_MARK})|{_QUOTED}", lambda m: m[1] or "\0", text)
+    for part in unquoted.split("\0"):
         previous_end = 0
         for label in re.finditer(labels, part, re.I):
-            left = before.search(part, previous_end, label.start())
+            before = before_name if label["field"] else before_word
+            embedded_word = not label["field"] and label[0].isascii() and part[label.start() - 1:label.start()].isalpha()
+            left = before.search(part, previous_end, label.start()) if len(name) > 1 else None
+            if left and embedded_word and left[2].isascii() and left.start(2) > left.end(1):
+                # In "2 along", "a" is part of the word. Still accept "2 mlong" and "2ftlong".
+                left = before_name.search(part, previous_end, label.start())
+            if left and _ASSIGNMENT_END.search(part, previous_end, left.start()):
+                left = None
             previous_end = label.end()
             if left:
                 yield _number_in_unit(left, unit)
-            elif not label["field"] and label[0].isascii() and part[label.start() - 1:label.start()].isalpha():
-                continue  # "long" inside "along" is not a dimension word.
+            elif embedded_word:
+                continue
             right = (after_name if label["field"] else after_word).match(part, label.end())
             if right:
                 yield _number_in_unit(right, unit)
@@ -178,6 +200,8 @@ def _value_end(p, value, rhs, fields):
 
 
 def _stated(p, value, text, fields, answers=()):
+    if answers:
+        return p["name"] if all(same_json(v, value) for v in answers) else None
     if p["type"] in NUMERIC_TYPES and type(value) in (int, float):
         target = Decimal(str(value))
         if any(n is not None and n != target for n in _mentions_with_number(p, text)):
@@ -199,8 +223,6 @@ def _stated(p, value, text, fields, answers=()):
         if end is None:
             return None  # Every assignment of this parameter must agree.
         quote = quote or line[field.start():start + end]
-    if answers:
-        return p["name"] if all(same_json(v, value) for v in answers) else None
     return quote
 
 

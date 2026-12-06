@@ -120,21 +120,55 @@ def test_model_choice_and_manual_confirm(cli, model, revit):
     assert Ledger().recent()[0]["confirmed_by"] == "designer:cli"
 
 
-def test_readme_assignment_runs(cli, revit, model):
+@pytest.fixture
+def generic_wall_type(revit):
     original = revit.handler
-    params = {**PARAMS, "end_x": 6000, "type_name": "Generic - 200mm"}
+    name = "Generic - 200mm"
 
     def with_wall_type(request):
         if request["method"] == "get_available_family_types":
-            return FakeRevit.ok(request["id"], [{"FamilyName": "Basic", "TypeName": params["type_name"], "Category": "Walls"}])
+            return FakeRevit.ok(request["id"], [{"FamilyName": "Basic", "TypeName": name, "Category": "Walls"}])
         return original(request)
 
     revit.handler = with_wall_type
+    return name
+
+
+def test_readme_assignment_runs(cli, revit, model, generic_wall_type):
+    params = {**PARAMS, "end_x": 6000, "type_name": generic_wall_type}
     model.script("planner", tool_turn(run(params)))
     request = ('Create a wall: level_name=L1, start_x=0, start_y=0, end_x=6000, end_y=0, height=3 m, '
                'type_name="Generic - 200mm"')
     out = cli("run", "--yes", "--json", "--profile", "lean", request)
     assert out.code == 0 and data(out.events, "spec")[0]["run"] == "auto" and len(writes(revit)) == 1
+
+
+@pytest.mark.parametrize("include_height", [False, True])
+def test_multiline_wall_assignments(include_height, cli, revit, model, generic_wall_type):
+    params = {k: v for k, v in WALL.items() if k != "height"}
+    params["type_name"] = generic_wall_type
+    if include_height:
+        params["height"] = 3000
+    request = "Create a wall:\n" + "\n".join(f"{k}={v}" for k, v in params.items())
+    model.script("planner", tool_turn(run(params)))
+    out = cli("run", "--yes", "--json", "--profile", "lean", request)
+    assert out.code == 0 and data(out.events, "spec")[0]["run"] == "auto" and len(writes(revit)) == 1
+
+
+@pytest.mark.parametrize("separator", [", ", "; "])
+def test_single_line_wall_assignments(separator, cli, revit, model):
+    request = separator.join(f"{k}={v}" for k, v in WALL.items())
+    model.script("planner", tool_turn(run(WALL)))
+    out = cli("run", "--yes", "--json", "--profile", "lean", request)
+    assert out.code == 0 and data(out.events, "spec")[0]["run"] == "auto" and len(writes(revit)) == 1
+
+
+def test_space_separated_wall_assignments(cli, revit, model):
+    request = "level_name=L1, start_x=0 height=3000, start_y=0, end_x=5000, end_y=0"
+    model.script("planner", tool_turn(run(WALL)))
+    out = cli("run", "--yes", "--json", "--profile", "lean", request)
+    assert_unattended_refusal(out, "start_x", "height")
+    assert not writes(revit)
 
 
 def test_readme_prose_one_card_then_yes(cli, revit, model):
@@ -201,13 +235,14 @@ def test_grounded_form(harness, runner, model):
     assert not data(out, "questions") and "must come from a Revit read" in model.requests[-1]["messages"][-1]["content"]
 
 
-def test_verified_form_states_non_choice(harness, runner, model):
+@pytest.mark.parametrize("earlier", ["", "start_x=250, "])
+def test_verified_form_states_non_choice(earlier, harness, runner, model):
     h = harness("lean")
     s = h.session()
     question = {"id": "start_x", "text": "Which X coordinate?",
                 "options": [{"label": str(n), "value": n} for n in (0, 1)]}
     model.script("planner", tool_turn(("ask", {"questions": [question]})), tool_turn(run()))
-    form, = data(runner.run(h.collect(h.message, s, BRIEF.replace("start_x=0, ", ""))), "questions")
+    form, = data(runner.run(h.collect(h.message, s, BRIEF.replace("start_x=0, ", earlier))), "questions")
     events = runner.run(h.collect(h.message, s, "0", answers=answers_for(form, ["0"]), unattended=True))
     card, = data(events, "spec")
     x = next(b for b in card["spec"]["parameters"] if b["name"] == "start_x")
@@ -602,11 +637,20 @@ def test_punctuation_joined_name_cannot_bind(name, phrase):
 @pytest.mark.parametrize("name,phrase", [
     ("width", "wide-2 m"), ("width", "200 cm-wide"), ("width", "宽2000"), ("length", "long 2 m"),
     ("length", "2000长"), ("height", "3.00000000000000000000000000001 m tall"),
-    ("height", "3mhigh 2 m"), ("height", "2-m-high"), ("height", "high -3 m"), ("height", "2.8 m\nhigh"),
+    ("height", "3mhigh 2 m"), ("height", "2-m-high"), ("height", "high -3 m"),
+    ("length", "3000 feet long"), ("width", "3000 yds. wide"), ("length", "3000英尺长"), ("width", "3000英寸宽"),
+    ("length", "2ftlong"), ("length", "2 mlong"),
 ])
 def test_dimension_word_conflicts_with_assignment(name, phrase):
     p = {"name": name, "type": "double", "unit": "mm"}
     assert lean_spec._stated(p, 3000, f"{name}=3000, {phrase}", {name}) is None
+
+
+@pytest.mark.parametrize("phrase", ["2.8 m\nhigh", "2.8\r\nm high", "end_y=0 high", "offset: -200 mm high",
+                                    "偏移： 6,000 mm 高", "偏移为\t2.8m high"])
+def test_left_quantity_stays_with_its_assignment_or_line(phrase):
+    p = {"name": "height", "type": "double", "unit": "mm"}
+    assert list(lean_spec._mentions_with_number(p, phrase)) == []
 
 
 def assert_unattended_refusal(out, *names):
@@ -656,7 +700,7 @@ def test_wall_height_runs_unattended(phrase, cli, model, revit):
 
 @pytest.mark.parametrize("phrase,first", [("height 3 m plus 200 mm", 3000), ("height 2 m 80 cm", 2000),
                                           ("height 3000 mm to 2800 mm", 3000), ("height 3000 mm or 2800 mm", 3000),
-                                          ("height 3000 mm x 2", 3000)])
+                                          ("height 3000 mm x 2", 3000), ("height=3000 mm => 2800 mm", 3000)])
 @pytest.mark.parametrize("omit", [False, True])
 def test_continued_height_refused(phrase, first, omit, cli, model, revit):
     params = {**PARAMS, "height": first}
@@ -678,6 +722,11 @@ def test_continued_height_refused(phrase, first, omit, cli, model, revit):
     ("wall height 2800", None), ("高度2800", None), ("墙体高度2800毫米", None),
     ("the wall's height is 2800", None), ("墙的高度2800", None),
     ("2.8 m high, height=3000", 3000), ("墙高2800毫米，height=3000", 3000),
+    ("2.8 meters high", None), ("10 ft high", None), ("2.8 meters high, height=3000", 3000),
+    ("2.8 metres tall", None), ("9 feet tall", None), ("10' high", None), ("2.8m. high", None),
+    ("height=3000, 10 ft high", 3000), ('10" high', None), ("10\u2032 high", None), ("10\u2033 high", None),
+    ("2英尺高", None), ("2 英寸 高", None), ("height=3000, 3000 furlongs tall", 3000),
+    ("10' high, 20' long", None), ('10 " high, 20 " long', None),
     ("高度2800，height=3000", 3000), ("wall height 2800, height=3000", 3000),
     ("door-height=2100", 2100), ("door.height=2100", 2100),
 ])
@@ -696,6 +745,8 @@ def test_ambiguous_wall_refused(phrase, height, cli, model, revit):
     ("height=6,000 mm", 6000), ("height=3 m", None), ("height=3000", None),
     ("3 m high, height=3000", 3000), ('"2.8 m high, 高度2800", height=3000', 3000),
     ("'wall height 2800, 4 m tall'", None), ("bulkheadheight=2800, 2height=2800", None),
+    ("sill_height=950", None), ("标高6000", None), ("on level 2 with height=3000", 3000),
+    ("for the phase 2 install", None),
 ])
 def test_grouped_number_and_omitted_stated_default(phrase, height, cli, model, revit):
     params = {k: v for k, v in PARAMS.items() if k != "height"}
@@ -708,7 +759,8 @@ def test_grouped_number_and_omitted_stated_default(phrase, height, cli, model, r
 
 
 @pytest.mark.parametrize("tail", ["2", "-2", "+ 2", "x-2", "×2", "~2", "/2", "plus .5", "and 2", "minus 2", "less 2", "by 2",
-                                  "至2", "到2", "或2", "加2", "减2", "和2"])
+                                  "至2", "到2", "或2", "加2", "减2", "和2",
+                                  "\u2192 2800 mm", "\u21d2 2800 mm", "\u27f6 2800 mm", "\u27a1\ufe0f 2800 mm"])
 def test_quantity_continuation_tokens(tail):
     p = {"name": "height", "type": "double", "unit": "mm"}
     assert lean_spec._stated(p, 3000, "height 3000 mm " + tail, {"height"}) is None
@@ -748,6 +800,38 @@ def test_unlabelled_dimensions_refused(tool, request_text, params, refused, cli,
     model.script("planner", tool_turn(run(params, tool)))
     out = cli("run", "--profile", "lean", "--yes", "--json", request_text)
     assert_unattended_refusal(out, *refused)
+
+
+@pytest.mark.parametrize("description,floor_type", [("a 6000 x 4000 floor", "Slab"),
+                                                    ("a floor", "600 x 600mm Grid")])
+def test_explicit_floor_origin(description, floor_type, cli, model, revit):
+    original = revit.handler
+
+    def with_floor_type(request):
+        code = request.get("params", {}).get("code", "")
+        if "return types;" in code and "FloorType" in code:
+            return FakeRevit.code_result(request["id"], [{"Id": 3, "Name": floor_type}])
+        return original(request)
+
+    revit.handler = with_floor_type
+    params = {"level_name": "L1", "type_name": floor_type, "width": 6000, "length": 4000, "x": 0, "y": 0}
+    request = description + ", " + ", ".join(f"{k}={v}" for k, v in params.items())
+    model.script("planner", tool_turn(run(params, "create_floor")))
+    out = cli("run", "--profile", "lean", "--yes", "--json", request)
+    assert out.code == 0 and data(out.events, "spec")[0]["run"] == "auto"
+    assert len([r for r in revit.requests if "Floor.Create(document" in r.get("params", {}).get("code", "")]) == 1
+
+
+@pytest.mark.parametrize("name", ["x", "y", "z"])
+def test_one_letter_parameter_requires_explicit_separator(name):
+    p = {"name": name, "type": "double", "unit": "mm"}
+    for phrase in (f"6000 {name} 4000", f"{name} is 5", f"{name} of 5", f"{name}为5"):
+        assert list(lean_spec._mentions_with_number(p, phrase)) == []
+        assert lean_spec._stated(p, 5, phrase, {name}) is None
+    for separator in ("=", ":", "："):
+        phrase = f"6000 {name}{separator}5"
+        assert list(lean_spec._mentions_with_number(p, phrase)) == [5]
+        assert lean_spec._stated(p, 5, f"{name}{separator}5", {name})
 
 
 @pytest.mark.parametrize("phrase", ["14.4 m", "14,400 mm", "14,400"])
