@@ -1,9 +1,10 @@
-"""Validate models.yml and resolve each role to an OpenAI-compatible target."""
+"""Validate models.yml and resolve the planner to an OpenAI-compatible target."""
 from __future__ import annotations
 
 import ipaddress
 import os
 import re
+import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import partial
@@ -18,11 +19,13 @@ from revit_harness.llm import (
     APIS, MAX_TOKENS_PARAMS, REASONING_EFFORTS, RESPONSES_API, LLMSettings, ModelTarget, has_credential,
     is_loopback_host,
 )
-from revit_harness.names import ALL_ROLES, CHAT_ROLES, INHERITS, PLANNER
+
+
+PLANNER = "planner"
+_UNUSED_ROLES = {"supervisor", "analyst", "reviewer", "looker", "scout", "optimizer"}
 
 ENV_ENTRY = "environment"
 _HOST_LABEL = re.compile(r"[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?")
-ROLES = CHAT_ROLES
 REQUIRED_FIELDS = ("base_url", "model", "api_key_env")
 OPTIONAL_FIELDS = ("max_tokens", "temperature", "api", "max_tokens_param", "reasoning_effort", "timeout_s", "vision")
 ENTRY_FIELDS = ", ".join(REQUIRED_FIELDS + OPTIONAL_FIELDS)
@@ -49,7 +52,6 @@ class ModelEntry:
     max_tokens_param: str | None = None
     reasoning_effort: str | None = None
     timeout_s: int | None = None
-    vision: bool = False
 
     def api_key(self) -> str:
         """Read the key at call time so rotations take effect immediately."""
@@ -63,17 +65,7 @@ class ModelsFile:
     roles: Mapping[str, str]               # every role in ROLES -> the name of its entry
 
     def entry(self, role: str) -> ModelEntry:
-        if role not in self.roles:
-            role = INHERITS[role]
         return self.entries[self.roles[role]]
-
-    def model_names(self) -> dict[str, str]:
-        names = {}
-        for role in ROLES:
-            entry = self.entry(role)
-            names[role] = "" if has_credential(entry.model, entry.api_key()) else entry.model
-        return names
-
 
 def _looks_secret(name) -> bool:
     return isinstance(name, str) and any(word in name.lower() for word in _SECRET_WORDS)
@@ -207,14 +199,14 @@ def _entry(name: str, position: int, raw, problems: list[str], allow_http: bool)
     effort = (_one_of(f"{prefix}.reasoning_effort", raw["reasoning_effort"], REASONING_EFFORTS, problems)
               if "reasoning_effort" in raw else None)
     timeout_s = _timeout_s(f"{prefix}.timeout_s", raw["timeout_s"], problems) if "timeout_s" in raw else None
-    vision = raw.get("vision", False)
-    if type(vision) is not bool:
+    # Accept the optional flag in existing model files.
+    if type(raw.get("vision", False)) is not bool:
         problems.append(f"{prefix}.vision: must be a boolean")
     if len(problems) > before:
         return None
     return ModelEntry(name=name, base_url=base_url, model=model, api_key_env=key_env,
                       max_tokens=max_tokens, temperature=temperature, label=label,
-                      api=api, max_tokens_param=tokens_param, reasoning_effort=effort, timeout_s=timeout_s, vision=vision)
+                      api=api, max_tokens_param=tokens_param, reasoning_effort=effort, timeout_s=timeout_s)
 
 
 def parse_models(data, path: Path, *, allow_http: bool = False) -> ModelsFile:
@@ -247,22 +239,25 @@ def parse_models(data, path: Path, *, allow_http: bool = False) -> ModelsFile:
         if "roles" not in data:
             problems.append("roles: missing (roles.planner is required)")
         elif not isinstance(named, dict):
-            problems.append(f"roles: must be a mapping of roles ({', '.join(ALL_ROLES)}) to entry names")
+            problems.append("roles: must be a mapping of roles (planner) to entry names")
         else:
+            unused = _UNUSED_ROLES.intersection(named)
+            if unused:
+                print("Unused model roles: " + ", ".join(sorted(unused)), file=sys.stderr)
             for role, target in named.items():
-                if role not in ALL_ROLES:
-                    problems.append(f"roles: {shown_field(role)} is not a role ({', '.join(ALL_ROLES)})")
+                if role in unused:
+                    continue
+                if role != PLANNER:
+                    problems.append(f"roles: {shown_field(role)} is not a role (planner)")
                 elif not isinstance(target, str) or not isinstance(models, dict) or target not in models:
                     problems.append(f"roles.{role}: must name an entry under models")
                 else:
                     roles[role] = target
             if PLANNER not in named:
-                problems.append("roles.planner: missing (required; a role left out uses the planner's entry)")
+                problems.append("roles.planner: missing (required)")
     if problems:
         shown = problems[:20] + ([f"... and {len(problems) - 20} more"] if len(problems) > 20 else [])
         raise ConfigError(f"models file {path}: " + "; ".join(shown))
-    for role in ROLES:
-        roles.setdefault(role, roles[PLANNER])
     return ModelsFile(path=path, entries=entries, roles=roles)
 
 
@@ -289,18 +284,18 @@ def _target(entry: ModelEntry, models: ModelsFile | None) -> ModelTarget:
     return ModelTarget(llm=LLMSettings(entry.base_url, entry.model, key), entry=entry.name,
                        max_tokens=entry.max_tokens, temperature=entry.temperature, api=entry.api,
                        max_tokens_param=entry.max_tokens_param, reasoning_effort=entry.reasoning_effort,
-                       timeout_s=entry.timeout_s, entry_max_tokens=entry.max_tokens is not None, vision=entry.vision)
+                       timeout_s=entry.timeout_s)
 
 
 def resolve(role: str, models: ModelsFile | None = None, *, allow_http: bool = False) -> ModelTarget:
     """Read the role's current key. An absent models file uses the shared environment entry."""
-    if role not in ALL_ROLES:
+    if role != PLANNER:
         raise ValueError(f"unknown role {role!r}")
     return _target(models.entry(role) if models else _environment_entry(allow_http), models)
 
 
 def resolve_entry(name: str, models: ModelsFile | None = None, *, allow_http: bool = False) -> ModelTarget | None:
-    """Look up a named target, including unused escalation entries."""
+    """Look up a named target, for a lean profile."""
     if models is None:
         return _target(_environment_entry(allow_http), None) if name == ENV_ENTRY else None
     entry = models.entries.get(name)

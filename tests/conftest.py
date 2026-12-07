@@ -1,14 +1,14 @@
 import asyncio
-from contextvars import copy_context
 
 import pytest
 from revit_bridge.revit import RevitClient, RevitSettings
 
-from revit_harness import llm, ports, tools
+from revit_harness import llm
 from revit_harness.local import LocalRevit
 from revit_harness.session import Session
 from tests.fake_revit import FakeRevit, model_handler
-from revit_harness.handoffs import FROM_HOST
+import httpx
+from tests.fake_model import FakeModel
 
 
 @pytest.fixture(autouse=True)
@@ -17,12 +17,6 @@ def _fresh_usage_option_memory():
     llm.reset_usage_option_memory()
     yield
     llm.reset_usage_option_memory()
-
-
-@pytest.fixture(params=[" ", "\t", "\n", "\r", "\u00a0", "\u200b", "\u2060"],
-                ids=["space", "tab", "lf", "cr", "nbsp", "zero-width-space", "word-joiner"])
-def marked_host_text(request):
-    return FROM_HOST.replace("; ", ";" + request.param)
 
 
 @pytest.fixture
@@ -58,9 +52,16 @@ def session():
     return Session("test-session")
 
 
+
+
 @pytest.fixture
-def call(local, session, runner):
-    def invoke(name, args):
-        with ports.use(ports.Ports(revit=local)):
-            return runner.run(tools.call_tool(name, args, session), context=copy_context())
-    return invoke
+def model(monkeypatch):
+    fake = FakeModel([])
+    real_client = httpx.AsyncClient
+
+    def patched(*args, **kwargs):
+        kwargs["transport"] = fake.transport
+        return real_client(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", patched)
+    return fake

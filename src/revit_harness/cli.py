@@ -9,9 +9,8 @@ from pathlib import Path
 
 from revit_harness import __version__
 from revit_harness.config_file import ConfigError, entry_label
-from revit_harness.models import ModelsFile, load_models, resolve
-from revit_harness.names import ALL_ROLES
-from revit_harness.profiles import BASE_ROLES, BUILTINS, Harness, load_harness
+from revit_harness.models import ENV_ENTRY, ModelsFile, load_models, resolve, resolve_entry
+from revit_harness.profiles import BUILTINS, Harness, load_harness
 
 
 class _UsageError(Exception):
@@ -29,20 +28,18 @@ class _DriverParser(argparse.ArgumentParser):
         raise _UsageError(f"Invalid command arguments. See {self.prog} --help.")
 
 
-def _profiles(harness: Harness, models: ModelsFile | None) -> list[dict]:
+def _profiles(harness: Harness, models: ModelsFile | None, *, validate_models=True) -> list[dict]:
     profiles = []
+    available = models.entries if models else {ENV_ENTRY}
     for profile in (BUILTINS | harness.profiles).values():
-        escalate = {}
-        for position, (role, name) in enumerate(profile.escalate.items(), 1):
-            if models is None:
-                escalate[role] = entry_label(name, position)
-            elif name in models.entries:
-                escalate[role] = models.entries[name].label
-            else:
-                raise ConfigError(f"profiles.{profile.name}.escalate.{role}: "
-                                  f"entry {entry_label(name, position)} is not defined in {models.path}")
-        profiles.append({**asdict(profile), "roles": [*BASE_ROLES[profile.base], *profile.roles],
-                         "escalate": escalate})
+        if validate_models and profile.model and profile.model not in available:
+            label = entry_label(profile.model, 1)
+            source = models.path if models else "the environment"
+            raise ConfigError(f"profiles.{profile.name}.model: entry {label} is not defined in {source}")
+        row = asdict(profile)
+        if profile.model:
+            row["model"] = models.entries[profile.model].label if models else entry_label(profile.model, 1)
+        profiles.append({**row, "roles": ["planner"]})
     return profiles
 
 
@@ -53,23 +50,21 @@ def _text(report: dict) -> str:
     ]
     lines.append("Profiles")
     for profile in report["profiles"]:
-        roles = ", ".join(profile["roles"]) or "none (single loop)"
-        escalate = ", ".join(f"{r}={e}" for r, e in profile["escalate"].items()) or "none"
         budget = ", ".join(f"{k}={v}" for k, v in profile["budget"].items() if v is not None) or "none"
-        lines.append(f"  {profile['name']}  base={profile['base']}  roles={roles}  "
-                     f"escalate={escalate}  budget={budget}")
+        model = profile["model"] or "planner"
+        lines.append(f"  {profile['name']}  base={profile['base']}  planner={model}  budget={budget}")
     if report["default"]:
         lines.append(f"Default profile: {report['default']}")
     return "\n".join(lines)
 
 
-def routing(models, allow_http, roles=ALL_ROLES):
-    rows = {}
-    for role in roles:
-        target = resolve(role, models, allow_http=allow_http)
-        rows[role] = {"entry": models.entry(role).label if models else target.entry, "model": target.model,
-                      "key": "set" if target.api_key else "missing"}
-    return rows
+def routing(models, allow_http, model=None):
+    target = (resolve_entry(model, models, allow_http=allow_http) if model
+              else resolve("planner", models, allow_http=allow_http))
+    if target is None:
+        raise ConfigError("The profile's model entry is not configured.")
+    entry = models.entries[target.entry].label if models else target.entry
+    return {"planner": {"entry": entry, "model": target.model, "key": "set" if target.api_key else "missing"}}
 
 
 def _driving_options(commands):
@@ -77,10 +72,10 @@ def _driving_options(commands):
     run.add_argument("message", help="designer message, or - to read stdin")
     confirm = run.add_mutually_exclusive_group()
     confirm.add_argument("--confirm", choices=("never", "ask", "yes"), default="never",
-                         help="show the card (default), ask on a terminal, or apply unattended checks")
+                         help="show the card (default), ask on a terminal, or report an unattended refusal")
     confirm.add_argument("--yes", dest="confirm", action="store_const", const="yes", help="alias for --confirm yes")
     chat = commands.add_parser("chat", help="drive an in-memory session from a terminal or JSON lines")
-    chat.add_argument("--confirm", choices=("yes", "auto"), help="apply unattended checks after each proposal")
+    chat.add_argument("--confirm", choices=("yes", "auto"), help="report lean_needs_person for model proposals")
     call = commands.add_parser("call", help="call an installed pack with exact parameters, without a model")
     call.add_argument("tool")
     call.add_argument("--param", action="append", default=[], metavar="NAME=VALUE")
@@ -108,7 +103,7 @@ def _driving_options(commands):
         cmd.add_argument("--debug", action="store_true", help="include a redacted traceback on exceptions")
     for cmd in (run, chat, mcp):
         _common_options(cmd)
-        cmd.add_argument("--profile", metavar="NAME", help="profile (default: configured default or roles)")
+        cmd.add_argument("--profile", metavar="NAME", help="profile (default: configured default or lean)")
         cmd.add_argument("--label", metavar="TEXT", help="run label for call traces")
 
 
@@ -142,6 +137,8 @@ class BuildOptions:
     def from_cli(cls, args):
         values = {f.name: getattr(args, f.name, f.default) for f in fields(cls)}
         command = values["command"]
+        if command == "bench" and getattr(args, "profiles", None):
+            values["profile"] = args.profiles[0]
         if command in ("run", "chat"):
             values["entry"] = "terminal"
         elif command == "mcp":
@@ -154,7 +151,6 @@ class BuildOptions:
 def build(options: BuildOptions, *, output=None, redactor=None):
     """Build the driving ports without opening a connection. The CLI observes setup diagnostics."""
     from revit_bridge.revit import RevitClient, RevitSettings
-    from revit_harness.auto import Policy
     from revit_harness.engine import Harness as Driver
     from revit_harness.local import LocalRevit
     from revit_harness.ports import Entry, Ports, TurnOptions
@@ -175,10 +171,10 @@ def build(options: BuildOptions, *, output=None, redactor=None):
         registry = load_harness(options.harness or Path("harness.yml"), explicit=options.harness is not None)
         _profiles(registry, models)
         try:
-            profile = registry.profile(options.profile or registry.default or "roles")
+            profile = registry.profile(options.profile or registry.default or "lean")
         except KeyError:
             raise ConfigError("Unknown harness profile.") from None
-        rows = routing(models, allow_http, profile.model_roles)
+        rows = routing(models, allow_http, profile.model)
     if output is not None:
         output.state("config", profile=profile.name, roles=rows)
     if rows and rows["planner"]["key"] == "missing" and command not in ("mcp", "app-server"):
@@ -192,11 +188,10 @@ def build(options: BuildOptions, *, output=None, redactor=None):
         output.diagnostic("Request traces contain the conversation, including model requests and replies.")
     trace = CallTrace(options.trace, options.trace_requests, redactor)
     model_port = ObservedModels(models, allow_http=allow_http, trace=trace)
-    ports = Ports(revit, model_port, trace, allow_direct_ui=command not in ("mcp", "bench", "app-server"))
-    entries = {"terminal": Entry.terminal, "mcp": Entry.mcp, "web": Entry.web, "neutral": Entry.neutral}
+    ports = Ports(revit, model_port, trace)
+    entries = {"terminal": Entry.terminal, "mcp": Entry.mcp, "neutral": Entry.neutral}
     unattended = getattr(options, "unattended", False)
-    turn = TurnOptions(entry=entries[getattr(options, "entry", "neutral")](), unattended=unattended,
-                       auto_policy=Policy.from_env(store=revit.store) if unattended else None)
+    turn = TurnOptions(entry=entries[getattr(options, "entry", "neutral")](), unattended=unattended)
     harness = Driver(ports, harness=registry, profile=profile, language=options.lang, options=turn)
     return harness, redactor, trace
 
@@ -303,9 +298,10 @@ def main(argv: list[str] | None = None, *, reader=None) -> int:
             allow_http = args.allow_http or os.environ.get("LLM_ALLOW_HTTP") == "1"
             models = load_models(args.models or Path("models.yml"), explicit=args.models is not None,
                                  allow_http=allow_http)
-            report["roles"] = routing(models, allow_http)
-        report["profiles"] = _profiles(harness, models)
-        report["default"] = harness.default
+        report["profiles"] = _profiles(harness, models, validate_models=args.command == "check")
+        if args.command == "check":
+            report["roles"] = routing(models, allow_http, harness.profile(harness.default or "lean").model)
+        report["default"] = harness.default or "lean"
     except ConfigError as exc:
         if args.json:
             print(json.dumps({"error": str(exc)}))

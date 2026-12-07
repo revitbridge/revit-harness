@@ -9,14 +9,14 @@ import pytest
 import yaml
 
 from revit_harness import llm as llm_module
-from revit_harness.catalogue import TOOL_DEFINITIONS
+from revit_harness.lean import functions
 from revit_harness.config_file import ConfigError
 from revit_harness.llm import (
     CallStats, LLMSettings, ProviderMemory, ToolCall, Usage, parse_responses_usage, responses_input,
     stream_completion, with_call_extras,
 )
 from revit_harness.models import load_models, parse_models
-from tests.fake_model import RoleScriptedModel
+from tests.fake_model import FakeModel
 
 
 class Provider:
@@ -25,7 +25,7 @@ class Provider:
     Authorization and the read timeout of the client that sent it."""
 
     def __init__(self):
-        self.chat = RoleScriptedModel()
+        self.chat = FakeModel([])
         self.replies: list = []
         self.sent: list[dict] = []
         self.timeouts: list[float | None] = []
@@ -181,7 +181,6 @@ def test_the_example_file_and_its_commented_examples_are_valid(tmp_path):
     assert by_entry["relay"].model == "YOUR_RELAY_MODEL_ID"
     openai = next(m for m in read if "api.openai.com" in m.entry("planner").base_url)
     assert openai.entry("planner").api == "responses" and openai.entry("planner").reasoning_effort == "low"
-    assert openai.entry("supervisor").api is None
     gemini = next(m for m in read if "generativelanguage" in m.entry("planner").base_url)
     assert gemini.entry("planner").timeout_s == 600 and gemini.entry("planner").max_tokens == 16384
 
@@ -189,7 +188,7 @@ def test_the_example_file_and_its_commented_examples_are_valid(tmp_path):
 def test_a_cut_reply_with_text_or_a_call_is_still_a_reply(monkeypatch):
     """finish_reason length after some text, or with a tool call: as before, not an error."""
     provider = Provider()
-    provider.chat.script("single", {"content": "Half a sen", "finish": "length"},
+    provider.chat.script("planner", {"content": "Half a sen", "finish": "length"},
                          {"content": "", "finish": "length", "tool_calls": [{"name": "list_tools", "arguments": {}}]})
     real_client = httpx.AsyncClient
     monkeypatch.setattr(llm_module.httpx, "AsyncClient",
@@ -227,7 +226,7 @@ def test_empty_reply_at_limit_and_request_title(provider, api, param, override):
     llm = LLMSettings("https://model.example/v1", "model-id", "test-key-only")
     kwargs = {"title": "example-client"} if override else {}
     if api == "chat":
-        provider.chat.script("single", {"content": "", "finish": "length"})
+        provider.chat.script("planner", {"content": "", "finish": "length"})
         kwargs["max_tokens_param"] = param
     else:
         provider.replies.append({"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}})
@@ -275,7 +274,7 @@ def test_responses_round_trip_with_reasoning_and_tools(provider):
     stats = CallStats()
 
     async def complete():
-        return [item async for item in stream_completion(llm, messages, api="responses", tools=TOOL_DEFINITIONS,
+        return [item async for item in stream_completion(llm, messages, api="responses", tools=functions(False),
                                                          reasoning_effort="low", max_tokens=2048,
                                                          memory=memory, stats=stats)]
 
@@ -287,7 +286,7 @@ def test_responses_round_trip_with_reasoning_and_tools(provider):
     first, second = provider.responses_bodies()
     assert first["store"] is False and first["max_output_tokens"] == 2048 and "temperature" not in first
     assert first["reasoning"] == {"effort": "low"} and first["include"] == ["reasoning.encrypted_content"]
-    assert first["tools"] == [{"type": "function", **t["function"], "strict": False} for t in TOOL_DEFINITIONS]
+    assert first["tools"] == [{"type": "function", **t["function"], "strict": False} for t in functions(False)]
     assert second["input"][:2] == first["input"]
     assert second["input"][2:4] == [REASONING, levels]
     assert second["input"][4] == {"type": "function_call_output", "call_id": "call_abc",

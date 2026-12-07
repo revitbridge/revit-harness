@@ -2,26 +2,13 @@
 from __future__ import annotations
 
 import json
-from typing import Annotated, Literal
+from typing import Annotated
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationInfo, field_validator, model_validator
-
-from revit_harness.entry import Entry
-
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
 Label = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
 Identifier = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
-
-
-class SelectionOptions(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    mode: Literal["single", "multiple", "box"]
-    category: str | None = Field(default=None, max_length=100, pattern=r"^OST_[A-Za-z0-9_]+$")
-
-
-class SelectionQuestion(SelectionOptions):
-    prompt: Label
 
 
 class Option(BaseModel):
@@ -31,10 +18,9 @@ class Option(BaseModel):
 
     @field_validator("value")
     @classmethod
-    def safe_integer(cls, value, info: ValidationInfo):
+    def safe_integer(cls, value):
         if type(value) in (int, float) and abs(value) > 2**53 - 1:
-            entry = info.context if isinstance(info.context, Entry) else Entry.neutral()
-            raise ValueError(entry.integer_range_error)
+            raise ValueError("integer option values must be in the safe integer range (-(2^53-1) to 2^53-1)")
         return value
 
     @property

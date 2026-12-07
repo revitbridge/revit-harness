@@ -4,6 +4,13 @@ This project follows the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/
 
 ## [Unreleased]
 
+### Removed
+
+- **Breaking**. Removed the multi-role loops and specialist model routes, host
+  parity recordings, web preset, mentions, selection-origin tracking, sketches,
+  saved workflows, multi-step plans, view captures, unattended model-card evidence
+  checks, and web bench comparisons. The built-in loop and default are now `lean`.
+
 ### Added
 
 - Transport-free thread and approval service shared by the terminal, MCP and

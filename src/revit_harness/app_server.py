@@ -33,7 +33,7 @@ class Initialize(Params):
 class StartThread(Params):
     profile: str | None = None
     language: Literal["en", "zh"] | None = None
-    entry: Literal["terminal", "web", "mcp", "neutral"] | None = None
+    entry: Literal["terminal", "mcp", "neutral"] | None = None
 
 
 class Thread(Params):
@@ -51,7 +51,6 @@ class Answer(Thread):
 
 class Respond(Thread):
     decision: Literal["approve", "decline"]
-    step_id: str | None = Field(None, alias="stepId")
 
 
 class Call(Params):
@@ -138,7 +137,7 @@ class AppServer:
             return await self.service.turn_interrupt(**params)
         if method == "shutdown":
             if self.running:
-                self.service.cancel_all_turns(shutdown=True)
+                self.service.cancel_all_turns()
                 # Join the request handlers so their receipts and replies precede the shutdown reply.
                 await asyncio.gather(*self.running)
             return {}

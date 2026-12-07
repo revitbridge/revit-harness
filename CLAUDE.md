@@ -12,44 +12,19 @@ uv run revit-harness check --models models.example.yml --harness harness.example
 
 ## Layout
 
-- `engine.py` owns the Python driver, turn preparation and confirmation.
-  `turn.py` runs the model and tool loops. `roles.py` exposes the role hand-offs.
-  `events.py` defines structured events and their SSE and JSON-line serialization.
-
-- `cli.py` parses arguments and builds one harness on one event loop.
-  `console.py` drives terminal and JSON-line sessions. `auto.py` checks an
-  unattended proposal against the web host's evidence rules before confirming.
-  `trace.py` records per-call usage and opt-in request bodies. Request tracing
-  observes the final transport payload without access to HTTP headers.
-- `service.py` owns threads, streaming, form replies, proposal evidence and
-  confirmation policy. Its producer binds the ports and releases them on
-  completion, cancellation or stream closure. `driver.py` composes replies
-  and summarizes engine events. The console, MCP host and bench drive this
-  service. `app_server.py` maps its operations to JSON-RPC over stdio.
-- `bench/commands.py` runs task sets using `cli.BuildOptions` and one engine.
-  `bench/runner.py` feeds designer answers and fixture receipts into fresh
-  sessions and cross-checks labeled call traces. `bench/metrics.py` scores
-  proposals, direct reads and replies by the same rules for every profile and
-  counts correct proposals that need confirmation. `bench/report.py` renders and compares results.
-  `bench/tasks.py` validates the packaged task YAML and custom task files.
-  `Harness.report` reviews a receipt without issuing a token or running a pack.
-
-- Model-facing handlers live in `tools.py` and `direct_reads.py`. The lean loop
-  dispatches functions in `lean.py`, builds context and reads in `lean_context.py`,
-  and binds pack calls to specs in `lean_spec.py`. Bind their
-  dependencies with `ports.use(Ports(...))`. `local.py` supplies the TCP
-  adapter and `packs.py` adapts package lookups and result shapes.
-- `session.py` owns conversation state. `selection.py` tracks selection
-  provenance for a Revit device. Handler tests use the TCP fake in `tests/fake_revit.py`.
+- `engine.py` owns session locking, pending cards, confirmation tokens and execution. `lean.py` runs the planner, meters model calls and reports execution receipts. `lean_context.py` builds the pack index and reads live project facts. `lean_spec.py` binds typed parameters and Revit choices for model cards and structured calls.
+- `models.py` resolves the planner and named model entries. `profiles.py` loads lean variants and budgets. `llm.py` implements the model transport. `trace.py` records usage and optional redacted request bodies.
+- `ports.py` binds dependencies to the consuming task. `local.py` implements the Revit port, `packs.py` adapts bridge pack data and `direct_reads.py` executes built-in read-only packs. Tests use a private TCP fake in `tests/fake_revit.py`.
+- `session.py` holds bounded conversation state. `questions.py` verifies form answers. `entry.py` supplies client approval hints. `events.py` serializes events and `driver.py` composes form replies and turn outcomes.
+- `service.py` owns threads, streaming, approval decisions and cancellation. `auto.py` holds structured-call exclusions and the execution budget. `app_server.py` exposes the protocol as JSON-RPC over stdio.
+- The terminal (`cli.py`, `console.py`), MCP (`mcp_server.py`) and `bench/` are service clients. The bench measures tasks in fresh sessions and compares saved results.
 
 ## Hard constraints
 
 - In the lean loop, no code decides from request text that an unattended write is authorised.
   Only a structured call supplies the tool and values for unattended execution.
 
-- Keep web-page wording out of engine strings. The entry supplies approval
-  instructions, button labels, workbench links and other adapter-specific text.
-  Use the web entry for the host parity recordings.
+- Client approval wording belongs in the entry. Visual clients attach through the protocol.
 
 - The engine reaches models, Revit, time and the call log only through the
   bound ports. Bind in the consuming task with `Harness.bound()` or
@@ -60,9 +35,10 @@ uv run revit-harness check --models models.example.yml --harness harness.example
   write. Request and answer may read Revit and prepare a card. A lean model card
   requires a human prompt. Structured calls honour the unattended exclusions before contacting Revit
   and share the MCP server's process-wide unattended execution budget.
-  Keep the card pending if a prompt fails. For other model profiles, auto
-  must use `auto.decide` on the proposing turn. Client mode requires the
-  owner's per-call permission prompt. Never accept a caller-provided confirmer.
+  Keep the card pending if a prompt fails. Client mode requires the owner's
+  per-call permission prompt for structured calls. Never accept a caller-provided confirmer.
+- Once a write starts, let it finish. Retry cancellation of interruptible work
+  until the producer exits, including when a stream closes.
 - App-server approval mode comes only from the owner's command line and defaults
   to `none`. There is no unattended mode. In `person` mode the server trusts the
   client program to approve a card only after a person acts on it. A write sent

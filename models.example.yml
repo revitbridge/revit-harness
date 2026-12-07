@@ -1,4 +1,4 @@
-# Copy to ./models.yml or pass --models FILE. Without a file, every role uses
+# Copy to ./models.yml or pass --models FILE. Without a file, the planner uses
 # LLM_BASE_URL, LLM_MODEL and LLM_API_KEY from the environment.
 # api_key_env names an environment variable. Its value is read on each call.
 # Use HTTPS for base_url and LLM_BASE_URL unless the host is loopback or you
@@ -12,47 +12,36 @@
 #   max_tokens_param   max_tokens (default) or max_completion_tokens, chat only
 #   reasoning_effort   low, medium, high or xhigh
 #   timeout_s          read timeout in seconds, 10 to 900 (default 300)
-#   vision             whether the model can take images (default false)
 #
-# Map at least planner. The analyst and supervisor default to the planner entry.
-# Reviewer, looker and optimizer inherit planner. Scout inherits analyst.
+# Map the planner to its default entry. Profiles can select another entry.
 
 models:
   main:
     base_url: https://api.example.com/v1
     model: some-model
     api_key_env: LLM_API_KEY
-  small:
-    base_url: https://api.example.com/v1
-    model: some-small-model
-    api_key_env: LLM_API_KEY
-    max_tokens: 1024
   strong:
     base_url: https://api.example.com/v1
     model: some-strong-model
     api_key_env: LLM_API_KEY
 
 roles:
-  analyst: small
   planner: main
-  supervisor: small
 
-# One model for everything:
+# One planner model:
 #
 # models:
-#   main: { base_url: https://api.example.com/v1, model: some-model, api_key_env: LLM_API_KEY }
+#   basic: { base_url: https://one.example/v1, model: basic-model, api_key_env: ONE_API_KEY }
 # roles:
-#   planner: main
+#   planner: basic
 #
-# Two providers, each key in its own variable:
+# Two providers. Set model: alternate in a lean profile to measure the other model.
 #
 # models:
-#   strong: { base_url: https://api.example.com/v1, model: some-model, api_key_env: EXAMPLE_API_KEY }
-#   cheap:  { base_url: https://api.example.net/v1, model: some-small-model, api_key_env: OTHER_API_KEY }
+#   primary: { base_url: https://one.example/v1, model: main-model, api_key_env: ONE_API_KEY }
+#   alternate: { base_url: https://two.example/v1, model: alternate-model, api_key_env: TWO_API_KEY }
 # roles:
-#   analyst: cheap
-#   planner: strong
-#   supervisor: cheap
+#   planner: primary
 #
 # OpenAI on the Responses API for the planner (the model's name as OpenAI lists it):
 #
@@ -64,11 +53,8 @@ roles:
 #     api: responses
 #     reasoning_effort: low
 #     max_tokens: 16384
-#   other: { base_url: https://api.example.com/v1, model: some-model, api_key_env: EXAMPLE_API_KEY }
 # roles:
 #   planner: openai
-#   analyst: other
-#   supervisor: other
 #
 # (An OpenAI model on the chat api that refuses max_tokens: max_tokens_param: max_completion_tokens.
 # The chat api sends temperature 0.3 unless the entry sets its own; if the provider rejects the
@@ -90,16 +76,15 @@ roles:
 
 #
 # xAI Grok. Copy this YAML block into models.yml, remove the comment markers
-# and take the id from your xAI console. All roles inherit planner.
+# and take the id from your xAI console.
 #
 # models:
 #   grok: { base_url: https://api.x.ai/v1, model: YOUR_GROK_MODEL_ID, api_key_env: XAI_API_KEY }
 # roles:
 #   planner: grok
 #
-# OpenRouter as an OpenAI-compatible relay. To split roles, copy the relay
-# entry alongside grok above and add "analyst: relay" under roles.
-#
+# OpenRouter as an OpenAI-compatible relay.
+
 # models:
 #   relay: { base_url: https://openrouter.ai/api/v1, model: YOUR_RELAY_MODEL_ID, api_key_env: RELAY_API_KEY }
 # roles:

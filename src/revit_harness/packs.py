@@ -2,7 +2,6 @@
 import re
 from pathlib import Path
 
-from pydantic import ValidationError
 from revit_bridge.capabilities import ToolStore
 from revit_bridge.execution import ExecutionResult
 from revit_bridge.snapshot.project import ProjectSnapshot, take_snapshot
@@ -64,15 +63,6 @@ def pack_origin(store: ToolStore, name: str) -> tuple[str, Path | None]:
     return "user", path
 
 
-def parse_snapshot(data: dict | None) -> ProjectSnapshot | None:
-    if data is None:
-        return None
-    try:
-        return ProjectSnapshot.model_validate(data)
-    except ValidationError as exc:
-        raise ApiError(422, "invalid_snapshot", str(exc)) from None
-
-
 def pack_for(spec: TaskSpec, store: ToolStore):
     """The pack a ``run_tool`` spec names (422 ``invalid_tool_name`` before the store is asked)."""
     if spec.action.kind == "run_tool" and spec.action.tool:
@@ -100,37 +90,26 @@ def _execution_payload(result: ExecutionResult) -> dict:
     return payload
 
 
-def tool_listing(tool, store: ToolStore, *, directory: bool = False, catalog: bool = False) -> dict:
-    """One item of ``GET /tools`` and of the model's ``list_tools``: the MCP ``list_tools``
-    shape plus ``builtin`` and ``origin`` (``"builtin"``: the wheel's read-only pack;
-    ``"user"``: a file in the user capabilities directory). ``directory`` adds the
-    absolute directory the pack was read from (a local host's page only)."""
-    origin, path = pack_origin(store, tool.name)
+def tool_listing(tool, store: ToolStore, *, catalog: bool = False) -> dict:
+    """Pack metadata for the lean tool index."""
+    origin, _ = pack_origin(store, tool.name)
     item = {
         "name": tool.name,
         "description": tool.description,
-        "version": tool.version,
         "parameters": [
             {k: p[k] for k in ("name", "type", "source", "required", "unit", "choices_from", "default") if k in p}
             for p in tool.parameters
         ],
-        "preconditions": tool.preconditions,
-        "validator": (tool.validator or {}).get("kind"),
-        "used": tool.execution_count,
-        "builtin": origin == "builtin",
         "origin": origin,
         "read_only": tool.read_only,
     }
     if catalog:
-        item.update(display_name=tool.display_name, applies_when=tool.applies_when,
-                    not_for=tool.not_for, revit_versions=tool.revit_versions)
+        item.update(display_name=tool.display_name, applies_when=tool.applies_when)
     if tool.ui_only:
         item["ui_only"] = True
-    if directory:
-        item["directory"] = str(path.parent if path is not None else store.user_dir)
     return item
 
 
-def list_packs(store: ToolStore, *, directory: bool = False, catalog: bool = False) -> list[dict]:
+def list_packs(store: ToolStore, *, catalog: bool = False) -> list[dict]:
     """Every pack, read from disk now (no cache: a pack another process just wrote is in it)."""
-    return [tool_listing(t, store, directory=directory, catalog=catalog) for t in store.list_tools()]
+    return [tool_listing(t, store, catalog=catalog) for t in store.list_tools()]

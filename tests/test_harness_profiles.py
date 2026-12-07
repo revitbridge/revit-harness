@@ -33,17 +33,8 @@ def write_harness(tmp_path, profiles, **fields):
     ("profiles: {x: [" + SECRET, "not valid YAML"),
     ("profiles: {x: " + SECRET + "}", "profiles.x: must be a mapping"),
     ("profiles: {x: {}}", "profiles.x.base: missing"),
-    ("profiles: {x: {base: " + SECRET + "}}", "profiles.x.base: must be one of"),
+    ("profiles: {x: {base: " + SECRET + "}}", "profiles.x.base: only lean exists"),
     ("profiles: {x: {base: single, region: " + SECRET + "}}", "profiles.x: 'region' is not a field"),
-    ("profiles: {x: {base: single, roles: []}}", "profiles.x.roles: must be a mapping"),
-    ("profiles: {x: {base: roles, roles: {planner: off}}}", "roles: 'planner' is not a field"),
-    ("profiles: {x: {base: roles, roles: {reviewer: " + SECRET + "}}}", "roles.reviewer: must be on or off"),
-    ("profiles: {x: {base: roles, roles: {looker: 1}}}", "roles.looker: must be on or off"),
-    ("profiles: {x: {base: roles, escalate: []}}", "profiles.x.escalate: must be a mapping"),
-    ("profiles: {x: {base: single, escalate: {}}}", "profiles.x.escalate: not allowed with base single"),
-    ("profiles: {x: {base: roles, escalate: {optimizer: strong}}}", "escalate: 'optimizer' is not a field"),
-    ("profiles: {x: {base: roles, escalate: {planner: 'a/b'}}}", "escalate.planner: must name a library entry"),
-    ("profiles: {x: {base: roles, escalate: {analyst: null}}}", "escalate.analyst: must name a library entry"),
     ("profiles: {x: {base: roles, budget: null}}", "profiles.x.budget: must be a mapping"),
     ("profiles: {x: {base: roles, budget: {calls: 1}}}", "budget: 'calls' is not a field"),
 ])
@@ -57,7 +48,7 @@ def test_invalid_file_refuses_start(tmp_path, body, problem):
     assert SECRET not in str(error.value)
 
 
-@pytest.mark.parametrize("name", ["auto", "single", "roles", "roles_analyst", "mixed", "", "aa-aa", "AB", "a" * 33, 42, "\u00e9"])
+@pytest.mark.parametrize("name", ["", "aa-aa", "AB", "a" * 33, 42, "\u00e9"])
 def test_invalid_and_reserved_names(tmp_path, name):
     path = write_harness(tmp_path, {name: {"base": SECRET}})
     with pytest.raises(ConfigError, match="name of profile 1") as error:
@@ -66,29 +57,18 @@ def test_invalid_and_reserved_names(tmp_path, name):
 
 
 @pytest.mark.parametrize("base", ["single", "roles", "roles_analyst"])
-@pytest.mark.parametrize("role", ["scout", "reviewer", "looker"])
-def test_role_switch_refusals(tmp_path, base, role, monkeypatch):
-    path = write_harness(tmp_path, {"x": {"base": base, "roles": {role: True}}})
-    if base == "roles_analyst" or (base == "roles" and role != "scout"):
-        assert load_harness(path).profile("x").roles == (role,)
-        monkeypatch.setattr("revit_harness.profiles.IMPLEMENTED_EXTRA_ROLES", ())
-        with pytest.raises(ConfigError, match=f"roles.{role}: this version does not run that role yet"):
-            load_harness(path)
-        return
-    with pytest.raises(ConfigError) as error:
+def test_removed_base_names_the_profile(tmp_path, base):
+    path = write_harness(tmp_path, {"custom": {"base": base}})
+    with pytest.raises(ConfigError, match=r"profiles\.custom\.base: only lean exists"):
         load_harness(path)
-    if role == "scout" and base != "roles_analyst":
-        assert "requires base roles_analyst" in str(error.value)
-    elif base == "single":
-        assert "requires a base with roles" in str(error.value)
 
 
 @pytest.mark.parametrize("key,invalid", [
-    ("model_calls", 0), ("model_calls", 201), ("model_calls", True), ("model_calls", 2.0), ("model_calls", "2"),
+    ("model_calls", 0), ("model_calls", 5), ("model_calls", True), ("model_calls", 2.0), ("model_calls", "2"),
     ("seconds", 9), ("seconds", 1801), ("seconds", False), ("seconds", 10.1), ("seconds", None),
 ])
 def test_budget_bounds(tmp_path, key, invalid):
-    path = write_harness(tmp_path, {"x": {"base": "single", "budget": {key: invalid}, "base_url": SECRET}})
+    path = write_harness(tmp_path, {"x": {"base": "lean", "budget": {key: invalid}, "base_url": SECRET}})
     with pytest.raises(ConfigError) as error:
         load_harness(path)
     assert f"budget.{key}: must be a whole number" in str(error.value)

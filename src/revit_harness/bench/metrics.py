@@ -1,6 +1,6 @@
 """Token accounting, outcome checks, repeat statistics and run comparison.
 
-Unknown is never 0: a token count the host reported as null stays null, and any
+Unknown is never 0: a token count the provider reported as null stays null, and any
 sum, difference, median, minimum or maximum that contains an unknown is unknown.
 """
 from __future__ import annotations
@@ -20,7 +20,6 @@ TASK_FIELDS = ("calls", *USAGE_FIELDS, "tool_calls", "elapsed_ms")
 # are the built-in read-only packs of revit-bridge 0.10.0.
 READ_ONLY_PACKS = ("query_levels", "query_model_stats", "count_by_level", "list_types", "elements_in_link",
                    "list_elements", "get_element_geometry", "get_element_parameters")
-READ_TOOLS = ("query", "get_project_snapshot")
 # compare: input tokens may grow by this factor before a correct task counts as worse.
 INPUT_TOLERANCE = 1.05
 THOUSANDS_COMMA = re.compile(r"(?<=\d)[,\uff0c]\d{3}(?!\d)")
@@ -70,7 +69,7 @@ def models_by_role(events: list[dict]) -> dict:
 def merge_tools(events: list[dict]) -> list[dict]:
     latest = {}
     for event in events:
-        # The host numbers tool events per session, but key by request as well: the
+        # The service numbers tool events per session, but key by request as well: the
         # later event of an id is its final state.
         latest[(event["request"], event["id"])] = event
     return list(latest.values())
@@ -81,10 +80,7 @@ def accepted(event: dict) -> bool:
     report, errors = event.get("reconcile"), event.get("errors")
     if event.get("type") != "spec" or not isinstance(event.get("spec"), dict) or not isinstance(report, dict):
         return False
-    if errors == []:
-        return report.get("ready") is True
-    return (isinstance(errors, list) and bool(errors) and not report.get("conflicts") and not report.get("questions")
-            and all(isinstance(e, dict) and e.get("code") == "unconfirmed_interpretation" for e in errors))
+    return errors == [] and report.get("ready") is True
 
 
 def equal_value(actual: object, expected: object) -> bool:
@@ -137,13 +133,13 @@ def _contains_token(text: str, value: str) -> bool:
 
 
 def evaluate(task: dict, specs: list[dict], tools: list[dict], text: str, turns: int,
-             *, mentions: list[dict] | None = None, read_only_packs=READ_ONLY_PACKS) -> dict:
-    """Score one task from what the host streamed.
+             *, read_only_packs=READ_ONLY_PACKS) -> dict:
+    """Score one task from the measured events.
 
     - tool (and ask with expect.tool): the last accepted spec runs expect.tool and every
       listed parameter equals the expected value (numbers as numbers, no units: the task
       file writes millimetres).
-    - query: a reply with a successful query, snapshot or direct read and no proposed
+    - query: a reply with a successful query or direct read and no proposed
       card, or a scored card for a read-only pack (READ_ONLY_PACKS).
     - chat, none: no accepted spec and a reply.
     - ask: also needs a second user message (the model asked before acting).
@@ -160,15 +156,6 @@ def evaluate(task: dict, specs: list[dict], tools: list[dict], text: str, turns:
         name: name in actual_params and equal_value(actual_params[name], value)
         for name, value in expect.get("params", {}).items()
     }
-    # An accepted spec has passed the host's kind, value and evidence checks. Require it
-    # to bind the particular pick sent for this task, including for same-named types.
-    for name, index in expect.get("pick_params", {}).items():
-        ref = mentions[index] if mentions and index < len(mentions) else None
-        binding = bindings.get(name, {})
-        matches = bool(ref and binding.get("evidence") == f"mention:{ref['kind']}#{ref['id']}")
-        if ref and ref["kind"] == "element":
-            matches = matches and binding.get("value") == str(ref["id"])
-        checks[name] = checks.get(name, True) and matches
     params_correct = all(checks.values())
     replied = bool(text.strip())
     if task["kind"] == "query" and "expect_text" in task:
@@ -186,16 +173,14 @@ def evaluate(task: dict, specs: list[dict], tools: list[dict], text: str, turns:
         correct = tool_correct and params_correct and replied
         if task["kind"] == "query":
             correct = correct and any(
-                (event.get("status") == "ok" and event.get("name") in READ_TOOLS)
+                (event.get("status") == "ok" and event.get("name") == "query")
                 or event.get("read", {}).get("result", {}).get("success") is True
                 for event in tools
             )
     if task["kind"] == "ask":
         correct = correct and turns > 1
-    errors = specs[-1].get("errors", []) if specs else []
-    needs_confirmation = (any(error["code"] == "unconfirmed_interpretation" for error in errors)
-                          or any(b.get("source") == "preference" and b.get("evidence") == "preference:model_choice"
-                                 for b in bindings.values()))
+    needs_confirmation = any(b.get("source") == "preference" and b.get("evidence") == "preference:model_choice"
+                             for b in bindings.values())
     return {
         "correct": correct, "tool_correct": tool_correct, "params_correct": params_correct,
         "param_checks": checks, "expected_tool": expected_tool, "actual_tool": actual_tool,
@@ -220,7 +205,7 @@ def stat(values: list) -> dict:
 
 def run_totals(tasks: list[dict]) -> tuple[dict, dict]:
     """One repeat's totals over every ``usage`` event it received (failed tasks included:
-    those calls happened), overall and per role. This is what the host's run label holds."""
+    those calls happened), overall and per role."""
     usage_events = [event for task in tasks for event in task.get("events", []) if event["type"] == "usage"]
     tool_events = [event for task in tasks for event in task.get("tools", [])]
     return sum_usage(usage_events), role_usage(usage_events, tool_events)
@@ -236,7 +221,7 @@ def task_values(result: dict) -> dict | None:
 
 
 def role_values(result: dict, role: str) -> dict | None:
-    """A role's numbers in one repeat. A completed task whose host reported usage but none
+    """A role's numbers in one repeat. A completed task with reported usage but none
     for this role made no call in that role: zero calls, zero tokens. Failed, or no usage
     reported at all: unknown."""
     if result.get("error") or result["usage"]["calls"] is None:
@@ -261,9 +246,7 @@ def summarize(runs: list[dict]) -> dict:
                  "runs": len(scored), "correct": sum(1 for result in scored if result["correct"]),
                  "needs_confirmation": sum(1 for r in scored if r["correct"] and r.get("needs_confirmation")),
                  "failed": sum(1 for result in scored if result.get("error")),
-                 "errors": [result["error"] for result in scored if result.get("error")],
-                 # runs in which a ready proposal got the bench's one "yes" (--confirm once)
-                 "confirmed": sum(1 for result in scored if result.get("confirm_turns"))}
+                 "errors": [result["error"] for result in scored if result.get("error")]}
         if scored:
             values = [task_values(result) for result in scored]
             entry["metrics"] = {field: stat([None if value is None else value[field] for value in values])
@@ -290,7 +273,7 @@ def summarize(runs: list[dict]) -> dict:
 
 
 def run_role_value(run: dict, role: str, field: str) -> int | float | None:
-    """A repeat's total for one role: zero when the host reported usage in that repeat but
+    """A repeat's total for one role: zero when the provider reported usage in that repeat but
     none for the role, unknown when it reported none at all."""
     if role in run["by_role"]:
         return run["by_role"][role][field]

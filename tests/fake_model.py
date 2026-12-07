@@ -20,9 +20,11 @@ request 400 naming the option, as a provider that does not take it would.
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
 
 import httpx
+
+
+FAKE_KEY = "fake-key-for-harness-tests"
 
 
 def text_turn(text: str, *, usage: dict | None = None) -> dict:
@@ -146,6 +148,10 @@ class FakeModel:
         self.refused: list[dict] = []             # requests answered 400 for stream_options
         self.transport = httpx.MockTransport(self._handle)
 
+    def script(self, role, *turns):
+        assert role == "planner"
+        self.turns.extend(turns)
+
     # -- httpx side --------------------------------------------------------------
 
     def _handle(self, request: httpx.Request) -> httpx.Response:
@@ -156,8 +162,10 @@ class FakeModel:
                                             'stream_options", "type": "invalid_request_error"}}')
         self.requests.append(body)
         if not self.turns:
-            return httpx.Response(500, text='{"error": "script exhausted"}')
+            return httpx.Response(500, text='{"error": "script of planner exhausted"}')
         turn = self.turns.pop(0)
+        if callable(turn):
+            turn = turn(body)
         asked = bool((body.get("stream_options") or {}).get("include_usage"))
         return httpx.Response(200, text=self._stream(turn, asked), headers={"content-type": "text/event-stream"})
 
@@ -197,95 +205,6 @@ class FakeModel:
         lines = [f"data: {json.dumps(event)}" for event in events]
         lines.append("data: [DONE]")
         return "\n\n".join(lines) + "\n\n"
-
-    # -- what the host sent ---------------------------------------------------------
-
-    def last_messages(self) -> list[dict]:
-        return self.requests[-1]["messages"]
-
-    def tool_results(self, name: str) -> list:
-        """Every tool result for calls of ``name`` the model was shown, in order."""
-        results = []
-        for body in self.requests:
-            messages = body["messages"]
-            for i, message in enumerate(messages):
-                if message.get("role") != "assistant":
-                    continue
-                for call in message.get("tool_calls") or []:
-                    if call["function"]["name"] != name:
-                        continue
-                    for later in messages[i + 1:]:
-                        if later.get("role") == "tool" and later.get("tool_call_id") == call["id"]:
-                            results.append(json.loads(later["content"]))
-                            break
-        # the same result appears in every later request; keep first occurrences only
-        unique: list = []
-        for result in results:
-            if result not in unique:
-                unique.append(result)
-        return unique
-
-
-ROLE_OPENINGS = {"You are the analyst": "analyst", "You are the planner": "planner",
-                 "You are the supervisor": "supervisor"}
-
-
-def role_of(body: dict) -> str:
-    """The role a request was made for, read off its system prompt (the package's role texts
-    open with "You are the <role>"); "single" for the one loop's prompt (or none)."""
-    messages = body.get("messages") or []
-    system = messages[0].get("content", "") if messages and messages[0].get("role") == "system" else ""
-    return next((role for opening, role in ROLE_OPENINGS.items() if system.startswith(opening)), "single")
-
-
-ScriptedReply = dict | Callable[[dict], dict]
-
-
-class RoleScriptedModel(FakeModel):
-    """A ``FakeModel`` that answers each role from its own script: ``scripts`` maps
-    ``analyst`` / ``planner`` / ``supervisor`` (and ``single``, the one loop) to turns; a
-    request takes the next turn of its role's script. ``roles`` lists the role of every
-    request, in the order they came."""
-
-    def __init__(self, scripts: dict[str, list[ScriptedReply]] | None = None, **options):
-        super().__init__([], **options)
-        self.scripts = {role: list(turns) for role, turns in (scripts or {}).items()}
-        self.roles: list[str] = []
-
-    def script(self, role: str, *turns: ScriptedReply) -> None:
-        self.scripts.setdefault(role, []).extend(turns)
-
-    def left(self) -> dict[str, int]:
-        return {role: len(turns) for role, turns in self.scripts.items() if turns}
-
-    def _handle(self, request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content.decode("utf-8"))
-        if self.refuse_usage_option and "stream_options" in body:
-            self.refused.append(body)
-            return httpx.Response(400, text='{"error": {"message": "stream_options not supported"}}')
-        role = role_of(body)
-        self.requests.append(body)
-        self.roles.append(role)
-        turns = self.scripts.get(role) or []
-        if not turns:
-            return httpx.Response(500, text=f'{{"error": "script of {role} exhausted"}}')
-        turn = turns.pop(0)
-        if callable(turn):
-            turn = turn(body)
-        asked = bool((body.get("stream_options") or {}).get("include_usage"))
-        return httpx.Response(200, text=self._stream(turn, asked), headers={"content-type": "text/event-stream"})
-
-    def requests_of(self, role: str) -> list[dict]:
-        return [body for body, r in zip(self.requests, self.roles) if r == role]
-
-
-def json_turn(value: dict, *, usage: dict | None = None, wrap: str = "{}") -> dict:
-    """A role's JSON reply as text (``wrap``: ``"{}"`` as is, or ``"fence"`` in a Markdown fence)."""
-    text = json.dumps(value, ensure_ascii=False)
-    if wrap == "fence":
-        text = f"```json\n{text}\n```"
-    return text_turn(text, usage=usage)
-
 
 def _split(text: str, pieces: int) -> list[str]:
     if not text:

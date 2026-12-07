@@ -1,6 +1,8 @@
 """One planner, turn-local Revit facts and a receipt-driven report."""
+import asyncio
+import json
 import re
-from contextlib import aclosing
+from contextlib import AsyncExitStack, aclosing
 from dataclasses import replace
 
 from revit_bridge.validators.base import extract_ids
@@ -8,39 +10,132 @@ from revit_bridge.validators.base import extract_ids
 from revit_harness.errors import ApiError
 from revit_harness.events import Event
 from revit_harness.lean_context import Reads, compact, index, one_line, pack_line
-from revit_harness.lean_spec import run_pack
-from revit_harness.llm import LLMError, assistant_message, tool_message
-from revit_harness.names import PLANNER
+from revit_harness.lean_spec import ToolOutcome, run_pack, targets_current_selection
+from revit_harness.llm import CallStats, LLMError, OutputLimitError, assistant_message, clean_surrogates, tool_message
+from revit_harness.models import PLANNER
 from revit_harness.ports import current
 from revit_harness.profiles import LEAN_MAX_CALLS
 from revit_harness.questions import DesignerForm
-from revit_harness.selection import targets_current_selection
-from revit_harness.tools import ToolOutcome, parse_arguments
-from revit_harness.turn import TOOL_PREVIEW, shown_arguments, tool_error_text
+
 
 READ_CHARS = 4000
-FEATURES = {
-    "mention": "mentions", "mentions": "mentions", "sketch": "sketches", "sketches": "sketches", "草图": "sketches",
-    "workflow": "saved workflows", "workflows": "saved workflows", "use_workflow": "saved workflows",
-    "saved_workflow": "saved workflows", "工作流": "saved workflows",
-    "reviewer": "reviewer", "审阅者": "reviewer", "looker": "looker", "看图角色": "looker",
-    "analyst": "analyst", "分析师": "analyst",
-}
+TOOL_PREVIEW = 2000          # characters of a tool result in its closing ``tool`` event
+TOOL_ERROR_TEXT = 500        # characters of the error text in a closing ``tool`` event
+# Arguments whose JSON text is longer than TOOL_ARGS_LIMIT go out in both tool events as
+# {"_truncated": true, "_chars": <length>, "_head": <first TOOL_ARGS_HEAD characters>}.
+TOOL_ARGS_LIMIT = 8000
+TOOL_ARGS_HEAD = 2000
 
 
-def unsupported_request(session, scope, profile):
-    if profile.roles:
-        return profile.roles[0]
-    if session.pending_workflow:
-        return "saved workflows"
-    if any(not capture.hidden for capture in session.captures.for_scope(scope)):
-        return "sketches"
-    next_turn = session.turns + 1
-    if session.mention_turns.get(scope) == next_turn:
-        return "mentions"
-    selection = session.selection_messages.get(scope)
-    if (session.pending_form or {}).get("selection") or (selection and selection[0] == next_turn):
-        return "selection attachments"
+def shown_arguments(raw: str, args: dict | None) -> dict:
+    """A tool call's arguments as its ``tool`` events carry them: the object the model gave
+    (``{"_raw": <text>}`` when that was not a JSON object), or, when its JSON text runs past
+    ``TOOL_ARGS_LIMIT`` characters, the truncation marker with the length and the head."""
+    shown = args if args is not None else {"_raw": raw}
+    text = json.dumps(shown, ensure_ascii=False)
+    if len(text) > TOOL_ARGS_LIMIT:
+        return {"_truncated": True, "_chars": len(text), "_head": text[:TOOL_ARGS_HEAD]}
+    return shown
+
+
+def tool_error_text(result) -> str | None:
+    """The error a tool result reports (``{error, message?}``), as one line; None when it
+    reports none."""
+    if not isinstance(result, dict) or not result.get("error"):
+        return None
+    error = result["error"]
+    text = error if isinstance(error, str) else json.dumps(error, ensure_ascii=False)
+    message = result.get("message")
+    if isinstance(message, str) and message:
+        text = f"{text}: {message}"
+    return text[:TOOL_ERROR_TEXT]
+
+
+def parse_arguments(raw: str) -> dict | None:
+    """The call's arguments as a dict; None when the text is not a JSON object."""
+    if not raw or not raw.strip():
+        return {}
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(value, dict):
+        return None
+    return clean_surrogates(value) if r"\u" in raw else value
+
+
+class Turn:
+    def __init__(self, session, profile, options, run_label):
+        self.session = session
+        self.turn = session.next_turn()
+        self.profile = profile
+        self.options = options
+        self.run_label = run_label
+        self.started = current().clock.monotonic()
+        self.round = 0
+        self.calls_log = current().call_log
+
+    def stage(self, role, model, status):
+        data = {"role": role, "model": model, "status": status}
+        if status == "start":
+            data["mode"] = self.profile.name
+        return Event("stage", data)
+
+    def tool_event(self, role: str, event_id: str, name: str, args: dict, status: str, **extra) -> Event:
+        return Event("tool", {"id": event_id, "role": role, "name": name, "args": args,
+                              "status": status, **extra})
+
+    async def usage(self, role: str, model: str, round_no: int, stats: CallStats, started: float, *, failed=False) -> Event:
+        """The ``usage`` event of one model call; its ``llm_calls`` row is written first."""
+        ms = int((current().clock.monotonic() - started) * 1000)
+        counts = stats.usage.as_dict()
+        trace_fields = {"failed": True} if failed and getattr(self.calls_log, "include_failed", False) else {}
+        await asyncio.to_thread(self.calls_log.record_call, session_id=self.session.session_id, turn=self.turn,
+                                round=round_no, role=role, model=model, usage=counts, ms=ms,
+                                run_label=self.run_label, mode=self.profile.name, **trace_fields)
+        return Event("usage", {"role": role, "model": model, "round": round_no, **counts, "ms": ms})
+
+    async def completion(self, role, target, context, tools, parts, calls):
+        """Stream one metered request, collecting the text and native calls for its loop."""
+        stats = CallStats()
+        started = current().clock.monotonic()
+        memory = self.session.provider_memory
+        seconds = self.profile.budget.seconds
+        if seconds is not None and current().clock.monotonic() - self.started >= seconds:
+            notice = (f"本轮已达到预算上限（seconds = {seconds}）。本轮未生成任务卡。" if self.session.chinese else
+                      f"Turn budget reached (seconds = {seconds}). No spec card was proposed in this turn.")
+            raise LLMError(notice)
+        self.round += 1
+        this_round = self.round
+        try:
+            source = current().models.stream(target, context, tools=tools, stats=stats, memory=memory)
+            async with AsyncExitStack() as resources:
+                if close := getattr(source, "aclose", None):
+                    resources.push_async_callback(close)
+                async for item in source:
+                    if isinstance(item, str):
+                        parts.append(item)
+                    else:
+                        calls[:] = item
+        except LLMError as exc:
+            if stats.accepted:          # the endpoint took the call: it may have cost tokens
+                yield await self.usage(role, target.llm.model, this_round, stats, started, failed=True)
+            elif getattr(self.calls_log, "include_failed", False):
+                await self.usage(role, target.llm.model, this_round, stats, started, failed=True)
+            if isinstance(exc, OutputLimitError):
+                if self.session.chinese:
+                    notice = f"规划员（{target.model}）已用完输出额度（{exc.param} {exc.limit}）。本轮未生成任务卡。"
+                else:
+                    notice = (f"Output limit used up: the {role} ({target.model}) spent its whole output limit "
+                              f"({exc.param} {exc.limit}) before it wrote a reply or called a tool - most likely on "
+                              "thinking, which counts toward the limit. No spec card was proposed in this turn.")
+                raise LLMError(f"{notice} {current().limit_advice(target)}", status=exc.status) from None
+            raise
+        except BaseException:
+            if getattr(self.calls_log, "include_failed", False):
+                await self.usage(role, target.llm.model, this_round, stats, started, failed=True)
+            raise
+        yield await self.usage(role, target.llm.model, this_round, stats, started)
 
 
 def feature_error(feature):
@@ -113,8 +208,7 @@ def _project(result):
     return projected
 
 
-async def _dispatch(name, args, reads, lines, shortened):
-    session = reads.session
+async def _dispatch(name, args, session, reads, lines, shortened):
     if args is None:
         raise ValueError("arguments must be a JSON object")
     if name == "describe" and shortened:
@@ -133,7 +227,7 @@ async def _dispatch(name, args, reads, lines, shortened):
         outcome.result = _project(outcome.result)
         return outcome
     if name == "ask":
-        form = DesignerForm.model_validate(args, context=session.entry)
+        form = DesignerForm.model_validate(args)
         for question in form.questions:
             for opt in question.options:
                 if (compact(opt.value), opt.label) not in reads.values:
@@ -147,7 +241,7 @@ async def planner(run, target, text):
     session = run.session
     revit = current().revit
     snapshot = await revit.snapshot_now(await revit.client(), [])
-    reads = Reads(session, snapshot)
+    reads = Reads(snapshot)
     context = await reads.context()
     reads.values.update(_options(context["levels_mm"]))
     reads.values.update(_options([n for n in context["counts"].values() if type(n) is int and n >= 0]))
@@ -179,7 +273,7 @@ async def planner(run, target, text):
     limit = min(LEAN_MAX_CALLS, run.profile.budget.model_calls or LEAN_MAX_CALLS)
     for _ in range(limit):
         parts, calls = [], []
-        async with aclosing(run.completion(PLANNER, target, messages, tools, parts, calls, stream=False)) as completion:
+        async with aclosing(run.completion(PLANNER, target, messages, tools, parts, calls)) as completion:
             async for event in completion:
                 yield event
         reply = "".join(parts)
@@ -187,19 +281,12 @@ async def planner(run, target, text):
         terminal = None
         for i, call in enumerate(calls, 1):
             args = parse_arguments(call.arguments)
-            tool = (args or {}).get("tool") if call.name == "run" else call.name
-            feature = "multi-step plans" if tool in ("multi_step_plan", "set_plan") else None
-            if call.name == "run" and isinstance(tool, str):
-                feature = feature or FEATURES.get(tool.casefold())
-            if feature:
-                yield feature_error(feature)
-                return
             ident = f"{run.turn}.{run.round}.{i}"
             shown = shown_arguments(call.arguments, args)
             yield run.tool_event(PLANNER, ident, call.name, shown, "running")
             start = current().clock.monotonic()
             try:
-                outcome = await _dispatch(call.name, args, reads, lines, shortened)
+                outcome = await _dispatch(call.name, args, session, reads, lines, shortened)
             except (ValueError, ApiError, OSError) as exc:
                 outcome = ToolOutcome(exc.payload if isinstance(exc, ApiError) else {"error": "invalid_args", "message": str(exc)})
             remaining = calls[i:] if outcome.spec_event or outcome.questions_event else ()
@@ -234,10 +321,7 @@ async def planner(run, target, text):
             return
         if terminal:
             if card := terminal.spec_event:
-                session.proposed_in_request = True
                 session.spec = card["spec"]
-                session.card_selection = ((revit.scope, session.selection_messages[revit.scope][1])
-                                          if card.get("selection_reference") else None)
                 card.update(run="confirm", run_reason="lean_needs_person")
                 yield Event("spec", card)
             else:

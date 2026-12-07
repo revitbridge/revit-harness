@@ -173,3 +173,18 @@ def model_handler(walls_before: int = 1, walls_after: int = 2, result=None):
             ])
         return FakeRevit.default_handler(request)
     return handler
+
+
+WALL = {"level_name": "L1", "start_x": 0, "start_y": 0, "end_x": 5000, "end_y": 0, "height": 3000}
+
+
+def spec_for(tool, **params):
+    return {
+        "task": f"run {tool}",
+        "action": {"kind": "run_tool", "tool": tool},
+        "parameters": [
+            {"name": k, "value": v, "unit": "mm" if isinstance(v, (int, float)) else None,
+             "source": "answer", "evidence": f"q_{k}"}
+            for k, v in params.items()
+        ],
+    }

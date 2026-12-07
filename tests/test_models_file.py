@@ -6,7 +6,6 @@ import yaml
 from revit_harness import models
 from revit_harness.config_file import ConfigError
 from revit_harness.models import load_models, parse_models, resolve, resolve_entry
-from revit_harness.names import ALL_ROLES
 
 
 MIXED = """\
@@ -15,9 +14,7 @@ models:
   small: { base_url: https://small.example/v1/, model: small-model, api_key_env: W5A_FAKE_SMALL_KEY,
            max_tokens: 512, temperature: 0 }
 roles:
-  analyst: small
   planner: main
-  supervisor: small
 """
 
 
@@ -37,8 +34,7 @@ roles:
   planner: main
 """
     models = parse_models(yaml.safe_load(text), tmp_path / "models.yml")
-    assert models.roles == {"analyst": "main", "planner": "main", "supervisor": "main"}
-    assert models.model_names() == {"analyst": "main-model", "planner": "main-model", "supervisor": "main-model"}
+    assert models.roles == {"planner": "main"}
     assert set(models.entries) == {"main", "spare", "dev"}
 
 
@@ -65,7 +61,7 @@ REFUSED = [
     ("models:\n  main: {base_url: https://a.example/v1, model: m, api_key_env: K}\n"
      "roles: {planner: main, painter: main}\n", "roles: 'painter' is not a role"),
     ("models:\n  main: {base_url: https://a.example/v1, model: m, api_key_env: K}\n"
-     "roles: {planner: main, analyst: nowhere}\n", "roles.analyst: must name an entry under models"),
+     "roles: {planner: nowhere}\n", "roles.planner: must name an entry under models"),
     ("models:\n  main: {base_url: https://a.example/v1, model: m, api_key_env: K}\nroles: {planner: main}\n"
      "extra: 1\n", "'extra': not a field of the file"),
     (f"models:\n  main: {{base_url: https://a.example/v1, model: m, api_key_env: K, api_key: {SECRET}}}\n"
@@ -146,8 +142,7 @@ def test_every_problem_is_listed(tmp_path):
 def test_the_example_file_is_valid_and_holds_no_key():
     path = Path(__file__).resolve().parent.parent / "models.example.yml"
     models = load_models(path, explicit=True)
-    assert models.model_names() == {"analyst": "some-small-model", "planner": "some-model",
-                                    "supervisor": "some-small-model"}
+    assert models.entry("planner").model == "some-model"
     assert {e.api_key_env for e in models.entries.values()} == {"LLM_API_KEY"}
     text = path.read_text(encoding="utf-8")
     # Key prefixes, spelled in pieces so the repository's own key scan finds nothing here.
@@ -254,30 +249,26 @@ def test_a_long_entry_name_is_shown_by_position(tmp_path):
 def test_resolve_inherits_and_reads_each_key_on_every_call(tmp_path, monkeypatch):
     config = load_models(write_models(tmp_path, MIXED))
     monkeypatch.setenv("W5A_FAKE_MAIN_KEY", "test-planner-key")
-    monkeypatch.setenv("W5A_FAKE_SMALL_KEY", "test-analyst-key")
+    monkeypatch.setenv("W5A_FAKE_SMALL_KEY", "test-small-key")
     planner = resolve("planner", config)
-    for role in ("reviewer", "looker", "optimizer"):
-        assert resolve(role, config) == planner
-    scout = resolve("scout", config)
-    assert scout == resolve("analyst", config) == resolve_entry("small", config)
-    assert scout.api_key == "test-analyst-key"
-    assert scout.options == {"max_tokens": 512, "temperature": 0.0}
+    assert planner.api_key == "test-planner-key"
+    assert resolve_entry("small", config).options == {"max_tokens": 512, "temperature": 0.0}
     monkeypatch.setenv("W5A_FAKE_SMALL_KEY", "test-rotated-key")
-    assert resolve("scout", config).api_key == resolve_entry("small", config).api_key == "test-rotated-key"
+    assert resolve_entry("small", config).api_key == "test-rotated-key"
     monkeypatch.delenv("W5A_FAKE_SMALL_KEY")
     assert resolve_entry("small", config).api_key == ""
     assert resolve_entry("absent", config) is None
 
 
-def test_explicit_extra_role_and_unused_escalation_entry(tmp_path):
+def test_legacy_roles_are_unused(tmp_path, capsys):
     data = yaml.safe_load(MIXED)
     data["models"]["strong"] = dict(data["models"]["main"], api="responses", timeout_s=400, vision=True)
     data["roles"].update(scout="main", reviewer="small")
     config = parse_models(data, tmp_path / "models.yml")
-    assert resolve("scout", config).entry == "main"
-    assert resolve("reviewer", config).entry == "small"
+    assert config.roles == {"planner": "main"}
+    assert capsys.readouterr().err.splitlines() == ["Unused model roles: reviewer, scout"]
     strong = resolve_entry("strong", config)
-    assert strong.vision and strong.options == {"api": "responses", "timeout": 400.0}
+    assert strong.options == {"api": "responses", "timeout": 400.0}
 
 
 def test_environment_entry_for_every_role(monkeypatch):
@@ -287,7 +278,7 @@ def test_environment_entry_for_every_role(monkeypatch):
     with pytest.raises(ConfigError, match="LLM_BASE_URL: must be https://"):
         resolve_entry("environment")
     target = resolve_entry("environment", allow_http=True)
-    assert all(resolve(role, allow_http=True) == target for role in ALL_ROLES)
+    assert resolve("planner", allow_http=True) == target
     assert target.base_url == "http://inference.internal:9000/v1"
     assert target.model == "some-model" and target.api_key == "test-key-only"
     monkeypatch.setenv("LLM_API_KEY", "test-key-changed")
