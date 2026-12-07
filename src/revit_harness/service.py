@@ -21,6 +21,9 @@ from revit_harness.lean_spec import load_pack
 from revit_harness.profiles import HarnessProfile
 
 
+CANCEL_RETRY_SECONDS = 0.05
+
+
 def execution_ok(receipt):
     validation = receipt.get("validation")
     return receipt.get("success") is True and (validation is None or
@@ -81,22 +84,54 @@ class Proposal:
 
 
 @dataclass
+class ActiveTurn:
+    worker: asyncio.Task
+    executing_write: bool = False
+    interrupted: bool = False
+    shutdown_after_receipt: bool = False
+
+    def delivered(self, event):
+        if event.name == "execution":
+            self.executing_write = False
+        elif self.shutdown_after_receipt and not self.executing_write and event.name == "stage":
+            # A model report starts a stage. A local report can drain through to completion.
+            self.cancel()
+
+    def cancel(self, *, shutdown=False):
+        if self.worker.done():
+            return False
+        if self.executing_write:
+            if shutdown:
+                self.shutdown_after_receipt = True
+            return False
+        if not self.interrupted:
+            self.interrupted = True
+            self._retry_cancel()
+        return True
+
+    def _retry_cancel(self):
+        if not self.worker.done():
+            # A concurrent I/O completion can consume the first cancel on Python 3.11.
+            self.worker.cancel()
+            self.worker.get_loop().call_later(CANCEL_RETRY_SECONDS, self._retry_cancel)
+
+
+@dataclass
 class Thread:
     harness: Harness
     profile: HarnessProfile
     language: str | None
     designer: DesignerInput = field(default_factory=DesignerInput)
     proposal: Proposal | None = None
-    active: asyncio.Task | None = None
-    executing_write: bool = False
+    active: ActiveTurn | None = None
 
     def mark_write_started(self):
-        self.executing_write = True
+        if self.active.interrupted:
+            raise asyncio.CancelledError
+        self.active.executing_write = True
 
-    def cancel(self):
-        if self.active is None or self.active.done() or self.executing_write:
-            return False
-        return self.active.cancel()
+    def cancel(self, *, shutdown=False):
+        return self.active is not None and self.active.cancel(shutdown=shutdown)
 
 
 async def _drive_turn(harness, session, stream, observe, *, policy=None, user_message=None,
@@ -199,13 +234,12 @@ class Service:
             except KeyboardInterrupt as exc:
                 # asyncio otherwise lets a child task's KeyboardInterrupt escape the event loop.
                 return exc
-            finally:
-                thread.executing_write = False
 
-        worker = thread.active = asyncio.create_task(produce())
+        worker = asyncio.create_task(produce())
+        active = thread.active = ActiveTurn(worker)
 
-        def finished(task):
-            if thread.active is task:
+        def finished(_):
+            if thread.active is active:
                 thread.active = None
             queue.put_nowait(None)
 
@@ -213,22 +247,22 @@ class Service:
         try:
             while (item := await queue.get()) is not None:
                 event, consumed = item
+                active.delivered(event)
                 yield {"thread_id": thread_id, "event": event.name, "data": deepcopy(event.data)}
                 if not consumed.done():
                     consumed.set_result(None)
-            if worker.cancelled():
+            result, = await asyncio.gather(worker, return_exceptions=True)
+            if active.interrupted or isinstance(result, asyncio.CancelledError):
                 result = {"session_id": thread_id, "state": "error", "code": "turn_interrupted",
                           "text": "Turn interrupted."}
-            else:
-                result = worker.result()
-            if isinstance(result, KeyboardInterrupt):
+            elif isinstance(result, BaseException):
                 raise result
         finally:
             closing = True
             if not worker.done():
                 worker.cancel()
                 await asyncio.gather(worker, return_exceptions=True)
-            if thread.active is worker and worker.done():
+            if thread.active is active and worker.done():
                 thread.active = None
         yield {"thread_id": thread_id, "event": "turn_completed", "data": deepcopy(result)}
 
@@ -274,9 +308,9 @@ class Service:
         thread, _ = self._thread(thread_id, allow_busy=True)
         return thread.cancel()
 
-    def cancel_all_turns(self):
+    def cancel_all_turns(self, *, shutdown=False):
         for thread in self.threads.values():
-            thread.cancel()
+            thread.cancel(shutdown=shutdown)
 
     async def turn_interrupt(self, thread_id):
         return {"interrupted": self.cancel_turn(thread_id)}

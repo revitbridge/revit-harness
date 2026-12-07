@@ -78,12 +78,12 @@ async def _issue_spec(session, sessions, given, confirmed_by, on_write_start):
     try:
         conf = await asyncio.to_thread(revit.gate.issue, spec, confirmed_by=confirmed_by.strip() or "designer",
                                        channel=revit.channel, scope=revit.scope)
+        if on_write_start is not None and pack is not None and not pack.read_only:
+            on_write_start()
     except BaseException:
         if marked and plan:
             plan.confirmed = False
         raise
-    if on_write_start is not None and pack is not None and not pack.read_only:
-        on_write_start()
     if marked and plan:
         plan.token_digest = Plan.fingerprint(conf.token)
         plan.receipt = None

@@ -14,7 +14,7 @@ from revit_bridge.evidence.ledger import Ledger
 from tests.fake_model import text_turn, tool_turn
 from tests.fake_revit import model_handler
 from tests.parity_cases import FAKE_KEY
-from tests.test_command_line import writes
+from tests.test_command_line import BRIEF as SINGLE_BRIEF, proposal, writes
 from tests.test_lean import ASK, BRIEF, PARAMS, run
 
 
@@ -69,13 +69,24 @@ def pipe(tmp_path, revit):
     # The child imports the same model fake as in-process tests. The last request can be interrupted.
     (tmp_path / "sitecustomize.py").write_text(
         "import asyncio, httpx, json, os\n"
+        "from itertools import count\n"
         "from pathlib import Path\n"
         "from tests.fake_model import FakeModel\n"
         "fake = FakeModel(json.loads(os.environ['FAKE_TURNS']))\n"
+        "held = count(1)\n"
         "async def reply(req):\n"
-        "    if 'hold-for-interrupt' in json.loads(req.content)['messages'][-1]['content']:\n"
-        "        Path('model-waiting').touch()\n"
-        "        await asyncio.Event().wait()\n"
+        "    message = json.loads(req.content)['messages'][-1]['content']\n"
+        "    if 'hold-for-interrupt' in message or (os.environ['FAKE_HOLD_REPORT'] and\n"
+        "            message.startswith('Execution result from the host')):\n"
+        "        index = next(held)\n"
+        "        Path(f'model-waiting-{index}').touch()\n"
+        "        try:\n"
+        "            await asyncio.Event().wait()\n"
+        "        except asyncio.CancelledError:\n"
+        "            if not os.environ['FAKE_SWALLOW_CANCEL']:\n"
+        "                raise\n"
+        "            Path(f'model-cancelled-{index}').touch()\n"
+        "            await asyncio.Event().wait()\n"
         "    return fake.transport.handle_request(req)\n"
         "client = httpx.AsyncClient\n"
         "httpx.AsyncClient = lambda *a, **kw: client(*a, transport=httpx.MockTransport(reply), **kw)\n",
@@ -83,11 +94,13 @@ def pipe(tmp_path, revit):
     root = Path(__file__).resolve().parents[1]
 
     @asynccontextmanager
-    async def start(turns, *options):
+    async def start(turns, *options, profile="lean", hold_report=False, swallow_cancel=False):
         env = {**os.environ, "LLM_API_KEY": FAKE_KEY, "LLM_MODEL": "fake", "LLM_BASE_URL": "https://fake.example/v1",
-               "FAKE_TURNS": json.dumps(turns), "PYTHONPATH": os.pathsep.join((str(tmp_path), str(root)))}
+               "FAKE_TURNS": json.dumps(turns), "FAKE_HOLD_REPORT": "1" if hold_report else "",
+               "FAKE_SWALLOW_CANCEL": "1" if swallow_cancel else "",
+               "PYTHONPATH": os.pathsep.join((str(tmp_path), str(root)))}
         cmd = Path(sys.executable).with_name("revit-harness" + (".exe" if os.name == "nt" else ""))
-        proc = subprocess.Popen([str(cmd), "app-server", "--profile", "lean", *options],
+        proc = subprocess.Popen([str(cmd), "app-server", "--profile", profile, *options],
                                 env=env, cwd=tmp_path, bufsize=0, stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
@@ -104,10 +117,16 @@ def pipe(tmp_path, revit):
     return start
 
 
-async def initialize(peer, mode):
+async def wait_for_model(tmp_path, count=1):
+    async with asyncio.timeout(10):
+        while not (tmp_path / f"model-waiting-{count}").exists():
+            await asyncio.sleep(0.01)
+
+
+async def initialize(peer, mode, profile="lean"):
     hello = (await peer.request("initialize", clientInfo={"name": "Desk App", "version": "1"}))["result"]
     assert hello["protocolVersion"] == 1 and hello["serverInfo"]["name"] == "revit-harness"
-    assert hello["approvals"] == mode and hello["profile"] == "lean"
+    assert hello["approvals"] == mode and hello["profile"] == profile
     return (await peer.request("thread/start"))["result"]["threadId"]
 
 
@@ -225,8 +244,9 @@ async def test_invalid_lines_and_live_interrupt(pipe):
 
 
 @pytest.mark.anyio
-async def test_shutdown_interrupts_running_turns(pipe):
-    async with pipe([]) as peer:
+@pytest.mark.parametrize("swallow_once", [False, True], ids=["after-stage", "lost-cancel"])
+async def test_shutdown_interrupts_running_turns(pipe, tmp_path, swallow_once):
+    async with pipe([], swallow_cancel=swallow_once) as peer:
         first = await initialize(peer, "none")
         second = (await peer.request("thread/start"))["result"]["threadId"]
         turns = {}
@@ -235,6 +255,8 @@ async def test_shutdown_interrupts_running_turns(pipe):
             turns[ident] = sid
             while (await peer.read()).get("params", {}).get("event") != "stage":
                 pass
+        if swallow_once:
+            await wait_for_model(tmp_path, 2)
 
         shutdown = await peer.send("shutdown")
         completed, responses = {}, {}
@@ -249,12 +271,37 @@ async def test_shutdown_interrupts_running_turns(pipe):
                 responses[sid] = frame["result"]["code"]
         assert frame["result"] == {}
         assert responses == {first: "turn_interrupted", second: "turn_interrupted"}
+        if swallow_once:
+            assert all((tmp_path / f"model-cancelled-{i}").exists() for i in (1, 2))
         assert await asyncio.to_thread(peer.p.wait, 10) == 0
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("passed", [True, False], ids=["validated", "validation-failed"])
-async def test_interrupt_and_shutdown_during_write(pipe, revit, tmp_path, monkeypatch, passed):
+async def test_interrupt_after_write_receipt(pipe, revit, tmp_path):
+    async with pipe([proposal(), text_turn("Review the wall.")], "--approvals", "person",
+                    profile="single", hold_report=True) as peer:
+        sid = await initialize(peer, "person", "single")
+        card = await peer.request("turn/start", threadId=sid, text=SINGLE_BRIEF)
+        assert card["result"]["state"] == "card"
+        approval = await peer.send("approval/respond", threadId=sid, decision="approve")
+        receipt = await peer.read()
+        assert receipt["params"]["event"] == "execution"
+        assert receipt["params"]["data"]["success"] and len(writes(revit)) == 1
+        assert (await peer.read())["params"]["event"] == "stage"
+        await wait_for_model(tmp_path)
+        assert (await peer.request("turn/interrupt", threadId=sid))["result"] == {"interrupted": True}
+        shutdown = await peer.send("shutdown")
+        assert (await peer.response(approval))["result"]["code"] == "turn_interrupted"
+        assert (await peer.response(shutdown))["result"] == {}
+        assert await asyncio.to_thread(peer.p.wait, 10) == 0
+        row, = Ledger().recent()
+        assert row["id"] == receipt["params"]["data"]["evidence_id"] and len(writes(revit)) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("profile,passed", [("lean", True), ("lean", False), ("single", True)],
+                         ids=["validated", "validation-failed", "held-report"])
+async def test_interrupt_and_shutdown_during_write(pipe, revit, tmp_path, monkeypatch, profile, passed):
     received, release = threading.Event(), threading.Event()
     handler = model_handler(walls_after=2 if passed else 1)
 
@@ -266,16 +313,15 @@ async def test_interrupt_and_shutdown_during_write(pipe, revit, tmp_path, monkey
 
     revit.handler = hold_write
     monkeypatch.setenv("REVIT_BRIDGE_TIMEOUT", "20")
-    async with pipe([tool_turn(run())], "--approvals", "person") as peer:
-        sid = await initialize(peer, "person")
-        card = await peer.request("turn/start", threadId=sid, text=BRIEF)
+    script = [tool_turn(run())] if profile == "lean" else [proposal(), text_turn("Review the wall.")]
+    async with pipe(script, "--approvals", "person", profile=profile, hold_report=True) as peer:
+        sid = await initialize(peer, "person", profile)
+        card = await peer.request("turn/start", threadId=sid, text=BRIEF if profile == "lean" else SINGLE_BRIEF)
         assert card["result"]["state"] == "card"
         second = (await peer.request("thread/start"))["result"]["threadId"]
         blocked = await peer.send("turn/start", threadId=second, text="hold-for-interrupt")
         assert (await peer.read())["params"]["event"] == "stage"
-        async with asyncio.timeout(10):
-            while not (tmp_path / "model-waiting").exists():
-                await asyncio.sleep(0.01)
+        await wait_for_model(tmp_path)
 
         approval = await peer.send("approval/respond", threadId=sid, decision="approve")
         try:
@@ -288,11 +334,14 @@ async def test_interrupt_and_shutdown_during_write(pipe, revit, tmp_path, monkey
 
         outcome = (await peer.response(approval))["result"]
         receipt, = [e["params"]["data"] for e in peer.events if e["params"].get("event") == "execution"]
-        report = "".join(e["params"]["data"] for e in peer.events if e["params"].get("event") == "token")
-        assert outcome["execution"] == receipt and receipt["success"] is passed
-        assert receipt["validation"]["passed"] is passed
-        summary = "create_wall: passed" if passed else "create_wall: failed"
-        assert outcome["text"] == report and summary in report
+        assert receipt["success"] is passed and receipt["validation"]["passed"] is passed
+        if profile == "single":
+            assert outcome["code"] == "turn_interrupted"
+        else:
+            assert outcome["execution"] == receipt
+            report = "".join(e["params"]["data"] for e in peer.events if e["params"].get("event") == "token")
+            summary = "create_wall: passed" if passed else "create_wall: failed"
+            assert outcome["text"] == report and summary in report
         assert (await peer.response(shutdown))["result"] == {}
         assert await asyncio.to_thread(peer.p.wait, 10) == 0
         row, = Ledger().recent()

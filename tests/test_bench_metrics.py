@@ -113,6 +113,11 @@ def test_task_file_validation(tmp_path):
     ("1", "1,2,3", False), ("2", "1,2,3", False), ("3", "1,2,3", False),
     ("一层", "十一层", False), ("一层", "在一层", True),
     ("地下十", "地下十一", False), ("地下十", "地下十层", True),
+    ("一", "零一", False), ("一", "一零", False), ("一", "亿一", False), ("一", "一亿", False),
+    ("3", ".3", False), ("3", "Value: \uff0e3", False), ("3", "3\uff0e5", False),
+    ("3", "3\uff0c000", False), ("3", "1\uff0c3", False), ("3", "3\uff0e", True),
+    *(("1", "1" + unit, False) for unit in "十百千万亿"),
+    ("1万", "共有1万元", True), ("1", "1元", True),
 ])
 def test_expect_text_token_boundaries(value, reply, correct):
     query = {"kind": "query", "expect_text": [value]}
