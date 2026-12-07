@@ -22,7 +22,8 @@ from revit_harness.llm import (
 
 
 PLANNER = "planner"
-_UNUSED_ROLES = {"supervisor", "analyst", "reviewer", "looker", "scout", "optimizer"}
+LOOKER = "looker"
+_UNUSED_ROLES = {"supervisor", "analyst", "reviewer", "scout", "optimizer"}
 
 ENV_ENTRY = "environment"
 _HOST_LABEL = re.compile(r"[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?")
@@ -52,6 +53,7 @@ class ModelEntry:
     max_tokens_param: str | None = None
     reasoning_effort: str | None = None
     timeout_s: int | None = None
+    vision: bool = False
 
     def api_key(self) -> str:
         """Read the key at call time so rotations take effect immediately."""
@@ -199,14 +201,14 @@ def _entry(name: str, position: int, raw, problems: list[str], allow_http: bool)
     effort = (_one_of(f"{prefix}.reasoning_effort", raw["reasoning_effort"], REASONING_EFFORTS, problems)
               if "reasoning_effort" in raw else None)
     timeout_s = _timeout_s(f"{prefix}.timeout_s", raw["timeout_s"], problems) if "timeout_s" in raw else None
-    # Accept the optional flag in existing model files.
     if type(raw.get("vision", False)) is not bool:
         problems.append(f"{prefix}.vision: must be a boolean")
     if len(problems) > before:
         return None
     return ModelEntry(name=name, base_url=base_url, model=model, api_key_env=key_env,
                       max_tokens=max_tokens, temperature=temperature, label=label,
-                      api=api, max_tokens_param=tokens_param, reasoning_effort=effort, timeout_s=timeout_s)
+                      api=api, max_tokens_param=tokens_param, reasoning_effort=effort, timeout_s=timeout_s,
+                      vision=raw.get("vision", False))
 
 
 def parse_models(data, path: Path, *, allow_http: bool = False) -> ModelsFile:
@@ -239,7 +241,7 @@ def parse_models(data, path: Path, *, allow_http: bool = False) -> ModelsFile:
         if "roles" not in data:
             problems.append("roles: missing (roles.planner is required)")
         elif not isinstance(named, dict):
-            problems.append("roles: must be a mapping of roles (planner) to entry names")
+            problems.append("roles: must be a mapping of roles (planner, looker) to entry names")
         else:
             unused = _UNUSED_ROLES.intersection(named)
             if unused:
@@ -247,8 +249,8 @@ def parse_models(data, path: Path, *, allow_http: bool = False) -> ModelsFile:
             for role, target in named.items():
                 if role in unused:
                     continue
-                if role != PLANNER:
-                    problems.append(f"roles: {shown_field(role)} is not a role (planner)")
+                if role not in (PLANNER, LOOKER):
+                    problems.append(f"roles: {shown_field(role)} is not a role (planner, looker)")
                 elif not isinstance(target, str) or not isinstance(models, dict) or target not in models:
                     problems.append(f"roles.{role}: must name an entry under models")
                 else:
@@ -284,12 +286,12 @@ def _target(entry: ModelEntry, models: ModelsFile | None) -> ModelTarget:
     return ModelTarget(llm=LLMSettings(entry.base_url, entry.model, key), entry=entry.name,
                        max_tokens=entry.max_tokens, temperature=entry.temperature, api=entry.api,
                        max_tokens_param=entry.max_tokens_param, reasoning_effort=entry.reasoning_effort,
-                       timeout_s=entry.timeout_s)
+                       timeout_s=entry.timeout_s, vision=entry.vision)
 
 
 def resolve(role: str, models: ModelsFile | None = None, *, allow_http: bool = False) -> ModelTarget:
     """Read the role's current key. An absent models file uses the shared environment entry."""
-    if role != PLANNER:
+    if role not in (PLANNER, LOOKER) or role == LOOKER and models is None:
         raise ValueError(f"unknown role {role!r}")
     return _target(models.entry(role) if models else _environment_entry(allow_http), models)
 

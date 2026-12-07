@@ -16,7 +16,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from revit_harness import cli
 from revit_harness.config_file import ConfigError
 from revit_harness.console import Output
-from revit_harness.driver import raise_for_status, request_label
+from revit_harness.context import RawContext, context_error
+from revit_harness.driver import binding_label, raise_for_status
 from revit_harness.errors import ApiError
 from revit_harness.llm import LLMError
 from revit_harness.service import Approvals, Service
@@ -42,9 +43,11 @@ class Arguments(BaseModel):
 
 class Request(Arguments):
     """Send one designer message to the configured planner. Sessions live in this server process's memory.
+    Attach optional raw context items (elements, image, points or text) to this turn.
     This turn can read Revit and prepare a proposal. It returns assistant text, a card, a form or an error."""
 
     message: str = Field(max_length=MAX_MESSAGE_CHARS, description="The designer's message in their own words.")
+    context: RawContext = Field(default_factory=list, description="Raw items attached to this turn.")
     session_id: str | None = Field(None, description=SESSION_ID + " Omit to start a new conversation.")
     profile: str | None = Field(None, description="Optional owner-configured lean profile for this turn.")
     language: Literal["en", "zh"] | None = Field(None, description="Optional reply language, English or Chinese.")
@@ -262,8 +265,8 @@ def approval_prompt(spec, pack, redactor, *, structured=False):
                 shown += " (default; the request sent null)"
             elif unset or (binding and binding.source == "default"):
                 shown += " (default, not set by the request)"
-        if not structured and binding and binding.source in ("designer", "preference"):
-            shown += " (" + request_label(binding.source, spec.language == "zh") + ")"
+        if not structured and binding and (label := binding_label(binding, spec.language == "zh")):
+            shown += " (" + label + ")"
         lines.append(f"  {_prompt_field(name, redactor, label=True)} = {shown}")
     if spec.task:
         lines.append(task_label + _prompt_text(_prompt_redact(spec.task, redactor), max_length=300))
@@ -295,6 +298,12 @@ class MCPHost:
         tools = []
         for name, model in INPUTS.items():
             schema = model.model_json_schema()
+            if model is Request:
+                # Extend the v1 request fields with the optional attachment schema.
+                # Close the composed object only after both sets of properties are evaluated.
+                context = schema["properties"].pop("context")
+                schema["allOf"] = [{"properties": {"context": context}}]
+                schema["unevaluatedProperties"] = schema.pop("additionalProperties")
             description = " ".join(schema.pop("description").split()) + " " + RULE
             output = STATUS_RESULT if model is Status else TURN_RESULT
             tools.append(types.Tool(name=name, description=description, input_schema=schema,
@@ -311,8 +320,9 @@ class MCPHost:
                 raise ApiError(404, "unknown_tool")
             try:
                 args = model.model_validate(params.arguments or {})
-            except ValidationError:
-                raise ApiError(422, "invalid_arguments", "Supply the fields described by the tool schema.") from None
+            except ValidationError as exc:
+                detail = "Supply the fields described by the tool schema."
+                raise ApiError(422, "invalid_arguments", context_error(exc, detail) if model is Request else detail) from None
             session_id = getattr(args, "session_id", None)
             token = self.context.set(ctx)
             try:
@@ -354,7 +364,7 @@ class MCPHost:
                         sid = (await self.service.thread_start(profile, args.language))["thread_id"]
                     else:
                         self.service.configure_thread(sid, profile, args.language)
-                    stream = self.service.turn_start(sid, args.message)
+                    stream = self.service.turn_start(sid, args.message, context=args.context)
                 elif isinstance(args, Answer):
                     stream = self.service.turn_answer(sid, args.answers)
                 else:

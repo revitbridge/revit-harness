@@ -1,4 +1,6 @@
 """Model-call accounting and opt-in request capture for one CLI session."""
+import base64
+import hashlib
 import json
 import threading
 from collections import defaultdict
@@ -49,6 +51,27 @@ class Redactor:
         return value
 
 
+def request_projection(value):
+    """Copy both wire formats without retaining pixels in request traces."""
+    if isinstance(value, list):
+        return [request_projection(item) for item in value]
+    if isinstance(value, dict):
+        if value.get("type") in ("image_url", "input_image") and "image_url" in value:
+            url = value["image_url"]
+            url = url.get("url") if isinstance(url, dict) else url
+            if isinstance(url, str) and url.startswith("data:"):
+                try:
+                    raw = base64.b64decode(url.partition(",")[2], validate=True)
+                except ValueError:
+                    return {"type": value["type"], "image_url": "[invalid image]"}
+                digest = "sha256:" + hashlib.sha256(raw).hexdigest()
+                ref = value["image_url"]
+                return {**value, "image_url": {**ref, "url": digest} if isinstance(ref, dict) else digest,
+                        "bytes": len(raw)}
+        return {key: request_projection(item) for key, item in value.items()}
+    return value
+
+
 class CallTrace(ports.MemoryCallLog):
     """Usage and request capture shared by active conversations."""
     include_failed = True
@@ -96,7 +119,7 @@ class CallTrace(ports.MemoryCallLog):
             except FileExistsError:
                 continue
         with out:
-            data = {"request": request, "reply": reply}
+            data = {"request": request_projection(request), "reply": reply}
             if calls:
                 data["tool_calls"] = calls
             json.dump(self.redactor.clean(data), out, ensure_ascii=False)

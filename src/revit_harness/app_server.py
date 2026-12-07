@@ -11,6 +11,7 @@ from pydantic import AliasChoices, BaseModel, ConfigDict, Field, ValidationError
 from revit_harness import __version__, cli
 from revit_harness.config_file import ConfigError
 from revit_harness.console import Output
+from revit_harness.context import RawContext, context_error
 from revit_harness.driver import raise_for_status
 from revit_harness.errors import ApiError
 from revit_harness.service import Approvals, Service
@@ -42,6 +43,7 @@ class Thread(Params):
 
 class StartTurn(Thread):
     text: str
+    context: RawContext = Field(default_factory=list)
     answers: dict | None = None
 
 
@@ -69,6 +71,22 @@ STREAMS = {"turn/start": "turn_start", "turn/answer": "turn_answer", "approval/r
 
 def invalid_number(value):
     raise ValueError("Invalid JSON number")
+
+
+MAX_REQUEST_BYTES = 32 * 1024 * 1024
+
+
+def read_request_line(reader):
+    """Return None for an oversized frame, consuming through its newline or EOF."""
+    raw = reader.readline(MAX_REQUEST_BYTES + 2)  # allow a CRLF after the payload
+    data = raw.encode("utf-8") if isinstance(raw, str) else raw
+    ending = 2 if data.endswith(b"\r\n") else int(data.endswith(b"\n"))
+    if len(data) - ending <= MAX_REQUEST_BYTES:
+        return data
+    newline = "\n" if isinstance(raw, str) else b"\n"
+    while raw and not raw.endswith(newline):
+        raw = reader.readline(64 * 1024)
+    return None
 
 
 class AppServer:
@@ -180,9 +198,10 @@ class AppServer:
             return False
         try:
             args = METHODS[method].model_validate(request.get("params", {}))
-        except ValidationError:
+        except ValidationError as exc:
             if not notification:
-                self.error(request_id, -32602, "Invalid params")
+                detail = context_error(exc, "Invalid params") if method == "turn/start" else "Invalid params"
+                self.error(request_id, -32602, detail)
             return False
         action = self.handle(request_id, method, args, notification)
         if method in STREAMS:
@@ -206,8 +225,11 @@ async def serve(options, reader):
             harness, redactor, _ = cli.build(cli.BuildOptions.from_cli(options), output=out)
             server = AppServer(harness, options.approvals, options.client_name, redactor,
                                lambda line: print(line, flush=True), out.diagnostic)
-            while raw := await asyncio.to_thread(reader.readline):
-                if await server.line(raw):
+            while True:
+                raw = await asyncio.to_thread(read_request_line, reader)
+                if raw is None:
+                    server.error(None, -32600, "Request line exceeds 32 MiB.")
+                elif not raw or await server.line(raw):
                     break
             if server.running:
                 await asyncio.gather(*server.running)

@@ -43,14 +43,14 @@ and use its configured model entries. A request cannot define a profile.
 | --- | --- |
 | `initialize` | Send `clientInfo: {name, version}` once. Returns `serverInfo`, `protocolVersion: 1`, default `profile` and `approvals`. |
 | `thread/start` | Optional `profile`, `language` and `entry` (`neutral`, `terminal` or `mcp`). Returns `threadId`. |
-| `turn/start` | `threadId`, `text` and optional verified-form `answers` (`ask_id` and `items`). Streams events and returns the outcome. |
+| `turn/start` | `threadId`, `text`, optional raw `context` and optional verified-form `answers` (`ask_id` and `items`). Streams events and returns the outcome. |
 | `turn/answer` | `threadId` and `replies`, one string per displayed question. Streams the follow-up turn. |
 | `approval/respond` | `threadId`, `decision` (`approve` or `decline`). Acts on the pending card. |
 | `call` | `tool`, typed `params`, optional `task` and `dryRun`. Opens a fresh thread. Read-only packs return their results directly. |
 | `thread/status` | `threadId`. Returns the pending card or form without calling a model. |
 | `turn/interrupt` | `threadId`. Returns `{interrupted: true}` when it cancels a turn, which completes with `code: turn_interrupted`. Returns `{interrupted: false}` when idle or when an approved write is already executing. That write finishes and the client receives its result and report. The ledger is authoritative. |
 | `shutdown` | Empty parameters. Completes and reports approved writes already executing, cancels other active turns, and sends all turn outcomes and responses before returning an empty object and exiting. The ledger is authoritative for writes. |
-| `event` (server notification) | `{threadId, turnId, event, data}`. Engine names and payloads are preserved, including `stage`, `token`, `tool`, `usage`, `questions`, `spec`, `execution`, `error` and `done`. |
+| `event` (server notification) | `{threadId, turnId, event, data}`. Engine names and payloads are preserved, including `context`, `look`, `stage`, `token`, `tool`, `usage`, `questions`, `spec`, `execution`, `error` and `done`. |
 | `turn/completed` (server notification) | `{threadId, turnId, outcome}`, once per completed turn. The successful request response follows with the same outcome. |
 
 Start with `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"studio","version":"1"}}}`.
@@ -72,9 +72,44 @@ immediately in person mode. The ledger records `designer:app:<name>`, using
 `--client-name NAME` or the initialization name, lowercased and sanitized to
 `[a-z0-9_-]` with a 32-character limit.
 
+### What a visual client sends and what the harness does with it
+
+A client displays the designer's selection, sketch, notes or images and sends
+the raw items in a turn's optional `context` list. The harness interprets them.
+A turn accepts up to 16 items. Each item accepts an optional `note` of up to
+500 characters. Notes and text together may total 8000 characters per turn.
+Unknown types and fields are invalid.
+
+| Item | Raw fields | Harness handling and limits |
+| --- | --- | --- |
+| `elements` | `ids: [4242, 4243]` | Up to 200 integer IDs in 1..2^63-1 per turn. The harness reads the IDs in Revit, including category, type, family, level and available length information. Missing IDs end the turn with `unknown_element` before any model call. The user block carries the facts and their `result:` evidence. Element-ID bindings show "from your selection". |
+| `image` | `media_type`, `data` | Up to four base64 PNG or JPEG images per turn, each at most 4 MiB decoded. The harness checks the declared type and accepts header dimensions up to 16384 pixels per side. |
+| `points` | `points: [[120,350],[6120,350]]`, `unit: "mm"`, optional `view` | Up to 200 points per turn. Each has two or three finite coordinates in -1e9..1e9. The planner receives the unit and view (up to 200 characters). The card shows when a model-chosen position matches a whole sketch point so the designer can check it. |
+| `text` | `text: "North window"` | Up to 4000 characters per text item. The planner receives the text under "client note". |
+
+With `vision: true` on the selected planner entry, the planner receives the
+images directly. Otherwise the harness sends all the attachments' images in one
+call to the configured `roles.looker` entry if it has `vision: true`. Its
+description appears as "description of an attached image (may be wrong)".
+Usage and traces identify this call as `looker`. It shares the turn's model-call
+budget with the planner. Without either vision route an attached image ends the
+turn with `no_vision_model`.
+
+With a vision route, the planner can call `look()` or `look({"view":"active"})` once per turn to
+inspect the visible Revit view when no image was attached or when reads leave
+an appearance or layout question unanswered. The bridge exports the visible
+region as PNG at up to 1600 pixels wide and 1 MiB. The same vision routing
+applies. For a text planner, the looker's description arrives in the function result.
+Clients receive a `context` event with counts and element facts and a `look`
+event with the captured media type, dimensions, byte count and SHA-256.
+
+Context is data. A note, image, sketch or description cannot authorize a write.
+Each model card needs a person's approval. Conversation history retains only an
+attachment-count marker alongside the designer's message.
+
 ## What is not in the harness
 
-Multi-role loops, mentions, sketches, saved workflows, multi-step plans and view captures are outside the framework. A visual client attaches through the service protocol.
+Multi-role planning loops, mentions, sketch editing, saved workflows and multi-step plans are outside the framework. A visual client attaches through the service protocol.
 
 ## Command line
 
@@ -114,6 +149,7 @@ from stdin. Both `run` and `chat` accept the following options.
 | `--label TEXT`, `--trace FILE` | Attach a run label and append one usage row per model call. |
 | `--trace-requests DIR` | Save the conversation sent to each model and the reply. |
 | `--debug` | Include redacted tracebacks in exception diagnostics. |
+| `--image FILE`, `--elements 1,2,3`, `--context-json FILE\|-` | Attach image files (repeatable), IDs, and/or a JSON list. In chat, flags apply to the first message. For `--context-json -`, chat reads one JSON line before the first command and run reads stdin through EOF. |
 
 `run --confirm never` (the default) displays the card and exits. With
 `--confirm ask`, an interactive terminal asks `Run this? [y/N]`. Piped
@@ -149,7 +185,7 @@ each chat command, including the first.
 
 | Chat command | Action |
 | --- | --- |
-| `{"message":"Which levels exist?"}` | Start a turn. |
+| `{"message":"Which levels exist?"}` | Start a turn. Include an optional `context` list on the same command to attach items to that turn. |
 | `{"answers":["L1","2"]}` | Answer the displayed questions in order. |
 | `{"confirm":true}` or `{"confirm":false}` | Confirm or decline the pending card. |
 | `{"profile":"lean"}` | Switch profiles for subsequent turns. |
@@ -189,7 +225,7 @@ the trace and can have a row without an engine usage event.
 request body, reply text and any returned tool calls. The directory can be
 reused across runs. These files contain prompts, model data and conversation
 history. Only enable them when you intend to retain that content. Headers
-are excluded and configured credentials are redacted on output.
+are excluded and configured credentials are redacted on output. Image parts are recorded only as byte counts and SHA-256 hashes.
 
 ## The lean loop
 
@@ -208,9 +244,13 @@ harness checks types, resolves Revit choices and binds evidence. A unique
 case- or whitespace-insensitive match shows the supplied and resolved
 spellings on the card.
 
-On a lean card, each supplied non-choice value is labeled "from your request"
-when its literal or number appears in the request or a form answer, or "chosen
-by the model" otherwise. The card also shows the pack defaults that will apply
+On a lean card, supplied non-choice values show "from your request" when their
+literal or number appears in the request or a form answer. A sketch alone never
+states a value for the designer. When all coordinates of a proposed millimeter
+position equal one sketch point, the card labels each coordinate without a request
+match "matches your sketch, chosen by the model". Review these alongside the other
+values labeled "chosen by the model", including move and copy displacements without
+a request match. The card also shows the pack defaults that will apply
 and the Revit read behind each resolved choice. The terminal shows the parameter
 ID beside each form question.
 
@@ -260,7 +300,7 @@ form in the same message prevents either from being released. After confirmation
 the harness reports element IDs, validation details, warnings and failed
 preconditions directly from the receipt.
 
-The planner has up to four model requests per designer turn. To lower that
+The planner and optional looker share up to four model requests per designer turn. To lower that
 limit for `--profile lean`, set its budget in the harness file.
 
 ```yaml
@@ -322,14 +362,16 @@ card. An open form consumes one answer per question.
 `--only choose-level another-id` selects tasks in file order.
 `--skip-requires NAME` skips tasks listing that requirement. Literal
 placeholder IDs have their own skip unless `--include-placeholder-ids` is
-set. Use `--tasks default` for the bundled task file or pass a YAML path.
+set. Tasks accept the same raw `context` list on their first message. An image may use
+`{type: image, path: window.png}` with the path relative to the task file.
+Use `--tasks default` for the bundled task file or pass a YAML path.
 `bench run --list-tasks` shows the selected tasks. A task's
 `execution: {success: false, ...}` supplies its synthetic receipt in the default run mode.
 
 The bench never writes to the model. Use `--run auto` to report whether an
 unattended caller would be refused. The bench scores a proposed write card,
 records `lean_needs_person` and exits 6.
-`needs_confirmation` counts correct cards that include a value labeled "chosen by the model".
+`needs_confirmation` counts correct cards that include a model-chosen value, including a sketch match.
 A remote Revit endpoint requires `--allow-remote`.
 
 Results go to `./bench-results/<label>.json` or the directory given by
@@ -353,7 +395,7 @@ precedence. Exit 0 means all comparisons passed.
 ## Configuration
 
 Copy `models.example.yml` to `models.yml` and set `roles.planner` to an entry
-under `models`. Older role mappings are accepted with one unused-roles notice.
+under `models`. Set `roles.looker` to a vision entry for image description with a text-only planner. Older role mappings are accepted with one unused-roles notice.
 With no file, set `LLM_BASE_URL`, `LLM_MODEL` and `LLM_API_KEY`.
 Both `base_url` and `LLM_BASE_URL` require HTTPS unless the host is loopback
 or you explicitly allow HTTP with `LLM_ALLOW_HTTP=1` or `check --allow-http`.

@@ -25,6 +25,10 @@ uv run revit-harness check --models models.example.yml --harness harness.example
   Only a structured call supplies the tool and values for unattended execution.
 
 - Client approval wording belongs in the entry. Visual clients attach through the protocol.
+- Context is turn-local data and never authorizes a write. Only the harness reads
+  element facts, interprets images or decides to capture the view.
+- Never log image bytes or base64, including in errors, events, the ledger or
+  request traces. Record image dimensions, sizes and hashes.
 
 - The engine reaches models, Revit, time and the call log only through the
   bound ports. Bind in the consuming task with `Harness.bound()` or

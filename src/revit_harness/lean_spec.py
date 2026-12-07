@@ -8,7 +8,7 @@ from revit_bridge.spec.models import ParamBinding, Source, TaskSpec
 from revit_bridge.spec.rules import reconcile, validate_spec
 
 from revit_harness.direct_reads import try_read
-from revit_harness.driver import request_label
+from revit_harness.driver import binding_label
 from revit_harness.errors import ApiError
 from revit_harness.lean_context import Reads, choice_source, compact
 from revit_harness.ports import current
@@ -106,6 +106,21 @@ def _match(value, options, name):
     raise ApiError(422, "invalid_choice", f"{name}: {problem} choice {compact(value)}. Valid values: {available}")
 
 
+def _sketch_matches(pack, params, points):
+    if not points or pack.name in ("move_elements", "copy_elements"):
+        return set()
+    units = {p["name"]: p.get("unit") for p in pack.parameters}
+    matches = set()
+    # Exact prefixes exclude displacements, offsets and angles even when measured in mm.
+    for prefix in ("", "start_", "end_", "axis_start_", "axis_end_", "center_", "origin_"):
+        axes = "xyz" if prefix + "z" in units else "xy"
+        names = [prefix + axis for axis in axes]
+        if all(units.get(n) == "mm" and type(params.get(n)) in (int, float) for n in names):
+            if tuple(params[n] for n in names) in points:
+                matches.update(names)
+    return matches
+
+
 async def run_pack(tool, params, task, session, *, reads=None, direct=False):
     """Build and validate the same pack spec for model proposals and structured calls."""
     revit = current().revit
@@ -128,6 +143,7 @@ async def run_pack(tool, params, task, session, *, reads=None, direct=False):
                     texts.extend((answer["label"], _literal(answer["value"])))
             else:
                 texts.append(answers)
+    sketch_matches = _sketch_matches(pack, params, reads.sketch_points) if not direct else set()
     bindings, defaults, inputs = [], [], {}
     for p in pack.parameters:
         key = p["name"]
@@ -147,11 +163,14 @@ async def run_pack(tool, params, task, session, *, reads=None, direct=False):
         binding = ParamBinding(name=key, value=value, unit=p.get("unit"), source=Source.tool, evidence="")
         if direct:
             inputs[key] = {"value": value, "source": "designer", "evidence": f"call:{key}={_literal(value)}"}
-        if choice_source(p):
-            choices = await reads.choices(p, supplied=value if direct else None)
+        selected = reads.selection_choices(p, value) if reads.selection and not direct else []
+        if selected or choice_source(p):
+            choices = selected or await reads.choices(p, supplied=value if direct else None)
             binding.value, binding.evidence = _match(value, choices, key)
             if direct:
                 binding.display = f"{compact(binding.value)} (designer: {inputs[key]['evidence']})"
+            elif selected and not choice_source(p) and p.get("source") == "designer":
+                binding.source = Source.designer
             elif binding.value != value:
                 binding.display = f"{compact(binding.value)} (from {compact(value)})"
         elif direct:
@@ -160,10 +179,12 @@ async def run_pack(tool, params, task, session, *, reads=None, direct=False):
             span = next((span for text in texts if (span := _request_span(text, value, binding.unit))), None)
             if span:
                 binding.source, binding.evidence = Source.designer, "literal:" + span
+            elif key in sketch_matches:
+                binding.source, binding.evidence = Source.preference, "preference:sketch_match"
             else:
                 binding.source, binding.evidence = Source.preference, "preference:model_choice"
-            label = request_label(binding.source, session.chinese)
-            binding.display = f"{compact(value)}{(' ' + binding.unit) if binding.unit else ''} ({label})"
+        if not direct and (label := binding_label(binding, session.chinese)):
+            binding.display = f"{compact(binding.value)}{(' ' + binding.unit) if binding.unit else ''} ({label})"
         bindings.append(binding)
     spec = TaskSpec(task=task, action={"kind": "run_tool", "tool": name}, parameters=bindings,
                     snapshot_fingerprint=reads.snapshot.fingerprint,

@@ -1,6 +1,7 @@
 """Revit ports for the local TCP add-in and the package's on-disk stores."""
 from __future__ import annotations
 
+from revit_bridge import view_commands
 from revit_bridge.capabilities import ToolStore
 from revit_bridge.evidence.ledger import Ledger
 from revit_bridge.execution import run_pack
@@ -33,6 +34,10 @@ class LocalRevit:
         except OSError as exc:
             endpoint = self._client or RevitSettings.from_env()
             raise revit_unreachable(exc, endpoint=f"{endpoint.host}:{endpoint.port}") from None
+
+    async def capture_active_view(self):
+        return await view_commands.capture_view_image(await self.client(), ledger=self.ledger,
+                                                      host=self.host, scope=self.scope)
 
     async def disconnect(self):
         if self._client is not None:

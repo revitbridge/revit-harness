@@ -42,3 +42,15 @@
   message: "Create a 3000 mm high Basic Wall from (0,0) to (6000,0). Ask me which level first."
   answers: ["Use F2."]
   expect: {tool: create_wall, params: {level_name: F2, height: 3000}, max_turns: 3}
+- id: selected-wall-type
+  kind: query
+  message: "What is the type of the attached element?"
+  context: [{type: elements, ids: [4242]}]
+  placeholder_ids: true
+  expect_text: ["Basic 200"]
+  expect: {max_turns: 1}
+- id: sketched-grid
+  kind: tool
+  message: "Make grid G along the attached sketch."
+  context: [{type: points, points: [[120, 350], [6120, 350]], unit: mm, view: L1}]
+  expect: {tool: create_grid, params: {name: G, start_x: 120, start_y: 350, end_x: 6120, end_y: 350}, max_turns: 1}

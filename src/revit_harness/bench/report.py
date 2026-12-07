@@ -162,7 +162,8 @@ def compare(before: dict, after: dict) -> int:
     code = 0
     for field, name in (("tasks_sha256", "task-file hash"), ("package_version", "package version"),
                         ("entry", "entry"), ("mode", "execution mode")):
-        if before.get(field) != after.get(field):
+        default = "synthetic" if field == "mode" else None
+        if before.get(field, default) != after.get(field, default):
             print(f"NOTE: {name} differs: before {before.get(field, 'unknown')}, after {after.get(field, 'unknown')}.")
             code = 3
     incomplete = [side for side, data in (("before", before), ("after", after)) if data.get("incomplete")]

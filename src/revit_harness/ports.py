@@ -46,7 +46,7 @@ def stream(target: ModelTarget, context: list[dict], *, tools: list[dict] | None
 
 
 class ModelPort(Protocol):
-    async def resolve(self, role: str) -> ModelTarget: ...
+    async def resolve(self, role: str) -> ModelTarget | None: ...
     async def resolve_entry(self, name: str) -> ModelTarget | None: ...
 
     def stream(self, target: ModelTarget, context: list[dict], *, tools: list[dict] | None,
@@ -61,8 +61,10 @@ class FileModels:
     allow_http: bool = False
     stream = staticmethod(stream)
 
-    async def resolve(self, role: str) -> ModelTarget:
-        if role != models.PLANNER:
+    async def resolve(self, role: str) -> ModelTarget | None:
+        if role == models.LOOKER and (not self.models or role not in self.models.roles):
+            return None
+        if role not in (models.PLANNER, models.LOOKER):
             raise llm.LLMError("Unknown model role", 400)
         if self.models is None and not any(os.environ.get(k) for k in ("LLM_BASE_URL", "LLM_MODEL", "LLM_API_KEY")):
             return ModelTarget(llm.LLMSettings("", "", ""), title=self.title)
@@ -93,6 +95,7 @@ class RevitPort(Protocol):
     ledger: Ledger
 
     async def client(self) -> RevitClient: ...
+    async def capture_active_view(self) -> dict: ...
     async def snapshot_now(self, client: RevitClient, categories: list[str] | None = None) -> ProjectSnapshot: ...
     def list_packs(self, *, catalog: bool = False) -> list[dict]: ...
     def pack_for(self, spec: TaskSpec) -> SolidifiedTool | None: ...

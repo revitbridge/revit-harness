@@ -11,6 +11,15 @@ def request_label(source, chinese):
     return "模型选择" if chinese else "chosen by the model"
 
 
+def binding_label(binding, chinese):
+    if binding.evidence == "preference:sketch_match":
+        return "与你的草图一致，由模型选择" if chinese else "matches your sketch, chosen by the model"
+    if binding.evidence.startswith("result:selection_") and binding.evidence.endswith(".id"):
+        return "来自你的选择" if chinese else "from your selection"
+    if binding.source in ("designer", "preference"):
+        return request_label(binding.source, chinese)
+
+
 def message_language(text, language):
     return language or ("zh" if re.search(r"[\u3400-\u9fff]", text) else "en")
 
@@ -48,7 +57,9 @@ def outcome(harness, session, turn_events, *, redactor) -> dict:
         result.update(form=form, state="form")
     result["text"] = "".join(tokens)
     if errors:
-        result.update(state="error", code="turn_error", errors=errors, text=result["text"] or errors[-1]["detail"])
+        reason = errors[-1].get("error")
+        code = reason if reason in ("unknown_element", "no_vision_model", "model_call_budget") else "turn_error"
+        result.update(state="error", code=code, errors=errors, text=result["text"] or errors[-1]["detail"])
     return redactor.clean(result) if redactor is not None else result
 
 

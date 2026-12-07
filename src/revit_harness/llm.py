@@ -85,6 +85,7 @@ class ModelTarget:
     reasoning_effort: str | None = None
     timeout_s: int | None = None
     title: str | None = None
+    vision: bool = False
 
     @property
     def base_url(self) -> str:
@@ -410,6 +411,8 @@ class CallStats:
     retried: bool = False
     # Opt-in body observer. It receives the exact JSON payload, never HTTP headers.
     request_bodies: list[dict] | None = field(default=None, repr=False)
+    # Shared only by calls in one turn. Each image URL maps to its full base64 body.
+    image_marker_cache: dict[str, str] | None = field(default=None, repr=False)
 
 
 # The largest count taken as a number: beyond it a value is not a token count (and could
@@ -557,19 +560,23 @@ def _not_configured() -> LLMError:
     )
 
 
-def _check_reply(value, key: str) -> None:
-    """A provider can echo Authorization in content, errors or tool arguments."""
+def _reply_strings(value):
     if isinstance(value, str):
-        # Short tokens also occur as ordinary substrings in model and tool names.
-        if has_credential(value, key):
-            raise LLMError("Model endpoint included a credential in its reply")
+        yield value
     elif isinstance(value, list):
         for item in value:
-            _check_reply(item, key)
+            yield from _reply_strings(item)
     elif isinstance(value, dict):
         for name, item in value.items():
-            _check_reply(name, key)
-            _check_reply(item, key)
+            if isinstance(name, str):
+                yield name
+            yield from _reply_strings(item)
+
+
+def _check_reply(value, key: str) -> None:
+    """A provider can echo Authorization in content, errors or tool arguments."""
+    if any(has_credential(text, key) for text in _reply_strings(value)):
+        raise LLMError("Model endpoint included a credential in its reply")
 
 
 def _safe_delta(pending: str, token: str, key: str, previous: str, *, final=False) -> tuple[str, str]:
@@ -613,34 +620,47 @@ def _error_echoes_key(body: str, key: str) -> bool:
     return False
 
 
-_IMAGE_WINDOW = 16
+_BASE64_CHAR = r"[A-Za-z0-9+/=]"
+_BASE64_PREFIX = re.compile(_BASE64_CHAR + "{31}")
+_BASE64_TAIL = re.compile(_BASE64_CHAR + "*")
 
 
-def _image_markers(messages: list[dict]) -> dict[int, set[str]]:
-    markers = {}
+def _image_bodies(messages, cache):
+    if cache is None:
+        cache = {}
+    bodies = []
     for message in messages:
         content = message.get("content")
         if message.get("role") == "user" and isinstance(content, list):
             for part in content:
                 if isinstance(part, dict) and part.get("type") == "image_url":
-                    body = part["image_url"]["url"].partition(",")[2]
-                    if body:
-                        width = min(len(body), _IMAGE_WINDOW)
-                        windows = markers.setdefault(width, set())
-                        windows.update(body[i:i + width] for i in range(0, len(body) - width + 1, width))
-                        windows.add(body[-width:])
-    return markers
+                    url = part["image_url"]["url"]
+                    if url not in cache:
+                        cache[url] = url.partition(",")[2]
+                    if cache[url]:
+                        bodies.append(cache[url])
+    return bodies
 
 
-def _check_image_echo(value, markers):
-    if not markers:
-        return
-    text = value if isinstance(value, str) else json.dumps(value)
-    # Any 31 consecutive encoded characters contain a complete aligned 16-character
-    # window. Scan the assembled reply so SSE chunk boundaries cannot split a match.
-    for width, windows in markers.items():
-        if any(text[i:i + width] in windows for i in range(len(text) - width + 1)):
-            raise LLMError("Model endpoint echoed the image attachment")
+def _check_image_echo(text, bodies, calls=()):
+    # Scan the first 64,000 base64-run characters across reply text and arguments.
+    # A longer reply counts as an echo only if a probe hits within that prefix.
+    remaining = 64_000
+    for part in (text, *(call.arguments for call in calls)):
+        pos = 0
+        while match := _BASE64_PREFIX.search(part, pos):
+            start = match.start()
+            end = _BASE64_TAIL.match(part, match.end(), start + remaining).end()
+            # A 31-character probe every 16 positions catches a whole copied run
+            # of 31+ characters or a copy of 46+ anywhere in a longer run.
+            for offset in range(start, end - 30, 16):
+                fragment = part[offset:offset + 31]
+                if any(fragment in body for body in bodies):
+                    raise LLMError("Model endpoint echoed the image attachment")
+            remaining -= end - start
+            if remaining < 31:
+                return
+            pos = end
 
 
 def _provider_error(status: int, body: str, key: str) -> LLMError:
@@ -703,7 +723,7 @@ async def stream_completion(
     max_tokens = DEFAULT_MAX_TOKENS if max_tokens is None else max_tokens
     stats = stats if stats is not None else CallStats()
     url = completions_url(llm.base_url)
-    image_markers = _image_markers(messages)
+    image_bodies = _image_bodies(messages, stats.image_marker_cache)
     image_reply = []
     origin = _origin(url, llm.model)
     headers = {
@@ -761,7 +781,7 @@ async def stream_completion(
                             ask_usage = False
                             stats.retried = True
                             continue
-                        raise _provider_error(resp.status_code, "" if image_markers else body, llm.api_key)
+                        raise _provider_error(resp.status_code, "" if image_bodies else body, llm.api_key)
                     stats.accepted = True
                     stats.asked_usage = ask_usage
                     if stats.retried:
@@ -804,7 +824,7 @@ async def stream_completion(
                             safe, pending = _safe_delta(pending, clean_surrogates(token), llm.api_key, previous)
                             if safe:
                                 previous = safe[-1]
-                                if image_markers:
+                                if image_bodies:
                                     image_reply.append(safe)
                                 else:
                                     yield safe
@@ -819,20 +839,19 @@ async def stream_completion(
         raise LLMError(f"Model endpoint unreachable: {type(exc).__name__}", status=502) from None
     if pending:
         safe, _ = _safe_delta(pending, "", llm.api_key, previous, final=True)
-        if image_markers:
+        if image_bodies:
             image_reply.append(safe)
         else:
             yield safe
-    if image_markers:
-        text = "".join(image_reply)
-        _check_image_echo(text, image_markers)
-        _check_image_echo(calls, image_markers)
-        if text:
-            yield text
     for call in calls.values():
         _check_reply(call, llm.api_key)
     assembled = [ToolCall(id=c["id"] or f"call_{i}", name=c["name"], arguments=c["arguments"], extra=c["extra"])
                  for i, c in sorted(calls.items()) if c["name"]]
+    if image_bodies:
+        text = "".join(image_reply)
+        await asyncio.to_thread(_check_image_echo, text, image_bodies, assembled)
+        if text:
+            yield text
     if finish == "length" and not wrote and not assembled:
         raise output_limit_error(max_tokens_param, max_tokens)
     if memory is not None:
@@ -967,13 +986,13 @@ async def stream_responses(
     ``strict`` false. Usage: ``parse_responses_usage`` (``stats.asked_usage`` stays false: there
     is no option to ask with). ``LLMError`` as ``stream_completion`` raises it; a reply
     ``incomplete`` for ``max_output_tokens`` with no text and no tool call is
-    ``output_limit_error``; a reply ``failed`` names its error code."""
+    ``output_limit_error``. A failed text-only request includes the provider's error code."""
     if not llm.configured:
         raise _not_configured()
     max_tokens = DEFAULT_MAX_TOKENS if max_tokens is None else max_tokens
     stats = stats if stats is not None else CallStats()
     url = responses_url(llm.base_url)
-    image_markers = _image_markers(messages)
+    image_bodies = _image_bodies(messages, stats.image_marker_cache)
     origin = _origin(url, llm.model)
     headers = {
         "Authorization": f"Bearer {llm.api_key}",
@@ -1008,7 +1027,7 @@ async def stream_responses(
     if 300 <= resp.status_code < 400:
         raise LLMError(f"Model endpoint returned HTTP {resp.status_code}: redirects are not followed", status=502)
     if resp.status_code >= 400:
-        raise _provider_error(resp.status_code, "" if image_markers else resp.text, llm.api_key)
+        raise _provider_error(resp.status_code, "" if image_bodies else resp.text, llm.api_key)
     stats.accepted = True
     try:
         data = resp.json()
@@ -1017,8 +1036,9 @@ async def stream_responses(
     if not isinstance(data, dict):
         raise LLMError("Model endpoint answered with something that is not a responses api object", status=502)
     stats.usage = parse_responses_usage(data.get("usage"))
-    _check_image_echo(data, image_markers)
     if data.get("status") == "failed":
+        if image_bodies:
+            raise LLMError("Model endpoint reported the response failed", status=502)
         error = data.get("error") if isinstance(data.get("error"), dict) else {}
         _check_reply(error.get("code"), llm.api_key)
         code = clean_surrogates(str(error.get("code") or "unknown")[:100])
@@ -1026,7 +1046,8 @@ async def stream_responses(
     output = data.get("output") if isinstance(data.get("output"), list) else []
     _check_reply(output, llm.api_key)
     text, calls = _reply_parts(output)
-    _check_image_echo(text, image_markers)
+    if image_bodies:
+        await asyncio.to_thread(_check_image_echo, text, image_bodies, calls)
     _check_reply(text, llm.api_key)
     incomplete = data.get("incomplete_details") if isinstance(data.get("incomplete_details"), dict) else {}
     if (data.get("status") == "incomplete" and incomplete.get("reason") == "max_output_tokens"
