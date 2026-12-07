@@ -103,19 +103,29 @@ def test_task_file_validation(tmp_path):
             load_tasks(path)
 
 
-@pytest.mark.parametrize("reply,correct", [
-    ("There are 13 walls", False), ("There are 3 walls", True), ("共有3面墙", True),
-    ("3A", False), ("A3", False), ("30", False), ("13 or 3?", True),
-    ("\u00e93", False),
+@pytest.mark.parametrize("value,reply,correct", [
+    ("3", "There are 13 walls", False), ("3", "There are 3 walls", True), ("3", "共有3面墙", True),
+    ("3", "3A", False), ("3", "A3", False), ("3", "30", False), ("3", "13 or 3?", True),
+    ("3", "\u00e93", False),
+    ("3", "The height is 3.5 m.", False), ("3", "Elevation 1.3 m.", False),
+    ("3", "Length 3,000 mm.", False), ("level 3", "Level 3.5 is the roof.", False),
+    ("3000", "3000.5 mm", False), ("3", "There are 3.", True), ("3", "Counts: 3 and 5.", True),
+    ("1", "1,2,3", False), ("2", "1,2,3", False), ("3", "1,2,3", False),
+    ("一层", "十一层", False), ("一层", "在一层", True),
+    ("地下十", "地下十一", False), ("地下十", "地下十层", True),
 ])
-def test_expect_text_token_boundaries(reply, correct):
-    query = {"kind": "query", "expect_text": ["3"]}
+def test_expect_text_token_boundaries(value, reply, correct):
+    query = {"kind": "query", "expect_text": [value]}
     assert evaluate(query, [], [], reply, 1)["correct"] is correct
 
 
-def test_load_rejects_expect_text_in_message():
-    query = {"id": "echo-level", "kind": "query", "message": "Is this LEVEL   ONE?",
-             "expect_text": ["Level Two", "level\none"]}
+@pytest.mark.parametrize("message,value", [
+    ("Is this LEVEL   ONE?", "level\none"),
+    ("Which level is named Level 3?", "level 3."),
+    ("Which level is named Level 3?", "  ( level 3! ) "),
+])
+def test_load_rejects_expect_text_in_message(message, value):
+    query = {"id": "echo-level", "kind": "query", "message": message, "expect_text": ["Level Two", value]}
     with pytest.raises(ValueError, match="echo-level: expect_text"):
         load_tasks(json.dumps([query]).encode())
 

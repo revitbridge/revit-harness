@@ -1,5 +1,7 @@
 """Validation of the web host's task sets and run labels."""
 import re
+import string
+import unicodedata
 from pathlib import Path
 
 import yaml
@@ -41,7 +43,10 @@ def load_tasks(source: Path | bytes) -> list[dict]:
                 raise ValueError(f"{task_id}: expect_text requires a query and a list of nonempty strings")
             message = normalize_text(task["message"])
             for value in expected:
-                if normalize_text(value) in message:
+                normalized = normalize_text(value)
+                punctuation = "".join(c for c in normalized if unicodedata.category(c).startswith("P"))
+                needle = normalized.strip(" " + string.punctuation + punctuation) or normalized
+                if needle in message:
                     raise ValueError(f"{task_id}: expect_text value {value!r} occurs in the task message")
         mentions = task.get("mentions", [])
         if not isinstance(mentions, list) or len(mentions) > 20:

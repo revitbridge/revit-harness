@@ -22,6 +22,7 @@ READ_ONLY_PACKS = ("query_levels", "query_model_stats", "count_by_level", "list_
 READ_TOOLS = ("query", "get_project_snapshot")
 # compare: input tokens may grow by this factor before a correct task counts as worse.
 INPUT_TOLERANCE = 1.05
+CJK_NUMERALS = "〇一二三四五六七八九十百千万两"
 
 
 def is_count(value: object) -> bool:
@@ -99,7 +100,16 @@ def equal_value(actual: object, expected: object) -> bool:
     return actual == expected
 
 
-def _joins_token(char: str) -> bool:
+def _joins_token(text: str, edge: int, step: int) -> bool:
+    neighbor = edge + step
+    if not 0 <= neighbor < len(text):
+        return False
+    char = text[neighbor]
+    if char in ".,":
+        beyond = neighbor + step
+        return 0 <= beyond < len(text) and text[beyond].isdigit()
+    if char in CJK_NUMERALS:
+        return text[edge] in CJK_NUMERALS
     if not char.isalpha():
         return char.isdigit()
     # CJK scripts can place a value directly next to a word without spaces.
@@ -113,8 +123,7 @@ def _contains_token(text: str, value: str) -> bool:
     start = 0
     while (index := text.find(value, start)) != -1:
         end = index + len(value)
-        if ((index == 0 or not _joins_token(text[index - 1]))
-                and (end == len(text) or not _joins_token(text[end]))):
+        if not _joins_token(text, index, -1) and not _joins_token(text, end - 1, 1):
             return True
         start = index + 1
     return False

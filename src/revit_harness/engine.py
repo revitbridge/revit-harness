@@ -5,7 +5,7 @@ import asyncio
 import json
 import logging
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import aclosing, asynccontextmanager, contextmanager
 from copy import deepcopy
 from dataclasses import replace
@@ -39,7 +39,7 @@ _log = logging.getLogger(__name__)
 # TODO(http): request validation, rate limits, device/admin mode checks, no_model
 # HTTP responses and the clear_captures route belong to a web adapter.
 
-async def _issue_spec(session, sessions, given, confirmed_by):
+async def _issue_spec(session, sessions, given, confirmed_by, on_write_start):
     revit = ports.current().revit
     try:
         spec = TaskSpec.model_validate(given)
@@ -82,6 +82,8 @@ async def _issue_spec(session, sessions, given, confirmed_by):
         if marked and plan:
             plan.confirmed = False
         raise
+    if on_write_start is not None and pack is not None and not pack.read_only:
+        on_write_start()
     if marked and plan:
         plan.token_digest = Plan.fingerprint(conf.token)
         plan.receipt = None
@@ -603,7 +605,7 @@ class Harness:
     async def confirm(self, session: Session, *, confirmed_by: str = "designer",
                       step_id: str | None = None, run_label: str | None = None,
                       profile: HarnessProfile | str | None = None, language: str | None = None,
-                      unattended: bool | None = None) -> AsyncIterator[Event]:
+                      unattended: bool | None = None, on_write_start: Callable[[], None] | None = None) -> AsyncIterator[Event]:
         with self._turn(session):
             selected = self._profile(profile)
             plan = session.plan
@@ -626,7 +628,7 @@ class Harness:
                 selected = session.lean_card_profile or selected
                 if session.lean_card_profile and self._options(unattended).unattended:
                     raise ApiError(422, "lean_needs_person", "A person must confirm this lean proposal.")
-                projection, token = await _issue_spec(session, self._sessions, given, confirmed_by)
+                projection, token = await _issue_spec(session, self._sessions, given, confirmed_by, on_write_start)
                 session.ready_card = None
                 try:
                     execution = await _execute_pack(self._sessions, projection["tool"], projection["params"], token)

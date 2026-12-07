@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -11,6 +12,7 @@ import pytest
 from revit_bridge.evidence.ledger import Ledger
 
 from tests.fake_model import text_turn, tool_turn
+from tests.fake_revit import model_handler
 from tests.parity_cases import FAKE_KEY
 from tests.test_command_line import writes
 from tests.test_lean import ASK, BRIEF, PARAMS, run
@@ -42,7 +44,9 @@ class Peer:
         return frame
 
     async def request(self, method, **params):
-        ident = await self.send(method, **params)
+        return await self.response(await self.send(method, **params))
+
+    async def response(self, ident):
         self.events = []
         while "method" in (frame := await self.read()):
             self.events.append(frame)
@@ -65,10 +69,12 @@ def pipe(tmp_path, revit):
     # The child imports the same model fake as in-process tests. The last request can be interrupted.
     (tmp_path / "sitecustomize.py").write_text(
         "import asyncio, httpx, json, os\n"
+        "from pathlib import Path\n"
         "from tests.fake_model import FakeModel\n"
         "fake = FakeModel(json.loads(os.environ['FAKE_TURNS']))\n"
         "async def reply(req):\n"
         "    if 'hold-for-interrupt' in json.loads(req.content)['messages'][-1]['content']:\n"
+        "        Path('model-waiting').touch()\n"
         "        await asyncio.Event().wait()\n"
         "    return fake.transport.handle_request(req)\n"
         "client = httpx.AsyncClient\n"
@@ -244,3 +250,50 @@ async def test_shutdown_interrupts_running_turns(pipe):
         assert frame["result"] == {}
         assert responses == {first: "turn_interrupted", second: "turn_interrupted"}
         assert await asyncio.to_thread(peer.p.wait, 10) == 0
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("passed", [True, False], ids=["validated", "validation-failed"])
+async def test_interrupt_and_shutdown_during_write(pipe, revit, tmp_path, monkeypatch, passed):
+    received, release = threading.Event(), threading.Event()
+    handler = model_handler(walls_after=2 if passed else 1)
+
+    def hold_write(request):
+        if "Wall.Create(document" in request.get("params", {}).get("code", ""):
+            received.set()
+            assert release.wait(15)
+        return handler(request)
+
+    revit.handler = hold_write
+    monkeypatch.setenv("REVIT_BRIDGE_TIMEOUT", "20")
+    async with pipe([tool_turn(run())], "--approvals", "person") as peer:
+        sid = await initialize(peer, "person")
+        card = await peer.request("turn/start", threadId=sid, text=BRIEF)
+        assert card["result"]["state"] == "card"
+        second = (await peer.request("thread/start"))["result"]["threadId"]
+        blocked = await peer.send("turn/start", threadId=second, text="hold-for-interrupt")
+        assert (await peer.read())["params"]["event"] == "stage"
+        async with asyncio.timeout(10):
+            while not (tmp_path / "model-waiting").exists():
+                await asyncio.sleep(0.01)
+
+        approval = await peer.send("approval/respond", threadId=sid, decision="approve")
+        try:
+            assert await asyncio.to_thread(received.wait, 10)
+            assert (await peer.request("turn/interrupt", threadId=sid))["result"] == {"interrupted": False}
+            shutdown = await peer.send("shutdown")
+            assert (await peer.response(blocked))["result"]["code"] == "turn_interrupted"
+        finally:
+            release.set()
+
+        outcome = (await peer.response(approval))["result"]
+        receipt, = [e["params"]["data"] for e in peer.events if e["params"].get("event") == "execution"]
+        report = "".join(e["params"]["data"] for e in peer.events if e["params"].get("event") == "token")
+        assert outcome["execution"] == receipt and receipt["success"] is passed
+        assert receipt["validation"]["passed"] is passed
+        summary = "create_wall: passed" if passed else "create_wall: failed"
+        assert outcome["text"] == report and summary in report
+        assert (await peer.response(shutdown))["result"] == {}
+        assert await asyncio.to_thread(peer.p.wait, 10) == 0
+        row, = Ledger().recent()
+        assert len(writes(revit)) == 1 and row["id"] == receipt["evidence_id"]

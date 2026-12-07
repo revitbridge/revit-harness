@@ -139,7 +139,7 @@ class AppServer:
         if method == "shutdown":
             if self.running:
                 self.service.cancel_all_turns()
-                # Deliver each interrupted outcome and response before acknowledging shutdown.
+                # In-flight writes still owe the client a receipt and report before shutdown.
                 await asyncio.gather(*self.running)
             return {}
         stream = getattr(self.service, STREAMS[method])(**params)

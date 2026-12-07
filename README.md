@@ -48,8 +48,8 @@ and use its configured model entries. A request cannot define a profile.
 | `approval/respond` | `threadId`, `decision` (`approve` or `decline`) and optional `stepId`. Acts on the pending card. |
 | `call` | `tool`, typed `params`, optional `task` and `dryRun`. Opens a fresh thread. Read-only packs return their results directly. |
 | `thread/status` | `threadId`. Returns the pending card, form or plan without calling a model. |
-| `turn/interrupt` | `threadId`. Cancels active work and returns `{interrupted: true}`, or `false` when idle. An interrupted turn completes with `code: turn_interrupted`. |
-| `shutdown` | Empty parameters. Cancels running turns, sends their interrupted outcomes and responses, returns an empty object and exits. |
+| `turn/interrupt` | `threadId`. Returns `{interrupted: true}` when it cancels a turn, which completes with `code: turn_interrupted`. Returns `{interrupted: false}` when idle or when an approved write is already executing. That write finishes and the client receives its result and report. The ledger is authoritative. |
+| `shutdown` | Empty parameters. Completes and reports approved writes already executing, cancels other active turns, and sends all turn outcomes and responses before returning an empty object and exiting. The ledger is authoritative for writes. |
 | `event` (server notification) | `{threadId, turnId, event, data}`. Engine names and payloads are preserved, including `stage`, `token`, `tool`, `usage`, `questions`, `ask_selection`, `spec`, `review`, `plan`, `execution`, `capture_context`, `image_notice`, `view_image`, `missing_tool`, `error` and `done`. |
 | `turn/completed` (server notification) | `{threadId, turnId, outcome}`, once per completed turn. The successful request response follows with the same outcome. |
 
@@ -351,9 +351,14 @@ read-only pack. A query with `expect_text: ["Level 1", "Level 2"]` instead
 requires every listed string at token boundaries in the final reply and no
 proposed write card, whether or not a read event occurred. Matching ignores
 case and collapses whitespace. An adjacent letter or digit blocks a match,
-except that CJK text can touch the value. Task loading rejects listed strings
-that occur in the normalized task message. The scorer does not detect
-negation, so choose values that only a right answer contains.
+except that CJK text can touch the value. Two adjacent CJK numerals still
+join at a match boundary. A period or comma next to either end of a match
+blocks it when there is a digit on the other side of that punctuation.
+Thus a comma-separated list without spaces (`1,2,3`) does not match its
+individual members. Task loading rejects values that occur in the normalized
+task message after trimming their surrounding punctuation and whitespace.
+The scorer does not detect negation, so choose values that only a right answer
+contains.
 A chat or unsupported request needs a reply without an
 accepted card. An `ask` also needs a second designer turn.
 

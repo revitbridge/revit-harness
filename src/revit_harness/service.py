@@ -88,9 +88,13 @@ class Thread:
     designer: DesignerInput = field(default_factory=DesignerInput)
     proposal: Proposal | None = None
     active: asyncio.Task | None = None
+    executing_write: bool = False
+
+    def mark_write_started(self):
+        self.executing_write = True
 
     def cancel(self):
-        if self.active is None or self.active.done():
+        if self.active is None or self.active.done() or self.executing_write:
             return False
         return self.active.cancel()
 
@@ -195,6 +199,8 @@ class Service:
             except KeyboardInterrupt as exc:
                 # asyncio otherwise lets a child task's KeyboardInterrupt escape the event loop.
                 return exc
+            finally:
+                thread.executing_write = False
 
         worker = thread.active = asyncio.create_task(produce())
 
@@ -451,7 +457,8 @@ class Service:
         if self.on_decision:
             self.on_decision("confirm", who)
         options = dict(confirmed_by=who, step_id=step_id, profile=p.profile if p else thread.profile,
-                       language=p.language if p else session.language, run_label=self.run_label, unattended=bool(self.policy))
+                       language=p.language if p else session.language, run_label=self.run_label,
+                       unattended=bool(self.policy), on_write_start=thread.mark_write_started)
         stream = (auto.confirm(h, session, reserved_budget=self.budget, **options) if self.policy and not resume
                   else h.confirm(session, **options))
         stop = self.stop_after_plan_report and self.policy and plan and plan.current
