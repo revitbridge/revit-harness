@@ -5,6 +5,7 @@ sum, difference, median, minimum or maximum that contains an unknown is unknown.
 """
 from __future__ import annotations
 
+import re
 import unicodedata
 
 from revit_harness.bench.tasks import normalize_text
@@ -22,6 +23,7 @@ READ_ONLY_PACKS = ("query_levels", "query_model_stats", "count_by_level", "list_
 READ_TOOLS = ("query", "get_project_snapshot")
 # compare: input tokens may grow by this factor before a correct task counts as worse.
 INPUT_TOLERANCE = 1.05
+THOUSANDS_COMMA = re.compile(r"(?<=\d)[,\uff0c]\d{3}(?!\d)")
 CJK_MAGNITUDES = "十百千万亿"
 CJK_NUMERALS = "〇零一二三四五六七八九两" + CJK_MAGNITUDES
 
@@ -106,8 +108,10 @@ def _joins_token(text: str, edge: int, step: int) -> bool:
     if not 0 <= neighbor < len(text):
         return False
     char = text[neighbor]
-    if char in ".\uff0e,\uff0c":
-        if step == -1 and char in ".\uff0e" and text[edge].isdigit():
+    if char in ",\uff0c":
+        return THOUSANDS_COMMA.match(text, neighbor) is not None
+    if char in ".\uff0e":
+        if step == -1 and text[edge].isdigit():
             return True
         beyond = neighbor + step
         return 0 <= beyond < len(text) and text[beyond].isdigit()

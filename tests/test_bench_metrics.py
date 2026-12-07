@@ -110,18 +110,31 @@ def test_task_file_validation(tmp_path):
     ("3", "The height is 3.5 m.", False), ("3", "Elevation 1.3 m.", False),
     ("3", "Length 3,000 mm.", False), ("level 3", "Level 3.5 is the roof.", False),
     ("3000", "3000.5 mm", False), ("3", "There are 3.", True), ("3", "Counts: 3 and 5.", True),
-    ("1", "1,2,3", False), ("2", "1,2,3", False), ("3", "1,2,3", False),
+    ("1", "1,2,3", True), ("2", "1,2,3", True), ("3", "1,2,3", True),
     ("一层", "十一层", False), ("一层", "在一层", True),
     ("地下十", "地下十一", False), ("地下十", "地下十层", True),
     ("一", "零一", False), ("一", "一零", False), ("一", "亿一", False), ("一", "一亿", False),
     ("3", ".3", False), ("3", "Value: \uff0e3", False), ("3", "3\uff0e5", False),
-    ("3", "3\uff0c000", False), ("3", "1\uff0c3", False), ("3", "3\uff0e", True),
+    ("3", "3\uff0c000", False), ("3", "1\uff0c3", True), ("3", "3\uff0e", True),
     *(("1", "1" + unit, False) for unit in "十百千万亿"),
     ("1万", "共有1万元", True), ("1", "1元", True),
 ])
 def test_expect_text_token_boundaries(value, reply, correct):
     query = {"kind": "query", "expect_text": [value]}
     assert evaluate(query, [], [], reply, 1)["correct"] is correct
+
+
+@pytest.mark.parametrize("comma", [",", "\uff0c"], ids=["ascii", "full-width"])
+@pytest.mark.parametrize("value,reply,correct", [
+    ("3", "3,4 and 5", True), ("3", "3,4\u548c5", True),
+    ("3", "3,40", True), ("3", "3,4000", True),
+    ("3", "3, 400", True), ("3", "3,next", True), ("400", "Counts,400", True),
+    ("3", "3,000", False), ("000", "3,000", False),
+    ("234", "1,234,567", False), ("1,234", "1,234,567", False),
+])
+def test_expect_text_comma_boundaries(comma, value, reply, correct):
+    query = {"kind": "query", "expect_text": [value.replace(",", comma)]}
+    assert evaluate(query, [], [], reply.replace(",", comma), 1)["correct"] is correct
 
 
 @pytest.mark.parametrize("message,value", [

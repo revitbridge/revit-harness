@@ -9,6 +9,7 @@ from dataclasses import dataclass, field, replace
 from typing import Literal
 from weakref import WeakValueDictionary
 
+from anyio import CancelScope
 from revit_bridge.spec.models import TaskSpec
 
 from revit_harness import auto
@@ -90,7 +91,7 @@ class ActiveTurn:
     interrupted: bool = False
     shutdown_after_receipt: bool = False
 
-    def delivered(self, event):
+    def emitted(self, event):
         if event.name == "execution":
             self.executing_write = False
         elif self.shutdown_after_receipt and not self.executing_write and event.name == "stage":
@@ -115,6 +116,20 @@ class ActiveTurn:
             self.worker.cancel()
             self.worker.get_loop().call_later(CANCEL_RETRY_SECONDS, self._retry_cancel)
 
+    async def join_on_close(self):
+        # Keep the caller's ports alive through the write, even on another Ctrl-C
+        # or inside an already cancelled MCP request scope.
+        joined = asyncio.gather(self.worker, return_exceptions=True)
+        cancelled = None
+        with CancelScope(shield=True):
+            while not joined.done():
+                try:
+                    await asyncio.shield(joined)
+                except asyncio.CancelledError as exc:
+                    cancelled = exc
+        if cancelled is not None:
+            raise cancelled
+
 
 @dataclass
 class Thread:
@@ -137,7 +152,6 @@ class Thread:
 async def _drive_turn(harness, session, stream, observe, *, policy=None, user_message=None,
                      stop_after_plan_report=False):
     """Consume in the caller's task, inspecting proposals while their evidence is current."""
-    stages = []
     selection_target = False
     lean_proposal = False
 
@@ -146,11 +160,6 @@ async def _drive_turn(harness, session, stream, observe, *, policy=None, user_me
         async for event in stream:
             if event.name == "spec" and event.data.get("selection_target"):
                 selection_target = True
-            if event.name == "stage":
-                if event.data["status"] == "start":
-                    stages.append(event.data)
-                else:
-                    stages.pop()
             await observe(event)
             if event.name == "spec" and session.lean_card_profile:
                 lean_proposal = True
@@ -180,8 +189,6 @@ async def _drive_turn(harness, session, stream, observe, *, policy=None, user_me
                     session.add({"role": "tool", "tool_call_id": call["id"],
                                  "content": '{"error":"turn_interrupted"}'})
             break
-        for stage in reversed(stages):
-            await observe(Event("stage", {"role": stage["role"], "model": stage["model"], "status": "end"}))
         raise
 
 
@@ -212,13 +219,17 @@ class Service:
         thread, session = self._thread(thread_id)
         queue = asyncio.Queue()
         closing = False
+        pending_ack = None
+        stages = []
 
         async def emit(event):
+            nonlocal pending_ack
+            active.emitted(event)
             if closing:
                 return
-            consumed = asyncio.get_running_loop().create_future()
-            queue.put_nowait((event, consumed))
-            await consumed
+            pending_ack = asyncio.get_running_loop().create_future()
+            queue.put_nowait((event, pending_ack))
+            await pending_ack
 
         async def produce():
             try:
@@ -247,11 +258,20 @@ class Service:
         try:
             while (item := await queue.get()) is not None:
                 event, consumed = item
-                active.delivered(event)
+                if event.name == "stage":
+                    if event.data["status"] == "start":
+                        stages.append((event.data["role"], event.data["model"]))
+                    else:
+                        stages.pop()
                 yield {"thread_id": thread_id, "event": event.name, "data": deepcopy(event.data)}
                 if not consumed.done():
                     consumed.set_result(None)
             result, = await asyncio.gather(worker, return_exceptions=True)
+            # Pair any remaining starts outside the worker, beyond the reach of cancellation retries.
+            if active.interrupted or isinstance(result, (asyncio.CancelledError, KeyboardInterrupt)):
+                for role, model in reversed(stages):
+                    yield {"thread_id": thread_id, "event": "stage",
+                           "data": {"role": role, "model": model, "status": "end"}}
             if active.interrupted or isinstance(result, asyncio.CancelledError):
                 result = {"session_id": thread_id, "state": "error", "code": "turn_interrupted",
                           "text": "Turn interrupted."}
@@ -260,8 +280,10 @@ class Service:
         finally:
             closing = True
             if not worker.done():
-                worker.cancel()
-                await asyncio.gather(worker, return_exceptions=True)
+                active.cancel(shutdown=True)
+                if pending_ack is not None and not pending_ack.done():
+                    pending_ack.set_result(None)
+                await active.join_on_close()
             if thread.active is active and worker.done():
                 thread.active = None
         yield {"thread_id": thread_id, "event": "turn_completed", "data": deepcopy(result)}

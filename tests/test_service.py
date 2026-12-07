@@ -1,6 +1,8 @@
 """Contracts shared by all three clients."""
 import ast
+import asyncio
 import json
+import threading
 from contextlib import aclosing
 from importlib.util import resolve_name
 from pathlib import Path
@@ -10,10 +12,10 @@ import revit_harness
 from revit_bridge.evidence.ledger import Ledger
 
 from revit_harness import ports
-from revit_harness.service import Approvals, Service
+from revit_harness.service import CANCEL_RETRY_SECONDS, Approvals, Service
 from tests.fake_model import text_turn, tool_turn
 from tests.test_command_line import cli, writes
-from tests.test_engine import harness
+from tests.test_engine import harness, wall
 from tests.test_lean import BRIEF, counts, run
 from tests.test_mcp_server import anyio_backend, call, connect, model, server
 
@@ -80,6 +82,103 @@ def test_closing_stream_after_spec_cannot_authorize_partial_turn(harness, runner
         assert "card" not in status and not writes(revit)
         result = [f async for f in service.turn_start(sid, "Another question.")]
         assert result[-1]["data"]["text"] == "Still here."
+
+    runner.run(exercise())
+
+
+def test_closing_stream_retries_swallowed_cancel(harness, runner, monkeypatch):
+    service = Service(harness("single"))
+    entered, swallowed, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def held_model(*args, **kwargs):
+        entered.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            swallowed.set()
+            await release.wait()
+        yield "Released"
+
+    monkeypatch.setattr(ports.FileModels, "stream", staticmethod(held_model))
+
+    async def exercise():
+        sid = (await service.thread_start())["thread_id"]
+        async with aclosing(service.turn_start(sid, "Wait here.")) as stream:
+            assert (await anext(stream))["event"] == "stage"
+            reading = asyncio.create_task(anext(stream))
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                reading.cancel()
+                done, _ = await asyncio.wait([reading], timeout=2)
+                assert reading in done and reading.cancelled() and swallowed.is_set()
+                assert (await service.thread_status(sid))["state"] == "answered"
+            finally:
+                release.set()
+                await asyncio.gather(reading, return_exceptions=True)
+
+    runner.run(exercise())
+
+
+def test_closing_stream_during_write_keeps_receipt(harness, runner, model, revit):
+    service = Service(harness("lean"), "person")
+    model.script("planner", tool_turn(run()))
+    received, release = threading.Event(), threading.Event()
+    original = revit.handler
+
+    def hold_write(request):
+        if "Wall.Create(document" in request.get("params", {}).get("code", ""):
+            received.set()
+            assert release.wait(5)
+        return original(request)
+
+    revit.handler = hold_write
+
+    async def exercise():
+        sid = (await service.thread_start())["thread_id"]
+        card = [frame async for frame in service.turn_start(sid, BRIEF)]
+        assert card[-1]["data"]["state"] == "card"
+        async with aclosing(service.approval_respond(sid, "approve")) as stream:
+            reading = asyncio.create_task(anext(stream))
+            try:
+                assert await asyncio.to_thread(received.wait, 3)
+                worker = service.threads[sid].active.worker
+                reading.cancel()
+                done, _ = await asyncio.wait([reading], timeout=2 * CANCEL_RETRY_SECONDS)
+                assert not done and not worker.done()
+                reading.cancel()
+                await asyncio.sleep(0)
+                assert not reading.done()
+            finally:
+                release.set()
+                await asyncio.gather(reading, return_exceptions=True)
+            assert reading.cancelled()
+            receipt = worker.result()["execution"]
+        row, = Ledger().recent()
+        assert receipt["success"] and receipt["evidence_id"] == row["id"]
+        assert len(writes(revit)) == 1
+
+    runner.run(exercise())
+
+
+def test_interrupted_turn_delivers_each_open_stage_end(harness, runner, model):
+    service = Service(harness(extra=("reviewer",)))
+    model.script("planner", wall())
+
+    async def exercise():
+        sid = (await service.thread_start())["thread_id"]
+        stages = []
+        async for frame in service.turn_start(sid, "Build a wall."):
+            if frame["event"] == "stage":
+                data = frame["data"]
+                stages.append((data["role"], data["model"], data["status"]))
+                if data["role"] == "reviewer" and data["status"] == "start":
+                    assert service.cancel_turn(sid)
+                if data["role"] == "reviewer" and data["status"] == "end":
+                    # Hold the acknowledgement while cancellation retries.
+                    await asyncio.sleep(3 * CANCEL_RETRY_SECONDS)
+        assert stages == [("planner", "main-model", "start"), ("reviewer", "main-model", "start"),
+                          ("reviewer", "main-model", "end"), ("planner", "main-model", "end")]
+        assert frame["event"] == "turn_completed" and frame["data"]["code"] == "turn_interrupted"
 
     runner.run(exercise())
 

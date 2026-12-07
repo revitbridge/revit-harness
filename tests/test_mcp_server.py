@@ -487,20 +487,18 @@ async def test_auto_unexpected_confirm_error_keeps_step_and_budget(server, model
 async def test_auto_cancel_during_confirmation_keeps_step_and_budget(server, model, revit, monkeypatch, after_write):
     host = server("auto", auto_budget=1)
     model.script("planner", proposal(), proposal())
-    received, stopped = asyncio.Event(), asyncio.Event()
+    received, release = asyncio.Event(), asyncio.Event()
     bridge = await host.h.ports.revit.client()
     send = bridge.send_code
 
     async def hold_write(code, *args, **kwargs):
-        if "Wall.Create(document" in code:
-            if after_write:
-                await send(code, *args, **kwargs)
-            received.set()
-            try:
-                await asyncio.Event().wait()
-            finally:
-                stopped.set()
-        return await send(code, *args, **kwargs)
+        if "Wall.Create(document" not in code:
+            return await send(code, *args, **kwargs)
+        if after_write:
+            reply = await send(code, *args, **kwargs)
+        received.set()
+        await release.wait()
+        return reply if after_write else await send(code, *args, **kwargs)
 
     monkeypatch.setattr(bridge, "send_code", hold_write)
     async with connect(host) as client:
@@ -509,16 +507,24 @@ async def test_auto_cancel_during_confirmation_keeps_step_and_budget(server, mod
         task = asyncio.create_task(call(client, "confirm", session_id=first))
         try:
             await asyncio.wait_for(received.wait(), 5)
+            active = host.service.threads[first].active
             assert (await call(client, "confirm", session_id=second))["confirm"]["reason"] == "auto_budget"
-        finally:
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
-        await asyncio.wait_for(stopped.wait(), 5)
+            async with asyncio.timeout(5):
+                while not active.shutdown_after_receipt:
+                    await asyncio.sleep(0.01)
+            assert not active.worker.done() and len(writes(revit)) == int(after_write)
+        finally:
+            release.set()
+        done, _ = await asyncio.wait([active.worker], timeout=5)
+        assert active.worker in done and active.worker.cancelled()
         assert host.h.find_session(first).auto_count == 1
         assert (await call(client, "status"))["auto"] == {"budget": 1, "used": 1}
         assert (await call(client, "confirm", session_id=second))["confirm"]["reason"] == "auto_budget"
-    assert len(writes(revit)) == int(after_write)
+    row, = Ledger().recent()
+    assert len(writes(revit)) == 1 and row["tool"] == "create_wall" and row["success"]
 
 
 @pytest.mark.parametrize("mode", ["ask", "client", "never"])

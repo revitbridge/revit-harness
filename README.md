@@ -352,11 +352,12 @@ requires every listed string at token boundaries in the final reply and no
 proposed write card, whether or not a read event occurred. Matching ignores
 case and collapses whitespace. An adjacent letter or digit blocks a match,
 except that CJK text can touch the value. Two adjacent CJK numerals still
-join at a match boundary. A period or comma next to either end of a match
-blocks it when there is a digit on the other side of that punctuation.
-Thus a comma-separated list without spaces (`1,2,3`) does not match its
-individual members. Task loading rejects values that occur in the normalized
-task message after trimming their surrounding punctuation and whitespace.
+join at a match boundary. A period next to either end of a match blocks it
+when there is a digit on the other side. An ASCII or full-width comma
+separates list items unless it falls between a digit and a group of exactly
+three consecutive digits. The scorer matches each item in `1,2,3` and
+treats `3,000` as one number. Task loading rejects values that occur in the
+normalized task message after trimming their surrounding punctuation and whitespace.
 The scorer does not detect negation, so choose values that only a right answer
 contains.
 A chat or unsupported request needs a reply without an
