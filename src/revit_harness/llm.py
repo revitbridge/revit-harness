@@ -620,7 +620,9 @@ def _error_echoes_key(body: str, key: str) -> bool:
     return False
 
 
-_BASE64_RUN = re.compile(r"[A-Za-z0-9+/=]{31,}")
+_BASE64_CHAR = r"[A-Za-z0-9+/=]"
+_BASE64_PREFIX = re.compile(_BASE64_CHAR + "{31}")
+_BASE64_TAIL = re.compile(_BASE64_CHAR + "*")
 
 
 def _image_bodies(messages, cache):
@@ -640,18 +642,25 @@ def _image_bodies(messages, cache):
     return bodies
 
 
-def _check_image_echo(value, bodies):
-    if not bodies:
-        return
-    # Search the full image for 31 characters every 16 positions in each assembled
-    # base64 run. This catches any copied run of 31+ characters, or any copied
-    # stretch of 46+ characters embedded at an arbitrary offset in a longer run.
-    for text in _reply_strings(value):
-        for match in _BASE64_RUN.finditer(text):
-            for start in range(match.start(), match.end() - 30, 16):
-                fragment = text[start:start + 31]
+def _check_image_echo(text, bodies, calls=()):
+    # Scan the first 64,000 base64-run characters across reply text and arguments.
+    # A longer reply counts as an echo only if a probe hits within that prefix.
+    remaining = 64_000
+    for part in (text, *(call.arguments for call in calls)):
+        pos = 0
+        while match := _BASE64_PREFIX.search(part, pos):
+            start = match.start()
+            end = _BASE64_TAIL.match(part, match.end(), start + remaining).end()
+            # A 31-character probe every 16 positions catches a whole copied run
+            # of 31+ characters or a copy of 46+ anywhere in a longer run.
+            for offset in range(start, end - 30, 16):
+                fragment = part[offset:offset + 31]
                 if any(fragment in body for body in bodies):
                     raise LLMError("Model endpoint echoed the image attachment")
+            remaining -= end - start
+            if remaining < 31:
+                return
+            pos = end
 
 
 def _provider_error(status: int, body: str, key: str) -> LLMError:
@@ -834,16 +843,15 @@ async def stream_completion(
             image_reply.append(safe)
         else:
             yield safe
-    if image_bodies:
-        text = "".join(image_reply)
-        _check_image_echo(text, image_bodies)
-        _check_image_echo(calls, image_bodies)
-        if text:
-            yield text
     for call in calls.values():
         _check_reply(call, llm.api_key)
     assembled = [ToolCall(id=c["id"] or f"call_{i}", name=c["name"], arguments=c["arguments"], extra=c["extra"])
                  for i, c in sorted(calls.items()) if c["name"]]
+    if image_bodies:
+        text = "".join(image_reply)
+        await asyncio.to_thread(_check_image_echo, text, image_bodies, assembled)
+        if text:
+            yield text
     if finish == "length" and not wrote and not assembled:
         raise output_limit_error(max_tokens_param, max_tokens)
     if memory is not None:
@@ -978,7 +986,7 @@ async def stream_responses(
     ``strict`` false. Usage: ``parse_responses_usage`` (``stats.asked_usage`` stays false: there
     is no option to ask with). ``LLMError`` as ``stream_completion`` raises it; a reply
     ``incomplete`` for ``max_output_tokens`` with no text and no tool call is
-    ``output_limit_error``; a reply ``failed`` names its error code."""
+    ``output_limit_error``. A failed text-only request includes the provider's error code."""
     if not llm.configured:
         raise _not_configured()
     max_tokens = DEFAULT_MAX_TOKENS if max_tokens is None else max_tokens
@@ -1028,8 +1036,9 @@ async def stream_responses(
     if not isinstance(data, dict):
         raise LLMError("Model endpoint answered with something that is not a responses api object", status=502)
     stats.usage = parse_responses_usage(data.get("usage"))
-    _check_image_echo(data, image_bodies)
     if data.get("status") == "failed":
+        if image_bodies:
+            raise LLMError("Model endpoint reported the response failed", status=502)
         error = data.get("error") if isinstance(data.get("error"), dict) else {}
         _check_reply(error.get("code"), llm.api_key)
         code = clean_surrogates(str(error.get("code") or "unknown")[:100])
@@ -1037,7 +1046,8 @@ async def stream_responses(
     output = data.get("output") if isinstance(data.get("output"), list) else []
     _check_reply(output, llm.api_key)
     text, calls = _reply_parts(output)
-    _check_image_echo(text, image_bodies)
+    if image_bodies:
+        await asyncio.to_thread(_check_image_echo, text, image_bodies, calls)
     _check_reply(text, llm.api_key)
     incomplete = data.get("incomplete_details") if isinstance(data.get("incomplete_details"), dict) else {}
     if (data.get("status") == "incomplete" and incomplete.get("reason") == "max_output_tokens"

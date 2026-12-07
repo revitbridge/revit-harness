@@ -5,6 +5,7 @@ import json
 import re
 import struct
 from dataclasses import replace
+from threading import get_ident
 from time import perf_counter
 from types import SimpleNamespace
 
@@ -140,10 +141,10 @@ async def test_app_server_all(pipe, visual_revit, tmp_path):
         assert (await peer.request("call", tool="create_level", params={}, context=ALL))["error"]["code"] == -32602
 
 
-SKETCH_LABEL = "matches your sketch (chosen by the model)"
-SKETCH_LABEL_ZH = "与你的草图一致 (由模型选择)"
+SKETCH_LABEL = "matches your sketch, chosen by the model"
+SKETCH_LABEL_ZH = "与你的草图一致，由模型选择"
 DIAGONAL = [[0, 5000], [7000, 0]]
-WALL_AXES = ("start_x", "start_y", "end_x", "end_y")
+ENDPOINT_COORDS = ("start_x", "start_y", "end_x", "end_y")
 
 
 @pytest.mark.parametrize("message,tool,params,points,expected", [
@@ -153,11 +154,11 @@ WALL_AXES = ("start_x", "start_y", "end_x", "end_y")
     ("Rotate the attached wall.", "rotate_elements", {"element_ids": "4242", "angle": 90}, [[0, 0], [3000, 90]],
      {"angle": "chosen by the model"}),
     ("Draw the wall.", "create_wall", dict(PARAMS, end_x=7000, end_y=5000), DIAGONAL,
-     dict.fromkeys(WALL_AXES, "chosen by the model")),
+     dict.fromkeys(ENDPOINT_COORDS, "chosen by the model")),
     ("Draw the wall.", "create_wall", dict(PARAMS, start_y=5000, end_x=7000), DIAGONAL,
-     {**dict.fromkeys(WALL_AXES, SKETCH_LABEL), "height": "chosen by the model"}),
+     {**dict.fromkeys(ENDPOINT_COORDS, SKETCH_LABEL), "height": "chosen by the model"}),
     ("沿草图画墙", "create_wall", dict(PARAMS, start_y=5000, end_x=7000), DIAGONAL,
-     dict.fromkeys(WALL_AXES, SKETCH_LABEL_ZH)),
+     dict.fromkeys(ENDPOINT_COORDS, SKETCH_LABEL_ZH)),
     ("Mirror the wall.", "mirror_elements",
      {"element_ids": "4242", "axis_start_x": 1, "axis_start_y": 2, "axis_end_x": 100, "axis_end_y": 9000},
      [[100, 2000]], {"axis_end_x": "chosen by the model", "axis_end_y": "chosen by the model"}),
@@ -621,6 +622,79 @@ def test_image_echo_cost_for_ordinary_reply():
     assert perf_counter() - started < 1.0
 
 
+def image_reply(api, images):
+    endpoint = llm.LLMSettings("https://model.example/v1", "planner", FAKE_KEY)
+    return llm.stream_completion(endpoint, [image_message("Inspect", images)], api=api)
+
+
+@pytest.mark.parametrize("api", ["responses", "chat"])
+def test_image_echo_ignores_provider_metadata(api, runner, provider, monkeypatch):
+    images = [large_image(bytes([i])) for i in range(4)]
+    opaque = images[-1]["data"][401:401 + 100 * 1024]
+    answer = "The plan shows two walls and a door."
+    if api == "responses":
+        reasoning = {"type": "reasoning", "encrypted_content": opaque}
+        provider.replies.append(reply(reasoning, message_item(answer)))
+    else:
+        turn = tool_turn(("query", {"kind": "levels"}), content=answer)
+        turn["tool_calls"][0]["extra"] = {"extra_content": {"thought_signature": opaque}}
+        provider.chat.script("planner", turn)
+
+    # Time the check independently of serializing four 4 MiB images for transport.
+    check = llm._check_image_echo
+    loop_thread = get_ident()
+    durations = []
+
+    def timed_check(*args):
+        assert get_ident() != loop_thread
+        started = perf_counter()
+        check(*args)
+        durations.append(perf_counter() - started)
+
+    monkeypatch.setattr(llm, "_check_image_echo", timed_check)
+    items = runner.run(collect(image_reply(api, images)))
+    assert items[0] == answer
+    assert durations and sum(durations) < 0.25
+
+
+def test_failed_image_response_keeps_error_code_private(runner, provider):
+    provider.replies.append({**reply(status="failed"), "error": {"code": IMAGE["data"]}})
+    with pytest.raises(llm.LLMError, match="^Model endpoint reported the response failed$"):
+        runner.run(collect(image_reply("responses", [IMAGE])))
+
+
+@pytest.mark.parametrize("api", ["responses", "chat"])
+def test_image_echo_in_long_reply(api, runner, provider):
+    # Start one past a probe boundary: a 46-character copy still spans a full probe.
+    text = ("A" * 19_457 + IMAGE["data"][10:56]).ljust(20 * 1024, "B")
+    if api == "responses":
+        provider.replies.append(reply(message_item(text)))
+    else:
+        provider.chat.script("planner", text_turn(text))
+    with pytest.raises(llm.LLMError, match="echoed the image"):
+        runner.run(collect(image_reply(api, [IMAGE])))
+
+
+@pytest.mark.parametrize("api", ["responses", "chat"])
+@pytest.mark.parametrize("remaining", [62, 63], ids=["one-past-limit", "at-limit"])
+def test_image_echo_budget_across_text_and_calls(api, remaining, runner, provider):
+    text = " " * 100 + "A" * 32_000
+    first = {"value": "B" * (32_000 - remaining)}
+    second = {"value": "C" * 32 + IMAGE["data"][10:41] + "D" * 100}
+    if api == "responses":
+        provider.replies.append(reply(message_item(text), call_item("query", first, "c1"),
+                                      call_item("query", second, "c2")))
+    else:
+        provider.chat.script("planner", tool_turn(("query", first), ("query", second), content=text))
+    stream = image_reply(api, [IMAGE])
+    if remaining == 63:
+        with pytest.raises(llm.LLMError, match="echoed the image"):
+            runner.run(anext(stream))
+    else:
+        answer, calls = runner.run(collect(stream))
+        assert answer == text and json.loads(calls[1].arguments) == second
+
+
 @pytest.mark.parametrize("after_tool", [False, True])
 def test_responses_image_trace_on_echo(after_tool, cli, provider, tmp_path):
     settings(tmp_path, "planner", "responses")
@@ -646,7 +720,13 @@ def test_bundled_context_tasks(bench, visual_revit, model):
     data, _, _ = bench(tasks, "--include-placeholder-ids", "--keep-events")
     rows = data["runs"][0]["runs"][0]["tasks"]
     assert all(r["correct"] and any(e["type"] == "context" for e in r["events"]) for r in rows)
-    assert rows[1]["needs_confirmation"]
+    grid = next(row for row in rows if row["id"] == "sketched-grid")
+    card, = [event["spec"] for event in grid["events"] if event["type"] == "spec"]
+    choices = {p["name"]: p["evidence"] for p in card["parameters"] if p["source"] == "preference"}
+    assert choices == dict.fromkeys(ENDPOINT_COORDS, "preference:sketch_match")
+    assert grid["needs_confirmation"] is True
+    summary = next(row for row in data["runs"][0]["summary"]["tasks"] if row["id"] == "sketched-grid")
+    assert summary["needs_confirmation"] == 1
     assert "mode" not in data and not Ledger().recent()
     assert "Basic 200" in str(model.requests[0]) and "6120" in str(model.requests[1])
 

@@ -248,7 +248,7 @@ On a lean card, supplied non-choice values show "from your request" when their
 literal or number appears in the request or a form answer. A sketch alone never
 states a value for the designer. When all coordinates of a proposed millimeter
 position equal one sketch point, the card labels each coordinate without a request
-match "matches your sketch (chosen by the model)". Review these alongside the other
+match "matches your sketch, chosen by the model". Review these alongside the other
 values labeled "chosen by the model", including move and copy displacements without
 a request match. The card also shows the pack defaults that will apply
 and the Revit read behind each resolved choice. The terminal shows the parameter
