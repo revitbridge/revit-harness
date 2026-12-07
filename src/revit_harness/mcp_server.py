@@ -16,7 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from revit_harness import cli
 from revit_harness.config_file import ConfigError
 from revit_harness.console import Output
-from revit_harness.context import RawContext
+from revit_harness.context import RawContext, context_error
 from revit_harness.driver import binding_label, raise_for_status
 from revit_harness.errors import ApiError
 from revit_harness.llm import LLMError
@@ -320,8 +320,9 @@ class MCPHost:
                 raise ApiError(404, "unknown_tool")
             try:
                 args = model.model_validate(params.arguments or {})
-            except ValidationError:
-                raise ApiError(422, "invalid_arguments", "Supply the fields described by the tool schema.") from None
+            except ValidationError as exc:
+                detail = "Supply the fields described by the tool schema."
+                raise ApiError(422, "invalid_arguments", context_error(exc, detail) if model is Request else detail) from None
             session_id = getattr(args, "session_id", None)
             token = self.context.set(ctx)
             try:

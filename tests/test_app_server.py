@@ -243,6 +243,23 @@ async def test_thread_selects_owner_profile(pipe, tmp_path):
 
 
 @pytest.mark.anyio
+async def test_request_line_limit_and_recovery(pipe):
+    async with pipe([]) as peer:
+        sid = await initialize(peer, "none")
+        status = json.dumps({"jsonrpc": "2.0", "method": "thread/status", "id": 30,
+                             "params": {"threadId": sid}}).encode()
+        limit = 32 * 1024 * 1024
+        peer.p.stdin.write(status.ljust(limit) + b"\r\n")
+        assert (await peer.response(30))["result"]["state"] == "answered"
+        for excess in (1, 100_000):
+            peer.p.stdin.write(status.ljust(limit + excess) + b"\n")
+            error = await peer.read()
+            assert error["id"] is None and error["error"]["code"] == -32600
+            assert "32 MiB" in error["error"]["message"]
+            assert (await peer.request("thread/status", threadId=sid))["result"]["state"] == "answered"
+
+
+@pytest.mark.anyio
 async def test_invalid_lines_and_live_interrupt(pipe):
     async with pipe([text_turn("Recovered.")]) as peer:
         peer.p.stdin.write(b"{garbage}\n")

@@ -17,12 +17,15 @@ PNG = b"\x89PNG\r\n\x1a\n"
 
 @with_config(ConfigDict(extra="forbid", strict=True))
 class Item(TypedDict):
-    note: NotRequired[str]
+    note: NotRequired[Annotated[str, Field(max_length=500)]]
+
+
+ElementId = Annotated[int, Field(ge=1, le=2**63 - 1)]
 
 
 class Elements(Item):
     type: Literal["elements"]
-    ids: Annotated[list[int], Field(max_length=200)]
+    ids: Annotated[list[ElementId], Field(max_length=200)]
 
 
 class Image(Item):
@@ -31,14 +34,16 @@ class Image(Item):
     data: str
 
 
-Point = Annotated[list[int | FiniteFloat], Field(min_length=2, max_length=3)]
+_COORDINATE_RANGE = Field(ge=-10**9, le=10**9)
+Coordinate = Annotated[int, _COORDINATE_RANGE] | Annotated[FiniteFloat, _COORDINATE_RANGE]
+Point = Annotated[list[Coordinate], Field(min_length=2, max_length=3)]
 
 
 class Points(Item):
     type: Literal["points"]
     points: Annotated[list[Point], Field(max_length=200)]
     unit: Literal["mm"]
-    view: NotRequired[str]
+    view: NotRequired[Annotated[str, Field(max_length=200)]]
 
 
 class Text(Item):
@@ -46,15 +51,37 @@ class Text(Item):
     text: Annotated[str, Field(max_length=4000)]
 
 
-RawContext = list[Annotated[Elements | Image | Points | Text, Field(discriminator="type")]]
+RawContext = Annotated[list[Annotated[Elements | Image | Points | Text, Field(discriminator="type")]],
+                       Field(max_length=16)]
 _SCHEMA = TypeAdapter(RawContext)
+
+
+def context_error(exc, fallback=None):
+    issue = exc.errors(include_input=False, include_url=False)[0]
+    location = issue["loc"]
+    field = location[-1] if location else "context"
+    if issue["type"] == "string_too_long" and field in ("text", "view", "note"):
+        return f"{field} may have at most {issue['ctx']['max_length']} characters."
+    if issue["type"] == "too_long" and field in ("context", "ids", "points"):
+        return f"{field} may have at most {issue['ctx']['max_length']} items."
+    if "ids" in location and issue["type"] in ("greater_than_equal", "less_than_equal"):
+        return "Element IDs must be in 1..2^63-1."
+    if "points" in location and field in ("int", "constrained-int", "constrained-float"):
+        return "Coordinates must be finite and have absolute value at most 1e9."
+    return fallback or f"Invalid context item ({issue['type']})."
+
+
+def image_dimensions(media, width, height):
+    if max(width, height) > 16384:
+        raise ValueError("Image width and height may each be at most 16384 pixels.")
+    return media, width, height
 
 
 def image_header(raw):
     if raw.startswith(PNG) and len(raw) >= 33 and raw[8:16] == b"\0\0\0\rIHDR":
         width, height = struct.unpack_from(">II", raw, 16)
         if width and height:
-            return "image/png", width, height
+            return image_dimensions("image/png", width, height)
     if raw.startswith(b"\xff\xd8"):
         pos = 2
         while pos + 4 <= len(raw) and raw[pos] == 0xff:
@@ -74,7 +101,7 @@ def image_header(raw):
                 if size >= 11:
                     height, width, components = struct.unpack_from(">HHB", raw, pos + 4)
                     if width and height and components and size == 8 + 3 * components:
-                        return "image/jpeg", width, height
+                        return image_dimensions("image/jpeg", width, height)
                 break
             pos += 1 + size
     raise ValueError("Expected a PNG IHDR or JPEG SOF image header.")
@@ -119,7 +146,7 @@ class Attachments:
     images: list = field(default_factory=list, repr=False)
     items: list = field(default_factory=list)
     ids: list = field(default_factory=list)
-    coordinates: set = field(default_factory=set)
+    coordinates: dict = field(default_factory=dict)
     counts: Counter = field(default_factory=Counter)
 
     def marker(self):
@@ -132,8 +159,9 @@ def parse_context(raw):
         items = _SCHEMA.validate_python(raw, strict=True)
     except ValidationError as exc:
         # Diagnostics must never contain the input (including invalid image bytes).
-        issue = exc.errors(include_input=False, include_url=False)[0]
-        raise ValueError("Invalid context item (" + issue["type"] + ").") from None
+        raise ValueError(context_error(exc)) from None
+    if sum(len(item.get("note", "")) + len(item.get("text", "")) for item in items) > 8000:
+        raise ValueError("Notes and text may total at most 8000 characters per turn.")
     result = Attachments()
     for item in items:
         kind = item["type"]
@@ -145,7 +173,9 @@ def parse_context(raw):
         if kind == "elements":
             result.ids.extend(item["ids"])
         elif kind == "points":
-            result.coordinates.update(n for point in item["points"] for n in point)
+            for point in item["points"]:
+                for axis, value in zip("xyz", point):
+                    result.coordinates.setdefault(axis, set()).add(value)
         elif kind == "image":
             if result.counts[kind] > 4:
                 raise ValueError("At most four images per turn.")

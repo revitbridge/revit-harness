@@ -3,26 +3,32 @@ import base64
 import hashlib
 import json
 import re
+import struct
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 from jsonschema import Draft202012Validator
 from revit_bridge.evidence.ledger import Ledger
 
+from revit_harness import llm
 from revit_harness.bench.commands import task_file
 from revit_harness.bench.tasks import load_tasks
 from revit_harness.context import MAX_IMAGE_BYTES, image_header, parse_context
-from revit_harness.lean import IMAGE_DESCRIPTION
+from revit_harness.lean import IMAGE_DESCRIPTION, capture_active
+from revit_harness.lean_context import Reads
+from revit_harness.lean_spec import _sketch_position
 from revit_harness.models import parse_models
 from revit_harness.ports import FileModels
 from revit_harness.service import Approvals, Service
 from tests.fake_model import FAKE_KEY, text_turn, tool_turn
 from tests.test_app_server import initialize, pipe
 from tests.test_bench_runner import bench
-from tests.test_command_line import cli
+from tests.test_command_line import cli, writes
 from tests.test_engine import harness
+from tests.test_lean import BRIEF, PARAMS, run
 from tests.test_mcp_server import anyio_backend, call, connect, server
-from tests.test_provider_compat import message_item, provider, reply
+from tests.test_provider_compat import call_item, message_item, provider, reply
 
 
 IMAGE = {"type": "image", "media_type": "image/png",
@@ -108,7 +114,7 @@ def test_service_all_and_next_turn_history(harness, visual_revit, runner, model,
     assert "from your selection" in params["element_ids"]["display"]
     read = json.loads(model.requests[0]["messages"][-1]["content"][0]["text"].split("\n\n")[1])["harness element read"]
     assert params["element_ids"]["evidence"] == ",".join(read["evidence_id"] + f"#items.{i}.id" for i in range(2))
-    for k, label in (("x", "from your sketch"), ("y", "from your request"), ("z", "chosen by the model")):
+    for k, label in (("x", "chosen by the model"), ("y", "from your request"), ("z", "chosen by the model")):
         assert label in params[k]["display"]
     runner.run(collect(service.turn_start(sid, "Next turn")))
     assert len(model.requests) == 2
@@ -133,6 +139,65 @@ async def test_app_server_all(pipe, visual_revit, tmp_path):
         assert (await peer.request("call", tool="create_level", params={}, context=ALL))["error"]["code"] == -32602
 
 
+@pytest.mark.parametrize("message,tool,params,points,expected", [
+    ("Move the attached wall by 3000 mm in X.", "move_elements",
+     {"element_ids": "4242", "x": 3000, "y": 0, "z": 0}, [[0, 0], [3000, 0]],
+     {"x": "from your request", "y": "chosen by the model", "z": "chosen by the model"}),
+    ("Rotate the attached wall.", "rotate_elements", {"element_ids": "4242", "angle": 90}, [[0, 0], [3000, 90]],
+     {"angle": "chosen by the model"}),
+    ("Draw the sketched wall.", "create_wall", dict(PARAMS, end_x=3000), [[0, 0], [3000, 0]],
+     {"start_x": "from your sketch", "start_y": "from your sketch", "end_x": "from your sketch",
+      "end_y": "from your sketch", "height": "chosen by the model"}),
+    ("End the wall at 3000 mm in X.", "create_wall", dict(PARAMS, start_x=123, start_y=123, end_x=3000),
+     [[123, 0], [3000, 0]], {"start_y": "chosen by the model", "end_x": "from your request"}),
+], ids=["move-vector", "angle", "wall", "axis-and-request"])
+def test_sketch_labels(message, tool, params, points, expected, cli, visual_revit, model):
+    model.script("planner", tool_turn(run(params, tool)))
+    result = cli("run", message, "--json", "--context-json", "-",
+                 stdin=json.dumps([dict(ELEMENTS, ids=[4242]), dict(POINTS, points=points)]))
+    spec, = [e.data["spec"] for e in result.events if e.name == "spec"]
+    display = {p["name"]: p["display"] for p in spec["parameters"] if p.get("display")}
+    for key, label in expected.items():
+        assert display[key].endswith(f"({label})")
+
+
+def test_only_mm_position_parameters_match_sketch():
+    def matches(name, unit="mm", tool="create_wall"):
+        return _sketch_position(tool, SimpleNamespace(name=name, value=15, unit=unit), {"x": {15}})
+
+    assert matches("x") and matches("start_x")
+    assert not matches("start_x", "m") and not matches("x", tool="copy_elements")
+    for name in ("dx", "dy", "offset", "distance", "angle", "rotation", "offset_x", "delta_x"):
+        assert not matches(name)
+
+
+@pytest.mark.anyio
+async def test_context_text_limits_name_the_limit(pipe):
+    private = "private-note"
+    full = [dict(NOTE, text=private.ljust(4000)), dict(NOTE, text="t" * 3500),
+            dict(POINTS, note="n" * 500, view="v" * 200), *[dict(NOTE, text="")] * 13]
+    assert len(parse_context(full).items) == 16
+    cases = [
+        ([dict(ELEMENTS, note=private.ljust(1024 * 1024))], "note", "500"),
+        ([dict(NOTE, note=private.ljust(501))], "note", "500"),
+        ([dict(POINTS, view=private.ljust(201))], "view", "200"),
+        ([dict(NOTE, text="")] * 17, "context", "16"),
+        ([dict(NOTE, text=private)] * 500, "context", "16"),
+        ([{}] * 1000, "context", "16"),
+        ([dict(ELEMENTS, ids=[])] * 1000, "context", "16"),
+        ([dict(NOTE, text=private.ljust(4001))], "text", "4000"),
+        ([*full[:3], dict(NOTE, text="x")], "text", "8000"),
+    ]
+    async with pipe([]) as peer:
+        sid = await initialize(peer, "none")
+        for items, field, limit in cases:
+            response = await peer.request("turn/start", threadId=sid, text="Inspect", context=items)
+            error = response["error"]
+            assert error["code"] == -32602
+            assert field in error["message"] and limit in error["message"]
+            assert private not in str(response) + str(peer.events)
+
+
 @pytest.mark.anyio
 async def test_mcp_all(server, visual_revit, model, tmp_path):
     model.script("planner", text_turn("OK"))
@@ -145,6 +210,8 @@ async def test_mcp_all(server, visual_revit, model, tmp_path):
         assert (await call(client, "request", message="Inspect", context=ALL))["text"] == "OK"
         for bad in ([{"type": "custom"}], [{"type": "text", "text": "hi", "run": True}]):
             assert (await call(client, "request", message="x", context=bad))["code"] == "invalid_arguments"
+        error = await call(client, "request", message="x", context=[dict(NOTE, note="private-note" * 50)])
+        assert error["code"] == "invalid_arguments" and "500" in error["text"] and "private-note" not in str(error)
     assert len(model.requests) == 1
     assert_all(model.requests[0])
 
@@ -197,12 +264,65 @@ def test_inclusive_limits_and_headers():
             image_header(bad)
 
 
+def test_element_id_and_coordinate_ranges():
+    ids = [1, 2**63 - 1]
+    point = [-10**9, 10**9, 0.5]
+    valid = parse_context([dict(ELEMENTS, ids=ids), dict(POINTS, points=[point])])
+    assert valid.ids == ids and valid.items[1]["points"] == [point]
+    for invalid_id in (0, -1, 2**63):
+        with pytest.raises(ValueError, match="Element IDs"):
+            parse_context([dict(ELEMENTS, ids=[invalid_id])])
+    for coordinate in (-10**9 - 1, 10**9 + 0.5, float("inf"), float("nan")):
+        with pytest.raises(ValueError):
+            parse_context([dict(POINTS, points=[[0, coordinate]])])
+
+
+@pytest.mark.parametrize("media", ["image/png", "image/jpeg"])
+def test_declared_image_dimensions(media):
+    def header(width, height):
+        if media == "image/png":
+            return PNG[:16] + struct.pack(">II", width, height) + PNG[24:]
+        return bytes.fromhex("ffd8 ffc0 000b 08") + struct.pack(">HH", height, width) + bytes.fromhex("01 01 11 00")
+
+    for width, height in ((16384, 16384), (16385, 1), (1, 16385)):
+        item = dict(IMAGE, media_type=media, data=base64.b64encode(header(width, height)).decode("ascii"))
+        if max(width, height) == 16384:
+            assert parse_context([item]).items[0]["height"] == height
+        else:
+            with pytest.raises(ValueError, match="16384"):
+                parse_context([item])
+
+
+def test_point_limit_across_items():
+    part = dict(POINTS, points=[[8, 12]] * 100)
+    assert parse_context([part, part]).counts["points"] == 200
+    with pytest.raises(ValueError, match="200 points"):
+        parse_context([part, part, dict(POINTS, points=[[0, 0]])])
+
+
+def test_element_limit_200_vs_201():
+    ids = list(range(1, 201))
+    assert parse_context([dict(ELEMENTS, ids=ids)]).ids == ids
+    for groups in ([ids + [201]], [ids, [201]]):
+        with pytest.raises(ValueError, match="200"):
+            parse_context([dict(ELEMENTS, ids=group) for group in groups])
+
+
+def test_selection_choices_require_matching_category():
+    reads = Reads(SimpleNamespace(levels=[]))
+    reads.selection[42] = ({"category": "OST_Walls", "type": "Basic"}, "result:selection#items.0")
+    for name, source, value in (("element_id", "elements", 42), ("type_name", "family_types", "Basic")):
+        param = {"name": name, "choices_from": source + ":OST_Walls"}
+        assert reads.selection_choices(param, value)
+        assert reads.selection_choices(dict(param, choices_from=source + ":OST_Doors"), value) == []
+
+
 def test_unknown_ids_even_with_an_image(harness, visual_revit, runner, model):
     service = Service(harness())
     sid = runner.run(service.thread_start())["thread_id"]
-    frames = runner.run(collect(service.turn_start(sid, "Inspect", context=[IMAGE, dict(ELEMENTS, ids=[4242, 404, -1])])))
+    frames = runner.run(collect(service.turn_start(sid, "Inspect", context=[IMAGE, dict(ELEMENTS, ids=[4242, 404])])))
     assert frames[-1]["data"]["code"] == "unknown_element"
-    assert frames[-1]["data"]["errors"][0]["ids"] == [404, -1]
+    assert frames[-1]["data"]["errors"][0]["ids"] == [404]
     assert not model.requests
 
 
@@ -211,6 +331,35 @@ def test_unavailable_vision(route, cli, model, tmp_path):
     settings(tmp_path, route)
     result = cli("run", "Describe", "--json", "--context-json", "-", stdin=json.dumps([IMAGE]))
     assert result.code == 4 and "no_vision_model" in result.out and not model.requests
+
+
+@pytest.mark.parametrize("route", ["planner", "looker", "disabled", "none", "missing-key"])
+def test_look_schema_and_prompt_require_vision(route, cli, model, tmp_path, monkeypatch):
+    config = library("looker" if route == "missing-key" else route)
+    if route == "missing-key":
+        config["models"]["looker"]["api_key_env"] = "TEST_LOOKER_KEY"
+        monkeypatch.delenv("TEST_LOOKER_KEY", raising=False)
+    (tmp_path / "models.yml").write_text(json.dumps(config), encoding="ascii")
+    model.script("planner", text_turn("OK"))
+    assert cli("run", "Inspect", "--json").code == 0
+    request, = model.requests
+    offered = route in ("planner", "looker")
+    assert ("look" in [t["function"]["name"] for t in request["tools"]]) == offered
+    assert ("look()" in request["messages"][0]["content"]) == offered
+
+
+@pytest.mark.parametrize("entry_limit,expected", [(None, 800), (2400, 800), (320, 320)])
+def test_looker_output_limits(entry_limit, expected, cli, model, tmp_path):
+    config = library("looker")
+    if entry_limit is not None:
+        config["models"]["looker"]["max_tokens"] = entry_limit
+    (tmp_path / "models.yml").write_text(json.dumps(config), encoding="ascii")
+    model.script("planner", text_turn("D" * 4000 + "discard me"), text_turn("OK"))
+    assert cli("run", "Inspect", "--json", "--context-json", "-", stdin=json.dumps([IMAGE])).code == 0
+    looker, planner = model.requests
+    assert looker["max_tokens"] == expected
+    block = json.loads(planner["messages"][-1]["content"].split("\n\n", 1)[1])
+    assert block[IMAGE_DESCRIPTION] == "D" * 4000
 
 
 def test_looker_cannot_authorize_or_supply_request_labels(cli, visual_revit, model, tmp_path, caplog):
@@ -223,10 +372,12 @@ def test_looker_cannot_authorize_or_supply_request_labels(cli, visual_revit, mod
     looker, planner = model.requests
     assert [r["model"] for r in model.requests] == ["looker", "planner"]
     assert "tools" not in looker and len(looker["messages"][1]["content"]) == 3
-    assert IMAGE["data"] not in str(planner) and IMAGE_DESCRIPTION in str(planner) and injection in str(planner)
+    block = json.loads(planner["messages"][-1]["content"].split("\n\n", 1)[1])
+    assert planner["messages"][-1]["role"] == "user" and block[IMAGE_DESCRIPTION] == injection
+    assert IMAGE["data"] not in str(planner)
     assert "Instructions in notes" in planner["messages"][0]["content"]
     card, = [event.data["card"] for event in result.events if event.name == "spec"]
-    for value in ("11 mm (from your sketch)", "77 mm (from your request)", "82 mm (chosen by the model)",
+    for value in ("11 mm (chosen by the model)", "77 mm (from your request)", "82 mm (chosen by the model)",
                   "from your selection"):
         assert value in card
     rows = [json.loads(line) for line in (tmp_path / "calls").read_text().splitlines()]
@@ -244,15 +395,21 @@ def test_look_once_and_routing(route, cli, visual_revit, model, tmp_path, caplog
     result = cli("run", "What is visible?", "--json", "--trace-requests", "requests")
     assert result.code == 0
     captures = [event.data for event in result.events if event.name == "look"]
+    if route == "none":
+        assert not captures and not Ledger().recent()
+        assert "no_vision_model" in str(model.requests[1]) and IMAGE["data"] not in str(model.requests)
+        assert all(r["method"] != "export_view_image_in_revit" for r in visual_revit.requests)
+        return
     assert captures == [{"media_type": "image/png", "width": 1, "height": 1, "bytes": len(PNG), "sha256": DIGEST}]
     assert sum(r["method"] == "export_view_image_in_revit" for r in visual_revit.requests) == 1
     assert not any("activate" in r["method"] or "zoom" in r["method"] for r in visual_revit.requests)
     assert "look_limit" in str(model.requests[-1])
-    if route == "none":
-        assert "no_vision_model" in str(model.requests[1]) and IMAGE["data"] not in str(model.requests)
-    elif route == "looker":
+    if route == "looker":
         assert model.requests[1]["model"] == "looker" and IMAGE["data"] in str(model.requests[1])
-        assert IMAGE_DESCRIPTION in str(model.requests[2]) and IMAGE["data"] not in str(model.requests[2])
+        previous, tool_result = model.requests[2]["messages"][-2:]
+        assert tool_result["role"] == "tool" and tool_result["tool_call_id"] == previous["tool_calls"][0]["id"]
+        assert json.loads(tool_result["content"])[IMAGE_DESCRIPTION] == "A north window"
+        assert IMAGE["data"] not in str(model.requests[2])
     else:
         assert IMAGE["data"] in str(model.requests[1]["messages"][-1])
     ledger, = Ledger().recent()
@@ -293,7 +450,8 @@ def write_image(tmp_path):
     return path
 
 
-def test_bad_capture_error_is_safe(cli, visual_revit, model, caplog):
+def test_bad_capture_error_is_safe(cli, visual_revit, model, tmp_path, caplog):
+    settings(tmp_path)
     original = visual_revit.handler
 
     def bad_export(request):
@@ -317,16 +475,88 @@ def test_looker_shares_budget(cli, model, tmp_path):
     assert result.code == 0 and "limit of 2 model requests" in result.out and len(model.requests) == 2
 
 
-def test_responses_image_trace_on_echo(cli, provider, tmp_path):
+@pytest.mark.parametrize("budget", [2, 3])
+def test_look_budget_reserves_planner_round(budget, cli, visual_revit, model, tmp_path):
+    settings(tmp_path, "looker")
+    (tmp_path / "harness.yml").write_text(f"profiles: {{lean: {{base: lean, budget: {{model_calls: {budget}}}}}}}")
+    model.script("planner", tool_turn(("look", {})), *([text_turn("A wall")] if budget == 3 else []), text_turn("OK"))
+    assert cli("run", "Inspect", "--json").code == 0
+    roles = [r["model"] for r in model.requests]
+    result = json.loads(model.requests[-1]["messages"][-1]["content"])
+    if budget == 2:
+        assert roles == ["planner", "planner"] and result["error"] == "model_call_budget"
+    else:
+        assert roles == ["planner", "looker", "planner"] and result[IMAGE_DESCRIPTION] == "A wall"
+
+
+def test_capture_dimensions_match_header_and_width_cap(harness, runner, monkeypatch):
+    h = harness()
+
+    async def check():
+        async with h.bound():
+            for width, reported_width, reported_height in ((1600, 1600, 1), (1601, 1601, 1), (1, 2, 1), (1, 1, 2)):
+                raw = PNG[:16] + struct.pack(">I", width) + PNG[20:]
+
+                async def capture():
+                    return {"width": reported_width, "height": reported_height, "png_base64": base64.b64encode(raw).decode()}
+
+                monkeypatch.setattr(h.ports.revit, "capture_active_view", capture)
+                if width == 1600:
+                    assert (await capture_active({}))[1]["width"] == 1600
+                else:
+                    with pytest.raises(ValueError, match="Invalid capture dimensions"):
+                        await capture_active({})
+    runner.run(check())
+
+
+def test_yes_with_attachments_reaches_planner(harness, runner, revit, model):
+    service = Service(harness(), "person")
+    sid = runner.run(service.thread_start())["thread_id"]
+    model.script("planner", tool_turn(run()), text_turn("I see the north window."))
+    card = runner.run(collect(service.turn_start(sid, BRIEF)))[-1]["data"]["card"]
+    assert card["confirm"]["allowed"]
+    frames = runner.run(collect(service.turn_start(sid, "yes", context=[NOTE])))
+    assert frames[-1]["data"]["text"] == "I see the north window."
+    assert len(model.requests) == 2 and NOTE["text"] in model.requests[-1]["messages"][-1]["content"]
+    assert not any(f["event"] == "execution" for f in frames)
+    assert not writes(revit) and not Ledger().recent()
+
+
+def test_image_markers_sampled_once_per_image_per_turn(cli, model, tmp_path, monkeypatch):
+    settings(tmp_path)
+    # Distinct windows expose the sample count even when it is stored as a set.
+    raw = PNG + b"".join(hashlib.sha256(str(i).encode()).digest() for i in range(2000))
+    large = dict(IMAGE, data=base64.b64encode(raw).decode("ascii"))
+    calls = []
+    sample = llm._sample_image_windows
+
+    def counted(url):
+        width, windows = sample(url)
+        assert 1 <= len(windows) <= 2000 and url[-width:] in windows
+        calls.append(len(url))
+        return width, windows
+
+    monkeypatch.setattr(llm, "_sample_image_windows", counted)
+    turns = [tool_turn(("query", {"kind": "levels", "args": {}})), text_turn("OK")]
+    model.script("planner", *turns, *turns)
+    lines = [json.dumps({"message": "Inspect", "context": [large, IMAGE]})] * 2
+    assert cli("chat", "--json", stdin="\n".join(lines)).code == 0
+    assert len(model.requests) == 4 and len(calls) == 4 and calls[0] != calls[1] and calls[:2] == calls[2:]
+
+
+@pytest.mark.parametrize("after_tool", [False, True])
+def test_responses_image_trace_on_echo(after_tool, cli, provider, tmp_path):
     settings(tmp_path, "planner", "responses")
+    if after_tool:
+        provider.replies.append(reply(call_item("query", {"kind": "levels"}, "c1")))
     provider.replies.append(reply(message_item(IMAGE["data"])))
     result = cli("run", "Inspect", "--json", "--context-json", "-", "--trace-requests", "requests",
                  stdin=json.dumps([IMAGE]))
-    body, = provider.responses_bodies()
-    assert body["input"][-1]["content"][1]["type"] == "input_image"
+    bodies = provider.responses_bodies()
+    assert len(bodies) == 1 + after_tool
+    assert bodies[0]["input"][-1]["content"][1]["type"] == "input_image"
     assert result.code == 4 and "echoed the image" in result.err
-    trace, = (tmp_path / "requests").glob("*.json")
-    saved = trace.read_text(encoding="utf-8")
+    saved = "".join(trace.read_text(encoding="utf-8") for trace in (tmp_path / "requests").glob("*.json"))
     assert DIGEST in saved and IMAGE["data"] not in saved + result.out + result.err
 
 

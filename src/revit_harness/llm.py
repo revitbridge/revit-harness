@@ -411,6 +411,8 @@ class CallStats:
     retried: bool = False
     # Opt-in body observer. It receives the exact JSON payload, never HTTP headers.
     request_bodies: list[dict] | None = field(default=None, repr=False)
+    # Shared only by calls in one turn. Each request checks just the images it sends.
+    image_marker_cache: dict[str, tuple[int, set[str]]] | None = field(default=None, repr=False)
 
 
 # The largest count taken as a number: beyond it a value is not a token count (and could
@@ -615,21 +617,38 @@ def _error_echoes_key(body: str, key: str) -> bool:
 
 
 _IMAGE_WINDOW = 16
+_MAX_IMAGE_WINDOWS = 2000
 
 
-def _image_markers(messages: list[dict]) -> dict[int, set[str]]:
-    markers = {}
+def _sample_image_windows(url: str) -> tuple[int, set[str]]:
+    start = url.find(",") + 1
+    width = min(len(url) - start, _IMAGE_WINDOW) if start else 0
+    if not width:
+        return 0, set()
+    last = len(url) - width
+    aligned = (last - start + width - 1) // width
+    count = min(aligned, _MAX_IMAGE_WINDOWS - 1)
+    windows = {url[last:]}
+    for i in range(count):
+        offset = start + (i * aligned // count) * width
+        windows.add(url[offset:offset + width])
+    return width, windows
+
+
+def _image_markers(messages, cache):
+    if cache is None:
+        cache = {}
+    markers = []
     for message in messages:
         content = message.get("content")
         if message.get("role") == "user" and isinstance(content, list):
             for part in content:
                 if isinstance(part, dict) and part.get("type") == "image_url":
-                    body = part["image_url"]["url"].partition(",")[2]
-                    if body:
-                        width = min(len(body), _IMAGE_WINDOW)
-                        windows = markers.setdefault(width, set())
-                        windows.update(body[i:i + width] for i in range(0, len(body) - width + 1, width))
-                        windows.add(body[-width:])
+                    url = part["image_url"]["url"]
+                    if url not in cache:
+                        cache[url] = _sample_image_windows(url)
+                    if cache[url][0]:
+                        markers.append(cache[url])
     return markers
 
 
@@ -637,9 +656,8 @@ def _check_image_echo(value, markers):
     if not markers:
         return
     text = value if isinstance(value, str) else json.dumps(value)
-    # Any 31 consecutive encoded characters contain a complete aligned 16-character
-    # window. Scan the assembled reply so SSE chunk boundaries cannot split a match.
-    for width, windows in markers.items():
+    # Scan the assembled reply so SSE chunk boundaries cannot split a sampled window.
+    for width, windows in markers:
         if any(text[i:i + width] in windows for i in range(len(text) - width + 1)):
             raise LLMError("Model endpoint echoed the image attachment")
 
@@ -704,7 +722,7 @@ async def stream_completion(
     max_tokens = DEFAULT_MAX_TOKENS if max_tokens is None else max_tokens
     stats = stats if stats is not None else CallStats()
     url = completions_url(llm.base_url)
-    image_markers = _image_markers(messages)
+    image_markers = _image_markers(messages, stats.image_marker_cache)
     image_reply = []
     origin = _origin(url, llm.model)
     headers = {
@@ -974,7 +992,7 @@ async def stream_responses(
     max_tokens = DEFAULT_MAX_TOKENS if max_tokens is None else max_tokens
     stats = stats if stats is not None else CallStats()
     url = responses_url(llm.base_url)
-    image_markers = _image_markers(messages)
+    image_markers = _image_markers(messages, stats.image_marker_cache)
     origin = _origin(url, llm.model)
     headers = {
         "Authorization": f"Bearer {llm.api_key}",

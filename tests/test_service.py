@@ -69,6 +69,28 @@ def test_service_stream_is_detached_from_ports_and_mutable_engine_state(harness,
     runner.run(exercise())
 
 
+def test_approval_refuses_replaced_ready_card(harness, runner, model, revit):
+    h = harness()
+    service = Service(h, "person")
+    model.script("planner", tool_turn(run()))
+
+    async def exercise():
+        sid = (await service.thread_start())["thread_id"]
+        frames = [frame async for frame in service.turn_start(sid, BRIEF)]
+        card = frames[-1]["data"]["card"]
+        assert card["confirm"]["allowed"]
+        session = h.find_session(sid)
+        scope, spec = session.ready_card
+        assert spec == card["spec"]
+        session.ready_card = scope, {**spec, "task": "A different wall"}
+        frames = [frame async for frame in service.approval_respond(sid, "approve")]
+        assert frames[-1]["data"]["refusal"] == "not_ready"
+        assert all(frame["event"] != "execution" for frame in frames)
+        assert not writes(revit) and not Ledger().recent()
+
+    runner.run(exercise())
+
+
 def test_closing_stream_after_spec_cannot_authorize_partial_turn(harness, runner, model, revit):
     service = Service(harness("lean"), "person")
     model.script("planner", tool_turn(run()), text_turn("Still here."))

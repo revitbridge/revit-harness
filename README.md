@@ -76,13 +76,15 @@ immediately in person mode. The ledger records `designer:app:<name>`, using
 
 A client displays the designer's selection, sketch, notes or images and sends
 the raw items in a turn's optional `context` list. The harness interprets them.
-Each item accepts an optional string `note`. Unknown types and fields are invalid.
+A turn accepts up to 16 items. Each item accepts an optional `note` of up to
+500 characters. Notes and text together may total 8000 characters per turn.
+Unknown types and fields are invalid.
 
 | Item | Raw fields | Harness handling and limits |
 | --- | --- | --- |
-| `elements` | `ids: [4242, 4243]` | Up to 200 integer IDs per turn. The harness reads the IDs in Revit, including category, type, family, level and available length information. Missing IDs end the turn with `unknown_element` before any model call. The user block carries the facts and their `result:` evidence. Element-ID bindings show "from your selection". |
-| `image` | `media_type`, `data` | Up to four base64 PNG or JPEG images per turn, each at most 4 MiB decoded. The harness checks the declared type and dimensions against the image header. |
-| `points` | `points: [[120,350],[6120,350]]`, `unit: "mm"`, optional `view` | Up to 200 points per turn. Each has two or three finite numeric coordinates. The planner receives the unit and view. Matching numeric card values show "from your sketch". |
+| `elements` | `ids: [4242, 4243]` | Up to 200 integer IDs in 1..2^63-1 per turn. The harness reads the IDs in Revit, including category, type, family, level and available length information. Missing IDs end the turn with `unknown_element` before any model call. The user block carries the facts and their `result:` evidence. Element-ID bindings show "from your selection". |
+| `image` | `media_type`, `data` | Up to four base64 PNG or JPEG images per turn, each at most 4 MiB decoded. The harness checks the declared type and accepts header dimensions up to 16384 pixels per side. |
+| `points` | `points: [[120,350],[6120,350]]`, `unit: "mm"`, optional `view` | Up to 200 points per turn. Each has two or three finite coordinates in -1e9..1e9. The planner receives the unit and view (up to 200 characters). Millimeter positions can match a sketch coordinate on the same axis. |
 | `text` | `text: "North window"` | Up to 4000 characters per text item. The planner receives the text under "client note". |
 
 With `vision: true` on the selected planner entry, the planner receives the
@@ -93,11 +95,11 @@ Usage and traces identify this call as `looker`. It shares the turn's model-call
 budget with the planner. Without either vision route an attached image ends the
 turn with `no_vision_model`.
 
-The planner can call `look()` or `look({"view":"active"})` once per turn to
+With a vision route, the planner can call `look()` or `look({"view":"active"})` once per turn to
 inspect the visible Revit view when no image was attached or when reads leave
 an appearance or layout question unanswered. The bridge exports the visible
 region as PNG at up to 1600 pixels wide and 1 MiB. The same vision routing
-applies. A missing vision route is returned to the planner as a function result.
+applies. For a text planner, the looker's description arrives in the function result.
 Clients receive a `context` event with counts and element facts and a `look`
 event with the captured media type, dimensions, byte count and SHA-256.
 
@@ -242,10 +244,11 @@ harness checks types, resolves Revit choices and binds evidence. A unique
 case- or whitespace-insensitive match shows the supplied and resolved
 spellings on the card.
 
-On a lean card, a supplied number matching a sketch coordinate is labeled
-"from your sketch". Other supplied non-choice values are labeled "from your request"
-when their literal or number appears in the request or a form answer, or "chosen
-by the model" otherwise. The card also shows the pack defaults that will apply
+On a lean card, supplied non-choice values show "from your request" when their
+literal or number appears in the request or a form answer. Otherwise a millimeter
+position matching a sketch point on the same axis shows "from your sketch".
+Other values, including move and copy displacements, show "chosen by the model"
+when the request supplies no match. The card also shows the pack defaults that will apply
 and the Revit read behind each resolved choice. The terminal shows the parameter
 ID beside each form question.
 
