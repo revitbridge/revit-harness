@@ -17,7 +17,7 @@ from revit_bridge.spec.gate import GateError, confirmation_invalid, confirmation
 from revit_bridge.spec.models import TaskSpec, projection_hash
 from revit_bridge.spec.rules import validate_spec
 
-from revit_harness import ports, profiles, roles
+from revit_harness import lean, lean_spec, ports, profiles, roles
 from revit_harness.errors import ApiError, turn_in_progress
 from revit_harness.events import Event
 from revit_harness.handoffs import handoff_json, has_host_marker, quote_marked_json
@@ -301,6 +301,35 @@ async def _drive(profile, options, session, message, *, answers=None, language=N
     if step and plan.reporting:
         raise ApiError(409, "step_in_progress", "The current execution report is already being reviewed.")
     pending = session.pending_form
+    if profile.base == profiles.LEAN:
+        feature = "multi-step plans" if step else None
+        if message is not None:
+            feature = feature or lean.unsupported_request(session, scope, profile)
+        if feature:
+            if not step and message is not None:
+                session.next_turn()
+                session.ready_card = session.lean_card_profile = session.spec = session.pending_form = None
+            yield lean.feature_error(feature)
+            yield Event("done", None)
+            return
+        if (message is not None and answers is None and session.lean_card_profile and session.ready_card
+                and session.ready_card[0] == scope and lean.affirmation(message)):
+            yield Event("token", session.entry.pending_hint_for(session.chinese))
+            yield Event("done", None)
+            return
+        if execution is not None:
+            receipt = _check_report(session, plan, step, execution)
+            session.next_turn()
+            if language:
+                session.chinese = _prefers_chinese(language)
+            report = lean.report(receipt, session)
+            session.lean_last_execution = report
+            yield Event("execution", deepcopy(receipt))
+            yield Event("token", report)
+            yield Event("done", None)
+            return
+        language = language or (session.language if answers is not None else None)
+        language = language or ("zh" if re.search(r"[\u3400-\u9fff]", message) else "en")
     verified = None
     if answers is not None:
         if not (pending or {}).get("selection"):
@@ -311,6 +340,10 @@ async def _drive(profile, options, session, message, *, answers=None, language=N
             verified = answers.verified_items(pending)
         if verified is None:
             raise ApiError(422, "invalid_answers", "answers must match this session's open form")
+    if profile.base == profiles.LEAN:
+        session.ready_card = session.lean_card_profile = session.spec = session.confirmed_spec = None
+    else:
+        session.lean_last_execution = None
     form_routing = session.form_routing if verified else None
     decision = verified[0]["value"] if verified and session.form_stop_reply and not verified[0].get("other") else None
     stop_reply = session.form_stop_reply if decision == "stop" else None
@@ -370,7 +403,9 @@ async def _drive(profile, options, session, message, *, answers=None, language=N
             yield Event("done", None)
             return
 
-        if profile.base != profiles.SINGLE or (execution is not None and (step or options.unattended)):
+        if profile.base == profiles.LEAN:
+            generate = lean.frames(run, targets[ROLE], message)
+        elif profile.base != profiles.SINGLE or (execution is not None and (step or options.unattended)):
             generate = _role_frames(run, targets, text, form_routing, changed_plan)
         else:
             run.add_designer_message(text)
@@ -397,6 +432,7 @@ async def _drive(profile, options, session, message, *, answers=None, language=N
                 if frame.name == "spec":
                     ready = not frame.data["errors"] and (frame.data["reconcile"] or {}).get("ready")
                     session.ready_card = (scope, deepcopy(frame.data["spec"])) if ready else None
+                    session.lean_card_profile = profile if ready and profile.base == profiles.LEAN else None
                 yield deepcopy(frame)
     finally:
         if run is not None:
@@ -520,8 +556,31 @@ class Harness:
                 async for event in stream:
                     yield event
 
+    async def prepare_call(self, session, tool, params, task=None):
+        """Prepare a structured call on its own session, without resolving a model."""
+        with self._turn(session):
+            if session.turns:
+                raise ApiError(409, "invalid_session", "Start a new session for a structured call.")
+            session.next_turn()
+            session.chinese = _prefers_chinese(self.language or "en")
+            session.language = "zh" if session.chinese else "en"
+            try:
+                result = await lean_spec.run_pack(tool, params, tool if task is None else task, session, direct=True)
+            except ValueError as exc:
+                raise ApiError(422, "invalid_args", str(exc)) from None
+            if result.spec_event:
+                session.spec = result.spec_event["spec"]
+                session.ready_card = (self.ports.revit.scope, deepcopy(session.spec))
+                yield Event("spec", result.spec_event)
+            elif result.read_tool:
+                yield Event("execution", result.result)
+            else:
+                raise ApiError(422, "invalid_spec", json.dumps(result.result, ensure_ascii=False))
+            yield Event("done", None)
+
     def _report_turn(self, session, receipt, profile, language, run_label, unattended):
-        return _drive(self._profile(profile), self._options(unattended), session, None, execution=receipt,
+        selected = self._profile(profile or (session.lean_card_profile if session.ready_card else None))
+        return _drive(selected, self._options(unattended), session, None, execution=receipt,
                       language=language or self.language or session.language, run_label=run_label)
 
     async def report(self, session: Session, receipt: dict, *, run_label: str | None = None,
@@ -550,6 +609,10 @@ class Harness:
             selected = self._profile(profile)
             plan = session.plan
             step = plan.current if plan else None
+            if selected.base == profiles.LEAN and step:
+                yield lean.feature_error("multi-step plans")
+                yield Event("done", None)
+                return
             if step_id is not None and (not step or step.id != step_id):
                 raise ApiError(422, "invalid_step", "The card must identify the current unfinished step.")
             if confirmed_by.strip().casefold() == "designer:auto-run":
@@ -560,7 +623,11 @@ class Harness:
                 card = session.ready_card
                 if not card or card[0] != ports.current().revit.scope:
                     raise ApiError(422, "invalid_spec", "There is no ready card for this device.")
-                projection, token = await _issue_spec(session, self._sessions, card[1], confirmed_by)
+                given = card[1]
+                selected = session.lean_card_profile or selected
+                if session.lean_card_profile and self._options(unattended).unattended:
+                    raise ApiError(422, "lean_needs_person", "A person must confirm this lean proposal.")
+                projection, token = await _issue_spec(session, self._sessions, given, confirmed_by)
                 session.ready_card = None
                 try:
                     execution = await _execute_pack(self._sessions, projection["tool"], projection["params"], token)
@@ -571,7 +638,7 @@ class Harness:
                     session.ready_card = card
                 elif not step and execution.get("success") is False:
                     session.ready_card = card  # The designer can explicitly retry the failed operation.
-            if execution.get("error") in ("confirmation_required", "confirmation_invalid"):
+            if selected.base != profiles.LEAN and execution.get("error") in ("confirmation_required", "confirmation_invalid"):
                 yield Event("execution", execution)
                 yield Event("done", None)
                 return
@@ -586,6 +653,7 @@ class Harness:
             raise turn_in_progress()
         try:
             session.ready_card = None
+            session.lean_card_profile = None
         finally:
             session.bridge_turn.release()
 

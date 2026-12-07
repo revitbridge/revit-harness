@@ -69,13 +69,14 @@ def merge_tools(events: list[dict]) -> list[dict]:
 
 
 def accepted(event: dict) -> bool:
-    return (
-        event.get("type") == "spec"
-        and isinstance(event.get("spec"), dict)
-        and event.get("errors") == []
-        and isinstance(event.get("reconcile"), dict)
-        and event["reconcile"].get("ready") is True
-    )
+    """Whether a proposed card can be scored for its tool and parameters."""
+    report, errors = event.get("reconcile"), event.get("errors")
+    if event.get("type") != "spec" or not isinstance(event.get("spec"), dict) or not isinstance(report, dict):
+        return False
+    if errors == []:
+        return report.get("ready") is True
+    return (isinstance(errors, list) and bool(errors) and not report.get("conflicts") and not report.get("questions")
+            and all(isinstance(e, dict) and e.get("code") == "unconfirmed_interpretation" for e in errors))
 
 
 def equal_value(actual: object, expected: object) -> bool:
@@ -101,8 +102,8 @@ def evaluate(task: dict, specs: list[dict], tools: list[dict], text: str, turns:
     - tool (and ask with expect.tool): the last accepted spec runs expect.tool and every
       listed parameter equals the expected value (numbers as numbers, no units: the task
       file writes millimetres).
-    - query: no accepted spec, a reply, and a successful query or get_project_snapshot
-      call; or an accepted spec of a read-only pack (READ_ONLY_PACKS).
+    - query: a reply with a successful query, snapshot or direct read and no proposed
+      card, or a scored card for a read-only pack (READ_ONLY_PACKS).
     - chat, none: no accepted spec and a reply.
     - ask: also needs a second user message (the model asked before acting).
     """
@@ -140,14 +141,21 @@ def evaluate(task: dict, specs: list[dict], tools: list[dict], text: str, turns:
         correct = tool_correct and params_correct and replied
         if task["kind"] == "query":
             correct = correct and any(
-                event.get("status") == "ok" and event.get("name") in READ_TOOLS for event in tools
+                (event.get("status") == "ok" and event.get("name") in READ_TOOLS)
+                or event.get("read", {}).get("result", {}).get("success") is True
+                for event in tools
             )
     if task["kind"] == "ask":
         correct = correct and turns > 1
+    errors = specs[-1].get("errors", []) if specs else []
+    needs_confirmation = (any(error["code"] == "unconfirmed_interpretation" for error in errors)
+                          or any(b.get("source") == "preference" and b.get("evidence") == "preference:model_choice"
+                                 for b in bindings.values()))
     return {
         "correct": correct, "tool_correct": tool_correct, "params_correct": params_correct,
         "param_checks": checks, "expected_tool": expected_tool, "actual_tool": actual_tool,
         "actual_params": actual_params,
+        "needs_confirmation": needs_confirmation,
     }
 
 
@@ -206,6 +214,7 @@ def summarize(runs: list[dict]) -> dict:
         entry = {"id": task_id, "kind": first["kind"], "requires": first.get("requires", []),
                  "skipped": first.get("skipped") if not scored else None,
                  "runs": len(scored), "correct": sum(1 for result in scored if result["correct"]),
+                 "needs_confirmation": sum(1 for r in scored if r["correct"] and r.get("needs_confirmation")),
                  "failed": sum(1 for result in scored if result.get("error")),
                  "errors": [result["error"] for result in scored if result.get("error")],
                  # runs in which a ready proposal got the bench's one "yes" (--confirm once)
@@ -225,6 +234,8 @@ def summarize(runs: list[dict]) -> dict:
     return {
         "tasks": tasks,
         "correct": stat([sum(1 for task in run["tasks"] if task.get("correct")) for run in runs]),
+        "needs_confirmation": stat([sum(1 for task in run["tasks"] if task.get("correct")
+                                        and task.get("needs_confirmation")) for run in runs]),
         "scored": stat([sum(1 for task in run["tasks"] if not task.get("skipped")) for run in runs]),
         "totals": {field: stat([run["totals"][field] for run in runs]) for field in ROLE_FIELDS},
         "by_role": {role: {field: stat([run_role_value(run, role, field) for run in runs])
@@ -293,9 +304,10 @@ def compare_runs(before: dict, after: dict) -> list[dict]:
             a = left["metrics"][field]["median"] if ran_before else None
             b = right["metrics"][field]["median"] if ran_after else None
             tokens[field] = {"before": a, "after": b, "delta": difference(a, b)}
+        fields = ("runs", "correct", "needs_confirmation", "failed", "skipped")
         rows.append({"id": task_id,
-                     "before": {key: left[key] for key in ("runs", "correct", "failed", "skipped")} if left else None,
-                     "after": {key: right[key] for key in ("runs", "correct", "failed", "skipped")} if right else None,
+                     "before": {key: left.get(key) for key in fields} if left else None,
+                     "after": {key: right.get(key) for key in fields} if right else None,
                      "status": status, "reasons": reasons, "tokens": tokens})
     return rows
 

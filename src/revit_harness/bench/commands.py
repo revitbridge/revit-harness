@@ -17,7 +17,6 @@ import yaml
 from revit_harness import __version__
 from revit_harness.config_file import ConfigError
 from revit_harness.errors import ApiError
-from revit_harness.names import ALL_ROLES
 from .report import compare_files, print_profiles
 from .tasks import DEVICE_NAMES, REQUIRE, check_label, is_loopback_host, load_tasks
 
@@ -183,7 +182,7 @@ async def command_run(args, output):
         fixture = json.loads(args.execution_fixture.read_text(encoding="utf-8"))
         if not isinstance(fixture, dict):
             raise ValueError("Execution fixture must be a JSON object")
-    policy = h.options.auto_policy if args.execute else None
+    policy = h.options.auto_policy if args.run == "auto" else None
     options = RunOptions(fixture=fixture, timeout=args.timeout, execute=args.execute, policy=policy,
                          skip_requires=skip, include_placeholder_ids=args.include_placeholder_ids,
                          keep_events=args.keep_events, confirm_once=args.confirm == "once")
@@ -197,7 +196,8 @@ async def command_run(args, output):
     if args.trace_requests:
         output.diagnostic("Request traces contain the conversation, model requests and replies.")
     roles = {}
-    for role in ALL_ROLES:
+    role_names = {p: h.registry.profile(p).model_roles for p in profiles}
+    for role in dict.fromkeys(role for names in role_names.values() for role in names):
         target = await h.ports.models.resolve(role)
         roles[role] = {"entry": target.entry, "model": target.model}
     result = {"version": 3, "package_version": __version__, "label": args.label, "profiles": profiles,
@@ -206,7 +206,15 @@ async def command_run(args, output):
               "mode": "execute" if args.execute else "synthetic", "skip_requires": list(skip),
               "include_placeholder_ids": args.include_placeholder_ids, "incomplete": True, "runs": []}
 
+    exit_code = 0
+
     def finished(profile, label, task):
+        nonlocal exit_code
+        if task["skipped"] == "revit_unreachable":
+            exit_code = 5
+        elif task.get("auto_refusal") == "lean_needs_person" and exit_code != 5:
+            exit_code = 6
+            output.diagnostic(f"{label}  {task['id']}  lean_needs_person")
         if args.json:
             line("task", profile=redactor.clean(profile), label=redactor.clean(label), task=task)
         else:
@@ -233,20 +241,20 @@ async def command_run(args, output):
                         break
                     record = await run_profile(h, trace, profile, prefix, tasks, args.repeat, options,
                                                stop=stop, finished_task=finished)
-                    result["runs"].append({**record, "roles": roles, "host": host})
+                    result["runs"].append({**record, "roles": {r: roles[r] for r in role_names[profile]}, "host": host})
                 result["incomplete"] = stop.is_set()
     finally:
         await h.ports.revit.disconnect()
     result = redactor.clean(result)
     path = redactor.clean(str(save(result, destination, output)))
     if args.json:
-        line("final", exit_code=0, path=path, incomplete=result["incomplete"],
+        line("final", exit_code=exit_code, path=path, incomplete=result["incomplete"],
              runs=[{"profile": p["profile"], "summary": p["summary"],
                     "cross_checks": [r["trace_usage"] for r in p["runs"]]} for p in result["runs"]])
     else:
         print_profiles(result["runs"])
         print(("Interrupted. Partial results saved to " if result["incomplete"] else "Saved to ") + path)
-    return 0
+    return exit_code
 
 
 def command_bench(args):

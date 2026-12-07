@@ -31,7 +31,7 @@ class _DriverParser(argparse.ArgumentParser):
 
 def _profiles(harness: Harness, models: ModelsFile | None) -> list[dict]:
     profiles = []
-    for profile in (*BUILTINS.values(), *harness.profiles.values()):
+    for profile in (BUILTINS | harness.profiles).values():
         escalate = {}
         for position, (role, name) in enumerate(profile.escalate.items(), 1):
             if models is None:
@@ -63,9 +63,9 @@ def _text(report: dict) -> str:
     return "\n".join(lines)
 
 
-def routing(models, allow_http):
+def routing(models, allow_http, roles=ALL_ROLES):
     rows = {}
-    for role in ALL_ROLES:
+    for role in roles:
         target = resolve(role, models, allow_http=allow_http)
         rows[role] = {"entry": models.entry(role).label if models else target.entry, "model": target.model,
                       "key": "set" if target.api_key else "missing"}
@@ -80,13 +80,23 @@ def _driving_options(commands):
                          help="show the card (default), ask on a terminal, or apply unattended checks")
     confirm.add_argument("--yes", dest="confirm", action="store_const", const="yes", help="alias for --confirm yes")
     chat = commands.add_parser("chat", help="drive an in-memory session from a terminal or JSON lines")
+    chat.add_argument("--confirm", choices=("yes", "auto"), help="apply unattended checks after each proposal")
+    call = commands.add_parser("call", help="call an installed pack with exact parameters, without a model")
+    call.add_argument("tool")
+    call.add_argument("--param", action="append", default=[], metavar="NAME=VALUE")
+    call.add_argument("--params-json", metavar="FILE|-", help="read a JSON object from a file or stdin")
+    call.add_argument("--task", help="description to show on the card")
+    call.add_argument("--dry-run", action="store_true", help="show a write card without executing")
+    call.add_argument("--host", help="override the Revit add-in host")
+    call.add_argument("--port", type=int, help="override the Revit add-in port")
+    call.set_defaults(label=None, lang=None)
     mcp = commands.add_parser("mcp", help="serve the harness as MCP tools over stdio")
     mcp.add_argument("--confirm", choices=("ask", "auto", "client", "never"), default="ask",
                      help="ask the designer (default), apply unattended checks, trust a client prompt, or refuse")
     mcp.add_argument("--auto-budget", type=int, metavar="N",
                      help="unattended executions per server process (auto mode only, default: AUTO_RUN_MAX_STEPS)")
     mcp.set_defaults(json=False, debug=False)
-    for cmd in (run, chat):
+    for cmd in (run, chat, call):
         cmd.add_argument("--json", action="store_true", help="write UTF-8 JSON lines")
         cmd.add_argument("--debug", action="store_true", help="include a redacted traceback on exceptions")
     for cmd in (run, chat, mcp):
@@ -146,19 +156,25 @@ def build(options: BuildOptions, *, output=None, redactor=None):
     redactor = output.redactor if output is not None else redactor or Redactor()
     redactor.add(os.environ.get("LLM_API_KEY", "").strip(), os.environ.get("REVIT_BRIDGE_TOKEN", "").strip())
     allow_http = options.allow_http or os.environ.get("LLM_ALLOW_HTTP") == "1"
-    models = load_models(options.models or Path("models.yml"), explicit=options.models is not None, allow_http=allow_http)
-    if models:
-        redactor.add(*(entry.api_key() for entry in models.entries.values()))
-    registry = load_harness(options.harness or Path("harness.yml"), explicit=options.harness is not None)
-    _profiles(registry, models)
-    try:
-        profile = registry.profile(options.profile or registry.default or "roles")
-    except KeyError:
-        raise ConfigError("Unknown harness profile.") from None
-    rows = routing(models, allow_http)
+    command = getattr(options, "command", None)
+    if command == "call":
+        models, registry, rows = None, Harness(), {}
+        profile = registry.profile("lean")
+    else:
+        models = load_models(options.models or Path("models.yml"), explicit=options.models is not None,
+                             allow_http=allow_http)
+        if models:
+            redactor.add(*(entry.api_key() for entry in models.entries.values()))
+        registry = load_harness(options.harness or Path("harness.yml"), explicit=options.harness is not None)
+        _profiles(registry, models)
+        try:
+            profile = registry.profile(options.profile or registry.default or "roles")
+        except KeyError:
+            raise ConfigError("Unknown harness profile.") from None
+        rows = routing(models, allow_http, profile.model_roles)
     if output is not None:
         output.state("config", profile=profile.name, roles=rows)
-    if rows["planner"]["key"] == "missing" and getattr(options, "command", None) != "mcp":
+    if rows and rows["planner"]["key"] == "missing" and command != "mcp":
         raise ConfigError("Offline chat is not available in this version. Set the planner's API key in the environment.")
     settings = RevitSettings.from_env()
     port = settings.port if options.port is None else options.port
@@ -169,7 +185,6 @@ def build(options: BuildOptions, *, output=None, redactor=None):
         output.diagnostic("Request traces contain the conversation, including model requests and replies.")
     trace = CallTrace(options.trace, options.trace_requests, redactor)
     model_port = ObservedModels(models, allow_http=allow_http, trace=trace)
-    command = getattr(options, "command", None)
     ports = Ports(revit, model_port, trace, allow_direct_ui=command not in ("mcp", "bench"))
     entries = {"terminal": Entry.terminal, "mcp": Entry.mcp, "web": Entry.web, "neutral": Entry.neutral}
     unattended = getattr(options, "unattended", False)
@@ -184,7 +199,7 @@ async def _drive(args, reader):
     from revit_harness.trace import Redactor
 
     out = Output(args, Redactor())
-    client = None
+    h = None
     console = None
     code = 2
     try:
@@ -192,15 +207,18 @@ async def _drive(args, reader):
         with out.logs():
             async with h.bound():
                 console = Console(h, args, out, reader)
-                client = await h.ports.revit.client()
-                code = await (console.run() if args.command == "run" else console.chat())
+                if args.command == "call":
+                    code = await console.call()
+                else:
+                    await h.ports.revit.client()
+                    code = await (console.run() if args.command == "run" else console.chat())
     except KeyboardInterrupt:
         code = 130
     except Exception as exc:
         code = out.failure(exc)
     finally:
-        if client:
-            await client.disconnect()
+        if h:
+            await h.ports.revit.disconnect()
     outcome = console.outcome if console else "error"
     if args.command == "chat" and code == 0:
         outcome = "quit"
@@ -217,7 +235,7 @@ def main(argv: list[str] | None = None, *, reader=None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     from revit_harness.bench.commands import add_bench, command_bench
 
-    driving = bool(argv and argv[0] in ("run", "chat", "mcp", "bench"))
+    driving = bool(argv and argv[0] in ("run", "chat", "call", "mcp", "bench"))
     parser_type = _DriverParser if driving else argparse.ArgumentParser
     parser = parser_type(prog="revit-harness", description=__doc__)
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -258,7 +276,7 @@ def main(argv: list[str] | None = None, *, reader=None) -> int:
             print("The MCP Python SDK is required. Install revit-harness[mcp].", file=sys.stderr)
             return 2
         return asyncio.run(serve(args))
-    if args.command in ("run", "chat"):
+    if args.command in ("run", "chat", "call"):
         if reader is None:
             reader = sys.stdin
         if args.json:

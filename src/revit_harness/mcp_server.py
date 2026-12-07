@@ -22,16 +22,19 @@ from revit_harness.driver import DesignerInput, drive_turn, form_reply, outcome
 from revit_harness.engine import MAX_MESSAGE_CHARS
 from revit_harness.errors import ApiError, turn_in_progress
 from revit_harness.events import Event
+from revit_harness.lean import execution_ok
+from revit_harness.lean_spec import request_label
 from revit_harness.llm import LLMError
 from revit_harness.trace import Redactor
 
 
-RULE = ("Only the designer approves a write; do not call harness_confirm unless the designer asked "
-        "for the change to be made.")
+RULE = ("Only the designer approves a write. Call harness_call or harness_confirm only for a change the "
+        "designer asked for. Use harness_call only with values the designer stated exactly; if you "
+        "interpreted, converted or chose any value, use harness_request so a person confirms the card.")
 HOW = {
     "ask": "Calling harness_confirm opens a yes/no prompt for the designer in the MCP client.",
-    "auto": "Calling harness_confirm checks the proposal and the designer's evidence using the run --yes rule.",
-    "client": "The owner configured the MCP client to ask the designer before every harness_confirm call.",
+    "auto": "Structured calls use the server execution budget. Model proposals follow the run --yes rule.",
+    "client": "The owner configured the MCP client to ask the designer before every harness_confirm or harness_call.",
     "never": "The owner disabled execution on this server.",
 }
 SESSION_ID = "The session_id returned by harness_request."
@@ -49,6 +52,15 @@ class Request(Arguments):
     session_id: str | None = Field(None, description=SESSION_ID + " Omit to start a new conversation.")
     profile: str | None = Field(None, description="Optional owner-configured role profile for this turn.")
     language: Literal["en", "zh"] | None = Field(None, description="Optional reply language, English or Chinese.")
+
+
+class Call(Arguments):
+    """Call one installed pack with values the designer stated in the pack's declared units.
+    A write follows the server confirmation mode."""
+
+    tool: str = Field(description="Installed pack name.")
+    params: dict = Field(description="Named, typed parameter values in the pack's declared units.")
+    task: str | None = Field(None, description="Optional description of the structured call.")
 
 
 class Existing(Arguments):
@@ -80,7 +92,7 @@ class Status(Arguments):
     session_id: str | None = Field(None, description=SESSION_ID + " Omit to inspect the server configuration.")
 
 
-INPUTS = {"harness_request": Request, "harness_answer": Answer, "harness_confirm": Confirm,
+INPUTS = {"harness_call": Call, "harness_request": Request, "harness_answer": Answer, "harness_confirm": Confirm,
           "harness_decline": Decline, "harness_status": Status}
 
 TURN_RESULT = {
@@ -128,6 +140,7 @@ class Proposal:
     profile: str
     language: str | None
     refusal: str | None
+    structured: bool = False
 
 
 @dataclass
@@ -238,7 +251,8 @@ def _prompt_literal(value, limit, *, label=False, nested=False):
 def _prompt_field(value, redactor, *, label=False):
     value = _prompt_redact(value, redactor)
     quoted = isinstance(value, str) and not label
-    shown, complete = _prompt_literal(value, 202 if quoted else 200, label=label)
+    limit = 202 if quoted else 200
+    shown, complete = _prompt_literal(value, limit, label=label)
     if not complete:
         text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
         digest = hashlib.sha256(text.encode("utf-8", errors="surrogatepass")).hexdigest()[:8]
@@ -246,19 +260,21 @@ def _prompt_field(value, redactor, *, label=False):
     return shown
 
 
-def approval_prompt(spec, pack, redactor):
+def approval_prompt(spec, pack, redactor, *, structured=False, lean_model=False):
     projection = spec.execution_projection()
     params = projection["params"]
     declared = {p["name"]: p for p in pack.parameters}
+    bindings = {b.name: b for b in spec.parameters}
     names = dict.fromkeys((*params, *declared))
     if len(names) > 60:
         return None
 
     tool_label = "Tool: "
-    task_label = "Task (written by the model): "
+    task_label = "Task: " if structured else "Task (written by the model): "
     lines = [tool_label + _prompt_field(projection["tool"], redactor, label=True)]
     for name in names:
         parameter = declared.get(name, {})
+        binding = bindings.get(name)
         unset = name in declared and params.get(name) is None
         sent_null = unset and name in params
         if unset and "default" not in parameter:
@@ -270,8 +286,12 @@ def approval_prompt(spec, pack, redactor):
                 shown += " " + _prompt_text(_prompt_redact(unit, redactor))
             if name not in declared:
                 shown += " (not declared by the tool)"
-            elif unset:
-                shown += " (default; the request sent null)" if sent_null else " (default, not set by the request)"
+            elif sent_null:
+                shown += " (default; the request sent null)"
+            elif unset or (structured and binding.source == "default"):
+                shown += " (default, not set by the request)"
+        if lean_model and binding and binding.source in ("designer", "preference"):
+            shown += " (" + request_label(binding.source, spec.language == "zh") + ")"
         lines.append(f"  {_prompt_field(name, redactor, label=True)} = {shown}")
     if spec.task:
         lines.append(task_label + _prompt_text(_prompt_redact(spec.task, redactor), max_length=300))
@@ -309,7 +329,7 @@ class MCPHost:
             tools.append(types.Tool(name=name, description=description, input_schema=schema,
                                     output_schema=output,
                                     annotations=types.ToolAnnotations(read_only_hint=model is Status,
-                                                                      destructive_hint=model is Confirm)))
+                                                                      destructive_hint=model in (Confirm, Call))))
         return types.ListToolsResult(tools=tools)
 
     async def call_tool(self, ctx, params):
@@ -322,7 +342,7 @@ class MCPHost:
                 args = model.model_validate(params.arguments or {})
             except ValidationError:
                 raise ApiError(422, "invalid_arguments", "Supply the fields described by the tool schema.") from None
-            session_id = args.session_id
+            session_id = getattr(args, "session_id", None)
             async with self.h.bound():
                 result = await self.dispatch(ctx, args)
             if isinstance(args, Status) and self.budget is not None:
@@ -336,7 +356,7 @@ class MCPHost:
     async def dispatch(self, ctx, args):
         if isinstance(args, Status) and args.session_id is None:
             models = self.h.ports.models
-            rows = cli.routing(models.models, models.allow_http)
+            rows = cli.routing(models.models, models.allow_http, self.h.profile.model_roles)
             try:
                 await self.h.ports.revit.client()
                 reachable = True
@@ -344,7 +364,7 @@ class MCPHost:
                 reachable = False
             return {"profile": self.h.profile.name, "roles": rows, "revit_reachable": reachable, "confirm_mode": self.mode}
 
-        if args.session_id is None:
+        if isinstance(args, Call) or args.session_id is None:
             session = self.h.session()
             conversation = Conversation()
             self.conversations[session.session_id] = conversation
@@ -373,7 +393,9 @@ class MCPHost:
 
     def confirmation(self, ctx, session, conversation):
         reason = None
-        if self.budget is not None and self.budget.exhausted:
+        if self.mode in ("auto", "client") and session.lean_card_profile:
+            reason = "lean_needs_person"
+        elif self.budget is not None and self.budget.exhausted:
             reason = "auto_budget"
         elif self.mode == "auto" and conversation.proposal.turn != session.turns:
             reason = "stale"
@@ -397,6 +419,23 @@ class MCPHost:
         return outcome(self.h, session, events, redactor=None)
 
     async def action(self, ctx, session, conversation, args):
+        if isinstance(args, Call):
+            if self.mode == "auto" and args.tool.casefold() in self.policy.excluded:
+                error = ApiError(403, "excluded_tool", f"{args.tool} is excluded from unattended execution.")
+                return error_result(session.session_id, error, self.output) | {
+                    "confirm": {"allowed": False, "reason": "excluded_tool"}}
+            conversation.profile = "lean"
+            stream = self.h.prepare_call(session, args.tool, args.params, args.task)
+            prepared = await self.turn(ctx, session, conversation, stream, structured=True)
+            if "card" in prepared:
+                result = await self.confirm(ctx, session, conversation, None)
+                result.setdefault("card", prepared["card"])
+            else:
+                result = prepared
+                result["text"] = json.dumps(result["execution"], ensure_ascii=False)
+            if "execution" in result and not execution_ok(result["execution"]):
+                result.update(state="error", code="execution_failed")
+            return result
         if isinstance(args, Request):
             try:
                 profile = self.h.registry.profile(args.profile or self.h.profile.name)
@@ -448,7 +487,9 @@ class MCPHost:
 
         proposal = conversation.proposal
         conversation.profile = proposal.profile
-        who = {"ask": "designer:mcp", "auto": "designer:mcp-auto", "client": "designer:mcp-client"}[self.mode]
+        who = "designer:mcp-call" if proposal.structured else "designer:mcp"
+        if self.mode != "ask":
+            who += "-" + self.mode
         options = dict(confirmed_by=who, step_id=step_id, profile=proposal.profile,
                        language=proposal.language, run_label=self.label)
         if self.budget is not None:
@@ -461,7 +502,7 @@ class MCPHost:
         decision = self.confirmation(ctx, session, conversation)
         if not decision["allowed"]:
             return decision["reason"]
-        if self.mode == "auto":
+        if self.mode == "auto" and not conversation.proposal.structured:
             async def proposals():
                 for event in conversation.proposal.events:
                     yield event
@@ -469,7 +510,8 @@ class MCPHost:
         if self.mode == "ask":
             spec = TaskSpec.model_validate(conversation.proposal.card["spec"])
             pack = self.h.ports.revit.pack_for(spec)
-            prompt = approval_prompt(spec, pack, self.redactor) if pack is not None else None
+            prompt = approval_prompt(spec, pack, self.redactor, structured=conversation.proposal.structured,
+                                     lean_model=bool(session.lean_card_profile)) if pack is not None else None
             if prompt is None:
                 return "prompt_unsafe"
             schema = {"type": "object", "properties": {"yes": {"type": "boolean", "title": "Execute this change?"}},
@@ -482,7 +524,7 @@ class MCPHost:
                 return "declined"
         return None
 
-    async def turn(self, ctx, session, conversation, stream):
+    async def turn(self, ctx, session, conversation, stream, *, structured=False):
         events = []
         progress = 0
 
@@ -493,7 +535,10 @@ class MCPHost:
             if event.name == "stage" and data["status"] == "start":
                 name = data["model"]
             elif event.name == "tool" and data["status"] == "running":
-                name = data["name"] if data["name"] in TOOL_NAMES else "unknown_tool"
+                known = TOOL_NAMES
+                if self.h.registry.profile(conversation.profile).base == "lean":
+                    known = known.union(("run", "describe", "ask"))
+                name = data["name"] if data["name"] in known else "unknown_tool"
             else:
                 return
             progress += 1
@@ -504,19 +549,23 @@ class MCPHost:
         original = conversation.designer.original
         completed = False
         try:
-            refusal = await drive_turn(self.h, session, stream, observe, policy=self.policy, user_message=original)
+            refusal = await drive_turn(self.h, session, stream, observe, policy=None if structured else self.policy,
+                                       user_message=original)
             completed = True
         finally:
             latest = {e.name: e.data for e in events}
             if (previous and (completed or self.mode == "auto") and "execution" not in latest
                     and self.h.pending(session) == previous.card["spec"]):
                 conversation.proposal = previous
-                if self.mode == "auto" and events:
+                # A lean confirmation hint leaves the proposing turn and its evidence intact.
+                kept_turn = (completed and session.lean_card_profile and session.turns == previous.turn
+                             and latest.keys() == {"token", "done"})
+                if self.mode == "auto" and events and not kept_turn:
                     previous.refusal = "stale"
         if "spec" in latest:
             refusal = "not_ready" if "error" in latest else refusal
             conversation.proposal = Proposal(latest["spec"], session.turns, events, auto.proposal_message(session, original),
-                                             conversation.profile, session.language, refusal)
+                                             conversation.profile, session.language, refusal, structured)
         return self.snapshot(ctx, session, conversation, events)
 
 

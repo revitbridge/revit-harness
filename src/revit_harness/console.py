@@ -3,23 +3,44 @@ import asyncio
 import json
 import logging
 import os
+import re
 import signal
 import sys
 import threading
 import traceback
 from contextlib import contextmanager
+from pathlib import Path
+
+from revit_bridge.capabilities.scalars import BOOLEAN_TYPES, NUMERIC_TYPES
 
 from revit_harness import auto
 from revit_harness.config_file import ConfigError
 from revit_harness.driver import DesignerInput, drive_turn, form_reply
 from revit_harness.errors import ApiError
 from revit_harness.events import Event, to_json
+from revit_harness.lean import execution_ok
+from revit_harness.lean_spec import load_pack
 from revit_harness.llm import clean_surrogates
 
 
 def _counts(data):
     return "  ".join(f"{k}={data[k] if data[k] is not None else '?'}"
                      for k in ("calls", "input", "output", "cache_read", "cache_write", "ms") if k in data)
+
+
+def _call_number(raw):
+    if not re.fullmatch(r"[+-]?[0-9]+(?:\.[0-9]+)?", raw):
+        raise ValueError(f"Expected a plain ASCII decimal, got {raw!r}.")
+    return float(raw) if "." in raw else int(raw)
+
+
+def _unique_params(pairs):
+    params = {}
+    for name, value in pairs:
+        if name in params:
+            raise ValueError(f"Duplicate parameter {name!r}.")
+        params[name] = value
+    return params
 
 
 class Output:
@@ -134,7 +155,7 @@ class Output:
                 self.line("  " + json.dumps(data["reconcile_error"], ensure_ascii=False))
         elif name == "questions":
             for i, q in enumerate(data["questions"], 1):
-                self.line(f"{i}. {q['text']}")
+                self.line(f"{i}. {q['text']} [{q['id']}]")
                 for j, opt in enumerate(q["options"], 1):
                     self.line(f"   {j}) {opt['label']}")
                 if q.get("multiple"):
@@ -176,7 +197,7 @@ class Console:
         self.args = args
         self.out = output
         self.reader = reader
-        if policy is None and getattr(args, "confirm", None) == "yes":
+        if policy is None and getattr(args, "confirm", None) in ("yes", "auto"):
             policy = harness.options.auto_policy or auto.Policy.from_env(store=harness.ports.revit.store)
         self.policy = policy
         self.profile = harness.profile
@@ -215,9 +236,12 @@ class Console:
                 if (data.get("reconcile_error") or {}).get("error") == "revit_unreachable":
                     code = 5
             if event.name == "error":
-                code = code or 4
-            if event.name == "execution" and data.get("error") == "revit_unreachable":
-                code = 5
+                code = code or (5 if data.get("error") == "revit_unreachable" else 4)
+            if event.name == "execution":
+                if self.args.command == "call" and not execution_ok(data):
+                    code = 4
+                elif data.get("error") == "revit_unreachable":
+                    code = 5
             if event.name == "tool" and data["status"] == "error":
                 try:
                     result = json.loads(data.get("preview", ""))
@@ -254,10 +278,10 @@ class Console:
         if code:
             self.outcome = "error"
         elif refusal and self.card_event is not None:
-            self.out.state("confirmation", decision="refused", confirmed_by=None, reason=refusal)
-            self.out.diagnostic(f"Unattended confirmation refused ({refusal}).")
-            self.outcome = "refused"
+            self.refuse_confirmation(refusal, "Unattended confirmation refused")
             return 6
+        elif proposed and pending and message_turn and self.args.command == "chat" and self.policy:
+            return await self.confirm(True, unattended=True)
         elif form or pending:
             self.outcome = "form" if form else "card"
         else:
@@ -274,6 +298,11 @@ class Console:
         form = self.h.pending_form(self.s)
         text, answers = form_reply(form, replies, self.s.language)
         return await self.message(text, answers)
+
+    def refuse_confirmation(self, reason, message):
+        self.out.state("confirmation", decision="refused", confirmed_by=None, reason=reason)
+        self.out.diagnostic(f"{message} ({reason}).")
+        self.outcome = "refused"
 
     async def confirm(self, yes, *, unattended=False):
         plan = self.s.plan
@@ -301,6 +330,47 @@ class Console:
                 return 3
             code = await self.answer(replies)
         return code
+
+    def call_params(self):
+        args = self.args
+        params = {}
+        if args.params_json is not None:
+            raw = ("".join(iter(self.reader.readline, "")) if args.params_json == "-" else
+                   Path(args.params_json).read_text(encoding="utf-8-sig"))
+            params = json.loads(raw, object_pairs_hook=_unique_params, parse_float=_call_number, parse_constant=_call_number)
+            if not isinstance(params, dict):
+                raise ValueError("--params-json requires a JSON object")
+        if args.param:
+            kinds = {p["name"]: p["type"] for p in load_pack(args.tool).parameters}
+            for arg in args.param:
+                name, sep, raw = arg.partition("=")
+                if not sep or not name or name in params:
+                    raise ValueError("Supply each parameter once as name=value.")
+                kind, value = kinds.get(name), raw
+                if kind in NUMERIC_TYPES:
+                    value = _call_number(raw)
+                    if kind in ("int", "integer") and isinstance(value, float):
+                        raise ValueError(f"{name} expects {kind}, got {raw!r}.")
+                elif kind in BOOLEAN_TYPES and raw.lower() in ("true", "false"):
+                    value = raw.lower() == "true"
+                params[name] = value
+        return params
+
+    async def call(self):
+        args = self.args
+        try:
+            code = await self.turn(self.h.prepare_call(self.s, args.tool, self.call_params(), args.task))
+            if code or not self.card_event or args.dry_run:
+                return code
+            who = "designer:cli-call"
+            self.out.state("confirmation", decision="confirm", confirmed_by=who)
+            return await self.turn(self.h.confirm(self.s, confirmed_by=who, profile="lean"))
+        except (ApiError, OSError, ValueError) as exc:
+            error = exc.payload["error"] if isinstance(exc, ApiError) else "invalid_args"
+            self.outcome = "refused" if error == "selection_target" else "error"
+            self.out.event(Event("error", {"detail": str(exc), "error": error}))
+            codes = {"invalid_choice": 3, "invalid_spec": 4, "revit_unreachable": 5, "selection_target": 6}
+            return codes.get(error, 4 if self.card_event else 2)
 
     async def run(self):
         text = "".join(iter(self.reader.readline, "")) if self.args.message == "-" else self.args.message
@@ -381,6 +451,9 @@ class Console:
                     replies.clear()
                     code = await self.message(value)
                 elif cmd == "confirm":
+                    if value and self.s.lean_card_profile and not self.reader.isatty():
+                        self.refuse_confirmation("lean_needs_person", "Confirm this lean card from a terminal")
+                        continue
                     code = await self.confirm(value)
                 else:
                     self.show(cmd, value)

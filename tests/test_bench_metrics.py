@@ -221,6 +221,15 @@ def test_compare_cli_exit_codes_and_table(tmp_path, capsys, old, new, code):
         assert "uncomparable: input tokens unknown (after)" in out and "100 -> ?" in out
 
 
+def test_compare_shows_confirmation_count_on_each_side(tmp_path, capsys):
+    paths = [tmp_path / "before.json", tmp_path / "after.json"]
+    for path, count in zip(paths, (2, 1)):
+        task = {**summary_task(correct=8, runs=9), "needs_confirmation": count}
+        path.write_text(json.dumps(results(task)), encoding="utf-8")
+    assert main(["bench", "compare", *map(str, paths)]) == 0
+    assert "8/9 (2 need confirmation) -> 8/9 (1 need confirmation)" in capsys.readouterr().out
+
+
 # from bench/tests/test_bench.py::test_compare_flags_runs_that_fed_results_back_differently
 def test_compare_flags_runs_that_fed_results_back_differently(tmp_path, capsys):
     old, new = results(summary_task()), {**results(summary_task()), "feedback_policy": FEEDBACK_FOLLOWS}
@@ -308,6 +317,22 @@ def test_host_judging_table(case):
     assert evaluate(*synthetic_case(case))["correct"] is case[-1]
 
 
+@pytest.mark.parametrize("function", ["propose_spec", "run"])
+@pytest.mark.parametrize("success", [True, False, 1, "true"])
+def test_query_credits_direct_read_receipt(function, success):
+    tool = {"name": function, "status": "ok", "read": {"name": "query_levels", "result": {"success": success}}}
+    verdict = evaluate({"kind": "query"}, [], [tool], "Two levels.", 1)
+    assert verdict["correct"] is (success is True)
+
+
+def test_only_interpretations_count_as_a_proposed_card():
+    errors = [{"code": "unconfirmed_interpretation", "param": "height"}]
+    event = {"type": "spec", **spec(errors=errors, reconcile={"ready": False})}
+    assert accepted(event)
+    assert not accepted({**event, "errors": [*errors, {"code": "missing_parameter"}]})
+    assert not accepted({**event, "reconcile": {"ready": False, "conflicts": ["wrong level"]}})
+
+
 # from bench/tests/test_bench.py::test_tool_ids_are_scoped_per_request_and_errors_remain_visible
 def test_merge_tool_states():
     row = {"id": "same", "name": "query", "role": "planner", "request": 1}
@@ -336,9 +361,12 @@ def synthetic_run(inputs, *, failed=False):
 def test_host_repeat_table(failed, expected):
     runs = [synthetic_run([[("planner", a), ("supervisor", b)], [("planner", c)]], failed=failed and i == 1)
             for i, (a, b, c) in enumerate([(100, 10, 50), (None, 30, 70), (300, 20, 60)])]
+    for run in runs[:2]:
+        run["tasks"][0]["needs_confirmation"] = True
     summary = summarize(runs)
     wall, none = summary["tasks"]
     assert wall["runs"] == 3 and wall["correct"] == 3 - int(failed)
+    assert wall["needs_confirmation"] == 2 - int(failed)
     assert wall["metrics"]["input"] == {"median": None, "min": None, "max": None}
     assert none["metrics"]["input"] == expected
     assert none["failed"] == int(failed)

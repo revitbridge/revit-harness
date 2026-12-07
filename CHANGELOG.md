@@ -6,6 +6,12 @@ This project follows the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/
 
 ### Added
 
+- Structured CLI `call` and MCP `harness_call` execute typed pack parameters without a model.
+  Lean model write cards require a person. The card labels request values and model choices,
+  lists defaults and shows the read evidence behind Revit choices.
+- A `lean` profile with a compact pack index, a bounded planner loop,
+  Revit-derived parameter evidence and receipt reports in English and Chinese.
+  CLI, MCP and bench support the same profile and confirmation policies.
 - Host entries for terminal, MCP, web and adapter-defined confirmation steps.
   Python defaults to neutral. Bench records its entry and flags changes in comparisons.
 - Unattended proposal instructions, a stop at the first card and recorded host
@@ -27,7 +33,7 @@ This project follows the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/
 - Python turn engine with streaming events, form answers, role budgets and
   escalation, and designer confirmation with execution reporting. Its parity
   suite replays 19 conversations recorded from revit-bridge-web 0.3.0.
-- Five stdio MCP tools for requests, form answers, card confirmation,
+- Stdio MCP tools for requests, form answers, card confirmation,
   dismissal and status. The owner selects human elicitation, unattended
   evidence checks, a client permission prompt or disabled execution.
 - Session-scoped MCP usage, stage and tool progress, and cancellation.

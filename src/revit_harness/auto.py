@@ -199,6 +199,8 @@ def inspect(event, session, user_message, policy=Policy()):
     assumptions.update(session.pending_interpretations.get(key, set()))
     if assumptions:
         session.pending_interpretations[key] = assumptions
+        if names := event.get("confirm_interpretations"):
+            return "unconfirmed_interpretation: " + ", ".join(names)
         return "unconfirmed_interpretation"
     if not report.get("ready") or event["errors"]:
         return "not_ready"
@@ -279,6 +281,8 @@ class ExecutionBudget:
 
 async def confirm(harness, session, *, reserved_budget: ExecutionBudget | None = None, **options):
     """Reserve a step before execution so the report's next proposal sees the updated count."""
+    if session.lean_card_profile:
+        options["unattended"] = True
     session.auto_count += 1
     keep_reservation = False
     pause_for_report = False

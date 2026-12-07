@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 from revit_harness import auto
 from revit_harness.driver import DesignerInput, drive_turn, form_reply, message_language
+from revit_harness.errors import ApiError
 from .metrics import (
     ROLE_FIELDS, accepted, evaluate, merge_tools, models_by_role, role_usage, run_totals, sum_usage, summarize, total,
 )
@@ -42,7 +43,7 @@ def validate_event(event: dict) -> None:
     if kind == "tool":
         if not isinstance(event.get("id"), str) or not event["id"]:
             raise ValueError("Invalid tool event id")
-        if event.get("status") not in ("running", "ok", "error"):
+        if event.get("status") not in ("running", "ok", "error", "skipped"):
             raise ValueError("Invalid tool event status")
     if kind == "spec" and accepted(event):
         value = event["spec"]
@@ -184,6 +185,11 @@ class TaskTurn:
                 return
             validate_event(row)
             self.events.append({**row, "request": self.requests})
+            issue = str(row.get("error", "")).partition(":")[0]
+            read = (row.get("read") or {}).get("result") or {}
+            reconcile_error = row.get("reconcile_error") or {}
+            if "revit_unreachable" in (issue, read.get("error"), reconcile_error.get("error")):
+                raise ApiError(503, "revit_unreachable")
             if event.name == "error":
                 raise ValueError(row.get("detail") or "Engine reported an error")
             if event.name == "tool" and row.get("status") == "error":
@@ -220,11 +226,46 @@ class TaskTurn:
                 if not cards:
                     break
             self.proposals.extend(cards)
+            if cards and self.options.execute and s.lean_card_profile:
+                self.refusal = "lean_needs_person"
+                return
             form = h.pending_form(s)
             if form and form.get("selection"):
                 self.skipped = "designer selection attachments are not supported by this package yet"
-            if cards or self.skipped:
+            if self.skipped:
                 break
+            # Only ready cards can receive an execution or a fixture report.
+            # A card with unconfirmed interpretations can still take the next scripted answer.
+            while cards and not cards[-1]["errors"]:
+                if not self.options.execute and self.feedback_turns >= MAX_FEEDBACK_TURNS:
+                    return
+                if self.options.policy and self.refusal:
+                    return
+                if self.options.execute:
+                    card = cards[-1]["spec"]
+                    action = card["action"]
+                    if action.get("kind") != "run_tool" or not action.get("tool") or h.pending(s) != card:
+                        raise ValueError("Only the pending accepted run_tool card can be executed")
+                    pack = h.ports.revit.store.load(action["tool"])
+                    if pack is not None and pack.ui_only:
+                        self.skipped = "UI-only packs require designer interaction"
+                        return
+                    if stop.is_set():
+                        return INTERRUPTED_BEFORE_EXECUTION
+                    if self.options.policy:
+                        stream = auto.confirm(h, s, confirmed_by=CONFIRMED_BY, **self.route)
+                    else:
+                        stream = h.confirm(s, confirmed_by=CONFIRMED_BY, **self.route)
+                else:
+                    stream = h.report(s, task.get("execution", self.options.fixture), **self.route)
+                self.feedback_turns += 1
+                cards = await self.drive(stream)
+                if self.options.execute and not self.options.policy:
+                    return  # The host bench explicitly confirms once, even on a send-back.
+                self.proposals.extend(cards)
+                if not cards or self.skipped:
+                    return
+            form = h.pending_form(s)
             if form:
                 batch = [next(replies, None) for q in form["questions"]]
                 if None in batch:
@@ -236,34 +277,6 @@ class TaskTurn:
                     break
             if self.options.execute and stop.is_set():
                 return INTERRUPTED_BEFORE_EXECUTION
-
-        while cards and not self.skipped:
-            if self.options.policy and self.refusal:
-                break
-            if self.options.execute:
-                card = cards[-1]["spec"]
-                action = card["action"]
-                if action.get("kind") != "run_tool" or not action.get("tool") or h.pending(s) != card:
-                    raise ValueError("Only the pending accepted run_tool card can be executed")
-                pack = h.ports.revit.store.load(action["tool"])
-                if pack is not None and pack.ui_only:
-                    self.skipped = "UI-only packs require designer interaction"
-                    break
-                if stop.is_set():
-                    return INTERRUPTED_BEFORE_EXECUTION
-                if self.options.policy:
-                    stream = auto.confirm(h, s, confirmed_by=CONFIRMED_BY, **self.route)
-                else:
-                    stream = h.confirm(s, confirmed_by=CONFIRMED_BY, **self.route)
-            else:
-                stream = h.report(s, task.get("execution", self.options.fixture), **self.route)
-            self.feedback_turns += 1
-            cards = await self.drive(stream)
-            if self.options.execute and not self.options.policy:
-                break  # The host bench explicitly confirms once, even on a send-back.
-            self.proposals.extend(cards)
-            if not self.options.execute and self.feedback_turns >= MAX_FEEDBACK_TURNS:
-                break
 
     def result(self, task, elapsed_ms, failure):
         events = self.events
@@ -281,7 +294,7 @@ class TaskTurn:
                   "usage": sum_usage(usage), "tool_calls": len(tools), "by_role": role_usage(usage, tools),
                   "models": models_by_role(events), "modes": turn_modes(events), "elapsed_ms": elapsed_ms,
                   "text": text, "events": events, "tools": tools}
-        if self.options.policy and self.refusal:
+        if self.refusal:
             result["auto_refusal"] = self.refusal
         if self.options.execute:
             receipts = [e for e in events if e["type"] == "execution"]
@@ -299,6 +312,12 @@ async def run_task(harness, profile, label, task, options, stop):
             failure = await turn.run(task, stop)
     except TimeoutError:
         failure = f"Task timed out after {options.timeout:g} seconds"
+    except ApiError as exc:
+        if exc.payload.get("error") == "revit_unreachable":
+            turn.skipped = "revit_unreachable"
+            stop.set()
+        else:
+            failure = f"{type(exc).__name__}: {exc}"[:ERROR_TEXT]
     except KeyboardInterrupt:
         # An embedding can interrupt the producer directly instead of delivering SIGINT.
         stop.set()

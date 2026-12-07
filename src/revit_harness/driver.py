@@ -64,15 +64,23 @@ async def drive_turn(harness, session, stream, observe, *, policy=None, user_mes
                      stop_after_plan_report=False):
     """Consume in the caller's task, inspecting proposals while their evidence is current."""
     stages = []
+    selection_target = False
+    lean_proposal = False
 
     async def events():
+        nonlocal selection_target, lean_proposal
         async for event in stream:
+            if event.name == "spec" and event.data.get("selection_target"):
+                selection_target = True
             if event.name == "stage":
                 if event.data["status"] == "start":
                     stages.append(event.data)
                 else:
                     stages.pop()
             await observe(event)
+            if event.name == "spec" and session.lean_card_profile:
+                lean_proposal = True
+                continue
             yield event
             if stop_after_plan_report and event.name == "token":
                 break
@@ -80,7 +88,10 @@ async def drive_turn(harness, session, stream, observe, *, policy=None, user_mes
     try:
         async with aclosing(stream), aclosing(events()) as frames:
             if policy is not None:
-                return await auto.decide(harness, session, frames, user_message, policy)
+                refusal = await auto.decide(harness, session, frames, user_message, policy)
+                if lean_proposal:
+                    return "lean_needs_person"
+                return "selection_target" if selection_target else refusal
             async for _ in frames:
                 pass
     except (KeyboardInterrupt, asyncio.CancelledError):

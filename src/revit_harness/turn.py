@@ -528,6 +528,41 @@ class Turn:
         if stage_model is not None:
             yield self.stage(roles.REVIEWER, stage_model, "end")
 
+    async def completion(self, role, target, context, tools, parts, calls, *, stream=True):
+        """Stream one metered request, collecting the text and native calls for its loop."""
+        stats = CallStats()
+        started = ports.current().clock.monotonic()
+        memory = None if role in (roles.REVIEWER, roles.SCOUT, roles.LOOKER) else self.session.provider_memory
+        self.check_budget(role)
+        self.round += 1
+        this_round = self.round
+        try:
+            source = ports.current().models.stream(target, context, tools=tools, stats=stats, memory=memory)
+            async with AsyncExitStack() as resources:
+                if close := getattr(source, "aclose", None):
+                    resources.push_async_callback(close)
+                async for item in source:
+                    if isinstance(item, str):
+                        parts.append(item)
+                        if stream:
+                            yield Event("token", item)
+                    else:
+                        calls[:] = item
+        except LLMError as exc:
+            if stats.accepted:          # the endpoint took the call: it may have cost tokens
+                yield await self.usage(role, target.llm.model, this_round, stats, started, failed=True)
+            elif getattr(self.calls_log, "include_failed", False):
+                await self.usage(role, target.llm.model, this_round, stats, started, failed=True)
+            if isinstance(exc, OutputLimitError):
+                # The turn ends with the designer's notice: no repair call, no fallback.
+                raise TurnLimitError(self.limit_notice(role, target, exc), status=exc.status) from None
+            raise
+        except BaseException:
+            if getattr(self.calls_log, "include_failed", False):
+                await self.usage(role, target.llm.model, this_round, stats, started, failed=True)
+            raise
+        yield await self.usage(role, target.llm.model, this_round, stats, started)
+
     async def loop(self, role: str, target: ModelTarget, messages: list[dict], tools: list[dict] | None, *,
                    max_rounds: int, stream: bool, keep: Callable[[dict], None] | None,
                    offered: tuple[str, ...] | None, out: LoopResult) -> AsyncGenerator[Event, None]:
@@ -556,47 +591,19 @@ class Turn:
             target, next_target = next_target, normal_target
             if target.max_tokens is None:
                 target = replace(target, max_tokens=self.options.llm_max_tokens)
-            llm = target.llm
             # The last round goes out without tools so the model has to answer in text.
             round_tools = tools if round_no < max_rounds else None
             parts: list[str] = []
-            calls = None
-            stats = CallStats()
-            started = ports.current().clock.monotonic()
+            calls = []
             if prefix is not None and target.vision == normal_target.vision:
                 context = prefix + messages[initial_length:]
             else:
                 context = self.model_context(role, messages, vision=target.vision)
-            memory = None if role in (roles.REVIEWER, roles.SCOUT, roles.LOOKER) else self.session.provider_memory
-            self.check_budget(role)
-            self.round += 1
+            completion = self.completion(role, target, context, round_tools, parts, calls, stream=stream)
+            async with aclosing(completion):
+                async for event in completion:
+                    yield event
             this_round = self.round
-            try:
-                source = ports.current().models.stream(target, context, tools=round_tools, stats=stats, memory=memory)
-                async with AsyncExitStack() as resources:
-                    if close := getattr(source, "aclose", None):
-                        resources.push_async_callback(close)
-                    async for item in source:
-                        if isinstance(item, str):
-                            parts.append(item)
-                            if stream:
-                                yield Event("token", item)
-                        else:
-                            calls = item
-            except LLMError as exc:
-                if stats.accepted:          # the endpoint took the call: it may have cost tokens
-                    yield await self.usage(role, llm.model, this_round, stats, started, failed=True)
-                elif getattr(self.calls_log, "include_failed", False):
-                    await self.usage(role, llm.model, this_round, stats, started, failed=True)
-                if isinstance(exc, OutputLimitError):
-                    # The turn ends with the designer's notice: no repair call, no fallback.
-                    raise TurnLimitError(self.limit_notice(role, target, exc), status=exc.status) from None
-                raise
-            except BaseException:
-                if getattr(self.calls_log, "include_failed", False):
-                    await self.usage(role, llm.model, this_round, stats, started, failed=True)
-                raise
-            yield await self.usage(role, llm.model, this_round, stats, started)
             content = "".join(parts)
             out.text = content
             if role == roles.LOOKER:

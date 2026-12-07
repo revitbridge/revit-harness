@@ -20,6 +20,7 @@ _NO_CODE = (
 class Entry:
     name: str
     confirm_step: str = _NEUTRAL
+    card_hint: str = ""
 
     @classmethod
     def neutral(cls):
@@ -28,12 +29,12 @@ class Entry:
     @classmethod
     def terminal(cls):
         return cls("terminal", "The designer confirms by typing /yes in chat or by answering the "
-                   "terminal prompt when run with --confirm ask.")
+                   "terminal prompt when run with --confirm ask.", "Type /yes to run, /no to decline.")
 
     @classmethod
     def mcp(cls):
         return cls("mcp", "The designer approves in their MCP client when it asks. Never tell the "
-                   "calling agent to confirm on the designer's behalf.")
+                   "calling agent to confirm on the designer's behalf.", "Approve in your client when asked.")
 
     @classmethod
     def web(cls, button_label="确认并执行"):
@@ -68,6 +69,16 @@ class Entry:
         return ()
 
     @property
+    def pending_hint(self):
+        return self.pending_hint_for(False)
+
+    def pending_hint_for(self, chinese):
+        if chinese:
+            return {"terminal": "输入 /yes 执行，或输入 /no 拒绝。",
+                    "mcp": "请在客户端提示时批准执行。"}.get(self.name, "请在宿主应用中确认待执行的任务卡。")
+        return self.card_hint or "Confirm the pending card in the host application."
+
+    @property
     def code_not_offered(self):
         return _NO_CODE + "."
 
@@ -94,6 +105,11 @@ class _WebEntry(Entry):
     integer_range_error = "integer option values must be in the browser's safe integer range"
     ready_notice_zh = "本轮任务卡已保留，仍可确认并执行。"
     retained_result_zh = "页面保留了执行结果，可以在下一条消息中说明执行情况。"
+
+    def pending_hint_for(self, chinese):
+        if chinese:
+            return f'请在待执行的任务卡上点击"{self.button_label}"。'
+        return f'Click "{self.button_label}" on the pending card.'
 
     def instructions(self, role=None, *, mentions=False):
         text = host_instructions(role=role, code=False, mentions=mentions, confirm_button_label=self.button_label)
