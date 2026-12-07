@@ -18,7 +18,6 @@ from tests.fake_revit import WALL as WALL_PARAMS
 CHAT = {"id": "chat", "kind": "chat", "message": "Hello."}
 WALL = {"id": "wall", "kind": "tool", "message": "Build a wall", "expect": {"tool": "create_wall"}}
 LATER = {**CHAT, "id": "later"}
-EXECUTE = ["--execute", "--i-understand-this-changes-the-model"]
 COUNTS = USAGE_SHAPES["openai_cache_write"][0]
 
 
@@ -95,9 +94,7 @@ def test_ctrl_c_finishes_active_task_and_persists_partial_file(bench, model):
 
 
 @pytest.mark.parametrize("flags,reason", [
-    (["--execute"], "--i-understand-this-changes-the-model"),
-    ([*EXECUTE, "--execution-fixture", "missing.json"], "--execution-fixture"),
-    ([*EXECUTE, "--host", "remote.invalid"], "--allow-remote"),
+    (["--host", "remote.invalid"], "--allow-remote"),
     (["--only", "missing"], "--only"), (["--profile", "unknown"], "profile"),
 ])
 def test_refuse_before_first_task(bench, model, revit, flags, reason):
@@ -142,16 +139,15 @@ def test_keys_redacted_in_artifacts_and_kept_events(bench, model):
     assert all(FAKE_KEY not in p.read_text(encoding="utf-8") for p in Path("requests").glob("*.json"))
 
 
-@pytest.mark.parametrize("flags,error", [([], "Task interrupted"), (EXECUTE, "interrupted before execution")])
-def test_direct_keyboard_interrupt_preserves_earlier_tasks(bench, model, flags, error):
+def test_direct_keyboard_interrupt_preserves_earlier_tasks(bench, model):
     def interrupt(body):
         raise KeyboardInterrupt
 
     model.script("planner", text_turn("First finished"), interrupt)
-    data, _, _ = bench([CHAT, WALL, LATER], *flags)
+    data, _, _ = bench([CHAT, WALL, LATER])
     assert data["incomplete"]
     first, interrupted = data["runs"][0]["runs"][0]["tasks"]
-    assert first["correct"] and interrupted["error"] == error and not Ledger().recent()
+    assert first["correct"] and interrupted["error"] == "Task interrupted" and not Ledger().recent()
 
 
 @pytest.mark.parametrize("first,last,expected", [

@@ -11,8 +11,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from mcp import ClientSession
+from mcp import ClientSession, types
 from mcp.shared.memory import create_client_server_memory_streams
+from revit_bridge.evidence.ledger import Ledger
 from revit_bridge.spec.models import TaskSpec
 
 from revit_harness import mcp_server
@@ -21,8 +22,9 @@ from revit_harness.console import Output
 from revit_harness.llm import LLMError
 from revit_harness.mcp_server import MCPHost
 from revit_harness.trace import Redactor
-from tests.fake_model import FAKE_KEY
-from tests.fake_revit import spec_for
+from tests.fake_model import FAKE_KEY, tool_turn
+from tests.fake_revit import WALL, spec_for
+from tests.test_command_line import writes
 
 
 pytestmark = pytest.mark.anyio
@@ -110,6 +112,41 @@ async def test_unreachable_status(server):
         reserved.bind(("127.0.0.1", 0))
         async with connect(server(port=reserved.getsockname()[1])) as client:
             assert (await call(client, "status"))["revit_reachable"] is False
+
+
+@pytest.mark.parametrize("action,yes,reason", [
+    ("decline", None, "declined"), ("cancel", None, "declined"),
+    ("accept", False, "declined"), ("accept", "true", "declined"),
+    ("unavailable", None, "client_cannot_ask"), ("error", None, "client_cannot_ask"),
+])
+async def test_ask_refusals_retain_card(server, model, revit, action, yes, reason):
+    host = server("ask")
+    model.script("planner", tool_turn(("run", {"tool": "create_wall", "params": WALL, "task": "One wall"})))
+
+    async def refuse(ctx, params):
+        if action == "error":
+            raise ValueError("broken test client")
+        return types.ElicitResult(action=action, content={"yes": yes} if action == "accept" else None)
+
+    async def accept(ctx, params):
+        return types.ElicitResult(action="accept", content={"yes": True})
+
+    async with connect(host, None if action == "unavailable" else refuse) as client:
+        card = await call(client, "request", message="Build one wall.")
+        sid = card["session_id"]
+        if action == "unavailable":
+            assert card["card"]["confirm"]["reason"] == "client_cannot_ask"
+        refused = await call(client, "confirm", session_id=sid)
+        assert refused["state"] == "card" and "execution" not in refused
+        assert refused["confirm"]["allowed"] is False and refused["confirm"]["reason"] == reason
+        assert (await call(client, "status", session_id=sid))["card"]["spec"] == card["card"]["spec"]
+        assert not writes(revit) and not Ledger().recent()
+    async with connect(host, accept) as client:
+        done = await call(client, "confirm", session_id=sid)
+        assert done["execution"]["success"]
+        assert (await call(client, "confirm", session_id=sid))["code"] == "not_ready"
+    row, = Ledger().recent()
+    assert row["confirmed_by"] == "designer:mcp" and len(writes(revit)) == 1
 
 
 @pytest.fixture

@@ -94,7 +94,9 @@ def _driving_options(commands):
     app.set_defaults(json=False, debug=False)
     mcp = commands.add_parser("mcp", help="serve the harness as MCP tools over stdio")
     mcp.add_argument("--confirm", choices=("ask", "auto", "client", "never"), default="ask",
-                     help="ask the designer (default), apply unattended checks, trust a client prompt, or refuse")
+                     help="'ask' prompts the designer (default). 'auto' refuses model cards and runs structured "
+                          "calls within the exclusions and budget. 'client' trusts a client prompt. "
+                          "'never' disables write approvals.")
     mcp.add_argument("--auto-budget", type=int, metavar="N",
                      help="unattended executions per server process (auto mode only, default: AUTO_RUN_MAX_STEPS)")
     mcp.set_defaults(json=False, debug=False)
@@ -143,8 +145,7 @@ class BuildOptions:
             values["entry"] = "terminal"
         elif command == "mcp":
             values["entry"] = "mcp"
-        values["unattended"] = (getattr(args, "confirm", None) in ("yes", "auto")
-                                or getattr(args, "run", None) == "auto")
+        values["unattended"] = getattr(args, "confirm", None) in ("yes", "auto")
         return cls(**values)
 
 

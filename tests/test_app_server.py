@@ -122,15 +122,25 @@ async def wait_for_model(tmp_path, count=1):
             await asyncio.sleep(0.01)
 
 
-async def initialize(peer, mode, profile="lean"):
-    hello = (await peer.request("initialize", clientInfo={"name": "Desk App", "version": "1"}))["result"]
+async def initialize(peer, mode, profile="lean", name="Desk App"):
+    hello = (await peer.request("initialize", clientInfo={"name": name, "version": "1"}))["result"]
     assert hello["protocolVersion"] == 1 and hello["serverInfo"]["name"] == "revit-harness"
     assert hello["approvals"] == mode and hello["profile"] == profile
     return (await peer.request("thread/start"))["result"]["threadId"]
 
 
 @pytest.mark.anyio
-async def test_person_form_card_and_exactly_once_write(pipe, revit):
+@pytest.mark.parametrize("success", [True, False], ids=["executed", "revit-error"])
+async def test_person_form_card_and_exactly_once_write(pipe, revit, success):
+    original = revit.handler
+
+    def fail_write(request):
+        if "Wall.Create(document" in request.get("params", {}).get("code", ""):
+            return revit.code_result(request["id"], None, success=False, error="Wall creation failed")
+        return original(request)
+
+    if not success:
+        revit.handler = fail_write
     async with pipe([tool_turn(ASK), tool_turn(run())], "--approvals", "person") as peer:
         sid = await initialize(peer, "person")
         form = (await peer.request("turn/start", threadId=sid, text=BRIEF))["result"]
@@ -140,11 +150,28 @@ async def test_person_form_card_and_exactly_once_write(pipe, revit):
         card = (await peer.request("turn/answer", threadId=sid, replies=["L1"]))["result"]
         assert card["state"] == "card" and not writes(revit)
         done = (await peer.request("approval/respond", threadId=sid, decision="approve"))["result"]
-        assert done["state"] == "answered" and done["execution"]["success"]
+        assert done["state"] == "answered" and done["execution"]["success"] is success
+        receipt, = [e["params"]["data"] for e in peer.events if e["params"].get("event") == "execution"]
+        assert receipt == done["execution"]
+        assert "card" not in (await peer.request("thread/status", threadId=sid))["result"]
         repeat = await peer.request("approval/respond", threadId=sid, decision="approve")
-        assert repeat["error"]["data"]["code"] == "invalid_spec"
+        assert repeat["error"]["data"]["code"] == "not_ready"
         row, = Ledger().recent()
         assert row["confirmed_by"] == "designer:app:desk-app" and len(writes(revit)) == 1
+
+
+@pytest.mark.anyio
+async def test_initialize_once_preserves_redacted_approval_owner(pipe, revit):
+    async with pipe([tool_turn(run())], "--approvals", "person") as peer:
+        sid = await initialize(peer, "person", name="Desk " + FAKE_KEY)
+        again = await peer.request("initialize", clientInfo={"name": "Replacement", "version": "2"})
+        assert again["error"]["data"]["code"] == "already_initialized"
+        card = (await peer.request("turn/start", threadId=sid, text=BRIEF))["result"]
+        assert card["card"]["confirm"]["allowed"]
+        done = await peer.request("approval/respond", threadId=sid, decision="approve")
+        assert done["result"]["execution"]["success"] and len(writes(revit)) == 1
+        row, = Ledger().recent()
+        assert row["confirmed_by"] == "designer:app:desk--redacted-"
 
 
 @pytest.mark.anyio

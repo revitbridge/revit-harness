@@ -15,7 +15,7 @@ from revit_harness.ports import TurnOptions
 from revit_harness.profiles import parse_harness
 from tests.fake_model import text_turn, tool_turn
 from tests.fake_revit import FakeRevit, SNAPSHOT_RESULT
-from tests.test_bench_runner import EXECUTE, bench
+from tests.test_bench_runner import bench
 from tests.test_command_line import cli, writes
 from tests.test_engine import data, harness
 from tests.test_mcp_server import anyio_backend, call, connect, server
@@ -53,11 +53,12 @@ def test_model_write_needs_person(phrase, cli, revit, model):
     assert not writes(revit) and not Ledger().recent() and len(model.requests) == 1
 
 
-@pytest.mark.parametrize("mode", ["yes", "auto"])
-def test_chat_unattended(mode, cli, revit, model):
+@pytest.mark.parametrize("mode,tty", [("yes", False), ("auto", False), ("auto", True)])
+def test_chat_unattended(mode, tty, cli, revit, model):
     model.script("planner", tool_turn(run()))
-    out = cli("chat", "--profile", "lean", "--confirm", mode, stdin=BRIEF + "\n")
-    assert out.code == 6 and "lean_needs_person" in out.err and not Ledger().recent()
+    out = cli("chat", "--profile", "lean", "--confirm", mode, stdin=BRIEF + "\n", tty=tty)
+    assert out.code == 6 and "Unattended confirmation refused (lean_needs_person)" in out.err
+    assert not writes(revit) and not Ledger().recent()
 
 
 @pytest.mark.parametrize("wire", [False, True])
@@ -293,13 +294,13 @@ def test_bench_auto(bench, model, revit):
     model.script("planner", tool_turn(run()), tool_turn(run({}, "query_levels")), text_turn("L1 and L2."))
     report, _, _ = bench([{"id": "wall", "kind": "tool", "message": BRIEF, "expect": {"tool": "create_wall"}},
                           {"id": "levels", "kind": "query", "message": "Read levels."}],
-                         "--run", "auto", "--profile", "lean", *EXECUTE, code=6)
+                         "--run", "auto", "--profile", "lean", code=6)
     trial, = report["runs"][0]["runs"]
     assert set(report["runs"][0]["roles"]) == {"planner"}
     assert trial["totals"]["calls"] == 3
     assert all(task["correct"] for task in trial["tasks"])
     wall = trial["tasks"][0]
-    assert wall["auto_refusal"] == "lean_needs_person" and wall["execution"] is None and not writes(revit)
+    assert wall["auto_refusal"] == "lean_needs_person" and "execution" not in wall and not writes(revit)
     assert wall["needs_confirmation"] is False
 
 

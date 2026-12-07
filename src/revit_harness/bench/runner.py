@@ -19,7 +19,6 @@ DEFAULT_EXECUTION = {
     "warnings": ["Synthetic benchmark feedback. No model operation was performed."],
 }
 ERROR_TEXT = 500                 # characters of a failed request's reason kept in the result
-INTERRUPTED_BEFORE_EXECUTION = "interrupted before execution"
 
 
 def validate_event(event: dict) -> None:
@@ -59,9 +58,7 @@ def skipped_result(task: dict, reason: str) -> dict:
 
 @dataclass(frozen=True)
 class RunOptions:
-    fixture: dict
     timeout: float
-    execute: bool = False
     unattended: bool = False
     skip_requires: tuple[str, ...] = ()
     include_placeholder_ids: bool = False
@@ -111,13 +108,11 @@ class TaskTurn:
                     raise ValueError(row.get("detail") or "Engine reported an error")
         current = self.events[start:]
         self.refusal = self.status.get("refusal")
-        if not current and self.refusal:
-            return []
         if not current or current[-1]["type"] != "done":
             raise ValueError("Engine turn ended before done")
         return [row for row in current if accepted(row)]
 
-    async def run(self, task, stop):
+    async def run(self, task):
         service, sid = self.service, self.thread_id
         replies = iter(task.get("answers", []))
         stream = service.turn_start(sid, task["message"])
@@ -125,14 +120,11 @@ class TaskTurn:
             self.turns += 1
             cards = await self.drive(stream)
             self.proposals.extend(cards)
-            if cards and self.options.execute and self.status["card"]["confirm"].get("reason") == "lean_needs_person":
-                self.refusal = "lean_needs_person"
-                return
             if cards:
-                if self.options.execute or self.options.unattended:
+                if self.options.unattended:
                     return
                 self.feedback_turns += 1
-                await self.drive(service.fixture_report(sid, task.get("execution", self.options.fixture)))
+                await self.drive(service.fixture_report(sid, task.get("execution", DEFAULT_EXECUTION)))
                 return
             form = self.status.get("form")
             if form:
@@ -145,8 +137,6 @@ class TaskTurn:
                 if message is None:
                     break
                 stream = service.turn_start(sid, message)
-            if self.options.execute and stop.is_set():
-                return INTERRUPTED_BEFORE_EXECUTION
 
     def result(self, task, elapsed_ms, failure):
         events = self.events
@@ -172,10 +162,6 @@ class TaskTurn:
                   "text": text, "events": events, "tools": tools}
         if self.refusal:
             result["auto_refusal"] = self.refusal
-        if self.options.execute:
-            receipts = [e for e in events if e["type"] == "execution"]
-            result["execution"] = {k: v for k, v in receipts[-1].items()
-                                   if k not in ("request", "type")} if receipts else None
         return result
 
 
@@ -186,7 +172,7 @@ async def run_task(service, profile, language, task, options, stop):
     failure = None
     try:
         async with asyncio.timeout(options.timeout):
-            failure = await turn.run(task, stop)
+            await turn.run(task)
     except TimeoutError:
         failure = f"Task timed out after {options.timeout:g} seconds"
     except ApiError as exc:
@@ -198,7 +184,7 @@ async def run_task(service, profile, language, task, options, stop):
     except KeyboardInterrupt:
         # An embedding can interrupt the producer directly instead of delivering SIGINT.
         stop.set()
-        failure = INTERRUPTED_BEFORE_EXECUTION if options.execute and not turn.feedback_turns else "Task interrupted"
+        failure = "Task interrupted"
     except Exception as exc:
         failure = f"{type(exc).__name__}: {exc}"[:ERROR_TEXT]
     return turn.result(task, round((time.perf_counter() - start) * 1000, 3), failure)
@@ -227,7 +213,7 @@ async def run_profile(harness, trace, profile, prefix, tasks, repeat, options, *
         if stop.is_set():
             break
         label = f"{prefix}-{index}"
-        service = Service(harness, Approvals.bench(options.execute, options.unattended), run_label=label)
+        service = Service(harness, Approvals.bench(options.unattended), run_label=label)
         measured, results = [], []
         for task in tasks:
             if stop.is_set():

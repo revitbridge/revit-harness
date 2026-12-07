@@ -324,12 +324,11 @@ card. An open form consumes one answer per question.
 placeholder IDs have their own skip unless `--include-placeholder-ids` is
 set. Use `--tasks default` for the bundled task file or pass a YAML path.
 `bench run --list-tasks` shows the selected tasks. A task's
-`execution: {success: false, ...}` overrides `--execution-fixture FILE`.
+`execution: {success: false, ...}` supplies its synthetic receipt in the default run mode.
 
-Use `--run auto` to measure unattended requests. The bench reports
-`lean_needs_person` for a model write card. With `--execute` and
-`--i-understand-this-changes-the-model` the same rule applies in either
-run mode. The bench can score the proposal and exits 6 on refusal.
+The bench never writes to the model. Use `--run auto` to report whether an
+unattended caller would be refused. The bench scores a proposed write card,
+records `lean_needs_person` and exits 6.
 `needs_confirmation` counts correct cards that include a value labeled "chosen by the model".
 A remote Revit endpoint requires `--allow-remote`.
 

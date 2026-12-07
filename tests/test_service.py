@@ -9,14 +9,16 @@ from pathlib import Path
 
 import pytest
 import revit_harness
+from anyio import CancelScope
 from revit_bridge.evidence.ledger import Ledger
 
 from revit_harness import ports
+from revit_harness.errors import ApiError
 from revit_harness.service import CANCEL_RETRY_SECONDS, Approvals, Service
 from tests.fake_model import text_turn, tool_turn
 from tests.test_command_line import cli, writes
 from tests.test_engine import harness
-from tests.test_lean import BRIEF, counts, run
+from tests.test_lean import BRIEF, PARAMS, counts, run
 from tests.test_mcp_server import anyio_backend, call, connect, server
 
 
@@ -118,7 +120,49 @@ def test_closing_stream_retries_swallowed_cancel(harness, runner, monkeypatch):
     runner.run(exercise())
 
 
-def test_closing_stream_during_write_keeps_receipt(harness, runner, model, revit):
+def test_interrupted_approval_refuses_late_gate_token(harness, runner, model, revit, monkeypatch):
+    h = harness()
+    service = Service(h, "person")
+    model.script("planner", tool_turn(run()))
+    issued, swallowed = asyncio.Event(), asyncio.Event()
+    to_thread = asyncio.to_thread
+
+    async def hold_token(fn, *args, **kwargs):
+        result = await to_thread(fn, *args, **kwargs)
+        if fn == h.ports.revit.gate.issue:
+            issued.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                swallowed.set()
+        return result
+
+    async def exercise():
+        sid = (await service.thread_start())["thread_id"]
+        card = [f async for f in service.turn_start(sid, BRIEF)][-1]["data"]["card"]
+
+        async def approve():
+            return [f async for f in service.approval_respond(sid, "approve")]
+
+        with monkeypatch.context() as patch:
+            patch.setattr(asyncio, "to_thread", hold_token)
+            # Isolate the write-start check from the timer that retries a lost cancel.
+            patch.setattr("revit_harness.service.CANCEL_RETRY_SECONDS", 10)
+            task = asyncio.create_task(approve())
+            async with asyncio.timeout(5):
+                await issued.wait()
+                assert service.cancel_turn(sid)
+                frames = await task
+        assert swallowed.is_set() and frames[-1]["data"]["code"] == "turn_interrupted"
+        assert not writes(revit) and not Ledger().recent()
+        assert all(f["event"] != "execution" for f in frames)
+        assert (await service.thread_status(sid))["card"] == card
+
+    runner.run(exercise())
+
+
+@pytest.mark.parametrize("cancel_close", ["task", "scope"])
+def test_closing_stream_during_write_keeps_receipt(harness, runner, model, revit, cancel_close):
     service = Service(harness("lean"), "person")
     model.script("planner", tool_turn(run()))
     received, release = threading.Event(), threading.Event()
@@ -137,14 +181,26 @@ def test_closing_stream_during_write_keeps_receipt(harness, runner, model, revit
         card = [frame async for frame in service.turn_start(sid, BRIEF)]
         assert card[-1]["data"]["state"] == "card"
         async with aclosing(service.approval_respond(sid, "approve")) as stream:
-            reading = asyncio.create_task(anext(stream))
+            scope = CancelScope()
+
+            async def read():
+                with scope:
+                    return await anext(stream)
+
+            reading = asyncio.create_task(read())
             try:
                 assert await asyncio.to_thread(received.wait, 3)
                 worker = service.threads[sid].active.worker
                 reading.cancel()
                 done, _ = await asyncio.wait([reading], timeout=2 * CANCEL_RETRY_SECONDS)
                 assert not done and not worker.done()
-                reading.cancel()
+                if cancel_close == "task":
+                    reading.cancel()
+                else:
+                    cancels = reading.cancelling()
+                    scope.cancel()
+                    await asyncio.sleep(0)
+                    assert reading.cancelling() == cancels
                 await asyncio.sleep(0)
                 assert not reading.done()
             finally:
@@ -215,8 +271,6 @@ async def test_lean_default_in_human_prompt(server, model):
 
 
 def test_failed_structured_approval_preserves_card_and_budget(harness, runner, revit, monkeypatch):
-    from revit_harness.errors import ApiError
-
     h = harness()
     service = Service(h, Approvals("unattended", budget=1))
 
@@ -234,4 +288,63 @@ def test_failed_structured_approval_preserves_card_and_budget(harness, runner, r
         result = [f async for f in service.approval_respond(sid, "approve")]
         assert result[-1]["data"]["execution"]["success"] and service.budget.used == 1
         assert len(Ledger().recent()) == 1
+    runner.run(exercise())
+
+
+@pytest.mark.parametrize("retry", [0, 1], ids=["stale-snapshot", "budget-refusal"])
+def test_exhausted_budget_in_status_and_retry_after_release(harness, runner, revit, monkeypatch, retry):
+    h = harness()
+    service = Service(h, Approvals("unattended", budget=1))
+    reserved, release = asyncio.Event(), asyncio.Event()
+
+    async def stale(**kwargs):
+        reserved.set()
+        await release.wait()
+        raise ApiError(409, "stale_snapshot", "Snapshot changed before execution.")
+
+    async def approve(sid):
+        return [f async for f in service.approval_respond(sid, "approve")]
+
+    async def exercise():
+        cards = []
+        for task in ("First wall", "Second wall"):
+            preview = [f async for f in service.call("create_wall", PARAMS, task, dry_run=True)]
+            cards.append(preview[-1]["data"])
+        first, second = cards
+        sid = second["session_id"]
+        with monkeypatch.context() as patch:
+            patch.setattr(h.ports.revit, "run_pack", stale)
+            pending = asyncio.create_task(approve(first["session_id"]))
+            try:
+                await asyncio.wait_for(reserved.wait(), 3)
+                status = await service.thread_status(sid)
+                assert status["card"]["confirm"] == {"allowed": False, "reason": "auto_budget"}
+                denied = await approve(sid)
+                assert denied[-1]["data"]["refusal"] == "auto_budget"
+                assert not any(f["event"] == "execution" for f in denied)
+            finally:
+                release.set()
+                failed = await pending
+        assert failed[-1]["data"]["code"] == "stale_snapshot"
+        assert not any(f["event"] == "execution" for f in failed)
+        assert not writes(revit) and not Ledger().recent()
+        for preview in cards:
+            assert (await service.thread_status(preview["session_id"]))["card"] == preview["card"]
+        done = await approve(cards[retry]["session_id"])
+        assert done[-1]["data"]["execution"]["success"]
+        assert len(writes(revit)) == len(Ledger().recent()) == 1
+
+    runner.run(exercise())
+
+
+def test_unattended_call_reports_selection_target(harness, runner, revit):
+    service = Service(harness(), "unattended")
+
+    async def exercise():
+        frames = [f async for f in service.call("move_elements", {"x": 50, "y": 0, "z": 0})]
+        result = frames[-1]["data"]
+        assert result["code"] == "selection_target"
+        assert result["refusal"] == "selection_target"
+        assert not revit.requests and not Ledger().recent()
+
     runner.run(exercise())

@@ -41,7 +41,6 @@ class Approvals:
     prompt: Callable[..., Awaitable[str | None]] | None = None
     prompt_available: Callable[[], bool] | None = None
     budget: int | Literal["policy"] | None = "policy"
-    allow_ui: bool = True
 
     def __post_init__(self):
         if self.mode not in ("none", "person", "unattended"):
@@ -50,7 +49,7 @@ class Approvals:
     @classmethod
     def cli(cls, mode, terminal):
         if mode in ("yes", "auto"):
-            return cls("unattended", "designer:cli-yes", budget=None)
+            return cls("unattended", budget=None)
         return cls("none" if mode == "never" else "person", "designer:cli", "designer:cli-call", terminal)
 
     @classmethod
@@ -59,13 +58,12 @@ class Approvals:
         suffix = "-" + mode if mode in ("auto", "client") else ""
         if mode == "auto" and budget is None:
             budget = "policy"
-        return cls(policy, "designer:mcp" + suffix, "designer:mcp-call" + suffix,
+        return cls(policy, "designer:mcp", "designer:mcp-call" + suffix,
                    mode == "ask", prompt if mode == "ask" else None, available if mode == "ask" else None, budget)
 
     @classmethod
-    def bench(cls, execute, unattended):
-        mode = ("unattended" if unattended else "person") if execute else "none"
-        return cls(mode, "designer:bench", person_present=False, budget=None, allow_ui=False)
+    def bench(cls, unattended):
+        return cls("unattended" if unattended else "none", person_present=False, budget=None)
 
     @classmethod
     def app(cls, mode, name):
@@ -289,10 +287,6 @@ class Service:
             return "auto_budget"
         if not p or p.card["spec"] != thread.harness.pending(session) or thread.harness.pending_form(session):
             return "not_ready"
-        if not self.approvals.allow_ui:
-            pack = thread.harness.ports.revit.store.load(p.card["spec"]["action"]["tool"])
-            if pack and pack.ui_only:
-                return "designer_action_required"
         if self.approvals.prompt_available and not self.approvals.prompt_available():
             return "client_cannot_ask"
         return None
@@ -409,7 +403,7 @@ class Service:
     async def _approve(self, thread, session, emit):
         h, p = thread.harness, thread.proposal
         if not p or h.pending(session) != p.card["spec"]:
-            raise ApiError(422, "invalid_spec", "There is no ready card.")
+            raise ApiError(422, "not_ready", "There is no ready card.")
         reason = self._reason(thread, session)
         if not reason and self.approvals.prompt:
             spec = TaskSpec.model_validate(p.card["spec"])

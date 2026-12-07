@@ -251,8 +251,6 @@ class Harness:
                       language: str | None = None, unattended: bool | None = None,
                       on_write_start: Callable[[], None] | None = None) -> AsyncIterator[Event]:
         with self._turn(session):
-            if confirmed_by.strip().casefold() == "designer:auto-run":
-                raise ApiError(422, "invalid_confirmer", "This identity belongs to automatic execution.")
             card = session.ready_card
             if not card or card[0] != self.ports.revit.scope:
                 raise ApiError(422, "invalid_spec", "There is no ready card for this device.")
@@ -268,8 +266,6 @@ class Harness:
             except ApiError:
                 session.ready_card = card
                 raise
-            if execution.get("error") in ("confirmation_required", "confirmation_invalid") or execution.get("success") is False:
-                session.ready_card = card
             stream = self._report_turn(session, execution, language or self.language or session.language)
             async with aclosing(stream):
                 async for event in stream:

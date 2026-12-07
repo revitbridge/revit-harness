@@ -39,14 +39,10 @@ def add_bench(commands, common_options):
     run.add_argument("--list-tasks", action="store_true", help="show selected task ids, kinds and skip reasons")
     run.add_argument("--repeat", type=int, default=1, metavar="N")
     run.add_argument("--only", action="extend", nargs="+", metavar="ID")
-    run.add_argument("--execution-fixture", type=Path, metavar="FILE", help="synthetic JSON execution result")
     run.add_argument("--entry", choices=("neutral", "terminal", "mcp"), default="neutral",
                      help="select the client approval instructions")
     run.add_argument("--run", choices=("confirm", "auto"), default="confirm",
-                     help="measure with standard or unattended planner instructions")
-    run.add_argument("--execute", action="store_true", help="request execution (lean model cards require a person)")
-    run.add_argument("--i-understand-this-changes-the-model", action="store_true",
-                     help="acknowledge real execution in a disposable test model")
+                     help="confirm scores synthetic feedback (default). auto reports unattended refusals.")
     run.add_argument("--allow-remote", action="store_true", help="permit a non-loopback Revit host")
     run.add_argument("--skip-requires", action="append", metavar="NAME", help="repeatable or comma-separated")
     run.add_argument("--include-placeholder-ids", action="store_true")
@@ -139,7 +135,7 @@ def save(result, destination, output):
 async def command_run(args, output):
     from revit_bridge.revit.probe import check_connection
     from revit_harness import cli
-    from .runner import DEFAULT_EXECUTION, RunOptions, run_profile, skip_reason
+    from .runner import RunOptions, run_profile, skip_reason
 
     skip = skip_requirements(args.skip_requires)
     if args.list_tasks:
@@ -155,10 +151,6 @@ async def command_run(args, output):
         return 0
     if args.label is None:
         raise ValueError("--label is required for measurement")
-    if args.execute and not args.i_understand_this_changes_the_model:
-        raise ValueError("--execute requires --i-understand-this-changes-the-model")
-    if args.execute and args.execution_fixture:
-        raise ValueError("--execute and --execution-fixture cannot be combined")
     redactor = output.redactor
     # Build before diagnosing task data: configured model keys also redact parser errors.
     h, _, trace = cli.build(cli.BuildOptions.from_cli(args), redactor=redactor)
@@ -174,12 +166,7 @@ async def command_run(args, output):
     for prefix in prefixes:
         check_label(prefix, args.repeat)
     raw, tasks = selected_tasks(args)
-    fixture = DEFAULT_EXECUTION
-    if args.execution_fixture:
-        fixture = json.loads(args.execution_fixture.read_text(encoding="utf-8"))
-        if not isinstance(fixture, dict):
-            raise ValueError("Execution fixture must be a JSON object")
-    options = RunOptions(fixture=fixture, timeout=args.timeout, execute=args.execute, unattended=args.run == "auto",
+    options = RunOptions(timeout=args.timeout, unattended=args.run == "auto",
                          skip_requires=skip, include_placeholder_ids=args.include_placeholder_ids,
                          keep_events=args.keep_events)
     args.out.mkdir(parents=True, exist_ok=True)
@@ -199,7 +186,7 @@ async def command_run(args, output):
     result = {"version": 3, "package_version": __version__, "label": args.label, "profiles": profiles,
               "tasks_file": str(args.tasks), "tasks_sha256": hashlib.sha256(raw.replace(b"\r\n", b"\n")).hexdigest(),
               "repeat": args.repeat, "entry": args.entry,
-              "mode": "execute" if args.execute else "synthetic", "skip_requires": list(skip),
+              "mode": "synthetic", "skip_requires": list(skip),
               "include_placeholder_ids": args.include_placeholder_ids, "incomplete": True, "runs": []}
 
     exit_code = 0
