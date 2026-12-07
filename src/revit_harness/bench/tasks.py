@@ -30,6 +30,11 @@ def load_tasks(source: Path | bytes) -> list[dict]:
         answers = task.get("answers", [])
         if not isinstance(answers, list) or any(not isinstance(answer, str) or not answer.strip() for answer in answers):
             raise ValueError(f"{task_id}: answers must be a list of nonempty strings")
+        if "expect_text" in task:
+            expected = task["expect_text"]
+            if (task["kind"] != "query" or not isinstance(expected, list)
+                    or any(not isinstance(s, str) or not s.strip() for s in expected)):
+                raise ValueError(f"{task_id}: expect_text requires a query and a list of nonempty strings")
         mentions = task.get("mentions", [])
         if not isinstance(mentions, list) or len(mentions) > 20:
             raise ValueError(f"{task_id}: mentions must be a list of at most 20")

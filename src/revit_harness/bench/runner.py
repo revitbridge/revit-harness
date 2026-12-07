@@ -3,10 +3,11 @@ import asyncio
 import json
 import math
 import time
+from contextlib import aclosing
 from dataclasses import dataclass
 
-from revit_harness import auto
-from revit_harness.driver import DesignerInput, drive_turn, form_reply, message_language
+from revit_harness.driver import message_language, raise_for_status
+from revit_harness.service import Approvals, Service
 from revit_harness.errors import ApiError
 from .metrics import (
     ROLE_FIELDS, accepted, evaluate, merge_tools, models_by_role, role_usage, run_totals, sum_usage, summarize, total,
@@ -19,7 +20,6 @@ DEFAULT_EXECUTION = {
     "warnings": ["Synthetic benchmark feedback. No model operation was performed."],
 }
 ERROR_TEXT = 500                 # characters of a failed request's reason kept in the result
-CONFIRMED_BY = "designer:bench"
 INTERRUPTED_BEFORE_EXECUTION = "interrupted before execution"
 # Reports per task in the default mode: the first, and one per time the host's supervisor
 # sends the task back (the host does that at most twice).
@@ -147,7 +147,7 @@ class RunOptions:
     fixture: dict
     timeout: float
     execute: bool = False
-    policy: auto.Policy | None = None
+    unattended: bool = False
     skip_requires: tuple[str, ...] = ()
     include_placeholder_ids: bool = False
     keep_events: bool = False
@@ -157,12 +157,11 @@ class RunOptions:
 class TaskTurn:
     """Keep partial events on error or timeout, including calls from the report turn."""
 
-    def __init__(self, harness, profile, label, options):
-        self.harness = harness
-        self.session = harness.session()
+    def __init__(self, service, thread_id, options):
+        self.service = service
+        self.thread_id = thread_id
         self.options = options
-        self.route = {"profile": profile, "run_label": label}
-        self.designer = DesignerInput()
+        self.status = {}
         self.events = []
         self.proposals = []
         self.requests = self.turns = self.feedback_turns = self.confirm_turns = 0
@@ -173,63 +172,67 @@ class TaskTurn:
         start = len(self.events)
         self.requests += 1
 
-        async def observe(event):
-            # bench/sse.py kept these event types and flattened their payloads.
-            if event.name == "token":
-                row = {"type": "text", "text": event.data}
-            elif event.name == "done":
-                row = {"type": "done"}
-            elif event.name in ("stage", "usage", "tool", "spec", "execution", "error"):
-                row = {**event.data, "type": event.name}
-            else:
-                return
-            validate_event(row)
-            self.events.append({**row, "request": self.requests})
-            issue = str(row.get("error", "")).partition(":")[0]
-            read = (row.get("read") or {}).get("result") or {}
-            reconcile_error = row.get("reconcile_error") or {}
-            if "revit_unreachable" in (issue, read.get("error"), reconcile_error.get("error")):
-                raise ApiError(503, "revit_unreachable")
-            if event.name == "error":
-                raise ValueError(row.get("detail") or "Engine reported an error")
-            if event.name == "tool" and row.get("status") == "error":
-                issue = str(row.get("error", ""))
-                if issue.startswith("unknown_workflow"):
-                    self.skipped = "saved workflows are not supported by this package yet"
-                elif issue.startswith("designer_action_required"):
-                    self.skipped = "opening a view requires designer interaction"
+        async with aclosing(stream):
+            async for frame in stream:
+                name, data = frame["event"], frame["data"]
+                if name == "turn_completed":
+                    self.status = data
+                    raise_for_status(data)
+                    continue
+                # bench/sse.py kept these event types and flattened their payloads.
+                if name == "token":
+                    row = {"type": "text", "text": data}
+                elif name == "done":
+                    row = {"type": "done"}
+                elif name in ("stage", "usage", "tool", "spec", "execution", "error"):
+                    row = {**data, "type": name}
+                else:
+                    continue
+                validate_event(row)
+                self.events.append({**row, "request": self.requests})
+                issue = str(row.get("error", "")).partition(":")[0]
+                read = (row.get("read") or {}).get("result") or {}
+                reconcile_error = row.get("reconcile_error") or {}
+                if "revit_unreachable" in (issue, read.get("error"), reconcile_error.get("error")):
+                    raise ApiError(503, "revit_unreachable")
+                if name == "error":
+                    raise ValueError(row.get("detail") or "Engine reported an error")
+                if name == "tool" and row.get("status") == "error":
+                    issue = str(row.get("error", ""))
+                    if issue.startswith("unknown_workflow"):
+                        self.skipped = "saved workflows are not supported by this package yet"
+                    elif issue.startswith("designer_action_required"):
+                        self.skipped = "opening a view requires designer interaction"
 
-        refusal = await drive_turn(self.harness, self.session, stream, observe, policy=self.options.policy,
-                                   user_message=self.designer.original)
         current = self.events[start:]
+        self.refusal = self.status.get("refusal")
+        if not current and self.refusal:
+            return []
         if not current or current[-1]["type"] != "done":
             raise ValueError("Engine turn ended before done")
-        self.refusal = refusal if any(e["type"] == "spec" for e in current) else None
         return [row for row in current if accepted(row)]
 
     async def run(self, task, stop):
-        h, s = self.harness, self.session
-        language = message_language(task["message"], h.language)
+        service, sid = self.service, self.thread_id
         replies = iter(task.get("answers", []))
-        message, answers = task["message"], None
+        stream = service.turn_start(sid, task["message"])
         for _ in range(task.get("expect", {}).get("max_turns", 3)):
             self.turns += 1
             start = len(self.events)
-            cards = await self.drive(self.designer.message(h, s, message, answers=answers, language=language,
-                                                           **self.route))
+            cards = await self.drive(stream)
             if (not cards and self.options.confirm_once and not self.confirm_turns and task["kind"] in ("tool", "ask")
-                    and not h.pending_form(s) and waits_for_confirmation(self.events[start:])):
+                    and not self.status.get("form") and waits_for_confirmation(self.events[start:])):
                 if self.options.execute and stop.is_set():
                     return INTERRUPTED_BEFORE_EXECUTION
                 self.confirm_turns += 1
-                cards = await self.drive(self.designer.message(h, s, "yes", language=language, **self.route))
+                cards = await self.drive(service.turn_start(sid, "yes"))
                 if not cards:
                     break
             self.proposals.extend(cards)
-            if cards and self.options.execute and s.lean_card_profile:
+            if cards and self.options.execute and self.status["card"]["confirm"].get("reason") == "lean_needs_person":
                 self.refusal = "lean_needs_person"
                 return
-            form = h.pending_form(s)
+            form = self.status.get("form")
             if form and form.get("selection"):
                 self.skipped = "designer selection attachments are not supported by this package yet"
             if self.skipped:
@@ -239,42 +242,35 @@ class TaskTurn:
             while cards and not cards[-1]["errors"]:
                 if not self.options.execute and self.feedback_turns >= MAX_FEEDBACK_TURNS:
                     return
-                if self.options.policy and self.refusal:
+                if self.options.unattended and self.refusal:
                     return
                 if self.options.execute:
-                    card = cards[-1]["spec"]
-                    action = card["action"]
-                    if action.get("kind") != "run_tool" or not action.get("tool") or h.pending(s) != card:
-                        raise ValueError("Only the pending accepted run_tool card can be executed")
-                    pack = h.ports.revit.store.load(action["tool"])
-                    if pack is not None and pack.ui_only:
+                    if self.status["card"]["confirm"].get("reason") == "designer_action_required":
                         self.skipped = "UI-only packs require designer interaction"
                         return
                     if stop.is_set():
                         return INTERRUPTED_BEFORE_EXECUTION
-                    if self.options.policy:
-                        stream = auto.confirm(h, s, confirmed_by=CONFIRMED_BY, **self.route)
-                    else:
-                        stream = h.confirm(s, confirmed_by=CONFIRMED_BY, **self.route)
+                    stream = service.approval_respond(sid, "approve")
                 else:
-                    stream = h.report(s, task.get("execution", self.options.fixture), **self.route)
+                    stream = service.fixture_report(sid, task.get("execution", self.options.fixture))
                 self.feedback_turns += 1
                 cards = await self.drive(stream)
-                if self.options.execute and not self.options.policy:
+                if self.options.execute and not self.options.unattended:
                     return  # The host bench explicitly confirms once, even on a send-back.
                 self.proposals.extend(cards)
                 if not cards or self.skipped:
                     return
-            form = h.pending_form(s)
+            form = self.status.get("form")
             if form:
                 batch = [next(replies, None) for q in form["questions"]]
                 if None in batch:
                     break
-                message, answers = form_reply(form, batch, language)
+                stream = service.turn_answer(sid, batch)
             else:
-                message, answers = next(replies, None), None
+                message = next(replies, None)
                 if message is None:
                     break
+                stream = service.turn_start(sid, message)
             if self.options.execute and stop.is_set():
                 return INTERRUPTED_BEFORE_EXECUTION
 
@@ -283,13 +279,19 @@ class TaskTurn:
         usage = [e for e in events if e["type"] == "usage"]
         tools = merge_tools([e for e in events if e["type"] == "tool"])
         text = "".join(e["text"] for e in events if e["type"] == "text")
-        verdict = evaluate(task, self.proposals, tools, text, self.turns)
+        if "expect_text" in task:
+            specs = [e for e in events if e["type"] == "spec"]
+            names = {e["spec"]["action"].get("tool") for e in specs}
+            readers = {name for name in names if self.service.read_only_pack(name)}
+            verdict = evaluate(task, specs, tools, self.status.get("text", ""), self.turns, read_only_packs=readers)
+        else:
+            verdict = evaluate(task, self.proposals, tools, text, self.turns)
         if failure:
             verdict["correct"] = False
         if self.skipped:
             verdict["correct"] = None
         result = {"id": task["id"], "kind": task["kind"], "requires": task.get("requires", []),
-                  **verdict, "skipped": self.skipped, "error": failure, "session_id": self.session.session_id,
+                  **verdict, "skipped": self.skipped, "error": failure, "session_id": self.thread_id,
                   "turns": self.turns, "confirm_turns": self.confirm_turns, "feedback_turns": self.feedback_turns, "requests": self.requests,
                   "usage": sum_usage(usage), "tool_calls": len(tools), "by_role": role_usage(usage, tools),
                   "models": models_by_role(events), "modes": turn_modes(events), "elapsed_ms": elapsed_ms,
@@ -303,8 +305,9 @@ class TaskTurn:
         return result
 
 
-async def run_task(harness, profile, label, task, options, stop):
-    turn = TaskTurn(harness, profile, label, options)
+async def run_task(service, profile, language, task, options, stop):
+    thread = await service.thread_start(profile, message_language(task["message"], language))
+    turn = TaskTurn(service, thread["thread_id"], options)
     start = time.perf_counter()
     failure = None
     try:
@@ -350,6 +353,7 @@ async def run_profile(harness, trace, profile, prefix, tasks, repeat, options, *
         if stop.is_set():
             break
         label = f"{prefix}-{index}"
+        service = Service(harness, Approvals.bench(options.execute, options.unattended), run_label=label)
         measured, results = [], []
         checked_usage = []
         skipped_sessions = set()
@@ -358,7 +362,7 @@ async def run_profile(harness, trace, profile, prefix, tasks, repeat, options, *
                 break
             reason = skip_reason(task, options.skip_requires, options.include_placeholder_ids)
             row = (skipped_result(task, reason) if reason else
-                   await run_task(harness, profile, label, task, options, stop))
+                   await run_task(service, profile, harness.language, task, options, stop))
             # Keep only accounting events until the cross-check. Long model replies
             # and tool previews can be released as soon as the task is finished.
             failed = trace.failed_rounds(row.get("session_id"))

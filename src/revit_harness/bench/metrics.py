@@ -96,7 +96,7 @@ def equal_value(actual: object, expected: object) -> bool:
 
 
 def evaluate(task: dict, specs: list[dict], tools: list[dict], text: str, turns: int,
-             *, mentions: list[dict] | None = None) -> dict:
+             *, mentions: list[dict] | None = None, read_only_packs=READ_ONLY_PACKS) -> dict:
     """Score one task from what the host streamed.
 
     - tool (and ask with expect.tool): the last accepted spec runs expect.tool and every
@@ -130,7 +130,11 @@ def evaluate(task: dict, specs: list[dict], tools: list[dict], text: str, turns:
         checks[name] = checks.get(name, True) and matches
     params_correct = all(checks.values())
     replied = bool(text.strip())
-    if expected_tool is not None:
+    if task["kind"] == "query" and "expect_text" in task:
+        tool_correct = all(e["spec"].get("action", {}).get("tool") in read_only_packs for e in specs)
+        reply = " ".join(text.casefold().split())
+        correct = tool_correct and all(" ".join(s.casefold().split()) in reply for s in task["expect_text"])
+    elif expected_tool is not None:
         tool_correct = chosen is not None and action.get("kind") == "run_tool" and actual_tool == expected_tool
         correct = tool_correct and params_correct
     elif task["kind"] == "query" and chosen is not None:

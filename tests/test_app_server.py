@@ -1,0 +1,186 @@
+"""Exercise protocol v1 through real UTF-8 pipes, with a scripted model and TCP fake."""
+import asyncio
+import json
+import os
+import subprocess
+import sys
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import pytest
+from revit_bridge.evidence.ledger import Ledger
+
+from tests.fake_model import text_turn, tool_turn
+from tests.parity_cases import FAKE_KEY
+from tests.test_command_line import writes
+from tests.test_lean import ASK, BRIEF, PARAMS, run
+
+
+@pytest.fixture
+def anyio_backend():
+    return "asyncio"
+
+
+class Peer:
+    def __init__(self, process):
+        self.p = process
+        self.seq = 0
+        self.events = []
+
+    async def send(self, method, **params):
+        self.seq += 1
+        request = {"jsonrpc": "2.0", "id": self.seq, "method": method, "params": params}
+        self.p.stdin.write(json.dumps(request, ensure_ascii=False).encode("utf-8") + b"\n")
+        self.p.stdin.flush()
+        return self.seq
+
+    async def read(self):
+        line = await asyncio.wait_for(asyncio.to_thread(self.p.stdout.readline), 10)
+        assert line and FAKE_KEY.encode() not in line
+        frame = json.loads(line.decode("utf-8"))
+        assert frame["jsonrpc"] == "2.0"
+        return frame
+
+    async def request(self, method, **params):
+        ident = await self.send(method, **params)
+        self.events = []
+        while "method" in (frame := await self.read()):
+            self.events.append(frame)
+        assert frame["id"] == ident
+        if self.events:
+            *events, completed = self.events
+            assert completed["method"] == "turn/completed"
+            ids = completed["params"]
+            for item in events:
+                assert item["method"] == "event"
+                assert set(item["params"]) == {"threadId", "turnId", "event", "data"}
+                assert all(item["params"][k] == ids[k] for k in ("threadId", "turnId"))
+            if "result" in frame:
+                assert ids["outcome"] == frame["result"]
+        return frame
+
+
+@pytest.fixture
+def pipe(tmp_path, revit):
+    # The child imports the same model fake as in-process tests. The last request can be interrupted.
+    (tmp_path / "sitecustomize.py").write_text(
+        "import asyncio, httpx, json, os\n"
+        "from tests.fake_model import FakeModel\n"
+        "fake = FakeModel(json.loads(os.environ['FAKE_TURNS']))\n"
+        "async def reply(req):\n"
+        "    if 'hold-for-interrupt' in json.loads(req.content)['messages'][-1]['content']:\n"
+        "        await asyncio.Event().wait()\n"
+        "    return fake.transport.handle_request(req)\n"
+        "client = httpx.AsyncClient\n"
+        "httpx.AsyncClient = lambda *a, **kw: client(*a, transport=httpx.MockTransport(reply), **kw)\n",
+        encoding="utf-8")
+    root = Path(__file__).resolve().parents[1]
+
+    @asynccontextmanager
+    async def start(turns, *options):
+        env = {**os.environ, "LLM_API_KEY": FAKE_KEY, "LLM_MODEL": "fake", "LLM_BASE_URL": "https://fake.example/v1",
+               "FAKE_TURNS": json.dumps(turns), "PYTHONPATH": os.pathsep.join((str(tmp_path), str(root)))}
+        cmd = Path(sys.executable).with_name("revit-harness" + (".exe" if os.name == "nt" else ""))
+        proc = subprocess.Popen([str(cmd), "app-server", "--profile", "lean", *options],
+                                env=env, cwd=tmp_path, bufsize=0, stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            peer = Peer(proc)
+            yield peer
+            assert (await peer.request("shutdown"))["result"] == {}
+            out, err = proc.communicate(timeout=10)
+            assert proc.returncode == 0 and not out and FAKE_KEY.encode() not in err
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                proc.communicate(timeout=10)
+    return start
+
+
+async def initialize(peer, mode):
+    hello = (await peer.request("initialize", clientInfo={"name": "Desk App", "version": "1"}))["result"]
+    assert hello["protocolVersion"] == 1 and hello["serverInfo"]["name"] == "revit-harness"
+    assert hello["approvals"] == mode and hello["profile"] == "lean"
+    return (await peer.request("thread/start"))["result"]["threadId"]
+
+
+@pytest.mark.anyio
+async def test_person_form_card_and_exactly_once_write(pipe, revit):
+    async with pipe([tool_turn(ASK), tool_turn(run())], "--approvals", "person") as peer:
+        sid = await initialize(peer, "person")
+        form = (await peer.request("turn/start", threadId=sid, text=BRIEF))["result"]
+        assert form["state"] == "form"
+        status = (await peer.request("thread/status", threadId=sid))["result"]
+        assert status["form"] == form["form"]
+        card = (await peer.request("turn/answer", threadId=sid, replies=["L1"]))["result"]
+        assert card["state"] == "card" and not writes(revit)
+        done = (await peer.request("approval/respond", threadId=sid, decision="approve"))["result"]
+        assert done["state"] == "answered" and done["execution"]["success"]
+        repeat = await peer.request("approval/respond", threadId=sid, decision="approve")
+        assert repeat["error"]["data"]["code"] == "invalid_spec"
+        row, = Ledger().recent()
+        assert row["confirmed_by"] == "designer:app:desk-app" and len(writes(revit)) == 1
+
+
+@pytest.mark.anyio
+async def test_default_none_and_read_query(pipe, revit):
+    reply = "L1 and L2 \u5899"
+    async with pipe([tool_turn(run({}, "query_levels")), text_turn(reply), tool_turn(run())]) as peer:
+        sid = await initialize(peer, "none")
+        off = await peer.request("approval/respond", threadId=sid, decision="approve")
+        assert off["error"]["data"]["code"] == "approvals_off"
+        answer = await peer.request("turn/start", threadId=sid, text="Which levels?")
+        assert answer["result"]["text"] == reply
+        assert any(e["params"].get("event") == "tool" for e in peer.events)
+        assert (await peer.request("turn/start", threadId=sid, text=BRIEF))["result"]["state"] == "card"
+        for extra in ({"approvals": "person"}, {"confirmed_by": "designer:cli"}):
+            forged = await peer.request("approval/respond", threadId=sid, decision="approve", **extra)
+            assert forged["error"]["code"] == -32602
+        refused = await peer.request("approval/respond", threadId=sid, decision="approve")
+        assert refused["error"]["code"] == -32000 and refused["error"]["data"]["code"] == "approvals_off"
+        assert (await peer.request("thread/status", threadId=sid))["result"]["state"] == "card"
+        assert not writes(revit)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["none", "person"])
+async def test_structured_calls(pipe, revit, mode):
+    async with pipe([], "--approvals", mode, "--client-name", "OWNER_" + "X" * 40) as peer:
+        await initialize(peer, mode)
+        preview = await peer.request("call", tool="create_wall", params=PARAMS, dryRun=True)
+        assert preview["result"]["state"] == "card" and not writes(revit)
+        reply = await peer.request("call", tool="query_levels", params={})
+        assert reply["result"]["execution"]["success"] and not writes(revit)
+        reply = await peer.request("call", tool="create_wall", params=PARAMS)
+        if mode == "none":
+            assert reply["error"]["data"]["code"] == "approvals_off" and not writes(revit)
+        else:
+            assert reply["result"]["execution"]["success"] and len(writes(revit)) == 1
+            assert Ledger().recent()[0]["confirmed_by"] == "designer:app:owner_" + "x" * 26
+
+
+@pytest.mark.anyio
+async def test_invalid_lines_and_live_interrupt(pipe):
+    async with pipe([text_turn("Recovered.")]) as peer:
+        peer.p.stdin.write(b"{garbage}\n")
+        assert (await peer.read())["error"]["code"] == -32700
+        assert (await peer.request("typo"))["error"]["code"] == -32601
+        sid = await initialize(peer, "none")
+        for params in ({"endpoint": "https://fake.example"}, {"api_key": FAKE_KEY}, {"threadId": 5}):
+            assert (await peer.request("thread/status", **params))["error"]["code"] == -32602
+        turn = await peer.send("turn/start", threadId=sid, text="hold-for-interrupt")
+        while (await peer.read()).get("params", {}).get("event") != "stage":
+            pass
+        interrupt = await peer.send("turn/interrupt", threadId=sid)
+        responses, completed = {}, []
+        while len(responses) < 2:
+            frame = await peer.read()
+            if "id" in frame:
+                responses[frame["id"]] = frame
+            elif frame["method"] == "turn/completed":
+                completed.append(frame["params"]["outcome"])
+        assert responses[interrupt]["result"] == {"interrupted": True}
+        assert completed == [responses[turn]["result"]] and completed[0]["code"] == "turn_interrupted"
+        assert (await peer.request("turn/interrupt", threadId=sid))["result"] == {"interrupted": False}
+        assert (await peer.request("thread/status", threadId=sid))["result"]["state"] == "answered"
+        assert (await peer.request("turn/start", threadId=sid, text="Again?"))["result"]["text"] == "Recovered."

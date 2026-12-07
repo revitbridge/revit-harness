@@ -7,6 +7,7 @@ from revit_bridge.spec.models import ParamBinding, Source, TaskSpec
 from revit_bridge.spec.rules import reconcile, validate_spec
 
 from revit_harness.direct_reads import selection_for_card, try_read
+from revit_harness.driver import request_label
 from revit_harness.errors import ApiError
 from revit_harness.lean_context import Reads, choice_source, compact
 from revit_harness.mention_check import mention_errors
@@ -25,7 +26,9 @@ def _check_params(pack, params):
             problems.append(f"missing required parameter {name}")
         if name not in params:
             continue
-        if kind in NUMERIC_TYPES:
+        if kind in ("int", "integer") and type(value) is not int:
+            valid = False
+        elif kind in NUMERIC_TYPES:
             valid = type(value) in (int, float)
             if valid:
                 try:
@@ -53,12 +56,6 @@ def load_pack(tool):
 
 def _literal(value):
     return value if isinstance(value, str) else compact(value)
-
-
-def request_label(source, chinese):
-    if source == Source.designer:
-        return "来自你的请求" if chinese else "from your request"
-    return "模型选择" if chinese else "chosen by the model"
 
 
 def _request_span(text, value, unit):

@@ -182,8 +182,7 @@ async def command_run(args, output):
         fixture = json.loads(args.execution_fixture.read_text(encoding="utf-8"))
         if not isinstance(fixture, dict):
             raise ValueError("Execution fixture must be a JSON object")
-    policy = h.options.auto_policy if args.run == "auto" else None
-    options = RunOptions(fixture=fixture, timeout=args.timeout, execute=args.execute, policy=policy,
+    options = RunOptions(fixture=fixture, timeout=args.timeout, execute=args.execute, unattended=args.run == "auto",
                          skip_requires=skip, include_placeholder_ids=args.include_placeholder_ids,
                          keep_events=args.keep_events, confirm_once=args.confirm == "once")
     args.out.mkdir(parents=True, exist_ok=True)
