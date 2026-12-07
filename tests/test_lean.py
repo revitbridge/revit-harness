@@ -207,7 +207,7 @@ def test_prefix_and_shortlist(harness, runner, model, monkeypatch):
         runner.run(h.collect(h.message, session, brief))
     prompts = [req["messages"][0]["content"] for req in model.requests]
     assert len(set(prompts)) == 1 and estimated_tokens(prompts[0]) < 6000
-    assert "You cannot confirm or run a write yourself" in prompts[0]
+    assert "You have no tool to confirm or execute a card." in prompts[0]
     assert "Never say a write was done before the host reports it" in prompts[0]
     assert "If the designer says yes in chat, do not propose the card again" in prompts[0]
     user = model.requests[0]["messages"][-1]["content"]

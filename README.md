@@ -36,6 +36,8 @@ child process, forwards its events and routes each person's actions to their
 thread. Keep model routing and credentials on that backend. The server reads
 `--models FILE`, `--harness FILE`, `--profile NAME` and environment variables
 at startup. Request fields cannot override endpoints, credentials or approvals.
+`thread/start` may select any profile defined in the owner's harness file
+and use its configured model entries. A request cannot define a profile.
 
 | Method | Parameters and result |
 | --- | --- |
@@ -47,7 +49,7 @@ at startup. Request fields cannot override endpoints, credentials or approvals.
 | `call` | `tool`, typed `params`, optional `task` and `dryRun`. Opens a fresh thread. Read-only packs return their results directly. |
 | `thread/status` | `threadId`. Returns the pending card, form or plan without calling a model. |
 | `turn/interrupt` | `threadId`. Cancels active work and returns `{interrupted: true}`, or `false` when idle. An interrupted turn completes with `code: turn_interrupted`. |
-| `shutdown` | Empty parameters. Finishes outstanding requests, returns an empty object and exits. |
+| `shutdown` | Empty parameters. Cancels running turns, sends their interrupted outcomes and responses, returns an empty object and exits. |
 | `event` (server notification) | `{threadId, turnId, event, data}`. Engine names and payloads are preserved, including `stage`, `token`, `tool`, `usage`, `questions`, `ask_selection`, `spec`, `review`, `plan`, `execution`, `capture_context`, `image_notice`, `view_image`, `missing_tool`, `error` and `done`. |
 | `turn/completed` (server notification) | `{threadId, turnId, outcome}`, once per completed turn. The successful request response follows with the same outcome. |
 
@@ -346,9 +348,13 @@ Tasks are a YAML list. Each has a unique `id`, a `kind` (`tool`, `ask`,
 `expect.params` to check the last accepted card. Give numeric lengths in
 millimetres. A query needs a successful read and a reply, or an accepted
 read-only pack. A query with `expect_text: ["Level 1", "Level 2"]` instead
-requires every listed string in the final reply (case-insensitive, with
-whitespace collapsed) and no proposed write card, whether or not a read
-event occurred. A chat or unsupported request needs a reply without an
+requires every listed string at token boundaries in the final reply and no
+proposed write card, whether or not a read event occurred. Matching ignores
+case and collapses whitespace. An adjacent letter or digit blocks a match,
+except that CJK text can touch the value. Task loading rejects listed strings
+that occur in the normalized task message. The scorer does not detect
+negation, so choose values that only a right answer contains.
+A chat or unsupported request needs a reply without an
 accepted card. An `ask` also needs a second designer turn.
 
 ```yaml

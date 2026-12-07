@@ -11,6 +11,10 @@ DEVICE_NAMES = frozenset({"con", "prn", "aux", "nul", *(f"com{i}" for i in range
                           *(f"lpt{i}" for i in range(1, 10))})
 
 
+def normalize_text(text: str) -> str:
+    return " ".join(text.casefold().split())
+
+
 def load_tasks(source: Path | bytes) -> list[dict]:
     tasks = yaml.safe_load(source.read_bytes() if isinstance(source, Path) else source)
     if not isinstance(tasks, list) or not tasks:
@@ -35,6 +39,10 @@ def load_tasks(source: Path | bytes) -> list[dict]:
             if (task["kind"] != "query" or not isinstance(expected, list)
                     or any(not isinstance(s, str) or not s.strip() for s in expected)):
                 raise ValueError(f"{task_id}: expect_text requires a query and a list of nonempty strings")
+            message = normalize_text(task["message"])
+            for value in expected:
+                if normalize_text(value) in message:
+                    raise ValueError(f"{task_id}: expect_text value {value!r} occurs in the task message")
         mentions = task.get("mentions", [])
         if not isinstance(mentions, list) or len(mentions) > 20:
             raise ValueError(f"{task_id}: mentions must be a list of at most 20")

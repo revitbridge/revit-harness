@@ -63,6 +63,13 @@ uv run revit-harness check --models models.example.yml --harness harness.example
   Keep the card pending if a prompt fails. For other model profiles, auto
   must use `auto.decide` on the proposing turn. Client mode requires the
   owner's per-call permission prompt. Never accept a caller-provided confirmer.
+- App-server approval mode comes only from the owner's command line and defaults
+  to `none`. There is no unattended mode. In `person` mode the server trusts the
+  client program to approve a card only after a person acts on it. A write sent
+  with `call` executes immediately in this mode unless `dryRun` is set, and the
+  unattended exclusions do not apply. The namespaced exception to the confirmer
+  rule is the ledger identity `designer:app:<name>`. The server takes the name
+  from `--client-name` if supplied, otherwise from the client's `initialize`.
 - Use httpx for OpenAI-compatible HTTP. Do not use a vendor LLM SDK.
 - Access Revit only through the published `revit_bridge` package.
 - Read API keys only from the environment. Never put a key in a file, log, event or trace.

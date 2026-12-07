@@ -3,6 +3,7 @@ import re
 from dataclasses import dataclass
 
 from revit_harness.errors import ApiError
+from revit_harness.session import MAX_MESSAGE_CHARS
 
 
 def request_label(source, chinese):
@@ -16,7 +17,7 @@ def message_language(text, language):
 
 
 def form_reply(form, replies, language):
-    from revit_harness.engine import MAX_MESSAGE_CHARS, answers_for
+    from revit_harness.engine import answers_for
 
     answers = answers_for(form, replies)
     colon, comma = ("：", "、") if language == "zh" else (": ", ", ")

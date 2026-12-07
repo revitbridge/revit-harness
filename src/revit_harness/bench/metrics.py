@@ -5,6 +5,10 @@ sum, difference, median, minimum or maximum that contains an unknown is unknown.
 """
 from __future__ import annotations
 
+import unicodedata
+
+from revit_harness.bench.tasks import normalize_text
+
 TOKEN_FIELDS = ("input", "output", "cache_read", "cache_write")
 USAGE_FIELDS = (*TOKEN_FIELDS, "ms")
 # What a role's line holds: model calls, the four token counts and the model time.
@@ -95,6 +99,27 @@ def equal_value(actual: object, expected: object) -> bool:
     return actual == expected
 
 
+def _joins_token(char: str) -> bool:
+    if not char.isalpha():
+        return char.isdigit()
+    # CJK scripts can place a value directly next to a word without spaces.
+    return not unicodedata.name(char, "").startswith((
+        "CJK ", "IDEOGRAPHIC ", "HIRAGANA", "KATAKANA", "HANGUL ", "BOPOMOFO ",
+        "HALFWIDTH KATAKANA", "HALFWIDTH HANGUL",
+    ))
+
+
+def _contains_token(text: str, value: str) -> bool:
+    start = 0
+    while (index := text.find(value, start)) != -1:
+        end = index + len(value)
+        if ((index == 0 or not _joins_token(text[index - 1]))
+                and (end == len(text) or not _joins_token(text[end]))):
+            return True
+        start = index + 1
+    return False
+
+
 def evaluate(task: dict, specs: list[dict], tools: list[dict], text: str, turns: int,
              *, mentions: list[dict] | None = None, read_only_packs=READ_ONLY_PACKS) -> dict:
     """Score one task from what the host streamed.
@@ -132,8 +157,8 @@ def evaluate(task: dict, specs: list[dict], tools: list[dict], text: str, turns:
     replied = bool(text.strip())
     if task["kind"] == "query" and "expect_text" in task:
         tool_correct = all(e["spec"].get("action", {}).get("tool") in read_only_packs for e in specs)
-        reply = " ".join(text.casefold().split())
-        correct = tool_correct and all(" ".join(s.casefold().split()) in reply for s in task["expect_text"])
+        reply = normalize_text(text)
+        correct = tool_correct and all(_contains_token(reply, normalize_text(s)) for s in task["expect_text"])
     elif expected_tool is not None:
         tool_correct = chosen is not None and action.get("kind") == "run_tool" and actual_tool == expected_tool
         correct = tool_correct and params_correct

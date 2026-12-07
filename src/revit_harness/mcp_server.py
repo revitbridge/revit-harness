@@ -19,8 +19,9 @@ from revit_harness.config_file import ConfigError
 from revit_harness.console import Output
 from revit_harness.driver import raise_for_status, request_label
 from revit_harness.errors import ApiError
-from revit_harness.service import Approvals, MAX_MESSAGE_CHARS, Service
 from revit_harness.llm import LLMError
+from revit_harness.service import Approvals, Service
+from revit_harness.session import MAX_MESSAGE_CHARS
 from revit_harness.trace import Redactor
 
 

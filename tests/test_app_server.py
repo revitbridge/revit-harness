@@ -87,7 +87,8 @@ def pipe(tmp_path, revit):
         try:
             peer = Peer(proc)
             yield peer
-            assert (await peer.request("shutdown"))["result"] == {}
+            if proc.poll() is None:
+                assert (await peer.request("shutdown"))["result"] == {}
             out, err = proc.communicate(timeout=10)
             assert proc.returncode == 0 and not out and FAKE_KEY.encode() not in err
         finally:
@@ -139,12 +140,17 @@ async def test_default_none_and_read_query(pipe, revit):
         refused = await peer.request("approval/respond", threadId=sid, decision="approve")
         assert refused["error"]["code"] == -32000 and refused["error"]["data"]["code"] == "approvals_off"
         assert (await peer.request("thread/status", threadId=sid))["result"]["state"] == "card"
-        assert not writes(revit)
+        ledger_before_decline = Ledger().recent()
+        declined = (await peer.request("approval/respond", threadId=sid, decision="decline"))["result"]
+        assert declined["state"] == "answered" and "card" not in declined
+        assert "card" not in (await peer.request("thread/status", threadId=sid))["result"]
+        assert not writes(revit) and Ledger().recent() == ledger_before_decline
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["none", "person"])
-async def test_structured_calls(pipe, revit, mode):
+async def test_structured_calls(pipe, revit, mode, monkeypatch):
+    monkeypatch.setenv("AUTO_RUN_EXCLUDE", "create_wall")
     async with pipe([], "--approvals", mode, "--client-name", "OWNER_" + "X" * 40) as peer:
         await initialize(peer, mode)
         preview = await peer.request("call", tool="create_wall", params=PARAMS, dryRun=True)
@@ -157,6 +163,32 @@ async def test_structured_calls(pipe, revit, mode):
         else:
             assert reply["result"]["execution"]["success"] and len(writes(revit)) == 1
             assert Ledger().recent()[0]["confirmed_by"] == "designer:app:owner_" + "x" * 26
+
+
+@pytest.mark.anyio
+async def test_stream_redacts_split_tokens(pipe, monkeypatch):
+    key = "fake-bridge-token"
+    monkeypatch.setenv("REVIT_BRIDGE_TOKEN", key)
+    async with pipe([text_turn("[" + key + "] fake-")]) as peer:
+        sid = await initialize(peer, "none")
+        reply = await peer.request("turn/start", threadId=sid, text="Which levels?")
+        tokens = [e["params"]["data"] for e in peer.events if e["params"].get("event") == "token"]
+        assert "".join(tokens) == reply["result"]["text"] == "[[redacted]] fake-"
+
+
+@pytest.mark.anyio
+async def test_thread_selects_owner_profile(pipe, tmp_path):
+    config = tmp_path / "owner.yml"
+    config.write_text("profiles: {brief: {base: single}}", encoding="ascii")
+    async with pipe([text_turn("Hello.")], "--harness", str(config)) as peer:
+        await initialize(peer, "none")
+        for profile in ("missing", {"base": "single"}):
+            assert (await peer.request("thread/start", profile=profile))["error"]["code"] == -32602
+        sid = (await peer.request("thread/start", profile="brief"))["result"]["threadId"]
+        reply = await peer.request("turn/start", threadId=sid, text="Hello")
+        assert reply["result"]["text"] == "Hello."
+        stages = [e["params"]["data"] for e in peer.events if e["params"].get("event") == "stage"]
+        assert stages[0]["mode"] == "brief"
 
 
 @pytest.mark.anyio
@@ -184,3 +216,31 @@ async def test_invalid_lines_and_live_interrupt(pipe):
         assert (await peer.request("turn/interrupt", threadId=sid))["result"] == {"interrupted": False}
         assert (await peer.request("thread/status", threadId=sid))["result"]["state"] == "answered"
         assert (await peer.request("turn/start", threadId=sid, text="Again?"))["result"]["text"] == "Recovered."
+
+
+@pytest.mark.anyio
+async def test_shutdown_interrupts_running_turns(pipe):
+    async with pipe([]) as peer:
+        first = await initialize(peer, "none")
+        second = (await peer.request("thread/start"))["result"]["threadId"]
+        turns = {}
+        for sid in (first, second):
+            ident = await peer.send("turn/start", threadId=sid, text="hold-for-interrupt")
+            turns[ident] = sid
+            while (await peer.read()).get("params", {}).get("event") != "stage":
+                pass
+
+        shutdown = await peer.send("shutdown")
+        completed, responses = {}, {}
+        while (frame := await peer.read()).get("id") != shutdown:
+            if frame.get("method") == "turn/completed":
+                params = frame["params"]
+                assert params["threadId"] not in completed
+                completed[params["threadId"]] = params["outcome"]
+            elif "id" in frame:
+                sid = turns[frame["id"]]
+                assert frame["result"] == completed[sid] and sid not in responses
+                responses[sid] = frame["result"]["code"]
+        assert frame["result"] == {}
+        assert responses == {first: "turn_interrupted", second: "turn_interrupted"}
+        assert await asyncio.to_thread(peer.p.wait, 10) == 0

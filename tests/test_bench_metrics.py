@@ -103,6 +103,23 @@ def test_task_file_validation(tmp_path):
             load_tasks(path)
 
 
+@pytest.mark.parametrize("reply,correct", [
+    ("There are 13 walls", False), ("There are 3 walls", True), ("共有3面墙", True),
+    ("3A", False), ("A3", False), ("30", False), ("13 or 3?", True),
+    ("\u00e93", False),
+])
+def test_expect_text_token_boundaries(reply, correct):
+    query = {"kind": "query", "expect_text": ["3"]}
+    assert evaluate(query, [], [], reply, 1)["correct"] is correct
+
+
+def test_load_rejects_expect_text_in_message():
+    query = {"id": "echo-level", "kind": "query", "message": "Is this LEVEL   ONE?",
+             "expect_text": ["Level Two", "level\none"]}
+    with pytest.raises(ValueError, match="echo-level: expect_text"):
+        load_tasks(json.dumps([query]).encode())
+
+
 # from bench/tests/test_bench.py::test_stat_median_min_max_and_unknown
 def test_stat_median_min_max_and_unknown():
     assert stat([3, 1, 2]) == {"median": 2, "min": 1, "max": 3}

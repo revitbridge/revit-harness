@@ -21,7 +21,8 @@ from tests.test_mcp_server import anyio_backend, call, connect, model, server
 def test_adapters_import_only_public_turn_operations():
     root = Path(revit_harness.__file__).parent
     blocked = {"engine", "auto", "lean", "lean_spec", "lean_context", "turn", "handoffs", "tools"}
-    for path in (root / "console.py", root / "mcp_server.py", *root.joinpath("bench").glob("*.py")):
+    for path in (root / "app_server.py", root / "console.py", root / "mcp_server.py",
+                 *root.joinpath("bench").glob("*.py")):
         package = ".".join(path.parent.relative_to(root.parent).parts)
         for node in ast.walk(ast.parse(path.read_text("utf-8"))):
             if isinstance(node, ast.Import):

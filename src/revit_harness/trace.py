@@ -27,6 +27,18 @@ class Redactor:
             text = text.replace(key, "[redacted]")
         return clean_surrogates(text)
 
+    def flush_tokens(self, pending: list[str], *, final: bool) -> list[str]:
+        """Drain safe deltas, holding a possible key prefix until more text arrives."""
+        if not pending:
+            return []
+        text = "".join(pending)
+        safe = self.clean_text(text, final=final)
+        if safe is None:
+            return []
+        deltas = [clean_surrogates(token) for token in pending] if safe == clean_surrogates(text) else [safe]
+        pending.clear()
+        return deltas
+
     def clean(self, value):
         if isinstance(value, str):
             return self.clean_text(value)

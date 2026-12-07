@@ -28,14 +28,13 @@ from revit_harness.ports import Ports, TurnOptions, current
 from revit_harness.profiles import HarnessProfile
 from revit_harness.questions import DesignerAnswers
 from revit_harness.selection import uses_current_selection
-from revit_harness.session import Session, SessionStore
+from revit_harness.session import MAX_MESSAGE_CHARS, Session, SessionStore
 from revit_harness.turn import (
     HISTORY_WINDOW, MAX_EXECUTION_CHARS, MAX_TOOL_ROUNDS, ROLE, LoopResult, Turn, build_system_prompt,
     capture_parts, execution_message, execution_roles, message_roles,
 )
 
 _log = logging.getLogger(__name__)
-MAX_MESSAGE_CHARS = 8000
 
 # TODO(http): request validation, rate limits, device/admin mode checks, no_model
 # HTTP responses and the clear_captures route belong to a web adapter.

@@ -13,7 +13,7 @@ from revit_bridge.spec.models import TaskSpec
 
 from revit_harness import auto
 from revit_harness.driver import DesignerInput, form_reply, outcome
-from revit_harness.engine import MAX_MESSAGE_CHARS, Harness
+from revit_harness.engine import Harness
 from revit_harness.entry import Entry
 from revit_harness.errors import ApiError, turn_in_progress
 from revit_harness.events import Event
@@ -88,6 +88,11 @@ class Thread:
     designer: DesignerInput = field(default_factory=DesignerInput)
     proposal: Proposal | None = None
     active: asyncio.Task | None = None
+
+    def cancel(self):
+        if self.active is None or self.active.done():
+            return False
+        return self.active.cancel()
 
 
 async def _drive_turn(harness, session, stream, observe, *, policy=None, user_message=None,
@@ -261,21 +266,22 @@ class Service:
 
     def cancel_turn(self, thread_id):
         thread, _ = self._thread(thread_id, allow_busy=True)
-        running = thread.active is not None and not thread.active.done()
-        if running:
-            thread.active.cancel()
-        return running
+        return thread.cancel()
+
+    def cancel_all_turns(self):
+        for thread in self.threads.values():
+            thread.cancel()
 
     async def turn_interrupt(self, thread_id):
         return {"interrupted": self.cancel_turn(thread_id)}
 
-    def _reason(self, thread, session):
+    def _reason(self, thread, session, *, check_budget=True):
         p = thread.proposal
         if self.approvals.mode == "none":
             return "approvals_off"
         if session.lean_card_profile and (self.policy or not self.approvals.person_present):
             return "lean_needs_person"
-        if self.budget is not None and self.budget.exhausted:
+        if check_budget and self.budget is not None and self.budget.exhausted:
             return "auto_budget"
         if p and self.policy:
             if p.turn != session.turns:
@@ -390,10 +396,10 @@ class Service:
     async def _respond(self, thread, session, emit, decision, step_id):
         if decision not in ("approve", "decline"):
             raise ApiError(422, "invalid_args", "Expected approve or decline.")
-        if self.approvals.mode == "none":
-            return self._refused(thread, session, "approvals_off")
         if decision == "decline":
             return await self._dismiss(thread, session)
+        if self.approvals.mode == "none":
+            return self._refused(thread, session, "approvals_off")
         return await self._approve(thread, session, emit, step_id)
 
     async def dismiss(self, thread_id):
@@ -424,7 +430,7 @@ class Service:
             raise ApiError(422, "invalid_step", "The card must identify the current unfinished step.")
         if not resume and (not p or h.pending(session) != p.card["spec"]):
             raise ApiError(422, "invalid_spec", "There is no ready card.")
-        reason = self._reason(thread, session)
+        reason = self._reason(thread, session, check_budget=not resume)
         if resume and reason == "not_ready":
             reason = None
         if not reason and self.policy and p and not p.structured and not resume:
@@ -434,7 +440,7 @@ class Service:
             spec = TaskSpec.model_validate(p.card["spec"])
             reason = await self.approvals.prompt(spec, h.ports.revit.pack_for(spec), p.structured,
                                                  bool(session.lean_card_profile))
-        if not reason and self.budget is not None and not self.budget.reserve():
+        if not reason and not resume and self.budget is not None and not self.budget.reserve():
             reason = "auto_budget"
         if reason:
             return self._refused(thread, session, reason)
@@ -446,7 +452,7 @@ class Service:
             self.on_decision("confirm", who)
         options = dict(confirmed_by=who, step_id=step_id, profile=p.profile if p else thread.profile,
                        language=p.language if p else session.language, run_label=self.run_label, unattended=bool(self.policy))
-        stream = (auto.confirm(h, session, reserved_budget=self.budget, **options) if self.policy
+        stream = (auto.confirm(h, session, reserved_budget=self.budget, **options) if self.policy and not resume
                   else h.confirm(session, **options))
         stop = self.stop_after_plan_report and self.policy and plan and plan.current
         return await self._drive(thread, session, emit, stream, stop_after_report=stop)

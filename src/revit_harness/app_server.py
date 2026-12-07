@@ -99,24 +99,16 @@ class AppServer:
         def notify(name, data):
             self.send(method="event", params={**ids, "event": name, "data": data})
 
-        def flush(final):
-            if tokens:
-                text = "".join(tokens)
-                safe = self.redactor.clean_text(text, final=final)
-                if safe is not None:
-                    for part in (tokens if safe == text else [safe]):
-                        notify("token", part)
-                    tokens.clear()
-
         async with aclosing(stream):
             async for frame in stream:
                 ids = {"threadId": frame["thread_id"], "turnId": turn_id}
                 name, data = frame["event"], frame["data"]
                 if name == "token":
                     tokens.append(data)
-                    flush(False)
+                for part in self.redactor.flush_tokens(tokens, final=name != "token"):
+                    notify("token", part)
+                if name == "token":
                     continue
-                flush(True)
                 data = self.redactor.clean(data)
                 if name == "turn_completed":
                     self.send(method="turn/completed", params={**ids, "outcome": data})
@@ -146,6 +138,8 @@ class AppServer:
             return await self.service.turn_interrupt(**params)
         if method == "shutdown":
             if self.running:
+                self.service.cancel_all_turns()
+                # Deliver each interrupted outcome and response before acknowledging shutdown.
                 await asyncio.gather(*self.running)
             return {}
         stream = getattr(self.service, STREAMS[method])(**params)

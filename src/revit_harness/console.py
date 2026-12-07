@@ -18,7 +18,6 @@ from revit_harness.driver import raise_for_status
 from revit_harness.errors import ApiError
 from revit_harness.events import Event, to_json
 from revit_harness.service import Approvals, Service
-from revit_harness.llm import clean_surrogates
 
 
 def _counts(data):
@@ -62,20 +61,13 @@ class Output:
         self.in_text = True
 
     def flush_tokens(self, *, final):
-        if not self.held_tokens:
-            return
-        text = "".join(self.held_tokens)
-        safe = self.redactor.clean_text(text, final=final)
-        if safe is None:
-            return
+        deltas = self.redactor.flush_tokens(self.held_tokens, final=final)
         if self.json:
-            deltas = self.held_tokens if clean_surrogates(text) == safe else [safe]
             for delta in deltas:
                 print(to_json(Event("token", delta)), flush=True)
-        else:
-            sys.stdout.write(safe)
+        elif deltas:
+            sys.stdout.write("".join(deltas))
             sys.stdout.flush()
-        self.held_tokens.clear()
 
     def end_text(self):
         if self.in_text:
