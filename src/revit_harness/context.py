@@ -146,7 +146,7 @@ class Attachments:
     images: list = field(default_factory=list, repr=False)
     items: list = field(default_factory=list)
     ids: list = field(default_factory=list)
-    coordinates: dict = field(default_factory=dict)
+    sketch_points: set[tuple] = field(default_factory=set)
     counts: Counter = field(default_factory=Counter)
 
     def marker(self):
@@ -173,9 +173,7 @@ def parse_context(raw):
         if kind == "elements":
             result.ids.extend(item["ids"])
         elif kind == "points":
-            for point in item["points"]:
-                for axis, value in zip("xyz", point):
-                    result.coordinates.setdefault(axis, set()).add(value)
+            result.sketch_points.update(tuple(point) for point in item["points"])
         elif kind == "image":
             if result.counts[kind] > 4:
                 raise ValueError("At most four images per turn.")

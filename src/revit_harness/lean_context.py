@@ -104,7 +104,7 @@ class Reads:
         self.cache = {}
         self.values = set()
         self.selection = {}
-        self.coordinates = {}
+        self.sketch_points = set()
         self.choices_cache = {}
         self.levels = read_id(), {"kind": "levels", "items": [lv.model_dump() for lv in snapshot.levels]}
 

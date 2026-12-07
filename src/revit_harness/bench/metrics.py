@@ -179,7 +179,8 @@ def evaluate(task: dict, specs: list[dict], tools: list[dict], text: str, turns:
             )
     if task["kind"] == "ask":
         correct = correct and turns > 1
-    needs_confirmation = any(b.get("source") == "preference" and b.get("evidence") == "preference:model_choice"
+    needs_confirmation = any(b.get("source") == "preference"
+                             and b.get("evidence") in ("preference:model_choice", "preference:sketch_match")
                              for b in bindings.values())
     return {
         "correct": correct, "tool_correct": tool_correct, "params_correct": params_correct,

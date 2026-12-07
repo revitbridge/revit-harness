@@ -319,7 +319,7 @@ async def planner(run, target, text, attachments):
             block["harness element read"] = facts
             reads.values.update(_options(facts["items"]))
         block["attached context"] = attachments.items
-        reads.coordinates = attachments.coordinates
+        reads.sketch_points = attachments.sketch_points
         accepted = {"counts": dict(attachments.counts), "elements": facts["items"] if facts else []}
         if facts:
             accepted["evidence_id"] = facts["evidence_id"]

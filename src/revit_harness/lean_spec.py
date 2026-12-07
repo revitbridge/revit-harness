@@ -106,16 +106,19 @@ def _match(value, options, name):
     raise ApiError(422, "invalid_choice", f"{name}: {problem} choice {compact(value)}. Valid values: {available}")
 
 
-def _sketch_position(tool, binding, coordinates):
-    if binding.unit != "mm" or type(binding.value) not in (int, float):
-        return False
-    # These packs call their displacement components x, y and z.
-    if tool in ("move_elements", "copy_elements"):
-        return False
-    *qualifiers, axis = binding.name.split("_")
-    if {"offset", "delta", "distance", "angle", "rotation", "dx", "dy", "dz"}.intersection(qualifiers):
-        return False
-    return binding.value in coordinates.get(axis, ())
+def _sketch_matches(pack, params, points):
+    if not points or pack.name in ("move_elements", "copy_elements"):
+        return set()
+    units = {p["name"]: p.get("unit") for p in pack.parameters}
+    matches = set()
+    # Exact prefixes exclude displacements, offsets and angles even when measured in mm.
+    for prefix in ("", "start_", "end_", "axis_start_", "axis_end_", "center_", "origin_"):
+        axes = "xyz" if prefix + "z" in units else "xy"
+        names = [prefix + axis for axis in axes]
+        if all(units.get(n) == "mm" and type(params.get(n)) in (int, float) for n in names):
+            if tuple(params[n] for n in names) in points:
+                matches.update(names)
+    return matches
 
 
 async def run_pack(tool, params, task, session, *, reads=None, direct=False):
@@ -140,6 +143,7 @@ async def run_pack(tool, params, task, session, *, reads=None, direct=False):
                     texts.extend((answer["label"], _literal(answer["value"])))
             else:
                 texts.append(answers)
+    sketch_matches = _sketch_matches(pack, params, reads.sketch_points) if not direct else set()
     bindings, defaults, inputs = [], [], {}
     for p in pack.parameters:
         key = p["name"]
@@ -175,8 +179,8 @@ async def run_pack(tool, params, task, session, *, reads=None, direct=False):
             span = next((span for text in texts if (span := _request_span(text, value, binding.unit))), None)
             if span:
                 binding.source, binding.evidence = Source.designer, "literal:" + span
-            elif _sketch_position(name, binding, reads.coordinates):
-                binding.source, binding.evidence = Source.designer, "sketch:" + compact(value)
+            elif key in sketch_matches:
+                binding.source, binding.evidence = Source.preference, "preference:sketch_match"
             else:
                 binding.source, binding.evidence = Source.preference, "preference:model_choice"
         if not direct and (label := binding_label(binding, session.chinese)):

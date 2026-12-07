@@ -84,7 +84,7 @@ Unknown types and fields are invalid.
 | --- | --- | --- |
 | `elements` | `ids: [4242, 4243]` | Up to 200 integer IDs in 1..2^63-1 per turn. The harness reads the IDs in Revit, including category, type, family, level and available length information. Missing IDs end the turn with `unknown_element` before any model call. The user block carries the facts and their `result:` evidence. Element-ID bindings show "from your selection". |
 | `image` | `media_type`, `data` | Up to four base64 PNG or JPEG images per turn, each at most 4 MiB decoded. The harness checks the declared type and accepts header dimensions up to 16384 pixels per side. |
-| `points` | `points: [[120,350],[6120,350]]`, `unit: "mm"`, optional `view` | Up to 200 points per turn. Each has two or three finite coordinates in -1e9..1e9. The planner receives the unit and view (up to 200 characters). Millimeter positions can match a sketch coordinate on the same axis. |
+| `points` | `points: [[120,350],[6120,350]]`, `unit: "mm"`, optional `view` | Up to 200 points per turn. Each has two or three finite coordinates in -1e9..1e9. The planner receives the unit and view (up to 200 characters). The card shows when a model-chosen position matches a whole sketch point so the designer can check it. |
 | `text` | `text: "North window"` | Up to 4000 characters per text item. The planner receives the text under "client note". |
 
 With `vision: true` on the selected planner entry, the planner receives the
@@ -245,10 +245,12 @@ case- or whitespace-insensitive match shows the supplied and resolved
 spellings on the card.
 
 On a lean card, supplied non-choice values show "from your request" when their
-literal or number appears in the request or a form answer. Otherwise a millimeter
-position matching a sketch point on the same axis shows "from your sketch".
-Other values, including move and copy displacements, show "chosen by the model"
-when the request supplies no match. The card also shows the pack defaults that will apply
+literal or number appears in the request or a form answer. A sketch alone never
+states a value for the designer. When all coordinates of a proposed millimeter
+position equal one sketch point, the card labels each coordinate without a request
+match "matches your sketch (chosen by the model)". Review these alongside the other
+values labeled "chosen by the model", including move and copy displacements without
+a request match. The card also shows the pack defaults that will apply
 and the Revit read behind each resolved choice. The terminal shows the parameter
 ID beside each form question.
 
@@ -369,7 +371,7 @@ Use `--tasks default` for the bundled task file or pass a YAML path.
 The bench never writes to the model. Use `--run auto` to report whether an
 unattended caller would be refused. The bench scores a proposed write card,
 records `lean_needs_person` and exits 6.
-`needs_confirmation` counts correct cards that include a value labeled "chosen by the model".
+`needs_confirmation` counts correct cards that include a model-chosen value, including a sketch match.
 A remote Revit endpoint requires `--allow-remote`.
 
 Results go to `./bench-results/<label>.json` or the directory given by

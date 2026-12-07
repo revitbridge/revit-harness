@@ -5,6 +5,7 @@ import json
 import re
 import struct
 from dataclasses import replace
+from time import perf_counter
 from types import SimpleNamespace
 
 import pytest
@@ -14,10 +15,10 @@ from revit_bridge.evidence.ledger import Ledger
 from revit_harness import llm
 from revit_harness.bench.commands import task_file
 from revit_harness.bench.tasks import load_tasks
-from revit_harness.context import MAX_IMAGE_BYTES, image_header, parse_context
+from revit_harness.context import MAX_IMAGE_BYTES, image_header, image_message, parse_context
 from revit_harness.lean import IMAGE_DESCRIPTION, capture_active
 from revit_harness.lean_context import Reads
-from revit_harness.lean_spec import _sketch_position
+from revit_harness.lean_spec import _sketch_matches
 from revit_harness.models import parse_models
 from revit_harness.ports import FileModels
 from revit_harness.service import Approvals, Service
@@ -139,36 +140,71 @@ async def test_app_server_all(pipe, visual_revit, tmp_path):
         assert (await peer.request("call", tool="create_level", params={}, context=ALL))["error"]["code"] == -32602
 
 
+SKETCH_LABEL = "matches your sketch (chosen by the model)"
+SKETCH_LABEL_ZH = "与你的草图一致 (由模型选择)"
+DIAGONAL = [[0, 5000], [7000, 0]]
+WALL_AXES = ("start_x", "start_y", "end_x", "end_y")
+
+
 @pytest.mark.parametrize("message,tool,params,points,expected", [
     ("Move the attached wall by 3000 mm in X.", "move_elements",
-     {"element_ids": "4242", "x": 3000, "y": 0, "z": 0}, [[0, 0], [3000, 0]],
+     {"element_ids": "4242", "x": 3000, "y": 0, "z": 0}, [[0, 0], [3000, 0, 0]],
      {"x": "from your request", "y": "chosen by the model", "z": "chosen by the model"}),
     ("Rotate the attached wall.", "rotate_elements", {"element_ids": "4242", "angle": 90}, [[0, 0], [3000, 90]],
      {"angle": "chosen by the model"}),
-    ("Draw the sketched wall.", "create_wall", dict(PARAMS, end_x=3000), [[0, 0], [3000, 0]],
-     {"start_x": "from your sketch", "start_y": "from your sketch", "end_x": "from your sketch",
-      "end_y": "from your sketch", "height": "chosen by the model"}),
+    ("Draw the wall.", "create_wall", dict(PARAMS, end_x=7000, end_y=5000), DIAGONAL,
+     dict.fromkeys(WALL_AXES, "chosen by the model")),
+    ("Draw the wall.", "create_wall", dict(PARAMS, start_y=5000, end_x=7000), DIAGONAL,
+     {**dict.fromkeys(WALL_AXES, SKETCH_LABEL), "height": "chosen by the model"}),
+    ("沿草图画墙", "create_wall", dict(PARAMS, start_y=5000, end_x=7000), DIAGONAL,
+     dict.fromkeys(WALL_AXES, SKETCH_LABEL_ZH)),
+    ("Mirror the wall.", "mirror_elements",
+     {"element_ids": "4242", "axis_start_x": 1, "axis_start_y": 2, "axis_end_x": 100, "axis_end_y": 9000},
+     [[100, 2000]], {"axis_end_x": "chosen by the model", "axis_end_y": "chosen by the model"}),
     ("End the wall at 3000 mm in X.", "create_wall", dict(PARAMS, start_x=123, start_y=123, end_x=3000),
-     [[123, 0], [3000, 0]], {"start_y": "chosen by the model", "end_x": "from your request"}),
-], ids=["move-vector", "angle", "wall", "axis-and-request"])
+     [[123, 0], [3000, 0]], {"start_y": "chosen by the model", "end_x": "from your request", "end_y": SKETCH_LABEL}),
+], ids=["move-vector", "angle", "other-diagonal", "sketched-wall", "sketched-wall-zh", "mirror", "axis-and-request"])
 def test_sketch_labels(message, tool, params, points, expected, cli, visual_revit, model):
     model.script("planner", tool_turn(run(params, tool)))
     result = cli("run", message, "--json", "--context-json", "-",
                  stdin=json.dumps([dict(ELEMENTS, ids=[4242]), dict(POINTS, points=points)]))
-    spec, = [e.data["spec"] for e in result.events if e.name == "spec"]
-    display = {p["name"]: p["display"] for p in spec["parameters"] if p.get("display")}
+    event, = [e.data for e in result.events if e.name == "spec"]
+    bindings = {p["name"]: p for p in event["spec"]["parameters"]}
     for key, label in expected.items():
-        assert display[key].endswith(f"({label})")
+        binding = bindings[key]
+        assert binding["display"].endswith(f"({label})") and binding["display"] in event["card"]
+        if label == "from your request":
+            assert (binding["source"], binding["evidence"]) == ("designer", "literal:3000 mm")
+        else:
+            evidence = "preference:model_choice" if label == "chosen by the model" else "preference:sketch_match"
+            assert (binding["source"], binding["evidence"]) == ("preference", evidence)
 
 
 def test_only_mm_position_parameters_match_sketch():
-    def matches(name, unit="mm", tool="create_wall"):
-        return _sketch_position(tool, SimpleNamespace(name=name, value=15, unit=unit), {"x": {15}})
+    def matches(prefix="", *, y_unit="mm", tool="place", point=(15, 27, 50)):
+        params = {prefix + axis: value for axis, value in zip("xyz", (15, 27, 50))}
+        parameters = [{"name": name, "unit": y_unit if name.endswith("y") else "mm"} for name in params]
+        return _sketch_matches(SimpleNamespace(name=tool, parameters=parameters), params, {point})
 
-    assert matches("x") and matches("start_x")
-    assert not matches("start_x", "m") and not matches("x", tool="copy_elements")
-    for name in ("dx", "dy", "offset", "distance", "angle", "rotation", "offset_x", "delta_x"):
-        assert not matches(name)
+    for prefix in ("", "start_", "end_", "axis_start_", "axis_end_", "center_", "origin_"):
+        assert matches(prefix) == {prefix + axis for axis in "xyz"}
+    assert not matches(y_unit="m") and not matches(tool="copy_elements")
+    assert not matches(point=(15, 27)) and not matches(point=(15, 27, 19))
+    for qualifier in ("offset", "delta", "distance", "angle", "rotation", "dx", "dy", "dz"):
+        assert not matches(qualifier + "_")
+
+
+def test_user_pack_lone_x_is_a_model_choice(cli, local, model):
+    pack = local.store.solidify("shift_detail", 'return "{x}";', description="Shift a detail by x mm.",
+                                parameters=[{"name": "x", "type": "double", "description": "Displacement",
+                                             "unit": "mm", "source": "designer"}])
+    model.script("planner", tool_turn(run({"x": 100}, pack.name)))
+    result = cli("run", "Shift the detail.", "--json", "--context-json", "-",
+                 stdin=json.dumps([dict(POINTS, points=[[100, 2000]])]))
+    event, = [e.data for e in result.events if e.name == "spec"]
+    binding, = event["spec"]["parameters"]
+    assert (binding["source"], binding["evidence"]) == ("preference", "preference:model_choice")
+    assert "100 mm (chosen by the model)" in event["card"]
 
 
 @pytest.mark.anyio
@@ -522,26 +558,67 @@ def test_yes_with_attachments_reaches_planner(harness, runner, revit, model):
     assert not writes(revit) and not Ledger().recent()
 
 
-def test_image_markers_sampled_once_per_image_per_turn(cli, model, tmp_path, monkeypatch):
+def test_image_bodies_reused_only_within_turn(cli, model, tmp_path, monkeypatch):
     settings(tmp_path)
-    # Distinct windows expose the sample count even when it is stored as a set.
-    raw = PNG + b"".join(hashlib.sha256(str(i).encode()).digest() for i in range(2000))
-    large = dict(IMAGE, data=base64.b64encode(raw).decode("ascii"))
-    calls = []
-    sample = llm._sample_image_windows
+    second = dict(IMAGE, data=base64.b64encode(PNG + b"second").decode("ascii"))
+    batches = []
+    image_bodies = llm._image_bodies
 
-    def counted(url):
-        width, windows = sample(url)
-        assert 1 <= len(windows) <= 2000 and url[-width:] in windows
-        calls.append(len(url))
-        return width, windows
+    def record(messages, cache):
+        bodies = image_bodies(messages, cache)
+        batches.append(bodies)
+        return bodies
 
-    monkeypatch.setattr(llm, "_sample_image_windows", counted)
+    monkeypatch.setattr(llm, "_image_bodies", record)
     turns = [tool_turn(("query", {"kind": "levels", "args": {}})), text_turn("OK")]
     model.script("planner", *turns, *turns)
-    lines = [json.dumps({"message": "Inspect", "context": [large, IMAGE]})] * 2
+    lines = [json.dumps({"message": "Inspect", "context": [IMAGE, second]})] * 2
     assert cli("chat", "--json", stdin="\n".join(lines)).code == 0
-    assert len(model.requests) == 4 and len(calls) == 4 and calls[0] != calls[1] and calls[:2] == calls[2:]
+    first, first_followup, second_turn, second_followup = batches
+    assert first == second_turn == [IMAGE["data"], second["data"]]
+    for i in range(2):
+        assert first[i] is first_followup[i] and second_turn[i] is second_followup[i]
+        assert first[i] is not second_turn[i]
+
+
+def large_image(seed):
+    raw = PNG + hashlib.shake_256(seed).digest(MAX_IMAGE_BYTES - len(PNG))
+    return dict(IMAGE, data=base64.b64encode(raw).decode("ascii"))
+
+
+@pytest.mark.parametrize("length", [31, 200], ids=["reply-31", "arguments-200"])
+def test_large_image_echo(length, cli, model, tmp_path):
+    settings(tmp_path)
+    image = large_image(b"fragment")
+    fragment = image["data"][401:401 + length]
+    if length == 31:
+        turn = text_turn("Description follows.\n" + fragment)
+    else:
+        # The run starts outside the image. Only a later probe can match it.
+        turn = tool_turn(("query", {"kind": "A" * 40 + fragment}))
+    model.script("planner", turn)
+    result = cli("run", "Inspect", "--json", "--context-json", "-", stdin=json.dumps([image]))
+    assert result.code == 4 and "echoed the image" in result.err
+    assert fragment not in result.out + result.err
+
+
+def test_image_echo_probe_boundaries():
+    body = IMAGE["data"]
+    fragment = body[10:41]
+    llm._check_image_echo(fragment[:-1], [body])
+    # Only the last 31 characters of the second run occur in the image.
+    with pytest.raises(llm.LLMError, match="echoed the image"):
+        llm._check_image_echo("A" * 40 + " " + "B" * 16 + fragment, [body])
+
+
+def test_image_echo_cost_for_ordinary_reply():
+    images = [large_image(bytes([i])) for i in range(4)]
+    messages = [image_message("Inspect these views", images)]
+    reply = ("The plan shows two walls and a door. " * 60)[:2000]
+    started = perf_counter()
+    bodies = llm._image_bodies(messages, {})
+    llm._check_image_echo(reply, bodies)
+    assert perf_counter() - started < 1.0
 
 
 @pytest.mark.parametrize("after_tool", [False, True])
@@ -569,6 +646,7 @@ def test_bundled_context_tasks(bench, visual_revit, model):
     data, _, _ = bench(tasks, "--include-placeholder-ids", "--keep-events")
     rows = data["runs"][0]["runs"][0]["tasks"]
     assert all(r["correct"] and any(e["type"] == "context" for e in r["events"]) for r in rows)
+    assert rows[1]["needs_confirmation"]
     assert "mode" not in data and not Ledger().recent()
     assert "Basic 200" in str(model.requests[0]) and "6120" in str(model.requests[1])
 
