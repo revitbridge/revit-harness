@@ -15,6 +15,7 @@ from revit_bridge.capabilities.scalars import BOOLEAN_TYPES, NUMERIC_TYPES
 
 from revit_harness.config_file import ConfigError
 from revit_harness.driver import raise_for_status
+from revit_harness.context import file_image
 from revit_harness.errors import ApiError
 from revit_harness.events import Event, to_json
 from revit_harness.service import Approvals, Service
@@ -176,6 +177,7 @@ class Console:
         self.args = args
         self.out = output
         self.reader = reader
+        self.attachments = self.read_context() if args.command in ("run", "chat") else []
         approvals = Approvals.cli(getattr(args, "confirm", None), reader.isatty())
         self.service = Service(harness, approvals, run_label=args.label,
                                on_decision=self.show_decision)
@@ -185,6 +187,30 @@ class Console:
         self.status = {}
         self.card_event = None
         self.outcome = "answered"
+
+    def read_context(self):
+        args = self.args
+        items = []
+        if args.context_json is not None:
+            if args.context_json == "-":
+                if getattr(args, "message", None) == "-":
+                    raise ConfigError("Choose stdin for either the message or the context.")
+                raw = self.reader.readline() if args.command == "chat" else "".join(iter(self.reader.readline, ""))
+            else:
+                raw = Path(args.context_json).read_text(encoding="utf-8-sig")
+            items = json.loads(raw)
+            if not isinstance(items, list):
+                raise ConfigError("--context-json needs a list of raw items.")
+        if args.elements is not None:
+            try:
+                ids = [int(part) for part in args.elements.split(",")]
+            except ValueError:
+                raise ConfigError("--elements needs comma-separated integer IDs.") from None
+            items.append({"type": "elements", "ids": ids})
+        if len(args.image) > 4:
+            raise ConfigError("At most four images per turn.")
+        items.extend(file_image(path) for path in args.image)
+        return items
 
     def show_decision(self, decision, who):
         self.out.state("confirmation", decision=decision, confirmed_by=who)
@@ -283,8 +309,10 @@ class Console:
             self.outcome = "not_ready" if message_turn and proposed else "answered"
         return code
 
-    async def message(self, text):
-        return await self.turn(self.service.turn_start(self.thread_id, text), message_turn=True)
+    async def message(self, text, items=()):
+        attachments, self.attachments = self.attachments, []
+        return await self.turn(self.service.turn_start(self.thread_id, text, context=[*attachments, *items]),
+                               message_turn=True)
 
     async def answer(self, replies):
         return await self.turn(self.service.turn_answer(self.thread_id, replies), message_turn=True)
@@ -374,6 +402,9 @@ class Console:
                 cmd = json.loads(line)
             except ValueError:
                 raise ConfigError("Expected one JSON command per line.") from None
+            if (isinstance(cmd, dict) and cmd.keys() == {"message", "context"}
+                    and isinstance(cmd["message"], str) and isinstance(cmd["context"], list)):
+                return "attached_message", cmd
             if not isinstance(cmd, dict) or len(cmd) != 1:
                 raise ConfigError("Expected one command field.")
             [(name, value)] = cmd.items()
@@ -417,6 +448,9 @@ class Console:
                 if cmd == "answers":
                     replies.clear()
                     code = await self.answer(value)
+                elif cmd == "attached_message":
+                    replies.clear()
+                    code = await self.message(value["message"], value["context"])
                 elif cmd == "message":
                     replies.clear()
                     code = await self.message(value)

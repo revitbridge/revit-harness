@@ -8,7 +8,7 @@ from revit_bridge.spec.models import ParamBinding, Source, TaskSpec
 from revit_bridge.spec.rules import reconcile, validate_spec
 
 from revit_harness.direct_reads import try_read
-from revit_harness.driver import request_label
+from revit_harness.driver import binding_label
 from revit_harness.errors import ApiError
 from revit_harness.lean_context import Reads, choice_source, compact
 from revit_harness.ports import current
@@ -147,23 +147,28 @@ async def run_pack(tool, params, task, session, *, reads=None, direct=False):
         binding = ParamBinding(name=key, value=value, unit=p.get("unit"), source=Source.tool, evidence="")
         if direct:
             inputs[key] = {"value": value, "source": "designer", "evidence": f"call:{key}={_literal(value)}"}
-        if choice_source(p):
-            choices = await reads.choices(p, supplied=value if direct else None)
+        selected = reads.selection_choices(p, value) if reads.selection and not direct else []
+        if selected or choice_source(p):
+            choices = selected or await reads.choices(p, supplied=value if direct else None)
             binding.value, binding.evidence = _match(value, choices, key)
             if direct:
                 binding.display = f"{compact(binding.value)} (designer: {inputs[key]['evidence']})"
+            elif selected and not choice_source(p) and p.get("source") == "designer":
+                binding.source = Source.designer
             elif binding.value != value:
                 binding.display = f"{compact(binding.value)} (from {compact(value)})"
         elif direct:
             binding.source, binding.evidence = Source.designer, inputs[key]["evidence"]
+        elif type(value) in (int, float) and value in reads.coordinates:
+            binding.source, binding.evidence = Source.designer, "sketch:" + compact(value)
         else:
             span = next((span for text in texts if (span := _request_span(text, value, binding.unit))), None)
             if span:
                 binding.source, binding.evidence = Source.designer, "literal:" + span
             else:
                 binding.source, binding.evidence = Source.preference, "preference:model_choice"
-            label = request_label(binding.source, session.chinese)
-            binding.display = f"{compact(value)}{(' ' + binding.unit) if binding.unit else ''} ({label})"
+        if not direct and (label := binding_label(binding, session.chinese)):
+            binding.display = f"{compact(binding.value)}{(' ' + binding.unit) if binding.unit else ''} ({label})"
         bindings.append(binding)
     spec = TaskSpec(task=task, action={"kind": "run_tool", "tool": name}, parameters=bindings,
                     snapshot_fingerprint=reads.snapshot.fingerprint,

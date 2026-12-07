@@ -15,6 +15,13 @@ This project follows the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/
 
 ### Added
 
+- Raw per-turn element, image, point and text attachments for the service,
+  app-server, MCP, terminal and bench. Lean reads selected elements in Revit,
+  labels selection and sketch values on cards and can inspect the active view
+  once with `look`. An optional vision looker shares the planner's call budget.
+  Visual events and request traces omit image bytes.
+- Approving with no ready card is reported as `not_ready`. Model-card approval
+  requires a person label before execution.
 - Transport-free thread and approval service shared by the terminal, MCP and
   bench. `revit-harness app-server` exposes protocol v1 over UTF-8 JSON-RPC
   stdio with streaming events, interruption and owner-controlled approvals.

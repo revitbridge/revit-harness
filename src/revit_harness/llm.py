@@ -85,6 +85,7 @@ class ModelTarget:
     reasoning_effort: str | None = None
     timeout_s: int | None = None
     title: str | None = None
+    vision: bool = False
 
     @property
     def base_url(self) -> str:

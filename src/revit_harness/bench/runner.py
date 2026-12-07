@@ -24,7 +24,7 @@ ERROR_TEXT = 500                 # characters of a failed request's reason kept 
 def validate_event(event: dict) -> None:
     kind = event["type"]
     if kind in ("stage", "usage", "tool"):
-        if event.get("role") != "planner":
+        if event.get("role") not in ("planner", "looker"):
             raise ValueError(f"Invalid role in {kind} event")
     if kind == "usage":
         for field in ("input", "output", "cache_read", "cache_write", "ms"):
@@ -94,7 +94,7 @@ class TaskTurn:
                     row = {"type": "text", "text": data}
                 elif name == "done":
                     row = {"type": "done"}
-                elif name in ("stage", "usage", "tool", "spec", "execution", "error"):
+                elif name in ("stage", "usage", "tool", "spec", "execution", "error", "context", "look"):
                     row = {**data, "type": name}
                 else:
                     continue
@@ -115,7 +115,7 @@ class TaskTurn:
     async def run(self, task):
         service, sid = self.service, self.thread_id
         replies = iter(task.get("answers", []))
-        stream = service.turn_start(sid, task["message"])
+        stream = service.turn_start(sid, task["message"], context=task.get("context", []))
         for _ in range(task.get("expect", {}).get("max_turns", 3)):
             self.turns += 1
             cards = await self.drive(stream)

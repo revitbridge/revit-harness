@@ -14,6 +14,7 @@ from revit_bridge.spec.models import TaskSpec
 from revit_bridge.spec.rules import validate_spec
 
 from revit_harness import lean, lean_spec, ports, profiles
+from revit_harness.context import parse_context
 from revit_harness.errors import ApiError, turn_in_progress
 from revit_harness.events import Event
 from revit_harness.llm import LLMError
@@ -45,10 +46,10 @@ async def _issue_spec(session, given, confirmed_by, on_write_start):
     return spec.execution_projection(), conf.token
 
 
-async def _drive(profile, options, session, message, *, answers=None, language=None, run_label=None):
+async def _drive(profile, options, session, message, attachments, *, answers=None, language=None, run_label=None):
     scope = current().revit.scope
     pending = session.pending_form
-    if (answers is None and session.model_card and session.ready_card
+    if (not attachments.items and answers is None and session.model_card and session.ready_card
             and session.ready_card[0] == scope and lean.affirmation(message)):
         yield Event("token", session.entry.pending_hint_for(session.chinese))
         yield Event("done", None)
@@ -83,7 +84,7 @@ async def _drive(profile, options, session, message, *, answers=None, language=N
         session.request_answers.clear()
     session.pending_form = None
     run = lean.Turn(session, profile, options, run_label)
-    async with aclosing(lean.frames(run, target, message)) as frames:
+    async with aclosing(lean.frames(run, target, message, attachments)) as frames:
         async for frame in frames:
             if frame.name == "spec":
                 ready = not frame.data["errors"] and frame.data["reconcile"].get("ready")
@@ -184,7 +185,7 @@ class Harness:
             session.direct_run_limit = previous_limit
             session.bridge_turn.release()
 
-    async def message(self, session: Session, text: str, *, answers: DesignerAnswers | dict | None = None,
+    async def message(self, session: Session, text: str, *, answers: DesignerAnswers | dict | None = None, context=...,
                       language: str | None = None, run_label: str | None = None,
                       profile: HarnessProfile | str | None = None,
                       unattended: bool | None = None) -> AsyncIterator[Event]:
@@ -193,7 +194,11 @@ class Harness:
         if not text.strip():
             raise ApiError(422, "invalid_args", "message is empty")
         with self._turn(session):
-            stream = _drive(self._profile(profile), self._options(unattended), session, text, answers=answers,
+            try:
+                attachments = parse_context([] if context is ... else context)
+            except ValueError as exc:
+                raise ApiError(422, "invalid_args", str(exc)) from None
+            stream = _drive(self._profile(profile), self._options(unattended), session, text, attachments, answers=answers,
                             language=language or self.language, run_label=run_label)
             async with aclosing(stream):
                 async for event in stream:

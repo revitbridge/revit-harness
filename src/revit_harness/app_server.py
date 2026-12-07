@@ -11,6 +11,7 @@ from pydantic import AliasChoices, BaseModel, ConfigDict, Field, ValidationError
 from revit_harness import __version__, cli
 from revit_harness.config_file import ConfigError
 from revit_harness.console import Output
+from revit_harness.context import RawContext
 from revit_harness.driver import raise_for_status
 from revit_harness.errors import ApiError
 from revit_harness.service import Approvals, Service
@@ -42,6 +43,7 @@ class Thread(Params):
 
 class StartTurn(Thread):
     text: str
+    context: RawContext = Field(default_factory=list)
     answers: dict | None = None
 
 

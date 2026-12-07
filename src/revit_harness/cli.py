@@ -64,7 +64,12 @@ def routing(models, allow_http, model=None):
     if target is None:
         raise ConfigError("The profile's model entry is not configured.")
     entry = models.entries[target.entry].label if models else target.entry
-    return {"planner": {"entry": entry, "model": target.model, "key": "set" if target.api_key else "missing"}}
+    rows = {"planner": {"entry": entry, "model": target.model, "key": "set" if target.api_key else "missing"}}
+    if models and "looker" in models.roles:
+        looker = resolve("looker", models, allow_http=allow_http)
+        rows["looker"] = {"entry": models.entry("looker").label, "model": looker.model,
+                          "key": "set" if looker.api_key else "missing"}
+    return rows
 
 
 def _driving_options(commands):
@@ -100,6 +105,10 @@ def _driving_options(commands):
     mcp.add_argument("--auto-budget", type=int, metavar="N",
                      help="unattended executions per server process (auto mode only, default: AUTO_RUN_MAX_STEPS)")
     mcp.set_defaults(json=False, debug=False)
+    for cmd in (run, chat):
+        cmd.add_argument("--image", action="append", type=Path, default=[], metavar="FILE")
+        cmd.add_argument("--elements", metavar="1,2,3")
+        cmd.add_argument("--context-json", metavar="FILE|-")
     for cmd in (run, chat, call):
         cmd.add_argument("--json", action="store_true", help="write UTF-8 JSON lines")
         cmd.add_argument("--debug", action="store_true", help="include a redacted traceback on exceptions")

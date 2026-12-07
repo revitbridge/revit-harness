@@ -35,7 +35,7 @@ def execution_ok(receipt):
 class Approvals:
     """Owner configuration. A prompt returns None on acceptance or a refusal code."""
     mode: Literal["none", "person", "unattended"] = "none"
-    confirmed_by: str = "designer"
+    confirmed_by: str | None = "designer"
     call_confirmed_by: str | None = None
     person_present: bool = True
     prompt: Callable[..., Awaitable[str | None]] | None = None
@@ -45,12 +45,17 @@ class Approvals:
     def __post_init__(self):
         if self.mode not in ("none", "person", "unattended"):
             raise ValueError("Unknown approval mode.")
+        if self.mode != "person" and self.confirmed_by is not None:
+            if self.mode == "unattended" and self.call_confirmed_by is None:
+                object.__setattr__(self, "call_confirmed_by", self.confirmed_by)
+            object.__setattr__(self, "confirmed_by", None)
 
     @classmethod
     def cli(cls, mode, terminal):
         if mode in ("yes", "auto"):
-            return cls("unattended", budget=None)
-        return cls("none" if mode == "never" else "person", "designer:cli", "designer:cli-call", terminal)
+            return cls("unattended", None, budget=None)
+        person = "designer:cli" if terminal and mode != "never" else None
+        return cls("none" if mode == "never" else "person", person, "designer:cli-call", terminal)
 
     @classmethod
     def mcp(cls, mode, prompt, available, budget):
@@ -58,17 +63,17 @@ class Approvals:
         suffix = "-" + mode if mode in ("auto", "client") else ""
         if mode == "auto" and budget is None:
             budget = "policy"
-        return cls(policy, "designer:mcp", "designer:mcp-call" + suffix,
+        return cls(policy, "designer:mcp" if mode == "ask" else None, "designer:mcp-call" + suffix,
                    mode == "ask", prompt if mode == "ask" else None, available if mode == "ask" else None, budget)
 
     @classmethod
     def bench(cls, unattended):
-        return cls("unattended" if unattended else "none", person_present=False, budget=None)
+        return cls("unattended" if unattended else "none", None, budget=None)
 
     @classmethod
     def app(cls, mode, name):
         label = re.sub(r"[^a-z0-9_-]", "-", name.lower())[:32] or "client"
-        return cls(mode, "designer:app:" + label)
+        return cls(mode, "designer:app:" + label if mode == "person" else None)
 
 
 @dataclass
@@ -331,17 +336,17 @@ class Service:
             result["refusal"] = "lean_needs_person"
         return result
 
-    async def _message(self, thread, session, emit, text, answers):
+    async def _message(self, thread, session, emit, text, answers, context=...):
         if not isinstance(text, str) or not text.strip():
             raise ApiError(422, "invalid_message", "Supply a designer message.")
-        stream = thread.harness.message(session, text, answers=answers,
+        stream = thread.harness.message(session, text, answers=answers, context=context,
                                          profile=thread.profile, unattended=self.unattended,
                                          language=message_language(text, session.language if answers is not None else thread.language),
                                          run_label=self.run_label)
         return await self._drive(thread, session, emit, stream)
 
-    async def turn_start(self, thread_id, text, answers=None):
-        async with aclosing(self._stream(thread_id, self._message, text, answers)) as frames:
+    async def turn_start(self, thread_id, text, answers=None, context=...):
+        async with aclosing(self._stream(thread_id, self._message, text, answers, context)) as frames:
             async for frame in frames:
                 yield frame
 
@@ -402,20 +407,22 @@ class Service:
 
     async def _approve(self, thread, session, emit):
         h, p = thread.harness, thread.proposal
-        if not p or h.pending(session) != p.card["spec"]:
+        if not p:
             raise ApiError(422, "not_ready", "There is no ready card.")
         reason = self._reason(thread, session)
         if not reason and self.approvals.prompt:
             spec = TaskSpec.model_validate(p.card["spec"])
             reason = await self.approvals.prompt(spec, h.ports.revit.pack_for(spec), p.structured)
+        who = self.approvals.confirmed_by
+        if p.structured:
+            who = self.approvals.call_confirmed_by or who or "designer"
+        elif not reason and (not who or not who.strip()):
+            raise RuntimeError("Model card approval requires a person label.")
         if not reason and self.budget is not None and not self.budget.reserve():
             reason = "auto_budget"
         if reason:
             return self._refused(thread, session, reason)
 
-        who = self.approvals.confirmed_by
-        if p.structured:
-            who = self.approvals.call_confirmed_by or who
         if self.on_decision:
             self.on_decision("confirm", who)
         stream = h.confirm(session, confirmed_by=who, language=p.language, unattended=self.unattended,

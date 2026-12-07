@@ -6,6 +6,8 @@ from pathlib import Path
 
 import yaml
 
+from revit_harness.context import file_image, parse_context
+
 LABEL = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 REQUIRE = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
 # Names Windows reserves for devices, with or without an extension: a label is a file name.
@@ -17,8 +19,16 @@ def normalize_text(text: str) -> str:
     return " ".join(text.casefold().split())
 
 
-def load_tasks(source: Path | bytes) -> list[dict]:
-    tasks = yaml.safe_load(source.read_bytes() if isinstance(source, Path) else source)
+def load_tasks(source: Path | bytes, *, directory: Path | None = None) -> list[dict]:
+    if isinstance(source, Path):
+        directory = source.parent
+    try:
+        tasks = yaml.safe_load(source.read_bytes() if isinstance(source, Path) else source)
+    except yaml.MarkedYAMLError as exc:
+        # A YAML diagnostic can quote the source line, including image data.
+        mark = exc.problem_mark
+        where = f" on line {mark.line + 1}" if mark else ""
+        raise ValueError("Invalid task YAML" + where) from None
     if not isinstance(tasks, list) or not tasks:
         raise ValueError("Tasks must be a nonempty YAML list")
     ids = set()
@@ -29,13 +39,25 @@ def load_tasks(source: Path | bytes) -> list[dict]:
         if not isinstance(task_id, str) or not task_id or task_id in ids:
             raise ValueError("Task IDs must be nonempty unique strings")
         ids.add(task_id)
-        fields = {"id", "kind", "message", "answers", "expect_text", "expect", "requires", "execution", "placeholder_ids"}
+        fields = {"id", "kind", "message", "context", "answers", "expect_text", "expect", "requires", "execution",
+                  "placeholder_ids"}
         if task.keys() - fields:
             raise ValueError(f"{task_id}: unknown task field")
         if task.get("kind") not in ("chat", "query", "tool", "none", "ask"):
             raise ValueError(f"{task_id}: invalid kind")
         if not isinstance(task.get("message"), str) or not task["message"].strip():
             raise ValueError(f"{task_id}: message must be nonempty text")
+        if "context" in task:
+            context = task["context"]
+            if isinstance(context, list):
+                for i, item in enumerate(context):
+                    if isinstance(item, dict) and item.get("type") == "image" and "path" in item:
+                        if (set(item) - {"type", "path", "note", "media_type"} or not isinstance(item["path"], str)
+                                or directory is None or Path(item["path"]).anchor):
+                            raise ValueError(f"{task_id}: expected an image path relative to the task file")
+                        image = file_image(directory / item["path"])
+                        context[i] = image | {k: v for k, v in item.items() if k != "path"}
+            parse_context(context)
         answers = task.get("answers", [])
         if not isinstance(answers, list) or any(not isinstance(answer, str) or not answer.strip() for answer in answers):
             raise ValueError(f"{task_id}: answers must be a list of nonempty strings")

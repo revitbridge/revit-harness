@@ -82,7 +82,7 @@ def skip_requirements(values):
 
 def selected_tasks(args):
     raw = args.tasks.read_bytes()
-    tasks = load_tasks(raw)
+    tasks = load_tasks(raw, directory=args.tasks.parent)
     if args.only:
         if set(args.only) - {t["id"] for t in tasks}:
             raise ValueError("--only contains an unknown task ID")
@@ -186,7 +186,7 @@ async def command_run(args, output):
     result = {"version": 3, "package_version": __version__, "label": args.label, "profiles": profiles,
               "tasks_file": str(args.tasks), "tasks_sha256": hashlib.sha256(raw.replace(b"\r\n", b"\n")).hexdigest(),
               "repeat": args.repeat, "entry": args.entry,
-              "mode": "synthetic", "skip_requires": list(skip),
+              "skip_requires": list(skip),
               "include_placeholder_ids": args.include_placeholder_ids, "incomplete": True, "runs": []}
 
     exit_code = 0
