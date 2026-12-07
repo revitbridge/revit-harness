@@ -67,7 +67,7 @@ def index(packs, entry, request):
         "Readers return data immediately. A write proposes one card and ends the turn.",
         "Use exact Revit choices. Query facts together. Ask for missing intent. A person must confirm every write.",
         "In forms, copy option values and labels from Revit reads. Use the parameter name as the question id.",
-        "You cannot confirm or run a write yourself.",
+        "Do not submit the same proposal twice. You have no tool to confirm or execute a card.",
         "Never say a write was done before the host reports it.",
         "If the designer says yes in chat, do not propose the card again. Only the entry's confirmation step can run it.",
         "If a request needs multiple writes, call run with tool multi_step_plan. For mentions, sketches, saved workflows, reviewer, looker or analyst, use the feature name as tool.",

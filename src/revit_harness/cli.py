@@ -90,6 +90,13 @@ def _driving_options(commands):
     call.add_argument("--host", help="override the Revit add-in host")
     call.add_argument("--port", type=int, help="override the Revit add-in port")
     call.set_defaults(label=None, lang=None)
+    app = commands.add_parser("app-server", help="serve JSON-RPC over UTF-8 stdio")
+    app.add_argument("--models", type=Path, metavar="FILE")
+    app.add_argument("--harness", type=Path, metavar="FILE")
+    app.add_argument("--profile", metavar="NAME")
+    app.add_argument("--approvals", choices=("none", "person"), default="none")
+    app.add_argument("--client-name", metavar="NAME")
+    app.set_defaults(json=False, debug=False)
     mcp = commands.add_parser("mcp", help="serve the harness as MCP tools over stdio")
     mcp.add_argument("--confirm", choices=("ask", "auto", "client", "never"), default="ask",
                      help="ask the designer (default), apply unattended checks, trust a client prompt, or refuse")
@@ -174,7 +181,7 @@ def build(options: BuildOptions, *, output=None, redactor=None):
         rows = routing(models, allow_http, profile.model_roles)
     if output is not None:
         output.state("config", profile=profile.name, roles=rows)
-    if rows and rows["planner"]["key"] == "missing" and command != "mcp":
+    if rows and rows["planner"]["key"] == "missing" and command not in ("mcp", "app-server"):
         raise ConfigError("Offline chat is not available in this version. Set the planner's API key in the environment.")
     settings = RevitSettings.from_env()
     port = settings.port if options.port is None else options.port
@@ -185,7 +192,7 @@ def build(options: BuildOptions, *, output=None, redactor=None):
         output.diagnostic("Request traces contain the conversation, including model requests and replies.")
     trace = CallTrace(options.trace, options.trace_requests, redactor)
     model_port = ObservedModels(models, allow_http=allow_http, trace=trace)
-    ports = Ports(revit, model_port, trace, allow_direct_ui=command not in ("mcp", "bench"))
+    ports = Ports(revit, model_port, trace, allow_direct_ui=command not in ("mcp", "bench", "app-server"))
     entries = {"terminal": Entry.terminal, "mcp": Entry.mcp, "web": Entry.web, "neutral": Entry.neutral}
     unattended = getattr(options, "unattended", False)
     turn = TurnOptions(entry=entries[getattr(options, "entry", "neutral")](), unattended=unattended,
@@ -205,13 +212,12 @@ async def _drive(args, reader):
     try:
         h, _, _ = build(BuildOptions.from_cli(args), output=out)
         with out.logs():
-            async with h.bound():
-                console = Console(h, args, out, reader)
-                if args.command == "call":
-                    code = await console.call()
-                else:
-                    await h.ports.revit.client()
-                    code = await (console.run() if args.command == "run" else console.chat())
+            console = Console(h, args, out, reader)
+            if args.command == "call":
+                code = await console.call()
+            else:
+                await h.ports.revit.client()
+                code = await (console.run() if args.command == "run" else console.chat())
     except KeyboardInterrupt:
         code = 130
     except Exception as exc:
@@ -235,7 +241,7 @@ def main(argv: list[str] | None = None, *, reader=None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     from revit_harness.bench.commands import add_bench, command_bench
 
-    driving = bool(argv and argv[0] in ("run", "chat", "call", "mcp", "bench"))
+    driving = bool(argv and argv[0] in ("run", "chat", "call", "mcp", "bench", "app-server"))
     parser_type = _DriverParser if driving else argparse.ArgumentParser
     parser = parser_type(prog="revit-harness", description=__doc__)
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -260,7 +266,7 @@ def main(argv: list[str] | None = None, *, reader=None) -> int:
                 raise _UsageError("--auto-budget must be a nonnegative integer.")
     except _UsageError as exc:
         print(exc, file=sys.stderr)
-        if "--json" in argv and argv[0] != "mcp":
+        if "--json" in argv and argv[0] not in ("mcp", "app-server"):
             if argv[0] == "bench":
                 print(json.dumps({"event": "final", "error": str(exc), "exit_code": 2}), flush=True)
             else:
@@ -269,6 +275,11 @@ def main(argv: list[str] | None = None, *, reader=None) -> int:
         return 2
     if args.command == "bench":
         return command_bench(args)
+    if args.command == "app-server":
+        from revit_harness.app_server import serve
+        if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
+        return asyncio.run(serve(args, reader if reader is not None else sys.stdin.buffer))
     if args.command == "mcp":
         try:
             from revit_harness.mcp_server import serve

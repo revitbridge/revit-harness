@@ -8,19 +8,16 @@ import signal
 import sys
 import threading
 import traceback
-from contextlib import contextmanager
+from contextlib import aclosing, contextmanager
 from pathlib import Path
 
 from revit_bridge.capabilities.scalars import BOOLEAN_TYPES, NUMERIC_TYPES
 
-from revit_harness import auto
 from revit_harness.config_file import ConfigError
-from revit_harness.driver import DesignerInput, drive_turn, form_reply
+from revit_harness.driver import raise_for_status
 from revit_harness.errors import ApiError
 from revit_harness.events import Event, to_json
-from revit_harness.lean import execution_ok
-from revit_harness.lean_spec import load_pack
-from revit_harness.llm import clean_surrogates
+from revit_harness.service import Approvals, Service
 
 
 def _counts(data):
@@ -64,20 +61,13 @@ class Output:
         self.in_text = True
 
     def flush_tokens(self, *, final):
-        if not self.held_tokens:
-            return
-        text = "".join(self.held_tokens)
-        safe = self.redactor.clean_text(text, final=final)
-        if safe is None:
-            return
+        deltas = self.redactor.flush_tokens(self.held_tokens, final=final)
         if self.json:
-            deltas = self.held_tokens if clean_surrogates(text) == safe else [safe]
             for delta in deltas:
                 print(to_json(Event("token", delta)), flush=True)
-        else:
-            sys.stdout.write(safe)
+        elif deltas:
+            sys.stdout.write("".join(deltas))
             sys.stdout.flush()
-        self.held_tokens.clear()
 
     def end_text(self):
         if self.in_text:
@@ -191,19 +181,22 @@ def _sigint(handler):
 
 
 class Console:
-    def __init__(self, harness, args, output, reader, policy=None):
-        self.h = harness
-        self.s = harness.session()
+    def __init__(self, harness, args, output, reader):
         self.args = args
         self.out = output
         self.reader = reader
-        if policy is None and getattr(args, "confirm", None) in ("yes", "auto"):
-            policy = harness.options.auto_policy or auto.Policy.from_env(store=harness.ports.revit.store)
-        self.policy = policy
-        self.profile = harness.profile
+        approvals = Approvals.cli(getattr(args, "confirm", None), reader.isatty())
+        self.service = Service(harness, approvals, run_label=args.label, stop_after_plan_report=True,
+                               on_decision=self.show_decision)
+        self.usage = harness.ports.call_log.totals
+        self.unattended = approvals.mode == "unattended"
+        self.thread_id = None
+        self.status = {}
         self.card_event = None
-        self.designer = DesignerInput()
         self.outcome = "answered"
+
+    def show_decision(self, decision, who):
+        self.out.state("confirmation", decision=decision, confirmed_by=who)
 
     def read_line(self, prompt=""):
         with _sigint(signal.default_int_handler):
@@ -214,10 +207,10 @@ class Console:
                 raise EOFError
             return line.rstrip("\r\n")
 
-    async def turn(self, stream, *, message_turn=False, stop_after_plan_report=False):
+    async def turn(self, stream, *, message_turn=False):
         code = 0
-        refusal = None
         proposed = False
+        call_card_shown = False
         loop = asyncio.get_running_loop()
         task = asyncio.current_task()
         interrupted = False
@@ -225,10 +218,13 @@ class Console:
         def cancel(signum, frame):
             nonlocal interrupted
             interrupted = True
-            loop.call_soon_threadsafe(task.cancel)
+            def interrupt():
+                if not self.thread_id or not self.service.cancel_turn(self.thread_id):
+                    task.cancel()
+            loop.call_soon_threadsafe(interrupt)
 
-        async def display(event):
-            nonlocal code, proposed
+        def display(event):
+            nonlocal code, proposed, call_card_shown
             data = event.data
             if event.name == "spec":
                 self.card_event = data
@@ -238,9 +234,7 @@ class Console:
             if event.name == "error":
                 code = code or (5 if data.get("error") == "revit_unreachable" else 4)
             if event.name == "execution":
-                if self.args.command == "call" and not execution_ok(data):
-                    code = 4
-                elif data.get("error") == "revit_unreachable":
+                if data.get("error") == "revit_unreachable":
                     code = 5
             if event.name == "tool" and data["status"] == "error":
                 try:
@@ -250,12 +244,21 @@ class Console:
                 if isinstance(result, dict) and result.get("error") == "revit_unreachable":
                     code = 5
             self.out.event(event)
+            if event.name == "done" and self.args.command == "call" and proposed and not call_card_shown:
+                self.out.state("card", **self.card_event)
+                call_card_shown = True
 
         try:
             with _sigint(cancel):
-                refusal = await drive_turn(self.h, self.s, stream, display,
-                                          policy=self.policy if message_turn else None,
-                                          user_message=self.designer.original, stop_after_plan_report=stop_after_plan_report)
+                async with aclosing(stream):
+                    async for frame in stream:
+                        self.thread_id = frame["thread_id"]
+                        if frame["event"] == "turn_completed":
+                            self.status = frame["data"]
+                            if self.status.get("code") == "turn_interrupted":
+                                raise KeyboardInterrupt
+                        else:
+                            display(Event(frame["event"], frame["data"]))
         except (KeyboardInterrupt, asyncio.CancelledError) as exc:
             if isinstance(exc, asyncio.CancelledError):
                 if not interrupted:
@@ -267,61 +270,51 @@ class Console:
             return 130
         finally:
             self.out.end_text()
-        form = self.h.pending_form(self.s)
-        pending = self.h.pending(self.s)
+        raise_for_status(self.status)
+        if self.status.get("code") == "execution_failed":
+            code = 4
+        form = self.status.get("form")
+        pending = self.service.has_pending_card(self.thread_id)
         if code == 5:
             self.out.diagnostic("Revit add-in became unreachable during the turn.")
         if form:
             self.out.state("form", form=form)
-        if pending:
+        if pending and self.card_event and not call_card_shown and (message_turn or proposed):
             self.out.state("card", **self.card_event)
         if code:
             self.outcome = "error"
-        elif refusal and self.card_event is not None:
-            self.refuse_confirmation(refusal, "Unattended confirmation refused")
+        elif refusal := self.status.get("refusal"):
+            self.refuse_confirmation(refusal, "Unattended confirmation refused" if self.unattended else "Confirmation refused")
             return 6
-        elif proposed and pending and message_turn and self.args.command == "chat" and self.policy:
-            return await self.confirm(True, unattended=True)
+        elif proposed and pending and message_turn and self.args.command == "chat" and self.unattended:
+            return await self.confirm(True)
         elif form or pending:
             self.outcome = "form" if form else "card"
         else:
             self.outcome = "not_ready" if message_turn and proposed else "answered"
         return code
 
-    async def message(self, text, answers=None):
-        language = self.s.language if answers is not None else self.args.lang
-        stream = self.designer.message(self.h, self.s, text, answers=answers, language=language,
-                                       profile=self.profile, run_label=self.args.label)
-        return await self.turn(stream, message_turn=True)
+    async def message(self, text):
+        return await self.turn(self.service.turn_start(self.thread_id, text), message_turn=True)
 
     async def answer(self, replies):
-        form = self.h.pending_form(self.s)
-        text, answers = form_reply(form, replies, self.s.language)
-        return await self.message(text, answers)
+        return await self.turn(self.service.turn_answer(self.thread_id, replies), message_turn=True)
 
     def refuse_confirmation(self, reason, message):
         self.out.state("confirmation", decision="refused", confirmed_by=None, reason=reason)
         self.out.diagnostic(f"{message} ({reason}).")
         self.outcome = "refused"
 
-    async def confirm(self, yes, *, unattended=False):
-        plan = self.s.plan
-        resume_report = yes and plan and plan.confirmed and plan.receipt is not None
-        if not (self.h.pending(self.s) or resume_report):
-            raise ApiError(422, "invalid_spec", "There is no ready card.")
-        who = "designer:cli-yes" if unattended else "designer:cli"
-        self.out.state("confirmation", decision="confirm" if yes else "decline", confirmed_by=who if yes else None)
-        if not yes:
-            await self.h.decline(self.s)
+    async def confirm(self, yes):
+        decision = "approve" if yes else "decline"
+        code = await self.turn(self.service.approval_respond(self.thread_id, decision))
+        if not yes and not code:
             self.card_event = None
             self.outcome = "declined"
-            return 0
-        options = dict(confirmed_by=who, run_label=self.args.label, profile=self.profile)
-        stream = auto.confirm(self.h, self.s, **options) if unattended else self.h.confirm(self.s, **options)
-        return await self.turn(stream, stop_after_plan_report=bool(unattended and self.s.plan and self.s.plan.current))
+        return code
 
     async def answer_forms(self, code):
-        while not code and (form := self.h.pending_form(self.s)):
+        while not code and (form := self.status.get("form")):
             if not self.reader.isatty() or form.get("selection"):
                 return 3
             try:
@@ -331,7 +324,7 @@ class Console:
             code = await self.answer(replies)
         return code
 
-    def call_params(self):
+    async def call_params(self):
         args = self.args
         params = {}
         if args.params_json is not None:
@@ -341,7 +334,7 @@ class Console:
             if not isinstance(params, dict):
                 raise ValueError("--params-json requires a JSON object")
         if args.param:
-            kinds = {p["name"]: p["type"] for p in load_pack(args.tool).parameters}
+            kinds = await self.service.parameter_types(args.tool)
             for arg in args.param:
                 name, sep, raw = arg.partition("=")
                 if not sep or not name or name in params:
@@ -359,12 +352,7 @@ class Console:
     async def call(self):
         args = self.args
         try:
-            code = await self.turn(self.h.prepare_call(self.s, args.tool, self.call_params(), args.task))
-            if code or not self.card_event or args.dry_run:
-                return code
-            who = "designer:cli-call"
-            self.out.state("confirmation", decision="confirm", confirmed_by=who)
-            return await self.turn(self.h.confirm(self.s, confirmed_by=who, profile="lean"))
+            return await self.turn(self.service.call(args.tool, await self.call_params(), args.task, args.dry_run))
         except (ApiError, OSError, ValueError) as exc:
             error = exc.payload["error"] if isinstance(exc, ApiError) else "invalid_args"
             self.outcome = "refused" if error == "selection_target" else "error"
@@ -373,22 +361,23 @@ class Console:
             return codes.get(error, 4 if self.card_event else 2)
 
     async def run(self):
+        self.thread_id = (await self.service.thread_start())["thread_id"]
         text = "".join(iter(self.reader.readline, "")) if self.args.message == "-" else self.args.message
         code = await self.answer_forms(await self.message(text))
         if code or not self.card_event:
             return code
         if self.args.confirm == "yes":
-            plan = self.s.plan if self.s.plan and self.s.plan.current else None
-            code = await self.confirm(True, unattended=True)
-            if plan and len(plan.steps) > 1 and not code:
+            plan = self.status.get("plan")
+            code = await self.confirm(True)
+            if plan and len(plan["steps"]) > 1 and not code:
                 note = "Only the first card was confirmed. Use chat for a multi-step session."
-                self.out.state("plan", plan=plan.event(), note=note)
+                self.out.state("plan", plan=self.status.get("plan", plan), note=note)
                 if not self.args.json:
                     self.out.line(note)
                 self.outcome = "plan"
                 return 0
             return await self.answer_forms(code)
-        pending = self.h.pending(self.s)
+        pending = self.service.has_pending_card(self.thread_id)
         if pending and self.args.confirm == "ask" and self.reader.isatty():
             try:
                 yes = self.read_line("Run this? [y/N] ").strip().casefold() in ("yes", "y")
@@ -420,17 +409,18 @@ class Console:
             return "profile", cmd[8:].strip()
         if cmd in ("/yes", "/no"):
             return "confirm", cmd != "/no"
-        form = self.h.pending_form(self.s)
+        form = self.status.get("form")
         if form and form.get("questions"):
             replies.append(line)
             if len(replies) < len(form["questions"]):
                 return "next", None
             return "answers", list(replies)
-        if cmd == "y" and self.h.pending(self.s):
+        if cmd == "y" and self.service.has_pending_card(self.thread_id):
             return "confirm", True
         return "message", line
 
     async def chat(self):
+        self.thread_id = (await self.service.thread_start())["thread_id"]
         replies = []
         while True:
             self.out.state("ready")
@@ -451,10 +441,9 @@ class Console:
                     replies.clear()
                     code = await self.message(value)
                 elif cmd == "confirm":
-                    if value and self.s.lean_card_profile and not self.reader.isatty():
-                        self.refuse_confirmation("lean_needs_person", "Confirm this lean card from a terminal")
-                        continue
                     code = await self.confirm(value)
+                    if code == 6 and not self.unattended:
+                        continue
                 else:
                     self.show(cmd, value)
                     continue
@@ -468,25 +457,22 @@ class Console:
 
     def show(self, cmd, value):
         if cmd == "profile":
-            try:
-                self.profile = self.h.registry.profile(value)
-            except KeyError:
-                raise ConfigError("Unknown harness profile.") from None
-            self.out.state("profile", profile=self.profile.name)
+            self.service.configure_thread(self.thread_id, value, self.args.lang)
+            self.out.state("profile", profile=value)
             if not self.args.json:
-                self.out.line("Profile: " + self.profile.name)
+                self.out.line("Profile: " + value)
         elif cmd == "card":
-            if self.h.pending(self.s):
+            if self.service.has_pending_card(self.thread_id):
                 self.out.event(Event("spec", self.card_event))
             else:
                 self.out.line("No ready card.")
         elif cmd == "plan":
-            if self.s.plan:
-                self.out.event(Event("plan", self.s.plan.event()))
+            if plan := self.status.get("plan"):
+                self.out.event(Event("plan", plan))
             else:
                 self.out.line("No plan.")
         elif cmd == "usage":
-            totals = self.h.ports.call_log.totals()
+            totals = self.usage()
             for row in totals:
                 self.out.line(f"{row['role']}  {row['model']}  {_counts(row)}")
             if not totals:

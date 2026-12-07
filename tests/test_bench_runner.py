@@ -485,3 +485,27 @@ def test_direct_keyboard_interrupt_preserves_earlier_tasks(bench, model, flags, 
     assert data["incomplete"]
     first, interrupted = data["runs"][0]["runs"][0]["tasks"]
     assert first["correct"] and interrupted["error"] == error and not Ledger().recent()
+
+
+@pytest.mark.parametrize("first,last,expected", [
+    ("Checking.", "LEVEL   one and Level\nTwo.", True),
+    ("Level one", "Level two", False),
+])
+def test_expect_text_uses_only_final_reply(bench, model, first, last, expected):
+    task = {"id": "levels", "kind": "query", "message": "Which levels?", "answers": ["Continue."],
+            "expect_text": ["level one", "Level Two"]}
+    model.script("planner", text_turn(first), text_turn(last))
+    data, _, _ = bench([task])
+    row, = data["runs"][0]["runs"][0]["tasks"]
+    assert row["correct"] is expected and row["tool_calls"] == 0
+
+
+def test_expect_text_rejects_even_unready_write_card(bench, model):
+    spec = draft()
+    spec["parameters"][0].update(value="missing-level")
+    model.script("planner", proposal(spec), text_turn("Level one"))
+    task = {"id": "levels", "kind": "query", "message": "Which levels?", "expect_text": ["Level one"]}
+    data, _, _ = bench([task], "--keep-events")
+    row, = data["runs"][0]["runs"][0]["tasks"]
+    assert row["text"] == "Level one" and any(e["type"] == "spec" for e in row["events"])
+    assert row["correct"] is False

@@ -21,9 +21,11 @@ uv run revit-harness check --models models.example.yml --harness harness.example
   unattended proposal against the web host's evidence rules before confirming.
   `trace.py` records per-call usage and opt-in request bodies. Request tracing
   observes the final transport payload without access to HTTP headers.
-- `mcp_server.py` exposes the stdio tools. Each request binds ports in
-  its own task. `driver.py` shares form composition, proposal handling and
-  interrupted-turn cleanup with the console.
+- `service.py` owns threads, streaming, form replies, proposal evidence and
+  confirmation policy. Its producer binds the ports and releases them on
+  completion, cancellation or stream closure. `driver.py` composes replies
+  and summarizes engine events. The console, MCP host and bench drive this
+  service. `app_server.py` maps its operations to JSON-RPC over stdio.
 - `bench/commands.py` runs task sets using `cli.BuildOptions` and one engine.
   `bench/runner.py` feeds designer answers and fixture receipts into fresh
   sessions and cross-checks labeled call traces. `bench/metrics.py` scores
@@ -56,10 +58,18 @@ uv run revit-harness check --models models.example.yml --harness harness.example
 - Keep FastAPI and Starlette out of core modules. Keep the CLI usable without a web host.
 - Keep MCP SDK imports inside `mcp_server.py`. Only the designer approves a
   write. Request and answer may read Revit and prepare a card. A lean model card
-  requires a human prompt. Structured calls follow the owner's startup mode and share the process-wide auto budget.
+  requires a human prompt. Structured calls honour the unattended exclusions before contacting Revit
+  and share the MCP server's process-wide unattended execution budget.
   Keep the card pending if a prompt fails. For other model profiles, auto
   must use `auto.decide` on the proposing turn. Client mode requires the
   owner's per-call permission prompt. Never accept a caller-provided confirmer.
+- App-server approval mode comes only from the owner's command line and defaults
+  to `none`. There is no unattended mode. In `person` mode the server trusts the
+  client program to approve a card only after a person acts on it. A write sent
+  with `call` executes immediately in this mode unless `dryRun` is set, and the
+  unattended exclusions do not apply. The namespaced exception to the confirmer
+  rule is the ledger identity `designer:app:<name>`. The server takes the name
+  from `--client-name` if supplied, otherwise from the client's `initialize`.
 - Use httpx for OpenAI-compatible HTTP. Do not use a vendor LLM SDK.
 - Access Revit only through the published `revit_bridge` package.
 - Read API keys only from the environment. Never put a key in a file, log, event or trace.

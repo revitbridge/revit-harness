@@ -6,7 +6,7 @@ import os
 import socket
 import subprocess
 import sys
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -348,6 +348,25 @@ async def test_auto_plan_step_limit(server, model, revit, count_walls, monkeypat
             assert preview["allowed"] and second["execution"]["success"]
             assert [s["status"] for s in second["plan"]["steps"]] == ["done", "done"]
         assert host.h.find_session(sid).auto_count == len(writes(revit)) == len(Ledger().recent()) == (limit or 2)
+
+
+@pytest.mark.parametrize("budget", [1, 2], ids=["exhausted", "available"])
+async def test_resuming_plan_report_preserves_budget(server, model, revit, count_walls, budget):
+    host = server("auto", auto_budget=budget)
+    model.script("planner", tool_turn(("set_plan", {"steps": cases.STEPS})), proposal(step_id="wall"),
+                 text_turn("Which window type?"))
+    model.script("supervisor", json_turn(cases.DONE))
+    async with connect(host) as client:
+        sid = (await call(client, "request", message=BRIEF))["session_id"]
+        async with aclosing(host.service.approval_respond(sid, "approve", "wall")) as stream:
+            async for frame in stream:
+                if frame["event"] == "execution":
+                    break
+        assert frame["event"] == "execution" and frame["data"]["success"]
+        result = await call(client, "confirm", session_id=sid, step_id="wall")
+        assert result["execution"] == frame["data"] and result["plan"]["steps"][0]["status"] == "done"
+        assert (await call(client, "status"))["auto"] == {"budget": budget, "used": 1}
+        assert host.h.find_session(sid).auto_count == len(writes(revit)) == len(Ledger().recent()) == 1
 
 
 async def test_auto_failure_pauses_until_new_request(server, model, revit):

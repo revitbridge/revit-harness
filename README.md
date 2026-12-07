@@ -20,6 +20,58 @@ uv run revit-harness profiles --harness harness.example.yml
 Add `--json` to `check` or `profiles` for machine-readable output. Configuration
 errors exit with status 2. A valid mapping with an unset key reports `missing`.
 
+## Architecture
+
+The terminal (`run`, `chat`, `call`), MCP tools and bench are three bundled
+clients of `revit_harness.service.Service`. The service owns threads, form
+answers, proposal evidence and approval decisions. It binds the engine's
+ports for each turn and sends approved writes through the same confirmation
+gate, token and ledger. An in-process client consumes async streams of
+`{thread_id, event, data}`. The last event is `turn_completed`.
+
+A host in another process can start `revit-harness app-server` and exchange
+JSON-RPC 2.0 over its stdin and stdout. Each line contains one UTF-8 JSON
+object. Diagnostics go to stderr. A web page can use a backend that owns the
+child process, forwards its events and routes each person's actions to their
+thread. Keep model routing and credentials on that backend. The server reads
+`--models FILE`, `--harness FILE`, `--profile NAME` and environment variables
+at startup. Request fields cannot override endpoints, credentials or approvals.
+`thread/start` may select any profile defined in the owner's harness file
+and use its configured model entries. A request cannot define a profile.
+
+| Method | Parameters and result |
+| --- | --- |
+| `initialize` | Send `clientInfo: {name, version}` once. Returns `serverInfo`, `protocolVersion: 1`, default `profile` and `approvals`. |
+| `thread/start` | Optional `profile`, `language` and `entry` (`neutral`, `web`, `terminal` or `mcp`). Returns `threadId`. |
+| `turn/start` | `threadId`, `text` and optional verified-form `answers` (`ask_id` and `items`). Streams events and returns the outcome. |
+| `turn/answer` | `threadId` and `replies`, one string per displayed question. Streams the follow-up turn. |
+| `approval/respond` | `threadId`, `decision` (`approve` or `decline`) and optional `stepId`. Acts on the pending card. |
+| `call` | `tool`, typed `params`, optional `task` and `dryRun`. Opens a fresh thread. Read-only packs return their results directly. |
+| `thread/status` | `threadId`. Returns the pending card, form or plan without calling a model. |
+| `turn/interrupt` | `threadId`. Returns `{interrupted: true}` when it cancels a turn, which completes with `code: turn_interrupted`. Returns `{interrupted: false}` when idle or when an approved write is already executing. That write finishes and the client receives its result and report. The ledger is authoritative. |
+| `shutdown` | Empty parameters. Completes and reports approved writes already executing, cancels other active turns, and sends all turn outcomes and responses before returning an empty object and exiting. The ledger is authoritative for writes. |
+| `event` (server notification) | `{threadId, turnId, event, data}`. Engine names and payloads are preserved, including `stage`, `token`, `tool`, `usage`, `questions`, `ask_selection`, `spec`, `review`, `plan`, `execution`, `capture_context`, `image_notice`, `view_image`, `missing_tool`, `error` and `done`. |
+| `turn/completed` (server notification) | `{threadId, turnId, outcome}`, once per completed turn. The successful request response follows with the same outcome. |
+
+Start with `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"studio","version":"1"}}}`.
+Use a fresh request ID for each call and the returned thread ID for follow-ups.
+Clients can ignore notifications and read the response matching their request ID.
+Outcomes include `session_id` (the thread ID), `text` and a `state` of
+`answered`, `card`, `form`, `plan` or `error`. Protocol errors use
+`-32700` for malformed JSON, `-32600` for an invalid request, `-32601`
+for an unknown method and `-32602` for invalid parameters. A harness
+refusal uses `-32000` with a reason such as `approvals_off` in `error.data.code`.
+Unexpected server failures use `-32603`.
+
+The default `--approvals none` permits reads and dry runs. To execute writes,
+the process owner must start the server with `--approvals person`. In this
+mode the client program must send `approval/respond` only as
+the result of a person's action on the shown card. The harness cannot verify
+that action. A script with exact values can use `call`, which executes a write
+immediately in person mode. The ledger records `designer:app:<name>`, using
+`--client-name NAME` or the initialization name, lowercased and sanitized to
+`[a-z0-9_-]` with a 32-character limit.
+
 ## Entries
 
 An entry tells the model how the designer approves a proposal. The web page's
@@ -194,7 +246,8 @@ ID beside each form question.
 A person must confirm every lean write card prepared by a model. Request text
 cannot reliably establish which value belongs to which parameter, even when
 it looks like a list of assignments. Review the card and type `/yes` in a terminal chat
-or approve the MCP server's `ask` prompt. Unattended confirmation and MCP
+or approve the MCP server's `ask` prompt or the shown card in a person-mode
+app-server client. Unattended confirmation and MCP
 `client` mode refuse these cards with `lean_needs_person`. Built-in readers
 still return results directly.
 
@@ -294,7 +347,19 @@ Tasks are a YAML list. Each has a unique `id`, a `kind` (`tool`, `ask`,
 `query`, `chat` or `none`) and a designer `message`. Use `expect.tool` and
 `expect.params` to check the last accepted card. Give numeric lengths in
 millimetres. A query needs a successful read and a reply, or an accepted
-read-only pack. A chat or unsupported request needs a reply without an
+read-only pack. A query with `expect_text: ["Level 1", "Level 2"]` instead
+requires every listed string at token boundaries in the final reply and no
+proposed write card, whether or not a read event occurred. Matching ignores
+case and collapses whitespace. An adjacent letter or digit blocks a match,
+except that CJK text can touch the value. Two adjacent CJK numerals still
+join at a match boundary. A period or comma next to either end of a match
+blocks it when there is a digit on the other side of that punctuation.
+Thus a comma-separated list without spaces (`1,2,3`) does not match its
+individual members. Task loading rejects values that occur in the normalized
+task message after trimming their surrounding punctuation and whitespace.
+The scorer does not detect negation, so choose values that only a right answer
+contains.
+A chat or unsupported request needs a reply without an
 accepted card. An `ask` also needs a second designer turn.
 
 ```yaml

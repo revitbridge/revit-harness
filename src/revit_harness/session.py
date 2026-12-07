@@ -18,6 +18,7 @@ from revit_harness.profiles import HarnessProfile
 from revit_harness.selection import SelectionReference
 
 TTL_SECONDS = 2 * 60 * 60
+MAX_MESSAGE_CHARS = 8000
 MAX_HISTORY = 60
 # Live sessions held at once. A session keeps at most MAX_HISTORY messages (tool results
 # capped at 8-16 KB, execution reports at 16 KB), so this bounds the memory sessions

@@ -1,5 +1,7 @@
 """Validation of the web host's task sets and run labels."""
 import re
+import string
+import unicodedata
 from pathlib import Path
 
 import yaml
@@ -9,6 +11,10 @@ REQUIRE = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
 # Names Windows reserves for devices, with or without an extension: a label is a file name.
 DEVICE_NAMES = frozenset({"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)),
                           *(f"lpt{i}" for i in range(1, 10))})
+
+
+def normalize_text(text: str) -> str:
+    return " ".join(text.casefold().split())
 
 
 def load_tasks(source: Path | bytes) -> list[dict]:
@@ -30,6 +36,18 @@ def load_tasks(source: Path | bytes) -> list[dict]:
         answers = task.get("answers", [])
         if not isinstance(answers, list) or any(not isinstance(answer, str) or not answer.strip() for answer in answers):
             raise ValueError(f"{task_id}: answers must be a list of nonempty strings")
+        if "expect_text" in task:
+            expected = task["expect_text"]
+            if (task["kind"] != "query" or not isinstance(expected, list)
+                    or any(not isinstance(s, str) or not s.strip() for s in expected)):
+                raise ValueError(f"{task_id}: expect_text requires a query and a list of nonempty strings")
+            message = normalize_text(task["message"])
+            for value in expected:
+                normalized = normalize_text(value)
+                punctuation = "".join(c for c in normalized if unicodedata.category(c).startswith("P"))
+                needle = normalized.strip(" " + string.punctuation + punctuation) or normalized
+                if needle in message:
+                    raise ValueError(f"{task_id}: expect_text value {value!r} occurs in the task message")
         mentions = task.get("mentions", [])
         if not isinstance(mentions, list) or len(mentions) > 20:
             raise ValueError(f"{task_id}: mentions must be a list of at most 20")

@@ -263,12 +263,6 @@ async def frames(run, target, text):
     yield Event("done", None)
 
 
-def execution_ok(receipt):
-    validation = receipt.get("validation")
-    return receipt.get("success") is True and (validation is None or
-                                               isinstance(validation, dict) and validation.get("passed") is True)
-
-
 def report(receipt, session):
     zh = session.chinese
     validation = receipt.get("validation")

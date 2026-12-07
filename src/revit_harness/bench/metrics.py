@@ -5,6 +5,10 @@ sum, difference, median, minimum or maximum that contains an unknown is unknown.
 """
 from __future__ import annotations
 
+import unicodedata
+
+from revit_harness.bench.tasks import normalize_text
+
 TOKEN_FIELDS = ("input", "output", "cache_read", "cache_write")
 USAGE_FIELDS = (*TOKEN_FIELDS, "ms")
 # What a role's line holds: model calls, the four token counts and the model time.
@@ -18,6 +22,8 @@ READ_ONLY_PACKS = ("query_levels", "query_model_stats", "count_by_level", "list_
 READ_TOOLS = ("query", "get_project_snapshot")
 # compare: input tokens may grow by this factor before a correct task counts as worse.
 INPUT_TOLERANCE = 1.05
+CJK_MAGNITUDES = "十百千万亿"
+CJK_NUMERALS = "〇零一二三四五六七八九两" + CJK_MAGNITUDES
 
 
 def is_count(value: object) -> bool:
@@ -95,8 +101,39 @@ def equal_value(actual: object, expected: object) -> bool:
     return actual == expected
 
 
+def _joins_token(text: str, edge: int, step: int) -> bool:
+    neighbor = edge + step
+    if not 0 <= neighbor < len(text):
+        return False
+    char = text[neighbor]
+    if char in ".\uff0e,\uff0c":
+        if step == -1 and char in ".\uff0e" and text[edge].isdigit():
+            return True
+        beyond = neighbor + step
+        return 0 <= beyond < len(text) and text[beyond].isdigit()
+    if char in CJK_NUMERALS:
+        return text[edge] in CJK_NUMERALS or (step == 1 and text[edge].isdigit() and char in CJK_MAGNITUDES)
+    if not char.isalpha():
+        return char.isdigit()
+    # CJK scripts can place a value directly next to a word without spaces.
+    return not unicodedata.name(char, "").startswith((
+        "CJK ", "IDEOGRAPHIC ", "HIRAGANA", "KATAKANA", "HANGUL ", "BOPOMOFO ",
+        "HALFWIDTH KATAKANA", "HALFWIDTH HANGUL",
+    ))
+
+
+def _contains_token(text: str, value: str) -> bool:
+    start = 0
+    while (index := text.find(value, start)) != -1:
+        end = index + len(value)
+        if not _joins_token(text, index, -1) and not _joins_token(text, end - 1, 1):
+            return True
+        start = index + 1
+    return False
+
+
 def evaluate(task: dict, specs: list[dict], tools: list[dict], text: str, turns: int,
-             *, mentions: list[dict] | None = None) -> dict:
+             *, mentions: list[dict] | None = None, read_only_packs=READ_ONLY_PACKS) -> dict:
     """Score one task from what the host streamed.
 
     - tool (and ask with expect.tool): the last accepted spec runs expect.tool and every
@@ -130,7 +167,11 @@ def evaluate(task: dict, specs: list[dict], tools: list[dict], text: str, turns:
         checks[name] = checks.get(name, True) and matches
     params_correct = all(checks.values())
     replied = bool(text.strip())
-    if expected_tool is not None:
+    if task["kind"] == "query" and "expect_text" in task:
+        tool_correct = all(e["spec"].get("action", {}).get("tool") in read_only_packs for e in specs)
+        reply = normalize_text(text)
+        correct = tool_correct and all(_contains_token(reply, normalize_text(s)) for s in task["expect_text"])
+    elif expected_tool is not None:
         tool_correct = chosen is not None and action.get("kind") == "run_tool" and actual_tool == expected_tool
         correct = tool_correct and params_correct
     elif task["kind"] == "query" and chosen is not None:

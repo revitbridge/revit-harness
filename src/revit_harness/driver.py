@@ -1,12 +1,15 @@
-"""Turn driving shared by the terminal and MCP hosts."""
-import asyncio
+"""Form composition, presentation labels and JSON turn outcomes."""
 import re
-from contextlib import aclosing
 from dataclasses import dataclass
 
-from revit_harness import auto
-from revit_harness.engine import MAX_MESSAGE_CHARS, answers_for
-from revit_harness.events import Event
+from revit_harness.errors import ApiError
+from revit_harness.session import MAX_MESSAGE_CHARS
+
+
+def request_label(source, chinese):
+    if source == "designer":
+        return "来自你的请求" if chinese else "from your request"
+    return "模型选择" if chinese else "chosen by the model"
 
 
 def message_language(text, language):
@@ -14,6 +17,8 @@ def message_language(text, language):
 
 
 def form_reply(form, replies, language):
+    from revit_harness.engine import answers_for
+
     answers = answers_for(form, replies)
     colon, comma = ("：", "、") if language == "zh" else (": ", ", ")
     lines = []
@@ -60,52 +65,9 @@ def outcome(harness, session, turn_events, *, redactor) -> dict:
     return redactor.clean(result) if redactor is not None else result
 
 
-async def drive_turn(harness, session, stream, observe, *, policy=None, user_message=None,
-                     stop_after_plan_report=False):
-    """Consume in the caller's task, inspecting proposals while their evidence is current."""
-    stages = []
-    selection_target = False
-    lean_proposal = False
-
-    async def events():
-        nonlocal selection_target, lean_proposal
-        async for event in stream:
-            if event.name == "spec" and event.data.get("selection_target"):
-                selection_target = True
-            if event.name == "stage":
-                if event.data["status"] == "start":
-                    stages.append(event.data)
-                else:
-                    stages.pop()
-            await observe(event)
-            if event.name == "spec" and session.lean_card_profile:
-                lean_proposal = True
-                continue
-            yield event
-            if stop_after_plan_report and event.name == "token":
-                break
-
-    try:
-        async with aclosing(stream), aclosing(events()) as frames:
-            if policy is not None:
-                refusal = await auto.decide(harness, session, frames, user_message, policy)
-                if lean_proposal:
-                    return "lean_needs_person"
-                return "selection_target" if selection_target else refusal
-            async for _ in frames:
-                pass
-    except (KeyboardInterrupt, asyncio.CancelledError):
-        # A provider needs a reply for every interrupted assistant tool call.
-        replied = set()
-        for message in reversed(session.history):
-            if message["role"] == "tool":
-                replied.add(message["tool_call_id"])
-                continue
-            for call in message.get("tool_calls", []):
-                if call["id"] not in replied:
-                    session.add({"role": "tool", "tool_call_id": call["id"],
-                                 "content": '{"error":"turn_interrupted"}'})
-            break
-        for stage in reversed(stages):
-            await observe(Event("stage", {"role": stage["role"], "model": stage["model"], "status": "end"}))
-        raise
+def raise_for_status(result):
+    """Recover a pre-execution harness exception for clients with an error channel."""
+    if "status" in result and result["state"] == "error":
+        error = ApiError(result["status"], **result["errors"][0])
+        error.thread_id = result["session_id"]
+        raise error

@@ -6,6 +6,14 @@ This project follows the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/
 
 ### Added
 
+- Transport-free thread and approval service shared by the terminal, MCP and
+  bench. `revit-harness app-server` exposes protocol v1 over UTF-8 JSON-RPC
+  stdio with streaming events, interruption and owner-controlled approvals.
+- Query benchmarks can score required strings in the final reply with
+  `expect_text`. Structured calls reject JSON floats for integer parameters.
+  Lean approval prompts label omitted defaults, and the planner receives
+  explicit instructions about duplicate proposals and confirmation.
+
 - Structured CLI `call` and MCP `harness_call` execute typed pack parameters without a model.
   Lean model write cards require a person. The card labels request values and model choices,
   lists defaults and shows the read evidence behind Revit choices.
