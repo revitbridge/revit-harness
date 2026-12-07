@@ -3,10 +3,9 @@ import time
 from revit_harness import llm as llm_module
 from revit_harness import session as session_module
 from revit_harness.llm import ToolCall
-from revit_harness.session import MAX_HISTORY, MAX_SESSION_PICKS, Session, trim_at_user_turn
+from revit_harness.session import MAX_HISTORY, Session, trim_at_user_turn
 
 
-# from tests/test_host_loop.py::test_history_window_starts_at_a_user_turn
 def test_history_window_starts_at_a_user_turn():
     session = Session(session_id="s")
     session.add({"role": "user", "content": "one"})
@@ -21,7 +20,6 @@ def test_history_window_starts_at_a_user_turn():
     assert trim_at_user_turn([{"role": "tool"}, {"role": "assistant"}]) == []
 
 
-# from tests/test_limits.py::test_the_session_store_has_a_cap_and_drops_the_idlest_first
 def test_the_session_store_has_a_cap_and_drops_the_idlest_first(monkeypatch):
     monkeypatch.setattr(session_module, "MAX_SESSIONS", 3)
     store = session_module.SessionStore()
@@ -38,16 +36,6 @@ def test_the_session_store_has_a_cap_and_drops_the_idlest_first(monkeypatch):
     assert len(store._sessions) == 3
 
 
-# from tests/test_mentions.py::test_a_session_keeps_a_bounded_number_of_picks
-def test_a_session_keeps_a_bounded_number_of_picks():
-    session = Session(session_id="s")
-    session.remember_picks("local", [{"kind": "level", "id": i, "name": f"L{i}"} for i in range(1, MAX_SESSION_PICKS + 6)])
-    picks = session.picks_for("local")
-    assert len(picks) == MAX_SESSION_PICKS and "mention:level#1" not in picks
-    assert list(picks)[-1] == f"mention:level#{MAX_SESSION_PICKS + 5}"
-
-
-# from tests/test_provider_compat.py::test_the_memory_forgets_a_call_the_trimmed_history_no_longer_has
 def test_the_memory_forgets_a_call_the_trimmed_history_no_longer_has():
     session = Session(session_id="s")
     old, kept = ToolCall("old", "query", "{}"), ToolCall("kept", "query", "{}")
@@ -68,7 +56,6 @@ def test_the_memory_forgets_a_call_the_trimmed_history_no_longer_has():
     assert len(session.provider_memory) == 1
 
 
-# from tests/test_provider_compat.py::test_a_turn_longer_than_the_history_keeps_the_data_it_still_sends
 def test_a_turn_longer_than_the_history_keeps_the_data_it_still_sends():
     """One turn of more than MAX_HISTORY messages (8 rounds of 7 parallel calls): the trim keeps no
     user message and the history is empty, but the request in flight still sends the turn's calls -

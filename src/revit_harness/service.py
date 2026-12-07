@@ -5,14 +5,15 @@ import re
 from collections.abc import Awaitable, Callable
 from contextlib import aclosing
 from copy import copy, deepcopy
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from typing import Literal
 from weakref import WeakValueDictionary
 
+from anyio import CancelScope
 from revit_bridge.spec.models import TaskSpec
 
 from revit_harness import auto
-from revit_harness.driver import DesignerInput, form_reply, outcome
+from revit_harness.driver import message_language, form_reply, outcome
 from revit_harness.engine import Harness
 from revit_harness.entry import Entry
 from revit_harness.errors import ApiError, turn_in_progress
@@ -40,7 +41,6 @@ class Approvals:
     prompt: Callable[..., Awaitable[str | None]] | None = None
     prompt_available: Callable[[], bool] | None = None
     budget: int | Literal["policy"] | None = "policy"
-    allow_ui: bool = True
 
     def __post_init__(self):
         if self.mode not in ("none", "person", "unattended"):
@@ -49,7 +49,7 @@ class Approvals:
     @classmethod
     def cli(cls, mode, terminal):
         if mode in ("yes", "auto"):
-            return cls("unattended", "designer:cli-yes", budget=None)
+            return cls("unattended", budget=None)
         return cls("none" if mode == "never" else "person", "designer:cli", "designer:cli-call", terminal)
 
     @classmethod
@@ -58,13 +58,12 @@ class Approvals:
         suffix = "-" + mode if mode in ("auto", "client") else ""
         if mode == "auto" and budget is None:
             budget = "policy"
-        return cls(policy, "designer:mcp" + suffix, "designer:mcp-call" + suffix,
+        return cls(policy, "designer:mcp", "designer:mcp-call" + suffix,
                    mode == "ask", prompt if mode == "ask" else None, available if mode == "ask" else None, budget)
 
     @classmethod
-    def bench(cls, execute, unattended):
-        mode = ("unattended" if unattended else "person") if execute else "none"
-        return cls(mode, "designer:bench", person_present=False, budget=None, allow_ui=False)
+    def bench(cls, unattended):
+        return cls("unattended" if unattended else "none", person_present=False, budget=None)
 
     @classmethod
     def app(cls, mode, name):
@@ -75,11 +74,7 @@ class Approvals:
 @dataclass
 class Proposal:
     card: dict
-    turn: int
-    user_message: str | None
-    profile: HarnessProfile
     language: str | None
-    refusal: str | None
     structured: bool
 
 
@@ -88,21 +83,15 @@ class ActiveTurn:
     worker: asyncio.Task
     executing_write: bool = False
     interrupted: bool = False
-    shutdown_after_receipt: bool = False
 
-    def delivered(self, event):
+    def emitted(self, event):
         if event.name == "execution":
             self.executing_write = False
-        elif self.shutdown_after_receipt and not self.executing_write and event.name == "stage":
-            # A model report starts a stage. A local report can drain through to completion.
-            self.cancel()
 
-    def cancel(self, *, shutdown=False):
+    def cancel(self):
         if self.worker.done():
             return False
         if self.executing_write:
-            if shutdown:
-                self.shutdown_after_receipt = True
             return False
         if not self.interrupted:
             self.interrupted = True
@@ -115,13 +104,26 @@ class ActiveTurn:
             self.worker.cancel()
             self.worker.get_loop().call_later(CANCEL_RETRY_SECONDS, self._retry_cancel)
 
+    async def join_on_close(self):
+        # Keep the caller's ports alive through the write, even on another Ctrl-C
+        # or inside an already cancelled MCP request scope.
+        joined = asyncio.gather(self.worker, return_exceptions=True)
+        cancelled = None
+        with CancelScope(shield=True):
+            while not joined.done():
+                try:
+                    await asyncio.shield(joined)
+                except asyncio.CancelledError as exc:
+                    cancelled = exc
+        if cancelled is not None:
+            raise cancelled
+
 
 @dataclass
 class Thread:
     harness: Harness
     profile: HarnessProfile
     language: str | None
-    designer: DesignerInput = field(default_factory=DesignerInput)
     proposal: Proposal | None = None
     active: ActiveTurn | None = None
 
@@ -130,79 +132,24 @@ class Thread:
             raise asyncio.CancelledError
         self.active.executing_write = True
 
-    def cancel(self, *, shutdown=False):
-        return self.active is not None and self.active.cancel(shutdown=shutdown)
-
-
-async def _drive_turn(harness, session, stream, observe, *, policy=None, user_message=None,
-                     stop_after_plan_report=False):
-    """Consume in the caller's task, inspecting proposals while their evidence is current."""
-    stages = []
-    selection_target = False
-    lean_proposal = False
-
-    async def events():
-        nonlocal selection_target, lean_proposal
-        async for event in stream:
-            if event.name == "spec" and event.data.get("selection_target"):
-                selection_target = True
-            if event.name == "stage":
-                if event.data["status"] == "start":
-                    stages.append(event.data)
-                else:
-                    stages.pop()
-            await observe(event)
-            if event.name == "spec" and session.lean_card_profile:
-                lean_proposal = True
-                continue
-            yield event
-            if stop_after_plan_report and event.name == "token":
-                break
-
-    try:
-        async with aclosing(stream), aclosing(events()) as frames:
-            if policy is not None:
-                refusal = await auto.decide(harness, session, frames, user_message, policy)
-                if lean_proposal:
-                    return "lean_needs_person"
-                return "selection_target" if selection_target else refusal
-            async for _ in frames:
-                pass
-    except (KeyboardInterrupt, asyncio.CancelledError):
-        # A provider needs a reply for every interrupted assistant tool call.
-        replied = set()
-        for message in reversed(session.history):
-            if message["role"] == "tool":
-                replied.add(message["tool_call_id"])
-                continue
-            for call in message.get("tool_calls", []):
-                if call["id"] not in replied:
-                    session.add({"role": "tool", "tool_call_id": call["id"],
-                                 "content": '{"error":"turn_interrupted"}'})
-            break
-        for stage in reversed(stages):
-            await observe(Event("stage", {"role": stage["role"], "model": stage["model"], "status": "end"}))
-        raise
+    def cancel(self):
+        return self.active is not None and self.active.cancel()
 
 
 class Service:
-    def __init__(self, harness, approvals=Approvals(), *, run_label=None, stop_after_plan_report=False, on_decision=None):
+    def __init__(self, harness, approvals=Approvals(), *, run_label=None, on_decision=None):
         if isinstance(approvals, str):
             approvals = Approvals(approvals)
         self.on_decision = on_decision
         self.harness = harness
         self.approvals = approvals
         self.run_label = run_label
-        self.stop_after_plan_report = stop_after_plan_report
         self.threads = WeakValueDictionary()
         self.policy = None
         self.budget = None
-        # A fixture-only bench can measure the unattended rule with execution disabled.
-        if approvals.mode == "unattended" or (approvals.mode == "none" and harness.options.unattended):
-            self.policy = harness.options.auto_policy or auto.Policy.from_env(store=harness.ports.revit.store)
-            if harness.options.auto_policy is None:
-                self.harness = copy(harness)
-                self.harness.options = replace(harness.options, auto_policy=self.policy)
+        self.unattended = approvals.mode == "unattended" or harness.options.unattended
+        if approvals.mode == "unattended":
+            self.policy = auto.Policy.from_env(store=harness.ports.revit.store)
             if approvals.budget is not None:
                 limit = self.policy.max_steps if approvals.budget == "policy" else approvals.budget
                 self.budget = auto.ExecutionBudget(limit)
@@ -212,13 +159,17 @@ class Service:
         thread, session = self._thread(thread_id)
         queue = asyncio.Queue()
         closing = False
+        pending_ack = None
+        stages = []
 
         async def emit(event):
+            nonlocal pending_ack
+            active.emitted(event)
             if closing:
                 return
-            consumed = asyncio.get_running_loop().create_future()
-            queue.put_nowait((event, consumed))
-            await consumed
+            pending_ack = asyncio.get_running_loop().create_future()
+            queue.put_nowait((event, pending_ack))
+            await pending_ack
 
         async def produce():
             try:
@@ -247,11 +198,20 @@ class Service:
         try:
             while (item := await queue.get()) is not None:
                 event, consumed = item
-                active.delivered(event)
+                if event.name == "stage":
+                    if event.data["status"] == "start":
+                        stages.append((event.data["role"], event.data["model"]))
+                    else:
+                        stages.pop()
                 yield {"thread_id": thread_id, "event": event.name, "data": deepcopy(event.data)}
                 if not consumed.done():
                     consumed.set_result(None)
             result, = await asyncio.gather(worker, return_exceptions=True)
+            # Pair any remaining starts outside the worker, beyond the reach of cancellation retries.
+            if active.interrupted or isinstance(result, (asyncio.CancelledError, KeyboardInterrupt)):
+                for role, model in reversed(stages):
+                    yield {"thread_id": thread_id, "event": "stage",
+                           "data": {"role": role, "model": model, "status": "end"}}
             if active.interrupted or isinstance(result, asyncio.CancelledError):
                 result = {"session_id": thread_id, "state": "error", "code": "turn_interrupted",
                           "text": "Turn interrupted."}
@@ -260,8 +220,10 @@ class Service:
         finally:
             closing = True
             if not worker.done():
-                worker.cancel()
-                await asyncio.gather(worker, return_exceptions=True)
+                active.cancel()
+                if pending_ack is not None and not pending_ack.done():
+                    pending_ack.set_result(None)
+                await active.join_on_close()
             if thread.active is active and worker.done():
                 thread.active = None
         yield {"thread_id": thread_id, "event": "turn_completed", "data": deepcopy(result)}
@@ -287,7 +249,7 @@ class Service:
         profile = self._profile(profile)
         h = self.harness
         if entry is not None:
-            entries = {"web": Entry.web, "neutral": Entry.neutral, "terminal": Entry.terminal, "mcp": Entry.mcp}
+            entries = {"neutral": Entry.neutral, "terminal": Entry.terminal, "mcp": Entry.mcp}
             if entry not in entries:
                 raise ApiError(422, "invalid_args", "Unknown thread entry.")
             h = copy(h)  # Share ports and session store, isolate entry instructions.
@@ -308,32 +270,23 @@ class Service:
         thread, _ = self._thread(thread_id, allow_busy=True)
         return thread.cancel()
 
-    def cancel_all_turns(self, *, shutdown=False):
+    def cancel_all_turns(self):
         for thread in self.threads.values():
-            thread.cancel(shutdown=shutdown)
+            thread.cancel()
 
     async def turn_interrupt(self, thread_id):
         return {"interrupted": self.cancel_turn(thread_id)}
 
-    def _reason(self, thread, session, *, check_budget=True):
+    def _reason(self, thread, session):
         p = thread.proposal
         if self.approvals.mode == "none":
             return "approvals_off"
-        if session.lean_card_profile and (self.policy or not self.approvals.person_present):
+        if session.model_card and (self.unattended or not self.approvals.person_present):
             return "lean_needs_person"
-        if check_budget and self.budget is not None and self.budget.exhausted:
+        if self.budget is not None and self.budget.exhausted:
             return "auto_budget"
-        if p and self.policy:
-            if p.turn != session.turns:
-                return "stale"
-            if p.refusal:
-                return p.refusal
         if not p or p.card["spec"] != thread.harness.pending(session) or thread.harness.pending_form(session):
             return "not_ready"
-        if not self.approvals.allow_ui:
-            pack = thread.harness.ports.revit.store.load(p.card["spec"]["action"]["tool"])
-            if pack and pack.ui_only:
-                return "designer_action_required"
         if self.approvals.prompt_available and not self.approvals.prompt_available():
             return "client_cannot_ask"
         return None
@@ -357,45 +310,33 @@ class Service:
     def turn_count(self, thread_id):
         return self._thread(thread_id)[1].turns
 
-    async def _drive(self, thread, session, emit, stream, *, structured=False, stop_after_report=False):
+    async def _drive(self, thread, session, emit, stream, *, structured=False):
         events = []
-        previous, thread.proposal = thread.proposal, None
-        original = thread.designer.original
-        h = thread.harness
-
-        async def observe(event):
-            events.append(event)
-            await emit(event)
-
-        completed = False
+        previous = thread.proposal
+        previous_card = session.ready_card
+        thread.proposal = None
         try:
-            refusal = await _drive_turn(h, session, stream, observe, policy=None if structured else self.policy,
-                                       user_message=original, stop_after_plan_report=stop_after_report)
-            completed = True
+            async with aclosing(stream):
+                async for event in stream:
+                    events.append(event)
+                    await emit(event)
         finally:
-            latest = {e.name: e.data for e in events}
-            if (previous and (completed or self.policy) and "execution" not in latest
-                    and h.pending(session) == previous.card["spec"]):
+            if previous and previous_card is not None and session.ready_card is previous_card:
                 thread.proposal = previous
-                kept = (completed and session.lean_card_profile and session.turns == previous.turn
-                        and latest.keys() == {"token", "done"})
-                if self.policy and events and not kept:
-                    previous.refusal = "stale"
-        if "spec" in latest:
-            refusal = "not_ready" if "error" in latest else refusal
-            thread.proposal = Proposal(latest["spec"], session.turns, auto.proposal_message(session, original),
-                                       thread.profile, session.language, refusal, structured)
+        latest = {event.name: event.data for event in events}
+        if "spec" in latest and "error" not in latest:
+            thread.proposal = Proposal(latest["spec"], session.language, structured)
         result = self._snapshot(thread, session, events)
-        if "spec" in latest and refusal:
-            result["refusal"] = refusal
+        if "spec" in latest and self.unattended and not structured:
+            result["refusal"] = "lean_needs_person"
         return result
 
     async def _message(self, thread, session, emit, text, answers):
         if not isinstance(text, str) or not text.strip():
             raise ApiError(422, "invalid_message", "Supply a designer message.")
-        stream = thread.designer.message(thread.harness, session, text, answers=answers,
-                                         profile=thread.profile, unattended=bool(self.policy),
-                                         language=session.language if answers is not None else thread.language,
+        stream = thread.harness.message(session, text, answers=answers,
+                                         profile=thread.profile, unattended=self.unattended,
+                                         language=message_language(text, session.language if answers is not None else thread.language),
                                          run_label=self.run_label)
         return await self._drive(thread, session, emit, stream)
 
@@ -413,8 +354,6 @@ class Service:
         form = thread.harness.pending_form(session)
         if not form:
             raise ApiError(422, "no_open_form", "There is no open question form in this session.")
-        if form.get("selection") and not form.get("questions"):
-            raise ApiError(422, "invalid_answers", "Select elements in Revit or send a text reply.", selection=True)
         text, answers = form_reply(form, replies, session.language)
         return await self._message(thread, session, emit, text, answers)
 
@@ -424,23 +363,22 @@ class Service:
                 yield frame
 
     async def _report(self, thread, session, emit, receipt):
-        stream = thread.harness.report(session, receipt, profile=thread.profile, run_label=self.run_label,
-                                       unattended=bool(self.policy))
+        stream = thread.harness.report(session, receipt)
         return await self._drive(thread, session, emit, stream)
 
-    async def approval_respond(self, thread_id, decision, step_id=None):
-        async with aclosing(self._stream(thread_id, self._respond, decision, step_id)) as frames:
+    async def approval_respond(self, thread_id, decision):
+        async with aclosing(self._stream(thread_id, self._respond, decision)) as frames:
             async for frame in frames:
                 yield frame
 
-    async def _respond(self, thread, session, emit, decision, step_id):
+    async def _respond(self, thread, session, emit, decision):
         if decision not in ("approve", "decline"):
             raise ApiError(422, "invalid_args", "Expected approve or decline.")
         if decision == "decline":
             return await self._dismiss(thread, session)
         if self.approvals.mode == "none":
             return self._refused(thread, session, "approvals_off")
-        return await self._approve(thread, session, emit, step_id)
+        return await self._approve(thread, session, emit)
 
     async def dismiss(self, thread_id):
         """Discard a card without making an approval request (MCP harness_decline)."""
@@ -462,41 +400,32 @@ class Service:
             result["card"]["confirm"] = decision
         return result | {"refusal": reason, "confirm": decision}
 
-    async def _approve(self, thread, session, emit, step_id=None):
+    async def _approve(self, thread, session, emit):
         h, p = thread.harness, thread.proposal
-        plan = session.plan
-        resume = plan and plan.current and plan.confirmed and plan.receipt is not None
-        if step_id is not None and not (plan and plan.current and plan.current.id == step_id):
-            raise ApiError(422, "invalid_step", "The card must identify the current unfinished step.")
-        if not resume and (not p or h.pending(session) != p.card["spec"]):
-            raise ApiError(422, "invalid_spec", "There is no ready card.")
-        reason = self._reason(thread, session, check_budget=not resume)
-        if resume and reason == "not_ready":
-            reason = None
-        if not reason and self.policy and p and not p.structured and not resume:
-            # decide consumed the entire proposing turn. Recheck the displayed card against live evidence.
-            reason = auto.inspect(p.card, session, p.user_message, self.policy)
-        if not reason and self.approvals.prompt and not resume:
+        if not p or h.pending(session) != p.card["spec"]:
+            raise ApiError(422, "not_ready", "There is no ready card.")
+        reason = self._reason(thread, session)
+        if not reason and self.approvals.prompt:
             spec = TaskSpec.model_validate(p.card["spec"])
-            reason = await self.approvals.prompt(spec, h.ports.revit.pack_for(spec), p.structured,
-                                                 bool(session.lean_card_profile))
-        if not reason and not resume and self.budget is not None and not self.budget.reserve():
+            reason = await self.approvals.prompt(spec, h.ports.revit.pack_for(spec), p.structured)
+        if not reason and self.budget is not None and not self.budget.reserve():
             reason = "auto_budget"
         if reason:
             return self._refused(thread, session, reason)
 
         who = self.approvals.confirmed_by
-        if p and p.structured:
+        if p.structured:
             who = self.approvals.call_confirmed_by or who
         if self.on_decision:
             self.on_decision("confirm", who)
-        options = dict(confirmed_by=who, step_id=step_id, profile=p.profile if p else thread.profile,
-                       language=p.language if p else session.language, run_label=self.run_label,
-                       unattended=bool(self.policy), on_write_start=thread.mark_write_started)
-        stream = (auto.confirm(h, session, reserved_budget=self.budget, **options) if self.policy and not resume
-                  else h.confirm(session, **options))
-        stop = self.stop_after_plan_report and self.policy and plan and plan.current
-        return await self._drive(thread, session, emit, stream, stop_after_report=stop)
+        stream = h.confirm(session, confirmed_by=who, language=p.language, unattended=self.unattended,
+                           on_write_start=thread.mark_write_started)
+        try:
+            return await self._drive(thread, session, emit, stream)
+        except ApiError:
+            if self.budget is not None:
+                self.budget.used -= 1
+            raise
 
     async def call(self, tool, params, task=None, dry_run=False):
         sid = (await self.thread_start(profile="lean"))["thread_id"]

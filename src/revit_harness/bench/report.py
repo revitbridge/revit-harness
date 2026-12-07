@@ -1,4 +1,4 @@
-"""Render repeat statistics and apply the web bench comparison policy."""
+"""Render repeat statistics and compare saved harness results."""
 import json
 from pathlib import Path
 
@@ -102,59 +102,19 @@ def result_path(value: str, out: Path) -> Path:
     return out / (value + ".json")
 
 
-def feedback_policy(result: dict) -> str:
-    """How a results file fed execution results back; one written before the bench recorded it
-    reported once per task."""
-    policy = result.get("feedback_policy")
-    return policy if isinstance(policy, str) and policy else "one report per task"
-
-
-def confirm_policy(result: dict) -> str:
-    """How a results file answered a ready proposal; one written before the bench recorded it never did."""
-    policy = result.get("confirm_policy")
-    return policy if policy in ("never", "once") else "never"
-
-
 def compare_profiles(before: dict, after: dict) -> int:
     rows = compare_runs(before, after)
     print_comparison(rows, before, after)
     code = compare_exit_code(rows)
     for field, label in (("revit_bridge_version", "revit_bridge version"), ("tool_count", "tool count")):
-        old, new = (run.get("host", {}).get(field) for run in (before, after))
+        old, new = (run.get("bridge", {}).get(field) for run in (before, after))
         if old != new:
             print(f"NOTE: {label} differs: before {old if old is not None else 'unknown'}, "
                   f"after {new if new is not None else 'unknown'}.")
-    policies = feedback_policy(before), feedback_policy(after)
-    if policies[0] != policies[1]:
-        # A task whose report was sent back is measured over more reports in one of the two runs.
-        print(f"NOTE: the runs fed execution results back differently: before {policies[0]}, after "
-              f"{policies[1]}; a task the host sent back is not comparable on its report step.")
-        code = code or 3
-    confirms = confirm_policy(before), confirm_policy(after)
-    if confirms[0] != confirms[1]:
-        # A task that stopped at a ready proposal got one more turn in one of the two runs.
-        print(f"NOTE: the runs confirmed ready proposals differently: before --confirm {confirms[0]}, after "
-              f"--confirm {confirms[1]}; a task that stopped at a proposal is not comparable.")
-        code = code or 3
     if "run" in before and "run" in after and before["run"] != after["run"]:
         print(f"NOTE: execution policy differs: before {before['run']}, after {after['run']}.")
         code = code or 3
-    modes = before.get("chat_mode", "auto"), after.get("chat_mode", "auto")
-    if modes[0] != modes[1]:
-        print(f"NOTE: the runs asked for different chat modes: before {modes[0]}, after {modes[1]}.")
-    ran = modes_seen(before), modes_seen(after)
-    if ran[0] != ran[1]:
-        # What the host actually ran: a cloud host runs its default whatever is asked.
-        print(f"NOTE: the host ran different chat modes: before {', '.join(ran[0]) or 'not reported'}, after "
-              f"{', '.join(ran[1]) or 'not reported'}.")
     return code
-
-
-def modes_seen(result: dict) -> list[str]:
-    """The chat modes a results file's host said its turns ran in; none for a file without them."""
-    chat = result.get("chat") if isinstance(result.get("chat"), dict) else {}
-    seen = chat.get("modes_seen")
-    return [m for m in seen if isinstance(m, str)] if isinstance(seen, list) else []
 
 
 def print_profiles(profiles):
@@ -185,11 +145,6 @@ def print_profiles(profiles):
         for role, counts in summary["by_role"].items():
             rows.append(["", "", "", role, *[show_stat(counts[f]) for f in METRIC_FIELDS], ""])
     print(table(rows))
-    for profile in profiles:
-        for run in profile["runs"]:
-            check = run["trace_usage"]
-            state = "matches" if check["match"] else "DIFFERS in " + ", ".join(check["mismatches"])
-            print(f"{run['label']} CallTrace {state}")
     for other in profiles[1:]:
         print(f"{profiles[0]['profile']} -> {other['profile']}")
         print_comparison(compare_runs(profiles[0], other), profiles[0], other)
@@ -198,33 +153,27 @@ def print_profiles(profiles):
 def load_result(path, redactor):
     data = redactor.clean(json.loads(path.read_text(encoding="utf-8")))
     if isinstance(data, dict):
-        if data.get("version") == 2 and "summary" in data:
-            return data
         if data.get("version") == 3 and isinstance(data.get("runs"), list) and (data["runs"] or data.get("incomplete")):
             return data
-    raise ValueError(f"{path}: expected a version 3 result or a host version 2 result")
+    raise ValueError(f"{path}: expected a version 3 result")
 
 
 def compare(before: dict, after: dict) -> int:
     code = 0
     for field, name in (("tasks_sha256", "task-file hash"), ("package_version", "package version"),
-                        ("version", "result-file version"), ("mode", "execution mode")):
+                        ("entry", "entry"), ("mode", "execution mode")):
         if before.get(field) != after.get(field):
             print(f"NOTE: {name} differs: before {before.get(field, 'unknown')}, after {after.get(field, 'unknown')}.")
             code = 3
-    old_entry, new_entry = before.get("entry", "web"), after.get("entry", "web")
-    if old_entry != new_entry:
-        print(f"NOTE: entry differs: before {old_entry}, after {new_entry}.")
-        code = 3
     incomplete = [side for side, data in (("before", before), ("after", after)) if data.get("incomplete")]
     if incomplete:
         print(f"NOTE: incomplete results in {' and '.join(incomplete)}.")
         code = 3
-    old = before["runs"] if before.get("version") == 3 else [before]
-    new = after["runs"] if after.get("version") == 3 else [after]
+    old = before["runs"]
+    new = after["runs"]
     if len(old) == len(new) == 1:
         return compare_profiles(old[0], new[0]) or code
-    left, right = ({p.get("profile", p.get("chat_mode", "auto")): p for p in profiles}
+    left, right = ({p["profile"]: p for p in profiles}
                    for profiles in (old, new))
     empty = {"summary": {"tasks": []}}
     codes = [code]

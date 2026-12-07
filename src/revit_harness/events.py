@@ -3,7 +3,7 @@ import json
 from dataclasses import dataclass
 from typing import Any
 
-from revit_harness.llm import SSE_DONE, clean_surrogates, format_sse, format_sse_event
+from revit_harness.llm import clean_surrogates
 
 
 @dataclass(frozen=True)
@@ -22,11 +22,3 @@ def from_json(line: str) -> Event:
     if not isinstance(obj, dict) or set(obj) != {"event", "data"} or not isinstance(obj["event"], str):
         raise ValueError("Expected a JSON object with event and data fields")
     return Event(obj["event"], obj["data"])
-
-
-def to_sse(event: Event) -> str:
-    if event.name == "token":
-        return format_sse(event.data)
-    if event.name == "done":
-        return SSE_DONE
-    return format_sse_event(event.name, event.data)

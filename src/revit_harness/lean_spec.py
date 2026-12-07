@@ -1,20 +1,42 @@
 """Bind plain planner arguments to bridge specs and host-owned evidence."""
 import re
+from dataclasses import dataclass
 from decimal import Decimal
 
 from revit_bridge.capabilities.scalars import BOOLEAN_TYPES, NUMERIC_TYPES, bare_literal
 from revit_bridge.spec.models import ParamBinding, Source, TaskSpec
 from revit_bridge.spec.rules import reconcile, validate_spec
 
-from revit_harness.direct_reads import selection_for_card, try_read
+from revit_harness.direct_reads import try_read
 from revit_harness.driver import request_label
 from revit_harness.errors import ApiError
 from revit_harness.lean_context import Reads, choice_source, compact
-from revit_harness.mention_check import mention_errors
-from revit_harness.plans import same_json
 from revit_harness.ports import current
-from revit_harness.selection import targets_current_selection
-from revit_harness.tools import ToolOutcome
+
+
+@dataclass
+class ToolOutcome:
+    result: object
+    spec_event: dict | None = None
+    questions_event: dict | None = None
+    read_tool: str | None = None
+
+
+def targets_current_selection(name, parameters, params):
+    return name == "delete_selected" or any(
+        p["name"] in ("element_id", "element_ids") and p.get("default") == ""
+        and params.get(p["name"]) in (None, "") for p in parameters)
+
+
+def same_json(left, right):
+    """Compare JSON values by type and value. JSON booleans and numbers are distinct."""
+    if isinstance(left, bool) or isinstance(right, bool):
+        return left is right
+    if isinstance(left, dict):
+        return isinstance(right, dict) and left.keys() == right.keys() and all(same_json(v, right[k]) for k, v in left.items())
+    if isinstance(left, list):
+        return isinstance(right, list) and len(left) == len(right) and all(same_json(a, b) for a, b in zip(left, right))
+    return left == right
 
 
 def _check_params(pack, params):
@@ -96,7 +118,7 @@ async def run_pack(tool, params, task, session, *, reads=None, direct=False):
     if direct and selection_target:
         raise ApiError(422, "selection_target", "This call targets the current selection. Supply explicit element IDs.")
     if reads is None:
-        reads = Reads(session, await revit.snapshot_now(await revit.client(), []))
+        reads = Reads(await revit.snapshot_now(await revit.client(), []))
     texts = [session.request_text]
     if not direct:
         for entry in session.request_answers:
@@ -149,7 +171,7 @@ async def run_pack(tool, params, task, session, *, reads=None, direct=False):
     valid, problems, _ = revit.store.validate_params(name, spec.execution_projection()["params"])
     if not valid:
         raise ApiError(422, "invalid_spec", ", ".join(problems))
-    errors = validate_spec(spec, pack) + mention_errors(spec, pack, session.picks_for(revit.scope))
+    errors = validate_spec(spec, pack)
     report = reconcile(spec, reads.snapshot, pack)
     if errors or not report.ready:
         return ToolOutcome({"error": "invalid_spec", "errors": [e.model_dump() for e in errors],
@@ -172,10 +194,5 @@ async def run_pack(tool, params, task, session, *, reads=None, direct=False):
     if direct:
         event["inputs"] = inputs
     if selection_target:
-        _, reference = session.selection_messages.get(revit.scope, (None, None))
         event["selection_target"] = True
-        if reference:
-            event["selection_reference"] = reference.model_dump(exclude_defaults=True)
-    if selection := selection_for_card(spec, pack, session):
-        event["assistant_selection"] = selection
     return ToolOutcome({"accepted": report.ready}, spec_event=event)

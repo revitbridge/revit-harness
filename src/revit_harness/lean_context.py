@@ -8,11 +8,10 @@ from revit_bridge.capabilities.schema import optional_element_pick
 from revit_bridge.mention_elements import SELECTION_LIMIT, items_by_id
 from revit_bridge.snapshot import RevitQueryExecutor
 from revit_bridge.snapshot.project import DEFAULT_CATEGORIES, TypeSummary
-from revit_bridge.snapshot.query import OST_REFERENCE, RevitQueryError, element_id_or_none
+from revit_bridge.snapshot.query import OST_REFERENCE, RevitQueryError, element_id_or_none, run_query
 
 from revit_harness.errors import ApiError
 from revit_harness.ports import current
-from revit_harness.tools import call_tool
 
 
 def compact(value):
@@ -70,7 +69,6 @@ def index(packs, entry, request):
         "Do not submit the same proposal twice. You have no tool to confirm or execute a card.",
         "Never say a write was done before the host reports it.",
         "If the designer says yes in chat, do not propose the card again. Only the entry's confirmation step can run it.",
-        "If a request needs multiple writes, call run with tool multi_step_plan. For mentions, sketches, saved workflows, reviewer, looker or analyst, use the feature name as tool.",
         entry.confirm_step,
         "Built-in tools:",
     ))
@@ -91,23 +89,20 @@ def index(packs, entry, request):
     return "\n".join([header, "Use describe(tool) for parameter details.", *lines]), lines, matches
 
 
+def read_id():
+    return "read_" + uuid4().hex
+
+
 class Reads:
-    def __init__(self, session, snapshot):
-        self.session = session
+    def __init__(self, snapshot):
         self.snapshot = snapshot
         self.cache = {}
         self.values = set()
         self.choices_cache = {}
-        self.levels = self.record({"kind": "levels", "items": [lv.model_dump() for lv in snapshot.levels]})
-
-    def record(self, data):
-        ident = "read_" + uuid4().hex
-        self.session.read_results[current().revit.scope, ident] = data
-        return ident, data
+        self.levels = read_id(), {"kind": "levels", "items": [lv.model_dump() for lv in snapshot.levels]}
 
     def record_reader(self, name, receipt):
         ident, data = receipt["evidence_id"], receipt["result"]
-        self.session.read_results[current().revit.scope, ident] = data
         if name == "list_types" and isinstance(data, dict) and data.get("Truncated") is False:
             rows = data.get("Items", [])
             self.choices_cache["family_types:" + str(data.get("Category")), "string"] = [
@@ -120,7 +115,7 @@ class Reads:
         # Some add-ins serialize ElementId as decimal text. Preserve the pack's
         # declared JSON type in the recorded projection as well as in the binding.
         numbers = [n for raw in ids if (n := element_id_or_none(raw)) is not None]
-        ident, _ = self.record({"ids": numbers, "text": [str(n) for n in numbers]})
+        ident = read_id()
         for typ in ("int", "integer", "string"):
             field = "text" if typ == "string" else "ids"
             self.choices_cache[source, typ] = [
@@ -133,12 +128,17 @@ class Reads:
             return self.levels
         key = kind, compact(sorted(args.items()))
         if key not in self.cache:
-            result = (await call_tool("query", {"kind": kind, "args": args}, self.session)).result
-            if result.get("error") == "revit_unreachable":
-                raise ApiError(503, "revit_unreachable", result.get("message"))
+            try:
+                result = await run_query(RevitQueryExecutor(await current().revit.client()), kind, args)
+            except OSError as exc:
+                raise ApiError(503, "revit_unreachable", str(exc)) from None
+            except ApiError:
+                raise
+            except Exception as exc:
+                raise ValueError(f"query_failed: {type(exc).__name__}: {exc}") from exc
             if "error" in result:
                 raise ValueError(compact(result))
-            self.cache[key] = self.record(result)
+            self.cache[key] = read_id(), result
             if kind == "elements" and "link_id" not in args and result["total"] == len(result["items"]):
                 self.element_choices("elements:" + result["category"], [r["id"] for r in result["items"]])
         return self.cache[key]
@@ -171,7 +171,7 @@ class Reads:
         except RevitQueryError as exc:
             raise ApiError(422, "invalid_spec", str(exc)) from None
         if found.issuperset(ids):
-            ident, _ = self.record({"ids": ids, "value": value})
+            ident = read_id()
             return [(value, f"result:{ident}#value")]
 
     async def choices(self, p, *, supplied=None):
@@ -202,7 +202,7 @@ class Reads:
             if source.partition(":")[0] == "elements":
                 self.element_choices(source, [row["value"] for row in options[p["name"]]])
                 return self.choices_cache.get(key, [])
-            ident, data = self.record({"items": options[p["name"]]})
+            ident, data = read_id(), {"items": options[p["name"]]}
             field = "value"
         options = [(row[field], f"result:{ident}#items.{i}.{field}") for i, row in enumerate(data["items"])]
         self.values.update((compact(v), v if isinstance(v, str) else compact(v)) for v, _ in options)

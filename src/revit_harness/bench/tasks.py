@@ -1,4 +1,4 @@
-"""Validation of the web host's task sets and run labels."""
+"""Validation of benchmark task sets and run labels."""
 import re
 import string
 import unicodedata
@@ -29,6 +29,9 @@ def load_tasks(source: Path | bytes) -> list[dict]:
         if not isinstance(task_id, str) or not task_id or task_id in ids:
             raise ValueError("Task IDs must be nonempty unique strings")
         ids.add(task_id)
+        fields = {"id", "kind", "message", "answers", "expect_text", "expect", "requires", "execution", "placeholder_ids"}
+        if task.keys() - fields:
+            raise ValueError(f"{task_id}: unknown task field")
         if task.get("kind") not in ("chat", "query", "tool", "none", "ask"):
             raise ValueError(f"{task_id}: invalid kind")
         if not isinstance(task.get("message"), str) or not task["message"].strip():
@@ -48,13 +51,6 @@ def load_tasks(source: Path | bytes) -> list[dict]:
                 needle = normalized.strip(" " + string.punctuation + punctuation) or normalized
                 if needle in message:
                     raise ValueError(f"{task_id}: expect_text value {value!r} occurs in the task message")
-        mentions = task.get("mentions", [])
-        if not isinstance(mentions, list) or len(mentions) > 20:
-            raise ValueError(f"{task_id}: mentions must be a list of at most 20")
-        for item in mentions:
-            problem = mention_problem(item)
-            if problem:
-                raise ValueError(f"{task_id}: invalid mentions: {problem}")
         requires = task.get("requires", [])
         if not isinstance(requires, list) or any(
             not isinstance(name, str) or not REQUIRE.fullmatch(name) for name in requires
@@ -68,12 +64,8 @@ def load_tasks(source: Path | bytes) -> list[dict]:
         expect = task.get("expect", {})
         if not isinstance(expect, dict) or not isinstance(expect.get("params", {}), dict):
             raise ValueError(f"{task_id}: expect and params must be objects")
-        pick_params = expect.get("pick_params", {})
-        if not isinstance(pick_params, dict) or any(
-            not isinstance(name, str) or not name or type(index) is not int or not 0 <= index < len(mentions)
-            for name, index in pick_params.items()
-        ):
-            raise ValueError(f"{task_id}: expect.pick_params maps parameter names to valid mention indexes")
+        if expect.keys() - {"tool", "params", "max_turns"}:
+            raise ValueError(f"{task_id}: unknown expect field")
         maximum = expect.get("max_turns", 3)
         if type(maximum) is not int or maximum < 1:
             raise ValueError(f"{task_id}: max_turns must be a positive integer")
@@ -81,34 +73,6 @@ def load_tasks(source: Path | bytes) -> list[dict]:
             if not isinstance(expect.get("tool"), str) or not expect["tool"]:
                 raise ValueError(f"{task_id}: expect.tool must name a tool")
     return tasks
-
-
-OST_CATEGORY = re.compile(r"OST_[A-Za-z0-9_]+")
-
-
-def mention_problem(item: object) -> str | None:
-    """What is wrong with one task mention, or None: ``{kind, id}`` (an integer id) or
-    ``{kind, pick: {name | first: true, category?}}`` (category: the OST_* name, for a type
-    or selected element; required for types)."""
-    if not isinstance(item, dict) or item.get("kind") not in ("level", "type", "link", "element"):
-        return "kind is level, type, link or element"
-    if "pick" not in item:
-        return None if type(item.get("id")) is int else "an id is an integer"
-    pick = item["pick"]
-    if set(item) != {"kind", "pick"} or not isinstance(pick, dict) or not set(pick) <= {"name", "first", "category"}:
-        return "a pick is {kind, pick: {name | first: true, category?}}"
-    if ("name" in pick) == ("first" in pick):
-        return "a pick has a name or first: true"
-    if "name" in pick and (not isinstance(pick["name"], str) or not pick["name"].strip()):
-        return "a pick's name is nonempty text"
-    if "first" in pick and pick["first"] is not True:
-        return "first is true"
-    if item["kind"] == "type" or "category" in pick:
-        if item["kind"] not in ("type", "element"):
-            return "only type and element picks take a category"
-        if not isinstance(pick.get("category"), str) or not OST_CATEGORY.fullmatch(pick["category"]):
-            return "category must be an OST_* name"
-    return None
 
 
 def is_loopback_host(host: str) -> bool:

@@ -24,8 +24,7 @@ DEFAULT_OUT = Path("bench-results")
 
 
 def task_file(value):
-    bundled = {"default": "tasks.yml", "supervisor": "tasks-supervisor.yml"}
-    return Path(__file__).with_name(bundled[value]) if value in bundled else Path(value)
+    return Path(__file__).with_name("tasks.yml") if value == "default" else Path(value)
 
 
 def add_bench(commands, common_options):
@@ -36,20 +35,14 @@ def add_bench(commands, common_options):
     run.add_argument("--label", help="new result file name (required for measurement)")
     run.add_argument("--profile", dest="profiles", action="extend", nargs="+", metavar="NAME",
                      help="profiles to compare, in order (repeatable)")
-    run.add_argument("--tasks", type=task_file, default="default", help="default, supervisor or a YAML path")
+    run.add_argument("--tasks", type=task_file, default="default", help="default or a YAML path")
     run.add_argument("--list-tasks", action="store_true", help="show selected task ids, kinds and skip reasons")
     run.add_argument("--repeat", type=int, default=1, metavar="N")
     run.add_argument("--only", action="extend", nargs="+", metavar="ID")
-    run.add_argument("--execution-fixture", type=Path, metavar="FILE", help="synthetic JSON execution result")
-    run.add_argument("--entry", choices=("web", "terminal", "mcp", "neutral"), default="web",
-                     help="measure this host adapter (default: web)")
+    run.add_argument("--entry", choices=("neutral", "terminal", "mcp"), default="neutral",
+                     help="select the client approval instructions")
     run.add_argument("--run", choices=("confirm", "auto"), default="confirm",
-                     help="with --execute, confirm once or apply unattended evidence and step checks")
-    run.add_argument("--confirm", choices=("never", "once"), default="never",
-                     help="send one yes after a ready reconcile with no proposed card")
-    run.add_argument("--execute", action="store_true", help="run the accepted card in the open model")
-    run.add_argument("--i-understand-this-changes-the-model", action="store_true",
-                     help="acknowledge real execution in a disposable test model")
+                     help="confirm scores synthetic feedback (default). auto reports unattended refusals.")
     run.add_argument("--allow-remote", action="store_true", help="permit a non-loopback Revit host")
     run.add_argument("--skip-requires", action="append", metavar="NAME", help="repeatable or comma-separated")
     run.add_argument("--include-placeholder-ids", action="store_true")
@@ -142,7 +135,7 @@ def save(result, destination, output):
 async def command_run(args, output):
     from revit_bridge.revit.probe import check_connection
     from revit_harness import cli
-    from .runner import DEFAULT_EXECUTION, RunOptions, run_profile, skip_reason
+    from .runner import RunOptions, run_profile, skip_reason
 
     skip = skip_requirements(args.skip_requires)
     if args.list_tasks:
@@ -158,10 +151,6 @@ async def command_run(args, output):
         return 0
     if args.label is None:
         raise ValueError("--label is required for measurement")
-    if args.execute and not args.i_understand_this_changes_the_model:
-        raise ValueError("--execute requires --i-understand-this-changes-the-model")
-    if args.execute and args.execution_fixture:
-        raise ValueError("--execute and --execution-fixture cannot be combined")
     redactor = output.redactor
     # Build before diagnosing task data: configured model keys also redact parser errors.
     h, _, trace = cli.build(cli.BuildOptions.from_cli(args), redactor=redactor)
@@ -177,32 +166,27 @@ async def command_run(args, output):
     for prefix in prefixes:
         check_label(prefix, args.repeat)
     raw, tasks = selected_tasks(args)
-    fixture = DEFAULT_EXECUTION
-    if args.execution_fixture:
-        fixture = json.loads(args.execution_fixture.read_text(encoding="utf-8"))
-        if not isinstance(fixture, dict):
-            raise ValueError("Execution fixture must be a JSON object")
-    options = RunOptions(fixture=fixture, timeout=args.timeout, execute=args.execute, unattended=args.run == "auto",
+    options = RunOptions(timeout=args.timeout, unattended=args.run == "auto",
                          skip_requires=skip, include_placeholder_ids=args.include_placeholder_ids,
-                         keep_events=args.keep_events, confirm_once=args.confirm == "once")
+                         keep_events=args.keep_events)
     args.out.mkdir(parents=True, exist_ok=True)
     destination = args.out / (args.label + ".json")
     if destination.exists():
         raise ValueError(f"{destination} exists. Choose another label or directory.")
-    if args.execute:
-        output.diagnostic("WARNING: --execute can create, change or delete elements for each profile and repeat. "
-                          "Use a throwaway copy of the model.")
     if args.trace_requests:
         output.diagnostic("Request traces contain the conversation, model requests and replies.")
-    roles = {}
-    role_names = {p: h.registry.profile(p).model_roles for p in profiles}
-    for role in dict.fromkeys(role for names in role_names.values() for role in names):
-        target = await h.ports.models.resolve(role)
-        roles[role] = {"entry": target.entry, "model": target.model}
+    routing = {}
+    for name in profiles:
+        profile = h.registry.profile(name)
+        target = (await h.ports.models.resolve_entry(profile.model) if profile.model
+                  else await h.ports.models.resolve("planner"))
+        if not target or not target.llm.configured:
+            raise ConfigError(f"Profile {name}: set the planner model's API key in the environment.")
+        routing[name] = {"planner": {"entry": target.entry, "model": target.model}}
     result = {"version": 3, "package_version": __version__, "label": args.label, "profiles": profiles,
               "tasks_file": str(args.tasks), "tasks_sha256": hashlib.sha256(raw.replace(b"\r\n", b"\n")).hexdigest(),
               "repeat": args.repeat, "entry": args.entry,
-              "mode": "execute" if args.execute else "synthetic", "skip_requires": list(skip),
+              "mode": "synthetic", "skip_requires": list(skip),
               "include_placeholder_ids": args.include_placeholder_ids, "incomplete": True, "runs": []}
 
     exit_code = 0
@@ -231,7 +215,7 @@ async def command_run(args, output):
                             raise ApiError(503, "revit_unreachable", health.get("error") or "Revit did not answer")
                 except TimeoutError:
                     raise ApiError(503, "revit_unreachable", "Revit connection timed out") from None
-            host = {"revit_bridge_version": version("revit-bridge"), "tool_count": len(h.ports.revit.list_packs())}
+            bridge = {"revit_bridge_version": version("revit-bridge"), "tool_count": len(h.ports.revit.list_packs())}
             with destination.open("x", encoding="utf-8") as reserved:
                 json.dump(redactor.clean(result), reserved)
             with stop_after_task() as stop:
@@ -240,7 +224,7 @@ async def command_run(args, output):
                         break
                     record = await run_profile(h, trace, profile, prefix, tasks, args.repeat, options,
                                                stop=stop, finished_task=finished)
-                    result["runs"].append({**record, "roles": {r: roles[r] for r in role_names[profile]}, "host": host})
+                    result["runs"].append({**record, "roles": routing[profile], "bridge": bridge})
                 result["incomplete"] = stop.is_set()
     finally:
         await h.ports.revit.disconnect()
@@ -248,8 +232,7 @@ async def command_run(args, output):
     path = redactor.clean(str(save(result, destination, output)))
     if args.json:
         line("final", exit_code=exit_code, path=path, incomplete=result["incomplete"],
-             runs=[{"profile": p["profile"], "summary": p["summary"],
-                    "cross_checks": [r["trace_usage"] for r in p["runs"]]} for p in result["runs"]])
+             runs=[{"profile": p["profile"], "summary": p["summary"]} for p in result["runs"]])
     else:
         print_profiles(result["runs"])
         print(("Interrupted. Partial results saved to " if result["incomplete"] else "Saved to ") + path)

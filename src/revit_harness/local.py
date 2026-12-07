@@ -1,8 +1,6 @@
 """Revit ports for the local TCP add-in and the package's on-disk stores."""
 from __future__ import annotations
 
-import asyncio
-
 from revit_bridge.capabilities import ToolStore
 from revit_bridge.evidence.ledger import Ledger
 from revit_bridge.execution import run_pack
@@ -12,9 +10,6 @@ from revit_bridge.spec.models import TaskSpec
 
 from revit_harness import packs
 from revit_harness.errors import revit_unreachable
-from revit_harness.mention_check import bound_picks, changed_pick
-from revit_harness.selection import DeviceSelection, SELECTION_WRITERS
-from revit_harness.session import Session
 
 
 class LocalRevit:
@@ -28,7 +23,6 @@ class LocalRevit:
         self.store = store if store is not None else ToolStore()
         self.gate = gate if gate is not None else Gate()
         self.ledger = ledger if ledger is not None else Ledger()
-        self.device_selection = DeviceSelection()
 
     async def client(self) -> RevitClient:
         try:
@@ -45,12 +39,11 @@ class LocalRevit:
             await self._client.disconnect()
 
     snapshot_now = staticmethod(packs.snapshot_now)
-    parse_snapshot = staticmethod(packs.parse_snapshot)
     require_tool_name = staticmethod(packs.require_tool_name)
     execution_payload = staticmethod(packs._execution_payload)
 
-    def list_packs(self, *, directory: bool = False, catalog: bool = False) -> list[dict]:
-        return packs.list_packs(self.store, directory=directory, catalog=catalog)
+    def list_packs(self, *, catalog: bool = False) -> list[dict]:
+        return packs.list_packs(self.store, catalog=catalog)
 
     def pack_for(self, spec: TaskSpec):
         return packs.pack_for(spec, self.store)
@@ -58,30 +51,8 @@ class LocalRevit:
     def pack_origin(self, name: str):
         return packs.pack_origin(self.store, name)
 
-    async def recheck_picks(self, spec: TaskSpec, session: Session):
-        # TODO(mentions): read each bound pick again. Until then it cannot be verified.
-        return [changed_pick(binding, selected, None)
-                for binding, selected in bound_picks(spec, session.picks_for(self.scope))]
-
     async def run_pack(self, *, store: ToolStore, client: RevitClient, name: str, params: dict, token: str):
         self.require_tool_name(name)
         options = dict(store=store, client=client, gate=self.gate, ledger=self.ledger,
                        name=name, params=params, token=token, host=self.host, scope=self.scope)
-        if name not in SELECTION_WRITERS:
-            return await run_pack(**options)
-        device = self.device_selection
-        device.writes += 1
-        device.generation += 1
-        device.last_read = 0.0
-        try:
-            result = await run_pack(**options)
-            if result.success:
-                await device.mark_write(client)
-            return result
-        except (Exception, asyncio.CancelledError):
-            # A command in flight may already have changed the selection.
-            device.assistant, device.after_write = True, None
-            raise
-        finally:
-            device.writes -= 1
-            device.last_read = 0.0
+        return await run_pack(**options)

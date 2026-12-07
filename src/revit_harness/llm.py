@@ -84,8 +84,6 @@ class ModelTarget:
     max_tokens_param: str | None = None
     reasoning_effort: str | None = None
     timeout_s: int | None = None
-    entry_max_tokens: bool = False                 # max_tokens is the entry's own
-    vision: bool = False
     title: str | None = None
 
     @property
@@ -1041,18 +1039,3 @@ async def stream_responses(
         yield text
     if calls:
         yield calls
-
-
-# -- SSE frames --------------------------------------------------------------------
-
-def format_sse(data: str) -> str:
-    """One SSE frame carrying a JSON-encoded string token."""
-    return f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
-
-
-def format_sse_event(event: str, data) -> str:
-    # Structured events can also include a package tool's raw result.
-    return f"event: {event}\ndata: {clean_surrogates(json.dumps(data, ensure_ascii=False))}\n\n"
-
-
-SSE_DONE = "event: done\ndata: [DONE]\n\n"

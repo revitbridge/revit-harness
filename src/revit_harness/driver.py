@@ -1,6 +1,5 @@
 """Form composition, presentation labels and JSON turn outcomes."""
 import re
-from dataclasses import dataclass
 
 from revit_harness.errors import ApiError
 from revit_harness.session import MAX_MESSAGE_CHARS
@@ -25,27 +24,15 @@ def form_reply(form, replies, language):
     for index, question in enumerate(form["questions"], 1):
         labels = [item["label"] for item in answers["items"] if item["id"] == question["id"]]
         lines.append(f"{index}. {question['text']}{colon}{comma.join(labels)}")
-    # QuestionForm.tsx slices the displayed message in UTF-16 code units.
+    # Bound the displayed reply in UTF-16 code units.
     encoded = "\n".join(lines).encode("utf-16-le", errors="surrogatepass")
     # A split surrogate displays as U+FFFD and must remain encodable for the model.
     return encoded[:2 * MAX_MESSAGE_CHARS].decode("utf-16-le", errors="replace"), answers
 
 
-@dataclass
-class DesignerInput:
-    original: str | None = None
-
-    def message(self, harness, session, text, *, answers=None, language=None, **options):
-        if answers is None:
-            self.original = text
-        return harness.message(session, text, answers=answers, language=message_language(text, language), **options)
-
-
 def outcome(harness, session, turn_events, *, redactor) -> dict:
     """Summarize engine state and the displayed events without transport policy or usage."""
     result = {"session_id": session.session_id, "state": "answered"}
-    if session.plan:
-        result.update(plan=session.plan.event(), state="plan" if session.plan.current else "answered")
     tokens = []
     errors = []
     for event in turn_events:
@@ -53,7 +40,7 @@ def outcome(harness, session, turn_events, *, redactor) -> dict:
             tokens.append(event.data)
         elif event.name == "spec":
             result.update(card=event.data, state="card")
-        elif event.name in ("execution", "review"):
+        elif event.name == "execution":
             result[event.name] = event.data
         elif event.name == "error":
             errors.append(event.data)

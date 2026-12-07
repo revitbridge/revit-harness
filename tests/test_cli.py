@@ -47,16 +47,12 @@ def test_file_routing_and_key_status(cli, tmp_path, monkeypatch):
         "roles: {planner: normal, analyst: small}\n", encoding="ascii")
     (tmp_path / "harness.yml").write_bytes((ROOT / "harness.example.yml").read_bytes())
     check = cli("check", "--json")
-    assert check.returncode == 0 and not check.stderr
+    assert check.returncode == 0 and check.stderr.strip() == "Unused model roles: analyst"
     data = json.loads(check.stdout)
-    roles = data["roles"]
-    assert set(roles) == {"analyst", "scout", "looker", "planner", "reviewer", "supervisor", "optimizer"}
-    assert roles["scout"] == roles["analyst"] == {"entry": "small", "model": "small-model", "key": "missing"}
-    for role in ("planner", "supervisor", "optimizer", "looker", "reviewer"):
-        assert roles[role] == {"entry": "normal", "model": "main-model", "key": "set"}
+    assert data["roles"] == {"planner": {"entry": "normal", "model": "main-model", "key": "set"}}
     assert "measured" in {p["name"] for p in data["profiles"]}
     check = cli("check")
-    assert check.returncode == 0 and "key=set" in check.stdout and "key=missing" in check.stdout
+    assert check.returncode == 0 and "key=set" in check.stdout
 
 
 def test_environment_check(cli, monkeypatch):
@@ -102,49 +98,28 @@ def test_text_check_escapes_unencodable_model_names(tmp_path, monkeypatch, encod
     assert stderr.errors == "backslashreplace" and stderr.buffer.getvalue() == b""
 
 
-def test_check_rejects_an_undefined_escalation_entry(cli, tmp_path):
+def test_check_rejects_an_undefined_profile_model(cli, tmp_path):
     path = tmp_path / "harness.yml"
-    path.write_text("profiles: {audited: {base: roles, escalate: {planner: missing}}}\n", encoding="ascii")
+    path.write_text("profiles: {audited: {base: lean, model: missing}}\n", encoding="ascii")
     result = cli("check", "--models", ROOT / "models.example.yml", "--harness", path)
     assert result.returncode == 2
-    assert "profiles.audited.escalate.planner: entry missing" in result.stderr
-
-
-def test_check_labels_long_entry_names_in_roles_and_escalations(cli, tmp_path):
-    long_name = "long-model-entry-name"
-    (tmp_path / "models.yml").write_text(
-        "models:\n  main: {base_url: https://example.org, model: m, api_key_env: R1_TEST_KEY}\n"
-        f"  {long_name}: {{base_url: https://example.org, model: m2, api_key_env: R1_TEST_KEY}}\n"
-        f"roles: {{planner: main, analyst: {long_name}}}\n", encoding="ascii")
-    (tmp_path / "harness.yml").write_text(
-        f"profiles: {{audited: {{base: roles, escalate: {{planner: {long_name}}}}}}}\n", encoding="ascii")
-    result = cli("check", "--json")
-    assert result.returncode == 0 and long_name not in result.stdout
-    data = json.loads(result.stdout)
-    assert data["roles"]["analyst"]["entry"] == "<entry #2>"
-    assert data["profiles"][-1]["escalate"] == {"planner": "<entry #2>"}
-    text = cli("check")
-    assert text.returncode == 0 and long_name not in text.stdout and "planner=<entry #2>" in text.stdout
+    assert "profiles.audited.model: entry missing" in result.stderr
 
 
 def test_profiles(cli, tmp_path):
-    assert len(json.loads(cli("profiles", "--json").stdout)["profiles"]) == 4
+    assert len(json.loads(cli("profiles", "--json").stdout)["profiles"]) == 1
     path = tmp_path / "custom.yml"
-    path.write_text("profiles:\n  audited:\n    base: roles_analyst\n    roles: {reviewer: on, scout: on}\n"
-                    "    escalate: {planner: strong}\n    budget: {model_calls: 9, seconds: 90}\n"
+    path.write_text("profiles: {audited: {base: lean, model: strong, budget: {model_calls: 2, seconds: 90}}}\n"
                     "default: audited\n", encoding="ascii")
     result = cli("profiles", "--harness", path, "--json")
     assert result.returncode == 0
     document = json.loads(result.stdout)
     assert document["default"] == "audited"
     profiles = {p["name"]: p for p in document["profiles"]}
-    assert set(profiles) == {"single", "roles", "roles_analyst", "lean", "audited"}
-    assert profiles["lean"]["roles"] == ["planner"]
-    audited = profiles["audited"]
-    assert audited["base"] == "roles_analyst"
-    assert set(audited["roles"]) == {"analyst", "planner", "supervisor", "reviewer", "scout"}
-    assert audited["escalate"] == {"planner": "strong"}
-    assert audited["budget"] == {"model_calls": 9, "seconds": 90}
+    assert set(profiles) == {"lean", "audited"}
+    assert profiles["audited"]["roles"] == ["planner"]
+    assert profiles["audited"]["model"] == "strong"
+    assert profiles["audited"]["budget"] == {"model_calls": 2, "seconds": 90}
     text = cli("profiles", "--harness", path)
     assert text.returncode == 0 and "audited" in text.stdout and "seconds=90" in text.stdout
 
@@ -174,3 +149,20 @@ def test_missing_explicit_file(cli, option):
 def test_unavailable_command(cli, name):
     result = cli(name)
     assert result.returncode == 2 and "not available in this version" in result.stderr
+
+
+def test_check_labels_long_entry_names_in_routing_and_profiles(cli, tmp_path):
+    long_name = "long-model-entry-name"
+    (tmp_path / "models.yml").write_text(
+        "models:\n  main: {base_url: https://example.org, model: m, api_key_env: R1_TEST_KEY}\n"
+        f"  {long_name}: {{base_url: https://example.org, model: m2, api_key_env: R1_TEST_KEY}}\n"
+        f"roles: {{planner: main}}\n", encoding="ascii")
+    (tmp_path / "harness.yml").write_text(
+        f"profiles: {{audited: {{base: lean, model: {long_name}}}}}\ndefault: audited\n", encoding="ascii")
+    result = cli("check", "--json")
+    assert result.returncode == 0 and long_name not in result.stdout
+    data = json.loads(result.stdout)
+    assert data["roles"]["planner"]["entry"] == "<entry #2>"
+    assert data["profiles"][-1]["model"] == "<entry #2>"
+    text = cli("check")
+    assert text.returncode == 0 and long_name not in text.stdout and "planner=<entry #2>" in text.stdout

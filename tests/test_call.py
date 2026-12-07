@@ -12,7 +12,7 @@ from tests.fake_revit import FakeRevit, SNAPSHOT_RESULT, model_handler
 from tests.test_command_line import cli, writes
 from tests.test_engine import data
 from tests.test_mcp_server import anyio_backend, call, connect, server
-from tests.test_tools import WALL
+from tests.fake_revit import WALL
 
 
 PARAMS = {**WALL, "type_name": "OST_Walls-TypeA"}

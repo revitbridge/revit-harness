@@ -14,7 +14,6 @@ from mcp.server.stdio import stdio_server
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from revit_harness import cli
-from revit_harness.catalogue import TOOL_NAMES
 from revit_harness.config_file import ConfigError
 from revit_harness.console import Output
 from revit_harness.driver import raise_for_status, request_label
@@ -42,12 +41,12 @@ class Arguments(BaseModel):
 
 
 class Request(Arguments):
-    """Send one designer message to the configured Revit roles. Sessions live in this server process's memory.
-    This turn can read Revit and prepare a proposal. It returns assistant text, a card, a form, a plan or an error."""
+    """Send one designer message to the configured planner. Sessions live in this server process's memory.
+    This turn can read Revit and prepare a proposal. It returns assistant text, a card, a form or an error."""
 
     message: str = Field(max_length=MAX_MESSAGE_CHARS, description="The designer's message in their own words.")
     session_id: str | None = Field(None, description=SESSION_ID + " Omit to start a new conversation.")
-    profile: str | None = Field(None, description="Optional owner-configured role profile for this turn.")
+    profile: str | None = Field(None, description="Optional owner-configured lean profile for this turn.")
     language: Literal["en", "zh"] | None = Field(None, description="Optional reply language, English or Chinese.")
 
 
@@ -65,8 +64,7 @@ class Existing(Arguments):
 
 
 class Answer(Existing):
-    """Answer the session's open question form. For a selection prompt, select elements in Revit
-    or send a text reply through harness_request. Returns the next turn, including any proposed card."""
+    """Answer the session's open question form. Returns the next turn, including any proposed card."""
 
     answers: list[str] = Field(description="One reply per question in display order. Use a label or option number, "
                                "comma-separated choices for multiple selection, or free text where allowed.")
@@ -75,7 +73,6 @@ class Answer(Existing):
 class Confirm(Existing):
     """Confirm the pending, ready card under the owner's confirmation mode. Returns the execution receipt and report."""
 
-    step_id: str | None = Field(None, description="For a plan, the current unfinished step ID shown on the card.")
 
 
 class Decline(Existing):
@@ -84,7 +81,7 @@ class Decline(Existing):
 
 class Status(Arguments):
     """Inspect the owner's model routing, key availability, Revit connection and confirmation mode.
-    Supply a session ID to see its pending card, questions, plan and total usage."""
+    Supply a session ID to see its pending card, questions and total usage."""
 
     session_id: str | None = Field(None, description=SESSION_ID + " Omit to inspect the server configuration.")
 
@@ -97,12 +94,10 @@ TURN_RESULT = {
     "required": ["session_id", "state", "text", "usage"],
     "properties": {
         "session_id": {"type": ["string", "null"], "description": "Use this ID for follow-up calls."},
-        "state": {"enum": ["answered", "card", "form", "plan", "error"]},
+        "state": {"enum": ["answered", "card", "form", "error"]},
         "text": {"type": "string", "description": "Assistant reply, execution report or error detail."},
         "card": {"type": "object", "description": "Engine spec, displayed card, reconciliation and confirmation policy."},
-        "form": {"type": "object", "description": "Open questions, option labels and IDs, or a selection prompt."},
-        "plan": {"type": "object", "description": "Plan ID and ordered steps with their statuses."},
-        "review": {"type": "object", "description": "Reviewer's verdict on the proposal."},
+        "form": {"type": "object", "description": "Open questions, option labels and IDs."},
         "execution": {"type": "object", "description": "Revit execution receipt."},
         "confirm": {"type": "object", "description": "On refusal, the decision and its reason code."},
         "errors": {"type": "array", "items": {"type": "object"}},
@@ -237,7 +232,7 @@ def _prompt_field(value, redactor, *, label=False):
     return shown
 
 
-def approval_prompt(spec, pack, redactor, *, structured=False, lean_model=False):
+def approval_prompt(spec, pack, redactor, *, structured=False):
     projection = spec.execution_projection()
     params = projection["params"]
     declared = {p["name"]: p for p in pack.parameters}
@@ -265,9 +260,9 @@ def approval_prompt(spec, pack, redactor, *, structured=False, lean_model=False)
                 shown += " (not declared by the tool)"
             elif sent_null:
                 shown += " (default; the request sent null)"
-            elif unset or ((structured or lean_model) and binding and binding.source == "default"):
+            elif unset or (binding and binding.source == "default"):
                 shown += " (default, not set by the request)"
-        if lean_model and binding and binding.source in ("designer", "preference"):
+        if not structured and binding and binding.source in ("designer", "preference"):
             shown += " (" + request_label(binding.source, spec.language == "zh") + ")"
         lines.append(f"  {_prompt_field(name, redactor, label=True)} = {shown}")
     if spec.task:
@@ -335,7 +330,7 @@ class MCPHost:
     async def dispatch(self, ctx, args):
         if isinstance(args, Status) and args.session_id is None:
             models = self.h.ports.models
-            rows = cli.routing(models.models, models.allow_http, self.h.profile.model_roles)
+            rows = cli.routing(models.models, models.allow_http, self.h.profile.model)
             try:
                 await self.h.ports.revit.client()
                 reachable = True
@@ -363,13 +358,11 @@ class MCPHost:
                 elif isinstance(args, Answer):
                     stream = self.service.turn_answer(sid, args.answers)
                 else:
-                    stream = self.service.approval_respond(sid, "approve", args.step_id)
+                    stream = self.service.approval_respond(sid, "approve")
                 result = await self.consume(ctx, stream)
             sid = result["session_id"]
             result = self.present(result)
         except Exception as exc:
-            if isinstance(exc, ApiError) and exc.payload.get("error") == "invalid_answers" and exc.payload.get("selection"):
-                exc = ApiError(422, "invalid_answers", "Select elements in Revit or send a text reply through harness_request.")
             sid = getattr(exc, "thread_id", sid)
             result = error_result(sid, exc, self.output)
             if result["code"] == "excluded_tool":
@@ -390,7 +383,7 @@ class MCPHost:
             decision = {"allowed": reason is None}
             if reason:
                 decision["reason"] = reason
-            if reason not in ("stale", "prompt_unsafe"):
+            if reason != "prompt_unsafe":
                 decision["how"] = HOW[self.mode]
             result["card"]["confirm"] = decision
             if deciding and refusal:
@@ -399,9 +392,9 @@ class MCPHost:
                                    "revit-harness chat or start the server with another confirmation mode.")
         return result
 
-    async def prompt(self, spec, pack, structured, lean_model):
+    async def prompt(self, spec, pack, structured):
         ctx = self.context.get()
-        prompt = approval_prompt(spec, pack, self.redactor, structured=structured, lean_model=lean_model) if pack else None
+        prompt = approval_prompt(spec, pack, self.redactor, structured=structured) if pack else None
         if prompt is None:
             return "prompt_unsafe"
         schema = {"type": "object", "properties": {"yes": {"type": "boolean", "title": "Execute this change?"}},
@@ -416,7 +409,7 @@ class MCPHost:
 
     async def consume(self, ctx, stream):
         progress = 0
-        known = TOOL_NAMES
+        known = {"query", "run", "describe", "ask"}
         async with aclosing(stream):
             async for frame in stream:
                 event, data = frame["event"], frame["data"]
@@ -425,8 +418,6 @@ class MCPHost:
                     return data
                 if event == "stage" and data["status"] == "start":
                     name = data["model"]
-                    if "mode" in data and self.h.registry.profile(data["mode"]).base == "lean":
-                        known = TOOL_NAMES.union(("run", "describe", "ask"))
                 elif event == "tool" and data["status"] == "running":
                     name = data["name"] if data["name"] in known else "unknown_tool"
                 else:

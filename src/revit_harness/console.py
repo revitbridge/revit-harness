@@ -141,8 +141,6 @@ class Output:
             for item in [*data["errors"], *report.get("conflicts", []), *report.get("questions", []),
                          *report.get("interpretations_required", [])]:
                 self.line("  " + json.dumps(item, ensure_ascii=False))
-            if data.get("reconcile_error"):
-                self.line("  " + json.dumps(data["reconcile_error"], ensure_ascii=False))
         elif name == "questions":
             for i, q in enumerate(data["questions"], 1):
                 self.line(f"{i}. {q['text']} [{q['id']}]")
@@ -152,13 +150,6 @@ class Output:
                     self.line("   Separate multiple choices with commas.")
                 if q.get("allow_other"):
                     self.line("   Or type another answer.")
-        elif name == "ask_selection":
-            self.line(data["selection"]["prompt"])
-        elif name == "plan":
-            for i, step in enumerate(data["steps"], 1):
-                self.line(f"{i}. {step['title']} [{step['status']}]")
-        elif name == "review":
-            self.line(f"Review ({data['verdict']}): {data['note']}")
         elif name == "execution":
             self.line("Execution: " + json.dumps(data, ensure_ascii=False))
         elif name == "error":
@@ -186,7 +177,7 @@ class Console:
         self.out = output
         self.reader = reader
         approvals = Approvals.cli(getattr(args, "confirm", None), reader.isatty())
-        self.service = Service(harness, approvals, run_label=args.label, stop_after_plan_report=True,
+        self.service = Service(harness, approvals, run_label=args.label,
                                on_decision=self.show_decision)
         self.usage = harness.ports.call_log.totals
         self.unattended = approvals.mode == "unattended"
@@ -229,8 +220,6 @@ class Console:
             if event.name == "spec":
                 self.card_event = data
                 proposed = True
-                if (data.get("reconcile_error") or {}).get("error") == "revit_unreachable":
-                    code = 5
             if event.name == "error":
                 code = code or (5 if data.get("error") == "revit_unreachable" else 4)
             if event.name == "execution":
@@ -315,7 +304,7 @@ class Console:
 
     async def answer_forms(self, code):
         while not code and (form := self.status.get("form")):
-            if not self.reader.isatty() or form.get("selection"):
+            if not self.reader.isatty():
                 return 3
             try:
                 replies = [self.read_line(f"Answer {i + 1}> ") for i in range(len(form["questions"]))]
@@ -367,16 +356,7 @@ class Console:
         if code or not self.card_event:
             return code
         if self.args.confirm == "yes":
-            plan = self.status.get("plan")
-            code = await self.confirm(True)
-            if plan and len(plan["steps"]) > 1 and not code:
-                note = "Only the first card was confirmed. Use chat for a multi-step session."
-                self.out.state("plan", plan=self.status.get("plan", plan), note=note)
-                if not self.args.json:
-                    self.out.line(note)
-                self.outcome = "plan"
-                return 0
-            return await self.answer_forms(code)
+            return await self.confirm(True)
         pending = self.service.has_pending_card(self.thread_id)
         if pending and self.args.confirm == "ask" and self.reader.isatty():
             try:
@@ -403,7 +383,7 @@ class Console:
                 return name, value
             raise ConfigError("Invalid JSON command or value.")
         cmd = line.strip()
-        if cmd in ("/quit", "/usage", "/plan", "/card"):
+        if cmd in ("/quit", "/usage", "/card"):
             return cmd[1:], None
         if cmd == "/profile" or cmd.startswith("/profile "):
             return "profile", cmd[8:].strip()
@@ -466,13 +446,8 @@ class Console:
                 self.out.event(Event("spec", self.card_event))
             else:
                 self.out.line("No ready card.")
-        elif cmd == "plan":
-            if plan := self.status.get("plan"):
-                self.out.event(Event("plan", plan))
-            else:
-                self.out.line("No plan.")
         elif cmd == "usage":
-            totals = self.usage()
+            totals = self.usage(self.thread_id)
             for row in totals:
                 self.out.line(f"{row['role']}  {row['model']}  {_counts(row)}")
             if not totals:
