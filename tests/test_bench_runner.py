@@ -10,6 +10,8 @@ from revit_bridge.evidence.ledger import Ledger
 
 from revit_harness import cli
 from revit_harness.bench.commands import task_file
+from revit_harness.bench.runner import TaskTurn
+from revit_harness.errors import ApiError
 from revit_harness.trace import ObservedModels
 from tests.fake_model import FAKE_KEY
 from tests.fake_model import USAGE_SHAPES, text_turn, tool_turn
@@ -41,6 +43,21 @@ def bench(tmp_path, monkeypatch, revit, capsys):
         assert FAKE_KEY not in contents
         return json.loads(contents), out, err
     return invoke
+
+
+@pytest.mark.parametrize("wire", [False, True])
+def test_bench_task_error_is_safe_on_the_terminal(bench, monkeypatch, wire):
+    """Mutation: print a raw task failure or serialize bench events with literal C1 controls."""
+    async def fail(self, task):
+        raise ApiError(422, "invalid_spec", "Level\x1b[8m\x9b")
+
+    monkeypatch.setattr(TaskTurn, "run", fail)
+    saved, out, _ = bench([CHAT], *(["--json"] if wire else []))
+    raw = saved["runs"][0]["runs"][0]["tasks"][0]["error"]
+    assert raw.endswith("Level\x1b[8m\x9b")
+    assert r"Level\u001b[8m\u009b" in out and "\x1b" not in out and "\x9b" not in out
+    if wire:
+        assert json.loads(out.splitlines()[0])["task"]["error"] == raw
 
 
 @pytest.mark.parametrize("failure", ["model", "timeout"])

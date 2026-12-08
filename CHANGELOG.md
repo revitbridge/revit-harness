@@ -2,6 +2,26 @@
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-08
+
+### Changed
+
+- The spec in card events now includes `omitted_defaults` and `card_hint`.
+  The same proposal has a different `card_id` than in 0.1.0.
+- Every approval card lists all omitted pack defaults under "Pack defaults".
+  Task text in the stored spec fits on one line of at most 300 characters.
+- A prompt-field mismatch returns `invalid_spec`. If an omitted pack default
+  changes before approval, confirmation clears the card and returns `card_changed`
+  before execution.
+- Terminal output escapes control characters in model and Revit text and resets
+  terminal attributes before displaying an approval card on a TTY.
+
+### Security
+
+- Normalize task text before hashing the spec and escape control characters in
+  approval fields. The console, MCP prompts, app-server, embedded clients and
+  confirmation gate reject cards whose fields introduce extra lines.
+
 ## [0.1.0] - 2026-12-08
 
 ### Added

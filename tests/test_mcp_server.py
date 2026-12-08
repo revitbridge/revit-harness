@@ -76,7 +76,9 @@ async def call(client, name, *, progress=None, **arguments):
     response = await client.call_tool("harness_" + name, arguments, progress_callback=progress)
     assert FAKE_KEY not in response.model_dump_json()
     result = response.structured_content
-    assert isinstance(result, dict) and json.loads(response.content[0].text) == result
+    text = response.content[0].text
+    assert len(text.splitlines()) == 1
+    assert isinstance(result, dict) and json.loads(text) == result
     assert response.is_error == (result.get("state") == "error")
     return result
 
@@ -264,13 +266,14 @@ def test_approval_prompt_zero_parameters(task):
 
 
 def test_approval_prompt_omitted_parameters_with_and_without_defaults():
-    spec = TaskSpec.model_validate(spec_for("tool"))
+    spec = TaskSpec.model_validate({**spec_for("tool"), "language": "en"})
     pack = SimpleNamespace(parameters=[{"name": "thickness", "unit": "mm", "default": 0},
                                        {"name": "material", "default": None}, {"name": "finish"}])
     assert mcp_server.approval_prompt(spec, pack, Redactor()).splitlines()[1:-1] == [
         "  thickness = 0 mm (default, not set by the request)",
         "  material = null (default, not set by the request)",
         "  finish = (not set; the tool decides)",
+        "Pack defaults: thickness=0, material=null",
     ]
 
 
@@ -361,17 +364,22 @@ def test_truncated_object_keeps_json_delimiters_and_uses_redacted_digest():
 
 
 def test_prompt_text_escapes_line_breaks_and_other_controls():
+    def task_line(task):
+        spec = TaskSpec.model_validate({**spec_for("tool"), "task": task})
+        prompt = mcp_server.approval_prompt(spec, SimpleNamespace(parameters=[]), Redactor(), structured=True)
+        return prompt.removeprefix("Tool: tool\nTask: ")
+
     controls = "\r\n\v\f\x1c\x1d\x1e\x85\u2028\u2029\x00\t\x7f\u200b\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
-    assert mcp_server._prompt_text(controls) == (
+    assert task_line(controls) == (
         r"\r\n\u000b\f\u001c\u001d\u001e\u0085\u2028\u2029\u0000\t\u007f\u200b"
         r"\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
-    assert mcp_server._prompt_text("a" * 299 + "\u2028", max_length=300) == "a" * 299
+    assert task_line("a" * 299 + "\u2028") == "a" * 299
 
 
 def test_prompt_escapes_surrogates_private_use_and_unassigned_characters():
     text = "\ud800\ufffd\ue000\u0378"
     escaped = r"\ud800" + "\ufffd" + r"\ue000\u0378"
-    assert mcp_server._prompt_text(text) == escaped
+    assert mcp_server._prompt_field(text, Redactor()) == f'"{escaped}"'
     assert mcp_server._prompt_field([text], Redactor()) == f'["{escaped}"]'
 
 

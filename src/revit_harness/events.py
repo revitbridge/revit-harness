@@ -3,6 +3,7 @@ import json
 from dataclasses import dataclass
 from typing import Any
 
+from revit_harness.cards import line_json
 from revit_harness.llm import clean_surrogates
 
 
@@ -13,8 +14,8 @@ class Event:
 
 
 def to_json(event: Event) -> str:
-    return json.dumps(clean_surrogates({"event": event.name, "data": event.data}),
-                      ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    return line_json(clean_surrogates({"event": event.name, "data": event.data}),
+                     separators=(",", ":"), allow_nan=False)
 
 
 def from_json(line: str) -> Event:

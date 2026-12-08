@@ -468,7 +468,8 @@ class Service:
         try:
             return await self._drive(thread, session, emit, stream)
         finally:
-            if self.budget is not None and session.ready_card is not None:
+            # An unspent card may still be pending or have been invalidated before the gate.
+            if self.budget is not None and (session.ready_card is not None or session.spec is None):
                 self.budget.used -= 1
 
     async def call(self, tool, params, task=None, dry_run=False):

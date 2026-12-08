@@ -522,6 +522,7 @@ Tool: create_level
   name = "Level 3"
   elevation = 6000 mm
   create_plan_view = false (default, not set by the request)
+Pack defaults: create_plan_view=false
 Task (written by the model): Create Level 3 at 6000 mm.
 ```
 

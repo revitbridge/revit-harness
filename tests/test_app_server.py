@@ -39,7 +39,9 @@ class Peer:
     async def read(self):
         line = await asyncio.wait_for(asyncio.to_thread(self.p.stdout.readline), 10)
         assert line and FAKE_KEY.encode() not in line
-        frame = json.loads(line.decode("utf-8"))
+        text = line.decode("utf-8")
+        assert len(text.splitlines()) == 1
+        frame = json.loads(text)
         assert frame["jsonrpc"] == "2.0"
         return frame
 

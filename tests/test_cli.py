@@ -33,7 +33,7 @@ def cli(tmp_path, monkeypatch):
 
 def test_version(cli):
     result = cli("--version")
-    assert result.returncode == 0 and result.stdout.strip() == "revit-harness 0.1.0"
+    assert result.returncode == 0 and result.stdout.strip() == "revit-harness 0.1.1"
 
 
 def test_file_routing_and_key_status(cli, tmp_path, monkeypatch):

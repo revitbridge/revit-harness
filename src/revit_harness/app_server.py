@@ -9,6 +9,7 @@ from uuid import uuid4
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, ValidationError
 
 from revit_harness import __version__, cli
+from revit_harness.cards import line_json
 from revit_harness.config_file import ConfigError
 from revit_harness.console import Output
 from revit_harness.context import RawContext, context_error
@@ -102,7 +103,7 @@ class AppServer:
         self.running = set()
 
     def send(self, **message):
-        self.write(json.dumps({"jsonrpc": "2.0", **message}, ensure_ascii=False, allow_nan=False))
+        self.write(line_json({"jsonrpc": "2.0", **message}, allow_nan=False))
 
     def error(self, request_id, code, message, data=None):
         error = {"code": code, "message": self.redactor.clean(message)}
