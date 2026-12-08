@@ -64,6 +64,10 @@ class ViewRow(BaseModel):
     level: str | None
     id: int
 
+    def choice_label(self):
+        detail = f"{self.type}, {self.level}" if self.level else self.type
+        return f"{self.name} ({detail})"
+
 
 def _name_key(name):
     # OrdinalIgnoreCase compares characters without expansions (e.g. German sharp s to SS).
@@ -74,6 +78,16 @@ def _name_key(name):
         upper = ch.upper()
         parts.append(upper if len(upper) == 1 and ch.isascii() == upper.isascii() else ch)
     return "".join(parts)
+
+
+def matching_views(views, name):
+    key = _name_key(name)
+    return [v for v in views if _name_key(v.name) == key]
+
+
+def view_candidates(label, candidates):
+    choices = ", ".join(f"{v.name} ({v.type}, id {v.id})" for v in candidates)
+    return view_error_text(f"{label} {choices}")
 
 
 class ViewList(BaseModel):
@@ -89,7 +103,7 @@ class ViewList(BaseModel):
             raise ValueError("inconsistent view count or truncation flag")
         return self
 
-    def query(self, view_type, name_contains, evidence_id, *, limit):
+    def query(self, view_type, name_contains, evidence_id, *, limit, exposed=None):
         by_name = defaultdict(list)
         for view in self.views:
             by_name[_name_key(view.name)].append(view)
@@ -110,6 +124,10 @@ class ViewList(BaseModel):
             details = None
             if len(by_name[name]) > 1 and name not in reported:
                 details = [v.model_dump(include={"type", "level", "id"}) for v in by_name[name]]
+                if exposed is not None:
+                    for candidate, detail in zip(by_name[name], details):
+                        if candidate.name != view.name:
+                            detail["name"] = candidate.name
                 # The name occurs in the list and as the key of its complete candidate group.
                 group_cost = 2 * len(compact(view.name)) + 1 + len(compact(details)) + 2 * bool(reported)
                 if group_cost > remaining:
@@ -119,25 +137,27 @@ class ViewList(BaseModel):
                 result["truncated"] = True
                 continue
             result["items"].append(row)
+            if exposed is not None:
+                exposed[view.id] = view
             if details is not None:
                 reported.add(name)
                 result["shared_names"].append(view.name)
                 result["shared_views"][view.name] = details
+                if exposed is not None:
+                    exposed.update((v.id, v) for v in by_name[name])
             remaining -= cost
         return result
 
     def validate_name(self, name: str) -> bool:
         """Raise for a known invalid choice. Return False for a name missing from a partial list."""
-        key = _name_key(name)
-        matches = [v for v in self.views if _name_key(v.name) == key]
+        matches = matching_views(self.views, name)
         if len(matches) > 1:
             label, candidates = "Matching views:", matches
         elif not matches and not self.truncated:
             label, candidates = "Available views:", self.views
         else:
             return bool(matches)
-        choices = ", ".join(f"{v.name} ({v.type}, id {v.id})" for v in candidates)
-        raise ApiError(422, "invalid_choice", view_error_text(f"{label} {choices}"))
+        raise ApiError(422, "invalid_choice", view_candidates(label, candidates))
 
 
 def view_error_text(text):

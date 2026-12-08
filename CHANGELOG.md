@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-08
+
+### Added
+
+- The planner can open a view by an ID from this thread's views query.
+  When views share a name, the designer can choose by type and level.
+  The approval card shows the exact name, type and ID. The receipt reports
+  a rename and flags a returned ID that differs from the approved ID.
+
+### Changed
+
+- Requires `revit-bridge==0.15.0`. By-ID activation requires Revit Bridge
+  add-in 0.7.0 or later and its `features.activate_view_by_id` capability.
+- The optional port method is `open_view(name=None, *, view_id=None)`.
+  Existing name-only ports, by-name card text and by-name card IDs retain
+  their 0.1.3 behavior.
+
 ## [0.1.3] - 2026-12-08
 
 ### Added

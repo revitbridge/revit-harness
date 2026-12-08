@@ -1,6 +1,7 @@
 """Dependencies shared by the handlers in one run."""
 from __future__ import annotations
 
+import inspect
 import os
 import threading
 import time
@@ -8,6 +9,7 @@ from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
+from functools import cached_property
 from pathlib import Path
 from typing import Protocol
 
@@ -100,8 +102,8 @@ class RevitPort(Protocol):
     async def list_views(self) -> dict:
         """Optional read returning Views (Id, Name, Type, Level), Total, Truncated and optional nullable ActiveViewId."""
         ...
-    async def open_view(self, name: str) -> dict:
-        """Return the bridge's view_id, view_name and view_type on success, or its error and any candidates."""
+    async def open_view(self, name: str | None = None, *, view_id: int | None = None) -> dict:
+        """Activate by exactly one of name or view_id. Return view_id, view_name and view_type or a bridge error."""
         ...
     async def snapshot_now(self, client: RevitClient, categories: list[str] | None = None) -> ProjectSnapshot: ...
     def list_packs(self, *, catalog: bool = False) -> list[dict]: ...
@@ -171,6 +173,14 @@ class Ports:
     call_log: CallLog = field(default_factory=NullCallLog)
     clock: Clock = time
     limit_advice: Callable[[ModelTarget], str] = limit_advice
+
+    @cached_property
+    def accepts_view_id(self) -> bool:
+        try:
+            inspect.signature(view_opener(self.revit)).bind(view_id=1)
+        except (TypeError, ValueError):
+            return False
+        return True
 
 
 _current: ContextVar[Ports] = ContextVar("revit_harness_ports")

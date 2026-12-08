@@ -39,8 +39,8 @@ class LocalRevit:
         return await view_commands.capture_view_image(await self.client(), ledger=self.ledger,
                                                       host=self.host, scope=self.scope)
 
-    async def open_view(self, name: str) -> dict:
-        return await view_commands.open_view(await self.client(), name, ledger=self.ledger,
+    async def open_view(self, name: str | None = None, *, view_id: int | None = None) -> dict:
+        return await view_commands.open_view(await self.client(), name, view_id=view_id, ledger=self.ledger,
                                              host=self.host, scope=self.scope)
 
     async def list_views(self) -> dict:

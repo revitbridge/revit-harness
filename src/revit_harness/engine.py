@@ -26,7 +26,7 @@ from revit_harness.ports import VIEW_SWITCH_HINT, Ports, TurnOptions, current, v
 from revit_harness.profiles import HarnessProfile
 from revit_harness.questions import DesignerAnswers
 from revit_harness.session import MAX_MESSAGE_CHARS, Session, SessionStore
-from revit_harness.views import view_error_text
+from revit_harness.views import matching_views, view_candidates, view_error_text
 
 MAX_EXECUTION_CHARS = 4_194_304
 SELECTION_WRITERS = {"select_elements", "select_in_box", "select_by_filter", "clear_selection"}
@@ -82,8 +82,9 @@ async def _confirmation_token(revit, session, spec, projection, scope, confirmed
             raise cancelled
 
 
-async def _open_confirmed_view(revit, approval, projection, scope, on_write_start):
+async def _open_confirmed_view(revit, session, approval, projection, scope, on_write_start):
     open_view = view_opener(revit)
+    view_id = projection.get("view_id")
     if open_view is None:
         reply = {"error": "unsupported_addin"}
     else:
@@ -99,14 +100,29 @@ async def _open_confirmed_view(revit, approval, projection, scope, on_write_star
             if on_write_start is not None:
                 on_write_start()
             try:
-                reply = await open_view(projection["name"])
+                reply = await open_view(view_id=view_id) if view_id is not None else await open_view(projection["name"])
             except MethodUnavailable:
                 reply = {"error": "unsupported_addin"}
     if not isinstance(reply, dict):
         reply = {"error": "bad_reply"}
     if reply.get("error") is None and any(reply.get(key) is None for key in ("view_id", "view_name", "view_type")):
         reply = {**reply, "error": "bad_reply"}
-    if reply.get("error") == "unsupported_addin":
+    if view_id is not None and reply.get("error") is None:
+        if type(reply["view_id"]) is not int or not isinstance(reply["view_name"], str):
+            reply = {**reply, "error": "bad_reply"}
+        elif reply["view_id"] != view_id:
+            reply = {**reply, "error": "view_id_mismatch",
+                     "message": f"Revit reported view id {reply['view_id']}. The approved view id was {view_id}."}
+    if view_id is not None and reply.get("error") == "no_view_id":
+        session.no_view_id_scope = scope
+        matches = matching_views(session.queried_views.values(), projection["name"])
+        fallback = "Give a unique view name."
+        if len(matches) > 1:
+            reply = {**reply, "message": view_candidates("Matching views:", matches)}
+            fallback = "Switch in Revit or rename one."
+        reply = {**reply, "hint": f"This add-in opens views by name only. {fallback} "
+                                  "Updating the add-in to 0.7.0 or later lets me open it."}
+    elif reply.get("error") == "unsupported_addin":
         reply = {**reply, "hint": VIEW_SWITCH_HINT}
     elif isinstance(reply.get("error"), str) and (suggestions := view_error_text(reply["error"])):
         reply = {**reply, "error": suggestions}
@@ -369,7 +385,7 @@ class Harness:
             scope = card[0]
             approval = _confirmation_token(revit, session, spec, projection, scope, confirmed_by)
             if isinstance(spec, OpenViewSpec):
-                execution = await _open_confirmed_view(revit, approval, projection, scope, on_write_start)
+                execution = await _open_confirmed_view(revit, session, approval, projection, scope, on_write_start)
             else:
                 async with approval as token:
                     execution = await _run_confirmed_pack(revit, session, pack, token, projection, on_write_start)

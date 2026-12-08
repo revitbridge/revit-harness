@@ -143,7 +143,8 @@ SNAPSHOT_RESULT = {
 LEVELS_RESULT = [{"Id": 1, "Name": "L1", "ElevationMm": 0.0}, {"Id": 2, "Name": "L2", "ElevationMm": 3500.0}]
 
 
-def model_handler(walls_before: int = 1, walls_after: int = 2, result=None, *, views=None, view_rows=None):
+def model_handler(walls_before: int = 1, walls_after: int = 2, result=None, *, views=None, view_rows=None,
+                  activate_view_by_id=True):
     """A fake add-in behind a small model: answers the snapshot block, the level query,
     the count probe of a ``count_delta`` validator (``walls_before`` until code has run,
     ``walls_after`` after) and any other code with ``result``."""
@@ -166,19 +167,26 @@ def model_handler(walls_before: int = 1, walls_after: int = 2, result=None, *, v
         nonlocal active_id
         method, rid = request.get("method"), request.get("id")
         if method == "get_bridge_capabilities":
-            return FakeRevit.ok(rid, {"methods": ["activate_view_in_revit", "dry_run_code_in_revit"]})
+            return FakeRevit.ok(rid, {"methods": ["activate_view_in_revit", "dry_run_code_in_revit"],
+                                      "features": {"activate_view_by_id": activate_view_by_id}})
         if method == "dry_run_code_in_revit" and request["params"]["code"] == LIST_VIEWS_CODE:
             # Honor the sent snippet's Take so restoring its old cap also cuts the fake's response.
             limit = int(re.search(r"views\.Take\((\d+)\)", request["params"]["code"])[1])
             payload = {"Views": rows[:limit], "Total": len(rows), "Truncated": len(rows) > limit, "ActiveViewId": active_id}
             return FakeRevit.ok(rid, {"success": True, "rolled_back": True, "result": json.dumps(payload)})
         if method == "activate_view_in_revit":
-            name = request["params"]["name"]
-            matches = [r for r in rows if r["Name"].lower() == name.lower()]
-            if len(matches) != 1:
-                prefix = f"View '{name}' not found. Available views:" if not matches else "Matching views:"
-                choices = ", ".join(f"{r['Name']} ({r['Type']})" for r in matches or rows)
-                return FakeRevit.error(rid, -32000, f"{prefix} {choices}")
+            if "view_id" in request["params"]:
+                view_id = request["params"]["view_id"]
+                matches = [r for r in rows if r["Id"] == view_id]
+                if not activate_view_by_id or len(matches) != 1:
+                    return FakeRevit.error(rid, -32000, f"View id {view_id} was not found or cannot be opened.")
+            else:
+                name = request["params"]["name"]
+                matches = [r for r in rows if r["Name"].lower() == name.lower()]
+                if len(matches) != 1:
+                    prefix = f"View '{name}' not found. Available views:" if not matches else "Matching views:"
+                    choices = ", ".join(f"{r['Name']} ({r['Type']})" for r in matches or rows)
+                    return FakeRevit.error(rid, -32000, f"{prefix} {choices}")
             view, = matches
             active_id = view["Id"]
             active_view.update(Name=view["Name"], ViewType=view["Type"], Level=view["Level"])

@@ -5,10 +5,14 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from revit_harness.entry import Entry
 from revit_harness.errors import ApiError
 from revit_harness.llm import ProviderMemory, call_keys
+
+if TYPE_CHECKING:
+    from revit_harness.views import ViewRow
 
 TTL_SECONDS = 2 * 60 * 60
 MAX_MESSAGE_CHARS = 8000
@@ -33,6 +37,9 @@ class Session:
     ready_card: tuple[str, dict] | None = None  # Released, confirmable card and its device.
     model_card: bool = False
     assistant_selection: RememberedSelection | None = None
+    queried_views: dict[int, ViewRow] = field(default_factory=dict, repr=False)
+    views_scope: str | None = None
+    no_view_id_scope: str | None = None
     lean_last_execution: str | None = None
     turns: int = 0
     pending_form: dict | None = None

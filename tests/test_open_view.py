@@ -62,6 +62,12 @@ def test_embed_switch_by_listed_name(runner, harness, model, revit, monkeypatch)
     h = harness()
     port = h.ports.revit
     assert callable(embed.RevitPort.open_view)
+    open_native = port.open_view
+
+    async def legacy_open(name):
+        return await open_native(name)
+
+    monkeypatch.setattr(port, "open_view", legacy_open)
     monkeypatch.setattr(port, "scope", "test-device")
     monkeypatch.setattr(port, "host", "test-host")
     service = embed.Service(h, embed.Approvals("person"))
@@ -88,8 +94,6 @@ def test_embed_switch_by_listed_name(runner, harness, model, revit, monkeypatch)
     assert (read["action"], read["host"], read["scope"], read["confirmed_by"]) == (
         "dry_run", "test-host", "test-device", None)
     assert read["success"] and read["result_summary"]["rolled_back"]
-    open_native = port.open_view
-
     async def open_after_redemption(name):
         issued, = port.gate._tokens.values()
         assert issued.used_at and issued.scope == port.scope
@@ -111,12 +115,15 @@ def test_embed_switch_by_listed_name(runner, harness, model, revit, monkeypatch)
     assert token.card.startswith(card["card"] + "\n")
 
 
-@pytest.fixture
-def view_approval(harness, runner, model):
+@pytest.fixture(params=[False, True], ids=["by-name", "by-id"])
+def view_approval(harness, runner, model, request):
     h = harness()
     service = embed.Service(h, "person")
     sid = runner.run(service.thread_start())["thread_id"]
-    model.script("planner", tool_turn(OPEN))
+    if request.param:
+        model.script("planner", tool_turn(LIST), tool_turn(("open_view", {"view_id": 2})))
+    else:
+        model.script("planner", tool_turn(OPEN))
     frames = runner.run(collect(service.turn_start(sid, "Switch views")))
     return h.ports.revit, service, sid, frames[-1]["data"]["card"]
 
@@ -140,7 +147,8 @@ def test_unreachable_view_can_retry_same_approval(view_approval, runner, monkeyp
     assert [r["action"] for r in port.ledger.recent()] == ["dry_run"]
     assert all(frame["event"] != "execution" for frame in failed)
     assert approve()[-1]["data"]["execution"]["success"] is True
-    assert activations(revit) == [OPEN[1]] and not service.has_pending_card(sid)
+    args = {"view_id": 2} if "view_id" in card["spec"]["action"] else OPEN[1]
+    assert activations(revit) == [args] and not service.has_pending_card(sid)
 
 
 @pytest.mark.parametrize("legacy", ["absent", "noncallable", "protocol-stub"])
@@ -233,7 +241,8 @@ def test_interrupt_during_view_switch_keeps_receipt(view_approval, runner, revit
         receipt, = [f["data"] for f in frames if f["event"] == "execution"]
         assert frames[-1]["data"]["execution"] == receipt and receipt["success"] is True
         row, = [r for r in port.ledger.recent() if r["action"] == "open_view"]
-        assert receipt["evidence_id"] == row["id"] and activations(revit) == [OPEN[1]]
+        args = {"view_id": 2} if "view_id" in card["spec"]["action"] else OPEN[1]
+        assert receipt["evidence_id"] == row["id"] and activations(revit) == [args]
 
     revit.handler = hold_switch
     runner.run(interrupt())
@@ -258,9 +267,13 @@ def test_cli_escapes_view_name(wire, cli, model, revit):
         assert "Active view: " + ODD_SHOWN in result.out.splitlines()
 
 
-def test_unattended_open_view(cli, model, revit):
+@pytest.mark.parametrize("by_id", [False, True])
+def test_unattended_open_view(by_id, cli, model, revit):
     """Mutation: treat a UI-only activation as a direct read or let --yes approve it."""
-    model.script("planner", tool_turn(OPEN))
+    if by_id:
+        model.script("planner", tool_turn(LIST), tool_turn(("open_view", {"view_id": 2})))
+    else:
+        model.script("planner", tool_turn(OPEN))
     result = cli("run", "--yes", "--json", "Switch views")
     assert result.code == 6 and "lean_needs_person" in result.err
     assert data(result.events, "spec") and not data(result.events, "execution") and not activations(revit)
@@ -409,10 +422,14 @@ def test_view_switch_keeps_only_matching_selection_attribution(harness, runner, 
 
 
 @pytest.mark.anyio
-async def test_mcp_existing_confirmation_prompts_for_the_view(server, model, revit, monkeypatch):
+@pytest.mark.parametrize("by_id", [False, True])
+async def test_mcp_existing_confirmation_prompts_for_the_view(by_id, server, model, revit, monkeypatch):
     """Mutation: require a pack lookup to render a native command's approval prompt."""
     revit.handler = model_handler(views=("Level 1", ODD_NAME))
-    model.script("planner", tool_turn(("open_view", {"name": ODD_NAME})))
+    args = {"view_id": 2} if by_id else {"name": ODD_NAME}
+    if by_id:
+        model.script("planner", tool_turn(("query", {"kind": "views", "args": {}})))
+    model.script("planner", tool_turn(("open_view", args)))
     prompts = []
 
     async def approve(ctx, params):
@@ -429,8 +446,9 @@ async def test_mcp_existing_confirmation_prompts_for_the_view(server, model, rev
         pending = await call(client, "request", message="Switch views")
         assert not activations(revit)
         done = await call(client, "confirm", session_id=pending["session_id"])
-        assert prompts == [pending["card"]["card"]] and prompts[0].splitlines()[0] == "Activate view: " + ODD_SHOWN
-        assert done["execution"]["success"] and activations(revit) == [{"name": ODD_NAME}]
+        title = "Activate view: " + ODD_SHOWN + (" (FloorPlan, id 2)" if by_id else "")
+        assert prompts == [pending["card"]["card"]] and prompts[0].splitlines()[0] == title
+        assert done["execution"]["success"] and activations(revit) == [args]
 
 
 def test_open_view_release_notes_and_tool_list():

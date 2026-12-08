@@ -170,7 +170,7 @@ def test_answer_rechecks_the_chosen_view(changed, harness, runner, model, revit)
     assert [r["action"] for r in h.ports.revit.ledger.recent()] == ["dry_run", "dry_run"]
 
 
-def test_filter_after_320_sheets_and_explain_shared_name(harness, runner, model, revit):
+def test_filter_after_320_sheets_and_explain_shared_name(harness, runner, model, revit, monkeypatch):
     """Mutations: cap the read at 300, filter after projection, count only filtered rows,
     omit cross-type candidates, or offer shared names as view choices in either model instruction."""
     rows = [{"Id": i, "Type": "DrawingSheet", "Name": f"Sheet {i}", "Level": None} for i in range(1, 321)]
@@ -181,6 +181,12 @@ def test_filter_after_320_sheets_and_explain_shared_name(harness, runner, model,
     ])
     revit.handler = model_handler(view_rows=rows)
     h = harness()
+    open_native = h.ports.revit.open_view
+
+    async def legacy_open(name):
+        return await open_native(name)
+
+    monkeypatch.setattr(h.ports.revit, "open_view", legacy_open)
     model.script("planner", tool_turn(query(type="FloorPlan")), text_turn("Level 2 is available."))
     runner.run(h.collect(h.message, h.session(), "Which floor plans can I open?"))
     result = last_tool_result(model.requests[1])

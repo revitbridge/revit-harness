@@ -15,6 +15,8 @@ uvx revit-harness --version
 ```
 
 To install it in your Python environment, run `pip install revit-harness`.
+Harness 0.2.0 requires `revit-bridge==0.15.0`. Opening a view by ID requires
+Revit Bridge add-in 0.7.0 or later.
 For the stdio MCP server, install the extra with `pip install "revit-harness[mcp]"`.
 Live model operations require Revit on Windows with the Revit Bridge add-in running
 (see the `revit-bridge` project on PyPI for the add-in installer).
@@ -289,9 +291,22 @@ truncated source list, the tool accepts the name and notes that it could not
 be checked. The add-in checks the name when the designer approves the card.
 The add-in matches names case-insensitively and refuses a name shared by
 multiple views, such as a floor plan and a ceiling plan both named "Level 1".
-The planner excludes that name from view choices, tells the designer which
-views share the name (type and ID) and asks them to switch in Revit or rename one.
-It must not retry the same name. A level with that name remains a valid level choice.
+For a shared name, the planner uses `ask` with choices such as
+`L1 - Architectural (FloorPlan, L1)` and `L1 - Architectural (CeilingPlan, L1)`.
+Each choice carries its integer view ID. The level is omitted when absent.
+If the designer already specified the floor plan, the planner can propose
+that ID directly. On approval of `Activate view: L1 - Architectural (FloorPlan, id 321)`,
+the add-in receives only ID 321. A rename is reported under the new name.
+A different returned ID fails the activation receipt.
+
+`open_view(view_id=...)` accepts only IDs exposed by a `views` query in this
+thread, including on an earlier turn. A fresh query replaces the previous
+turn's choices. The card uses the name and type from Revit. An unavailable
+read refuses the ID. With a name-only port, the planner explains which views
+share the name and asks the designer to switch in Revit or rename one. It must
+not retry the same name. If an approved ID returns `no_view_id`, the receipt
+also explains that updating the add-in to 0.7.0 or later enables the switch.
+A level with that name remains a valid level choice.
 Tool packs run inside a transaction and cannot switch views or open or close
 documents.
 
@@ -305,11 +320,22 @@ Embedding hosts can implement the optional port with the same read and error han
 
 ```python
 from revit_harness import embed
+from revit_bridge import view_commands
 
 class RevitPort:
     async def list_views(self) -> dict:
         return await embed.list_views(await self.client(), ledger=self.ledger, host=self.host, scope=self.scope)
+
+    async def open_view(self, name=None, *, view_id=None) -> dict:
+        return await view_commands.open_view(await self.client(), name, view_id=view_id,
+                                             ledger=self.ledger, host=self.host, scope=self.scope)
 ```
+
+Supply exactly one of `name` and `view_id`. Hosts implementing the 0.1.3
+`async def open_view(self, name)` signature continue to receive names only.
+By-name cards retain their existing text, action and `card_id`. A by-ID
+card adds `view_id` and `view_type` to its `open_view` action and binds both
+fields and the exact name to the designer's approval.
 
 The planner supplies ordinary parameter values. The
 harness checks types, resolves Revit choices and binds evidence. A unique

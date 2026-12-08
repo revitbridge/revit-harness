@@ -27,6 +27,14 @@ SHARED_VIEW_GUIDANCE = (
     "Never offer it as a view choice. Use shared_views to tell the designer which views share the name "
     "(type and id) and ask them to switch in Revit or rename one."
 )
+SHARED_VIEW_ID_GUIDANCE = (
+    "If a name returns Matching views, query views for that name. "
+    "For a name in shared_names, use shared_views to ask the designer which one with the ask tool. "
+    "Use question id view_id and label each choice '<name> (<type>, <level>)' (omit ', <level>' if absent), "
+    "with the integer view id as its value. Use the candidate's exact spelling. After the answer call "
+    "open_view(view_id). If the request already identifies one type, such as the L1 architectural floor plan, "
+    "use its read view_id directly."
+)
 SELECTION_SIZE_MESSAGE = f"Select 1 to {MAX_SELECTION} elements and request a new card."
 SELECTION_READBACK_SECONDS = 5
 
@@ -65,7 +73,7 @@ def estimated_tokens(text):
     return (len(text.encode("utf-8")) + 2) // 3
 
 
-def index(packs, entry, request, *, can_look=False, can_open_view=False, can_list_views=False):
+def index(packs, entry, request, *, can_look=False, can_open_view=False, can_list_views=False, can_open_by_id=False):
     packs = [p for p in packs if p["origin"] == "builtin"]
     lines = {p["name"]: pack_line(p) for p in sorted(packs, key=lambda p: p["name"])}
     header = "\n".join(filter(None, (
@@ -73,12 +81,12 @@ def index(packs, entry, request, *, can_look=False, can_open_view=False, can_lis
         "Use run(tool, params, task) with plain JSON values in the listed units. Omit defaults.",
         "Readers return data immediately. A write proposes one card and ends the turn.",
         "To switch views, first query kind='views' unless the designer gave an exact name. "
-        "When several views fit the request, use ask with their unique exact names as choices. "
+        "For matches with unique names, use ask with their exact names as choices. "
         "Pass the chosen exact name to open_view." if can_open_view and can_list_views else None,
         "When asked to switch views, use open_view(name) to propose activating the existing view. "
         "The add-in matches names case-insensitively and refuses a name shared by multiple views. "
         "For example, a floor plan and a ceiling plan may both be named Level 1. Do not retry the same name. "
-        + (SHARED_VIEW_GUIDANCE if can_list_views else
+        + (SHARED_VIEW_ID_GUIDANCE if can_open_by_id else SHARED_VIEW_GUIDANCE if can_list_views else
            "Tell the designer which views share the name and ask them to switch in Revit or rename one.")
         if can_open_view else VIEW_SWITCH_HINT,
         "A tool pack runs inside a transaction. It cannot change the active view or open or close documents.",
@@ -163,8 +171,10 @@ async def remember_selection(session, tool):
 
 
 class Reads:
-    def __init__(self, snapshot):
+    def __init__(self, snapshot, session=None):
         self.snapshot = snapshot
+        self.session = session
+        self._exposed_views = {} if session is not None else None
         self.cache = {}
         self._views = None
         self._views_error = None
@@ -209,6 +219,11 @@ class Reads:
                 self._views_error = ApiError(503, "revit_unreachable", "Could not reach Revit to list views.")
             except Exception as exc:
                 self._views_error = ApiError(502, "views_read_failed", "Could not list Revit views: " + one_line(exc, 500))
+            if self.session is not None and self.session.queried_views:
+                # A fresh native read can update or invalidate previously exposed rows.
+                known = self.session.queried_views
+                rows = self._views.views if self._views is not None else ()
+                self.session.queried_views = {v.id: v for v in rows if v.id in known}
         if self._views_error is not None:
             raise self._views_error
         return self._views
@@ -222,8 +237,11 @@ class Reads:
             if views is None:
                 raise ValueError("This Revit port cannot list views.")
             ident = read_id()
-            return ident, views.query(args.get("type", "").casefold(), args.get("name_contains", "").casefold(),
-                                      ident, limit=READ_CHARS)
+            result = views.query(args.get("type", "").casefold(), args.get("name_contains", "").casefold(),
+                                 ident, limit=READ_CHARS, exposed=self._exposed_views)
+            if self.session is not None:
+                self.session.queried_views = self._exposed_views
+            return ident, result
         if kind not in ("levels", "family_types", "counts", "elements") or not isinstance(args, dict):
             raise ValueError("query needs an available kind and an args object")
         if kind == "levels" and not args and not self.snapshot.warnings:

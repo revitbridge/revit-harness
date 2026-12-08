@@ -7,11 +7,13 @@ from dataclasses import replace
 
 from revit_bridge.validators.base import extract_ids
 
-from revit_harness.cards import OpenViewSpec, card_json, escape_controls
+from revit_harness.cards import OpenViewAction, OpenViewByIdAction, OpenViewSpec, card_json, escape_controls, view_preview
 from revit_harness.context import image_message, image_metadata
 from revit_harness.errors import ApiError
 from revit_harness.events import Event
-from revit_harness.lean_context import READ_CHARS, SHARED_VIEW_GUIDANCE, Reads, compact, index, one_line, pack_line
+from revit_harness.lean_context import (
+    READ_CHARS, SHARED_VIEW_GUIDANCE, SHARED_VIEW_ID_GUIDANCE, Reads, compact, index, one_line, pack_line,
+)
 from revit_harness.lean_spec import ToolOutcome, bind_card, run_pack, targets_current_selection
 from revit_harness.llm import CallStats, LLMError, OutputLimitError, assistant_message, clean_surrogates, tool_message
 from revit_harness.models import LOOKER, PLANNER
@@ -170,7 +172,7 @@ def _function(name, description, properties, *, required=None):
         "additionalProperties": False}}}
 
 
-def functions(shortened, *, can_look=False, can_open_view=False, can_list_views=False):
+def functions(shortened, *, can_look=False, can_open_view=False, can_list_views=False, can_open_by_id=False):
     string, obj = {"type": "string"}, {"type": "object"}
     questions = DesignerForm.model_json_schema()
     kinds = ["levels", "family_types", "counts", "elements"]
@@ -180,7 +182,7 @@ def functions(shortened, *, can_look=False, can_open_view=False, can_list_views=
         query_help += (" views: list openable views by exact name, type, level and id; optional type (e.g. FloorPlan) "
                        "and name_contains filters. Use this for view names; do not use list_elements or "
                        "get_element_parameters for views. If truncated, narrow the matched list with a filter. "
-                       + SHARED_VIEW_GUIDANCE)
+                       + (SHARED_VIEW_ID_GUIDANCE if can_open_by_id else SHARED_VIEW_GUIDANCE))
     tools = [
         _function("run", "Read or propose one installed tool.", {"tool": string, "params": obj, "task": string}),
         _function("query", query_help, {"kind": {"enum": kinds, "type": "string"}, "args": obj}),
@@ -188,11 +190,18 @@ def functions(shortened, *, can_look=False, can_open_view=False, can_list_views=
                                          "parameters": questions}},
     ]
     if can_open_view:
-        source = ("First use query(kind='views') unless the designer gave an exact name. "
-                  "If several views fit, use ask with unique names as choices. Exclude shared_names." if can_list_views else
-                  "Ask the designer for the exact name.")
-        tools.append(_function("open_view", "Propose activating an existing view by exact name. " + source + " Never guess.",
-                               {"name": string}))
+        if can_open_by_id:
+            tool = _function("open_view", "Give exactly one of name or view_id. First use query(kind='views') unless "
+                             "the designer gave an exact name. Only use ids returned by a views query. Never guess. "
+                             + SHARED_VIEW_ID_GUIDANCE, {"name": string, "view_id": {"type": "integer"}}, required=[])
+            tool["function"]["parameters"].update(minProperties=1, maxProperties=1)
+        else:
+            source = ("First use query(kind='views') unless the designer gave an exact name. "
+                      "If several views fit, use ask with unique names as choices. Exclude shared_names."
+                      if can_list_views else "Ask the designer for the exact name.")
+            tool = _function("open_view", "Propose activating an existing view by exact name. " + source + " Never guess.",
+                             {"name": string})
+        tools.append(tool)
     if can_look:
         tools.append(_function("look", "Inspect the active view once.", {"view": {"type": "string", "enum": ["active"]}},
                                required=[]))
@@ -229,6 +238,42 @@ def _project(result):
     return projected
 
 
+async def _propose_view(args, session, reads):
+    revit = current().revit
+    if view_opener(revit) is None:
+        return ToolOutcome({"error": "unsupported_addin", "message": VIEW_SWITCH_HINT})
+    by_id = set(args) == {"view_id"}
+    if by_id:
+        if not current().accepts_view_id or session.no_view_id_scope == revit.scope:
+            raise ValueError("This port opens views by name only.")
+        view_id = args["view_id"]
+        if type(view_id) is not int or not 0 < view_id <= 2**63 - 1:
+            raise ValueError("view_id must be a positive integer Revit id.")
+        if view_id not in session.queried_views:
+            raise ValueError("Query views first and use an id returned in this thread.")
+    elif set(args) == {"name"}:
+        action = OpenViewAction(kind="open_view", name=args["name"])
+    else:
+        raise ValueError("Give exactly one of name or view_id." if current().accepts_view_id else
+                         "open_view requires exactly one argument: name")
+    try:
+        views = await reads.view_list()
+    except ApiError:
+        views = None
+    result = {"accepted": True}
+    if by_id:
+        view = session.queried_views.get(view_id)
+        if views is None or view is None:
+            raise ValueError("Query views first. The view id could not be verified.")
+        action = OpenViewByIdAction(kind="open_view", name=view.name, view_id=view.id, view_type=view.type)
+    elif views is None or not views.validate_name(action.name):
+        result["note"] = "The name could not be checked against the view list."
+    spec = OpenViewSpec(task="Activate view", action=action, parameters=[], card_hint=session.entry.card_hint,
+                        language=session.language or "en", snapshot_fingerprint=reads.snapshot.fingerprint)
+    event = {"spec": spec.model_dump(mode="json"), "errors": [], "reconcile": {"ready": True}}
+    return ToolOutcome(result, spec_event=event)
+
+
 async def _dispatch(name, args, session, reads, lines, shortened):
     if args is None:
         raise ValueError("arguments must be a JSON object")
@@ -238,22 +283,7 @@ async def _dispatch(name, args, session, reads, lines, shortened):
             raise ValueError(f"unknown tool {tool}")
         return ToolOutcome(lines[tool])
     if name == "open_view":
-        if view_opener(current().revit) is None:
-            return ToolOutcome({"error": "unsupported_addin", "message": VIEW_SWITCH_HINT})
-        if set(args) != {"name"}:
-            raise ValueError("open_view requires exactly one argument: name")
-        spec = OpenViewSpec(task="Activate view", action={"kind": "open_view", "name": args["name"]}, parameters=[],
-                            card_hint=session.entry.card_hint, language=session.language or "en",
-                            snapshot_fingerprint=reads.snapshot.fingerprint)
-        try:
-            views = await reads.view_list()
-        except ApiError:
-            views = None
-        result = {"accepted": True}
-        if views is None or not views.validate_name(spec.action.name):
-            result["note"] = "The name could not be checked against the view list."
-        event = {"spec": spec.model_dump(mode="json"), "errors": [], "reconcile": {"ready": True}}
-        return ToolOutcome(result, spec_event=event)
+        return await _propose_view(args, session, reads)
     if name == "query":
         ident, data = await reads.query(args.get("kind"), args.get("args", {}))
         reads.values.update(_options(data.get("items", [])))
@@ -268,7 +298,8 @@ async def _dispatch(name, args, session, reads, lines, shortened):
         form = DesignerForm.model_validate(args)
         for question in form.questions:
             for opt in question.options:
-                if (compact(opt.value), opt.label) not in reads.values:
+                view = session.queried_views.get(opt.value) if type(opt.value) is int else None
+                if (compact(opt.value), opt.label) not in reads.values and not (view and opt.label == view.choice_label()):
                     raise ValueError(f"{question.id}: option {opt.label!r} must come from a Revit read")
         event = form.event()
         return ToolOutcome({"awaiting_designer": True}, questions_event=event)
@@ -319,7 +350,12 @@ async def planner(run, target, text, attachments):
     session = run.session
     revit = current().revit
     snapshot = await revit.snapshot_now(await revit.client(), [])
-    reads = Reads(snapshot)
+    can_list = view_lister(revit) is not None
+    can_open_by_id = can_list and current().accepts_view_id and session.no_view_id_scope != revit.scope
+    if session.views_scope != revit.scope or not can_open_by_id:
+        session.queried_views.clear()
+        session.views_scope = revit.scope
+    reads = Reads(snapshot, session if can_open_by_id else None)
     context = await reads.context()
     reads.values.update(_options(context["levels_mm"]))
     reads.values.update(_options([n for n in context["counts"].values() if type(n) is int and n >= 0]))
@@ -328,8 +364,8 @@ async def planner(run, target, text, attachments):
     if looker and not (looker.vision and looker.llm.configured):
         looker = None
     can_look = run.options.images and (target.vision or looker is not None)
-    capabilities = dict(can_look=can_look, can_open_view=view_opener(revit) is not None,
-                        can_list_views=view_lister(revit) is not None)
+    capabilities = dict(can_look=can_look, can_open_view=view_opener(revit) is not None, can_list_views=can_list,
+                        can_open_by_id=can_open_by_id)
     prompt, lines, matches = index(packs, session.entry, session.request_text, **capabilities)
     readers = {p["name"]: p["parameters"] for p in packs if p["read_only"] and p["origin"] == "builtin"}
     shortened = matches is not None
@@ -512,7 +548,11 @@ def report(receipt, session):
                 lines.append(f"{label}: {shown}")
     if native_view:
         if success is True and (view := receipt.get("view_name")):
-            lines.append(("活动视图: " if zh else "Active view: ") + escape_controls(str(view)))
+            action = spec["action"]
+            if "view_id" in action and view != action["name"]:
+                lines.append(("视图现名为 " if zh else "The view is now named ") + view_preview(str(view)))
+            else:
+                lines.append(("活动视图: " if zh else "Active view: ") + escape_controls(str(view)))
         if hint := receipt.get("hint"):
             lines.append(escape_controls(str(hint)))
         if candidates := receipt.get("candidates"):

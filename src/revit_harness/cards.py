@@ -3,7 +3,7 @@ import json
 import re
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from revit_bridge.spec.models import Source, TaskSpec
 
 from revit_harness.errors import ApiError
@@ -144,6 +144,7 @@ class CardSpec(TaskSpec):
 
 
 class OpenViewAction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     kind: Literal["open_view"]
     name: str
 
@@ -155,19 +156,31 @@ class OpenViewAction(BaseModel):
         return value
 
 
+class OpenViewByIdAction(OpenViewAction):
+    view_id: int = Field(strict=True, gt=0, le=2**63 - 1)
+    view_type: str
+
+
+def view_preview(value):
+    shown, complete = escaped_prefix(value, VIEW_NAME_PREVIEW, escape="", edge_spaces=True)
+    return shown if complete else shown + f" ... ({len(value)} characters)"
+
+
 class OpenViewSpec(CardSpec):
-    action: OpenViewAction
+    action: OpenViewByIdAction | OpenViewAction
 
     def execution_projection(self):
         # A native command and a pack of the same name have distinct gate tokens.
         return self.action.model_dump()
 
     def card_fields(self):
-        name = self.action.name
-        shown, complete = escaped_prefix(name, VIEW_NAME_PREVIEW, escape="", edge_spaces=True)
-        if not complete:
-            shown += f" ... ({len(name)} characters)"
-        fields = ["Activate view: " + shown]
+        title = "Activate view: "
+        shown = view_preview(self.action.name)
+        if isinstance(self.action, OpenViewByIdAction):
+            if self.language == "zh":
+                title = "激活视图: "
+            shown += f" ({view_preview(self.action.view_type)}, id {self.action.view_id})"
+        fields = [title + shown]
         if self.card_hint:
             fields.append(escape_controls(self.card_hint))
         return fields
