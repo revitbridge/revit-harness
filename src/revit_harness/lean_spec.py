@@ -8,7 +8,7 @@ from revit_bridge.capabilities.schema import optional_element_pick
 from revit_bridge.spec.models import ParamBinding, Source
 from revit_bridge.spec.rules import reconcile, validate_spec
 
-from revit_harness.cards import CardSpec, SelectionSpec, stored_spec
+from revit_harness.cards import TASK_LIMIT, CardSpec, SelectionSpec, one_line, stored_spec
 from revit_harness.direct_reads import try_read
 from revit_harness.driver import binding_label, selection_preview
 from revit_harness.errors import ApiError
@@ -43,6 +43,7 @@ async def bind_card(data, session):
             chinese = spec.language == "zh"
             binding.display = selection_preview(ids, chinese) or f"{compact(value)} ({binding_label(binding, chinese)})"
             spec.parameters.append(binding)
+            spec.omitted_defaults.pop(binding.name)
     data["spec"] = spec.model_dump(mode="json")
     data["card"] = spec.card(confirmation=False)
     data["card_id"] = spec.spec_hash()
@@ -69,6 +70,11 @@ def same_json(left, right):
     if isinstance(left, list):
         return isinstance(right, list) and len(left) == len(right) and all(same_json(a, b) for a, b in zip(left, right))
     return left == right
+
+
+def omitted_defaults(pack, bindings):
+    bound = {binding.name for binding in bindings}
+    return {p["name"]: p["default"] for p in pack.parameters if "default" in p and p["name"] not in bound}
 
 
 def _check_params(pack, params):
@@ -158,7 +164,7 @@ async def run_pack(tool, params, task, session, *, reads=None, direct=False):
     """Build and validate the same pack spec for model proposals and structured calls."""
     revit = current().revit
     pack = load_pack(tool)
-    if not isinstance(params, dict) or not isinstance(task, str) or not task.strip():
+    if not isinstance(params, dict) or not isinstance(task, str) or not one_line(task, TASK_LIMIT):
         raise ValueError("run requires a params object and nonempty task text")
     name = pack.name
     builtin = revit.pack_origin(name)[0] == "builtin"
@@ -183,7 +189,7 @@ async def run_pack(tool, params, task, session, *, reads=None, direct=False):
             else:
                 texts.append(answers)
     sketch_matches = _sketch_matches(pack, params, reads.sketch_points) if not direct else set()
-    bindings, defaults, inputs = [], {}, {}
+    bindings, inputs = [], {}
     for p in pack.parameters:
         key = p["name"]
         if p == selection_param:
@@ -195,7 +201,6 @@ async def run_pack(tool, params, task, session, *, reads=None, direct=False):
                     or (p["type"] in NUMERIC_TYPES and isinstance(p["default"], str))):
                 # An omitted optional choice (often "") is a sentinel, not a Revit name.
                 # The renderer supplies this exact default when the binding is absent.
-                defaults[key] = p["default"]
                 continue
             bindings.append(ParamBinding(name=key, value=p["default"], unit=p.get("unit"),
                                          source=Source.default, evidence="default:" + name))
@@ -228,7 +233,7 @@ async def run_pack(tool, params, task, session, *, reads=None, direct=False):
             binding.display = f"{compact(binding.value)}{(' ' + binding.unit) if binding.unit else ''} ({label})"
         bindings.append(binding)
     spec = CardSpec(task=task, action={"kind": "run_tool", "tool": name}, parameters=bindings,
-                    omitted_defaults=defaults, card_hint="" if direct else session.entry.card_hint,
+                    omitted_defaults=omitted_defaults(pack, bindings), card_hint="" if direct else session.entry.card_hint,
                     snapshot_fingerprint=reads.snapshot.fingerprint,
                     language=session.language or "en")
     valid, problems, _ = revit.store.validate_params(name, spec.execution_projection()["params"])

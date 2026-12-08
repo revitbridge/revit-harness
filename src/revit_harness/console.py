@@ -13,13 +13,25 @@ from pathlib import Path
 
 from revit_bridge.capabilities.scalars import BOOLEAN_TYPES, NUMERIC_TYPES
 
-from revit_harness.cards import checked_lines, escape_controls, line_json, stored_spec
+from revit_harness.cards import card_json, checked_lines, escape_controls, stored_spec
 from revit_harness.config_file import ConfigError
 from revit_harness.driver import raise_for_status
 from revit_harness.context import file_image
 from revit_harness.errors import ApiError
 from revit_harness.events import Event, to_json
 from revit_harness.service import Approvals, Service
+
+
+_TERMINAL_CONTROLS = {code: json.dumps(chr(code))[1:-1] for code in (*range(32), *range(127, 160))}
+_TERMINAL_CONTROLS.update({ord("\n"): "\n", ord("\t"): "    "})
+
+
+def terminal_text(text):
+    return text.translate(_TERMINAL_CONTROLS)
+
+
+def _question_field(text):
+    return escape_controls(text.replace("\t", " "))
 
 
 def _counts(data):
@@ -35,7 +47,7 @@ def console_card(data):
     fields.append("Reconcile: " + ("ready" if report.get("ready") else "not ready"))
     for item in [*data["errors"], *report.get("conflicts", []), *report.get("questions", []),
                  *report.get("interpretations_required", [])]:
-        fields.append("  " + line_json(item))
+        fields.append("  " + card_json(item))
     return checked_lines(fields)
 
 
@@ -62,11 +74,14 @@ class Output:
         self.in_text = False
         self.held_tokens = []
 
-    def line(self, text, *, dim=False):
+    def line(self, text, *, dim=False, reset=False):
         self.end_text()
-        text = self.redactor.clean(text)
-        if dim and sys.stdout.isatty() and "NO_COLOR" not in os.environ:
-            text = f"\033[2m{text}\033[0m"
+        text = terminal_text(self.redactor.clean(text))
+        if sys.stdout.isatty():
+            if reset:
+                text = "\033[0m" + text
+            elif dim and "NO_COLOR" not in os.environ:
+                text = f"\033[2m{text}\033[0m"
         print(text, flush=True)
 
     def token(self, token):
@@ -80,7 +95,7 @@ class Output:
             for delta in deltas:
                 print(to_json(Event("token", delta)), flush=True)
         elif deltas:
-            sys.stdout.write("".join(deltas))
+            sys.stdout.write(terminal_text("".join(deltas)))
             sys.stdout.flush()
 
     def end_text(self):
@@ -95,7 +110,7 @@ class Output:
             self.event(Event("cli", {"state": state, **data}))
 
     def diagnostic(self, message):
-        print(self.redactor.clean(message), file=sys.stderr, flush=True)
+        print(terminal_text(self.redactor.clean(message)), file=sys.stderr, flush=True)
 
     @contextmanager
     def logs(self, *extra_names):
@@ -149,12 +164,12 @@ class Output:
         elif name == "usage":
             self.line(f"  usage {data['role']}  {data['model']}  {_counts(data)}", dim=True)
         elif name == "spec":
-            self.line(console_card(data))
+            self.line(console_card(data), reset=True)
         elif name == "questions":
             for i, q in enumerate(data["questions"], 1):
-                self.line(escape_controls(f"{i}. {q['text']} [{q['id']}]"))
+                self.line(f"{i}. {_question_field(q['text'])} [{_question_field(q['id'])}]")
                 for j, opt in enumerate(q["options"], 1):
-                    self.line(escape_controls(f"   {j}) {opt['label']}"))
+                    self.line(f"   {j}) {_question_field(opt['label'])}")
                 if q.get("multiple"):
                     self.line("   Separate multiple choices with commas.")
                 if q.get("allow_other"):

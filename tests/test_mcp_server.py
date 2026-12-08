@@ -364,17 +364,22 @@ def test_truncated_object_keeps_json_delimiters_and_uses_redacted_digest():
 
 
 def test_prompt_text_escapes_line_breaks_and_other_controls():
+    def task_line(task):
+        spec = TaskSpec.model_validate({**spec_for("tool"), "task": task})
+        prompt = mcp_server.approval_prompt(spec, SimpleNamespace(parameters=[]), Redactor(), structured=True)
+        return prompt.removeprefix("Tool: tool\nTask: ")
+
     controls = "\r\n\v\f\x1c\x1d\x1e\x85\u2028\u2029\x00\t\x7f\u200b\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
-    assert mcp_server._prompt_text(controls) == (
+    assert task_line(controls) == (
         r"\r\n\u000b\f\u001c\u001d\u001e\u0085\u2028\u2029\u0000\t\u007f\u200b"
         r"\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
-    assert mcp_server._prompt_text("a" * 299 + "\u2028", max_length=300) == "a" * 299
+    assert task_line("a" * 299 + "\u2028") == "a" * 299
 
 
 def test_prompt_escapes_surrogates_private_use_and_unassigned_characters():
     text = "\ud800\ufffd\ue000\u0378"
     escaped = r"\ud800" + "\ufffd" + r"\ue000\u0378"
-    assert mcp_server._prompt_text(text) == escaped
+    assert mcp_server._prompt_field(text, Redactor()) == f'"{escaped}"'
     assert mcp_server._prompt_field([text], Redactor()) == f'["{escaped}"]'
 
 

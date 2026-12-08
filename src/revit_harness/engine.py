@@ -28,7 +28,7 @@ MAX_EXECUTION_CHARS = 4_194_304
 SELECTION_WRITERS = {"select_elements", "select_in_box", "select_by_filter", "clear_selection"}
 
 
-def _validate_card(given):
+def _validate_card(session, given):
     revit = ports.current().revit
     try:
         spec = lean_spec.stored_spec(given)
@@ -37,6 +37,10 @@ def _validate_card(given):
     pack = revit.pack_for(spec)
     if pack is None or pack.name != spec.action.tool:
         raise ApiError(404, "unknown_tool", f"Tool '{spec.action.tool}' not found", tool=spec.action.tool)
+    if not lean_spec.same_json(lean_spec.omitted_defaults(pack, spec.parameters), spec.omitted_defaults):
+        session.ready_card = session.spec = None
+        session.model_card = False
+        raise ApiError(409, "card_changed", "Pack defaults changed. Request a new card.")
     errors = validate_spec(spec, pack)
     if errors:
         raise ApiError(422, "invalid_spec", errors=[e.model_dump() for e in errors])
@@ -276,7 +280,7 @@ class Harness:
             if session.model_card and self._options(unattended).unattended:
                 raise ApiError(422, "lean_needs_person", "A person must confirm this lean proposal.")
             revit = self.ports.revit
-            spec, pack = _validate_card(card[1])
+            spec, pack = _validate_card(session, card[1])
             if expected is not None and spec.spec_hash() != expected:
                 raise ApiError(409, "card_changed", "A different card is pending.")
             if isinstance(spec, lean_spec.SelectionSpec):

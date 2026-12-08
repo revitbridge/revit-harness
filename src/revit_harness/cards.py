@@ -9,30 +9,61 @@ from revit_bridge.spec.models import Source, TaskSpec
 from revit_harness.errors import ApiError
 
 
-_CONTROLS = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 TASK_LIMIT = 300
 
 
 def one_line(value, limit):
-    text = " ".join(_CONTROLS.sub(" ", str(value)).split())
+    text = " ".join("".join(ch if ch.isprintable() else " " for ch in str(value)).split())
     return text if len(text) <= limit else text[:limit - 3] + "..."
 
 
-def escape_controls(text):
-    return _CONTROLS.sub(lambda match: json.dumps(match[0])[1:-1], text)
+def escaped_prefix(text, max_length=None, *, escape=None, json_spaces=False):
+    """Render a field without splitting an escape at the preview limit.
+
+    With a delimiter, quote backslashes and the delimiter in raw text.
+    Already formatted displays and JSON retain their existing escapes.
+    """
+    parts = []
+    for match in re.finditer(r" {2,}|.", text, re.DOTALL):
+        ch = match[0]
+        if len(ch) > 1:
+            if json_spaces and max_length is not None and len(ch) * 6 > max_length:
+                parts.append(r"\u0020" * (max_length // 6))
+                return "".join(parts), False
+            ch = r"\u0020" * len(ch) if json_spaces else rf"\s{{{len(ch)}}}"
+        elif escape is not None and ch in ("\\", escape):
+            ch = "\\" + ch
+        elif not ch.isprintable():
+            ch = json.dumps(ch)[1:-1]
+        if max_length is not None:
+            max_length -= len(ch)
+            if max_length < 0:
+                return "".join(parts), False
+        parts.append(ch)
+    return "".join(parts), True
+
+
+def escape_controls(text, *, max_length=None):
+    return escaped_prefix(text, max_length, escape="")[0]
+
+
+def card_json(value, **options):
+    return escaped_prefix(json.dumps(value, ensure_ascii=False, **options))[0]
 
 
 def line_json(value, **options):
-    # Keep human-readable Unicode, including Revit names. Escape NEL, LS and PS
-    # (and other C1 controls) that json.dumps leaves literal with ensure_ascii=False.
-    return escape_controls(json.dumps(value, ensure_ascii=False, **options))
+    # Wire JSON must round-trip spaces and existing JSON escapes as well.
+    text = json.dumps(value, ensure_ascii=False, **options)
+    if text.isprintable():
+        return text
+    return "".join(ch if ch.isprintable() else json.dumps(ch)[1:-1] for ch in text)
 
 
 def checked_lines(fields):
     text = "\n".join(fields)
     # Comparing the fields also catches a trailing separator and CR followed by LF.
     rendered = text.splitlines()
-    if rendered != fields or any(_CONTROLS.search(line) for line in rendered):
+    if rendered != fields or any(not line.isprintable() for line in rendered):
         raise ApiError(422, "invalid_spec", "An approval field contains a line break or control character.")
     return text
 
@@ -58,7 +89,7 @@ class CardSpec(TaskSpec):
     @classmethod
     def single_line_displays(cls, bindings):
         for binding in bindings:
-            binding.display = escape_controls(binding.display)
+            binding.display = escaped_prefix(binding.display)[0]
         return bindings
 
     def applied_defaults(self):
@@ -69,7 +100,7 @@ class CardSpec(TaskSpec):
         return []
 
     def card_fields(self):
-        fields = [f"Task: {self.task}"]
+        fields = [f"Task: {escape_controls(self.task)}"]
         if self.action.kind == "run_tool":
             fields.append(f"Tool: {escape_controls(self.action.tool or '')} (run_tool)")
         else:
@@ -78,7 +109,7 @@ class CardSpec(TaskSpec):
         names = [escape_controls(p.name) for p in self.parameters]
         width = max(map(len, names), default=0)
         for name, p in zip(names, self.parameters):
-            shown = p.display or line_json(p.value)
+            shown = p.display or card_json(p.value)
             if p.unit and (unit := escape_controls(p.unit)) not in shown:
                 shown += " " + unit
             source = p.source.value
@@ -94,7 +125,7 @@ class CardSpec(TaskSpec):
             fields.append("Steps: " + "  ".join(f"{i} {escape_controls(s)}" for i, s in enumerate(self.steps, 1)))
         fields.extend(self.selection_lines())
         if defaults := self.applied_defaults():
-            items = [f"{escape_controls(k)}={line_json(v, separators=(',', ':'))}" for k, v in defaults.items()]
+            items = [f"{escape_controls(k)}={card_json(v, separators=(',', ':'))}" for k, v in defaults.items()]
             fields.append(defaults_line(items, self.language == "zh"))
         if self.card_hint:
             fields.append(escape_controls(self.card_hint))

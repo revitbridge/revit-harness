@@ -1,8 +1,6 @@
 """Stdio MCP schemas, progress messages and designer elicitation for the service."""
 import hashlib
 import json
-import re
-import unicodedata
 import warnings
 from contextlib import aclosing
 from contextvars import ContextVar
@@ -18,7 +16,7 @@ from revit_harness.config_file import ConfigError
 from revit_harness.console import Output
 from revit_harness.context import RawContext, context_error
 from revit_harness.driver import binding_label, raise_for_status, selection_preview
-from revit_harness.cards import TASK_LIMIT, checked_lines, defaults_line, line_json
+from revit_harness.cards import TASK_LIMIT, checked_lines, defaults_line, escape_controls, escaped_prefix, line_json
 from revit_harness.errors import ApiError
 from revit_harness.llm import LLMError
 from revit_harness.service import Approvals, Service
@@ -145,32 +143,6 @@ def error_result(session_id, exc, output):
             "status": exc.status, "errors": [exc.payload], "usage": []}
 
 
-def _prompt_prefix(text, max_length, *, escape="", json_spaces=False):
-    parts = []
-    for match in re.finditer(r" {2,}|.", text, re.DOTALL):
-        ch = match.group()
-        if ch == "\\" or ch == escape:
-            ch = "\\" + ch
-        elif len(ch) > 1:
-            # Inside JSON, use its standard space escape instead of the display shorthand.
-            if json_spaces and max_length is not None and len(ch) * 6 > max_length:
-                parts.append(r"\u0020" * (max_length // 6))
-                return "".join(parts), False
-            ch = r"\u0020" * len(ch) if json_spaces else rf"\s{{{len(ch)}}}"
-        elif ch != " " and (ch.isspace() or unicodedata.category(ch) in ("Cc", "Cf", "Cs", "Co", "Cn")):
-            ch = json.dumps(ch)[1:-1]
-        if max_length is not None:
-            max_length -= len(ch)
-            if max_length < 0:
-                return "".join(parts), False
-        parts.append(ch)
-    return "".join(parts), True
-
-
-def _prompt_text(text, *, max_length=None):
-    return _prompt_prefix(text, max_length)[0]
-
-
 def _prompt_redact(value, redactor):
     # Redactor.clean also replaces lone surrogates. Keep them distinct until escaping.
     if isinstance(value, str):
@@ -190,7 +162,7 @@ def _prompt_literal(value, limit, *, label=False, nested=False):
         room = limit - 2 * len(quote)
         if room < 0:
             return "", False
-        shown, complete = _prompt_prefix(value, room, escape="=" if label else '"', json_spaces=nested)
+        shown, complete = escaped_prefix(value, room, escape="=" if label else '"', json_spaces=nested)
         return quote + shown + quote, complete
     if not isinstance(value, (list, dict)):
         shown = json.dumps(value)
@@ -270,7 +242,7 @@ def approval_prompt(spec, pack, redactor, *, structured=False):
             if unset or (binding and binding.source == "default"):
                 defaults.append(f"{name_label}={shown}")
             if unit := parameter.get("unit"):
-                shown += " " + _prompt_text(_prompt_redact(unit, redactor))
+                shown += " " + escape_controls(_prompt_redact(unit, redactor))
             if name not in declared:
                 shown += " (not declared by the tool)"
             elif sent_null:
@@ -283,7 +255,7 @@ def approval_prompt(spec, pack, redactor, *, structured=False):
     if defaults:
         lines.append(defaults_line(defaults, spec.language == "zh"))
     if spec.task:
-        lines.append(task_label + _prompt_text(_prompt_redact(spec.task, redactor), max_length=TASK_LIMIT))
+        lines.append(task_label + escape_controls(_prompt_redact(spec.task, redactor), max_length=TASK_LIMIT))
     end_params = 1 + len(names)
     if (len(lines) != end_params + bool(defaults) + bool(spec.task)
             or not lines[0].startswith(tool_label)

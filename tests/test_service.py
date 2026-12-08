@@ -574,6 +574,12 @@ def test_geometry_scalar_binds_only_a_single_id(harness, runner, model, selectio
     assert card["selection_count"] == len(ids)
     assert [p["value"] for p in card["spec"]["parameters"] if p["name"] == "element_id"] == (
         [42] if len(ids) == 1 else [])
+    # Mutation: always drop the picker's default, even when it could not be bound.
+    if len(ids) == 1:
+        assert "element_id" not in card["spec"]["omitted_defaults"]
+    else:
+        assert card["spec"]["omitted_defaults"]["element_id"] == ""
+        assert 'element_id=""' in card["card"]
 
 
 def test_integer_picker_cannot_bind_multiple_ids(harness, runner, model, selection, local, tmp_path):

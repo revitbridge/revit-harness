@@ -15,6 +15,7 @@ from pathlib import Path
 import yaml
 
 from revit_harness import __version__
+from revit_harness.cards import line_json
 from revit_harness.config_file import ConfigError
 from revit_harness.errors import ApiError
 from .report import compare_files, print_profiles
@@ -108,7 +109,7 @@ def stop_after_task():
 
 
 def line(event, **data):
-    print(json.dumps({"event": event, **data}, ensure_ascii=False, allow_nan=False), flush=True)
+    print(line_json({"event": event, **data}, allow_nan=False), flush=True)
 
 
 def save(result, destination, output):
@@ -145,7 +146,7 @@ async def command_run(args, output):
             if args.json:
                 line("task", **output.redactor.clean({"id": task["id"], "kind": task["kind"], "skipped": reason}))
             else:
-                print(output.redactor.clean(f"{task['id']}  {task['kind']}" + (f"  SKIPPED {reason}" if reason else "")))
+                output.line(f"{task['id']}  {task['kind']}" + (f"  SKIPPED {reason}" if reason else ""))
         if args.json:
             line("final", exit_code=0)
         return 0
@@ -203,7 +204,7 @@ async def command_run(args, output):
         else:
             state = ("SKIPPED " + task["skipped"] if task["skipped"] else task["error"] or
                      ("right" if task["correct"] else "wrong"))
-            print(redactor.clean(f"{label}  {task['id']}  {state}"), flush=True)
+            output.line(f"{label}  {task['id']}  {state}")
 
     try:
         async with h.bound():
