@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 import revit_harness
 from anyio import CancelScope
+from revit_bridge.capabilities import ToolStore
 from revit_bridge.evidence.ledger import Ledger
 from revit_bridge.spec.gate import GateError
 from revit_bridge.spec.models import projection_hash
@@ -483,6 +484,86 @@ def test_bound_move_rechecks_selection(harness, runner, model, selection):
     assert not h.ports.revit.gate._tokens
 
 
+def test_large_selection_card_and_execution(harness, runner, model, revit, selection):
+    h = harness()
+    session = h.session()
+    tool = "zoom_to_elements"
+    ids = [*range(1, 22), *range(23, 5002)]
+    preview = ", ".join(map(str, range(1, 21))) + " (+4,980 more; 5,000 from the current selection)"
+
+    def propose():
+        selection.update(ids=list(map(str, ids)), count=len(ids))
+        model.script("planner", tool_turn(run({}, tool)))
+        events = runner.run(h.collect(h.message, session, "Zoom to the current selection."))
+        return next(e.data for e in events if e.name == "spec")
+
+    first = propose()
+    ids[20] = 22
+    card = propose()
+    assert preview in card["card"] and len(card["card"].encode("utf-8")) < 2048
+    assert first["card"] == card["card"] and first["card_id"] != card["card_id"]
+    binding, = card["spec"]["parameters"]
+    params = {"element_ids": ",".join(map(str, ids))}
+    assert binding["name"] == "element_ids" and binding["value"] == params["element_ids"]
+    assert card["spec"]["selection"]["element_ids"] == ids
+
+    gate = h.ports.revit.gate
+
+    def check_persisted_card():
+        path, = gate.pending_dir.glob("*.json")
+        stored = json.loads(path.read_text(encoding="utf-8"))
+        assert preview in stored["card"] and len(stored["card"].encode("utf-8")) < 2048
+
+    events = runner.run(h.collect(h.confirm, session, expected=card["card_id"], on_write_start=check_persisted_card))
+    assert any(e.name == "execution" and e.data["success"] for e in events)
+    issued, = gate._tokens.values()
+    assert preview in issued.card and len(issued.card.encode("utf-8")) < 2048
+    row, = Ledger().recent()
+    assert row["spec_hash"] == issued.spec_hash == card["card_id"] == projection_hash(card["spec"])
+    projection = {"kind": "run_tool", "tool": tool, "params": params}
+    assert row["projection_hash"] == issued.projection_hash == projection_hash(projection)
+    assert row["params"] == params
+    # The bridge escapes commas in the C# string literal as Unicode escapes.
+    prefix = "string idText = "
+    id_literal, = [line.strip().removeprefix(prefix).removesuffix(";") for r in revit.requests
+                   for line in r.get("params", {}).get("code", "").splitlines() if line.strip().startswith(prefix)]
+    assert json.loads(id_literal) == params["element_ids"]
+
+
+@pytest.fixture
+def element_filter(local):
+    def install(picker):
+        param = {"name": "element_ids", "type": "string", "source": "designer",
+                 "default": "", "required": False, "description": "An empty filter means all elements."}
+        if picker:
+            param["choices_from"] = "elements"
+        return local.store.solidify("filter_elements", 'var ids = "{element_ids}";\nreturn ids.Length == 0 ? "all" : ids;',
+                                    description="Filter elements by ID.", parameters=[param])
+    return install
+
+
+@pytest.mark.parametrize("origin,picker,params", [
+    pytest.param("user", False, {}, id="user-default-without-picker"),
+    pytest.param("user", False, {"element_ids": ""}, id="user-explicit-empty-means-all"),
+    pytest.param("user", True, {}, id="user-picker-empty-means-all"),
+    pytest.param("builtin", False, {}, id="builtin-without-picker"),
+])
+def test_empty_element_filter_keeps_pack_semantics(harness, runner, model, revit, selection, local, tmp_path,
+                                                   element_filter, origin, picker, params):
+    pack = element_filter(picker)
+    if origin == "builtin":
+        local.store = ToolStore(user_dir=tmp_path / "user", builtin_dir=local.store.user_dir)
+    h = harness()
+    session = h.session()
+    model.script("planner", tool_turn(run(params, pack.name)))
+    events = runner.run(h.collect(h.message, session, "Run the element filter."))
+    card, = [e.data for e in events if e.name == "spec"]
+    assert card["selection_count"] == 2
+    events = runner.run(h.collect(h.confirm, session, expected=card["card_id"]))
+    assert any(e.name == "execution" and e.data["success"] for e in events)
+    assert any('var ids = "";' in r.get("params", {}).get("code", "") for r in revit.requests)
+
+
 @pytest.mark.parametrize("ids", [["42"], ["42", "43"]])
 def test_geometry_scalar_binds_only_a_single_id(harness, runner, model, selection, ids):
     service = Service(harness(), "person")
@@ -495,14 +576,15 @@ def test_geometry_scalar_binds_only_a_single_id(harness, runner, model, selectio
         [42] if len(ids) == 1 else [])
 
 
-def test_integer_picker_cannot_bind_multiple_ids(harness, runner, model, selection):
+def test_integer_picker_cannot_bind_multiple_ids(harness, runner, model, selection, local, tmp_path):
     h = harness()
-    pack = h.ports.revit.store.solidify(
+    pack = local.store.solidify(
         "element_picker", 'return "{element_ids}" == "" ? new UIDocument(document).Selection.GetElementIds().Count : 1;',
         description="Count the target elements.",
         parameters=[{"name": "element_ids", "type": "integer", "source": "default",
                      "choices_from": "elements", "required": False, "default": "",
                      "description": "Omit to use the current selection."}])
+    local.store = ToolStore(user_dir=tmp_path / "user", builtin_dir=local.store.user_dir)
     model.script("planner", tool_turn(run({}, pack.name)))
     events = runner.run(h.collect(h.message, h.session(), "Use the current selection."))
     card, = [e.data for e in events if e.name == "spec"]

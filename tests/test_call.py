@@ -1,6 +1,7 @@
 """Structured calls through the public CLI and MCP against the TCP fake."""
 import hashlib
 import json
+from pathlib import Path
 
 import pytest
 import yaml
@@ -70,6 +71,24 @@ def test_normalize_fresh_choice_and_dry_run(cli, revit, tmp_path):
     assert out.code == 0 and level["value"] == "L1" and "l 1" in card["card"]
     assert card["inputs"]["level_name"] == {"value": "l 1", "source": "designer", "evidence": "call:level_name=l 1"}
     assert level["evidence"].startswith("result:") and not writes(revit) and not Ledger().recent()
+
+
+@pytest.mark.parametrize("tool", ["select_in_box", "set_section_box"])
+def test_structured_box_call_with_explicit_corners(cli, tool):
+    corners = {"corner1_mm": "0,0,0", "corner2_mm": "900,900,900"}
+    out = cli("call", tool, "--params-json", "-", "--json", stdin=json.dumps(corners))
+    assert out.code == 0, out.err
+    assert data(out.events, "execution")[0]["success"]
+    row, = Ledger().recent()
+    assert row["tool"] == tool and corners.items() <= row["params"].items()
+
+
+def test_changelog_records_box_call_fix():
+    changelog = (Path(__file__).resolve().parents[1] / "CHANGELOG.md").read_text(encoding="utf-8")
+    fixes = "\n".join(section.split("\n##", 1)[0] for section in changelog.split("### Fixed\n")[1:])
+    assert any(all(term in entry for term in ("`call`", "`select_in_box`", "`set_section_box`", "corners"))
+               for entry in fixes.split("\n- "))
+    assert "Selection receipts lack" not in fixes
 
 
 def test_ambiguous_choice_lists_twenty_and_exact_wins(cli, revit):

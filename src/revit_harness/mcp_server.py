@@ -17,7 +17,7 @@ from revit_harness import cli
 from revit_harness.config_file import ConfigError
 from revit_harness.console import Output
 from revit_harness.context import RawContext, context_error
-from revit_harness.driver import binding_label, raise_for_status
+from revit_harness.driver import binding_label, raise_for_status, selection_preview
 from revit_harness.errors import ApiError
 from revit_harness.llm import LLMError
 from revit_harness.service import Approvals, Service
@@ -25,13 +25,13 @@ from revit_harness.session import MAX_MESSAGE_CHARS
 from revit_harness.trace import Redactor
 
 
-RULE = ("Only the designer approves a write. Call harness_call, harness_confirm or harness_approve only for a change the "
+RULE = ("Only the designer approves a write. Call harness_call or harness_confirm only for a change the "
         "designer asked for. Use harness_call only with values the designer stated exactly; if you "
         "interpreted, converted or chose any value, use harness_request so a person confirms the card.")
 HOW = {
-    "ask": "Calling harness_confirm or harness_approve opens a yes/no prompt for the designer in the MCP client.",
+    "ask": "Calling harness_confirm opens a yes/no prompt for the designer in the MCP client.",
     "auto": "Structured calls use the server execution budget. Model proposals follow the run --yes rule.",
-    "client": "The owner configured the MCP client to ask the designer before every harness_confirm, harness_approve or harness_call.",
+    "client": "The owner configured the MCP client to ask the designer before every harness_confirm or harness_call.",
     "never": "The owner disabled execution on this server.",
 }
 SESSION_ID = "The session_id returned by harness_request."
@@ -91,7 +91,6 @@ class Status(Arguments):
 
 
 INPUTS = {"harness_call": Call, "harness_request": Request, "harness_answer": Answer, "harness_confirm": Confirm,
-          "harness_approve": Confirm,
           "harness_decline": Decline, "harness_status": Status}
 
 TURN_RESULT = {
@@ -242,6 +241,7 @@ def approval_prompt(spec, pack, redactor, *, structured=False):
     params = projection["params"]
     declared = {p["name"]: p for p in pack.parameters}
     bindings = {b.name: b for b in spec.parameters}
+    selection = getattr(spec, "selection", None)
     names = dict.fromkeys((*params, *declared))
     if len(names) > 60:
         return None
@@ -252,6 +252,11 @@ def approval_prompt(spec, pack, redactor, *, structured=False):
     for name in names:
         parameter = declared.get(name, {})
         binding = bindings.get(name)
+        if selection and binding and binding.evidence == "tool:current_selection":
+            preview = selection_preview(selection.element_ids, spec.language == "zh")
+            if preview:
+                lines.append(f"  {_prompt_field(name, redactor, label=True)} = {_prompt_redact(preview, redactor)}")
+                continue
         unset = name in declared and params.get(name) is None
         sent_null = unset and name in params
         if unset and "default" not in parameter:
@@ -280,7 +285,7 @@ def approval_prompt(spec, pack, redactor, *, structured=False):
             or any(not line.startswith("  ") for line in rendered[1:end_params])
             or (spec.task and not rendered[-1].startswith(task_label))):
         return None
-    if selection := getattr(spec, "selection", None):
+    if selection:
         prompt += f"\nSelected elements: {len(selection.element_ids)}"
     return prompt
 

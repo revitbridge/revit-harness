@@ -5,6 +5,16 @@ from revit_harness.errors import ApiError
 from revit_harness.session import MAX_MESSAGE_CHARS
 
 
+def selection_preview(ids, chinese):
+    limit = 20
+    count = len(ids)
+    if count > limit:
+        head = ", ".join(map(str, ids[:limit]))
+        if chinese:
+            return f"{head} (另有 {count - limit:,} 个; 当前共选择 {count:,} 个)"
+        return f"{head} (+{count - limit:,} more; {count:,} from the current selection)"
+
+
 def request_label(source, chinese):
     if source == "designer":
         return "来自你的请求" if chinese else "from your request"

@@ -5,11 +5,12 @@ from decimal import Decimal
 
 from pydantic import BaseModel
 from revit_bridge.capabilities.scalars import BOOLEAN_TYPES, NUMERIC_TYPES, bare_literal
+from revit_bridge.capabilities.schema import optional_element_pick
 from revit_bridge.spec.models import ParamBinding, Source, TaskSpec
 from revit_bridge.spec.rules import reconcile, validate_spec
 
 from revit_harness.direct_reads import try_read
-from revit_harness.driver import binding_label
+from revit_harness.driver import binding_label, selection_preview
 from revit_harness.errors import ApiError
 from revit_harness.lean_context import Reads, choice_source, compact, current_selection
 from revit_harness.ports import current
@@ -58,7 +59,8 @@ async def bind_card(data):
         if param and (len(ids) == 1 or (param["name"], param["type"]) == ("element_ids", "string")):
             value = ",".join(map(str, ids)) if param["type"] == "string" else ids[0]
             binding = ParamBinding(name=param["name"], value=value, source=Source.tool, evidence="tool:current_selection")
-            binding.display = f"{compact(value)} ({binding_label(binding, spec.language == 'zh')})"
+            chinese = spec.language == "zh"
+            binding.display = selection_preview(ids, chinese) or f"{compact(value)} ({binding_label(binding, chinese)})"
             spec.parameters.append(binding)
         data["spec"] = spec.model_dump(mode="json")
     lines = spec.card().splitlines()[:-1]  # The entry supplies the confirmation line.
@@ -66,15 +68,16 @@ async def bind_card(data):
     data["card_id"] = spec.spec_hash()
 
 
-def selection_parameter(name, parameters, params):
+def selection_parameter(name, parameters, params, *, builtin):
     # Empty box reference IDs use the supplied corners.
-    if name not in ("select_in_box", "set_section_box"):
+    if not builtin or name not in ("select_in_box", "set_section_box"):
         return next((p for p in parameters if p["name"] in ("element_id", "element_ids")
                      and p.get("default") == "" and params.get(p["name"]) in (None, "")), None)
 
 
 def targets_current_selection(name, parameters, params):
-    return name == "delete_selected" or selection_parameter(name, parameters, params) is not None
+    # The planner uses this lookup for its built-in readers.
+    return name == "delete_selected" or selection_parameter(name, parameters, params, builtin=True) is not None
 
 
 def same_json(left, right):
@@ -178,11 +181,14 @@ async def run_pack(tool, params, task, session, *, reads=None, direct=False):
     if not isinstance(params, dict) or not isinstance(task, str) or not task.strip():
         raise ValueError("run requires a params object and nonempty task text")
     name = pack.name
-    selection_param = selection_parameter(name, pack.parameters, params)
+    builtin = revit.pack_origin(name)[0] == "builtin"
+    target = selection_parameter(name, pack.parameters, params, builtin=builtin)
+    selection_target = name == "delete_selected" or target is not None
+    # Keep the selection recheck for user packs, but let them interpret their own defaults.
+    selection_param = target if builtin and target and optional_element_pick(target) else None
     if selection_param and params.get(selection_param["name"]) == "":
         params = {k: v for k, v in params.items() if k != selection_param["name"]}
     _check_params(pack, params)
-    selection_target = name == "delete_selected" or selection_param is not None
     if direct and selection_target:
         raise ApiError(422, "selection_target", "This call targets the current selection. Supply explicit element IDs.")
     if reads is None:
@@ -252,7 +258,7 @@ async def run_pack(tool, params, task, session, *, reads=None, direct=False):
     if errors or not report.ready:
         return ToolOutcome({"error": "invalid_spec", "errors": [e.model_dump() for e in errors],
                             "reconcile": report.model_dump()})
-    if pack.read_only and revit.pack_origin(name)[0] == "builtin" and not selection_target:
+    if pack.read_only and builtin and not selection_target:
         result = await try_read(spec, session)
         if result is None:
             raise ValueError(f"{name} is unavailable for direct read on this device")

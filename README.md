@@ -65,8 +65,9 @@ Unexpected server failures use `-32603`.
 
 The `spec` event carries `card_id`, also available as `outcome.card.card_id`.
 Selection-target cards include `selection_count` and the bound document and sorted
-IDs in `spec.selection.document_id` and `spec.selection.element_ids`. When the pack's
-ID parameter can represent the selection, the card supplies those IDs at execution.
+IDs in `spec.selection.document_id` and `spec.selection.element_ids`. When a built-in
+pack's optional element picker can represent the selection, execution receives all
+the IDs. For bindings over 20 IDs, the card shows the first 20 and the total count.
 A changed or empty selection clears the card with `selection_changed`. A failed
 selection read returns `revit_unreachable` and leaves the card ready for retry.
 The selection read covers up to 5,000 elements.
@@ -462,7 +463,7 @@ call `harness_status`. If it reports a key as missing, list the variable
 in a configuration file. See [Codex's documentation on forwarding environment
 variables to a stdio server](https://developers.openai.com/codex/mcp/#stdio-servers).
 
-> Only the designer approves a write. Call harness_call, harness_confirm or harness_approve only for a change the designer asked for. Use harness_call only with values the designer stated exactly; if you interpreted, converted or chose any value, use harness_request so a person confirms the card.
+> Only the designer approves a write. Call harness_call or harness_confirm only for a change the designer asked for. Use harness_call only with values the designer stated exactly; if you interpreted, converted or chose any value, use harness_request so a person confirms the card.
 
 The owner sets the mode when registering the server.
 
@@ -470,7 +471,7 @@ The owner sets the mode when registering the server.
 | --- | --- |
 | `ask` (default) | The client shows the tool, an indented line per parameter and a labeled task when present. String values appear in double quotes, followed by any unit and server annotation. Accepting with **yes** executes the change. A decline, cancellation or unavailable prompt leaves the card pending. |
 | `auto` | With `harness_call`, the calling agent is responsible for the values it passes. The harness checks types, Revit choices and the exclusion list. It cannot tell whether the designer meant those values. Eligible writes use the server budget. Model cards receive `lean_needs_person`. |
-| `client` | The owner configures the client to prompt the designer before every `harness_call`, `harness_confirm` and `harness_approve`. A lean model card requires `ask` and returns `lean_needs_person` in client mode. |
+| `client` | The owner configures the client to prompt the designer before every `harness_call` and `harness_confirm`. A lean model card requires `ask` and returns `lean_needs_person` in client mode. |
 | `never` | The server displays cards and refuses every execution request. |
 
 The ledger records the execution route in `confirmed_by`.
@@ -514,7 +515,7 @@ An example exchange with a model containing levels L1 and L2:
 | `harness_answer({"session_id":"...","answers":["L1"]})` | `state: card` includes the proposed tool, parameters, reconciliation and `confirm.how`. The client shows the card to the designer. |
 | `harness_confirm({"session_id":"..."})` | In `ask` mode the designer approves in the client. The result includes the execution receipt, receipt report in `text` and usage for this call. |
 
-`harness_approve` and `harness_confirm` accept an optional `card_id`. Passing
+`harness_confirm` accepts an optional `card_id`. Passing
 the displayed ID refuses a stale card with `card_changed` before the prompt.
 
 Reuse the returned session ID for each follow-up. Sessions live in the

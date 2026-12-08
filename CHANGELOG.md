@@ -6,10 +6,11 @@ This project follows the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/
 
 ### Fixed
 
-- Selection-target cards bind the recorded IDs to execution when the pack can
-  accept the entire set. The card labels these IDs "from the current selection".
-  The gate's device card also shows the selected count. Selection receipts lack
-  the document and resulting IDs needed to identify an assistant-set selection.
+- Selection-target cards bind the recorded IDs to execution when a built-in pack's
+  optional element picker can accept the entire set. Cards show up to 20 IDs
+  from the current selection and the selected count, including on the device.
+- Structured `call` accepts explicit corners for `select_in_box` and
+  `set_section_box` without a selection-target refusal.
 - Approval rechecks the document and membership before issuing a token. A change
   clears the card with `selection_changed`. A failed or incomplete selection read
   returns `revit_unreachable` and keeps the same card available for retry.
@@ -39,7 +40,7 @@ This project follows the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/
 
 - Cards expose a stable `card_id`. Approval and decline can specify the displayed
   card's ID and receive `card_changed` if another card is pending.
-  MCP accepts the optional ID on both `harness_approve` and `harness_confirm`.
+  MCP accepts the optional ID on `harness_confirm`.
 - In-process hosts can import `revit_harness.embed`, check `Service.has_thread`
   and disable image attachments and view capture with `TurnOptions(images=False)`.
   The service declares its AnyIO dependency.
