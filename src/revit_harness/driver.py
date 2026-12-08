@@ -57,8 +57,7 @@ def outcome(harness, session, turn_events, *, redactor) -> dict:
         result.update(form=form, state="form")
     result["text"] = "".join(tokens)
     if errors:
-        reason = errors[-1].get("error")
-        code = reason if reason in ("unknown_element", "no_vision_model", "model_call_budget") else "turn_error"
+        code = errors[-1].get("error") or errors[-1].get("code") or "turn_error"
         result.update(state="error", code=code, errors=errors, text=result["text"] or errors[-1]["detail"])
     return redactor.clean(result) if redactor is not None else result
 

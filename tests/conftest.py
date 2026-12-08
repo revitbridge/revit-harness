@@ -52,6 +52,20 @@ def session():
     return Session("test-session")
 
 
+@pytest.fixture
+def selection(revit):
+    state = {"document_id": "doc-1", "ids": ["42", "43"], "count": 2}
+    original = revit.handler
+
+    def selected(request):
+        code = request.get("params", {}).get("code", "")
+        if "Selection.GetElementIds()" in code and "document_id = document.GetHashCode()" in code:
+            return revit.code_result(request["id"], state, success=not state.get("failed"))
+        return original(request)
+
+    revit.handler = selected
+    return state
+
 
 
 @pytest.fixture

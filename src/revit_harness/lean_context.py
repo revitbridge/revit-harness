@@ -9,6 +9,7 @@ from revit_bridge.mention_elements import SELECTION_LIMIT, items_by_id
 from revit_bridge.snapshot import RevitQueryExecutor
 from revit_bridge.snapshot.project import DEFAULT_CATEGORIES, TypeSummary
 from revit_bridge.snapshot.query import OST_REFERENCE, RevitQueryError, element_id_or_none, run_query
+from revit_bridge.snapshot.selection import MAX_SELECTION
 
 from revit_harness.errors import ApiError
 from revit_harness.ports import current
@@ -96,6 +97,27 @@ def index(packs, entry, request, *, can_look=False):
 
 def read_id():
     return "read_" + uuid4().hex
+
+
+async def current_selection():
+    """Read membership and document identity in one bounded, read-only callback."""
+    try:
+        client = await current().revit.client()
+        reply = await client.send_code(f"""
+var ids = new UIDocument(document).Selection.GetElementIds();
+return new {{ document_id = document.GetHashCode().ToString(), count = ids.Count,
+    ids = ids.Count <= {MAX_SELECTION} ? ids.Select(id => id.ToString()).ToArray() : null }};
+""")
+        data = reply.result if reply.success else None
+        if isinstance(data, dict) and isinstance(data.get("ids"), list):
+            doc, count = data.get("document_id"), data.get("count")
+            ids = {element_id_or_none(n) for n in data["ids"]}
+            if (isinstance(doc, str) and doc and type(count) is int and 0 < count <= MAX_SELECTION
+                    and count == len(ids) == len(data["ids"]) and None not in ids):
+                return {"document_id": doc, "element_ids": sorted(ids)}
+    except Exception as exc:
+        raise ApiError(409, "selection_changed", "Could not verify the current Revit selection.") from exc
+    raise ApiError(409, "selection_changed", "Select elements in Revit and request a new card.")
 
 
 class Reads:

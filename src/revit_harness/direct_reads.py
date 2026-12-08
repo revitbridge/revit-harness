@@ -23,6 +23,15 @@ class BuiltinStore(ToolStore):
         return path if path is not None and path.parent == self.builtin_dir else None
 
 
+def retire_token(gate, token, projection, scope):
+    """Retire an unused token. Return True if the executor already consumed it."""
+    try:
+        gate.consume(token, projection, scope)
+    except GateError as exc:
+        return exc.reason == "used"
+    return False
+
+
 async def try_read(spec, session):
     revit = ports.current().revit
     store = revit.store
@@ -54,7 +63,4 @@ async def try_read(spec, session):
                                       params=projection["params"], token=confirmation.token)
         return revit.execution_payload(result)
     finally:
-        try:
-            await asyncio.to_thread(gate.consume, confirmation.token, projection, scope)
-        except GateError:
-            pass  # run_pack consumed it
+        await asyncio.to_thread(retire_token, gate, confirmation.token, projection, scope)

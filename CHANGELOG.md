@@ -6,6 +6,14 @@ This project follows the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/
 
 ### Fixed
 
+- A selection-target card records the document and complete element ID set. Approval
+  rechecks both before issuing a token. An empty, changed or unreadable selection
+  clears the card and returns `selection_changed`.
+- Confirmation retires unused gate tokens on failure or cancellation. A failed
+  preflight keeps the card available for retry. A dispatched write consumes it.
+- Active turns survive session expiry and eviction. The store evicts idle sessions
+  without cards or forms first and returns `sessions_full` when every slot is active.
+- Completed refusals and failures carry a machine-readable `code`.
 - When a request includes images, the harness rejects replies whose base64 runs
   exceed 64,000 characters across text and tool arguments.
 - Planar pack positions can match the x and y of a 3-D sketch point. A 3-D pack
@@ -22,6 +30,11 @@ This project follows the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/
 
 ### Added
 
+- Cards expose a stable `card_id`. Approval and decline can specify the displayed
+  card's ID and receive `card_changed` if another card is pending.
+- In-process hosts can import `revit_harness.embed`, check `Service.has_thread`
+  and disable image attachments and view capture with `TurnOptions(images=False)`.
+  The service declares its AnyIO dependency.
 - Raw per-turn element, image, point and text attachments for the service,
   app-server, MCP, terminal and bench. Lean reads selected elements in Revit,
   labels selection and sketch values on cards and can inspect the active view

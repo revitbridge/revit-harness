@@ -278,6 +278,8 @@ def approval_prompt(spec, pack, redactor, *, structured=False):
             or any(not line.startswith("  ") for line in rendered[1:end_params])
             or (spec.task and not rendered[-1].startswith(task_label))):
         return None
+    if selection := getattr(spec, "selection", None):
+        prompt += f"\nSelected elements: {len(selection.element_ids)}"
     return prompt
 
 

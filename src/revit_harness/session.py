@@ -7,6 +7,7 @@ import uuid
 from dataclasses import dataclass, field
 
 from revit_harness.entry import Entry
+from revit_harness.errors import ApiError
 from revit_harness.llm import ProviderMemory, call_keys
 
 TTL_SECONDS = 2 * 60 * 60
@@ -30,6 +31,7 @@ class Session:
     confirmed_spec: dict | None = None
     request_text: str = ""
     bridge_turn: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    service_turn: bool = False  # Includes the prompt and the gaps between engine calls.
     direct_reads: int = 0
     entry: Entry = Entry.neutral()
     direct_run_limit: int | None = None  # Bound from TurnOptions while the turn holds the lock.
@@ -50,8 +52,11 @@ class Session:
     def touch(self) -> None:
         self.last_active = time.time()
 
+    def active(self) -> bool:
+        return self.service_turn or self.bridge_turn.locked()
+
     def is_expired(self) -> bool:
-        return (time.time() - self.last_active) > TTL_SECONDS
+        return not self.active() and (time.time() - self.last_active) > TTL_SECONDS
 
     def add(self, message: dict) -> None:
         self.history.append(message)
@@ -95,17 +100,21 @@ class SessionStore:
                 return session
             # Unknown or missing id: always mint a server-side id (no fixation).
             while len(self._sessions) >= MAX_SESSIONS:
-                idlest = min(self._sessions.values(), key=lambda s: s.last_active)
+                idle = (s for s in self._sessions.values() if not s.active())
+                idlest = min(idle, key=lambda s: (bool(s.ready_card or s.pending_form), s.last_active), default=None)
+                if idlest is None:
+                    raise ApiError(503, "sessions_full", "All session slots have active turns.")
                 del self._sessions[idlest.session_id]
             session = Session(session_id=uuid.uuid4().hex)
             self._sessions[session.session_id] = session
             return session
 
-    def get(self, session_id: str) -> Session | None:
+    def get(self, session_id: str, *, touch=True) -> Session | None:
         with self._lock:
             session = self._sessions.get(session_id)
             if session and not session.is_expired():
-                session.touch()
+                if touch:
+                    session.touch()
                 return session
             return None
 

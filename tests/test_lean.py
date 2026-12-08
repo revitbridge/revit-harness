@@ -389,7 +389,7 @@ def test_trailing_reads_are_skipped(first, kind, harness, runner, model):
     assert len(data(events, kind)) == 1 and not Ledger().recent()
 
 
-def test_current_selection_needs_a_person(cli, harness, runner, model, revit):
+def test_current_selection_needs_a_person(cli, harness, runner, model, revit, selection):
     move = run({"x": 50, "y": 0, "z": 0}, "move_elements")
     request = "Move by x=50 mm, y=0 mm, z=0 mm."
     model.script("planner", tool_turn(move), tool_turn(move))

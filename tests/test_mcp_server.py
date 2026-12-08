@@ -149,6 +149,22 @@ async def test_ask_refusals_retain_card(server, model, revit, action, yes, reaso
     assert row["confirmed_by"] == "designer:mcp" and len(writes(revit)) == 1
 
 
+async def test_selection_changed_during_person_prompt(server, model, selection):
+    model.script("planner", tool_turn(("run", {"tool": "delete_selected", "params": {}, "task": "Delete selection"})))
+    prompts = []
+
+    async def accept(ctx, params):
+        prompts.append(params.message)
+        selection["ids"] = ["55", "56"]
+        return types.ElicitResult(action="accept", content={"yes": True})
+
+    async with connect(server("ask"), accept) as client:
+        card = await call(client, "request", message="Delete selected elements.")
+        result = await call(client, "confirm", session_id=card["session_id"])
+        assert result["code"] == "selection_changed" and not Ledger().recent()
+        assert len(prompts) == 1 and "Selected elements: 2" in prompts[0]
+
+
 @pytest.fixture
 def two_keys(server, tmp_path, monkeypatch):
     # The model transport itself rejects its own credential in a reply.

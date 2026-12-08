@@ -3,6 +3,7 @@ import re
 from dataclasses import dataclass
 from decimal import Decimal
 
+from pydantic import BaseModel
 from revit_bridge.capabilities.scalars import BOOLEAN_TYPES, NUMERIC_TYPES, bare_literal
 from revit_bridge.spec.models import ParamBinding, Source, TaskSpec
 from revit_bridge.spec.rules import reconcile, validate_spec
@@ -10,7 +11,7 @@ from revit_bridge.spec.rules import reconcile, validate_spec
 from revit_harness.direct_reads import try_read
 from revit_harness.driver import binding_label
 from revit_harness.errors import ApiError
-from revit_harness.lean_context import Reads, choice_source, compact
+from revit_harness.lean_context import Reads, choice_source, compact, current_selection
 from revit_harness.ports import current
 
 
@@ -20,6 +21,35 @@ class ToolOutcome:
     spec_event: dict | None = None
     questions_event: dict | None = None
     read_tool: str | None = None
+
+
+class Selection(BaseModel):
+    document_id: str
+    element_ids: list[int]
+
+
+class SelectionSpec(TaskSpec):
+    selection: Selection
+
+    def selection_label(self):
+        count = len(self.selection.element_ids)
+        return f"已选构件数量: {count}" if self.language == "zh" else f"Selected elements: {count}"
+
+
+def stored_spec(data):
+    model = SelectionSpec if "selection" in data else TaskSpec
+    return model.model_validate(data)
+
+
+async def bind_card(data):
+    given = data["spec"]
+    if data.get("selection_target"):
+        given["selection"] = await current_selection()
+    spec = stored_spec(given)
+    if isinstance(spec, SelectionSpec):
+        data["selection_count"] = len(spec.selection.element_ids)
+        data["card"] += "\n" + spec.selection_label()
+    data["card_id"] = spec.spec_hash()
 
 
 def targets_current_selection(name, parameters, params):

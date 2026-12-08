@@ -151,6 +151,8 @@ async def test_person_form_card_and_exactly_once_write(pipe, revit, success):
         assert card["state"] == "card" and not writes(revit)
         done = (await peer.request("approval/respond", threadId=sid, decision="approve"))["result"]
         assert done["state"] == "answered" and done["execution"]["success"] is success
+        if not success:
+            assert done["code"] == "execution_failed"
         receipt, = [e["params"]["data"] for e in peer.events if e["params"].get("event") == "execution"]
         assert receipt == done["execution"]
         assert "card" not in (await peer.request("thread/status", threadId=sid))["result"]
@@ -158,6 +160,30 @@ async def test_person_form_card_and_exactly_once_write(pipe, revit, success):
         assert repeat["error"]["data"]["code"] == "not_ready"
         row, = Ledger().recent()
         assert row["confirmed_by"] == "designer:app:desk-app" and len(writes(revit)) == 1
+
+
+@pytest.mark.anyio
+async def test_decision_matches_displayed_card(pipe, revit):
+    second = run({**PARAMS, "end_x": 7000})
+    async with pipe([tool_turn(run()), tool_turn(second)], "--approvals", "person") as peer:
+        sid = await initialize(peer, "person")
+        ids = []
+        for text in (BRIEF, "Make that wall 7000 mm long."):
+            reply = await peer.request("turn/start", threadId=sid, text=text)
+            card = reply["result"]["card"]
+            shown, = [e["params"]["data"] for e in peer.events if e["params"].get("event") == "spec"]
+            assert shown["card_id"] == card["card_id"]
+            ids.append(shown["card_id"])
+        first, latest = ids
+        assert first != latest
+        for decision in ("decline", "approve"):
+            stale = await peer.request("approval/respond", threadId=sid, decision=decision, cardId=first)
+            assert stale["error"]["data"]["code"] == "card_changed"
+            assert peer.events[-1]["params"]["outcome"]["code"] == "card_changed"
+            assert (await peer.request("thread/status", threadId=sid))["result"]["card"]["card_id"] == latest
+            assert not writes(revit)
+        ok = await peer.request("approval/respond", threadId=sid, decision="approve", cardId=latest)
+        assert ok["result"]["execution"]["success"] and len(writes(revit)) == 1
 
 
 @pytest.mark.anyio

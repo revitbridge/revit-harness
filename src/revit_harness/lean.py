@@ -11,7 +11,7 @@ from revit_harness.context import image_message, image_metadata
 from revit_harness.errors import ApiError
 from revit_harness.events import Event
 from revit_harness.lean_context import Reads, compact, index, one_line, pack_line
-from revit_harness.lean_spec import ToolOutcome, run_pack, targets_current_selection
+from revit_harness.lean_spec import ToolOutcome, bind_card, run_pack, targets_current_selection
 from revit_harness.llm import CallStats, LLMError, OutputLimitError, assistant_message, clean_surrogates, tool_message
 from revit_harness.models import LOOKER, PLANNER
 from revit_harness.ports import current
@@ -293,10 +293,10 @@ async def planner(run, target, text, attachments):
     reads.values.update(_options(context["levels_mm"]))
     reads.values.update(_options([n for n in context["counts"].values() if type(n) is int and n >= 0]))
     packs = revit.list_packs(catalog=True)
-    looker = None if target.vision else await current().models.resolve(LOOKER)
+    looker = None if target.vision or not run.options.images else await current().models.resolve(LOOKER)
     if looker and not (looker.vision and looker.llm.configured):
         looker = None
-    can_look = target.vision or looker is not None
+    can_look = run.options.images and (target.vision or looker is not None)
     prompt, lines, matches = index(packs, session.entry, session.request_text, can_look=can_look)
     readers = {p["name"]: p["parameters"] for p in packs if p["read_only"] and p["origin"] == "builtin"}
     shortened = matches is not None
@@ -408,7 +408,7 @@ async def planner(run, target, text, attachments):
             return
         if terminal:
             if card := terminal.spec_event:
-                session.spec = card["spec"]
+                await bind_card(card)
                 card.update(run="confirm", run_reason="lean_needs_person")
                 yield Event("spec", card)
             else:

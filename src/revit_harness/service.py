@@ -10,7 +10,6 @@ from typing import Literal
 from weakref import WeakValueDictionary
 
 from anyio import CancelScope
-from revit_bridge.spec.models import TaskSpec
 
 from revit_harness import auto
 from revit_harness.driver import message_language, form_reply, outcome
@@ -18,7 +17,7 @@ from revit_harness.engine import Harness
 from revit_harness.entry import Entry
 from revit_harness.errors import ApiError, turn_in_progress
 from revit_harness.events import Event
-from revit_harness.lean_spec import load_pack
+from revit_harness.lean_spec import load_pack, stored_spec
 from revit_harness.profiles import HarnessProfile
 
 
@@ -181,22 +180,27 @@ class Service:
                 async with thread.harness.bound():
                     return await operation(thread, session, emit, *args)
             except ApiError as exc:
-                code = exc.payload["error"]
-                result = {"session_id": thread_id, "state": "error", "text": str(exc), "status": exc.status,
-                          "code": code, "errors": [exc.payload]}
-                if self.policy and code in ("excluded_tool", "selection_target"):
-                    result["refusal"] = code
-                return result
+                error = exc
             except KeyboardInterrupt as exc:
                 # asyncio otherwise lets a child task's KeyboardInterrupt escape the event loop.
                 return exc
+            except Exception:
+                error = ApiError(500, "turn_error", "The turn failed unexpectedly.")
+            code = error.payload["error"]
+            result = {"session_id": thread_id, "state": "error", "text": str(error), "status": error.status,
+                      "code": code, "errors": [error.payload]}
+            if self.policy and code in ("excluded_tool", "selection_target"):
+                result["refusal"] = code
+            return result
 
         worker = asyncio.create_task(produce())
         active = thread.active = ActiveTurn(worker)
+        session.service_turn = True
 
         def finished(_):
             if thread.active is active:
                 thread.active = None
+                session.service_turn = False
             queue.put_nowait(None)
 
         worker.add_done_callback(finished)
@@ -231,7 +235,16 @@ class Service:
                 await active.join_on_close()
             if thread.active is active and worker.done():
                 thread.active = None
+                session.service_turn = False
+        if refusal := result.get("refusal"):
+            result["code"] = refusal
+        elif "execution" in result and not execution_ok(result["execution"]):
+            result["code"] = "execution_failed"
         yield {"thread_id": thread_id, "event": "turn_completed", "data": deepcopy(result)}
+
+    def has_thread(self, thread_id: str) -> bool:
+        return (isinstance(thread_id, str) and thread_id in self.threads
+                and self.harness.find_session(thread_id, touch=False) is not None)
 
     def _thread(self, thread_id, *, allow_busy=False):
         session = self.harness.find_session(thread_id)
@@ -371,14 +384,20 @@ class Service:
         stream = thread.harness.report(session, receipt)
         return await self._drive(thread, session, emit, stream)
 
-    async def approval_respond(self, thread_id, decision):
-        async with aclosing(self._stream(thread_id, self._respond, decision)) as frames:
+    async def approval_respond(self, thread_id, decision, expected=None):
+        async with aclosing(self._stream(thread_id, self._respond, decision, expected)) as frames:
             async for frame in frames:
                 yield frame
 
-    async def _respond(self, thread, session, emit, decision):
+    async def _respond(self, thread, session, emit, decision, expected):
         if decision not in ("approve", "decline"):
             raise ApiError(422, "invalid_args", "Expected approve or decline.")
+        if expected is not None:
+            pending = thread.harness.pending(session)
+            if not pending or not thread.proposal:
+                raise ApiError(422, "not_ready", "There is no ready card.")
+            if expected != thread.proposal.card["card_id"] or pending != thread.proposal.card["spec"]:
+                return self._refused(thread, session, "card_changed")
         if decision == "decline":
             return await self._dismiss(thread, session)
         if self.approvals.mode == "none":
@@ -411,13 +430,13 @@ class Service:
             raise ApiError(422, "not_ready", "There is no ready card.")
         reason = self._reason(thread, session)
         if not reason and self.approvals.prompt:
-            spec = TaskSpec.model_validate(p.card["spec"])
+            spec = stored_spec(p.card["spec"])
             reason = await self.approvals.prompt(spec, h.ports.revit.pack_for(spec), p.structured)
         who = self.approvals.confirmed_by
         if p.structured:
             who = self.approvals.call_confirmed_by or who or "designer"
         elif not reason and (not who or not who.strip()):
-            raise RuntimeError("Model card approval requires a person label.")
+            raise ApiError(500, "approval_misconfigured", "Model card approval requires a person label.")
         if not reason and self.budget is not None and not self.budget.reserve():
             reason = "auto_budget"
         if reason:
@@ -425,14 +444,13 @@ class Service:
 
         if self.on_decision:
             self.on_decision("confirm", who)
-        stream = h.confirm(session, confirmed_by=who, language=p.language, unattended=self.unattended,
-                           on_write_start=thread.mark_write_started)
+        stream = h.confirm(session, confirmed_by=who, expected=p.card["card_id"], language=p.language,
+                           unattended=self.unattended, on_write_start=thread.mark_write_started)
         try:
             return await self._drive(thread, session, emit, stream)
-        except ApiError:
-            if self.budget is not None:
+        finally:
+            if self.budget is not None and session.ready_card is not None:
                 self.budget.used -= 1
-            raise
 
     async def call(self, tool, params, task=None, dry_run=False):
         sid = (await self.thread_start(profile="lean"))["thread_id"]
