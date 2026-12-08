@@ -215,8 +215,8 @@ async def test_large_selection_prompt(server, model, selection, language, summar
 
 
 @pytest.mark.parametrize("language,label", [
-    ("en", "Selection set by the assistant in this conversation (select_by_filter)"),
-    ("zh", "本次对话中由助手设置的选择 (select_by_filter)"),
+    ("en", "Matches the selection the assistant set with select_by_filter in this conversation"),
+    ("zh", "与助手在本次对话中使用 select_by_filter 设置的选择一致"),
 ])
 async def test_assistant_selection_in_mcp_prompt(server, model, selection, language, label):
     prompts = []

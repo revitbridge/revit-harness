@@ -274,6 +274,18 @@ def test_report_check_without_detail(harness, runner):
     assert report.splitlines() == ["example: passed", "combined: passed", "first: passed", "second: passed - 2 IDs"]
 
 
+@pytest.mark.parametrize("validator,check", [(False, True), (True, False)])
+def test_report_preserves_disagreeing_same_named_check(harness, runner, validator, check):
+    h = harness()
+    receipt = {"tool": "move", "success": True, "validation": {"validator": "count", "passed": validator,
+               "checks": [{"name": "count", "passed": check, "detail": "2 IDs"}]}}
+    report, = data(runner.run(h.collect(h.report, h.session(), receipt)), "token")
+    assert report.splitlines()[1:] == [
+        "count: passed" if validator else "count: failed",
+        "count: passed - 2 IDs" if check else "count: failed - 2 IDs",
+    ]
+
+
 def test_later_overridden_reader_blocks_card(harness, runner, model):
     h = harness("lean")
     store = h.ports.revit.store
@@ -462,7 +474,7 @@ def test_report_fields_and_next_request(harness, runner, model):
                "checks": [{"name": value, "passed": "true", "detail": value}]},
                "warnings": [value], "message": value, "error": value, "preconditions_failed": [value]}
     report, = data(runner.run(h.collect(h.report, s, receipt)), "token")
-    assert len(report.splitlines()) == 6 and "one forged:" in report and "x" * 241 not in report
+    assert len(report.splitlines()) == 7 and "one forged:" in report and "x" * 241 not in report
     assert ": not verified - " in report and report.splitlines()[0].endswith(": passed")
     model.script("planner", text_turn("OK"))
     runner.run(h.collect(h.message, s, "What happened?"))

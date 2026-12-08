@@ -1,4 +1,6 @@
 """The cacheable planner prefix and the live, turn-local Revit reads."""
+import asyncio
+import hashlib
 import json
 import re
 from textwrap import shorten
@@ -13,9 +15,11 @@ from revit_bridge.snapshot.selection import MAX_SELECTION
 
 from revit_harness.errors import ApiError
 from revit_harness.ports import current
+from revit_harness.session import RememberedSelection
 
 
 SELECTION_SIZE_MESSAGE = f"Select 1 to {MAX_SELECTION} elements and request a new card."
+SELECTION_READBACK_SECONDS = 5
 
 
 def compact(value):
@@ -102,6 +106,12 @@ def read_id():
     return "read_" + uuid4().hex
 
 
+def _selection_digest(selection):
+    # current_selection normalizes the IDs to sorted integers before hashing.
+    payload = json.dumps([selection["document_id"], selection["element_ids"]], separators=(",", ":"))
+    return hashlib.sha256(payload.encode("ascii")).digest()
+
+
 async def current_selection(session, *, allow_empty=False):
     """Read membership and document identity in one bounded, read-only callback."""
     try:
@@ -124,7 +134,7 @@ return new {{ document_id = document.GetHashCode().ToString(), count = ids.Count
                 ids = {element_id_or_none(n) for n in raw}
                 if len(ids) == count and None not in ids:
                     observed = {"document_id": doc, "element_ids": sorted(ids)}
-                    if session.assistant_selection and session.assistant_selection[1] != observed:
+                    if session.assistant_selection and session.assistant_selection.digest != _selection_digest(observed):
                         session.assistant_selection = None
                     if not ids and not allow_empty:
                         raise ApiError(409, "selection_changed", SELECTION_SIZE_MESSAGE)
@@ -135,10 +145,11 @@ return new {{ document_id = document.GetHashCode().ToString(), count = ids.Count
 async def remember_selection(session, tool):
     session.assistant_selection = None
     try:
-        observed = await current_selection(session, allow_empty=True)
-    except ApiError:
+        async with asyncio.timeout(SELECTION_READBACK_SECONDS):
+            observed = await current_selection(session, allow_empty=True)
+    except (ApiError, TimeoutError):
         return  # Readback is optional evidence for an already successful write.
-    session.assistant_selection = tool, observed
+    session.assistant_selection = RememberedSelection(tool, len(observed["element_ids"]), _selection_digest(observed))
 
 
 class Reads:

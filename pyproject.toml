@@ -5,17 +5,24 @@ build-backend = "hatchling.build"
 [project]
 name = "revit-harness"
 version = "0.1.0"
-description = "Standalone multi-role agent harness for Revit"
+description = "Agent harness for Revit: one planning loop, a service protocol, CLI and MCP clients"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
+keywords = ["revit", "bim", "agent", "mcp"]
+classifiers = [
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: Microsoft :: Windows",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+]
 dependencies = [
   "anyio>=4",
   "revit-bridge==0.14.0",
   "httpx>=0.27",
   "pydantic>=2",
-  "pyyaml>=6",
+  "pyyaml>=6.0.1",
 ]
 
 [project.optional-dependencies]
@@ -31,7 +38,7 @@ revit-harness = "revit_harness.cli:main"
 packages = ["src/revit_harness"]
 
 [tool.hatch.build.targets.sdist]
-include = ["/src", "/tests", "/models.example.yml", "/harness.example.yml", "/CLAUDE.md", "/CHANGELOG.md"]
+include = ["/src", "/tests", "/models.example.yml", "/harness.example.yml", "/CHANGELOG.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
