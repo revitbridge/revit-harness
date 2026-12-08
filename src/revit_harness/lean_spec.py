@@ -29,12 +29,26 @@ class Selection(BaseModel):
     element_ids: list[int]
 
 
+class SelectionSetter(BaseModel):
+    tool: str
+    count: int
+
+
+class AssistantSelection(Selection):
+    set_by: SelectionSetter
+
+
 class SelectionSpec(TaskSpec):
-    selection: Selection
+    selection: AssistantSelection | Selection
 
     def selection_label(self):
         count = len(self.selection.element_ids)
-        return f"已选构件数量: {count}" if self.language == "zh" else f"Selected elements: {count}"
+        zh = self.language == "zh"
+        label = f"已选构件数量: {count}" if zh else f"Selected elements: {count}"
+        if isinstance(self.selection, AssistantSelection):
+            origin = "本次对话中由助手设置的选择" if zh else "Selection set by the assistant in this conversation"
+            label += f"\n{origin} ({self.selection.set_by.tool})"
+        return label
 
     def card(self):
         body, confirm = super().card().rsplit("\n", 1)
@@ -46,10 +60,13 @@ def stored_spec(data):
     return model.model_validate(data)
 
 
-async def bind_card(data):
+async def bind_card(data, session):
     given = data["spec"]
     if data.get("selection_target"):
-        given["selection"] = await current_selection()
+        selection = await current_selection(session)
+        if session.assistant_selection:
+            selection["set_by"] = {"tool": session.assistant_selection[0], "count": len(selection["element_ids"])}
+        given["selection"] = selection
     spec = stored_spec(given)
     if isinstance(spec, SelectionSpec):
         ids = spec.selection.element_ids

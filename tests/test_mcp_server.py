@@ -209,7 +209,31 @@ async def test_large_selection_prompt(server, model, selection, language, summar
     prompt, = prompts
     head = ", ".join(map(str, range(1, 21)))
     assert f"  element_ids = {head} ({summary})" in prompt.splitlines()
+    count_line = "已选构件数量: 5000" if language == "zh" else "Selected elements: 5000"
+    assert prompt.splitlines()[-1] == count_line
     assert len(prompt.encode("utf-8")) < 2048
+
+
+@pytest.mark.parametrize("language,label", [
+    ("en", "Selection set by the assistant in this conversation (select_by_filter)"),
+    ("zh", "本次对话中由助手设置的选择 (select_by_filter)"),
+])
+async def test_assistant_selection_in_mcp_prompt(server, model, selection, language, label):
+    prompts = []
+
+    async def accept(ctx, params):
+        prompts.append(params.message)
+        return types.ElicitResult(action="accept", content={"yes": True})
+
+    async with connect(server(), accept) as client:
+        first = await call(client, "call", tool="select_by_filter", params={"category": "OST_Walls"})
+        assert first["execution"]["success"]
+        sid = first["session_id"]
+        model.script("planner", tool_turn(("run", {"tool": "zoom_to_elements", "params": {}, "task": "Zoom"})))
+        await call(client, "request", message="Zoom to the selection.", session_id=sid, language=language)
+        result = await call(client, "confirm", session_id=sid)
+    assert result["execution"]["success"] and len(prompts) == 2
+    assert label in prompts[1].splitlines()
 
 
 @pytest.fixture

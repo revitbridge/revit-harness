@@ -286,7 +286,7 @@ def approval_prompt(spec, pack, redactor, *, structured=False):
             or (spec.task and not rendered[-1].startswith(task_label))):
         return None
     if selection:
-        prompt += f"\nSelected elements: {len(selection.element_ids)}"
+        prompt += "\n" + _prompt_redact(spec.selection_label(), redactor)
     return prompt
 
 
