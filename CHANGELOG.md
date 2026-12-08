@@ -16,8 +16,5 @@
   and `any_awaiting_designer()`.
 - Named planner profiles, usage traces and repeatable task benchmarks support
   comparisons across model configurations.
-
-### Fixed
-
 - Structured `call` accepts explicit corners for `select_in_box` and
   `set_section_box`.

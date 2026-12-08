@@ -16,7 +16,8 @@ uvx revit-harness --version
 
 To install it in your Python environment, run `pip install revit-harness`.
 For the stdio MCP server, install the extra with `pip install "revit-harness[mcp]"`.
-Live model operations require Revit on Windows with the Revit Bridge add-in running.
+Live model operations require Revit on Windows with the Revit Bridge add-in running
+(see the `revit-bridge` project on PyPI for the add-in installer).
 You can run `revit-harness check` and `revit-harness profiles` offline.
 Add `--json` for machine-readable output. Configuration errors exit with
 status 2. A valid mapping with an unset key reports `missing`.
@@ -594,7 +595,7 @@ produces an `error` event in the stream. When stopping a stream early, use
 
 ## Development
 
-From a checkout, use uv to install the development dependencies, run the tests
+From the source distribution, use uv to install the development dependencies, run the tests
 and check the example configuration:
 
 ```sh
