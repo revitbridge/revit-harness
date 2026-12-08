@@ -18,6 +18,7 @@ from revit_harness.config_file import ConfigError
 from revit_harness.console import Output
 from revit_harness.context import RawContext, context_error
 from revit_harness.driver import binding_label, raise_for_status, selection_preview
+from revit_harness.cards import TASK_LIMIT, checked_lines, defaults_line, line_json
 from revit_harness.errors import ApiError
 from revit_harness.llm import LLMError
 from revit_harness.service import Approvals, Service
@@ -249,13 +250,15 @@ def approval_prompt(spec, pack, redactor, *, structured=False):
     tool_label = "Tool: "
     task_label = "Task: " if structured else "Task (written by the model): "
     lines = [tool_label + _prompt_field(projection["tool"], redactor, label=True)]
+    defaults = []
     for name in names:
         parameter = declared.get(name, {})
         binding = bindings.get(name)
+        name_label = _prompt_field(name, redactor, label=True)
         if selection and binding and binding.evidence == "tool:current_selection":
             preview = selection_preview(selection.element_ids, spec.language == "zh")
             if preview:
-                lines.append(f"  {_prompt_field(name, redactor, label=True)} = {_prompt_redact(preview, redactor)}")
+                lines.append(f"  {name_label} = {_prompt_redact(preview, redactor)}")
                 continue
         unset = name in declared and params.get(name) is None
         sent_null = unset and name in params
@@ -264,6 +267,8 @@ def approval_prompt(spec, pack, redactor, *, structured=False):
         else:
             value = parameter["default"] if unset else params[name]
             shown = _prompt_field(value, redactor)
+            if unset or (binding and binding.source == "default"):
+                defaults.append(f"{name_label}={shown}")
             if unit := parameter.get("unit"):
                 shown += " " + _prompt_text(_prompt_redact(unit, redactor))
             if name not in declared:
@@ -274,20 +279,20 @@ def approval_prompt(spec, pack, redactor, *, structured=False):
                 shown += " (default, not set by the request)"
         if not structured and binding and (label := binding_label(binding, spec.language == "zh")):
             shown += " (" + label + ")"
-        lines.append(f"  {_prompt_field(name, redactor, label=True)} = {shown}")
+        lines.append(f"  {name_label} = {shown}")
+    if defaults:
+        lines.append(defaults_line(defaults, spec.language == "zh"))
     if spec.task:
-        lines.append(task_label + _prompt_text(_prompt_redact(spec.task, redactor), max_length=300))
-    prompt = "\n".join(lines)
-    rendered = prompt.splitlines()
+        lines.append(task_label + _prompt_text(_prompt_redact(spec.task, redactor), max_length=TASK_LIMIT))
     end_params = 1 + len(names)
-    if (len(rendered) != end_params + bool(spec.task)
-            or not rendered[0].startswith(tool_label)
-            or any(not line.startswith("  ") for line in rendered[1:end_params])
-            or (spec.task and not rendered[-1].startswith(task_label))):
-        return None
+    if (len(lines) != end_params + bool(defaults) + bool(spec.task)
+            or not lines[0].startswith(tool_label)
+            or any(not line.startswith("  ") for line in lines[1:end_params])
+            or (spec.task and not lines[-1].startswith(task_label))):
+        raise ApiError(422, "invalid_spec", "Invalid approval prompt fields.")
     if selection:
-        prompt += "\n" + _prompt_redact(spec.selection_label(), redactor)
-    return prompt
+        lines.extend(_prompt_redact(line, redactor) for line in spec.selection_lines())
+    return checked_lines(lines)
 
 
 class MCPHost:
@@ -344,7 +349,7 @@ class MCPHost:
             result = error_result(session_id, exc, self.output)
         result = self.redactor.clean(result)
         return types.CallToolResult(structured_content=result, is_error=result.get("state") == "error",
-                                    content=[types.TextContent(text=json.dumps(result, ensure_ascii=False))])
+                                    content=[types.TextContent(text=line_json(result))])
 
     async def dispatch(self, ctx, args):
         if isinstance(args, Status) and args.session_id is None:

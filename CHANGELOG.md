@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-08
+
+### Security
+
+- Normalize task text before hashing the spec and escape control characters in
+  approval fields. The console, MCP prompts, app-server, embedded clients and
+  confirmation gate reject cards whose fields introduce extra lines.
+
 ## [0.1.0] - 2026-12-08
 
 ### Added

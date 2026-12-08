@@ -1,6 +1,8 @@
 """Approval instructions supplied by the client."""
 from dataclasses import dataclass
 
+from revit_harness.cards import escape_controls
+
 
 _NEUTRAL = "The designer confirms the card in the host application. Do not tell them where to click."
 
@@ -33,4 +35,4 @@ class Entry:
         if chinese:
             return {"terminal": "输入 /yes 执行，或输入 /no 拒绝。",
                     "mcp": "请在客户端提示时批准执行。"}.get(self.name, "请在宿主应用中确认待执行的任务卡。")
-        return self.card_hint or "Confirm the pending card in the host application."
+        return escape_controls(self.card_hint) or "Confirm the pending card in the host application."

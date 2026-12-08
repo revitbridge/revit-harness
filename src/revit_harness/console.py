@@ -13,6 +13,7 @@ from pathlib import Path
 
 from revit_bridge.capabilities.scalars import BOOLEAN_TYPES, NUMERIC_TYPES
 
+from revit_harness.cards import checked_lines, escape_controls, line_json, stored_spec
 from revit_harness.config_file import ConfigError
 from revit_harness.driver import raise_for_status
 from revit_harness.context import file_image
@@ -24,6 +25,18 @@ from revit_harness.service import Approvals, Service
 def _counts(data):
     return "  ".join(f"{k}={data[k] if data[k] is not None else '?'}"
                      for k in ("calls", "input", "output", "cache_read", "cache_write", "ms") if k in data)
+
+
+def console_card(data):
+    fields = stored_spec(data["spec"]).card_fields()
+    if data["card"] != "\n".join(fields):
+        raise ApiError(422, "invalid_spec", "The displayed card does not match its fields.")
+    report = data.get("reconcile") or {}
+    fields.append("Reconcile: " + ("ready" if report.get("ready") else "not ready"))
+    for item in [*data["errors"], *report.get("conflicts", []), *report.get("questions", []),
+                 *report.get("interpretations_required", [])]:
+        fields.append("  " + line_json(item))
+    return checked_lines(fields)
 
 
 def _call_number(raw):
@@ -136,17 +149,12 @@ class Output:
         elif name == "usage":
             self.line(f"  usage {data['role']}  {data['model']}  {_counts(data)}", dim=True)
         elif name == "spec":
-            self.line(data["card"])
-            report = data.get("reconcile") or {}
-            self.line("Reconcile: " + ("ready" if report.get("ready") else "not ready"))
-            for item in [*data["errors"], *report.get("conflicts", []), *report.get("questions", []),
-                         *report.get("interpretations_required", [])]:
-                self.line("  " + json.dumps(item, ensure_ascii=False))
+            self.line(console_card(data))
         elif name == "questions":
             for i, q in enumerate(data["questions"], 1):
-                self.line(f"{i}. {q['text']} [{q['id']}]")
+                self.line(escape_controls(f"{i}. {q['text']} [{q['id']}]"))
                 for j, opt in enumerate(q["options"], 1):
-                    self.line(f"   {j}) {opt['label']}")
+                    self.line(escape_controls(f"   {j}) {opt['label']}"))
                 if q.get("multiple"):
                     self.line("   Separate multiple choices with commas.")
                 if q.get("allow_other"):

@@ -76,7 +76,9 @@ async def call(client, name, *, progress=None, **arguments):
     response = await client.call_tool("harness_" + name, arguments, progress_callback=progress)
     assert FAKE_KEY not in response.model_dump_json()
     result = response.structured_content
-    assert isinstance(result, dict) and json.loads(response.content[0].text) == result
+    text = response.content[0].text
+    assert len(text.splitlines()) == 1
+    assert isinstance(result, dict) and json.loads(text) == result
     assert response.is_error == (result.get("state") == "error")
     return result
 
@@ -264,13 +266,14 @@ def test_approval_prompt_zero_parameters(task):
 
 
 def test_approval_prompt_omitted_parameters_with_and_without_defaults():
-    spec = TaskSpec.model_validate(spec_for("tool"))
+    spec = TaskSpec.model_validate({**spec_for("tool"), "language": "en"})
     pack = SimpleNamespace(parameters=[{"name": "thickness", "unit": "mm", "default": 0},
                                        {"name": "material", "default": None}, {"name": "finish"}])
     assert mcp_server.approval_prompt(spec, pack, Redactor()).splitlines()[1:-1] == [
         "  thickness = 0 mm (default, not set by the request)",
         "  material = null (default, not set by the request)",
         "  finish = (not set; the tool decides)",
+        "Pack defaults: thickness=0, material=null",
     ]
 
 

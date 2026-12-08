@@ -3,12 +3,12 @@ import re
 from dataclasses import dataclass
 from decimal import Decimal
 
-from pydantic import BaseModel
 from revit_bridge.capabilities.scalars import BOOLEAN_TYPES, NUMERIC_TYPES, bare_literal
 from revit_bridge.capabilities.schema import optional_element_pick
-from revit_bridge.spec.models import ParamBinding, Source, TaskSpec
+from revit_bridge.spec.models import ParamBinding, Source
 from revit_bridge.spec.rules import reconcile, validate_spec
 
+from revit_harness.cards import CardSpec, SelectionSpec, stored_spec
 from revit_harness.direct_reads import try_read
 from revit_harness.driver import binding_label, selection_preview
 from revit_harness.errors import ApiError
@@ -22,43 +22,6 @@ class ToolOutcome:
     spec_event: dict | None = None
     questions_event: dict | None = None
     read_tool: str | None = None
-
-
-class Selection(BaseModel):
-    document_id: str
-    element_ids: list[int]
-
-
-class SelectionSetter(BaseModel):
-    tool: str
-    count: int
-
-
-class AssistantSelection(Selection):
-    set_by: SelectionSetter
-
-
-class SelectionSpec(TaskSpec):
-    selection: AssistantSelection | Selection
-
-    def selection_label(self):
-        count = len(self.selection.element_ids)
-        zh = self.language == "zh"
-        label = f"已选构件数量: {count}" if zh else f"Selected elements: {count}"
-        if isinstance(self.selection, AssistantSelection):
-            tool = self.selection.set_by.tool
-            label += (f"\n与助手在本次对话中使用 {tool} 设置的选择一致" if zh else
-                      f"\nMatches the selection the assistant set with {tool} in this conversation")
-        return label
-
-    def card(self):
-        body, confirm = super().card().rsplit("\n", 1)
-        return "\n".join((body, self.selection_label(), confirm))
-
-
-def stored_spec(data):
-    model = SelectionSpec if "selection" in data else TaskSpec
-    return model.model_validate(data)
 
 
 async def bind_card(data, session):
@@ -80,9 +43,8 @@ async def bind_card(data, session):
             chinese = spec.language == "zh"
             binding.display = selection_preview(ids, chinese) or f"{compact(value)} ({binding_label(binding, chinese)})"
             spec.parameters.append(binding)
-        data["spec"] = spec.model_dump(mode="json")
-    lines = spec.card().splitlines()[:-1]  # The entry supplies the confirmation line.
-    data["card"] = "\n".join(lines + data.pop("card_notes"))
+    data["spec"] = spec.model_dump(mode="json")
+    data["card"] = spec.card(confirmation=False)
     data["card_id"] = spec.spec_hash()
 
 
@@ -221,7 +183,7 @@ async def run_pack(tool, params, task, session, *, reads=None, direct=False):
             else:
                 texts.append(answers)
     sketch_matches = _sketch_matches(pack, params, reads.sketch_points) if not direct else set()
-    bindings, defaults, inputs = [], [], {}
+    bindings, defaults, inputs = [], {}, {}
     for p in pack.parameters:
         key = p["name"]
         if p == selection_param:
@@ -233,7 +195,7 @@ async def run_pack(tool, params, task, session, *, reads=None, direct=False):
                     or (p["type"] in NUMERIC_TYPES and isinstance(p["default"], str))):
                 # An omitted optional choice (often "") is a sentinel, not a Revit name.
                 # The renderer supplies this exact default when the binding is absent.
-                defaults.append(f"{key}={compact(p['default'])}")
+                defaults[key] = p["default"]
                 continue
             bindings.append(ParamBinding(name=key, value=p["default"], unit=p.get("unit"),
                                          source=Source.default, evidence="default:" + name))
@@ -265,7 +227,8 @@ async def run_pack(tool, params, task, session, *, reads=None, direct=False):
         if not direct and (label := binding_label(binding, session.chinese)):
             binding.display = f"{compact(binding.value)}{(' ' + binding.unit) if binding.unit else ''} ({label})"
         bindings.append(binding)
-    spec = TaskSpec(task=task, action={"kind": "run_tool", "tool": name}, parameters=bindings,
+    spec = CardSpec(task=task, action={"kind": "run_tool", "tool": name}, parameters=bindings,
+                    omitted_defaults=defaults, card_hint="" if direct else session.entry.card_hint,
                     snapshot_fingerprint=reads.snapshot.fingerprint,
                     language=session.language or "en")
     valid, problems, _ = revit.store.validate_params(name, spec.execution_projection()["params"])
@@ -284,12 +247,7 @@ async def run_pack(tool, params, task, session, *, reads=None, direct=False):
             reads.record_reader(name, result)
         return ToolOutcome(result, read_tool=name)
 
-    lines = []
-    if defaults:
-        lines.append(("工具默认值: " if session.chinese else "Pack defaults: ") + ", ".join(defaults))
-    if session.entry.card_hint and not direct:
-        lines.append(session.entry.card_hint)
-    event = {"spec": spec.model_dump(mode="json"), "card_notes": lines, "errors": [e.model_dump() for e in errors],
+    event = {"spec": spec.model_dump(mode="json"), "errors": [e.model_dump() for e in errors],
              "reconcile": report.model_dump(mode="json")}
     if direct:
         event["inputs"] = inputs

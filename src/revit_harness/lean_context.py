@@ -13,6 +13,7 @@ from revit_bridge.snapshot.project import DEFAULT_CATEGORIES, TypeSummary
 from revit_bridge.snapshot.query import OST_REFERENCE, RevitQueryError, element_id_or_none, run_query
 from revit_bridge.snapshot.selection import MAX_SELECTION
 
+from revit_harness.cards import one_line
 from revit_harness.errors import ApiError
 from revit_harness.ports import current
 from revit_harness.session import RememberedSelection
@@ -24,11 +25,6 @@ SELECTION_READBACK_SECONDS = 5
 
 def compact(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-
-
-def one_line(value, limit):
-    text = " ".join(re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", str(value)).split())
-    return text if len(text) <= limit else text[:limit - 3] + "..."
 
 
 def choice_source(parameter):
