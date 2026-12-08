@@ -24,7 +24,7 @@ from tests.test_turn_context import IMAGE, collect, library
 
 
 OPEN = ("open_view", {"name": "Level 2"})
-LIST = ("query", {"kind": "elements", "args": {"category": "OST_Views"}})
+LIST = ("query", {"kind": "views", "args": {"type": "FloorPlan", "name_contains": "2"}})
 ODD_NAME = "Plan\n\x1b[31mEast"
 ODD_SHOWN = r"Plan\n\u001b[31mEast"
 SWITCH_HINT = "This add-in cannot switch views; switch in Revit."
@@ -57,7 +57,8 @@ def assert_ambiguous_view_guidance(text):
 
 
 def test_embed_switch_by_listed_name(runner, harness, model, revit, monkeypatch):
-    """Mutations: skip approval, use run_pack, ignore scope/ledger, or lose embed events/guidance."""
+    """Mutations: take a third request between lookup and card, skip approval, use run_pack,
+    ignore scope/ledger, or lose embed events/guidance."""
     h = harness()
     port = h.ports.revit
     assert callable(embed.RevitPort.open_view)
@@ -68,7 +69,7 @@ def test_embed_switch_by_listed_name(runner, harness, model, revit, monkeypatch)
     model.script("planner", tool_turn(LIST), tool_turn(OPEN))
     events = runner.run(collect(service.turn_start(sid, "Switch to the second floor plan")))
     names = [row["name"] for row in json.loads(model.requests[1]["messages"][-1]["content"])["items"]]
-    assert names == ["Level 1", "Level 2"]
+    assert names == ["Level 2"] and len(model.requests) == 2
     planner = model.requests[0]
     prompt = planner["messages"][0]["content"]
     assert "switch views, use open_view(name)" in prompt
@@ -77,11 +78,16 @@ def test_embed_switch_by_listed_name(runner, harness, model, revit, monkeypatch)
     tool, = [t["function"] for t in planner["tools"] if t["function"]["name"] == "open_view"]
     assert tool["parameters"] == {"type": "object", "properties": {"name": {"type": "string"}},
                                   "required": ["name"], "additionalProperties": False}
-    assert all(s in tool["description"] for s in ("from the Revit model", "OST_Views", "ask the designer", "Never guess"))
+    assert all(s in tool["description"] for s in ("query(kind='views')", "unless the designer gave an exact name",
+                                                 "use ask", "Never guess"))
     assert_tool_pair([e["data"] for e in events if e["event"] == "tool"], OPEN[1])
     card = events[-1]["data"]["card"]
     assert card["card"] == "Activate view: Level 2" and card["run_reason"] == "lean_needs_person"
-    assert service.awaiting_designer(sid) and not activations(revit) and not port.ledger.recent()
+    assert service.awaiting_designer(sid) and not activations(revit) and not port.gate._tokens
+    read, = port.ledger.recent()
+    assert (read["action"], read["host"], read["scope"], read["confirmed_by"]) == (
+        "dry_run", "test-host", "test-device", None)
+    assert read["success"] and read["result_summary"]["rolled_back"]
     open_native = port.open_view
 
     async def open_after_redemption(name):
@@ -94,9 +100,9 @@ def test_embed_switch_by_listed_name(runner, harness, model, revit, monkeypatch)
     done = runner.run(collect(service.approval_respond(sid, "approve", card["card_id"])))
     receipt, = [e["data"] for e in done if e["event"] == "execution"]
     assert receipt["success"] and receipt["view_name"] == "Level 2" and receipt["view_type"] == "FloorPlan"
-    assert [r["method"] for r in revit.requests[before:]] == ["get_bridge_capabilities", "activate_view_in_revit"]
+    assert [r["method"] for r in revit.requests[before:]] == ["activate_view_in_revit"]
     assert activations(revit) == [OPEN[1]] and not service.awaiting_designer(sid)
-    row, = port.ledger.recent()
+    row, = [r for r in port.ledger.recent() if r["action"] == "open_view"]
     assert (row["id"], row["tool"], row["confirmed_by"], row["host"], row["scope"], row["params"]) == (
         receipt["evidence_id"], "open_view", "host:ui-only", "test-host", "test-device", OPEN[1])
     token, = port.gate._tokens.values()
@@ -130,7 +136,8 @@ def test_unreachable_view_can_retry_same_approval(view_approval, runner, monkeyp
         failed = approve()
     assert failed[-1]["data"]["code"] == "revit_unreachable"
     assert runner.run(service.thread_status(sid))["card"] == card
-    assert not port.gate._tokens and not activations(revit) and not port.ledger.recent()
+    assert not port.gate._tokens and not activations(revit)
+    assert [r["action"] for r in port.ledger.recent()] == ["dry_run"]
     assert all(frame["event"] != "execution" for frame in failed)
     assert approve()[-1]["data"]["execution"]["success"] is True
     assert activations(revit) == [OPEN[1]] and not service.has_pending_card(sid)
@@ -225,7 +232,7 @@ def test_interrupt_during_view_switch_keeps_receipt(view_approval, runner, revit
         assert interrupted == {"interrupted": False}
         receipt, = [f["data"] for f in frames if f["event"] == "execution"]
         assert frames[-1]["data"]["execution"] == receipt and receipt["success"] is True
-        row, = port.ledger.recent()
+        row, = [r for r in port.ledger.recent() if r["action"] == "open_view"]
         assert receipt["evidence_id"] == row["id"] and activations(revit) == [OPEN[1]]
 
     revit.handler = hold_switch
@@ -314,12 +321,15 @@ def test_view_errors_reach_designer_and_next_model_turn(mode, harness, runner, m
     unknown = f"View '{missing}' not found"
     candidates = ["Roof framing", ODD_NAME]
     original = revit.handler
+    at_proposal = model_handler(views=("Level 1", missing))
 
     def missing_method(request):
         if mode == "unlisted" and request["method"] == "get_bridge_capabilities":
             return revit.ok(request["id"], {"methods": []})
         if mode == "method_not_found" and request["method"] == "activate_view_in_revit":
             return revit.error(request["id"], -32601, "Method not found")
+        if request["method"] == "dry_run_code_in_revit":
+            return at_proposal(request)
         return original(request)
 
     async def port_reply(name):
@@ -338,7 +348,7 @@ def test_view_errors_reach_designer_and_next_model_turn(mode, harness, runner, m
     assert receipt["success"] is False and not h.pending(session)
     if mode in ("unknown", "candidates"):
         shown = ODD_SHOWN if mode == "unknown" else missing
-        assert unknown in receipt["error"] and f"View '{shown}' not found" in report
+        assert f"View '{shown}' not found" in receipt["error"] and f"View '{shown}' not found" in report
     else:
         assert receipt["error"] == "unsupported_addin" and "This add-in cannot switch views; switch in Revit." in report
     if mode == "candidates":

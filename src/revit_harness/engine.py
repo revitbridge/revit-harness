@@ -26,6 +26,7 @@ from revit_harness.ports import VIEW_SWITCH_HINT, Ports, TurnOptions, current, v
 from revit_harness.profiles import HarnessProfile
 from revit_harness.questions import DesignerAnswers
 from revit_harness.session import MAX_MESSAGE_CHARS, Session, SessionStore
+from revit_harness.views import view_error_text
 
 MAX_EXECUTION_CHARS = 4_194_304
 SELECTION_WRITERS = {"select_elements", "select_in_box", "select_by_filter", "clear_selection"}
@@ -107,6 +108,8 @@ async def _open_confirmed_view(revit, approval, projection, scope, on_write_star
         reply = {**reply, "error": "bad_reply"}
     if reply.get("error") == "unsupported_addin":
         reply = {**reply, "hint": VIEW_SWITCH_HINT}
+    elif isinstance(reply.get("error"), str) and (suggestions := view_error_text(reply["error"])):
+        reply = {**reply, "error": suggestions}
     return {**reply, "tool": "open_view", "success": reply.get("error") is None}
 
 

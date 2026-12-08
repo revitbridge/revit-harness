@@ -263,16 +263,53 @@ and the user message includes matching signatures. The planner can request
 any remaining signature with `describe`.
 
 The planner can query Revit, run a built-in reader, ask a grounded choice
-question or propose one write. Its `open_view(name)` tool proposes activating an
-existing view in the active document. It can list view names with
-`query("elements", {"category": "OST_Views"})` or ask the designer for the
-exact name. Revit switches views after the designer approves the card.
+question or propose one write. The query kinds are `levels`, `family_types`,
+`counts`, `elements` and, on ports that implement `list_views()`, `views`.
+For example, `query("views", {"type": "FloorPlan"})` returns exact view names,
+types, levels and IDs. Both filters are optional and case-insensitive. `type`
+matches the view type and `name_contains` matches part of the name.
+Revit returns up to 10,000 openable views ordered by type, name and ID.
+`total` counts all openable views. `source_truncated` indicates that Revit
+had more than 10,000. `active_view_id` is null when there is no active view.
+The harness compares names across the entire retrieved list and filters it
+before applying the planner's 4,000-character budget. `matched` counts the
+retrieved rows that pass both filters. If `truncated` is true, the source
+or the displayed list was cut. Narrow the display with either filter.
+Each displayed name in `shared_names` has a `shared_views` entry listing
+the type, level and ID of every retrieved view sharing it, even across filters.
+Rows and their shared-name details are shown only when they fit in full.
+
+To switch views, the planner queries `views` first unless the designer gave
+an exact name. If several views fit, it offers unique names as choices through
+`ask`. Before proposing a card, `open_view(name)` validates against this
+turn's read when the read succeeds, including after a form answer. A shared
+name returns matching candidates. A name missing from a complete list returns
+available candidates. If the read fails or the exact name is missing from a
+truncated source list, the tool accepts the name and notes that it could not
+be checked. The add-in checks the name when the designer approves the card.
 The add-in matches names case-insensitively and refuses a name shared by
 multiple views, such as a floor plan and a ceiling plan both named "Level 1".
-The planner tells the designer which views share the name and asks them to
-switch in Revit or rename one. It must not retry the same name.
+The planner excludes that name from view choices, tells the designer which
+views share the name (type and ID) and asks them to switch in Revit or rename one.
+It must not retry the same name. A level with that name remains a valid level choice.
 Tool packs run inside a transaction and cannot switch views or open or close
 documents.
+
+The local port uses a fixed snippet in a rolled-back dry run. It needs no
+approval and leaves one `dry_run` ledger line when sent. Its code head begins
+with `// revit-harness: list views (read only)`. Queries and card checks
+reuse the first read or its error for the rest of the turn. If a read-only
+document or an edit mode prevents Revit from starting the transaction group,
+the tool tells the planner to ask the designer for the exact view name.
+Embedding hosts can implement the optional port with the same read and error handling:
+
+```python
+from revit_harness import embed
+
+class RevitPort:
+    async def list_views(self) -> dict:
+        return await embed.list_views(await self.client(), ledger=self.ledger, host=self.host, scope=self.scope)
+```
 
 The planner supplies ordinary parameter values. The
 harness checks types, resolves Revit choices and binds evidence. A unique

@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import threading
 
 from revit_bridge.execution import DOCUMENT_PROBE
+from revit_harness.views import LIST_VIEWS_CODE
 
 
 class FakeRevit:
@@ -141,31 +143,50 @@ SNAPSHOT_RESULT = {
 LEVELS_RESULT = [{"Id": 1, "Name": "L1", "ElevationMm": 0.0}, {"Id": 2, "Name": "L2", "ElevationMm": 3500.0}]
 
 
-def model_handler(walls_before: int = 1, walls_after: int = 2, result=None, *, views=("Level 1", "Level 2")):
+def model_handler(walls_before: int = 1, walls_after: int = 2, result=None, *, views=None, view_rows=None):
     """A fake add-in behind a small model: answers the snapshot block, the level query,
     the count probe of a ``count_delta`` validator (``walls_before`` until code has run,
     ``walls_after`` after) and any other code with ``result``."""
     state = {"ran": False}
     active_view = dict(SNAPSHOT_RESULT["ActiveView"])
+    rows = [{"Id": i, "Name": name, "Type": "FloorPlan", "Level": f"L{i}"}
+            for i, name in enumerate(views if views is not None else ("Level 1", "Level 2"), 1)]
+    if view_rows is not None:
+        rows = list(view_rows)
+    elif views is None:
+        rows.extend([
+            {"Id": 3, "Name": "Roof", "Type": "FloorPlan", "Level": "Roof"},
+            {"Id": 4, "Name": "ROOF", "Type": "CeilingPlan", "Level": "Roof"},
+            {"Id": 5, "Name": "Overview", "Type": "ThreeD", "Level": None},
+        ])
+    rows.sort(key=lambda v: (v["Type"], v["Name"], v["Id"]))
+    active_id = 1
 
     def handler(request: dict) -> dict:
+        nonlocal active_id
         method, rid = request.get("method"), request.get("id")
         if method == "get_bridge_capabilities":
-            return FakeRevit.ok(rid, {"methods": ["activate_view_in_revit"]})
+            return FakeRevit.ok(rid, {"methods": ["activate_view_in_revit", "dry_run_code_in_revit"]})
+        if method == "dry_run_code_in_revit" and request["params"]["code"] == LIST_VIEWS_CODE:
+            # Honor the sent snippet's Take so restoring its old cap also cuts the fake's response.
+            limit = int(re.search(r"views\.Take\((\d+)\)", request["params"]["code"])[1])
+            payload = {"Views": rows[:limit], "Total": len(rows), "Truncated": len(rows) > limit, "ActiveViewId": active_id}
+            return FakeRevit.ok(rid, {"success": True, "rolled_back": True, "result": json.dumps(payload)})
         if method == "activate_view_in_revit":
             name = request["params"]["name"]
-            if name not in views:
-                return FakeRevit.error(rid, -32000, f"View '{name}' not found")
-            view_id = views.index(name) + 1
-            active_view.update(Name=name, ViewType="FloorPlan", Level=f"L{view_id}")
-            return FakeRevit.ok(rid, {"view_id": view_id, "view_name": name, "view_type": "FloorPlan"})
+            matches = [r for r in rows if r["Name"].lower() == name.lower()]
+            if len(matches) != 1:
+                prefix = f"View '{name}' not found. Available views:" if not matches else "Matching views:"
+                choices = ", ".join(f"{r['Name']} ({r['Type']})" for r in matches or rows)
+                return FakeRevit.error(rid, -32000, f"{prefix} {choices}")
+            view, = matches
+            active_id = view["Id"]
+            active_view.update(Name=view["Name"], ViewType=view["Type"], Level=view["Level"])
+            return FakeRevit.ok(rid, {"view_id": active_id, "view_name": view["Name"], "view_type": view["Type"]})
         if method == "send_code_to_revit":
             code = request["params"]["code"]
             if "CategoryNames" in code:                                    # the snapshot block
                 return FakeRevit.code_result(rid, {**SNAPSHOT_RESULT, "ActiveView": active_view})
-            if '"OST_Views"' in code and "return new { Total = total, Items = items }" in code:
-                items = [{"Id": i, "Name": name, "Category": "Views"} for i, name in enumerate(views, 1)]
-                return FakeRevit.code_result(rid, {"Total": len(items), "Items": items})
             if code == DOCUMENT_PROBE:
                 return FakeRevit.code_result(rid, {"Title": "Project1", "RevitVersion": "2026"})
             if code == "return document.Title;":

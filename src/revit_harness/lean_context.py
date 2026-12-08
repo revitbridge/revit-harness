@@ -6,6 +6,7 @@ import re
 from textwrap import shorten
 from uuid import uuid4
 
+from pydantic import ValidationError
 from revit_bridge.capabilities.schema import optional_element_pick
 from revit_bridge.mention_elements import SELECTION_LIMIT, items_by_id
 from revit_bridge.snapshot import RevitQueryExecutor
@@ -13,18 +14,21 @@ from revit_bridge.snapshot.project import DEFAULT_CATEGORIES, TypeSummary
 from revit_bridge.snapshot.query import OST_REFERENCE, RevitQueryError, element_id_or_none, run_query
 from revit_bridge.snapshot.selection import MAX_SELECTION
 
-from revit_harness.cards import one_line
+from revit_harness.cards import compact, one_line
 from revit_harness.errors import ApiError
-from revit_harness.ports import VIEW_SWITCH_HINT, current
+from revit_harness.ports import VIEW_SWITCH_HINT, current, view_lister
 from revit_harness.session import RememberedSelection
+from revit_harness.views import ViewList
 
 
+READ_CHARS = 4000
+SHARED_VIEW_GUIDANCE = (
+    "A name in shared_names belongs to several views and open_view cannot open it. "
+    "Never offer it as a view choice. Use shared_views to tell the designer which views share the name "
+    "(type and id) and ask them to switch in Revit or rename one."
+)
 SELECTION_SIZE_MESSAGE = f"Select 1 to {MAX_SELECTION} elements and request a new card."
 SELECTION_READBACK_SECONDS = 5
-
-
-def compact(value):
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
 def choice_source(parameter):
@@ -61,18 +65,22 @@ def estimated_tokens(text):
     return (len(text.encode("utf-8")) + 2) // 3
 
 
-def index(packs, entry, request, *, can_look=False, can_open_view=False):
+def index(packs, entry, request, *, can_look=False, can_open_view=False, can_list_views=False):
     packs = [p for p in packs if p["origin"] == "builtin"]
     lines = {p["name"]: pack_line(p) for p in sorted(packs, key=lambda p: p["name"])}
     header = "\n".join(filter(None, (
         "You are the planner for a Revit designer. Reply in their language.",
         "Use run(tool, params, task) with plain JSON values in the listed units. Omit defaults.",
         "Readers return data immediately. A write proposes one card and ends the turn.",
+        "To switch views, first query kind='views' unless the designer gave an exact name. "
+        "When several views fit the request, use ask with their unique exact names as choices. "
+        "Pass the chosen exact name to open_view." if can_open_view and can_list_views else None,
         "When asked to switch views, use open_view(name) to propose activating the existing view. "
         "The add-in matches names case-insensitively and refuses a name shared by multiple views. "
-        "For example, a floor plan and a ceiling plan may both be named Level 1. "
-        "Tell the designer which views share the name and ask them to switch in Revit or rename one. "
-        "Do not retry the same name." if can_open_view else VIEW_SWITCH_HINT,
+        "For example, a floor plan and a ceiling plan may both be named Level 1. Do not retry the same name. "
+        + (SHARED_VIEW_GUIDANCE if can_list_views else
+           "Tell the designer which views share the name and ask them to switch in Revit or rename one.")
+        if can_open_view else VIEW_SWITCH_HINT,
         "A tool pack runs inside a transaction. It cannot change the active view or open or close documents.",
         "Use IDs from the harness element read for element-ID parameters when the designer refers to their selection.",
         "Use exact Revit choices. Query facts together. Ask for missing intent. A person must confirm every write.",
@@ -158,6 +166,8 @@ class Reads:
     def __init__(self, snapshot):
         self.snapshot = snapshot
         self.cache = {}
+        self._views = None
+        self._views_error = None
         self.values = set()
         self.selection = {}
         self.sketch_points = set()
@@ -184,9 +194,38 @@ class Reads:
             self.choices_cache[source, typ] = [
                 (str(n) if typ == "string" else n, f"result:{ident}#{field}.{i}") for i, n in enumerate(numbers)]
 
+    async def view_list(self):
+        if self._views is None and self._views_error is None:
+            list_views = view_lister(current().revit)
+            if list_views is None:
+                return None
+            try:
+                self._views = ViewList.model_validate(await list_views())
+            except ValidationError:
+                self._views_error = ApiError(502, "bad_reply", "The view list from Revit has an invalid shape.")
+            except ApiError as exc:
+                self._views_error = exc
+            except OSError:
+                self._views_error = ApiError(503, "revit_unreachable", "Could not reach Revit to list views.")
+            except Exception as exc:
+                self._views_error = ApiError(502, "views_read_failed", "Could not list Revit views: " + one_line(exc, 500))
+        if self._views_error is not None:
+            raise self._views_error
+        return self._views
+
     async def query(self, kind, args):
+        if kind == "views":
+            if not isinstance(args, dict) or any(k not in ("type", "name_contains") or not isinstance(v, str)
+                                                 for k, v in args.items()):
+                raise ValueError("views accepts optional string filters type and name_contains")
+            views = await self.view_list()
+            if views is None:
+                raise ValueError("This Revit port cannot list views.")
+            ident = read_id()
+            return ident, views.query(args.get("type", "").casefold(), args.get("name_contains", "").casefold(),
+                                      ident, limit=READ_CHARS)
         if kind not in ("levels", "family_types", "counts", "elements") or not isinstance(args, dict):
-            raise ValueError("query needs levels, family_types, counts or elements and an args object")
+            raise ValueError("query needs an available kind and an args object")
         if kind == "levels" and not args and not self.snapshot.warnings:
             return self.levels
         key = kind, compact(sorted(args.items()))

@@ -13,6 +13,10 @@ TASK_LIMIT = 300
 VIEW_NAME_PREVIEW = 200
 
 
+def compact(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
 def one_line(value, limit):
     text = " ".join("".join(ch if ch.isprintable() else " " for ch in str(value)).split())
     return text if len(text) <= limit else text[:limit - 3] + "..."

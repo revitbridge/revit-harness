@@ -5,11 +5,12 @@ from revit_harness import embed
 
 
 def test_embedding_exports():
+    """Mutation: omit list_views from the public host API."""
     expected = {
         "Service", "Approvals", "Harness", "Ports", "TurnOptions", "RevitPort", "ModelPort", "CallLog",
         "ModelTarget", "LLMSettings", "LLMError", "ApiError", "DesignerAnswers", "CallStats", "stream_completion",
         "completions_url", "has_credential", "clean_surrogates", "APIS", "MAX_TOKENS_PARAMS", "REASONING_EFFORTS",
-        "RESPONSES_API",
+        "RESPONSES_API", "list_views",
     }
     assert set(embed.__all__) == expected and all(getattr(embed, name) is not None for name in expected)
 

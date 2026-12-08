@@ -9,7 +9,7 @@ from revit_bridge.revit import RevitClient, RevitClientPool, RevitSettings
 from revit_bridge.spec.gate import Gate
 from revit_bridge.spec.models import TaskSpec
 
-from revit_harness import packs
+from revit_harness import packs, views
 from revit_harness.errors import revit_unreachable
 
 
@@ -42,6 +42,9 @@ class LocalRevit:
     async def open_view(self, name: str) -> dict:
         return await view_commands.open_view(await self.client(), name, ledger=self.ledger,
                                              host=self.host, scope=self.scope)
+
+    async def list_views(self) -> dict:
+        return await views.list_views(await self.client(), ledger=self.ledger, host=self.host, scope=self.scope)
 
     async def disconnect(self):
         if self._client is not None:
