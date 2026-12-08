@@ -11,6 +11,16 @@
   add-in switches views. When the add-in lacks the command, the harness asks
   the designer to switch in Revit.
 
+### Changed
+
+- `RevitPort`, exported from `revit_harness.embed`, gains
+  `async open_view(name) -> dict`. The planner offers the tool only when
+  the port implements the method.
+- A card-event spec can carry `action: {"kind": "open_view", "name": ...}`
+  with no `tool` field.
+- `revit-bridge` writes the ledger entry for a view switch. It records
+  `host:ui-only` and omits the approver's identity.
+
 ## [0.1.1] - 2026-12-08
 
 ### Changed

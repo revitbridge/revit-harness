@@ -22,7 +22,7 @@ from revit_harness.errors import ApiError, turn_in_progress
 from revit_harness.events import Event
 from revit_harness.lean_context import current_selection, remember_selection
 from revit_harness.llm import LLMError
-from revit_harness.ports import Ports, TurnOptions, current
+from revit_harness.ports import VIEW_SWITCH_HINT, Ports, TurnOptions, current, view_opener
 from revit_harness.profiles import HarnessProfile
 from revit_harness.questions import DesignerAnswers
 from revit_harness.session import MAX_MESSAGE_CHARS, Session, SessionStore
@@ -64,23 +64,50 @@ async def _gate_call(fn, *args, **kwargs):
     return task.result(), cancelled
 
 
-async def _open_confirmed_view(revit, token, projection, scope, on_write_start):
-    # Unlike run_pack, the native command doesn't consume an approval token.
+@asynccontextmanager
+async def _confirmation_token(revit, session, spec, projection, scope, confirmed_by):
+    gate = revit.gate
+    conf, cancelled = await _gate_call(gate.issue, spec, confirmed_by=confirmed_by.strip() or "designer",
+                                       channel=revit.channel, scope=scope)
     try:
-        _, cancelled = await _gate_call(revit.gate.consume, token, projection, scope)
-    except GateError as exc:
-        return confirmation_invalid(exc)
-    if cancelled:
-        raise cancelled
-    if on_write_start is not None:
-        on_write_start()
-    try:
-        reply = await revit.open_view(projection["name"])
-    except MethodUnavailable:
+        if cancelled:
+            raise cancelled
+        yield conf.token
+    finally:
+        used, cancelled = await _gate_call(retire_token, gate, conf.token, projection, scope)
+        if used:
+            session.ready_card = None
+        if cancelled:
+            raise cancelled
+
+
+async def _open_confirmed_view(revit, approval, projection, scope, on_write_start):
+    open_view = view_opener(revit)
+    if open_view is None:
         reply = {"error": "unsupported_addin"}
+    else:
+        await revit.client()
+        async with approval as token:
+            # Unlike run_pack, the native command doesn't consume an approval token.
+            try:
+                _, cancelled = await _gate_call(revit.gate.consume, token, projection, scope)
+            except GateError as exc:
+                return confirmation_invalid(exc)
+            if cancelled:
+                raise cancelled
+            if on_write_start is not None:
+                on_write_start()
+            try:
+                reply = await open_view(projection["name"])
+            except MethodUnavailable:
+                reply = {"error": "unsupported_addin"}
+    if not isinstance(reply, dict):
+        reply = {"error": "bad_reply"}
+    if reply.get("error") is None and any(reply.get(key) is None for key in ("view_id", "view_name", "view_type")):
+        reply = {**reply, "error": "bad_reply"}
     if reply.get("error") == "unsupported_addin":
-        reply = {**reply, "hint": "This add-in cannot switch views; switch in Revit."}
-    return {**reply, "tool": "open_view", "success": not reply.get("error")}
+        reply = {**reply, "hint": VIEW_SWITCH_HINT}
+    return {**reply, "tool": "open_view", "success": reply.get("error") is None}
 
 
 async def _run_confirmed_pack(revit, session, pack, token, projection, on_write_start):
@@ -336,22 +363,13 @@ class Harness:
                         session.model_card = False
                     raise
             projection = spec.execution_projection()
-            gate, scope = revit.gate, card[0]
-            conf, cancelled = await _gate_call(gate.issue, spec, confirmed_by=confirmed_by.strip() or "designer",
-                                               channel=revit.channel, scope=scope)
-            try:
-                if cancelled:
-                    raise cancelled
-                if isinstance(spec, OpenViewSpec):
-                    execution = await _open_confirmed_view(revit, conf.token, projection, scope, on_write_start)
-                else:
-                    execution = await _run_confirmed_pack(revit, session, pack, conf.token, projection, on_write_start)
-            finally:
-                used, cancelled = await _gate_call(retire_token, gate, conf.token, projection, scope)
-                if used:
-                    session.ready_card = None
-                if cancelled:
-                    raise cancelled
+            scope = card[0]
+            approval = _confirmation_token(revit, session, spec, projection, scope, confirmed_by)
+            if isinstance(spec, OpenViewSpec):
+                execution = await _open_confirmed_view(revit, approval, projection, scope, on_write_start)
+            else:
+                async with approval as token:
+                    execution = await _run_confirmed_pack(revit, session, pack, token, projection, on_write_start)
             session.confirmed_spec = spec.model_dump(mode="json")
             stream = self._report_turn(session, execution, language or self.language or session.language)
             async with aclosing(stream):

@@ -267,6 +267,10 @@ question or propose one write. Its `open_view(name)` tool proposes activating an
 existing view in the active document. It can list view names with
 `query("elements", {"category": "OST_Views"})` or ask the designer for the
 exact name. Revit switches views after the designer approves the card.
+The add-in matches names case-insensitively and refuses a name shared by
+multiple views, such as a floor plan and a ceiling plan both named "Level 1".
+The planner tells the designer which views share the name and asks them to
+switch in Revit or rename one. It must not retry the same name.
 Tool packs run inside a transaction and cannot switch views or open or close
 documents.
 

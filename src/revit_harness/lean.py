@@ -15,7 +15,7 @@ from revit_harness.lean_context import Reads, compact, index, one_line, pack_lin
 from revit_harness.lean_spec import ToolOutcome, bind_card, run_pack, targets_current_selection
 from revit_harness.llm import CallStats, LLMError, OutputLimitError, assistant_message, clean_surrogates, tool_message
 from revit_harness.models import LOOKER, PLANNER
-from revit_harness.ports import current
+from revit_harness.ports import VIEW_SWITCH_HINT, current, view_opener
 from revit_harness.profiles import LEAN_MAX_CALLS
 from revit_harness.questions import DesignerForm
 
@@ -170,20 +170,21 @@ def _function(name, description, properties, *, required=None):
         "additionalProperties": False}}}
 
 
-def functions(shortened, *, can_look=False):
+def functions(shortened, *, can_look=False, can_open_view=False):
     string, obj = {"type": "string"}, {"type": "object"}
     questions = DesignerForm.model_json_schema()
     tools = [
         _function("run", "Read or propose one installed tool.", {"tool": string, "params": obj, "task": string}),
-        _function("open_view", "Propose activating an existing view. Use its exact name from the Revit model "
-                  "or designer. List names with query(kind='elements', args={'category':'OST_Views'}). "
-                  "If the read cannot identify the view, ask the designer for the exact name. Never guess.",
-                  {"name": string}),
         _function("query", "levels: {}; family_types/counts: categories array; elements: category and optional limit.",
                   {"kind": {"enum": ["levels", "family_types", "counts", "elements"], "type": "string"}, "args": obj}),
         {"type": "function", "function": {"name": "ask", "description": "Show a grounded choice form.",
                                          "parameters": questions}},
     ]
+    if can_open_view:
+        tools.append(_function("open_view", "Propose activating an existing view. Use its exact name from the Revit model "
+                               "or designer. List names with query(kind='elements', args={'category':'OST_Views'}). "
+                               "If the read cannot identify the view, ask the designer for the exact name. Never guess.",
+                               {"name": string}))
     if can_look:
         tools.append(_function("look", "Inspect the active view once.", {"view": {"type": "string", "enum": ["active"]}},
                                required=[]))
@@ -229,6 +230,8 @@ async def _dispatch(name, args, session, reads, lines, shortened):
             raise ValueError(f"unknown tool {tool}")
         return ToolOutcome(lines[tool])
     if name == "open_view":
+        if view_opener(current().revit) is None:
+            return ToolOutcome({"error": "unsupported_addin", "message": VIEW_SWITCH_HINT})
         if set(args) != {"name"}:
             raise ValueError("open_view requires exactly one argument: name")
         spec = OpenViewSpec(task="Activate view", action={"kind": "open_view", "name": args["name"]}, parameters=[],
@@ -310,10 +313,11 @@ async def planner(run, target, text, attachments):
     if looker and not (looker.vision and looker.llm.configured):
         looker = None
     can_look = run.options.images and (target.vision or looker is not None)
-    prompt, lines, matches = index(packs, session.entry, session.request_text, can_look=can_look)
+    can_open_view = view_opener(revit) is not None
+    prompt, lines, matches = index(packs, session.entry, session.request_text, can_look=can_look, can_open_view=can_open_view)
     readers = {p["name"]: p["parameters"] for p in packs if p["read_only"] and p["origin"] == "builtin"}
     shortened = matches is not None
-    tools = functions(shortened, can_look=can_look)
+    tools = functions(shortened, can_look=can_look, can_open_view=can_open_view)
     block = {"project": context, "language": session.language, "unattended": run.options.unattended}
     installed = [pack_line(p) for p in packs if p["origin"] != "builtin"]
     if installed:
@@ -489,7 +493,7 @@ def report(receipt, session):
                 shown = escape_controls(str(item)) if native_view else one_line(item, 240)
                 lines.append(f"{label}: {shown}")
     if native_view:
-        if view := receipt.get("view_name"):
+        if success is True and (view := receipt.get("view_name")):
             lines.append(("活动视图: " if zh else "Active view: ") + escape_controls(str(view)))
         if hint := receipt.get("hint"):
             lines.append(escape_controls(str(hint)))

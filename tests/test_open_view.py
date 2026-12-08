@@ -1,5 +1,7 @@
 """Named view activation through the planner, designer approval and native add-in."""
+import asyncio
 import json
+import threading
 from dataclasses import replace
 from pathlib import Path
 
@@ -25,6 +27,8 @@ OPEN = ("open_view", {"name": "Level 2"})
 LIST = ("query", {"kind": "elements", "args": {"category": "OST_Views"}})
 ODD_NAME = "Plan\n\x1b[31mEast"
 ODD_SHOWN = r"Plan\n\u001b[31mEast"
+SWITCH_HINT = "This add-in cannot switch views; switch in Revit."
+VIEW_FIELDS = {"view_id": 2, "view_name": "Level 2", "view_type": "FloorPlan"}
 
 
 def activations(fake):
@@ -36,6 +40,20 @@ def assert_tool_pair(events, args):
     assert [e["status"] for e in rows] == ["running", "ok"]
     assert rows[0]["id"] == rows[1]["id"]
     assert all(e["args"] == args and e["role"] == "planner" for e in rows)
+
+
+def propose_view(h, session, runner, model, name="Level 2"):
+    model.script("planner", tool_turn(("open_view", {"name": name})))
+    card, = data(runner.run(h.collect(h.message, session, "Switch views")), "spec")
+    return card
+
+
+def assert_ambiguous_view_guidance(text):
+    text = " ".join(text.lower().split())
+    for phrase in ("case-insensitively", "refuses a name shared by multiple views", "floor plan",
+                   "ceiling plan", "level 1", "which views share the name", "switch in revit or rename one",
+                   "not retry the same name"):
+        assert phrase in text
 
 
 def test_embed_switch_by_listed_name(runner, harness, model, revit, monkeypatch):
@@ -54,6 +72,7 @@ def test_embed_switch_by_listed_name(runner, harness, model, revit, monkeypatch)
     planner = model.requests[0]
     prompt = planner["messages"][0]["content"]
     assert "switch views, use open_view(name)" in prompt
+    assert_ambiguous_view_guidance(prompt)
     assert "runs inside a transaction. It cannot change the active view or open or close documents" in prompt
     tool, = [t["function"] for t in planner["tools"] if t["function"]["name"] == "open_view"]
     assert tool["parameters"] == {"type": "object", "properties": {"name": {"type": "string"}},
@@ -86,6 +105,133 @@ def test_embed_switch_by_listed_name(runner, harness, model, revit, monkeypatch)
     assert token.card.startswith(card["card"] + "\n")
 
 
+@pytest.fixture
+def view_approval(harness, runner, model):
+    h = harness()
+    service = embed.Service(h, "person")
+    sid = runner.run(service.thread_start())["thread_id"]
+    model.script("planner", tool_turn(OPEN))
+    frames = runner.run(collect(service.turn_start(sid, "Switch views")))
+    return h.ports.revit, service, sid, frames[-1]["data"]["card"]
+
+
+def test_unreachable_view_can_retry_same_approval(view_approval, runner, monkeypatch, revit):
+    """Mutation: consume before reaching Revit, including retiring a prematurely issued token."""
+    port, service, sid, card = view_approval
+
+    async def unreachable():
+        raise embed.ApiError(503, "revit_unreachable")
+
+    def approve():
+        return runner.run(collect(service.approval_respond(sid, "approve", card["card_id"])))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(port, "client", unreachable)
+        failed = approve()
+    assert failed[-1]["data"]["code"] == "revit_unreachable"
+    assert runner.run(service.thread_status(sid))["card"] == card
+    assert not port.gate._tokens and not activations(revit) and not port.ledger.recent()
+    assert all(frame["event"] != "execution" for frame in failed)
+    assert approve()[-1]["data"]["execution"]["success"] is True
+    assert activations(revit) == [OPEN[1]] and not service.has_pending_card(sid)
+
+
+@pytest.mark.parametrize("legacy", ["absent", "noncallable", "protocol-stub"])
+def test_legacy_port_skips_tool_and_token(legacy, harness, runner, model, revit, monkeypatch):
+    """Mutations: advertise an unimplemented method, accept its proposal, or spend an existing card."""
+    h = harness()
+    session = h.session()
+    card = propose_view(h, session, runner, model)
+    port = h.ports.revit
+    if legacy == "absent":
+        monkeypatch.delattr(type(port), "open_view")
+    elif legacy == "noncallable":
+        monkeypatch.setattr(port, "open_view", False)
+    else:
+        monkeypatch.setattr(type(port), "open_view", embed.RevitPort.open_view)
+
+    done = runner.run(h.collect(h.confirm, session, expected=card["card_id"],
+                                on_write_start=lambda: pytest.fail("no write was available")))
+    receipt, = data(done, "execution")
+    assert receipt["error"] == "unsupported_addin" and receipt["success"] is False
+    assert SWITCH_HINT in data(done, "token")[0] and h.pending(session) == card["spec"]
+    # A model can still send an unadvertised tool call.
+    model.script("planner", tool_turn(OPEN), text_turn("Switch in Revit."))
+    events = runner.run(h.collect(h.message, h.session(), "Switch views"))
+    request = model.requests[-1]
+    assert "open_view" not in {tool["function"]["name"] for tool in request["tools"]}
+    assert "open_view" not in request["messages"][0]["content"]
+    assert SWITCH_HINT in data(events, "tool")[-1]["error"] and not data(events, "spec")
+    assert not port.gate._tokens and not activations(revit)
+
+
+@pytest.mark.parametrize("reply, success, error", [
+    ([], False, "bad_reply"), ({}, False, "bad_reply"),
+    ({"success": True}, False, "bad_reply"), ({"error": ""}, False, ""),
+    (VIEW_FIELDS | {"error": ""}, False, ""),
+    ({k: v for k, v in VIEW_FIELDS.items() if k != "view_id"}, False, "bad_reply"),
+    (VIEW_FIELDS | {"view_name": None}, False, "bad_reply"),
+    (VIEW_FIELDS | {"view_type": None}, False, "bad_reply"),
+    (VIEW_FIELDS, True, None), (VIEW_FIELDS | {"error": None}, True, None),
+], ids=["non-object", "empty", "bare-success", "empty-error", "fields-with-error", "missing-id",
+        "null-name", "null-type", "absent-error", "null-error"])
+def test_bridge_view_reply(reply, success, error, harness, runner, model, monkeypatch):
+    """Mutations: assume a dict, treat falsy errors as success, or omit a bridge success field."""
+    h = harness()
+    session = h.session()
+    propose_view(h, session, runner, model)
+
+    async def port_reply(name):
+        return reply
+
+    monkeypatch.setattr(h.ports.revit, "open_view", port_reply)
+    done = runner.run(h.collect(h.confirm, session))
+    receipt, = data(done, "execution")
+    assert receipt["success"] is success and receipt.get("error") == error
+    assert ("Active view: Level 2" in data(done, "token")[0]) is success
+
+
+def test_engine_refuses_unattended_view(harness, runner, model, revit):
+    """Mutation: bypass the engine's unattended guard for open_view, leaving the CLI guard intact."""
+    h = harness()
+    session = h.session()
+    card = propose_view(h, session, runner, model)
+    with pytest.raises(embed.ApiError) as refused:
+        runner.run(h.collect(h.confirm, session, unattended=True))
+    assert (refused.value.status, refused.value.payload["error"]) == (422, "lean_needs_person")
+    assert h.pending(session) == card["spec"] and not h.ports.revit.gate._tokens and not activations(revit)
+
+
+def test_interrupt_during_view_switch_keeps_receipt(view_approval, runner, revit):
+    """Mutation: omit on_write_start or delay it until after the native command returns."""
+    port, service, sid, card = view_approval
+    received, release = threading.Event(), threading.Event()
+    original = revit.handler
+
+    def hold_switch(request):
+        if request["method"] == "activate_view_in_revit":
+            received.set()
+            assert release.wait(5)
+        return original(request)
+
+    async def interrupt():
+        approval = asyncio.create_task(collect(service.approval_respond(sid, "approve", card["card_id"])))
+        try:
+            assert await asyncio.to_thread(received.wait, 5)
+            interrupted = await service.turn_interrupt(sid)
+        finally:
+            release.set()
+            frames = await approval
+        assert interrupted == {"interrupted": False}
+        receipt, = [f["data"] for f in frames if f["event"] == "execution"]
+        assert frames[-1]["data"]["execution"] == receipt and receipt["success"] is True
+        row, = port.ledger.recent()
+        assert receipt["evidence_id"] == row["id"] and activations(revit) == [OPEN[1]]
+
+    revit.handler = hold_switch
+    runner.run(interrupt())
+
+
 @pytest.mark.parametrize("wire", [False, True], ids=["terminal", "json"])
 def test_cli_escapes_view_name(wire, cli, model, revit):
     """Mutations: suppress CLI tool events, print raw controls, or escape the name sent to Revit."""
@@ -111,6 +257,26 @@ def test_unattended_open_view(cli, model, revit):
     result = cli("run", "--yes", "--json", "Switch views")
     assert result.code == 6 and "lean_needs_person" in result.err
     assert data(result.events, "spec") and not data(result.events, "execution") and not activations(revit)
+
+
+@pytest.mark.parametrize("names, previews", [
+    ((" Level 2", "Level 2 "), (r"\s{1}Level 2", r"Level 2\s{1}")),
+    (("x" * 199 + "\n" + "a" * 800, "x" * 199 + "\n" + "b" * 800),
+     ("x" * 199 + " ... (1000 characters)",) * 2),
+], ids=["edge-spaces", "same-preview"])
+def test_view_name_preview_preserves_raw_identity(names, previews, harness, runner, model, revit):
+    """Mutations: hide edge spaces, split an escape, drop the cap/count, or hash/send the displayed head."""
+    h = harness()
+    session = h.session()
+    revit.handler = model_handler(views=("Level 1", *names))
+    cards = [propose_view(h, session, runner, model, name) for name in names]
+    assert cards[0]["card_id"] != cards[1]["card_id"]
+    for card, preview, name in zip(cards, previews, names):
+        assert card["card"] == "Activate view: " + preview
+        assert card["spec"]["action"] == {"kind": "open_view", "name": name}
+        assert card["card_id"] == projection_hash(card["spec"])
+    done = runner.run(h.collect(h.confirm, session, expected=cards[1]["card_id"]))
+    assert data(done, "execution")[0]["success"] is True and activations(revit) == [{"name": names[1]}]
 
 
 def test_two_view_proposals(harness, runner, model, revit):
@@ -258,8 +424,16 @@ async def test_mcp_existing_confirmation_prompts_for_the_view(server, model, rev
 
 
 def test_open_view_release_notes_and_tool_list():
-    """Mutation: remove open_view from the 0.1.2 Added section or README tool list."""
+    """Mutations: drop the tool or ambiguous-name guidance, or omit a 0.1.2 Changed compatibility note."""
     root = Path(__file__).resolve().parents[1]
     notes = (root / "CHANGELOG.md").read_text(encoding="utf-8").split("## [0.1.2]", 1)[1].split("\n## ", 1)[0]
     assert "open_view" in notes.split("### Added", 1)[1].split("\n### ", 1)[0]
-    assert "open_view(name)" in (root / "README.md").read_text(encoding="utf-8")
+    readme = (root / "README.md").read_text(encoding="utf-8")
+    assert "open_view(name)" in readme
+    assert_ambiguous_view_guidance(readme)
+    changed = " ".join(notes.split("### Changed", 1)[1].split("\n### ", 1)[0].split())
+    for phrase in ("`RevitPort`", "`revit_harness.embed`", "async open_view(name) -> dict",
+                   "offers the tool only when the port implements the method",
+                   'action: {"kind": "open_view", "name": ...}', "with no `tool`",
+                   "`revit-bridge` writes the ledger entry for a view switch", "omits the approver's identity"):
+        assert phrase in changed

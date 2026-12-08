@@ -10,6 +10,7 @@ from revit_harness.errors import ApiError
 
 
 TASK_LIMIT = 300
+VIEW_NAME_PREVIEW = 200
 
 
 def one_line(value, limit):
@@ -17,7 +18,7 @@ def one_line(value, limit):
     return text if len(text) <= limit else text[:limit - 3] + "..."
 
 
-def escaped_prefix(text, max_length=None, *, escape=None, json_spaces=False):
+def escaped_prefix(text, max_length=None, *, escape=None, json_spaces=False, edge_spaces=False):
     """Render a field without splitting an escape at the preview limit.
 
     With a delimiter, quote backslashes and the delimiter in raw text.
@@ -26,7 +27,7 @@ def escaped_prefix(text, max_length=None, *, escape=None, json_spaces=False):
     parts = []
     for match in re.finditer(r" {2,}|.", text, re.DOTALL):
         ch = match[0]
-        if len(ch) > 1:
+        if len(ch) > 1 or (edge_spaces and ch == " " and (match.start() == 0 or match.end() == len(text))):
             if json_spaces and max_length is not None and len(ch) * 6 > max_length:
                 parts.append(r"\u0020" * (max_length // 6))
                 return "".join(parts), False
@@ -158,7 +159,11 @@ class OpenViewSpec(CardSpec):
         return self.action.model_dump()
 
     def card_fields(self):
-        fields = ["Activate view: " + escape_controls(self.action.name)]
+        name = self.action.name
+        shown, complete = escaped_prefix(name, VIEW_NAME_PREVIEW, escape="", edge_spaces=True)
+        if not complete:
+            shown += f" ... ({len(name)} characters)"
+        fields = ["Activate view: " + shown]
         if self.card_hint:
             fields.append(escape_controls(self.card_hint))
         return fields
