@@ -263,10 +263,22 @@ and the user message includes matching signatures. The planner can request
 any remaining signature with `describe`.
 
 The planner can query Revit, run a built-in reader, ask a grounded choice
-question or propose one write. Its `open_view(name)` tool proposes activating an
-existing view in the active document. It can list view names with
-`query("elements", {"category": "OST_Views"})` or ask the designer for the
-exact name. Revit switches views after the designer approves the card.
+question or propose one write. The query kinds are `levels`, `family_types`,
+`counts`, `elements` and, on ports that implement `list_views()`, `views`.
+For example, `query("views", {"type": "FloorPlan"})` returns exact view names,
+types, levels and IDs. Both filters are optional and case-insensitive. `type`
+matches the view type and `name_contains` matches part of the name.
+The read identifies the active view by ID and flags names shared among the
+retrieved views, including across types. The local port uses a fixed snippet
+in a rolled-back dry run. It needs no approval and leaves a `dry_run` ledger
+line when sent. Revit returns up to 300 openable views ordered by type and
+name. The planner sees whole rows that fit its read budget and a truncation
+flag when either limit leaves views out.
+
+To switch views, the planner queries `views` first unless the designer gave
+an exact name. If several views fit, it offers their names as choices through
+`ask`. Its `open_view(name)` tool then proposes the chosen exact name.
+Revit switches views after the designer approves the card.
 The add-in matches names case-insensitively and refuses a name shared by
 multiple views, such as a floor plan and a ceiling plan both named "Level 1".
 The planner tells the designer which views share the name and asks them to

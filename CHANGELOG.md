@@ -2,6 +2,24 @@
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-08
+
+### Added
+
+- The optional `RevitPort.list_views()` read enables `query("views", ...)`.
+  It lists openable views with exact names, types, levels, IDs, the active
+  view ID, shared names and truncation status. The local port uses a fixed,
+  rolled-back dry run and records it in the bridge ledger.
+
+### Fixed
+
+- The planner looks up names in one read before proposing a view switch and
+  asks the designer to choose when several views fit. Available and matching
+  view suggestions survive activation errors, with control characters escaped
+  and long diagnostics bounded.
+- When the final tool call fails at the model request limit, the designer
+  sees the tool error as text.
+
 ## [0.1.2] - 2026-12-08
 
 ### Added

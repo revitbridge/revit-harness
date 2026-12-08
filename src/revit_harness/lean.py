@@ -11,16 +11,16 @@ from revit_harness.cards import OpenViewSpec, card_json, escape_controls
 from revit_harness.context import image_message, image_metadata
 from revit_harness.errors import ApiError
 from revit_harness.events import Event
-from revit_harness.lean_context import Reads, compact, index, one_line, pack_line
+from revit_harness.lean_context import READ_CHARS, Reads, compact, index, one_line, pack_line
 from revit_harness.lean_spec import ToolOutcome, bind_card, run_pack, targets_current_selection
 from revit_harness.llm import CallStats, LLMError, OutputLimitError, assistant_message, clean_surrogates, tool_message
 from revit_harness.models import LOOKER, PLANNER
-from revit_harness.ports import VIEW_SWITCH_HINT, current, view_opener
+from revit_harness.ports import VIEW_SWITCH_HINT, current, view_lister, view_opener
 from revit_harness.profiles import LEAN_MAX_CALLS
 from revit_harness.questions import DesignerForm
+from revit_harness.views import view_error_text
 
 
-READ_CHARS = 4000
 TOOL_PREVIEW = 2000          # characters of a tool result in its closing ``tool`` event
 TOOL_ERROR_TEXT = 500        # characters of the error text in a closing ``tool`` event
 # Arguments whose JSON text is longer than TOOL_ARGS_LIMIT go out in both tool events as
@@ -170,20 +170,27 @@ def _function(name, description, properties, *, required=None):
         "additionalProperties": False}}}
 
 
-def functions(shortened, *, can_look=False, can_open_view=False):
+def functions(shortened, *, can_look=False, can_open_view=False, can_list_views=False):
     string, obj = {"type": "string"}, {"type": "object"}
     questions = DesignerForm.model_json_schema()
+    kinds = ["levels", "family_types", "counts", "elements"]
+    query_help = "levels: {}; family_types/counts: categories array; elements: category and optional limit."
+    if can_list_views:
+        kinds.append("views")
+        query_help += (" views: list openable views by exact name, type, level and id; optional type (e.g. FloorPlan) "
+                       "and name_contains filters. Use this for view names; do not use list_elements or "
+                       "get_element_parameters for views.")
     tools = [
         _function("run", "Read or propose one installed tool.", {"tool": string, "params": obj, "task": string}),
-        _function("query", "levels: {}; family_types/counts: categories array; elements: category and optional limit.",
-                  {"kind": {"enum": ["levels", "family_types", "counts", "elements"], "type": "string"}, "args": obj}),
+        _function("query", query_help, {"kind": {"enum": kinds, "type": "string"}, "args": obj}),
         {"type": "function", "function": {"name": "ask", "description": "Show a grounded choice form.",
                                          "parameters": questions}},
     ]
     if can_open_view:
-        tools.append(_function("open_view", "Propose activating an existing view. Use its exact name from the Revit model "
-                               "or designer. List names with query(kind='elements', args={'category':'OST_Views'}). "
-                               "If the read cannot identify the view, ask the designer for the exact name. Never guess.",
+        source = ("First use query(kind='views') unless the designer gave an exact name. "
+                  "If several views fit, use ask with the listed names as choices." if can_list_views else
+                  "Ask the designer for the exact name.")
+        tools.append(_function("open_view", "Propose activating an existing view by exact name. " + source + " Never guess.",
                                {"name": string}))
     if can_look:
         tools.append(_function("look", "Inspect the active view once.", {"view": {"type": "string", "enum": ["active"]}},
@@ -237,6 +244,8 @@ async def _dispatch(name, args, session, reads, lines, shortened):
         spec = OpenViewSpec(task="Activate view", action={"kind": "open_view", "name": args["name"]}, parameters=[],
                             card_hint=session.entry.card_hint, language=session.language or "en",
                             snapshot_fingerprint=reads.snapshot.fingerprint)
+        if reads.views is not None and (error := reads.views.name_error(spec.action.name)):
+            return ToolOutcome({"error": "invalid_choice", "message": error})
         event = {"spec": spec.model_dump(mode="json"), "errors": [], "reconcile": {"ready": True}}
         return ToolOutcome({"accepted": True}, spec_event=event)
     if name == "query":
@@ -313,11 +322,12 @@ async def planner(run, target, text, attachments):
     if looker and not (looker.vision and looker.llm.configured):
         looker = None
     can_look = run.options.images and (target.vision or looker is not None)
-    can_open_view = view_opener(revit) is not None
-    prompt, lines, matches = index(packs, session.entry, session.request_text, can_look=can_look, can_open_view=can_open_view)
+    capabilities = dict(can_look=can_look, can_open_view=view_opener(revit) is not None,
+                        can_list_views=view_lister(revit) is not None)
+    prompt, lines, matches = index(packs, session.entry, session.request_text, **capabilities)
     readers = {p["name"]: p["parameters"] for p in packs if p["read_only"] and p["origin"] == "builtin"}
     shortened = matches is not None
-    tools = functions(shortened, can_look=can_look, can_open_view=can_open_view)
+    tools = functions(shortened, **capabilities)
     block = {"project": context, "language": session.language, "unattended": run.options.unattended}
     installed = [pack_line(p) for p in packs if p["origin"] != "builtin"]
     if installed:
@@ -354,6 +364,7 @@ async def planner(run, target, text, attachments):
     if target.max_tokens is None:
         target = replace(target, max_tokens=run.options.llm_max_tokens)
     looked = False
+    last_tool_error = None
     while run.round < run.limit:
         parts, calls = [], []
         async with aclosing(run.completion(PLANNER, target, messages, tools, parts, calls)) as completion:
@@ -398,11 +409,11 @@ async def planner(run, target, text, attachments):
             payload = outcome.result if isinstance(outcome.result, str) else compact(outcome.result)
             result = tool_message(call, payload)
             messages.append(result)
-            error = tool_error_text(outcome.result)
-            details = {"error": error} if error else {}
+            last_tool_error = tool_error_text(outcome.result)
+            details = {"error": last_tool_error} if last_tool_error else {}
             if outcome.read_tool:
                 details["read"] = {"name": outcome.read_tool, "result": outcome.result}
-            yield run.tool_event(PLANNER, ident, call.name, shown, "error" if error else "ok",
+            yield run.tool_event(PLANNER, ident, call.name, shown, "error" if last_tool_error else "ok",
                                  ms=int((current().clock.monotonic() - start) * 1000), size=len(result["content"]),
                                  preview=result["content"][:TOOL_PREVIEW], **details)
             if outcome.spec_event or outcome.questions_event:
@@ -435,7 +446,8 @@ async def planner(run, target, text, attachments):
     limit = run.limit
     notice = (f"已达到本轮 {limit} 次模型调用上限。最近的工具结果" if session.chinese else
               f"Turn ended at the limit of {limit} model requests. Latest tool result")
-    yield Event("token", notice + ": " + messages[-1]["content"][:READ_CHARS])
+    latest = one_line(last_tool_error, TOOL_ERROR_TEXT) if last_tool_error else messages[-1]["content"][:READ_CHARS]
+    yield Event("token", notice + ": " + latest)
 
 
 async def frames(run, target, text, attachments):
@@ -490,7 +502,7 @@ def report(receipt, session):
         value = receipt.get(key)
         if value:
             for item in value if isinstance(value, list) else [value]:
-                shown = escape_controls(str(item)) if native_view else one_line(item, 240)
+                shown = (view_error_text(str(item)) or escape_controls(str(item))) if native_view else one_line(item, 240)
                 lines.append(f"{label}: {shown}")
     if native_view:
         if success is True and (view := receipt.get("view_name")):
