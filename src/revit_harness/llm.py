@@ -643,23 +643,24 @@ def _image_bodies(messages, cache):
 
 
 def _check_image_echo(text, bodies, calls=()):
-    # Scan the first 64,000 base64-run characters across reply text and arguments.
-    # A longer reply counts as an echo only if a probe hits within that prefix.
+    # Share the probe budget across reply text and arguments. One extra character
+    # in a qualifying run is enough to refuse an incompletely checked reply.
     remaining = 64_000
     for part in (text, *(call.arguments for call in calls)):
         pos = 0
         while match := _BASE64_PREFIX.search(part, pos):
             start = match.start()
-            end = _BASE64_TAIL.match(part, match.end(), start + remaining).end()
+            limit = start + remaining
+            end = _BASE64_TAIL.match(part, start, limit + 1).end()
             # A 31-character probe every 16 positions catches a whole copied run
             # of 31+ characters or a copy of 46+ anywhere in a longer run.
-            for offset in range(start, end - 30, 16):
+            for offset in range(start, min(end, limit) - 30, 16):
                 fragment = part[offset:offset + 31]
                 if any(fragment in body for body in bodies):
                     raise LLMError("Model endpoint echoed the image attachment")
+            if end > limit:
+                raise LLMError("Model reply is too long to check against the image attachment")
             remaining -= end - start
-            if remaining < 31:
-                return
             pos = end
 
 
