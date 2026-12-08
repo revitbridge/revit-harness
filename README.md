@@ -281,10 +281,12 @@ Rows and their shared-name details are shown only when they fit in full.
 
 To switch views, the planner queries `views` first unless the designer gave
 an exact name. If several views fit, it offers unique names as choices through
-`ask`. With a lister available, `open_view(name)` checks the current turn's
-list before proposing a card, including after a form answer. An unknown or
-shared name returns a tool error with available or matching candidates.
-Revit switches views after the designer approves the card.
+`ask`. Before proposing a card, `open_view(name)` validates against this
+turn's read when the read succeeds, including after a form answer. A shared
+name returns matching candidates. A name missing from a complete list returns
+available candidates. If the read fails or the exact name is missing from a
+truncated source list, the tool accepts the name and notes that it could not
+be checked. The add-in checks the name when the designer approves the card.
 The add-in matches names case-insensitively and refuses a name shared by
 multiple views, such as a floor plan and a ceiling plan both named "Level 1".
 The planner excludes that name from view choices, tells the designer which

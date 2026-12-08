@@ -245,11 +245,15 @@ async def _dispatch(name, args, session, reads, lines, shortened):
         spec = OpenViewSpec(task="Activate view", action={"kind": "open_view", "name": args["name"]}, parameters=[],
                             card_hint=session.entry.card_hint, language=session.language or "en",
                             snapshot_fingerprint=reads.snapshot.fingerprint)
-        views = await reads.view_list()
-        if views is not None and (error := views.name_error(spec.action.name)):
-            return ToolOutcome({"error": "invalid_choice", "message": error})
+        try:
+            views = await reads.view_list()
+        except ApiError:
+            views = None
+        result = {"accepted": True}
+        if views is None or not views.validate_name(spec.action.name):
+            result["note"] = "The name could not be checked against the view list."
         event = {"spec": spec.model_dump(mode="json"), "errors": [], "reconcile": {"ready": True}}
-        return ToolOutcome({"accepted": True}, spec_event=event)
+        return ToolOutcome(result, spec_event=event)
     if name == "query":
         ident, data = await reads.query(args.get("kind"), args.get("args", {}))
         reads.values.update(_options(data.get("items", [])))

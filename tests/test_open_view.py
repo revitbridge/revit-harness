@@ -325,7 +325,7 @@ def test_view_errors_reach_designer_and_next_model_turn(mode, harness, runner, m
 
     def missing_method(request):
         if mode == "unlisted" and request["method"] == "get_bridge_capabilities":
-            return revit.ok(request["id"], {"methods": ["dry_run_code_in_revit"]})
+            return revit.ok(request["id"], {"methods": []})
         if mode == "method_not_found" and request["method"] == "activate_view_in_revit":
             return revit.error(request["id"], -32601, "Method not found")
         if request["method"] == "dry_run_code_in_revit":

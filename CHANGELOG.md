@@ -21,7 +21,10 @@
   so the planner can narrow a cut list. Each displayed name in `shared_names`
   includes its cross-filter candidates (type, level and ID) in `shared_views`.
 - Before proposing a view switch, `open_view` validates against this turn's
-  read, including on form answers. Unknown or shared names return candidates.
+  read when the read succeeds, including on form answers. Shared names and
+  names missing from a complete list return candidates. If the read fails or
+  a truncated source list omits the name, the tool accepts the exact name
+  with a note that it was unchecked. The add-in checks the name on approval.
   The planner offers unique view choices and identifies shared views by type
   and ID so the designer can switch in Revit or rename one. Level choices
   with the same name still work. Available and matching suggestions survive

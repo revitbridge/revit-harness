@@ -27,6 +27,16 @@ def last_tool_result(request):
     return json.loads(request["messages"][-1]["content"])
 
 
+def assert_unchecked_card(events, name):
+    card, = data(events, "spec")
+    assert card["spec"]["action"] == {"kind": "open_view", "name": name}
+    tool = data(events, "tool")[-1]
+    assert (tool["name"], tool["status"]) == ("open_view", "ok")
+    result = json.loads(tool["preview"])
+    assert result["accepted"] is True
+    assert result["note"] == "The name could not be checked against the view list."
+
+
 def test_snippet_passes_package_review():
     """Mutation: use sandbox-refused code in the constant sent to Revit."""
     assert dry_run.prepare(LIST_VIEWS_CODE) == (None, [])
@@ -70,6 +80,19 @@ def test_local_delegates_list_views(local, runner, monkeypatch):
     assert embed.list_views is views.list_views
     monkeypatch.setattr(views, "list_views", host_read)
     assert runner.run(local.list_views()) is result
+
+
+def test_embed_unreachable_view_read(local, runner, monkeypatch):
+    """Mutation: map the bridge's unreachable reply to a generic view read failure."""
+    client = runner.run(local.client())
+
+    async def disconnected():
+        raise ConnectionRefusedError("connection lost")
+
+    monkeypatch.setattr(client, "ensure_connected", disconnected)
+    with pytest.raises(embed.ApiError) as exc:
+        runner.run(embed.list_views(client, ledger=local.ledger, host="host-a", scope="scope-b"))
+    assert (exc.value.status, exc.value.payload["error"]) == (503, "revit_unreachable")
 
 
 @pytest.mark.parametrize("active", [{}, {"ActiveViewId": None}])
@@ -271,18 +294,43 @@ def test_large_list_keeps_whole_names_and_metadata(size, harness, runner, model,
 
 def test_source_cap_and_oversized_shared_group(harness, runner, model, revit):
     """Mutations: lose Total/Truncated at 10000, exceed the budget for a shared group,
-    show a shared name without all its candidates, or let an unlisted name through."""
+    allow a known shared name, or reject a name beyond the cap or omit its unchecked note."""
     revit.handler = model_handler(views=["A"] * 9999 + ["B", "C"])
     h = harness()
+    session = h.session()
     model.script("planner", tool_turn(query()), tool_turn(query(name_contains="B")),
-                 tool_turn(("open_view", {"name": "Missing"})), text_turn("Cannot find the view."))
-    events = runner.run(h.collect(h.message, h.session(), "Look up views"))
+                 tool_turn(("open_view", {"name": "A"})), tool_turn(("open_view", {"name": "C"})))
+    events = runner.run(h.collect(h.message, session, "Look up views and open C"))
     raw = model.requests[1]["messages"][-1]["content"]
     full, subset = json.loads(raw), last_tool_result(model.requests[2])
     assert len(raw) <= READ_CHARS and full["matched"] == 10000 and full["total"] == 10001
     assert [v["name"] for v in full["items"]] == ["B"] and full["shared_names"] == [] and full["shared_views"] == {}
     assert subset["matched"] == 1 and subset["truncated"] and subset["source_truncated"]
-    assert last_tool_result(model.requests[3])["error"] == "invalid_choice" and not data(events, "spec")
+    assert last_tool_result(model.requests[3])["error"] == "invalid_choice"
+    assert_unchecked_card(events, "C")
+    assert len(native_reads(revit)) == 1
+    assert not any(r["method"] == "activate_view_in_revit" for r in revit.requests)
+    receipt, = data(runner.run(h.collect(h.confirm, session)), "execution")
+    assert receipt["success"] and receipt["view_name"] == "C"
+
+
+def test_oversized_shared_group_has_linear_row_cost(monkeypatch):
+    """Mutation: remove the oversized-group skip and serialize all candidates for each match."""
+    size = 10000
+    rows = [{"Id": i, "Name": "A", "Type": "FloorPlan", "Level": None} for i in range(size)]
+    source = views.ViewList.model_validate({"Views": rows, "Total": size, "Truncated": False})
+    dump_row = views.ViewRow.model_dump
+    processed = 0
+
+    def count_row(row, **kwargs):
+        nonlocal processed
+        processed += 1
+        assert processed <= 2 * size, "Oversized candidate group was serialized repeatedly"
+        return dump_row(row, **kwargs)
+
+    monkeypatch.setattr(views.ViewRow, "model_dump", count_row)
+    result = source.query("", "", "read", limit=READ_CHARS)
+    assert result["matched"] == size and result["truncated"] and result["items"] == []
 
 
 def test_host_view_reply_cannot_exceed_the_native_cap():
@@ -294,7 +342,7 @@ def test_host_view_reply_cannot_exceed_the_native_cap():
 
 
 def test_failed_read_is_cached_across_six_queries_and_open(harness, runner, model, revit):
-    """Mutations: cache only successful reads, retry per tool or round, or carry a failure to the next turn."""
+    """Mutations: retry the failed read, block the card on the cached error, or carry it to the next turn."""
     h = harness()
     session = h.session()
     original = revit.handler
@@ -309,13 +357,15 @@ def test_failed_read_is_cached_across_six_queries_and_open(harness, runner, mode
                  tool_turn(query(), query(name_contains="2")), tool_turn(query(), ("open_view", {"name": "Level 2"})))
     events = runner.run(h.collect(h.message, session, "List the views"))
     failures = [e for e in data(events, "tool") if e["status"] == "error"]
-    assert len(model.requests) == 4 and [e["name"] for e in failures] == ["query"] * 6 + ["open_view"]
+    assert len(model.requests) == 4 and [e["name"] for e in failures] == ["query"] * 6
     assert len({e["error"] for e in failures}) == 1 and "View read failed" in failures[0]["error"]
-    assert not data(events, "spec") and len(native_reads(revit)) == 1
+    assert_unchecked_card(events, "Level 2")
+    assert len(native_reads(revit)) == 1
     assert [r["action"] for r in h.ports.revit.ledger.recent()] == ["dry_run"]
     revit.handler = original
     model.script("planner", tool_turn(("open_view", {"name": "Level 2"})))
-    assert data(runner.run(h.collect(h.message, session, "Open Level 2")), "spec")
+    events = runner.run(h.collect(h.message, session, "Open Level 2"))
+    assert data(events, "spec") and json.loads(data(events, "tool")[-1]["preview"]) == {"accepted": True}
     assert len(native_reads(revit)) == 2
 
 
@@ -345,41 +395,51 @@ def test_transaction_error_has_designer_fallback(diagnostic, rollback, harness, 
         assert "dry_run_not_rolled_back" in result["message"]
 
 
-@pytest.mark.parametrize("mode,expected", [
-    ("unsupported", "no_dry_run"), ("unreachable", "unreachable"), ("compile", "CS1002"),
-    ("rollback", "dry_run_not_rolled_back"), ("bad-result", "bad_reply"), ("bad-row", "bad_reply"),
-    ("bad-count", "bad_reply"),
+@pytest.mark.parametrize("mode,code,detail", [
+    ("unsupported", "no_dry_run", "dry run support"), ("read-only", "views_read_failed", "read-only"),
+    ("compile", "views_read_failed", "CS1002"), ("busy", "views_read_failed", "Add-in busy"),
+    ("unreachable", "revit_unreachable", "connection lost"),
+    ("rollback", "views_read_failed", "dry_run_not_rolled_back"), ("bad-result", "bad_reply", "invalid result"),
+    ("bad-row", "bad_reply", "invalid shape"), ("bad-count", "bad_reply", "invalid shape"),
 ])
-def test_failed_read_reaches_next_request(mode, expected, harness, runner, model, revit):
-    """Mutations: dispatch an unsupported dry run, swallow compile/rollback/transport errors,
-    accept invalid result rows/counts or crash the planner."""
+def test_failed_read_still_allows_exact_name(mode, code, detail, harness, runner, model, revit):
+    """Mutations: swallow the query error, retry the read, or block or silently accept the unchecked name."""
     original = revit.handler
 
     def failure(request):
         method, rid = request["method"], request["id"]
         if method == "get_bridge_capabilities" and mode == "unsupported":
-            return revit.ok(rid, {"methods": []})
+            return revit.ok(rid, {"methods": ["activate_view_in_revit"]})
         if method != "dry_run_code_in_revit":
             return original(request)
         if mode == "unreachable":
             return revit.error(rid, -32000, "unreachable: connection lost")
+        if mode == "read-only":
+            return revit.ok(rid, {"success": False, "rolled_back": True, "error": "Document is read-only."})
+        if mode == "busy":
+            return revit.error(rid, -32000, "Add-in busy")
+        if mode == "compile":
+            return revit.ok(rid, {"success": False, "rolled_back": True, "diagnostics": [{"code": "CS1002"}]})
         payload = {"Views": [], "Truncated": False, "Total": 0, "ActiveViewId": 1}
         if mode == "bad-row":
             payload.update(Views=[{"Id": 3}], Total=1)
         if mode == "bad-count":
             payload["Total"] = 1
-        return revit.ok(rid, {"success": mode != "compile", "rolled_back": mode != "rollback",
-                              "result": "bad" if mode == "bad-result" else json.dumps(payload),
-                              "error": "Compilation failed: CS1002" if mode == "compile" else None})
+        return revit.ok(rid, {"success": True, "rolled_back": mode != "rollback",
+                              "result": "bad" if mode == "bad-result" else json.dumps(payload)})
 
     revit.handler = failure
     h = harness()
-    model.script("planner", tool_turn(query()), text_turn("Cannot read the views."))
-    events = runner.run(h.collect(h.message, h.session(), "List views"))
+    session = h.session()
+    model.script("planner", tool_turn(query()), tool_turn(("open_view", {"name": "Level 2"})))
+    events = runner.run(h.collect(h.message, session, "Open Level 2"))
     result = last_tool_result(model.requests[1])
-    assert result["error"] and expected in str(result)
-    assert data(events, "tool")[-1]["status"] == "error" and not data(events, "spec")
+    assert result["error"] == code and detail in result["message"]
+    assert_unchecked_card(events, "Level 2")
     assert len(native_reads(revit)) == (0 if mode == "unsupported" else 1)
+    assert not any(r["method"] == "activate_view_in_revit" for r in revit.requests)
+    receipt, = data(runner.run(h.collect(h.confirm, session)), "execution")
+    assert receipt["success"] and receipt["view_name"] == "Level 2"
 
 
 @pytest.mark.parametrize("label", ["Available views:", "Matching views:"])
@@ -443,5 +503,6 @@ def test_release_documents_view_read():
         for term in ("embed.list_views", "10,000", "4,000", "`matched`", "`source_truncated`", "`truncated`",
                      "`shared_names`", "`shared_views`", "switch in Revit or rename one", "form answer",
                      "first read or its error", "read-only", "edit mode", "exact view name",
-                     "active_view_id", "null", "// revit-harness: list views (read only)"):
+                     "active_view_id", "null", "// revit-harness: list views (read only)",
+                     "validates against this turn's read when the read succeeds"):
             assert term in doc

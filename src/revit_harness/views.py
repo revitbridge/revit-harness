@@ -40,10 +40,13 @@ async def list_views(client, *, ledger, host, scope) -> dict:
     if isinstance(reply, dict):
         if reply.get("success") is True and reply.get("rolled_back") is True and isinstance(reply.get("result"), dict):
             return reply["result"]
-        if reply.get("error") == "no_dry_run":
+        error = reply.get("error")
+        if error == "no_dry_run":
             raise ApiError(422, "no_dry_run", "This add-in cannot list views because it lacks dry run support.")
-        if error := reply.get("error") or reply.get("diagnostics"):
-            message = "Could not list Revit views: " + escape_controls(str(error), max_length=500)
+        if isinstance(error, str) and error.partition(":")[0] == "unreachable":
+            raise ApiError(503, "revit_unreachable", escape_controls(error, max_length=500))
+        if diagnostic := error or reply.get("diagnostics"):
+            message = "Could not list Revit views: " + escape_controls(str(diagnostic), max_length=500)
             # An unconfirmed rollback moves the original add-in error into the bridge warnings.
             detail = f"{error} {reply.get('diagnostics')} {reply.get('warnings')}".lower()
             detail = detail.replace("-", "").replace("_", "").replace(" ", "")
@@ -123,17 +126,18 @@ class ViewList(BaseModel):
             remaining -= cost
         return result
 
-    def name_error(self, name):
+    def validate_name(self, name: str) -> bool:
+        """Raise for a known invalid choice. Return False for a name missing from a partial list."""
         key = _name_key(name)
         matches = [v for v in self.views if _name_key(v.name) == key]
         if len(matches) > 1:
             label, candidates = "Matching views:", matches
-        elif not matches:
+        elif not matches and not self.truncated:
             label, candidates = "Available views:", self.views
         else:
-            return None
+            return bool(matches)
         choices = ", ".join(f"{v.name} ({v.type}, id {v.id})" for v in candidates)
-        return view_error_text(f"{label} {choices}")
+        raise ApiError(422, "invalid_choice", view_error_text(f"{label} {choices}"))
 
 
 def view_error_text(text):
