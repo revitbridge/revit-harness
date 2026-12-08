@@ -22,7 +22,7 @@ from revit_harness.service import CANCEL_RETRY_SECONDS, Approvals, Service
 from tests.fake_model import text_turn, tool_turn
 from tests.test_command_line import cli, writes
 from tests.test_engine import harness
-from tests.test_lean import BRIEF, PARAMS, counts, run
+from tests.test_lean import ASK, BRIEF, PARAMS, counts, run
 from tests.test_mcp_server import anyio_backend, call, connect, server
 
 
@@ -754,6 +754,41 @@ def test_has_thread_does_not_touch_create_or_resurrect(harness, runner, monkeypa
     sid = runner.run(service.thread_start())["thread_id"]
     h.find_session(sid).last_active = 0
     assert not service.has_thread(sid)
+
+
+def test_awaiting_designer_tracks_ready_cards_and_open_forms(harness, runner, model):
+    service = Service(harness())
+    form_id = runner.run(service.thread_start())["thread_id"]
+    card_id = runner.run(service.thread_start())["thread_id"]
+    assert not service.any_awaiting_designer()
+    model.script("planner", tool_turn(run()), tool_turn(ASK), text_turn("Thanks."))
+    runner.run(completed(service.turn_start(card_id, BRIEF)))
+    assert service.awaiting_designer(card_id) and not service.awaiting_designer(form_id)
+    assert service.any_awaiting_designer()
+    runner.run(completed(service.turn_start(form_id, "Choose a level.")))
+    runner.run(service.dismiss(card_id))
+    assert service.awaiting_designer(form_id) and not service.awaiting_designer(card_id)
+    assert service.any_awaiting_designer()
+    runner.run(completed(service.turn_answer(form_id, ["1"])))
+    assert not service.awaiting_designer(form_id) and not service.any_awaiting_designer()
+
+
+def test_awaiting_designer_is_a_live_service_scoped_peek(harness, runner):
+    h = harness()
+    service = Service(h)
+    foreign = Service(h)
+    card = runner.run(completed(service.call("create_wall", PARAMS, dry_run=True)))
+    sid = card["session_id"]
+    session = h.find_session(sid)
+    session.last_active -= 10
+    before = session.last_active
+    with session.bridge_turn:
+        assert service.awaiting_designer(sid) and service.any_awaiting_designer()
+    assert session.last_active == before
+    assert not foreign.awaiting_designer(sid) and not foreign.any_awaiting_designer()
+    assert not service.awaiting_designer("unknown") and len(h._sessions._sessions) == 1
+    session.last_active = 0
+    assert not service.awaiting_designer(sid) and not service.any_awaiting_designer()
 
 
 @pytest.mark.parametrize("path,code", [

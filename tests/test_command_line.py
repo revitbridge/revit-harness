@@ -56,6 +56,16 @@ def test_stdin_and_environment_example(cli, model):
     assert "planner  example-model" in result.out and "usage planner" in result.out
 
 
+def test_assistant_selection_in_console_card(cli, model, selection):
+    model.script("planner", tool_turn(("run", {"tool": "select_by_filter", "params": {"category": "OST_Walls"},
+                                              "task": "Select walls"})),
+                 tool_turn(("run", {"tool": "zoom_to_elements", "params": {}, "task": "Zoom"})))
+    result = cli("chat", stdin="Select walls\n/yes\nZoom to selection\n/card\n/quit\n", tty=True)
+    assert result.code == 0
+    # Both the released card and the designer's /card redisplay identify the writer.
+    assert result.out.splitlines().count("Selection set by the assistant in this conversation (select_by_filter)") == 2
+
+
 def test_unreachable_and_unknown_profile(cli):
     # Reserve a non-listening TCP port for this test, so it cannot reach an add-in.
     with socket.socket() as sock:

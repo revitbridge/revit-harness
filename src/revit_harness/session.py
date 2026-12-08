@@ -25,6 +25,7 @@ class Session:
     spec: dict | None = None
     ready_card: tuple[str, dict] | None = None  # Released, confirmable card and its device.
     model_card: bool = False
+    assistant_selection: tuple[str, dict] | None = None  # Last writer and its observed document/IDs.
     lean_last_execution: str | None = None
     turns: int = 0
     pending_form: dict | None = None

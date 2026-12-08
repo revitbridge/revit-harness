@@ -408,7 +408,7 @@ async def planner(run, target, text, attachments):
             return
         if terminal:
             if card := terminal.spec_event:
-                await bind_card(card)
+                await bind_card(card, session)
                 card.update(run="confirm", run_reason="lean_needs_person")
                 yield Event("spec", card)
             else:
@@ -454,14 +454,17 @@ def report(receipt, session):
     lines = [f"{one_line(name, 160)}: {summary}"]
     if ids := extract_ids(receipt.get("result")):
         lines.append(("元素 ID: " if zh else "Element IDs: ") + one_line(", ".join(map(str, ids)), 240))
-    if not no_check:
-        lines.append(f"{one_line(validation.get('validator', 'validation'), 160)}: {status(verified)}")
     checks = validation.get("checks")
-    if isinstance(checks, list):
-        for check in checks:
-            item = check if isinstance(check, dict) else {}
-            lines.append(f"{one_line(item.get('name', 'check'), 160)}: {status(item.get('passed'))}"
-                         f" - {one_line(item.get('detail', ''), 240)}")
+    checks = checks if isinstance(checks, list) else []
+    validator = validation.get("validator", "validation")
+    if not no_check and not any(isinstance(item, dict) and item.get("name") == validator for item in checks):
+        lines.append(f"{one_line(validator, 160)}: {status(verified)}")
+    for check in checks:
+        item = check if isinstance(check, dict) else {}
+        line = f"{one_line(item.get('name', 'check'), 160)}: {status(item.get('passed'))}"
+        if detail := item.get("detail"):
+            line += " - " + one_line(detail, 240)
+        lines.append(line)
     for key, label in (("error", "错误" if zh else "Error"), ("message", "说明" if zh else "Message"),
                        ("preconditions_failed", "前置条件失败" if zh else "Failed precondition"),
                        ("warnings", "警告" if zh else "Warning")):

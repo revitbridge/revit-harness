@@ -4,8 +4,18 @@ This project follows the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/
 
 ## [Unreleased]
 
+### Added
+
+- Selection-target cards identify a matching selection set by a confirmed
+  built-in pack in the same conversation. The hashed spec includes
+  `selection.set_by` with the tool name and selected count.
+- Embedding hosts can check for ready cards and open forms with
+  `Service.awaiting_designer(thread_id)` and `Service.any_awaiting_designer()`.
+
 ### Fixed
 
+- Execution reports show each validation check once, with its detail when available.
+- MCP approval prompts show the selected element count in the card's language.
 - Selection-target cards bind the recorded IDs to execution when a built-in pack's
   optional element picker can accept the entire set. Cards show up to 20 IDs
   from the current selection and the selected count, including on the device.

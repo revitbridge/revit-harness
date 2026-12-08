@@ -28,6 +28,10 @@ answers, pending cards and approval decisions. It binds the engine's
 ports for each turn and sends approved writes through the same confirmation
 gate, token and ledger. An in-process client consumes async streams of
 `{thread_id, event, data}`. The last event is `turn_completed`.
+In-process hosts can call `Service.awaiting_designer(thread_id)` to check for a
+ready card or an open form, or `Service.any_awaiting_designer()` to check all
+live threads owned by that service. Both return a boolean and leave session
+activity timestamps alone. Unknown and expired threads return `False`.
 
 A host in another process can start `revit-harness app-server` and exchange
 JSON-RPC 2.0 over its stdin and stdout. Each line contains one UTF-8 JSON
@@ -70,7 +74,14 @@ pack's optional element picker can represent the selection, execution receives a
 the IDs. For bindings over 20 IDs, the card shows the first 20 and the total count.
 A changed or empty selection clears the card with `selection_changed`. A failed
 selection read returns `revit_unreachable` and leaves the card ready for retry.
-The selection read covers up to 5,000 elements.
+The selection read covers up to 5,000 elements. After a successful confirmed
+`select_elements`, `select_in_box`, `select_by_filter` or `clear_selection` from
+the bundled packs, the harness reads the selection once. A matching selection
+in the same thread adds `spec.selection.set_by` to the hashed card, for example
+`{"tool": "select_by_filter", "count": 2}`. The card identifies the assistant
+and tool that set it. The next such write replaces the record. A failed
+post-write read or a later selection read showing a different document or set
+clears it. Cards without a match omit `set_by`.
 Completed refusals and failures include `outcome.code`.
 
 The default `--approvals none` permits reads and dry runs. To execute writes,

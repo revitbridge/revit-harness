@@ -15,6 +15,9 @@ from revit_harness.errors import ApiError
 from revit_harness.ports import current
 
 
+SELECTION_SIZE_MESSAGE = f"Select 1 to {MAX_SELECTION} elements and request a new card."
+
+
 def compact(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
@@ -99,7 +102,7 @@ def read_id():
     return "read_" + uuid4().hex
 
 
-async def current_selection():
+async def current_selection(session, *, allow_empty=False):
     """Read membership and document identity in one bounded, read-only callback."""
     try:
         client = await current().revit.client()
@@ -114,13 +117,28 @@ return new {{ document_id = document.GetHashCode().ToString(), count = ids.Count
     if isinstance(data, dict):
         doc, count, raw = data.get("document_id"), data.get("count"), data.get("ids")
         if isinstance(doc, str) and doc and type(count) is int:
-            if (count == 0 and raw == []) or count > MAX_SELECTION:
-                raise ApiError(409, "selection_changed", f"Select 1 to {MAX_SELECTION} elements and request a new card.")
-            if isinstance(raw, list) and 0 < count == len(raw) <= MAX_SELECTION:
+            if count > MAX_SELECTION:
+                session.assistant_selection = None
+                raise ApiError(409, "selection_changed", SELECTION_SIZE_MESSAGE)
+            if isinstance(raw, list) and count == len(raw):
                 ids = {element_id_or_none(n) for n in raw}
                 if len(ids) == count and None not in ids:
-                    return {"document_id": doc, "element_ids": sorted(ids)}
+                    observed = {"document_id": doc, "element_ids": sorted(ids)}
+                    if session.assistant_selection and session.assistant_selection[1] != observed:
+                        session.assistant_selection = None
+                    if not ids and not allow_empty:
+                        raise ApiError(409, "selection_changed", SELECTION_SIZE_MESSAGE)
+                    return observed
     raise ApiError(503, "revit_unreachable", "Could not read the current Revit selection.")
+
+
+async def remember_selection(session, tool):
+    session.assistant_selection = None
+    try:
+        observed = await current_selection(session, allow_empty=True)
+    except ApiError:
+        return  # Readback is optional evidence for an already successful write.
+    session.assistant_selection = tool, observed
 
 
 class Reads:

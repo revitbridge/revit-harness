@@ -247,9 +247,23 @@ class Service:
             result["code"] = "execution_failed"
         yield {"thread_id": thread_id, "event": "turn_completed", "data": deepcopy(result)}
 
+    def _peek_session(self, thread_id):
+        if isinstance(thread_id, str) and thread_id in self.threads:
+            return self.harness.find_session(thread_id, touch=False)
+
     def has_thread(self, thread_id: str) -> bool:
-        return (isinstance(thread_id, str) and thread_id in self.threads
-                and self.harness.find_session(thread_id, touch=False) is not None)
+        return self._peek_session(thread_id) is not None
+
+    def awaiting_designer(self, thread_id: str) -> bool:
+        """Whether this live thread has a ready card or an open form, without touching its LRU."""
+        session = self._peek_session(thread_id)
+        if session is None:
+            return False
+        card = session.ready_card
+        return session.pending_form is not None or (card is not None and card[0] == self.harness.ports.revit.scope)
+
+    def any_awaiting_designer(self) -> bool:
+        return any(self.awaiting_designer(thread_id) for thread_id in self.threads)
 
     def _thread(self, thread_id, *, allow_busy=False):
         session = self.harness.find_session(thread_id)

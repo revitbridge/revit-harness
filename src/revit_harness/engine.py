@@ -14,10 +14,10 @@ from revit_bridge.spec.rules import validate_spec
 
 from revit_harness import lean, lean_spec, ports, profiles
 from revit_harness.context import parse_context
-from revit_harness.direct_reads import retire_token
+from revit_harness.direct_reads import BuiltinStore, retire_token
 from revit_harness.errors import ApiError, turn_in_progress
 from revit_harness.events import Event
-from revit_harness.lean_context import current_selection
+from revit_harness.lean_context import current_selection, remember_selection
 from revit_harness.llm import LLMError
 from revit_harness.ports import Ports, TurnOptions, current
 from revit_harness.profiles import HarnessProfile
@@ -25,6 +25,7 @@ from revit_harness.questions import DesignerAnswers
 from revit_harness.session import MAX_MESSAGE_CHARS, Session, SessionStore
 
 MAX_EXECUTION_CHARS = 4_194_304
+SELECTION_WRITERS = {"select_elements", "select_in_box", "select_by_filter", "clear_selection"}
 
 
 def _validate_card(given):
@@ -230,7 +231,7 @@ class Harness:
             except ValueError as exc:
                 raise ApiError(422, "invalid_args", str(exc)) from None
             if result.spec_event:
-                await lean_spec.bind_card(result.spec_event)
+                await lean_spec.bind_card(result.spec_event, session)
                 _store_card(session, result.spec_event)
                 yield Event("spec", result.spec_event)
             elif result.read_tool:
@@ -280,7 +281,7 @@ class Harness:
                 raise ApiError(409, "card_changed", "A different card is pending.")
             if isinstance(spec, lean_spec.SelectionSpec):
                 try:
-                    if await current_selection() != card[1]["selection"]:
+                    if await current_selection(session) != spec.selection.model_dump(exclude={"set_by"}):
                         raise ApiError(409, "selection_changed", "The selection changed. Request a new card.")
                 except ApiError as exc:
                     if exc.payload["error"] == "selection_changed":
@@ -297,11 +298,18 @@ class Harness:
                 client = await revit.client()
                 if on_write_start is not None and not pack.read_only:
                     on_write_start()
-                result = await revit.run_pack(store=revit.store, client=client, name=projection["tool"],
+                store = revit.store
+                selection_writer = (not pack.read_only and pack.name in SELECTION_WRITERS
+                                    and revit.pack_origin(pack.name)[0] == "builtin")
+                if selection_writer:
+                    store = BuiltinStore(user_dir=store.user_dir, builtin_dir=store.builtin_dir)
+                result = await revit.run_pack(store=store, client=client, name=projection["tool"],
                                               params=projection["params"], token=conf.token)
                 execution = revit.execution_payload(result)
                 if execution.get("success"):
                     session.ready_card = None
+                    if selection_writer:
+                        await remember_selection(session, pack.name)
             finally:
                 used, cancelled = await _gate_call(retire_token, gate, conf.token, projection, scope)
                 if used:

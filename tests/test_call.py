@@ -38,7 +38,10 @@ def test_cli_call(cli, revit, monkeypatch):
     assert bindings["height"]["source"] == "designer" and bindings["height"]["evidence"] == "call:height=3000"
     assert bindings["type_name"]["evidence"].startswith("result:") and "call:type_name=" in card["card"]
     assert data(out.events, "execution")[0]["validation"]["passed"] and not data(out.events, "usage")
-    assert "4242" in "".join(data(out.events, "token")) and "count_delta: passed" in out.out
+    report = "".join(data(out.events, "token"))
+    assert "4242" in report
+    assert [line for line in report.splitlines() if line.startswith("count_delta:")] == [
+        "count_delta: passed - OST_Walls: before 1, after 2, delta 1, expected 1"]
     row, = Ledger().recent()
     assert row["confirmed_by"] == "designer:cli-call" and row["params"] == {k: b["value"] for k, b in bindings.items()}
     assert "top_level_name" not in row["params"]
