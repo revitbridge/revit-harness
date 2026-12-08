@@ -7,16 +7,28 @@
 ### Added
 
 - The optional `RevitPort.list_views()` read enables `query("views", ...)`.
-  It lists openable views with exact names, types, levels, IDs, the active
-  view ID, shared names and truncation status. The local port uses a fixed,
-  rolled-back dry run and records it in the bridge ledger.
+  The `embed.list_views(client, *, ledger, host, scope)` helper runs the local
+  port's fixed, rolled-back dry run and maps bridge errors for embedding hosts.
+  The ledger code head begins with `// revit-harness: list views (read only)`.
+  A missing active view gives a null `active_view_id`. The snippet uses the
+  same element ID conversion lambda as the bridge's built-in `create_window` pack.
 
 ### Fixed
 
-- The planner looks up names in one read before proposing a view switch and
-  asks the designer to choose when several views fit. Available and matching
-  view suggestions survive activation errors, with control characters escaped
-  and long diagnostics bounded.
+- The view read retrieves up to 10,000 openable views. Type and name filters
+  apply before the 4,000-character display limit. The result includes the
+  total, the filtered count (`matched`), `source_truncated` and `truncated`
+  so the planner can narrow a cut list. Each displayed name in `shared_names`
+  includes its cross-filter candidates (type, level and ID) in `shared_views`.
+- Before proposing a view switch, `open_view` validates against this turn's
+  read, including on form answers. Unknown or shared names return candidates.
+  The planner offers unique view choices and identifies shared views by type
+  and ID so the designer can switch in Revit or rename one. Level choices
+  with the same name still work. Available and matching suggestions survive
+  activation errors, with control characters escaped and long diagnostics bounded.
+- Queries and card checks reuse the first read or its error for the rest of
+  the turn. If a read-only document or edit mode blocks the transaction group,
+  the error asks the planner to get the exact view name from the designer.
 - When the final tool call fails at the model request limit, the designer
   sees the tool error as text.
 

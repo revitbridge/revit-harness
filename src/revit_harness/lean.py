@@ -11,7 +11,7 @@ from revit_harness.cards import OpenViewSpec, card_json, escape_controls
 from revit_harness.context import image_message, image_metadata
 from revit_harness.errors import ApiError
 from revit_harness.events import Event
-from revit_harness.lean_context import READ_CHARS, Reads, compact, index, one_line, pack_line
+from revit_harness.lean_context import READ_CHARS, SHARED_VIEW_GUIDANCE, Reads, compact, index, one_line, pack_line
 from revit_harness.lean_spec import ToolOutcome, bind_card, run_pack, targets_current_selection
 from revit_harness.llm import CallStats, LLMError, OutputLimitError, assistant_message, clean_surrogates, tool_message
 from revit_harness.models import LOOKER, PLANNER
@@ -179,7 +179,8 @@ def functions(shortened, *, can_look=False, can_open_view=False, can_list_views=
         kinds.append("views")
         query_help += (" views: list openable views by exact name, type, level and id; optional type (e.g. FloorPlan) "
                        "and name_contains filters. Use this for view names; do not use list_elements or "
-                       "get_element_parameters for views.")
+                       "get_element_parameters for views. If truncated, narrow the matched list with a filter. "
+                       + SHARED_VIEW_GUIDANCE)
     tools = [
         _function("run", "Read or propose one installed tool.", {"tool": string, "params": obj, "task": string}),
         _function("query", query_help, {"kind": {"enum": kinds, "type": "string"}, "args": obj}),
@@ -188,7 +189,7 @@ def functions(shortened, *, can_look=False, can_open_view=False, can_list_views=
     ]
     if can_open_view:
         source = ("First use query(kind='views') unless the designer gave an exact name. "
-                  "If several views fit, use ask with the listed names as choices." if can_list_views else
+                  "If several views fit, use ask with unique names as choices. Exclude shared_names." if can_list_views else
                   "Ask the designer for the exact name.")
         tools.append(_function("open_view", "Propose activating an existing view by exact name. " + source + " Never guess.",
                                {"name": string}))
@@ -244,7 +245,8 @@ async def _dispatch(name, args, session, reads, lines, shortened):
         spec = OpenViewSpec(task="Activate view", action={"kind": "open_view", "name": args["name"]}, parameters=[],
                             card_hint=session.entry.card_hint, language=session.language or "en",
                             snapshot_fingerprint=reads.snapshot.fingerprint)
-        if reads.views is not None and (error := reads.views.name_error(spec.action.name)):
+        views = await reads.view_list()
+        if views is not None and (error := views.name_error(spec.action.name)):
             return ToolOutcome({"error": "invalid_choice", "message": error})
         event = {"spec": spec.model_dump(mode="json"), "errors": [], "reconcile": {"ready": True}}
         return ToolOutcome({"accepted": True}, spec_event=event)

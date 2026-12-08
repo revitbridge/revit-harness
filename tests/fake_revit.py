@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import threading
 
 from revit_bridge.execution import DOCUMENT_PROBE
@@ -142,7 +143,7 @@ SNAPSHOT_RESULT = {
 LEVELS_RESULT = [{"Id": 1, "Name": "L1", "ElevationMm": 0.0}, {"Id": 2, "Name": "L2", "ElevationMm": 3500.0}]
 
 
-def model_handler(walls_before: int = 1, walls_after: int = 2, result=None, *, views=None):
+def model_handler(walls_before: int = 1, walls_after: int = 2, result=None, *, views=None, view_rows=None):
     """A fake add-in behind a small model: answers the snapshot block, the level query,
     the count probe of a ``count_delta`` validator (``walls_before`` until code has run,
     ``walls_after`` after) and any other code with ``result``."""
@@ -150,7 +151,9 @@ def model_handler(walls_before: int = 1, walls_after: int = 2, result=None, *, v
     active_view = dict(SNAPSHOT_RESULT["ActiveView"])
     rows = [{"Id": i, "Name": name, "Type": "FloorPlan", "Level": f"L{i}"}
             for i, name in enumerate(views if views is not None else ("Level 1", "Level 2"), 1)]
-    if views is None:
+    if view_rows is not None:
+        rows = list(view_rows)
+    elif views is None:
         rows.extend([
             {"Id": 3, "Name": "Roof", "Type": "FloorPlan", "Level": "Roof"},
             {"Id": 4, "Name": "ROOF", "Type": "CeilingPlan", "Level": "Roof"},
@@ -165,7 +168,9 @@ def model_handler(walls_before: int = 1, walls_after: int = 2, result=None, *, v
         if method == "get_bridge_capabilities":
             return FakeRevit.ok(rid, {"methods": ["activate_view_in_revit", "dry_run_code_in_revit"]})
         if method == "dry_run_code_in_revit" and request["params"]["code"] == LIST_VIEWS_CODE:
-            payload = {"Views": rows[:300], "Total": len(rows), "Truncated": len(rows) > 300, "ActiveViewId": active_id}
+            # Honor the sent snippet's Take so restoring its old cap also cuts the fake's response.
+            limit = int(re.search(r"views\.Take\((\d+)\)", request["params"]["code"])[1])
+            payload = {"Views": rows[:limit], "Total": len(rows), "Truncated": len(rows) > limit, "ActiveViewId": active_id}
             return FakeRevit.ok(rid, {"success": True, "rolled_back": True, "result": json.dumps(payload)})
         if method == "activate_view_in_revit":
             name = request["params"]["name"]

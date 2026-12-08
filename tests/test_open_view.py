@@ -136,7 +136,8 @@ def test_unreachable_view_can_retry_same_approval(view_approval, runner, monkeyp
         failed = approve()
     assert failed[-1]["data"]["code"] == "revit_unreachable"
     assert runner.run(service.thread_status(sid))["card"] == card
-    assert not port.gate._tokens and not activations(revit) and not port.ledger.recent()
+    assert not port.gate._tokens and not activations(revit)
+    assert [r["action"] for r in port.ledger.recent()] == ["dry_run"]
     assert all(frame["event"] != "execution" for frame in failed)
     assert approve()[-1]["data"]["execution"]["success"] is True
     assert activations(revit) == [OPEN[1]] and not service.has_pending_card(sid)
@@ -231,7 +232,7 @@ def test_interrupt_during_view_switch_keeps_receipt(view_approval, runner, revit
         assert interrupted == {"interrupted": False}
         receipt, = [f["data"] for f in frames if f["event"] == "execution"]
         assert frames[-1]["data"]["execution"] == receipt and receipt["success"] is True
-        row, = port.ledger.recent()
+        row, = [r for r in port.ledger.recent() if r["action"] == "open_view"]
         assert receipt["evidence_id"] == row["id"] and activations(revit) == [OPEN[1]]
 
     revit.handler = hold_switch
@@ -320,12 +321,15 @@ def test_view_errors_reach_designer_and_next_model_turn(mode, harness, runner, m
     unknown = f"View '{missing}' not found"
     candidates = ["Roof framing", ODD_NAME]
     original = revit.handler
+    at_proposal = model_handler(views=("Level 1", missing))
 
     def missing_method(request):
         if mode == "unlisted" and request["method"] == "get_bridge_capabilities":
-            return revit.ok(request["id"], {"methods": []})
+            return revit.ok(request["id"], {"methods": ["dry_run_code_in_revit"]})
         if mode == "method_not_found" and request["method"] == "activate_view_in_revit":
             return revit.error(request["id"], -32601, "Method not found")
+        if request["method"] == "dry_run_code_in_revit":
+            return at_proposal(request)
         return original(request)
 
     async def port_reply(name):

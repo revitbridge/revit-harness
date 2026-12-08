@@ -1,13 +1,16 @@
 """The fixed view read and its turn-local projection for the planner."""
-from collections import Counter
+from collections import defaultdict
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pydantic.alias_generators import to_pascal
+from revit_bridge import dry_run
 
-from revit_harness.cards import compact, escaped_prefix
+from revit_harness.cards import compact, escape_controls, escaped_prefix
+from revit_harness.errors import ApiError
 
 
-LIST_VIEWS_CODE = """long idOf(ElementId id) => long.Parse(id.ToString(), System.Globalization.CultureInfo.InvariantCulture);
+LIST_VIEWS_CODE = """// revit-harness: list views (read only)
+Func<ElementId, long> idOf = id => long.Parse(id.ToString(), System.Globalization.CultureInfo.InvariantCulture);
 var views = new FilteredElementCollector(document).OfClass(typeof(View)).Cast<View>()
     .Select(view =>
     {
@@ -26,8 +29,29 @@ var views = new FilteredElementCollector(document).OfClass(typeof(View)).Cast<Vi
     .ThenBy(view => view.Name, StringComparer.Ordinal)
     .ThenBy(view => view.Id)
     .ToList();
-return new { Views = views.Take(300).ToArray(), Total = views.Count, Truncated = views.Count > 300,
-    ActiveViewId = idOf(document.ActiveView.Id) };"""
+var activeId = document.ActiveView?.Id;
+return new { Views = views.Take(10000).ToArray(), Total = views.Count, Truncated = views.Count > 10000,
+    ActiveViewId = activeId == null ? (long?)null : idOf(activeId) };"""
+
+
+async def list_views(client, *, ledger, host, scope) -> dict:
+    """Read openable views through the bridge's ledgered, rolled-back dry run."""
+    reply = await dry_run.dry_run_code(client, LIST_VIEWS_CODE, [], ledger=ledger, host=host, scope=scope)
+    if isinstance(reply, dict):
+        if reply.get("success") is True and reply.get("rolled_back") is True and isinstance(reply.get("result"), dict):
+            return reply["result"]
+        if reply.get("error") == "no_dry_run":
+            raise ApiError(422, "no_dry_run", "This add-in cannot list views because it lacks dry run support.")
+        if error := reply.get("error") or reply.get("diagnostics"):
+            message = "Could not list Revit views: " + escape_controls(str(error), max_length=500)
+            # An unconfirmed rollback moves the original add-in error into the bridge warnings.
+            detail = f"{error} {reply.get('diagnostics')} {reply.get('warnings')}".lower()
+            detail = detail.replace("-", "").replace("_", "").replace(" ", "")
+            if any(term in detail for term in ("readonly", "editmode", "transactiongroup", "startinganewtransaction")):
+                message = ("Revit could not start the view read. The document may be read-only or in an edit mode. "
+                           "Ask the designer for the exact view name. " + message)
+            raise ApiError(422, "views_read_failed", message)
+    raise ApiError(502, "bad_reply", "The view dry run returned an invalid result.")
 
 
 class ViewRow(BaseModel):
@@ -51,10 +75,10 @@ def _name_key(name):
 
 class ViewList(BaseModel):
     model_config = ConfigDict(alias_generator=to_pascal, strict=True)
-    views: list[ViewRow] = Field(max_length=300)
+    views: list[ViewRow] = Field(max_length=10000)
     total: int = Field(ge=0)
     truncated: bool
-    active_view_id: int
+    active_view_id: int | None = None
 
     @model_validator(mode="after")
     def check_counts(self):
@@ -63,27 +87,39 @@ class ViewList(BaseModel):
         return self
 
     def query(self, view_type, name_contains, evidence_id, *, limit):
-        counts = Counter(_name_key(view.name) for view in self.views)
-        result = {"kind": "views", "total": self.total, "active_view_id": self.active_view_id,
-                  "truncated": self.truncated, "shared_names": [], "items": [], "evidence_id": evidence_id}
-        remaining = limit - len(compact(result))
-        shared = set()
+        by_name = defaultdict(list)
         for view in self.views:
-            if (view_type and view_type != view.type.casefold()) or name_contains not in view.name.casefold():
-                continue
+            by_name[_name_key(view.name)].append(view)
+        matches = [v for v in self.views if (not view_type or view_type == v.type.casefold())
+                   and name_contains in v.name.casefold()]
+        result = {"kind": "views", "total": self.total, "active_view_id": self.active_view_id,
+                  "matched": len(matches), "source_truncated": self.truncated, "truncated": self.truncated,
+                  "shared_names": [], "shared_views": {}, "items": [], "evidence_id": evidence_id}
+        remaining = limit - len(compact(result))
+        reported = set()
+        oversized = set()
+        for view in matches:
             name = _name_key(view.name)
+            if name in oversized:
+                continue
             row = view.model_dump()
-            new_shared = counts[name] > 1 and name not in shared
             cost = len(compact(row)) + bool(result["items"])
-            if new_shared:
-                cost += len(compact(view.name)) + bool(shared)
+            details = None
+            if len(by_name[name]) > 1 and name not in reported:
+                details = [v.model_dump(include={"type", "level", "id"}) for v in by_name[name]]
+                # The name occurs in the list and as the key of its complete candidate group.
+                group_cost = 2 * len(compact(view.name)) + 1 + len(compact(details)) + 2 * bool(reported)
+                if group_cost > remaining:
+                    oversized.add(name)
+                cost += group_cost
             if cost > remaining:
                 result["truncated"] = True
-                continue  # Never offer a partial name, including for a single oversized row.
+                continue
             result["items"].append(row)
-            if new_shared:
-                shared.add(name)
+            if details is not None:
+                reported.add(name)
                 result["shared_names"].append(view.name)
+                result["shared_views"][view.name] = details
             remaining -= cost
         return result
 
@@ -92,7 +128,7 @@ class ViewList(BaseModel):
         matches = [v for v in self.views if _name_key(v.name) == key]
         if len(matches) > 1:
             label, candidates = "Matching views:", matches
-        elif not matches and not self.truncated:
+        elif not matches:
             label, candidates = "Available views:", self.views
         else:
             return None

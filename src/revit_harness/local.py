@@ -1,7 +1,7 @@
 """Revit ports for the local TCP add-in and the package's on-disk stores."""
 from __future__ import annotations
 
-from revit_bridge import dry_run, view_commands
+from revit_bridge import view_commands
 from revit_bridge.capabilities import ToolStore
 from revit_bridge.evidence.ledger import Ledger
 from revit_bridge.execution import run_pack
@@ -9,10 +9,8 @@ from revit_bridge.revit import RevitClient, RevitClientPool, RevitSettings
 from revit_bridge.spec.gate import Gate
 from revit_bridge.spec.models import TaskSpec
 
-from revit_harness import packs
-from revit_harness.cards import escape_controls
-from revit_harness.errors import ApiError, revit_unreachable
-from revit_harness.views import LIST_VIEWS_CODE
+from revit_harness import packs, views
+from revit_harness.errors import revit_unreachable
 
 
 class LocalRevit:
@@ -46,17 +44,7 @@ class LocalRevit:
                                              host=self.host, scope=self.scope)
 
     async def list_views(self) -> dict:
-        reply = await dry_run.dry_run_code(await self.client(), LIST_VIEWS_CODE, {}, ledger=self.ledger,
-                                           host=self.host, scope=self.scope)
-        if isinstance(reply, dict):
-            if reply.get("success") is True and reply.get("rolled_back") is True and isinstance(reply.get("result"), dict):
-                return reply["result"]
-            if reply.get("error") == "no_dry_run":
-                raise ApiError(422, "no_dry_run", "This add-in cannot list views because it lacks dry run support.")
-            if error := reply.get("error") or reply.get("diagnostics"):
-                raise ApiError(422, "views_read_failed", "Could not list Revit views: " +
-                               escape_controls(str(error), max_length=500))
-        raise ApiError(502, "bad_reply", "The view dry run returned an invalid result.")
+        return await views.list_views(await self.client(), ledger=self.ledger, host=self.host, scope=self.scope)
 
     async def disconnect(self):
         if self._client is not None:
