@@ -9,6 +9,7 @@ from threading import get_ident
 from time import perf_counter
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from jsonschema import Draft202012Validator
 from revit_bridge.evidence.ledger import Ledger
@@ -19,7 +20,7 @@ from revit_harness.bench.tasks import load_tasks
 from revit_harness.context import MAX_IMAGE_BYTES, image_header, image_message, parse_context
 from revit_harness.lean import IMAGE_DESCRIPTION, capture_active
 from revit_harness.lean_context import Reads
-from revit_harness.lean_spec import _sketch_matches
+from revit_harness.lean_spec import _sketch_matches, run_pack
 from revit_harness.models import parse_models
 from revit_harness.ports import FileModels
 from revit_harness.service import Approvals, Service
@@ -190,9 +191,20 @@ def test_only_mm_position_parameters_match_sketch():
     for prefix in ("", "start_", "end_", "axis_start_", "axis_end_", "center_", "origin_"):
         assert matches(prefix) == {prefix + axis for axis in "xyz"}
     assert not matches(y_unit="m") and not matches(tool="copy_elements")
-    assert not matches(point=(15, 27)) and not matches(point=(15, 27, 19))
+    assert not matches(point=(15, 27, 19))
     for qualifier in ("offset", "delta", "distance", "angle", "rotation", "dx", "dy", "dz"):
         assert not matches(qualifier + "_")
+
+
+@pytest.mark.parametrize("axes,points,expected", [
+    ("xy", {(15, 27, 50)}, {"x", "y"}),
+    ("xyz", {(15, 27)}, set()),
+    ("xy", {(15, 99, 50), (99, 27, 50)}, set()),
+], ids=["3d-point-for-xy", "2d-point-for-xyz", "mixed-axes"])
+def test_sketch_point_dimensions(axes, points, expected):
+    params = dict(zip(axes, (15, 27, 50)))
+    pack = SimpleNamespace(name="place", parameters=[{"name": name, "unit": "mm"} for name in params])
+    assert _sketch_matches(pack, params, points) == expected
 
 
 def test_user_pack_lone_x_is_a_model_choice(cli, local, model):
@@ -352,6 +364,30 @@ def test_selection_choices_require_matching_category():
         param = {"name": name, "choices_from": source + ":OST_Walls"}
         assert reads.selection_choices(param, value)
         assert reads.selection_choices(dict(param, choices_from=source + ":OST_Doors"), value) == []
+
+
+@pytest.mark.parametrize("direct,picker,source", [
+    (False, False, "designer"), (True, False, "designer"), (False, True, "tool"),
+], ids=["selected-id", "direct-id", "selected-choice"])
+def test_selected_element_binding(direct, picker, source, local, visual_revit, harness, runner):
+    param = {"name": "element_id", "type": "integer", "description": "Target element", "source": "designer"}
+    if picker:
+        param["choices_from"] = "elements:OST_Walls"
+    pack = local.store.solidify("target_element", 'return "{element_id}";', description="Target an element.",
+                                parameters=[param])
+
+    async def bind():
+        async with harness().bound() as h:
+            reads = Reads(await local.snapshot_now(await local.client(), []))
+            await reads.read_selection([4242])
+            outcome = await run_pack(pack.name, {"element_id": 4242}, "Target the wall", h.session(),
+                                     reads=reads, direct=direct)
+            assert outcome.result == {"accepted": True}
+            binding, = outcome.spec_event["spec"]["parameters"]
+            evidence = "call:element_id=4242" if direct else reads.selection[4242][1] + ".id"
+            assert (binding["source"], binding["evidence"]) == (source, evidence)
+
+    runner.run(bind())
 
 
 def test_unknown_ids_even_with_an_image(harness, visual_revit, runner, model):
@@ -615,7 +651,7 @@ def test_image_echo_probe_boundaries():
 def test_image_echo_cost_for_ordinary_reply():
     images = [large_image(bytes([i])) for i in range(4)]
     messages = [image_message("Inspect these views", images)]
-    reply = ("The plan shows two walls and a door. " * 60)[:2000]
+    reply = "The plan shows two walls and a door. " * 6000
     started = perf_counter()
     bodies = llm._image_bodies(messages, {})
     llm._check_image_echo(reply, bodies)
@@ -625,6 +661,20 @@ def test_image_echo_cost_for_ordinary_reply():
 def image_reply(api, images):
     endpoint = llm.LLMSettings("https://model.example/v1", "planner", FAKE_KEY)
     return llm.stream_completion(endpoint, [image_message("Inspect", images)], api=api)
+
+
+@pytest.mark.parametrize("api", ["chat", "responses"])
+def test_image_provider_error_body(api, runner, provider):
+    marker = "provider diagnostic marker"
+    provider.transport = httpx.MockTransport(lambda request: httpx.Response(422, text=marker + " " + IMAGE["data"]))
+    for images in ([], [IMAGE]):
+        with pytest.raises(llm.LLMError, match="HTTP 422") as caught:
+            runner.run(collect(image_reply(api, images)))
+        message = str(caught.value)
+        if images:
+            assert IMAGE["data"] not in message and marker not in message
+        else:
+            assert marker in message
 
 
 @pytest.mark.parametrize("api", ["responses", "chat"])
@@ -675,6 +725,23 @@ def test_image_echo_in_long_reply(api, runner, provider):
         runner.run(collect(image_reply(api, [IMAGE])))
 
 
+ECHO_LIMIT_ERROR = "Model reply is too long to check against the image attachment"
+
+
+def test_image_echo_budget_exact_fit():
+    # The final 30 characters are too short to count as a run.
+    llm._check_image_echo("A" * 63_969 + " " + "B" * 31 + " " + "C" * 30, [IMAGE["data"]])
+
+
+@pytest.mark.parametrize("length,tail", [
+    (64_000, "A"), (64_000, " later " + "B" * 31), (63_970, " " + "B" * 31),
+], ids=["same-run", "later-run", "30-left"])
+def test_image_echo_budget_refuses_unchecked_run(length, tail):
+    with pytest.raises(llm.LLMError) as caught:
+        llm._check_image_echo("A" * length + tail, [IMAGE["data"]])
+    assert str(caught.value) == ECHO_LIMIT_ERROR
+
+
 @pytest.mark.parametrize("api", ["responses", "chat"])
 @pytest.mark.parametrize("remaining", [62, 63], ids=["one-past-limit", "at-limit"])
 def test_image_echo_budget_across_text_and_calls(api, remaining, runner, provider):
@@ -687,12 +754,9 @@ def test_image_echo_budget_across_text_and_calls(api, remaining, runner, provide
     else:
         provider.chat.script("planner", tool_turn(("query", first), ("query", second), content=text))
     stream = image_reply(api, [IMAGE])
-    if remaining == 63:
-        with pytest.raises(llm.LLMError, match="echoed the image"):
-            runner.run(anext(stream))
-    else:
-        answer, calls = runner.run(collect(stream))
-        assert answer == text and json.loads(calls[1].arguments) == second
+    with pytest.raises(llm.LLMError) as caught:
+        runner.run(anext(stream))
+    assert str(caught.value) == ("Model endpoint echoed the image attachment" if remaining == 63 else ECHO_LIMIT_ERROR)
 
 
 @pytest.mark.parametrize("after_tool", [False, True])

@@ -4,6 +4,13 @@ This project follows the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/
 
 ## [Unreleased]
 
+### Fixed
+
+- When a request includes images, the harness rejects replies whose base64 runs
+  exceed 64,000 characters across text and tool arguments.
+- Planar pack positions can match the x and y of a 3-D sketch point. A 3-D pack
+  position still requires all three coordinates from one point for a sketch label.
+
 ### Removed
 
 - **Breaking**. Removed the multi-role loops and specialist model routes, host

@@ -116,7 +116,8 @@ def _sketch_matches(pack, params, points):
         axes = "xyz" if prefix + "z" in units else "xy"
         names = [prefix + axis for axis in axes]
         if all(units.get(n) == "mm" and type(params.get(n)) in (int, float) for n in names):
-            if tuple(params[n] for n in names) in points:
+            position = tuple(params[n] for n in names)
+            if any(point[:len(position)] == position for point in points):
                 matches.update(names)
     return matches
 
