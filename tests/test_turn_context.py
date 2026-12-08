@@ -22,7 +22,7 @@ from revit_harness.lean import IMAGE_DESCRIPTION, capture_active
 from revit_harness.lean_context import Reads
 from revit_harness.lean_spec import _sketch_matches, run_pack
 from revit_harness.models import parse_models
-from revit_harness.ports import FileModels
+from revit_harness.ports import FileModels, TurnOptions
 from revit_harness.service import Approvals, Service
 from tests.fake_model import FAKE_KEY, text_turn, tool_turn
 from tests.test_app_server import initialize, pipe
@@ -86,6 +86,29 @@ def settings(path, route="planner", api="chat"):
 
 async def collect(stream):
     return [f async for f in stream]
+
+
+@pytest.mark.parametrize("route", ["planner", "looker"])
+def test_disabled_images_block_attachments_and_capture(harness, runner, model, visual_revit, tmp_path, monkeypatch, route):
+    monkeypatch.setenv("LLM_API_KEY", FAKE_KEY)
+    h = harness(options=TurnOptions(images=False))
+    h.ports = replace(h.ports, models=FileModels(parse_models(library(route), tmp_path / "models.yml")))
+    service = Service(h)
+    sid = runner.run(service.thread_start())["thread_id"]
+    result = runner.run(collect(service.turn_start(sid, "Describe", context=[NOTE, IMAGE])))[-1]["data"]
+    assert result["code"] == "images_disabled" and not model.requests
+    model.script("planner", tool_turn(("look", {})), text_turn("OK"))
+    capture = []
+
+    async def forbidden_capture():
+        capture.append(True)
+        return {"error": "disabled"}
+
+    monkeypatch.setattr(h.ports.revit, "capture_active_view", forbidden_capture)
+    result = runner.run(collect(service.turn_start(sid, "Inspect the view.")))[-1]["data"]
+    assert result["text"] == "OK" and not capture
+    assert all(t["function"]["name"] != "look" for r in model.requests for t in r["tools"])
+    assert IMAGE["data"] not in str(model.requests) and "image_url" not in str(model.requests)
 
 
 def assert_all(request):
@@ -813,6 +836,6 @@ def test_missing_person_label_is_an_internal_error(harness, model, runner, visua
     model.script("planner", tool_turn(MOVE))
     result = runner.run(collect(service.turn_start(sid, "Move them", context=[ELEMENTS])))[-1]["data"]
     assert result["card"]["confirm"]["allowed"]
-    with pytest.raises(RuntimeError, match="person label"):
-        runner.run(collect(service.approval_respond(sid, "approve")))
+    failed = runner.run(collect(service.approval_respond(sid, "approve")))[-1]["data"]
+    assert failed["code"] == "approval_misconfigured" and failed["status"] == 500
     assert not Ledger().recent() and service.has_pending_card(sid)

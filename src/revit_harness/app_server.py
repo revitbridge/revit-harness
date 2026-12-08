@@ -53,6 +53,7 @@ class Answer(Thread):
 
 class Respond(Thread):
     decision: Literal["approve", "decline"]
+    expected: str | None = Field(None, alias="cardId")
 
 
 class Call(Params):

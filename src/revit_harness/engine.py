@@ -10,13 +10,14 @@ from copy import deepcopy
 from dataclasses import replace
 
 from pydantic import ValidationError
-from revit_bridge.spec.models import TaskSpec
 from revit_bridge.spec.rules import validate_spec
 
 from revit_harness import lean, lean_spec, ports, profiles
 from revit_harness.context import parse_context
+from revit_harness.direct_reads import retire_token
 from revit_harness.errors import ApiError, turn_in_progress
 from revit_harness.events import Event
+from revit_harness.lean_context import current_selection
 from revit_harness.llm import LLMError
 from revit_harness.ports import Ports, TurnOptions, current
 from revit_harness.profiles import HarnessProfile
@@ -26,10 +27,10 @@ from revit_harness.session import MAX_MESSAGE_CHARS, Session, SessionStore
 MAX_EXECUTION_CHARS = 4_194_304
 
 
-async def _issue_spec(session, given, confirmed_by, on_write_start):
+def _validate_card(given):
     revit = ports.current().revit
     try:
-        spec = TaskSpec.model_validate(given)
+        spec = lean_spec.stored_spec(given)
     except ValidationError as exc:
         raise ApiError(422, "invalid_spec", errors=[{"code": "invalid_spec", "param": None, "message": str(exc)}]) from None
     pack = revit.pack_for(spec)
@@ -38,12 +39,25 @@ async def _issue_spec(session, given, confirmed_by, on_write_start):
     errors = validate_spec(spec, pack)
     if errors:
         raise ApiError(422, "invalid_spec", errors=[e.model_dump() for e in errors])
-    conf = await asyncio.to_thread(revit.gate.issue, spec, confirmed_by=confirmed_by.strip() or "designer",
-                                   channel=revit.channel, scope=revit.scope)
-    if on_write_start is not None and not pack.read_only:
-        on_write_start()
-    session.confirmed_spec = spec.model_dump(mode="json")
-    return spec.execution_projection(), conf.token
+    return spec, pack
+
+
+async def _gate_call(fn, *args, **kwargs):
+    """Finish gate file I/O before delivering cancellation to the token owner."""
+    task = asyncio.create_task(asyncio.to_thread(fn, *args, **kwargs))
+    cancelled = None
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+    return task.result(), cancelled
+
+
+def _store_card(session, data):
+    session.spec = data["spec"]
+    ready = not data["errors"] and data["reconcile"].get("ready")
+    session.ready_card = (current().revit.scope, deepcopy(session.spec)) if ready else None
 
 
 async def _drive(profile, options, session, message, attachments, *, answers=None, language=None, run_label=None):
@@ -87,9 +101,8 @@ async def _drive(profile, options, session, message, attachments, *, answers=Non
     async with aclosing(lean.frames(run, target, message, attachments)) as frames:
         async for frame in frames:
             if frame.name == "spec":
-                ready = not frame.data["errors"] and frame.data["reconcile"].get("ready")
-                session.ready_card = (scope, deepcopy(frame.data["spec"])) if ready else None
-                session.model_card = bool(ready)
+                _store_card(session, frame.data)
+                session.model_card = session.ready_card is not None
             yield deepcopy(frame)
 
 
@@ -145,8 +158,8 @@ class Harness:
     def session(self, session_id: str | None = None) -> Session:
         return self._sessions.get_or_create(session_id)
 
-    def find_session(self, session_id: str) -> Session | None:
-        return self._sessions.get(session_id)
+    def find_session(self, session_id: str, *, touch=True) -> Session | None:
+        return self._sessions.get(session_id, touch=touch)
 
     def pending(self, session: Session) -> dict | None:
         card = session.ready_card
@@ -195,7 +208,7 @@ class Harness:
             raise ApiError(422, "invalid_args", "message is empty")
         with self._turn(session):
             try:
-                attachments = parse_context([] if context is ... else context)
+                attachments = parse_context([] if context is ... else context, images=self.options.images)
             except ValueError as exc:
                 raise ApiError(422, "invalid_args", str(exc)) from None
             stream = _drive(self._profile(profile), self._options(unattended), session, text, attachments, answers=answers,
@@ -217,8 +230,8 @@ class Harness:
             except ValueError as exc:
                 raise ApiError(422, "invalid_args", str(exc)) from None
             if result.spec_event:
-                session.spec = result.spec_event["spec"]
-                session.ready_card = (self.ports.revit.scope, deepcopy(session.spec))
+                await lean_spec.bind_card(result.spec_event)
+                _store_card(session, result.spec_event)
                 yield Event("spec", result.spec_event)
             elif result.read_tool:
                 yield Event("execution", result.result)
@@ -252,25 +265,49 @@ class Harness:
                 async for event in stream:
                     yield event
 
-    async def confirm(self, session: Session, *, confirmed_by: str = "designer",
+    async def confirm(self, session: Session, *, confirmed_by: str = "designer", expected: str | None = None,
                       language: str | None = None, unattended: bool | None = None,
                       on_write_start: Callable[[], None] | None = None) -> AsyncIterator[Event]:
         with self._turn(session):
             card = session.ready_card
             if not card or card[0] != self.ports.revit.scope:
-                raise ApiError(422, "invalid_spec", "There is no ready card for this device.")
+                raise ApiError(422, "not_ready", "There is no ready card for this device.")
             if session.model_card and self._options(unattended).unattended:
                 raise ApiError(422, "lean_needs_person", "A person must confirm this lean proposal.")
-            projection, token = await _issue_spec(session, card[1], confirmed_by, on_write_start)
-            session.ready_card = None
             revit = self.ports.revit
+            spec, pack = _validate_card(card[1])
+            if expected is not None and spec.spec_hash() != expected:
+                raise ApiError(409, "card_changed", "A different card is pending.")
+            if isinstance(spec, lean_spec.SelectionSpec):
+                try:
+                    if await current_selection() != card[1]["selection"]:
+                        raise ApiError(409, "selection_changed", "The selection changed. Request a new card.")
+                except ApiError:
+                    session.ready_card = session.spec = None
+                    session.model_card = False
+                    raise
+            projection = spec.execution_projection()
+            gate, scope = revit.gate, card[0]
+            conf, cancelled = await _gate_call(gate.issue, spec, confirmed_by=confirmed_by.strip() or "designer",
+                                               channel=revit.channel, scope=scope)
             try:
-                result = await revit.run_pack(store=revit.store, client=await revit.client(),
-                                              name=projection["tool"], params=projection["params"], token=token)
+                if cancelled:
+                    raise cancelled
+                client = await revit.client()
+                if on_write_start is not None and not pack.read_only:
+                    on_write_start()
+                result = await revit.run_pack(store=revit.store, client=client, name=projection["tool"],
+                                              params=projection["params"], token=conf.token)
                 execution = revit.execution_payload(result)
-            except ApiError:
-                session.ready_card = card
-                raise
+                if execution.get("success"):
+                    session.ready_card = None
+            finally:
+                used, cancelled = await _gate_call(retire_token, gate, conf.token, projection, scope)
+                if used:
+                    session.ready_card = None
+                if cancelled:
+                    raise cancelled
+            session.confirmed_spec = spec.model_dump(mode="json")
             stream = self._report_turn(session, execution, language or self.language or session.language)
             async with aclosing(stream):
                 async for event in stream:

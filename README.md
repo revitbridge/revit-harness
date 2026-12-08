@@ -45,9 +45,9 @@ and use its configured model entries. A request cannot define a profile.
 | `thread/start` | Optional `profile`, `language` and `entry` (`neutral`, `terminal` or `mcp`). Returns `threadId`. |
 | `turn/start` | `threadId`, `text`, optional raw `context` and optional verified-form `answers` (`ask_id` and `items`). Streams events and returns the outcome. |
 | `turn/answer` | `threadId` and `replies`, one string per displayed question. Streams the follow-up turn. |
-| `approval/respond` | `threadId`, `decision` (`approve` or `decline`). Acts on the pending card. |
+| `approval/respond` | `threadId`, `decision` (`approve` or `decline`) and optional `cardId` from the displayed card. A mismatch returns `card_changed` and keeps the pending card. |
 | `call` | `tool`, typed `params`, optional `task` and `dryRun`. Opens a fresh thread. Read-only packs return their results directly. |
-| `thread/status` | `threadId`. Returns the pending card or form without calling a model. |
+| `thread/status` | `threadId`. Returns the pending card (including `card.card_id`) or form without calling a model. |
 | `turn/interrupt` | `threadId`. Returns `{interrupted: true}` when it cancels a turn, which completes with `code: turn_interrupted`. Returns `{interrupted: false}` when idle or when an approved write is already executing. That write finishes and the client receives its result and report. The ledger is authoritative. |
 | `shutdown` | Empty parameters. Completes and reports approved writes already executing, cancels other active turns, and sends all turn outcomes and responses before returning an empty object and exiting. The ledger is authoritative for writes. |
 | `event` (server notification) | `{threadId, turnId, event, data}`. Engine names and payloads are preserved, including `context`, `look`, `stage`, `token`, `tool`, `usage`, `questions`, `spec`, `execution`, `error` and `done`. |
@@ -62,6 +62,13 @@ Outcomes include `session_id` (the thread ID), `text` and a `state` of
 for an unknown method and `-32602` for invalid parameters. A harness
 refusal uses `-32000` with a reason such as `approvals_off` in `error.data.code`.
 Unexpected server failures use `-32603`.
+
+The `spec` event carries `card_id`, also available as `outcome.card.card_id`.
+Selection-target cards include `selection_count` and the bound document and sorted
+IDs in `spec.selection.document_id` and `spec.selection.element_ids`. A changed,
+empty or unreadable selection clears the card with `selection_changed`.
+The selection read covers up to 5,000 elements.
+Completed refusals and failures include `outcome.code`.
 
 The default `--approvals none` permits reads and dry runs. To execute writes,
 the process owner must start the server with `--approvals person`. In this

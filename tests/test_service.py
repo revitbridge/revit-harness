@@ -4,6 +4,7 @@ import asyncio
 import json
 import threading
 from contextlib import aclosing
+from contextvars import ContextVar
 from importlib.util import resolve_name
 from pathlib import Path
 
@@ -11,9 +12,11 @@ import pytest
 import revit_harness
 from anyio import CancelScope
 from revit_bridge.evidence.ledger import Ledger
+from revit_bridge.spec.gate import GateError
+from revit_bridge.spec.models import projection_hash
 
 from revit_harness import ports
-from revit_harness.errors import ApiError
+from revit_harness.errors import ApiError, TURN_ERROR_CODES
 from revit_harness.service import CANCEL_RETRY_SECONDS, Approvals, Service
 from tests.fake_model import text_turn, tool_turn
 from tests.test_command_line import cli, writes
@@ -147,17 +150,15 @@ def test_interrupted_approval_refuses_late_gate_token(harness, runner, model, re
     service = Service(h, "person")
     model.script("planner", tool_turn(run()))
     issued, swallowed = asyncio.Event(), asyncio.Event()
-    to_thread = asyncio.to_thread
+    client = h.ports.revit.client
 
-    async def hold_token(fn, *args, **kwargs):
-        result = await to_thread(fn, *args, **kwargs)
-        if fn == h.ports.revit.gate.issue:
-            issued.set()
-            try:
-                await asyncio.Future()
-            except asyncio.CancelledError:
-                swallowed.set()
-        return result
+    async def hold_client():
+        issued.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            swallowed.set()
+        return await client()
 
     async def exercise():
         sid = (await service.thread_start())["thread_id"]
@@ -167,7 +168,7 @@ def test_interrupted_approval_refuses_late_gate_token(harness, runner, model, re
             return [f async for f in service.approval_respond(sid, "approve")]
 
         with monkeypatch.context() as patch:
-            patch.setattr(asyncio, "to_thread", hold_token)
+            patch.setattr(h.ports.revit, "client", hold_client)
             # Isolate the write-start check from the timer that retries a lost cancel.
             patch.setattr("revit_harness.service.CANCEL_RETRY_SECONDS", 10)
             task = asyncio.create_task(approve())
@@ -370,3 +371,229 @@ def test_unattended_call_reports_selection_target(harness, runner, revit):
         assert not revit.requests and not Ledger().recent()
 
     runner.run(exercise())
+
+
+async def completed(stream):
+    frames = [f async for f in stream]
+    assert frames[-1]["event"] == "turn_completed"
+    return frames[-1]["data"]
+
+
+@pytest.mark.parametrize("change", ["reordered", "ids", "document", "empty", "failed", "partial"])
+def test_selection_bound_before_token(harness, runner, model, revit, selection, change):
+    h = harness()
+    service = Service(h, "person")
+    sid = runner.run(service.thread_start())["thread_id"]
+    model.script("planner", tool_turn(run({}, "delete_selected")))
+    proposed = runner.run(completed(service.turn_start(sid, "Delete the selected elements.")))
+    card = proposed["card"]
+    assert card["selection_count"] == 2 and "Selected elements: 2" in card["card"]
+    assert card["card_id"] == projection_hash(card["spec"])
+    selection.update({
+        "reordered": {"ids": ["43", "42"]}, "ids": {"ids": ["42", "44"]},
+        "document": {"document_id": "doc-2"}, "empty": {"ids": [], "count": 0},
+        "failed": {"failed": True}, "partial": {"ids": ["42"]},
+    }[change])
+    result = runner.run(completed(service.approval_respond(sid, "approve", card["card_id"])))
+    deletes = [r for r in revit.requests if "document.Delete(selected)" in r.get("params", {}).get("code", "")]
+    if change == "reordered":
+        assert result["execution"]["success"] and len(deletes) == 1
+    else:
+        assert result["code"] == "selection_changed" and result["code"] in TURN_ERROR_CODES
+        assert "execution" not in result and not deletes and not Ledger().recent()
+        assert not h.ports.revit.gate._tokens
+    assert "card" not in runner.run(service.thread_status(sid))
+    assert runner.run(completed(service.approval_respond(sid, "approve")))["code"] == "not_ready"
+    with pytest.raises(ApiError) as repeat:
+        runner.run(h.collect(h.confirm, h.find_session(sid)))
+    assert repeat.value.payload["error"] == "not_ready"
+
+
+@pytest.mark.parametrize("state", [
+    {"ids": [], "count": 0}, {"failed": True}, {"ids": list(range(1, 5002)), "count": 5001},
+], ids=["empty", "failed", "oversized"])
+def test_selection_must_be_read_at_proposal(harness, runner, model, selection, state):
+    service = Service(harness(), "person")
+    sid = runner.run(service.thread_start())["thread_id"]
+    model.script("planner", tool_turn(run({"x": 50, "y": 0, "z": 0}, "move_elements")))
+    selection.update(state)
+    result = runner.run(completed(service.turn_start(sid, "Move the current selection.")))
+    assert result["code"] == "selection_changed" and not service.has_pending_card(sid)
+
+
+def test_connect_failure_retires_token_and_allows_retry(harness, runner, revit, monkeypatch):
+    h = harness()
+    service = Service(h, "person")
+    card = runner.run(completed(service.call("create_wall", PARAMS, dry_run=True)))
+    sid, device = card["session_id"], h.ports.revit
+
+    async def unavailable():
+        raise ApiError(503, "revit_unreachable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(device, "client", unavailable)
+        result = runner.run(completed(service.approval_respond(sid, "approve")))
+    assert result["code"] == "revit_unreachable" and not writes(revit)
+    token, = device.gate._tokens
+    with pytest.raises(GateError, match="already redeemed"):
+        device.gate.verify(token)
+    assert (runner.run(service.thread_status(sid)))["card"] == card["card"]
+    assert runner.run(completed(service.approval_respond(sid, "approve")))["execution"]["success"]
+    assert len(writes(revit)) == 1
+
+
+def test_cancel_during_gate_issue_retires_late_token(harness, runner, monkeypatch, revit):
+    service = Service(harness(), "person")
+    gate = service.harness.ports.revit.gate
+    issue = gate.issue
+    issuing, release, issued = threading.Event(), threading.Event(), threading.Event()
+
+    def delayed(*args, **kwargs):
+        issuing.set()
+        assert release.wait(5)
+        confirmation = issue(*args, **kwargs)
+        issued.set()
+        return confirmation
+
+    async def exercise():
+        sid = (await completed(service.call("create_wall", PARAMS, dry_run=True)))["session_id"]
+        monkeypatch.setattr(gate, "issue", delayed)
+        worker = asyncio.create_task(completed(service.approval_respond(sid, "approve")))
+        try:
+            assert await asyncio.to_thread(issuing.wait, 3)
+            assert service.cancel_turn(sid)
+            await asyncio.sleep(2 * CANCEL_RETRY_SECONDS)
+        finally:
+            release.set()
+        assert (await worker)["code"] == "turn_interrupted"
+        assert service.has_pending_card(sid) and not writes(revit)
+
+    runner.run(exercise())
+    assert issued.wait(3)
+    token, = gate._tokens
+    with pytest.raises(GateError, match="already redeemed"):
+        gate.verify(token)
+
+
+def test_receipt_error_after_write_consumes_card(harness, runner, revit, monkeypatch):
+    h = harness()
+    service = Service(h, "person")
+    sid = runner.run(completed(service.call("create_wall", PARAMS, dry_run=True)))["session_id"]
+
+    def broken(result):
+        raise ApiError(500, "receipt_unavailable")
+
+    monkeypatch.setattr(h.ports.revit, "execution_payload", broken)
+    assert runner.run(completed(service.approval_respond(sid, "approve")))["code"] == "receipt_unavailable"
+    assert runner.run(completed(service.approval_respond(sid, "approve")))["code"] == "not_ready"
+    assert len(writes(revit)) == 1
+
+
+def test_worker_inherits_first_iterators_context(harness, runner, monkeypatch):
+    value = ContextVar("host_request", default="unset")
+    service = Service(harness())
+
+    async def model_stream(*args, **kwargs):
+        yield value.get()
+
+    monkeypatch.setattr(ports.FileModels, "stream", staticmethod(model_stream))
+
+    async def exercise():
+        value.set("creator")
+        sid = (await service.thread_start())["thread_id"]
+        stream = service.turn_start(sid, "Hello")
+
+        async def iterate():
+            value.set("first iterator")
+            return await completed(stream)
+
+        assert (await asyncio.create_task(iterate()))["text"] == "first iterator"
+
+    runner.run(exercise())
+
+
+def test_card_rechecked_after_host_prompt(harness, runner, model, revit):
+    h = harness()
+    model.script("planner", tool_turn(run()), tool_turn(run({**PARAMS, "end_x": 7000})))
+
+    async def prompt(*args):
+        # A co-located host can also use Harness directly while its person prompt waits.
+        await h.collect(h.message, h.find_session(sid), "Change the wall length to 7000 mm.")
+
+    service = Service(h, Approvals("person", prompt=prompt))
+    sid = runner.run(service.thread_start())["thread_id"]
+    card = runner.run(completed(service.turn_start(sid, BRIEF)))["card"]
+    failed = runner.run(completed(service.approval_respond(sid, "approve", expected=card["card_id"])))
+    assert failed["code"] == "card_changed" and not writes(revit)
+    pending = h.pending(h.find_session(sid))
+    assert pending and projection_hash(pending) != card["card_id"]
+
+
+def test_active_approval_prompt_keeps_its_slot(harness, runner, model, monkeypatch):
+    monkeypatch.setattr("revit_harness.session.MAX_SESSIONS", 1)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def prompt(*args):
+        entered.set()
+        await release.wait()
+        return "declined"
+
+    service = Service(harness(), Approvals("person", prompt=prompt))
+    model.script("planner", tool_turn(run()))
+
+    async def exercise():
+        sid = (await service.thread_start())["thread_id"]
+        await completed(service.turn_start(sid, BRIEF))
+        worker = asyncio.create_task(completed(service.approval_respond(sid, "approve")))
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            assert service.has_thread(sid)
+            with pytest.raises(ApiError) as full:
+                await service.thread_start()
+            assert (full.value.status, full.value.payload["error"]) == (503, "sessions_full")
+        finally:
+            release.set()
+            denied = await worker
+        assert denied["code"] == "declined" and service.has_pending_card(sid)
+
+    runner.run(exercise())
+
+
+def test_has_thread_does_not_touch_create_or_resurrect(harness, runner, monkeypatch):
+    h = harness()
+    service = Service(h)
+    monkeypatch.setattr("revit_harness.session.MAX_SESSIONS", 1)
+    sid = runner.run(service.thread_start())["thread_id"]
+    session = h.find_session(sid)
+    session.last_active -= 10
+    before = session.last_active
+    assert service.has_thread(sid) and session.last_active == before
+    assert not service.has_thread("missing") and len(h._sessions._sessions) == 1
+    runner.run(service.thread_start())
+    assert not service.has_thread(sid)  # The evicted session still has a strong reference here.
+    sid = runner.run(service.thread_start())["thread_id"]
+    h.find_session(sid).last_active = 0
+    assert not service.has_thread(sid)
+
+
+@pytest.mark.parametrize("path,code", [
+    ("policy", "lean_needs_person"), ("multiple", "lean_unsupported"), ("unexpected", "turn_error"),
+    ("port", "host_device_offline"),
+])
+def test_completed_failure_codes(harness, runner, model, monkeypatch, path, code):
+    class HostFailure(ApiError):
+        pass
+
+    h = harness()
+    service = Service(h, "unattended" if path == "policy" else "person")
+    sid = runner.run(service.thread_start())["thread_id"]
+    model.script("planner", tool_turn(run(), run()) if path == "multiple" else tool_turn(run()))
+    if path in ("unexpected", "port"):
+        async def unavailable(*args, **kwargs):
+            if path == "port":
+                raise HostFailure(503, code, "Device unavailable.")
+            raise RuntimeError("private failure detail")
+        monkeypatch.setattr(h.ports.revit, "snapshot_now", unavailable)
+    result = runner.run(completed(service.turn_start(sid, BRIEF)))
+    assert result["code"] == code and (path == "port" or code in TURN_ERROR_CODES)
+    assert "private failure detail" not in str(result)

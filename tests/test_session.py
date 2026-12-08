@@ -1,5 +1,7 @@
 import time
 
+import pytest
+
 from revit_harness import llm as llm_module
 from revit_harness import session as session_module
 from revit_harness.llm import ToolCall
@@ -34,6 +36,32 @@ def test_the_session_store_has_a_cap_and_drops_the_idlest_first(monkeypatch):
     assert store.get(ids[1]) is None                            # the idlest one went
     assert all(store.get(i) is not None for i in (ids[0], ids[2], newest))
     assert len(store._sessions) == 3
+
+
+@pytest.mark.parametrize("pending", ["ready_card", "pending_form"])
+def test_evict_idle_before_pending_then_fall_back_to_lru(monkeypatch, pending):
+    monkeypatch.setattr(session_module, "MAX_SESSIONS", 2)
+    store = session_module.SessionStore()
+    older, idle = store.get_or_create(), store.get_or_create()
+    setattr(older, pending, ("local", {}) if pending == "ready_card" else {"ask_id": "q"})
+    older.last_active -= 10
+    newer = store.get_or_create()
+    assert store.get(idle.session_id) is None and older.session_id in store._sessions
+    newer.pending_form = {"ask_id": "q2"}
+    store.get_or_create()
+    assert store.get(older.session_id) is None and store.get(newer.session_id) is newer
+
+
+def test_active_engine_session_survives_ttl_and_pressure(monkeypatch):
+    monkeypatch.setattr(session_module, "MAX_SESSIONS", 2)
+    store = session_module.SessionStore()
+    active, idle = store.get_or_create(), store.get_or_create()
+    with active.bridge_turn:
+        active.last_active = 0
+        assert store.get(active.session_id) is active
+        active.last_active = 0
+        store.get_or_create()
+        assert store.get(active.session_id) is active and store.get(idle.session_id) is None
 
 
 def test_the_memory_forgets_a_call_the_trimmed_history_no_longer_has():

@@ -21,6 +21,9 @@ uv run revit-harness check --models models.example.yml --harness harness.example
 
 ## Hard constraints
 
+Embedding hosts import their in-process API from `revit_harness.embed`. A host may
+raise `ApiError` subclasses from its ports to return a status and machine-readable code.
+
 - In the lean loop, no code decides from request text that an unattended write is authorised.
   Only a structured call supplies the tool and values for unattended execution.
 

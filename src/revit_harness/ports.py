@@ -33,6 +33,7 @@ class TurnOptions:
     direct_run_limit: int = 10
     entry: Entry = Entry.neutral()
     unattended: bool = False
+    images: bool = True
 
     def __post_init__(self):
         if self.direct_run_limit < 0:

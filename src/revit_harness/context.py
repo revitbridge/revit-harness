@@ -10,6 +10,8 @@ from typing import Annotated, Literal
 from pydantic import ConfigDict, Field, FiniteFloat, TypeAdapter, ValidationError, with_config
 from typing_extensions import NotRequired, TypedDict
 
+from revit_harness.errors import ApiError
+
 
 MAX_IMAGE_BYTES = 4 * 1024 * 1024
 PNG = b"\x89PNG\r\n\x1a\n"
@@ -154,7 +156,9 @@ class Attachments:
         return "[" + ", ".join(f"{n} {labels[k]}{'s' if n != 1 else ''}" for k, n in self.counts.items()) + " attached]"
 
 
-def parse_context(raw):
+def parse_context(raw, *, images=True):
+    if not images and isinstance(raw, list) and any(isinstance(i, dict) and i.get("type") == "image" for i in raw):
+        raise ApiError(422, "images_disabled", "Image attachments are disabled for this harness.")
     try:
         items = _SCHEMA.validate_python(raw, strict=True)
     except ValidationError as exc:
