@@ -17,7 +17,7 @@ from revit_harness import cli
 from revit_harness.config_file import ConfigError
 from revit_harness.console import Output
 from revit_harness.context import RawContext, context_error
-from revit_harness.driver import binding_label, raise_for_status
+from revit_harness.driver import binding_label, raise_for_status, selection_preview
 from revit_harness.errors import ApiError
 from revit_harness.llm import LLMError
 from revit_harness.service import Approvals, Service
@@ -76,6 +76,7 @@ class Answer(Existing):
 class Confirm(Existing):
     """Confirm the pending, ready card under the owner's confirmation mode. Returns the execution receipt and report."""
 
+    card_id: str | None = Field(None, description="The displayed card ID. A mismatch refuses approval.")
 
 
 class Decline(Existing):
@@ -240,6 +241,7 @@ def approval_prompt(spec, pack, redactor, *, structured=False):
     params = projection["params"]
     declared = {p["name"]: p for p in pack.parameters}
     bindings = {b.name: b for b in spec.parameters}
+    selection = getattr(spec, "selection", None)
     names = dict.fromkeys((*params, *declared))
     if len(names) > 60:
         return None
@@ -250,6 +252,11 @@ def approval_prompt(spec, pack, redactor, *, structured=False):
     for name in names:
         parameter = declared.get(name, {})
         binding = bindings.get(name)
+        if selection and binding and binding.evidence == "tool:current_selection":
+            preview = selection_preview(selection.element_ids, spec.language == "zh")
+            if preview:
+                lines.append(f"  {_prompt_field(name, redactor, label=True)} = {_prompt_redact(preview, redactor)}")
+                continue
         unset = name in declared and params.get(name) is None
         sent_null = unset and name in params
         if unset and "default" not in parameter:
@@ -278,7 +285,7 @@ def approval_prompt(spec, pack, redactor, *, structured=False):
             or any(not line.startswith("  ") for line in rendered[1:end_params])
             or (spec.task and not rendered[-1].startswith(task_label))):
         return None
-    if selection := getattr(spec, "selection", None):
+    if selection:
         prompt += f"\nSelected elements: {len(selection.element_ids)}"
     return prompt
 
@@ -370,7 +377,7 @@ class MCPHost:
                 elif isinstance(args, Answer):
                     stream = self.service.turn_answer(sid, args.answers)
                 else:
-                    stream = self.service.approval_respond(sid, "approve")
+                    stream = self.service.approval_respond(sid, "approve", expected=args.card_id)
                 result = await self.consume(ctx, stream)
             sid = result["session_id"]
             result = self.present(result)

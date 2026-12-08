@@ -1,10 +1,12 @@
 """Turn behavior through the caller-facing driver and the local fake add-in."""
 import asyncio
+import threading
 from contextlib import aclosing
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from revit_bridge.spec.gate import GateError
 
 from revit_harness import llm, models, ports
 from revit_harness.driver import outcome
@@ -70,6 +72,40 @@ def test_busy_message_and_confirm_do_not_wait(harness, runner, model):
         model.script("planner", text_turn("ok"))
         assert (await h.collect(h.message, s, "next"))[-1].name == "done"
     runner.run(run())
+
+
+def test_single_cancel_during_confirm_issue_retires_token(harness, runner, monkeypatch, revit):
+    h = harness()
+    s = h.session()
+    gate = h.ports.revit.gate
+    issue = gate.issue
+    release = threading.Event()
+
+    async def exercise():
+        await h.collect(h.prepare_call, s, "create_wall", WALL)
+        loop = asyncio.get_running_loop()
+        issuing = asyncio.Event()
+
+        def delayed(*args, **kwargs):
+            loop.call_soon_threadsafe(issuing.set)
+            assert release.wait(5)
+            return issue(*args, **kwargs)
+
+        monkeypatch.setattr(gate, "issue", delayed)
+        worker = asyncio.create_task(h.collect(h.confirm, s))
+        try:
+            await asyncio.wait_for(issuing.wait(), 3)
+            worker.cancel()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await worker
+
+    runner.run(exercise())
+    assert not any("Wall.Create(document" in r.get("params", {}).get("code", "") for r in revit.requests)
+    token, = gate._tokens
+    with pytest.raises(GateError, match="already redeemed"):
+        gate.verify(token)
 
 
 def test_unconfigured_model_is_an_error_event(local, runner, monkeypatch):

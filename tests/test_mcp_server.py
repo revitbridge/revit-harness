@@ -81,13 +81,21 @@ async def call(client, name, *, progress=None, **arguments):
     return result
 
 
+async def test_exact_tool_names(server):
+    async with connect(server()) as client:
+        assert {tool.name for tool in (await client.list_tools()).tools} == {
+            "harness_call", "harness_request", "harness_answer", "harness_confirm", "harness_decline", "harness_status",
+        }
+
+
 async def test_list_and_status(server, monkeypatch):
     monkeypatch.delenv("LLM_API_KEY")
     async with connect(server()) as client:
         tools = {tool.name: tool for tool in (await client.list_tools()).tools}
         fields = {"call": ["tool", "params", "task"], "request": ["message", "session_id", "profile", "language"], "answer": ["answers", "session_id"],
-                  "confirm": ["session_id"], "decline": ["session_id"], "status": ["session_id"]}
-        assert set(tools) == {"harness_" + name for name in fields}
+                  "confirm": ["session_id", "card_id"],
+                  "decline": ["session_id"], "status": ["session_id"]}
+        assert tools["harness_confirm"].input_schema["required"] == ["session_id"]
         rule = ("Only the designer approves a write. Call harness_call or harness_confirm only for a change the "
                 "designer asked for. Use harness_call only with values the designer stated exactly; if you "
                 "interpreted, converted or chose any value, use harness_request so a person confirms the card.")
@@ -163,6 +171,45 @@ async def test_selection_changed_during_person_prompt(server, model, selection):
         result = await call(client, "confirm", session_id=card["session_id"])
         assert result["code"] == "selection_changed" and not Ledger().recent()
         assert len(prompts) == 1 and "Selected elements: 2" in prompts[0]
+
+
+async def test_confirm_checks_displayed_card_id(server, model, revit):
+    prompts = []
+
+    async def accept(ctx, params):
+        prompts.append(params.message)
+        return types.ElicitResult(action="accept", content={"yes": True})
+
+    model.script("planner", tool_turn(("run", {"tool": "create_wall", "params": WALL, "task": "One wall"})))
+    async with connect(server(), accept) as client:
+        result = await call(client, "request", message="Build a wall.")
+        sid, card = result["session_id"], result["card"]
+        refused = await call(client, "confirm", session_id=sid, card_id="stale")
+        assert refused["confirm"]["reason"] == "card_changed" and not prompts and not writes(revit)
+        done = await call(client, "confirm", session_id=sid, card_id=card["card_id"])
+        assert done["execution"]["success"] and len(prompts) == len(writes(revit)) == 1
+
+
+@pytest.mark.parametrize("language,summary", [
+    ("en", "+4,980 more; 5,000 from the current selection"),
+    ("zh", "另有 4,980 个; 当前共选择 5,000 个"),
+], ids=["english", "chinese"])
+async def test_large_selection_prompt(server, model, selection, language, summary):
+    prompts = []
+
+    async def decline(ctx, params):
+        prompts.append(params.message)
+        return types.ElicitResult(action="decline")
+
+    selection.update(ids=list(range(1, 5001)), count=5000)
+    model.script("planner", tool_turn(("run", {"tool": "zoom_to_elements", "params": {}, "task": "Zoom to selection"})))
+    async with connect(server(), decline) as client:
+        card = await call(client, "request", message="Zoom to the selection.", language=language)
+        await call(client, "confirm", session_id=card["session_id"])
+    prompt, = prompts
+    head = ", ".join(map(str, range(1, 21)))
+    assert f"  element_ids = {head} ({summary})" in prompt.splitlines()
+    assert len(prompt.encode("utf-8")) < 2048
 
 
 @pytest.fixture

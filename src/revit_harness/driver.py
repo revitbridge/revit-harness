@@ -5,6 +5,16 @@ from revit_harness.errors import ApiError
 from revit_harness.session import MAX_MESSAGE_CHARS
 
 
+def selection_preview(ids, chinese):
+    limit = 20
+    count = len(ids)
+    if count > limit:
+        head = ", ".join(map(str, ids[:limit]))
+        if chinese:
+            return f"{head} (另有 {count - limit:,} 个; 当前共选择 {count:,} 个)"
+        return f"{head} (+{count - limit:,} more; {count:,} from the current selection)"
+
+
 def request_label(source, chinese):
     if source == "designer":
         return "来自你的请求" if chinese else "from your request"
@@ -12,6 +22,8 @@ def request_label(source, chinese):
 
 
 def binding_label(binding, chinese):
+    if binding.evidence == "tool:current_selection":
+        return "来自当前选择" if chinese else "from the current selection"
     if binding.evidence == "preference:sketch_match":
         return "与你的草图一致，由模型选择" if chinese else "matches your sketch, chosen by the model"
     if binding.evidence.startswith("result:selection_") and binding.evidence.endswith(".id"):

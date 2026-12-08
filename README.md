@@ -65,8 +65,11 @@ Unexpected server failures use `-32603`.
 
 The `spec` event carries `card_id`, also available as `outcome.card.card_id`.
 Selection-target cards include `selection_count` and the bound document and sorted
-IDs in `spec.selection.document_id` and `spec.selection.element_ids`. A changed,
-empty or unreadable selection clears the card with `selection_changed`.
+IDs in `spec.selection.document_id` and `spec.selection.element_ids`. When a built-in
+pack's optional element picker can represent the selection, execution receives all
+the IDs. For bindings over 20 IDs, the card shows the first 20 and the total count.
+A changed or empty selection clears the card with `selection_changed`. A failed
+selection read returns `revit_unreachable` and leaves the card ready for retry.
 The selection read covers up to 5,000 elements.
 Completed refusals and failures include `outcome.code`.
 
@@ -511,6 +514,9 @@ An example exchange with a model containing levels L1 and L2:
 | `harness_request({"session_id":"...","message":"Create a 5 m wall, 3 m high."})` | `state: form` includes a base-level question and its options. |
 | `harness_answer({"session_id":"...","answers":["L1"]})` | `state: card` includes the proposed tool, parameters, reconciliation and `confirm.how`. The client shows the card to the designer. |
 | `harness_confirm({"session_id":"..."})` | In `ask` mode the designer approves in the client. The result includes the execution receipt, receipt report in `text` and usage for this call. |
+
+`harness_confirm` accepts an optional `card_id`. Passing
+the displayed ID refuses a stale card with `card_changed` before the prompt.
 
 Reuse the returned session ID for each follow-up. Sessions live in the
 server's memory. `harness_decline` dismisses a card. `harness_status` takes
