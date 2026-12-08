@@ -12,6 +12,8 @@ def request_label(source, chinese):
 
 
 def binding_label(binding, chinese):
+    if binding.evidence == "tool:current_selection":
+        return "来自当前选择" if chinese else "from the current selection"
     if binding.evidence == "preference:sketch_match":
         return "与你的草图一致，由模型选择" if chinese else "matches your sketch, chosen by the model"
     if binding.evidence.startswith("result:selection_") and binding.evidence.endswith(".id"):

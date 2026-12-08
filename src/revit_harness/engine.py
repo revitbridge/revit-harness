@@ -282,9 +282,10 @@ class Harness:
                 try:
                     if await current_selection() != card[1]["selection"]:
                         raise ApiError(409, "selection_changed", "The selection changed. Request a new card.")
-                except ApiError:
-                    session.ready_card = session.spec = None
-                    session.model_card = False
+                except ApiError as exc:
+                    if exc.payload["error"] == "selection_changed":
+                        session.ready_card = session.spec = None
+                        session.model_card = False
                     raise
             projection = spec.execution_projection()
             gate, scope = revit.gate, card[0]

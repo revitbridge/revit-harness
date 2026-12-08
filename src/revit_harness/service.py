@@ -1,6 +1,7 @@
 """Transport-free conversation, approval and structured-call service."""
 import asyncio
 import json
+import logging
 import re
 from collections.abc import Awaitable, Callable
 from contextlib import aclosing
@@ -22,6 +23,7 @@ from revit_harness.profiles import HarnessProfile
 
 
 CANCEL_RETRY_SECONDS = 0.05
+logger = logging.getLogger(__name__)
 
 
 def execution_ok(receipt):
@@ -184,7 +186,10 @@ class Service:
             except KeyboardInterrupt as exc:
                 # asyncio otherwise lets a child task's KeyboardInterrupt escape the event loop.
                 return exc
-            except Exception:
+            except Exception as exc:
+                # Port exceptions can include request data. Keep the stack and type only.
+                safe_error = Exception(type(exc).__name__)
+                logger.exception("Unexpected turn failure", exc_info=(Exception, safe_error, exc.__traceback__))
                 error = ApiError(500, "turn_error", "The turn failed unexpectedly.")
             code = error.payload["error"]
             result = {"session_id": thread_id, "state": "error", "text": str(error), "status": error.status,

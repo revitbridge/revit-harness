@@ -25,13 +25,13 @@ from revit_harness.session import MAX_MESSAGE_CHARS
 from revit_harness.trace import Redactor
 
 
-RULE = ("Only the designer approves a write. Call harness_call or harness_confirm only for a change the "
+RULE = ("Only the designer approves a write. Call harness_call, harness_confirm or harness_approve only for a change the "
         "designer asked for. Use harness_call only with values the designer stated exactly; if you "
         "interpreted, converted or chose any value, use harness_request so a person confirms the card.")
 HOW = {
-    "ask": "Calling harness_confirm opens a yes/no prompt for the designer in the MCP client.",
+    "ask": "Calling harness_confirm or harness_approve opens a yes/no prompt for the designer in the MCP client.",
     "auto": "Structured calls use the server execution budget. Model proposals follow the run --yes rule.",
-    "client": "The owner configured the MCP client to ask the designer before every harness_confirm or harness_call.",
+    "client": "The owner configured the MCP client to ask the designer before every harness_confirm, harness_approve or harness_call.",
     "never": "The owner disabled execution on this server.",
 }
 SESSION_ID = "The session_id returned by harness_request."
@@ -76,6 +76,7 @@ class Answer(Existing):
 class Confirm(Existing):
     """Confirm the pending, ready card under the owner's confirmation mode. Returns the execution receipt and report."""
 
+    card_id: str | None = Field(None, description="The displayed card ID. A mismatch refuses approval.")
 
 
 class Decline(Existing):
@@ -90,6 +91,7 @@ class Status(Arguments):
 
 
 INPUTS = {"harness_call": Call, "harness_request": Request, "harness_answer": Answer, "harness_confirm": Confirm,
+          "harness_approve": Confirm,
           "harness_decline": Decline, "harness_status": Status}
 
 TURN_RESULT = {
@@ -370,7 +372,7 @@ class MCPHost:
                 elif isinstance(args, Answer):
                     stream = self.service.turn_answer(sid, args.answers)
                 else:
-                    stream = self.service.approval_respond(sid, "approve")
+                    stream = self.service.approval_respond(sid, "approve", expected=args.card_id)
                 result = await self.consume(ctx, stream)
             sid = result["session_id"]
             result = self.present(result)

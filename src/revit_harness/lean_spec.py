@@ -35,6 +35,10 @@ class SelectionSpec(TaskSpec):
         count = len(self.selection.element_ids)
         return f"已选构件数量: {count}" if self.language == "zh" else f"Selected elements: {count}"
 
+    def card(self):
+        body, confirm = super().card().rsplit("\n", 1)
+        return "\n".join((body, self.selection_label(), confirm))
+
 
 def stored_spec(data):
     model = SelectionSpec if "selection" in data else TaskSpec
@@ -47,15 +51,30 @@ async def bind_card(data):
         given["selection"] = await current_selection()
     spec = stored_spec(given)
     if isinstance(spec, SelectionSpec):
-        data["selection_count"] = len(spec.selection.element_ids)
-        data["card"] += "\n" + spec.selection_label()
+        ids = spec.selection.element_ids
+        data["selection_count"] = len(ids)
+        param = data.pop("selection_param", None)
+        # A scalar picker cannot represent a multi-element selection.
+        if param and (len(ids) == 1 or (param["name"], param["type"]) == ("element_ids", "string")):
+            value = ",".join(map(str, ids)) if param["type"] == "string" else ids[0]
+            binding = ParamBinding(name=param["name"], value=value, source=Source.tool, evidence="tool:current_selection")
+            binding.display = f"{compact(value)} ({binding_label(binding, spec.language == 'zh')})"
+            spec.parameters.append(binding)
+        data["spec"] = spec.model_dump(mode="json")
+    lines = spec.card().splitlines()[:-1]  # The entry supplies the confirmation line.
+    data["card"] = "\n".join(lines + data.pop("card_notes"))
     data["card_id"] = spec.spec_hash()
 
 
+def selection_parameter(name, parameters, params):
+    # Empty box reference IDs use the supplied corners.
+    if name not in ("select_in_box", "set_section_box"):
+        return next((p for p in parameters if p["name"] in ("element_id", "element_ids")
+                     and p.get("default") == "" and params.get(p["name"]) in (None, "")), None)
+
+
 def targets_current_selection(name, parameters, params):
-    return name == "delete_selected" or any(
-        p["name"] in ("element_id", "element_ids") and p.get("default") == ""
-        and params.get(p["name"]) in (None, "") for p in parameters)
+    return name == "delete_selected" or selection_parameter(name, parameters, params) is not None
 
 
 def same_json(left, right):
@@ -158,9 +177,12 @@ async def run_pack(tool, params, task, session, *, reads=None, direct=False):
     pack = load_pack(tool)
     if not isinstance(params, dict) or not isinstance(task, str) or not task.strip():
         raise ValueError("run requires a params object and nonempty task text")
-    _check_params(pack, params)
     name = pack.name
-    selection_target = targets_current_selection(name, pack.parameters, params)
+    selection_param = selection_parameter(name, pack.parameters, params)
+    if selection_param and params.get(selection_param["name"]) == "":
+        params = {k: v for k, v in params.items() if k != selection_param["name"]}
+    _check_params(pack, params)
+    selection_target = name == "delete_selected" or selection_param is not None
     if direct and selection_target:
         raise ApiError(422, "selection_target", "This call targets the current selection. Supply explicit element IDs.")
     if reads is None:
@@ -178,6 +200,8 @@ async def run_pack(tool, params, task, session, *, reads=None, direct=False):
     bindings, defaults, inputs = [], [], {}
     for p in pack.parameters:
         key = p["name"]
+        if p == selection_param:
+            continue  # Bound from the live read when the proposal is released.
         if key not in params:
             if "default" not in p:
                 continue
@@ -236,15 +260,16 @@ async def run_pack(tool, params, task, session, *, reads=None, direct=False):
             reads.record_reader(name, result)
         return ToolOutcome(result, read_tool=name)
 
-    lines = spec.card().splitlines()[:-1]  # The entry supplies the last (confirmation) line.
+    lines = []
     if defaults:
         lines.append(("工具默认值: " if session.chinese else "Pack defaults: ") + ", ".join(defaults))
     if session.entry.card_hint and not direct:
         lines.append(session.entry.card_hint)
-    event = {"spec": spec.model_dump(mode="json"), "card": "\n".join(lines), "errors": [e.model_dump() for e in errors],
+    event = {"spec": spec.model_dump(mode="json"), "card_notes": lines, "errors": [e.model_dump() for e in errors],
              "reconcile": report.model_dump(mode="json")}
     if direct:
         event["inputs"] = inputs
     if selection_target:
         event["selection_target"] = True
+        event["selection_param"] = selection_param
     return ToolOutcome({"accepted": report.ready}, spec_event=event)

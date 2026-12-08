@@ -109,15 +109,18 @@ return new {{ document_id = document.GetHashCode().ToString(), count = ids.Count
     ids = ids.Count <= {MAX_SELECTION} ? ids.Select(id => id.ToString()).ToArray() : null }};
 """)
         data = reply.result if reply.success else None
-        if isinstance(data, dict) and isinstance(data.get("ids"), list):
-            doc, count = data.get("document_id"), data.get("count")
-            ids = {element_id_or_none(n) for n in data["ids"]}
-            if (isinstance(doc, str) and doc and type(count) is int and 0 < count <= MAX_SELECTION
-                    and count == len(ids) == len(data["ids"]) and None not in ids):
-                return {"document_id": doc, "element_ids": sorted(ids)}
     except Exception as exc:
-        raise ApiError(409, "selection_changed", "Could not verify the current Revit selection.") from exc
-    raise ApiError(409, "selection_changed", "Select elements in Revit and request a new card.")
+        raise ApiError(503, "revit_unreachable", "Could not read the current Revit selection.") from exc
+    if isinstance(data, dict):
+        doc, count, raw = data.get("document_id"), data.get("count"), data.get("ids")
+        if isinstance(doc, str) and doc and type(count) is int:
+            if (count == 0 and raw == []) or count > MAX_SELECTION:
+                raise ApiError(409, "selection_changed", f"Select 1 to {MAX_SELECTION} elements and request a new card.")
+            if isinstance(raw, list) and 0 < count == len(raw) <= MAX_SELECTION:
+                ids = {element_id_or_none(n) for n in raw}
+                if len(ids) == count and None not in ids:
+                    return {"document_id": doc, "element_ids": sorted(ids)}
+    raise ApiError(503, "revit_unreachable", "Could not read the current Revit selection.")
 
 
 class Reads:

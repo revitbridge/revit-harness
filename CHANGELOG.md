@@ -6,11 +6,18 @@ This project follows the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/
 
 ### Fixed
 
-- A selection-target card records the document and complete element ID set. Approval
-  rechecks both before issuing a token. An empty, changed or unreadable selection
-  clears the card and returns `selection_changed`.
+- Selection-target cards bind the recorded IDs to execution when the pack can
+  accept the entire set. The card labels these IDs "from the current selection".
+  The gate's device card also shows the selected count. Selection receipts lack
+  the document and resulting IDs needed to identify an assistant-set selection.
+- Approval rechecks the document and membership before issuing a token. A change
+  clears the card with `selection_changed`. A failed or incomplete selection read
+  returns `revit_unreachable` and keeps the same card available for retry.
 - Confirmation retires unused gate tokens on failure or cancellation. A failed
   preflight keeps the card available for retry. A dispatched write consumes it.
+  A single cancellation during token issue retires the token before any write.
+- Unexpected service failures log the traceback with request and exception
+  payloads omitted and return `turn_error` to the caller.
 - Active turns survive session expiry and eviction. The store evicts idle sessions
   without cards or forms first and returns `sessions_full` when every slot is active.
 - Completed refusals and failures carry a machine-readable `code`.
@@ -32,6 +39,7 @@ This project follows the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/
 
 - Cards expose a stable `card_id`. Approval and decline can specify the displayed
   card's ID and receive `card_changed` if another card is pending.
+  MCP accepts the optional ID on both `harness_approve` and `harness_confirm`.
 - In-process hosts can import `revit_harness.embed`, check `Service.has_thread`
   and disable image attachments and view capture with `TurnOptions(images=False)`.
   The service declares its AnyIO dependency.
@@ -40,7 +48,7 @@ This project follows the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/
   labels selection and sketch values on cards and can inspect the active view
   once with `look`. An optional vision looker shares the planner's call budget.
   Visual events and request traces omit image bytes.
-- Approving with no ready card is reported as `not_ready`. Model-card approval
+- Approving with no ready card now returns `not_ready` (previously `invalid_spec`). Model-card approval
   requires a person label before execution.
 - Transport-free thread and approval service shared by the terminal, MCP and
   bench. `revit-harness app-server` exposes protocol v1 over UTF-8 JSON-RPC

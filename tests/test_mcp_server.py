@@ -86,9 +86,10 @@ async def test_list_and_status(server, monkeypatch):
     async with connect(server()) as client:
         tools = {tool.name: tool for tool in (await client.list_tools()).tools}
         fields = {"call": ["tool", "params", "task"], "request": ["message", "session_id", "profile", "language"], "answer": ["answers", "session_id"],
-                  "confirm": ["session_id"], "decline": ["session_id"], "status": ["session_id"]}
+                  "confirm": ["session_id", "card_id"], "approve": ["session_id", "card_id"],
+                  "decline": ["session_id"], "status": ["session_id"]}
         assert set(tools) == {"harness_" + name for name in fields}
-        rule = ("Only the designer approves a write. Call harness_call or harness_confirm only for a change the "
+        rule = ("Only the designer approves a write. Call harness_call, harness_confirm or harness_approve only for a change the "
                 "designer asked for. Use harness_call only with values the designer stated exactly; if you "
                 "interpreted, converted or chose any value, use harness_request so a person confirms the card.")
         for name, keys in fields.items():
@@ -97,7 +98,7 @@ async def test_list_and_status(server, monkeypatch):
             properties = tool.input_schema["properties"]
             assert set(properties) == set(keys) and all(p["description"] for p in properties.values())
             assert tool.annotations.read_only_hint is (name == "status")
-            assert tool.annotations.destructive_hint is (name in ("confirm", "call"))
+            assert tool.annotations.destructive_hint is (name in ("approve", "confirm", "call"))
         status = await call(client, "status")
         assert "auto" not in status
         assert status["confirm_mode"] == "ask" and status["revit_reachable"] is True
@@ -163,6 +164,24 @@ async def test_selection_changed_during_person_prompt(server, model, selection):
         result = await call(client, "confirm", session_id=card["session_id"])
         assert result["code"] == "selection_changed" and not Ledger().recent()
         assert len(prompts) == 1 and "Selected elements: 2" in prompts[0]
+
+
+@pytest.mark.parametrize("tool", ["approve", "confirm"])
+async def test_approval_checks_displayed_card_id(server, model, revit, tool):
+    prompts = []
+
+    async def accept(ctx, params):
+        prompts.append(params.message)
+        return types.ElicitResult(action="accept", content={"yes": True})
+
+    model.script("planner", tool_turn(("run", {"tool": "create_wall", "params": WALL, "task": "One wall"})))
+    async with connect(server(), accept) as client:
+        result = await call(client, "request", message="Build a wall.")
+        sid, card = result["session_id"], result["card"]
+        refused = await call(client, tool, session_id=sid, card_id="stale")
+        assert refused["confirm"]["reason"] == "card_changed" and not prompts and not writes(revit)
+        done = await call(client, tool, session_id=sid, card_id=card["card_id"])
+        assert done["execution"]["success"] and len(prompts) == len(writes(revit)) == 1
 
 
 @pytest.fixture

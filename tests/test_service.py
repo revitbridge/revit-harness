@@ -379,7 +379,7 @@ async def completed(stream):
     return frames[-1]["data"]
 
 
-@pytest.mark.parametrize("change", ["reordered", "ids", "document", "empty", "failed", "partial"])
+@pytest.mark.parametrize("change", ["reordered", "ids", "document", "empty"])
 def test_selection_bound_before_token(harness, runner, model, revit, selection, change):
     h = harness()
     service = Service(h, "person")
@@ -392,7 +392,6 @@ def test_selection_bound_before_token(harness, runner, model, revit, selection, 
     selection.update({
         "reordered": {"ids": ["43", "42"]}, "ids": {"ids": ["42", "44"]},
         "document": {"document_id": "doc-2"}, "empty": {"ids": [], "count": 0},
-        "failed": {"failed": True}, "partial": {"ids": ["42"]},
     }[change])
     result = runner.run(completed(service.approval_respond(sid, "approve", card["card_id"])))
     deletes = [r for r in revit.requests if "document.Delete(selected)" in r.get("params", {}).get("code", "")]
@@ -409,16 +408,115 @@ def test_selection_bound_before_token(harness, runner, model, revit, selection, 
     assert repeat.value.payload["error"] == "not_ready"
 
 
-@pytest.mark.parametrize("state", [
-    {"ids": [], "count": 0}, {"failed": True}, {"ids": list(range(1, 5002)), "count": 5001},
+@pytest.mark.parametrize("state,code", [
+    ({"ids": [], "count": 0}, "selection_changed"), ({"failed": True}, "revit_unreachable"),
+    ({"ids": None, "count": 5001}, "selection_changed"),
 ], ids=["empty", "failed", "oversized"])
-def test_selection_must_be_read_at_proposal(harness, runner, model, selection, state):
+def test_selection_must_be_read_at_proposal(harness, runner, model, selection, state, code):
     service = Service(harness(), "person")
     sid = runner.run(service.thread_start())["thread_id"]
     model.script("planner", tool_turn(run({"x": 50, "y": 0, "z": 0}, "move_elements")))
     selection.update(state)
     result = runner.run(completed(service.turn_start(sid, "Move the current selection.")))
-    assert result["code"] == "selection_changed" and not service.has_pending_card(sid)
+    assert result["code"] == code and not service.has_pending_card(sid)
+
+
+@pytest.mark.parametrize("failure", ["exception", "failed_reply", "partial_reply"])
+def test_selection_read_failure_keeps_card(harness, runner, model, selection, monkeypatch, failure):
+    service = Service(harness(), "person")
+    device = service.harness.ports.revit
+    sid = runner.run(service.thread_start())["thread_id"]
+    model.script("planner", tool_turn(run({}, "delete_selected")))
+    card = runner.run(completed(service.turn_start(sid, "Delete the selection.")))["card"]
+
+    async def offline():
+        raise ConnectionError("connection lost")
+
+    with monkeypatch.context() as patch:
+        if failure == "exception":
+            patch.setattr(device, "client", offline)
+        elif failure == "failed_reply":
+            patch.setitem(selection, "failed", True)
+        else:
+            patch.setitem(selection, "ids", ["42"])
+        result = runner.run(completed(service.approval_respond(sid, "approve", card["card_id"])))
+    assert (result["status"], result["code"]) == (503, "revit_unreachable")
+    assert not device.gate._tokens and not Ledger().recent()
+    assert runner.run(service.thread_status(sid))["card"] == card
+    assert runner.run(completed(service.approval_respond(sid, "approve", card["card_id"])))["execution"]["success"]
+
+
+@pytest.mark.parametrize("empty", [{}, {"element_ids": ""}])
+def test_move_binds_selection_through_dispatch(harness, runner, model, revit, selection, empty):
+    h = harness()
+    s = h.session()
+    params = {"x": 50, "y": 0, "z": 0}
+    model.script("planner", tool_turn(run(params | empty, "move_elements")))
+    events = runner.run(h.collect(h.message, s, "Move the current selection 50 mm."))
+    card, = [e.data for e in events if e.name == "spec"]
+    binding, = [b for b in card["spec"]["parameters"] if b["name"] == "element_ids"]
+    assert binding["value"] == "42,43" and binding["source"] == "tool"
+    assert '"42,43" (from the current selection)' in card["card"] and 'element_ids=""' not in card["card"]
+    assert card["card_id"] == projection_hash(card["spec"])
+
+    events = runner.run(h.collect(h.confirm, s, expected=card["card_id"],
+                                  on_write_start=lambda: selection.update(ids=["90"], count=1)))
+    assert any(e.name == "execution" and e.data["success"] for e in events)
+    issued, = h.ports.revit.gate._tokens.values()
+    assert issued.spec_hash == card["card_id"]
+    assert issued.projection_hash == projection_hash({"kind": "run_tool", "tool": "move_elements",
+                                                      "params": params | {"element_ids": "42,43"}})
+    assert "Selected elements: 2" in issued.card.splitlines()
+    rendered = h.ports.revit.store.render_code("move_elements", params | {"element_ids": "42,43"})
+    assert rendered and any(r.get("params", {}).get("code") == rendered for r in revit.requests)
+
+
+def test_bound_move_rechecks_selection(harness, runner, model, selection):
+    h = harness()
+    s = h.session()
+    model.script("planner", tool_turn(run({"x": 50, "y": 0, "z": 0}, "move_elements")))
+    runner.run(h.collect(h.message, s, "Move the current selection 50 mm."))
+    selection.update(ids=["72"], count=1)
+    with pytest.raises(ApiError) as exc:
+        runner.run(h.collect(h.confirm, s))
+    assert exc.value.payload["error"] == "selection_changed" and not h.pending(s)
+    assert not h.ports.revit.gate._tokens
+
+
+@pytest.mark.parametrize("ids", [["42"], ["42", "43"]])
+def test_geometry_scalar_binds_only_a_single_id(harness, runner, model, selection, ids):
+    service = Service(harness(), "person")
+    sid = runner.run(service.thread_start())["thread_id"]
+    selection.update(ids=ids, count=len(ids))
+    model.script("planner", tool_turn(run({"element_id": ""}, "get_element_geometry")))
+    card = runner.run(completed(service.turn_start(sid, "Read selected geometry.")))["card"]
+    assert card["selection_count"] == len(ids)
+    assert [p["value"] for p in card["spec"]["parameters"] if p["name"] == "element_id"] == (
+        [42] if len(ids) == 1 else [])
+
+
+def test_integer_picker_cannot_bind_multiple_ids(harness, runner, model, selection):
+    h = harness()
+    pack = h.ports.revit.store.solidify(
+        "element_picker", 'return "{element_ids}" == "" ? new UIDocument(document).Selection.GetElementIds().Count : 1;',
+        description="Count the target elements.",
+        parameters=[{"name": "element_ids", "type": "integer", "source": "default",
+                     "choices_from": "elements", "required": False, "default": "",
+                     "description": "Omit to use the current selection."}])
+    model.script("planner", tool_turn(run({}, pack.name)))
+    events = runner.run(h.collect(h.message, h.session(), "Use the current selection."))
+    card, = [e.data for e in events if e.name == "spec"]
+    assert card["selection_count"] == 2 and not card["spec"]["parameters"]
+
+
+@pytest.mark.parametrize("tool", ["select_in_box", "set_section_box"])
+def test_box_corners_do_not_bind_selection(harness, runner, model, tool):
+    service = Service(harness(), "person")
+    sid = runner.run(service.thread_start())["thread_id"]
+    model.script("planner", tool_turn(run({"corner1_mm": "0,0,0", "corner2_mm": "900,900,900"}, tool)))
+    card = runner.run(completed(service.turn_start(sid, "Use the box corners.")))["card"]
+    assert "selection" not in card["spec"]
+    assert all(p["name"] != "element_ids" for p in card["spec"]["parameters"])
 
 
 def test_connect_failure_retires_token_and_allows_retry(harness, runner, revit, monkeypatch):
@@ -597,3 +695,19 @@ def test_completed_failure_codes(harness, runner, model, monkeypatch, path, code
     result = runner.run(completed(service.turn_start(sid, BRIEF)))
     assert result["code"] == code and (path == "port" or code in TURN_ERROR_CODES)
     assert "private failure detail" not in str(result)
+
+
+def test_turn_error_logs_traceback_without_payload(harness, runner, monkeypatch, caplog):
+    service = Service(harness())
+    sid = runner.run(service.thread_start())["thread_id"]
+    request, key, image = "private designer request", "fake-test-key", "ZmFrZS1pbWFnZQ=="
+
+    async def broken(*args, **kwargs):
+        raise RuntimeError(" ".join((request, key, image)))
+
+    monkeypatch.setattr(service.harness.ports.revit, "snapshot_now", broken)
+    result = runner.run(completed(service.turn_start(sid, request)))
+    assert result["code"] == "turn_error"
+    record, = [r for r in caplog.records if r.name == "revit_harness.service"]
+    assert record.levelname == "ERROR" and record.exc_info and "in broken" in caplog.text
+    assert all(private not in caplog.text for private in (request, key, image))
