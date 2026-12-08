@@ -6,19 +6,21 @@ tool calls, proposed operations and execution reports. It supports
 OpenAI-compatible Chat Completions and Responses endpoints. The `check` and
 `profiles` commands inspect configuration offline.
 
-## Install and inspect
+## Install
 
-From a checkout with Python 3.11 or later and uv installed, run:
+With Python 3.11 or later, try the CLI from PyPI with uv:
 
 ```sh
-uv sync
-uv run revit-harness --version
-uv run revit-harness check --models models.example.yml --harness harness.example.yml
-uv run revit-harness profiles --harness harness.example.yml
+uvx revit-harness --version
 ```
 
-Add `--json` to `check` or `profiles` for machine-readable output. Configuration
-errors exit with status 2. A valid mapping with an unset key reports `missing`.
+To install it in your Python environment, run `pip install revit-harness`.
+For the stdio MCP server, install the extra with `pip install "revit-harness[mcp]"`.
+Live model operations require Revit on Windows with the Revit Bridge add-in running
+(see the `revit-bridge` project on PyPI for the add-in installer).
+You can run `revit-harness check` and `revit-harness profiles` offline.
+Add `--json` for machine-readable output. Configuration errors exit with
+status 2. A valid mapping with an unset key reports `missing`.
 
 ## Architecture
 
@@ -78,8 +80,9 @@ The selection read covers up to 5,000 elements. After a successful confirmed
 `select_elements`, `select_in_box`, `select_by_filter` or `clear_selection` from
 the bundled packs, the harness reads the selection once. A matching selection
 in the same thread adds `spec.selection.set_by` to the hashed card, for example
-`{"tool": "select_by_filter", "count": 2}`. The card identifies the assistant
-and tool that set it. The next such write replaces the record. A failed
+`{"tool": "select_by_filter", "count": 2}`. This label is advisory because
+adding to a selection or restoring an earlier set can produce the same match.
+The next such write replaces the record. A failed
 post-write read or a later selection read showing a different document or set
 clears it. Cards without a match omit `set_by`.
 Completed refusals and failures include `outcome.code`.
@@ -134,8 +137,8 @@ Multi-role planning loops, mentions, sketch editing, saved workflows and multi-s
 
 ## Command line
 
-Open the Revit add-in and a model. From an activated environment, run
-`revit-harness` directly. From a checkout, prefix it with `uv run`.
+Open the Revit add-in and a model, then run `revit-harness` in the environment
+where you installed it.
 For a shared xAI endpoint, set `XAI_MODEL` to the model ID from your xAI
 console and supply `XAI_API_KEY` through your environment. In a directory
 without a `models.yml`, these commands use the three `LLM_*` variables.
@@ -339,7 +342,7 @@ Select client instructions with `--entry neutral|terminal|mcp` (default `neutral
 
 ```sh
 revit-harness bench run --label baseline --profile lean --repeat 2
-revit-harness bench run --label tuned --harness harness.example.yml --profile brief --repeat 2
+revit-harness bench run --label tuned --harness harness.yml --profile brief --repeat 2
 revit-harness bench compare baseline tuned
 ```
 
@@ -415,8 +418,16 @@ precedence. Exit 0 means all comparisons passed.
 
 ## Configuration
 
-Copy `models.example.yml` to `models.yml` and set `roles.planner` to an entry
-under `models`. Set `roles.looker` to a vision entry for image description with a text-only planner. Older role mappings are accepted with one unused-roles notice.
+To configure the planner with a file, create `models.yml` in your working directory
+and supply your endpoint and model ID:
+
+```yaml
+models:
+  main: {base_url: https://api.example.com/v1, model: your-model, api_key_env: LLM_API_KEY}
+roles: {planner: main}
+```
+
+Set `roles.looker` to a vision entry for image description with a text-only planner. Older role mappings are accepted with one unused-roles notice.
 With no file, set `LLM_BASE_URL`, `LLM_MODEL` and `LLM_API_KEY`.
 Both `base_url` and `LLM_BASE_URL` require HTTPS unless the host is loopback
 or you explicitly allow HTTP with `LLM_ALLOW_HTTP=1` or `check --allow-http`.
@@ -426,7 +437,13 @@ holds the **name** of its variable. Resolution reads its value on each call.
 The HTTP client's `stream_completion(..., title="my-app")` overrides the
 default `X-Title` of `revit-harness` for either API.
 
-Copy `harness.example.yml` to `harness.yml` to add named lean profiles.
+To add the `brief` profile used in the bench example, create `harness.yml`:
+
+```yaml
+profiles:
+  brief: {base: lean, budget: {model_calls: 2}}
+```
+
 Each profile uses `base: lean`. Its optional `model` selects an entry in
 `models.yml`. Set `budget.model_calls` (1-4) or `budget.seconds` (10-1800)
 to limit planner requests in a turn. Set top-level `default` to select a
@@ -434,7 +451,7 @@ profile at startup. A profile can also customize the built-in `lean` budget.
 
 ## Use from an MCP client
 
-Install with `uv sync --extra mcp` and register the stdio command
+Install the `mcp` extra and register the stdio command
 `revit-harness mcp --confirm ask` in your client. Use the full path to the
 installed executable if it is outside the client's PATH. The client owns the
 server process and its pipes. The planner uses the owner's configured model.
@@ -575,3 +592,14 @@ receive an `ApiError` for a busy session (409), invalid input (422), or an
 unreachable Revit add-in on confirm (503), while a missing or failing model
 produces an `error` event in the stream. When stopping a stream early, use
 `contextlib.aclosing` to release the session immediately.
+
+## Development
+
+From the source distribution, use uv to install the development dependencies, run the tests
+and check the example configuration:
+
+```sh
+uv sync --all-extras
+uv run python -m pytest -q
+uv run revit-harness check --models models.example.yml --harness harness.example.yml
+```

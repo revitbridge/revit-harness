@@ -1,10 +1,13 @@
 """Selection attribution through confirmation, readback and subsequent cards."""
+import hashlib
 from copy import deepcopy
+from dataclasses import astuple
 from pathlib import Path
 
 import pytest
 from revit_bridge.spec.models import projection_hash
 
+from revit_harness import lean_context
 from revit_harness.errors import ApiError
 from tests.fake_model import tool_turn
 from tests.test_engine import data, harness
@@ -13,7 +16,7 @@ from tests.test_lean import run
 
 BOX = {"corner1_mm": "0,0,0", "corner2_mm": "900,900,900"}
 FILTER = {"category": "OST_Walls"}
-LABEL = "Selection set by the assistant in this conversation"
+LABEL = "Matches the selection the assistant set with"
 
 
 @pytest.fixture
@@ -58,8 +61,9 @@ def test_builtin_writer_samples_once_after_confirmation(harness, runner, revit, 
     read, = read_positions(revit)
     write, = [i for i, r in enumerate(revit.requests) if ".SetElementIds(" in r.get("params", {}).get("code", "")]
     assert write < read
-    assert session.assistant_selection == (tool, {"document_id": "doc-1",
-                                                 "element_ids": [] if tool == "clear_selection" else [42, 43]})
+    cleared = tool == "clear_selection"
+    payload = b'["doc-1",[]]' if cleared else b'["doc-1",[42,43]]'
+    assert astuple(session.assistant_selection) == (tool, 0 if cleared else 2, hashlib.sha256(payload).digest())
 
 
 def test_latest_writer_in_hashed_event_and_gate_card(harness, runner, propose, selection):
@@ -70,7 +74,7 @@ def test_latest_writer_in_hashed_event_and_gate_card(harness, runner, propose, s
         assert data(runner.run(h.collect(h.confirm, session)), "execution")[0]["success"]
     selection["ids"].reverse()
     card = propose(h, session)
-    label = f"{LABEL} (select_in_box)"
+    label = f"{LABEL} select_in_box in this conversation"
     assert card["spec"]["selection"]["set_by"] == {"tool": "select_in_box", "count": 2}
     assert label in card["card"].splitlines()
     plain = propose(h, h.session())
@@ -124,6 +128,44 @@ def test_failed_readback_forgets_previous_writer(harness, runner, propose, selec
     assert "set_by" not in propose(h, session)["spec"]["selection"]
 
 
+def test_readback_deadline_preserves_write_and_forgets_previous_writer(harness, runner, propose, selection, monkeypatch):
+    h = harness()
+    session = h.session()
+    propose(h, session, "select_by_filter", FILTER)
+    runner.run(h.collect(h.confirm, session))
+    assert "set_by" in propose(h, session)["spec"]["selection"]
+    propose(h, session, "select_in_box", BOX)
+    assert lean_context.SELECTION_READBACK_SECONDS == 5
+    monkeypatch.setattr(lean_context, "SELECTION_READBACK_SECONDS", 0)
+    events = runner.run(h.collect(h.confirm, session))
+    assert data(events, "execution")[0]["success"] and not data(events, "error")
+    assert session.assistant_selection is None
+    assert "set_by" not in propose(h, session)["spec"]["selection"]
+
+
+def test_override_installed_during_writer_origin_check(harness, runner, propose, selection, revit, monkeypatch):
+    h = harness()
+    session = h.session()
+    propose(h, session, "select_in_box", BOX)
+    port = h.ports.revit
+    origin = port.pack_origin
+
+    def install_override(name):
+        kind, source = origin(name)
+        assert (name, kind) == ("select_in_box", "builtin")
+        port.store.user_dir.mkdir(parents=True, exist_ok=True)
+        (port.store.user_dir / source.name).write_bytes(source.read_bytes())
+        return kind, source
+
+    with monkeypatch.context() as patch:
+        patch.setattr(port, "pack_origin", install_override)
+        receipt, = data(runner.run(h.collect(h.confirm, session)), "execution")
+    # BuiltinStore refuses a newly shadowed pack before dispatch.
+    assert not receipt["success"] and "not found" in receipt["error"]
+    assert not any(".SetElementIds(" in r.get("params", {}).get("code", "") for r in revit.requests)
+    assert "set_by" not in propose(h, session)["spec"]["selection"]
+
+
 @pytest.mark.parametrize("kind", ["shadow", "unrelated", "failed"])
 def test_only_successful_builtin_writers_are_sampled(harness, runner, propose, revit, selection, kind):
     h = harness()
@@ -154,6 +196,7 @@ def test_only_successful_builtin_writers_are_sampled(harness, runner, propose, r
 def test_selection_protocol_documentation():
     root = Path(__file__).resolve().parents[1]
     readme = (root / "README.md").read_text(encoding="utf-8")
-    unreleased = (root / "CHANGELOG.md").read_text(encoding="utf-8").split("## [Unreleased]\n")[1].split("\n## ")[0]
+    release = (root / "CHANGELOG.md").read_text(encoding="utf-8").split("## [0.1.0] - 2026-12-08\n")[1].split("\n## ")[0]
+    assert "advisory" in readme
     for field in ("selection.set_by", "awaiting_designer(thread_id)", "any_awaiting_designer()"):
-        assert field in readme and field in unreleased
+        assert field in readme and field in release

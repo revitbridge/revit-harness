@@ -86,14 +86,6 @@ def test_structured_box_call_with_explicit_corners(cli, tool):
     assert row["tool"] == tool and corners.items() <= row["params"].items()
 
 
-def test_changelog_records_box_call_fix():
-    changelog = (Path(__file__).resolve().parents[1] / "CHANGELOG.md").read_text(encoding="utf-8")
-    fixes = "\n".join(section.split("\n##", 1)[0] for section in changelog.split("### Fixed\n")[1:])
-    assert any(all(term in entry for term in ("`call`", "`select_in_box`", "`set_section_box`", "corners"))
-               for entry in fixes.split("\n- "))
-    assert "Selection receipts lack" not in fixes
-
-
 def test_ambiguous_choice_lists_twenty_and_exact_wins(cli, revit):
     original = revit.handler
     names = ["L1", "l1", *(f"Other{i}" for i in range(25))]

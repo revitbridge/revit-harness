@@ -16,6 +16,13 @@ MAX_HISTORY = 60
 MAX_SESSIONS = 300
 
 
+@dataclass(frozen=True, slots=True)
+class RememberedSelection:
+    tool: str
+    count: int
+    digest: bytes
+
+
 @dataclass
 class Session:
     session_id: str
@@ -25,7 +32,7 @@ class Session:
     spec: dict | None = None
     ready_card: tuple[str, dict] | None = None  # Released, confirmable card and its device.
     model_card: bool = False
-    assistant_selection: tuple[str, dict] | None = None  # Last writer and its observed document/IDs.
+    assistant_selection: RememberedSelection | None = None
     lean_last_execution: str | None = None
     turns: int = 0
     pending_form: dict | None = None

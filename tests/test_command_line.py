@@ -63,7 +63,8 @@ def test_assistant_selection_in_console_card(cli, model, selection):
     result = cli("chat", stdin="Select walls\n/yes\nZoom to selection\n/card\n/quit\n", tty=True)
     assert result.code == 0
     # Both the released card and the designer's /card redisplay identify the writer.
-    assert result.out.splitlines().count("Selection set by the assistant in this conversation (select_by_filter)") == 2
+    label = "Matches the selection the assistant set with select_by_filter in this conversation"
+    assert result.out.splitlines().count(label) == 2
 
 
 def test_unreachable_and_unknown_profile(cli):

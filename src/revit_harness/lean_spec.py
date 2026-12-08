@@ -46,8 +46,9 @@ class SelectionSpec(TaskSpec):
         zh = self.language == "zh"
         label = f"已选构件数量: {count}" if zh else f"Selected elements: {count}"
         if isinstance(self.selection, AssistantSelection):
-            origin = "本次对话中由助手设置的选择" if zh else "Selection set by the assistant in this conversation"
-            label += f"\n{origin} ({self.selection.set_by.tool})"
+            tool = self.selection.set_by.tool
+            label += (f"\n与助手在本次对话中使用 {tool} 设置的选择一致" if zh else
+                      f"\nMatches the selection the assistant set with {tool} in this conversation")
         return label
 
     def card(self):
@@ -64,8 +65,8 @@ async def bind_card(data, session):
     given = data["spec"]
     if data.get("selection_target"):
         selection = await current_selection(session)
-        if session.assistant_selection:
-            selection["set_by"] = {"tool": session.assistant_selection[0], "count": len(selection["element_ids"])}
+        if remembered := session.assistant_selection:
+            selection["set_by"] = {"tool": remembered.tool, "count": remembered.count}
         given["selection"] = selection
     spec = stored_spec(given)
     if isinstance(spec, SelectionSpec):

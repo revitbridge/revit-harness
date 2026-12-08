@@ -791,6 +791,16 @@ def test_awaiting_designer_is_a_live_service_scoped_peek(harness, runner):
     assert not service.awaiting_designer(sid) and not service.any_awaiting_designer()
 
 
+def test_awaiting_designer_ignores_card_for_another_device(harness, runner, monkeypatch):
+    h = harness()
+    service = Service(h)
+    card = runner.run(completed(service.call("create_wall", PARAMS, dry_run=True)))
+    sid = card["session_id"]
+    assert service.awaiting_designer(sid)
+    monkeypatch.setattr(h.ports.revit, "scope", "other-device")
+    assert not service.awaiting_designer(sid) and not service.any_awaiting_designer()
+
+
 @pytest.mark.parametrize("path,code", [
     ("policy", "lean_needs_person"), ("multiple", "lean_unsupported"), ("unexpected", "turn_error"),
     ("port", "host_device_offline"),

@@ -457,7 +457,8 @@ def report(receipt, session):
     checks = validation.get("checks")
     checks = checks if isinstance(checks, list) else []
     validator = validation.get("validator", "validation")
-    if not no_check and not any(isinstance(item, dict) and item.get("name") == validator for item in checks):
+    if not no_check and not any(isinstance(item, dict) and item.get("name") == validator
+                                and status(item.get("passed")) == status(verified) for item in checks):
         lines.append(f"{one_line(validator, 160)}: {status(verified)}")
     for check in checks:
         item = check if isinstance(check, dict) else {}
