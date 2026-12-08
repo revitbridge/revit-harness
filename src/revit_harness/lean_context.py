@@ -15,7 +15,7 @@ from revit_bridge.snapshot.selection import MAX_SELECTION
 
 from revit_harness.cards import one_line
 from revit_harness.errors import ApiError
-from revit_harness.ports import current
+from revit_harness.ports import VIEW_SWITCH_HINT, current
 from revit_harness.session import RememberedSelection
 
 
@@ -61,13 +61,19 @@ def estimated_tokens(text):
     return (len(text.encode("utf-8")) + 2) // 3
 
 
-def index(packs, entry, request, *, can_look=False):
+def index(packs, entry, request, *, can_look=False, can_open_view=False):
     packs = [p for p in packs if p["origin"] == "builtin"]
     lines = {p["name"]: pack_line(p) for p in sorted(packs, key=lambda p: p["name"])}
     header = "\n".join(filter(None, (
         "You are the planner for a Revit designer. Reply in their language.",
         "Use run(tool, params, task) with plain JSON values in the listed units. Omit defaults.",
         "Readers return data immediately. A write proposes one card and ends the turn.",
+        "When asked to switch views, use open_view(name) to propose activating the existing view. "
+        "The add-in matches names case-insensitively and refuses a name shared by multiple views. "
+        "For example, a floor plan and a ceiling plan may both be named Level 1. "
+        "Tell the designer which views share the name and ask them to switch in Revit or rename one. "
+        "Do not retry the same name." if can_open_view else VIEW_SWITCH_HINT,
+        "A tool pack runs inside a transaction. It cannot change the active view or open or close documents.",
         "Use IDs from the harness element read for element-ID parameters when the designer refers to their selection.",
         "Use exact Revit choices. Query facts together. Ask for missing intent. A person must confirm every write.",
         "In forms, copy option values and labels from Revit reads. Use the parameter name as the question id.",

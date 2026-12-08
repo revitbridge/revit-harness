@@ -39,6 +39,10 @@ class LocalRevit:
         return await view_commands.capture_view_image(await self.client(), ledger=self.ledger,
                                                       host=self.host, scope=self.scope)
 
+    async def open_view(self, name: str) -> dict:
+        return await view_commands.open_view(await self.client(), name, ledger=self.ledger,
+                                             host=self.host, scope=self.scope)
+
     async def disconnect(self):
         if self._client is not None:
             await self._client.disconnect()

@@ -1,7 +1,7 @@
 """Render approval fields without letting their contents create card lines."""
 import json
 import re
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 from revit_bridge.spec.models import Source, TaskSpec
@@ -10,6 +10,7 @@ from revit_harness.errors import ApiError
 
 
 TASK_LIMIT = 300
+VIEW_NAME_PREVIEW = 200
 
 
 def one_line(value, limit):
@@ -17,7 +18,7 @@ def one_line(value, limit):
     return text if len(text) <= limit else text[:limit - 3] + "..."
 
 
-def escaped_prefix(text, max_length=None, *, escape=None, json_spaces=False):
+def escaped_prefix(text, max_length=None, *, escape=None, json_spaces=False, edge_spaces=False):
     """Render a field without splitting an escape at the preview limit.
 
     With a delimiter, quote backslashes and the delimiter in raw text.
@@ -26,7 +27,7 @@ def escaped_prefix(text, max_length=None, *, escape=None, json_spaces=False):
     parts = []
     for match in re.finditer(r" {2,}|.", text, re.DOTALL):
         ch = match[0]
-        if len(ch) > 1:
+        if len(ch) > 1 or (edge_spaces and ch == " " and (match.start() == 0 or match.end() == len(text))):
             if json_spaces and max_length is not None and len(ch) * 6 > max_length:
                 parts.append(r"\u0020" * (max_length // 6))
                 return "".join(parts), False
@@ -138,6 +139,36 @@ class CardSpec(TaskSpec):
         return checked_lines(fields)
 
 
+class OpenViewAction(BaseModel):
+    kind: Literal["open_view"]
+    name: str
+
+    @field_validator("name")
+    @classmethod
+    def require_name(cls, value):
+        if not value.strip():
+            raise ValueError("open_view requires a nonempty view name")
+        return value
+
+
+class OpenViewSpec(CardSpec):
+    action: OpenViewAction
+
+    def execution_projection(self):
+        # A native command and a pack of the same name have distinct gate tokens.
+        return self.action.model_dump()
+
+    def card_fields(self):
+        name = self.action.name
+        shown, complete = escaped_prefix(name, VIEW_NAME_PREVIEW, escape="", edge_spaces=True)
+        if not complete:
+            shown += f" ... ({len(name)} characters)"
+        fields = ["Activate view: " + shown]
+        if self.card_hint:
+            fields.append(escape_controls(self.card_hint))
+        return fields
+
+
 class Selection(BaseModel):
     document_id: str
     element_ids: list[int]
@@ -167,5 +198,8 @@ class SelectionSpec(CardSpec):
 
 
 def stored_spec(data):
+    action = data.get("action")
+    if isinstance(action, dict) and action.get("kind") == "open_view":
+        return OpenViewSpec.model_validate(data)
     model = SelectionSpec if "selection" in data else CardSpec
     return model.model_validate(data)

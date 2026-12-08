@@ -97,6 +97,9 @@ class RevitPort(Protocol):
 
     async def client(self) -> RevitClient: ...
     async def capture_active_view(self) -> dict: ...
+    async def open_view(self, name: str) -> dict:
+        """Return the bridge's view_id, view_name and view_type on success, or its error and any candidates."""
+        ...
     async def snapshot_now(self, client: RevitClient, categories: list[str] | None = None) -> ProjectSnapshot: ...
     def list_packs(self, *, catalog: bool = False) -> list[dict]: ...
     def pack_for(self, spec: TaskSpec) -> SolidifiedTool | None: ...
@@ -105,6 +108,17 @@ class RevitPort(Protocol):
     async def run_pack(self, *, store: ToolStore, client: RevitClient, name: str,
                        params: dict, token: str) -> ExecutionResult: ...
     def execution_payload(self, result: ExecutionResult) -> dict: ...
+
+
+VIEW_SWITCH_HINT = "This add-in cannot switch views; switch in Revit."
+
+
+def view_opener(revit: RevitPort):
+    method = getattr(revit, "open_view", None)
+    # A port subclass written for 0.1.1 can inherit the protocol's empty method.
+    if callable(method) and getattr(method, "__func__", None) is not RevitPort.open_view:
+        return method
+    return None
 
 
 class CallLog(Protocol):

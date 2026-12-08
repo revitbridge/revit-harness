@@ -7,6 +7,7 @@ from dataclasses import replace
 
 from revit_bridge.validators.base import extract_ids
 
+from revit_harness.cards import OpenViewSpec, card_json, escape_controls
 from revit_harness.context import image_message, image_metadata
 from revit_harness.errors import ApiError
 from revit_harness.events import Event
@@ -14,7 +15,7 @@ from revit_harness.lean_context import Reads, compact, index, one_line, pack_lin
 from revit_harness.lean_spec import ToolOutcome, bind_card, run_pack, targets_current_selection
 from revit_harness.llm import CallStats, LLMError, OutputLimitError, assistant_message, clean_surrogates, tool_message
 from revit_harness.models import LOOKER, PLANNER
-from revit_harness.ports import current
+from revit_harness.ports import VIEW_SWITCH_HINT, current, view_opener
 from revit_harness.profiles import LEAN_MAX_CALLS
 from revit_harness.questions import DesignerForm
 
@@ -153,7 +154,7 @@ def affirmation(text):
 
 
 def additional_write(call, readers):
-    if call.name == "ask":
+    if call.name in ("ask", "open_view"):
         return True
     if call.name != "run":
         return False
@@ -169,7 +170,7 @@ def _function(name, description, properties, *, required=None):
         "additionalProperties": False}}}
 
 
-def functions(shortened, *, can_look=False):
+def functions(shortened, *, can_look=False, can_open_view=False):
     string, obj = {"type": "string"}, {"type": "object"}
     questions = DesignerForm.model_json_schema()
     tools = [
@@ -179,6 +180,11 @@ def functions(shortened, *, can_look=False):
         {"type": "function", "function": {"name": "ask", "description": "Show a grounded choice form.",
                                          "parameters": questions}},
     ]
+    if can_open_view:
+        tools.append(_function("open_view", "Propose activating an existing view. Use its exact name from the Revit model "
+                               "or designer. List names with query(kind='elements', args={'category':'OST_Views'}). "
+                               "If the read cannot identify the view, ask the designer for the exact name. Never guess.",
+                               {"name": string}))
     if can_look:
         tools.append(_function("look", "Inspect the active view once.", {"view": {"type": "string", "enum": ["active"]}},
                                required=[]))
@@ -223,6 +229,16 @@ async def _dispatch(name, args, session, reads, lines, shortened):
         if not isinstance(tool, str) or tool not in lines:
             raise ValueError(f"unknown tool {tool}")
         return ToolOutcome(lines[tool])
+    if name == "open_view":
+        if view_opener(current().revit) is None:
+            return ToolOutcome({"error": "unsupported_addin", "message": VIEW_SWITCH_HINT})
+        if set(args) != {"name"}:
+            raise ValueError("open_view requires exactly one argument: name")
+        spec = OpenViewSpec(task="Activate view", action={"kind": "open_view", "name": args["name"]}, parameters=[],
+                            card_hint=session.entry.card_hint, language=session.language or "en",
+                            snapshot_fingerprint=reads.snapshot.fingerprint)
+        event = {"spec": spec.model_dump(mode="json"), "errors": [], "reconcile": {"ready": True}}
+        return ToolOutcome({"accepted": True}, spec_event=event)
     if name == "query":
         ident, data = await reads.query(args.get("kind"), args.get("args", {}))
         reads.values.update(_options(data.get("items", [])))
@@ -297,10 +313,11 @@ async def planner(run, target, text, attachments):
     if looker and not (looker.vision and looker.llm.configured):
         looker = None
     can_look = run.options.images and (target.vision or looker is not None)
-    prompt, lines, matches = index(packs, session.entry, session.request_text, can_look=can_look)
+    can_open_view = view_opener(revit) is not None
+    prompt, lines, matches = index(packs, session.entry, session.request_text, can_look=can_look, can_open_view=can_open_view)
     readers = {p["name"]: p["parameters"] for p in packs if p["read_only"] and p["origin"] == "builtin"}
     shortened = matches is not None
-    tools = functions(shortened, can_look=can_look)
+    tools = functions(shortened, can_look=can_look, can_open_view=can_open_view)
     block = {"project": context, "language": session.language, "unattended": run.options.unattended}
     installed = [pack_line(p) for p in packs if p["origin"] != "builtin"]
     if installed:
@@ -466,10 +483,20 @@ def report(receipt, session):
         if detail := item.get("detail"):
             line += " - " + one_line(detail, 240)
         lines.append(line)
+    native_view = spec.get("action", {}).get("kind") == "open_view"
     for key, label in (("error", "错误" if zh else "Error"), ("message", "说明" if zh else "Message"),
                        ("preconditions_failed", "前置条件失败" if zh else "Failed precondition"),
                        ("warnings", "警告" if zh else "Warning")):
         value = receipt.get(key)
         if value:
-            lines.extend(f"{label}: {one_line(v, 240)}" for v in (value if isinstance(value, list) else [value]))
+            for item in value if isinstance(value, list) else [value]:
+                shown = escape_controls(str(item)) if native_view else one_line(item, 240)
+                lines.append(f"{label}: {shown}")
+    if native_view:
+        if success is True and (view := receipt.get("view_name")):
+            lines.append(("活动视图: " if zh else "Active view: ") + escape_controls(str(view)))
+        if hint := receipt.get("hint"):
+            lines.append(escape_controls(str(hint)))
+        if candidates := receipt.get("candidates"):
+            lines.append(("候选视图: " if zh else "Candidate views: ") + card_json(candidates))
     return "\n".join(lines)[:READ_CHARS]
