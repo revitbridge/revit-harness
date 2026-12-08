@@ -22,11 +22,11 @@ from revit_harness.errors import ApiError, turn_in_progress
 from revit_harness.events import Event
 from revit_harness.lean_context import current_selection, remember_selection
 from revit_harness.llm import LLMError
-from revit_harness.ports import VIEW_SWITCH_HINT, Ports, TurnOptions, current, view_opener
+from revit_harness.ports import VIEW_ID_HINT, VIEW_SWITCH_HINT, Ports, TurnOptions, current, view_opener
 from revit_harness.profiles import HarnessProfile
 from revit_harness.questions import DesignerAnswers
 from revit_harness.session import MAX_MESSAGE_CHARS, Session, SessionStore
-from revit_harness.views import matching_views, view_candidates, view_error_text
+from revit_harness.views import active_document_id, matching_views, view_candidates, view_error_text
 
 MAX_EXECUTION_CHARS = 4_194_304
 SELECTION_WRITERS = {"select_elements", "select_in_box", "select_by_filter", "clear_selection"}
@@ -88,7 +88,15 @@ async def _open_confirmed_view(revit, session, approval, projection, scope, on_w
     if open_view is None:
         reply = {"error": "unsupported_addin"}
     else:
-        await revit.client()
+        client = await revit.client()
+        if view_id is not None:
+            doc = await active_document_id(client)
+            if doc is not None and doc != projection["document_id"]:
+                session.ready_card = session.spec = None
+                session.model_card = False
+                session.queried_views.clear()
+                session.views_document_id = None
+                raise ApiError(409, "card_changed", "The active document changed; query views again.")
         async with approval as token:
             # Unlike run_pack, the native command doesn't consume an approval token.
             try:
@@ -108,11 +116,16 @@ async def _open_confirmed_view(revit, session, approval, projection, scope, on_w
     if reply.get("error") is None and any(reply.get(key) is None for key in ("view_id", "view_name", "view_type")):
         reply = {**reply, "error": "bad_reply"}
     if view_id is not None and reply.get("error") is None:
-        if type(reply["view_id"]) is not int or not isinstance(reply["view_name"], str):
+        if (type(reply["view_id"]) is not int or not isinstance(reply["view_name"], str)
+                or not isinstance(reply["view_type"], str)):
             reply = {**reply, "error": "bad_reply"}
         elif reply["view_id"] != view_id:
             reply = {**reply, "error": "view_id_mismatch",
                      "message": f"Revit reported view id {reply['view_id']}. The approved view id was {view_id}."}
+        elif reply["view_type"] != projection["view_type"]:
+            reply = {**reply, "error": "view_changed",
+                     "message": f"Revit opened {reply['view_name']} ({reply['view_type']}, id {view_id}). "
+                                f"The approved view was a {projection['view_type']}. The active document may have changed."}
     if view_id is not None and reply.get("error") == "no_view_id":
         session.no_view_id_scope = scope
         matches = matching_views(session.queried_views.values(), projection["name"])
@@ -120,8 +133,7 @@ async def _open_confirmed_view(revit, session, approval, projection, scope, on_w
         if len(matches) > 1:
             reply = {**reply, "message": view_candidates("Matching views:", matches)}
             fallback = "Switch in Revit or rename one."
-        reply = {**reply, "hint": f"This add-in opens views by name only. {fallback} "
-                                  "Updating the add-in to 0.7.0 or later lets me open it."}
+        reply = {**reply, "hint": f"{VIEW_ID_HINT.capitalize()}. {fallback}"}
     elif reply.get("error") == "unsupported_addin":
         reply = {**reply, "hint": VIEW_SWITCH_HINT}
     elif isinstance(reply.get("error"), str) and (suggestions := view_error_text(reply["error"])):

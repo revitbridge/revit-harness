@@ -291,22 +291,39 @@ truncated source list, the tool accepts the name and notes that it could not
 be checked. The add-in checks the name when the designer approves the card.
 The add-in matches names case-insensitively and refuses a name shared by
 multiple views, such as a floor plan and a ceiling plan both named "Level 1".
-For a shared name, the planner uses `ask` with choices such as
-`L1 - Architectural (FloorPlan, L1)` and `L1 - Architectural (CeilingPlan, L1)`.
-Each choice carries its integer view ID. The level is omitted when absent.
-If the designer already specified the floor plan, the planner can propose
-that ID directly. On approval of `Activate view: L1 - Architectural (FloorPlan, id 321)`,
-the add-in receives only ID 321. A rename is reported under the new name.
-A different returned ID fails the activation receipt.
+For a shared name, the planner uses `ask` with an integer ID as the option value.
+The label format is `<name> (<type>, <level>, id <n>)`, omitting the level when
+absent. For example, `L1 - Architectural (FloorPlan, L1, id 321)` and
+`L1 - Architectural (CeilingPlan, id 322)` stay distinct even if a name or
+level contains parentheses. A question containing any remembered view ID
+requires distinct labels. Other questions retain their existing label rules.
+By-ID activation accepts integers from 1 through 9,007,199,254,740,991 so
+option values round-trip through browser clients. For a larger ID, use a unique
+view name or switch in Revit.
 
-`open_view(view_id=...)` accepts only IDs exposed by a `views` query in this
-thread, including on an earlier turn. A fresh query replaces the previous
-turn's choices. The card uses the name and type from Revit. An unavailable
-read refuses the ID. With a name-only port, the planner explains which views
-share the name and asks the designer to switch in Revit or rename one. It must
-not retry the same name. If an approved ID returns `no_view_id`, the receipt
-also explains that updating the add-in to 0.7.0 or later enables the switch.
-A level with that name remains a valid level choice.
+`open_view(view_id=...)` accepts IDs exposed by a `views` query in the same
+thread, device scope and open document. The fixed view read returns `DocumentId`
+using the selection read's `document.GetHashCode().ToString()`. A fresh query
+replaces the previous turn's choices. On proposal, a fresh read picks up a
+rename, refuses a deletion and asks for a new query if the document changed.
+A list without a document identity can still validate names.
+
+If the request identifies one view, the planner can propose its ID directly.
+The English and Chinese cards both show `Activate view: id 321, FloorPlan - L1 - Architectural`.
+The ID and type precede the escaped, length-bounded name. By-name cards use
+`Activate view: L1 - Architectural`. At by-ID approval, the harness reads the
+bridge's fixed document stamp through the client's existing code reader. A
+different document clears the card with `card_changed` before a token is issued.
+An unreadable stamp leaves the card available for retry. A host without a code
+reader relies on the activation receipt. The add-in receives only the ID.
+A different returned ID fails the receipt. A different type at the same ID
+fails with `view_changed` and reports both types. A rename at the same ID and
+type reports the new name.
+
+With a name-only port, the planner explains which views share the name and asks
+the designer to switch in Revit or rename one. It must not retry the same name.
+Legacy ports retain the 0.1.3 instruction: "When several views fit the request,
+use ask with their unique exact names as choices." They keep no view ID memory.
 Tool packs run inside a transaction and cannot switch views or open or close
 documents.
 
@@ -326,16 +343,30 @@ class RevitPort:
     async def list_views(self) -> dict:
         return await embed.list_views(await self.client(), ledger=self.ledger, host=self.host, scope=self.scope)
 
+    async def view_id_supported(self) -> bool:
+        return await embed.view_id_supported(await self.client())
+
     async def open_view(self, name=None, *, view_id=None) -> dict:
         return await view_commands.open_view(await self.client(), name, view_id=view_id,
                                              ledger=self.ledger, host=self.host, scope=self.scope)
 ```
 
-Supply exactly one of `name` and `view_id`. Hosts implementing the 0.1.3
+The planner checks the optional `view_id_supported()` once per eligible turn.
+The helper uses the bridge's per-connection discovery cache and
+`can_activate_view_by_id`. An unreadable capability enables name-only behavior
+for that turn and is checked again next turn. An add-in without the feature
+gets name-only choices from the first turn. Updating the add-in to 0.7.0 or
+later enables opening a view that shares its name. A host accepting `view_id`
+without a capability method is assumed capable. If activation then returns
+`no_view_id`, the receipt explains the add-in update and subsequent turns in
+that thread and device scope use names.
+
+Supply exactly one of `name` and `view_id`. The tool description states this
+rule and the handler enforces it. The schema omits `minProperties` and
+`maxProperties` for OpenAI-compatible providers. Hosts implementing the 0.1.3
 `async def open_view(self, name)` signature continue to receive names only.
 By-name cards retain their existing text, action and `card_id`. A by-ID
-card adds `view_id` and `view_type` to its `open_view` action and binds both
-fields and the exact name to the designer's approval.
+card binds `document_id`, `view_id`, `view_type` and the exact name to approval.
 
 The planner supplies ordinary parameter values. The
 harness checks types, resolves Revit choices and binds evidence. A unique

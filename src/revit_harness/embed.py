@@ -8,11 +8,11 @@ from revit_harness.llm import (
 from revit_harness.ports import CallLog, ModelPort, Ports, RevitPort, TurnOptions
 from revit_harness.questions import DesignerAnswers
 from revit_harness.service import Approvals, Service
-from revit_harness.views import list_views
+from revit_harness.views import list_views, view_id_supported
 
 __all__ = [
     "Service", "Approvals", "Harness", "Ports", "TurnOptions", "RevitPort", "ModelPort",
     "CallLog", "ModelTarget", "LLMSettings", "LLMError", "ApiError", "DesignerAnswers",
     "CallStats", "stream_completion", "completions_url", "has_credential", "clean_surrogates",
-    "APIS", "MAX_TOKENS_PARAMS", "REASONING_EFFORTS", "RESPONSES_API", "list_views",
+    "APIS", "MAX_TOKENS_PARAMS", "REASONING_EFFORTS", "RESPONSES_API", "list_views", "view_id_supported",
 ]

@@ -53,7 +53,8 @@ def test_snippet_openable_views_and_portable_ids():
                  "catch (Exception) { return null; }", ".Where(view => view != null)",
                  "Func<ElementId, long> idOf = id => long.Parse(id.ToString(), System.Globalization.CultureInfo.InvariantCulture)",
                  "Total = views.Count, Truncated = views.Count > 10000", "var activeId = document.ActiveView?.Id;",
-                 "ActiveViewId = activeId == null ? (long?)null : idOf(activeId)"):
+                 "ActiveViewId = activeId == null ? (long?)null : idOf(activeId)",
+                 "DocumentId = document.GetHashCode().ToString()"):
         assert term in code
     assert code.index(".OrderBy(view => view.Type") < code.index(".ThenBy(view => view.Name") < code.index(".Take(10000)")
 
@@ -62,6 +63,7 @@ def test_embed_list_views_and_ledger(local, runner, revit):
     """Mutations: expose only the port method, return the bridge envelope, or lose ledger identity/code head."""
     result = runner.run(embed.list_views(runner.run(local.client()), ledger=local.ledger, host="host-a", scope="scope-b"))
     assert result["Total"] == len(result["Views"]) == 5 and result["ActiveViewId"] == 1
+    assert result["DocumentId"] == "doc-1"
     assert native_reads(revit) == [{"code": LIST_VIEWS_CODE, "parameters": []}]
     row, = local.ledger.recent()
     assert (row["action"], row["host"], row["scope"]) == ("dry_run", "host-a", "scope-b")

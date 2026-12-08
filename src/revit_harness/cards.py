@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from revit_bridge.spec.models import Source, TaskSpec
 
 from revit_harness.errors import ApiError
+from revit_harness.questions import MAX_OPTION_INTEGER
 
 
 TASK_LIMIT = 300
@@ -157,8 +158,9 @@ class OpenViewAction(BaseModel):
 
 
 class OpenViewByIdAction(OpenViewAction):
-    view_id: int = Field(strict=True, gt=0, le=2**63 - 1)
+    view_id: int = Field(strict=True, gt=0, le=MAX_OPTION_INTEGER)
     view_type: str
+    document_id: str = Field(min_length=1)
 
 
 def view_preview(value):
@@ -174,13 +176,10 @@ class OpenViewSpec(CardSpec):
         return self.action.model_dump()
 
     def card_fields(self):
-        title = "Activate view: "
         shown = view_preview(self.action.name)
         if isinstance(self.action, OpenViewByIdAction):
-            if self.language == "zh":
-                title = "激活视图: "
-            shown += f" ({view_preview(self.action.view_type)}, id {self.action.view_id})"
-        fields = [title + shown]
+            shown = f"id {self.action.view_id}, {view_preview(self.action.view_type)} - {shown}"
+        fields = ["Activate view: " + shown]
         if self.card_hint:
             fields.append(escape_controls(self.card_hint))
         return fields

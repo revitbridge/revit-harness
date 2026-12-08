@@ -15,6 +15,7 @@ import re
 import threading
 
 from revit_bridge.execution import DOCUMENT_PROBE
+from revit_bridge.mention_cache import DOCUMENT_STAMP
 from revit_harness.views import LIST_VIEWS_CODE
 
 
@@ -144,7 +145,7 @@ LEVELS_RESULT = [{"Id": 1, "Name": "L1", "ElevationMm": 0.0}, {"Id": 2, "Name": 
 
 
 def model_handler(walls_before: int = 1, walls_after: int = 2, result=None, *, views=None, view_rows=None,
-                  activate_view_by_id=True):
+                  activate_view_by_id=True, document_id="doc-1"):
     """A fake add-in behind a small model: answers the snapshot block, the level query,
     the count probe of a ``count_delta`` validator (``walls_before`` until code has run,
     ``walls_after`` after) and any other code with ``result``."""
@@ -173,6 +174,8 @@ def model_handler(walls_before: int = 1, walls_after: int = 2, result=None, *, v
             # Honor the sent snippet's Take so restoring its old cap also cuts the fake's response.
             limit = int(re.search(r"views\.Take\((\d+)\)", request["params"]["code"])[1])
             payload = {"Views": rows[:limit], "Total": len(rows), "Truncated": len(rows) > limit, "ActiveViewId": active_id}
+            if "DocumentId = document.GetHashCode().ToString()" in request["params"]["code"]:
+                payload["DocumentId"] = document_id
             return FakeRevit.ok(rid, {"success": True, "rolled_back": True, "result": json.dumps(payload)})
         if method == "activate_view_in_revit":
             if "view_id" in request["params"]:
@@ -193,6 +196,8 @@ def model_handler(walls_before: int = 1, walls_after: int = 2, result=None, *, v
             return FakeRevit.ok(rid, {"view_id": active_id, "view_name": view["Name"], "view_type": view["Type"]})
         if method == "send_code_to_revit":
             code = request["params"]["code"]
+            if code == DOCUMENT_STAMP:
+                return FakeRevit.code_result(rid, {"document": document_id, "version": "v1", "modified": False})
             if "CategoryNames" in code:                                    # the snapshot block
                 return FakeRevit.code_result(rid, {**SNAPSHOT_RESULT, "ActiveView": active_view})
             if code == DOCUMENT_PROBE:

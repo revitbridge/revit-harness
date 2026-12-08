@@ -10,7 +10,7 @@ def test_embedding_exports():
         "Service", "Approvals", "Harness", "Ports", "TurnOptions", "RevitPort", "ModelPort", "CallLog",
         "ModelTarget", "LLMSettings", "LLMError", "ApiError", "DesignerAnswers", "CallStats", "stream_completion",
         "completions_url", "has_credential", "clean_surrogates", "APIS", "MAX_TOKENS_PARAMS", "REASONING_EFFORTS",
-        "RESPONSES_API", "list_views",
+        "RESPONSES_API", "list_views", "view_id_supported",
     }
     assert set(embed.__all__) == expected and all(getattr(embed, name) is not None for name in expected)
 

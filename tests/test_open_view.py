@@ -446,7 +446,7 @@ async def test_mcp_existing_confirmation_prompts_for_the_view(by_id, server, mod
         pending = await call(client, "request", message="Switch views")
         assert not activations(revit)
         done = await call(client, "confirm", session_id=pending["session_id"])
-        title = "Activate view: " + ODD_SHOWN + (" (FloorPlan, id 2)" if by_id else "")
+        title = "Activate view: " + ("id 2, FloorPlan - " if by_id else "") + ODD_SHOWN
         assert prompts == [pending["card"]["card"]] and prompts[0].splitlines()[0] == title
         assert done["execution"]["success"] and activations(revit) == [args]
 

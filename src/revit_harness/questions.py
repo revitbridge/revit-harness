@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_vali
 
 Label = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
 Identifier = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+MAX_OPTION_INTEGER = 2**53 - 1
 
 
 class Option(BaseModel):
@@ -19,7 +20,7 @@ class Option(BaseModel):
     @field_validator("value")
     @classmethod
     def safe_integer(cls, value):
-        if type(value) in (int, float) and abs(value) > 2**53 - 1:
+        if type(value) in (int, float) and abs(value) > MAX_OPTION_INTEGER:
             raise ValueError("integer option values must be in the safe integer range (-(2^53-1) to 2^53-1)")
         return value
 

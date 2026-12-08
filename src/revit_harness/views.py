@@ -4,6 +4,8 @@ from collections import defaultdict
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pydantic.alias_generators import to_pascal
 from revit_bridge import dry_run
+from revit_bridge.mention_cache import DOCUMENT_STAMP
+from revit_bridge.revit.capabilities import discover
 
 from revit_harness.cards import compact, escape_controls, escaped_prefix
 from revit_harness.errors import ApiError
@@ -30,8 +32,29 @@ var views = new FilteredElementCollector(document).OfClass(typeof(View)).Cast<Vi
     .ThenBy(view => view.Id)
     .ToList();
 var activeId = document.ActiveView?.Id;
-return new { Views = views.Take(10000).ToArray(), Total = views.Count, Truncated = views.Count > 10000,
+return new { DocumentId = document.GetHashCode().ToString(),
+    Views = views.Take(10000).ToArray(), Total = views.Count, Truncated = views.Count > 10000,
     ActiveViewId = activeId == null ? (long?)null : idOf(activeId) };"""
+
+
+async def view_id_supported(client) -> bool:
+    """Use the bridge's per-connection discovery cache. Unknown replies are retryable."""
+    return (await discover(client)).can_activate_view_by_id
+
+
+async def active_document_id(client) -> str | None:
+    """Read the bridge's fixed document stamp when the host exposes the code reader."""
+    read = getattr(client, "send_code", None)
+    if not callable(read):
+        return None
+    try:
+        reply = await read(DOCUMENT_STAMP)
+        stamp = reply.result if reply.success else None
+        if isinstance(stamp, dict) and isinstance(doc := stamp.get("document"), str) and doc:
+            return doc
+    except (OSError, RuntimeError) as exc:
+        raise ApiError(503, "revit_unreachable", "Could not verify the active Revit document.") from exc
+    raise ApiError(503, "revit_unreachable", "Could not verify the active Revit document.")
 
 
 async def list_views(client, *, ledger, host, scope) -> dict:
@@ -64,8 +87,10 @@ class ViewRow(BaseModel):
     level: str | None
     id: int
 
-    def choice_label(self):
+    def choice_label(self, *, include_id=True):
         detail = f"{self.type}, {self.level}" if self.level else self.type
+        if include_id:
+            detail += f", id {self.id}"
         return f"{self.name} ({detail})"
 
 
@@ -92,6 +117,7 @@ def view_candidates(label, candidates):
 
 class ViewList(BaseModel):
     model_config = ConfigDict(alias_generator=to_pascal, strict=True)
+    document_id: str | None = None  # A pre-0.2.0 host can still validate names.
     views: list[ViewRow] = Field(max_length=10000)
     total: int = Field(ge=0)
     truncated: bool

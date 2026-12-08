@@ -17,9 +17,9 @@ from revit_harness.lean_context import (
 from revit_harness.lean_spec import ToolOutcome, bind_card, run_pack, targets_current_selection
 from revit_harness.llm import CallStats, LLMError, OutputLimitError, assistant_message, clean_surrogates, tool_message
 from revit_harness.models import LOOKER, PLANNER
-from revit_harness.ports import VIEW_SWITCH_HINT, current, view_lister, view_opener
+from revit_harness.ports import VIEW_ID_HINT, VIEW_SWITCH_HINT, current, view_id_capability, view_lister, view_opener
 from revit_harness.profiles import LEAN_MAX_CALLS
-from revit_harness.questions import DesignerForm
+from revit_harness.questions import MAX_OPTION_INTEGER, DesignerForm
 from revit_harness.views import view_error_text
 
 
@@ -194,7 +194,6 @@ def functions(shortened, *, can_look=False, can_open_view=False, can_list_views=
             tool = _function("open_view", "Give exactly one of name or view_id. First use query(kind='views') unless "
                              "the designer gave an exact name. Only use ids returned by a views query. Never guess. "
                              + SHARED_VIEW_ID_GUIDANCE, {"name": string, "view_id": {"type": "integer"}}, required=[])
-            tool["function"]["parameters"].update(minProperties=1, maxProperties=1)
         else:
             source = ("First use query(kind='views') unless the designer gave an exact name. "
                       "If several views fit, use ask with unique names as choices. Exclude shared_names."
@@ -244,13 +243,19 @@ async def _propose_view(args, session, reads):
         return ToolOutcome({"error": "unsupported_addin", "message": VIEW_SWITCH_HINT})
     by_id = set(args) == {"view_id"}
     if by_id:
-        if not current().accepts_view_id or session.no_view_id_scope == revit.scope:
+        if not current().accepts_view_id:
             raise ValueError("This port opens views by name only.")
+        if reads.session is None:
+            raise ValueError(VIEW_ID_HINT if view_lister(revit) else "This port cannot list views to verify an id.")
         view_id = args["view_id"]
         if type(view_id) is not int or not 0 < view_id <= 2**63 - 1:
             raise ValueError("view_id must be a positive integer Revit id.")
+        if view_id > MAX_OPTION_INTEGER:
+            raise ValueError(f"view_id exceeds the option limit of {MAX_OPTION_INTEGER}. "
+                             "Use a unique view name or switch in Revit.")
         if view_id not in session.queried_views:
             raise ValueError("Query views first and use an id returned in this thread.")
+        approved_doc = session.views_document_id
     elif set(args) == {"name"}:
         action = OpenViewAction(kind="open_view", name=args["name"])
     else:
@@ -262,10 +267,13 @@ async def _propose_view(args, session, reads):
         views = None
     result = {"accepted": True}
     if by_id:
+        if views is not None and views.document_id and views.document_id != approved_doc:
+            raise ValueError("The active document changed; query views again.")
         view = session.queried_views.get(view_id)
         if views is None or view is None:
             raise ValueError("Query views first. The view id could not be verified.")
-        action = OpenViewByIdAction(kind="open_view", name=view.name, view_id=view.id, view_type=view.type)
+        action = OpenViewByIdAction(kind="open_view", name=view.name, view_id=view.id, view_type=view.type,
+                                    document_id=views.document_id)
     elif views is None or not views.validate_name(action.name):
         result["note"] = "The name could not be checked against the view list."
     spec = OpenViewSpec(task="Activate view", action=action, parameters=[], card_hint=session.entry.card_hint,
@@ -297,9 +305,17 @@ async def _dispatch(name, args, session, reads, lines, shortened):
     if name == "ask":
         form = DesignerForm.model_validate(args)
         for question in form.questions:
+            labels = {opt.label for opt in question.options}
+            if len(labels) != len(question.options) and any(
+                type(opt.value) is int and opt.value in session.queried_views for opt in question.options
+            ):
+                raise ValueError(f"{question.id}: view choice labels must differ. Include the id in each label: "
+                                 "<name> (<type>, <level>, id <n>) (omit the level if absent).")
             for opt in question.options:
                 view = session.queried_views.get(opt.value) if type(opt.value) is int else None
-                if (compact(opt.value), opt.label) not in reads.values and not (view and opt.label == view.choice_label()):
+                if (compact(opt.value), opt.label) in reads.values:
+                    continue
+                if not view or opt.label not in (view.choice_label(), view.choice_label(include_id=False)):
                     raise ValueError(f"{question.id}: option {opt.label!r} must come from a Revit read")
         event = form.event()
         return ToolOutcome({"awaiting_designer": True}, questions_event=event)
@@ -351,10 +367,22 @@ async def planner(run, target, text, attachments):
     revit = current().revit
     snapshot = await revit.snapshot_now(await revit.client(), [])
     can_list = view_lister(revit) is not None
-    can_open_by_id = can_list and current().accepts_view_id and session.no_view_id_scope != revit.scope
+    can_open_by_id = can_list and current().accepts_view_id
+    addin_name_only = False
+    if can_open_by_id:
+        capability = view_id_capability(revit)
+        if capability is None:
+            can_open_by_id = session.no_view_id_scope != revit.scope
+        else:
+            try:
+                can_open_by_id = await capability() is True
+            except Exception:
+                can_open_by_id = False
+        addin_name_only = not can_open_by_id
     if session.views_scope != revit.scope or not can_open_by_id:
         session.queried_views.clear()
         session.views_scope = revit.scope
+        session.views_document_id = None
     reads = Reads(snapshot, session if can_open_by_id else None)
     context = await reads.context()
     reads.values.update(_options(context["levels_mm"]))
@@ -366,7 +394,8 @@ async def planner(run, target, text, attachments):
     can_look = run.options.images and (target.vision or looker is not None)
     capabilities = dict(can_look=can_look, can_open_view=view_opener(revit) is not None, can_list_views=can_list,
                         can_open_by_id=can_open_by_id)
-    prompt, lines, matches = index(packs, session.entry, session.request_text, **capabilities)
+    prompt, lines, matches = index(packs, session.entry, session.request_text, addin_name_only=addin_name_only,
+                                   **capabilities)
     readers = {p["name"]: p["parameters"] for p in packs if p["read_only"] and p["origin"] == "builtin"}
     shortened = matches is not None
     tools = functions(shortened, **capabilities)

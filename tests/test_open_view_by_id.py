@@ -1,8 +1,10 @@
 """Ground view IDs in Revit reads, from the planner's choices to the native receipt."""
 import json
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
+from revit_bridge.mention_cache import DOCUMENT_STAMP
 from revit_bridge.spec.models import projection_hash
 
 from revit_harness import embed
@@ -17,8 +19,10 @@ from tests.test_turn_context import collect
 NAME = "L1 - Architectural"
 FLOOR = {"Id": 321, "Name": NAME, "Type": "FloorPlan", "Level": "L1"}
 CEILING = {"Id": 322, "Name": NAME, "Type": "CeilingPlan", "Level": None}
-OPTIONS = [{"label": NAME + " (FloorPlan, L1)", "value": 321},
-           {"label": NAME + " (CeilingPlan)", "value": 322}]
+OPTIONS = [{"label": NAME + " (FloorPlan, L1, id 321)", "value": 321},
+           {"label": NAME + " (CeilingPlan, id 322)", "value": 322}]
+ADDIN_HINT = ("this add-in opens views by name only; updating the add-in to 0.7.0 or later lets me open "
+              "a view that shares its name")
 
 
 def ask(options):
@@ -29,9 +33,18 @@ def by_id(n):
     return "open_view", {"view_id": n}
 
 
+def list_in_turn(h, session, runner, model, **filters):
+    model.script("planner", tool_turn(query(**filters)), text_turn("Listed."))
+    runner.run(h.collect(h.message, session, "List views"))
+
+
+def open_schema(request):
+    return next(t["function"]["parameters"] for t in request["tools"] if t["function"]["name"] == "open_view")
+
+
 def test_shared_name_answer_activates_exact_id(harness, runner, model, revit, monkeypatch):
-    """Mutations: exclude shared names, lose cross-filter candidates, lose answer IDs, skip approval,
-    call the port with the name, or omit the ID/type/name from the gate projection."""
+    """Mutations: restore min/maxProperties, lose exactly-one guidance or cross-filter choices,
+    lose the typed answer, skip approval, or drop document/ID/type/name from the gate projection."""
     revit.handler = model_handler(view_rows=[FLOOR, CEILING])
     h = harness()
     port = h.ports.revit
@@ -47,19 +60,20 @@ def test_shared_name_answer_activates_exact_id(harness, runner, model, revit, mo
     tools = {t["function"]["name"]: t["function"] for t in planner["tools"]}
     schema = tools["open_view"]["parameters"]
     assert schema["properties"] == {"name": {"type": "string"}, "view_id": {"type": "integer"}}
-    assert schema["minProperties"] == schema["maxProperties"] == 1
+    assert "minProperties" not in schema and "maxProperties" not in schema
+    assert "exactly one of name or view_id" in tools["open_view"]["description"]
     assert schema["required"] == [] and schema["additionalProperties"] is False
     for source in (planner["messages"][0]["content"], tools["query"]["description"], tools["open_view"]["description"]):
-        for instruction in ("shared_views", "ask tool", "<name> (<type>, <level>)", "integer view id as its value",
+        for instruction in ("shared_views", "ask tool", "<name> (<type>, <level>, id <n>)", "integer view id as its value",
                             "open_view(view_id)", "already identifies one type"):
             assert instruction in source
     assert len(native_reads(revit)) == 1
     pending = runner.run(collect(service.turn_answer(sid, ["2"])))[-1]["data"]["card"]
     answer_block = json.loads(model.requests[-1]["messages"][-1]["content"].split("\n\n", 1)[1])
     assert answer_block["answers"][0]["answers"] == [{"id": "view_id", **OPTIONS[1]}]
-    action = {"kind": "open_view", "name": NAME, "view_id": 322, "view_type": "CeilingPlan"}
+    action = {"kind": "open_view", "name": NAME, "view_id": 322, "view_type": "CeilingPlan", "document_id": "doc-1"}
     assert pending["spec"]["action"] == action and pending["card_id"] == projection_hash(pending["spec"])
-    assert pending["card"] == "Activate view: L1 - Architectural (CeilingPlan, id 322)"
+    assert pending["card"] == "Activate view: id 322, CeilingPlan - L1 - Architectural"
     assert pending["run_reason"] == "lean_needs_person" and service.awaiting_designer(sid)
     assert len(native_reads(revit)) == 2 and not activations(revit) and not port.gate._tokens
     opener.assert_not_awaited()
@@ -73,7 +87,7 @@ def test_shared_name_answer_activates_exact_id(harness, runner, model, revit, mo
 
 
 @pytest.mark.parametrize("bad", [{"label": OPTIONS[0]["label"], "value": 123},
-                                 {"label": OPTIONS[1]["label"], "value": 321}])
+                                 {"label": NAME + " (CeilingPlan, id 321)", "value": 321}])
 def test_ask_requires_exact_id_label_pair(bad, harness, runner, model, revit):
     """Mutations: accept invented IDs or a real ID paired with the wrong view's label."""
     revit.handler = model_handler(view_rows=[FLOOR, CEILING])
@@ -112,7 +126,7 @@ def test_only_ids_exposed_in_this_threads_latest_views_read(source, harness, run
     assert not data(events, "spec") and not activations(revit)
 
 
-@pytest.mark.parametrize("args", [{"name": "Level 1", "view_id": 1}, {"view_id": None}, {"view_id": True},
+@pytest.mark.parametrize("args", [{}, {"name": "Level 1", "view_id": 1}, {"view_id": None}, {"view_id": True},
                                   {"view_id": 1.0}, {"view_id": "1"}, {"view_id": 0}, {"view_id": 2**63}])
 def test_id_argument_is_exclusive_and_strict(args, harness, runner, model):
     """Mutations: silently prefer one selector, coerce booleans/strings/floats or accept invalid ElementIds."""
@@ -123,18 +137,20 @@ def test_id_argument_is_exclusive_and_strict(args, harness, runner, model):
     assert data(events, "spec")[0]["spec"]["action"]["view_id"] == 1
 
 
-@pytest.mark.parametrize("language,title", [("en", "Activate view"), ("zh", "激活视图")])
-def test_specific_type_opens_by_id_and_card_escapes_both_fields(language, title, harness, runner, model, revit):
-    """Mutations: require an ask for an identified type, lose localization, trust model text, or hash the preview."""
-    name = "L1\nEast"
+@pytest.mark.parametrize("language", ["en", "zh"])
+def test_specific_type_opens_by_id_and_card_escapes_both_fields(language, harness, runner, model, revit):
+    """Mutations: put name first, translate the label, drop escaping/bounds, or hash the preview."""
+    name = "id 322, Section - L1\n" + "x" * 220
     typ = "Floor\x1bPlan" + "x" * 200
     revit.handler = model_handler(view_rows=[dict(FLOOR, Name=name, Type=typ), dict(CEILING, Name=name)])
     h = harness()
     model.script("planner", tool_turn(query()), tool_turn(by_id(321)))
     events = runner.run(h.collect(h.message, h.session(), "Open the L1 architectural floor plan", language=language))
     card, = data(events, "spec")
-    assert card["card"] == title + r": L1\nEast (Floor\u001bPlan" + "x" * 185 + " ... (210 characters), id 321)"
-    assert card["spec"]["action"] == {"kind": "open_view", "name": name, "view_type": typ, "view_id": 321}
+    assert card["card"] == ("Activate view: id 321, Floor\\u001bPlan" + "x" * 185 + " ... (210 characters) - "
+                            + r"id 322, Section - L1\n".ljust(200, "x") + f" ... ({len(name)} characters)")
+    assert card["spec"]["action"] == {"kind": "open_view", "name": name, "view_type": typ, "view_id": 321,
+                                      "document_id": "doc-1"}
     assert card["card_id"] == projection_hash(card["spec"])
     assert not data(events, "questions") and not activations(revit) and len(native_reads(revit)) == 1
 
@@ -153,7 +169,7 @@ def test_recorded_013_card_identity(language, harness, runner, model):
 
 
 def test_legacy_port_inspected_once_and_shared_name_explained(harness, runner, model, revit, monkeypatch):
-    """Mutations: probe by calling the port, inspect on each turn, pass the ID to a legacy port or suggest upgrading it."""
+    """Mutations: remember legacy IDs, probe an ineligible port, alter 0.1.3 guidance or suggest upgrading it."""
     import inspect
 
     h = harness()
@@ -173,32 +189,41 @@ def test_legacy_port_inspected_once_and_shared_name_explained(harness, runner, m
         return signature(fn, *args, **kwargs)
 
     monkeypatch.setattr(port, "open_view", name_only)
+    probe = AsyncMock(return_value=True)
+    monkeypatch.setattr(port, "view_id_supported", probe)
     monkeypatch.setattr(inspect, "signature", count_signature)
     model.script("planner", tool_turn(query()), tool_turn(by_id(3)), tool_turn(("open_view", {"name": "roof"})),
                  text_turn("Choose a unique name."), tool_turn(("open_view", {"name": "Level 2"})))
     first = runner.run(h.collect(h.message, session, "Open Roof"))
     assert not data(first, "spec") and not activations(revit)
+    assert not session.queried_views and session.views_document_id is None
+    probe.assert_not_awaited()
     assert "name only" in last_tool_result(model.requests[2])["message"]
     shared = last_tool_result(model.requests[3])["message"]
     assert "Roof (FloorPlan, id 3)" in shared and "ROOF (CeilingPlan, id 4)" in shared
     prompt = model.requests[0]["messages"][0]["content"]
+    assert "When several views fit the request, use ask with their unique exact names as choices." in prompt
     assert "switch in Revit or rename one" in prompt and "0.7.0" not in prompt + shared
     assert data(runner.run(h.collect(h.message, session, "Open Level 2")), "spec")
     assert data(runner.run(h.collect(h.confirm, session)), "execution")[0]["success"]
     assert activations(revit) == [{"name": "Level 2"}] and inspections == [name_only]
 
 
-@pytest.mark.parametrize("mode", ["no_view_id", "renamed", "wrong_id", "removed"])
-def test_post_approval_by_id_receipt(mode, harness, runner, model, revit):
-    """Mutations: send to an old add-in, lose the native failure, ignore a wrong ID, fail a rename,
+@pytest.mark.parametrize("mode", ["no_view_id", "renamed", "wrong_id", "changed_type", "removed"])
+def test_post_approval_by_id_receipt(mode, harness, runner, model, revit, monkeypatch):
+    """Mutations: send to an old add-in, lose the native failure, ignore a wrong ID/type, fail a rename,
     retain a spent card, or offer another by-ID switch after no_view_id."""
     h = harness()
     session = h.session()
     revit.handler = model_handler(view_rows=[FLOOR, CEILING], activate_view_by_id=mode != "no_view_id")
+    if mode == "no_view_id":
+        monkeypatch.delattr(type(h.ports.revit), "view_id_supported")
     model.script("planner", tool_turn(query()), tool_turn(by_id(321)))
     card, = data(runner.run(h.collect(h.message, session, "Open the architectural floor plan")), "spec")
     if mode == "renamed":
         revit.handler = model_handler(view_rows=[dict(FLOOR, Name="New\nName")])
+    if mode == "changed_type":
+        revit.handler = model_handler(view_rows=[dict(FLOOR, Name="Section B", Type="Section")])
     if mode == "removed":
         revit.handler = model_handler(view_rows=[CEILING])
     if mode == "wrong_id":
@@ -218,19 +243,25 @@ def test_post_approval_by_id_receipt(mode, harness, runner, model, revit):
     assert ("0.7.0" in report) is (mode == "no_view_id")
     if mode == "no_view_id":
         assert receipt["error"] == mode and not activations(revit)
-        assert "updating the add-in to 0.7.0 or later lets me open it" in report.lower()
+        assert ADDIN_HINT in report.lower()
         assert "Switch in Revit or rename one" in report
         assert NAME + " (FloorPlan, id 321)" in report and NAME + " (CeilingPlan, id 322)" in report
         model.script("planner", tool_turn(by_id(321)), text_turn("Switch in Revit or rename one."))
         again = runner.run(h.collect(h.message, session, "Try again"))
         tool = next(t["function"] for t in model.requests[-1]["tools"] if t["function"]["name"] == "open_view")
         assert "view_id" not in tool["parameters"]["properties"] and not data(again, "spec")
+        assert ADDIN_HINT in data(again, "tool")[-1]["error"].lower()
     else:
         assert activations(revit) == [{"view_id": 321}]
         if mode == "renamed":
             assert receipt["view_name"] == "New\nName" and r"The view is now named New\nName" in report
         elif mode == "wrong_id":
             assert receipt["error"] == "view_id_mismatch" and "322" in report and "321" in report
+        elif mode == "changed_type":
+            message = ("Revit opened Section B (Section, id 321). The approved view was a FloorPlan. "
+                       "The active document may have changed.")
+            assert receipt["error"] == "view_changed" and receipt["message"] == message
+            assert message in report and "now named" not in report
         else:
             assert "View id 321 was not found or cannot be opened." in report
 
@@ -265,4 +296,237 @@ def test_cross_filter_candidate_retains_its_exact_name(harness, runner, model, r
     form, = data(events, "questions")
     answer = {"ask_id": form["ask_id"], "items": [{"id": "view_id", **options[1]}]}
     card, = data(runner.run(h.collect(h.message, session, "Ceiling plan", answers=answer)), "spec")
-    assert card["card"] == "Activate view: ROOF (CeilingPlan, id 4)"
+    assert card["card"] == "Activate view: id 4, CeilingPlan - ROOF"
+
+
+@pytest.mark.parametrize("hostile_level", [False, True], ids=["same-name", "level-collision"])
+def test_colliding_view_labels_can_be_repaired(hostile_level, harness, runner, model, revit):
+    """Mutations: accept duplicate read names or colliding composed labels, or reject their ID-suffixed repair."""
+    first, second = FLOOR, CEILING
+    label = NAME  # Both plain (value, label) pairs occur in the view query.
+    if hostile_level:
+        first = dict(FLOOR, Name="A", Level="L1) (Section, L2")
+        second = dict(CEILING, Name="A (FloorPlan, L1)", Type="Section", Level="L2")
+        label = "A (FloorPlan, L1) (Section, L2)"
+    revit.handler = model_handler(view_rows=[first, second])
+    bad = [dict(label=label, value=n) for n in (321, 322)]
+    fixed = []
+    for row in (first, second):
+        detail = ", ".join(filter(None, [row["Type"], row["Level"], f"id {row['Id']}"]))
+        fixed.append(dict(label=f"{row['Name']} ({detail})", value=row["Id"]))
+    h = harness()
+    model.script("planner", tool_turn(query()), tool_turn(ask(bad)), tool_turn(ask(fixed)))
+    events = runner.run(h.collect(h.message, h.session(), "Choose a view"))
+    error = data(events, "tool")[3]["error"]
+    assert "labels must differ" in error and "<name> (<type>, <level>, id <n>)" in error
+    assert data(events, "questions")[0]["questions"][0]["options"] == fixed
+
+
+@pytest.mark.parametrize("remembered", [False, True], ids=["level-ids", "one-remembered-id"])
+def test_question_scope_uses_any_remembered_value(remembered, harness, runner, model, revit):
+    """Mutations: check question ID, require all IDs to be views, or reject unrelated duplicate labels."""
+    original = model_handler(view_rows=[FLOOR, CEILING])
+
+    def with_levels(request):
+        reply = original(request)
+        if "CategoryNames" in request.get("params", {}).get("code", ""):
+            snapshot = json.loads(reply["result"]["result"])
+            for level in snapshot["Levels"]:
+                level["Name"] = "Same label"
+            if remembered:
+                snapshot["Levels"][0]["Id"] = 321
+            return revit.code_result(request["id"], snapshot)
+        return reply
+
+    revit.handler = with_levels
+    options = [dict(label="Same label", value=n) for n in (321 if remembered else 1, 2)]
+    form = {"id": "level", "text": "Which level?", "options": options}
+    model.script("planner", tool_turn(query(), ("query", {"kind": "levels", "args": {}})),
+                 tool_turn(("ask", {"questions": [form]})), text_turn("Please clarify."))
+    h = harness()
+    events = runner.run(h.collect(h.message, h.session(), "Choose a level"))
+    if remembered:
+        assert "labels must differ" in data(events, "tool")[-1]["error"] and not data(events, "questions")
+    else:
+        assert data(events, "questions")[0]["questions"][0]["options"] == options
+
+
+@pytest.mark.parametrize("change", ["rename", "delete", "document", "device"])
+def test_refresh_before_proposal(change, harness, runner, model, revit, monkeypatch):
+    """Mutations: retain the old name, retain a deleted row, merge equal IDs across documents or devices."""
+    h = harness()
+    session = h.session()
+    revit.handler = model_handler(view_rows=[FLOOR, CEILING])
+    list_in_turn(h, session, runner, model)
+    assert set(session.queried_views) == {321, 322}
+    rows = [dict(FLOOR, Name="Renamed")] if change != "delete" else [CEILING]
+    revit.handler = model_handler(view_rows=rows, document_id="doc-2" if change == "document" else "doc-1")
+    if change == "device":
+        monkeypatch.setattr(h.ports.revit, "scope", "second-device")
+    model.script("planner", tool_turn(by_id(321)), text_turn("Query again."))
+    events = runner.run(h.collect(h.message, session, "Open the floor plan"))
+    if change == "rename":
+        card, = data(events, "spec")
+        assert card["card"] == "Activate view: id 321, FloorPlan - Renamed"
+        assert card["spec"]["action"]["name"] == "Renamed"
+    else:
+        assert not data(events, "spec") and 321 not in session.queried_views
+        error = data(events, "tool")[-1]["error"].lower()
+        if change == "document":
+            assert "the active document changed; query views again" in error
+            list_in_turn(h, session, runner, model)
+            assert set(session.queried_views) == {321} and session.views_document_id == "doc-2"
+            model.script("planner", tool_turn(by_id(321)))
+            card, = data(runner.run(h.collect(h.message, session, "Open this project's plan")), "spec")
+            assert card["spec"]["action"]["document_id"] == "doc-2"
+        else:
+            assert "query views first" in error
+    assert not activations(revit)
+
+
+def test_document_changes_before_approval(harness, runner, model, revit):
+    """Mutation: issue the token, keep the stale card/IDs, or activate an identical view in another document."""
+    h = harness()
+    session = h.session()
+    revit.handler = model_handler(view_rows=[FLOOR])
+    model.script("planner", tool_turn(query()), tool_turn(by_id(321)))
+    card, = data(runner.run(h.collect(h.message, session, "Open plan")), "spec")
+    revit.handler = model_handler(view_rows=[FLOOR], document_id="doc-2")
+    before = len(revit.requests)
+    with pytest.raises(embed.ApiError) as exc:
+        runner.run(h.collect(h.confirm, session, expected=card["card_id"]))
+    assert (exc.value.status, exc.value.payload["error"]) == (409, "card_changed")
+    assert [r["params"]["code"] for r in revit.requests[before:]] == [DOCUMENT_STAMP]
+    assert h.pending(session) is None and session.spec is None and not session.model_card
+    assert not session.queried_views and not h.ports.revit.gate._tokens and not activations(revit)
+
+
+def test_view_list_without_identity_only_grounds_names(harness, runner, model, monkeypatch):
+    """Mutation: treat missing document identities as matching across reads."""
+    h = harness()
+    session = h.session()
+    no_identity = {"Views": [FLOOR], "Total": 1, "Truncated": False}
+    monkeypatch.setattr(h.ports.revit, "list_views", AsyncMock(return_value=no_identity))
+    model.script("planner", tool_turn(query()), tool_turn(by_id(321)), tool_turn(("open_view", {"name": NAME})))
+    events = runner.run(h.collect(h.message, session, "Switch views"))
+    assert not session.queried_views and "no document identity" in last_tool_result(model.requests[1])["note"]
+    assert data(events, "tool")[3]["status"] == "error" and data(events, "spec")[0]["card"] == "Activate view: " + NAME
+
+
+def test_unreadable_stamp_leaves_card_retryable(harness, runner, model, revit):
+    """Mutation: spend the token on a failed identity read or clear a retryable card."""
+    h = harness()
+    session = h.session()
+    model.script("planner", tool_turn(query()), tool_turn(by_id(2)))
+    card, = data(runner.run(h.collect(h.message, session, "Open Level 2")), "spec")
+    original = revit.handler
+
+    def unreadable(request):
+        if request.get("params", {}).get("code") == DOCUMENT_STAMP:
+            return revit.code_result(request["id"], None, success=False)
+        return original(request)
+
+    revit.handler = unreadable
+    with pytest.raises(embed.ApiError, match="verify the active Revit document"):
+        runner.run(h.collect(h.confirm, session))
+    assert h.pending(session) == card["spec"] and not h.ports.revit.gate._tokens and not activations(revit)
+    revit.handler = original
+    assert data(runner.run(h.collect(h.confirm, session)), "execution")[0]["success"]
+
+
+def test_host_without_code_reader_uses_receipt_type_check(harness, runner, model, monkeypatch):
+    """Mutation: require a new add-in method from hosts or omit type verification without a code reader."""
+    h = harness()
+    session = h.session()
+    model.script("planner", tool_turn(query()), tool_turn(by_id(2)))
+    runner.run(h.collect(h.message, session, "Open Level 2"))
+    port = h.ports.revit
+    monkeypatch.setattr(port, "client", AsyncMock(return_value=object()))
+    monkeypatch.setattr(port, "open_view", AsyncMock(return_value={"view_id": 2, "view_name": "B", "view_type": "Section"}))
+    receipt, = data(runner.run(h.collect(h.confirm, session)), "execution")
+    assert not receipt["success"] and receipt["error"] == "view_changed"
+
+
+def test_capability_before_first_card_and_across_threads(harness, runner, model, revit, monkeypatch):
+    """Mutations: offer by-ID on an old add-in, probe per tool call, cache discovery per thread or across reconnects."""
+    revit.handler = model_handler(view_rows=[FLOOR], activate_view_by_id=False)
+    h = harness()
+    port = h.ports.revit
+    capability = AsyncMock(wraps=port.view_id_supported)
+    monkeypatch.setattr(port, "view_id_supported", capability)
+    for _ in range(2):
+        session = h.session()
+        model.script("planner", tool_turn(query()), tool_turn(by_id(321)), tool_turn(("open_view", {"name": NAME})))
+        events = runner.run(h.collect(h.message, session, "Open plan"))
+        request = model.requests[-1]
+        assert "view_id" not in open_schema(request)["properties"]
+        assert ADDIN_HINT in request["messages"][0]["content"] and ADDIN_HINT in data(events, "tool")[3]["error"]
+        assert not session.queried_views and data(events, "spec")[0]["card"] == "Activate view: " + NAME
+    assert capability.await_count == 2
+    assert sum(r["method"] == "get_bridge_capabilities" for r in revit.requests) == 1
+    revit.handler = model_handler(view_rows=[FLOOR])
+    runner.run(port.disconnect())
+    list_in_turn(h, session, runner, model)
+    assert "view_id" in open_schema(model.requests[-1])["properties"] and 321 in session.queried_views
+    assert sum(r["method"] == "get_bridge_capabilities" for r in revit.requests) == 2
+
+
+@pytest.mark.parametrize("unreadable", ["discovery", "host-error"])
+def test_capability_failure_lasts_one_turn(unreadable, harness, runner, model, revit, monkeypatch):
+    """Mutation: remember an unreadable capability, skip the check, or surface a host read error as a turn failure."""
+    h = harness()
+    port = h.ports.revit
+    session = h.session()
+    if unreadable == "discovery":
+        original = revit.handler
+        def broken(request):
+            if request["method"] == "get_bridge_capabilities":
+                return revit.ok(request["id"], {"unexpected": True})
+            return original(request)
+        revit.handler = broken
+    else:
+        monkeypatch.setattr(port, "view_id_supported", AsyncMock(side_effect=[OSError("read failed"), True]))
+    model.script("planner", tool_turn(by_id(2)), text_turn("Choose a name."))
+    events = runner.run(h.collect(h.message, session, "Open a plan"))
+    assert "view_id" not in open_schema(model.requests[0])["properties"] and not data(events, "spec")
+    assert ADDIN_HINT in data(events, "tool")[-1]["error"]
+    revit.handler = model_handler()
+    model.script("planner", tool_turn(query()), tool_turn(by_id(2)))
+    events = runner.run(h.collect(h.message, session, "Open the second plan"))
+    assert "view_id" in open_schema(model.requests[-1])["properties"] and data(events, "spec")
+
+
+def test_inherited_capability_stub_assumes_host_accepting_id_can_open_it(harness, runner, model, monkeypatch):
+    """Mutation: call an inherited protocol stub as if it were a host's capability read."""
+    h = harness()
+    monkeypatch.setattr(type(h.ports.revit), "view_id_supported", embed.RevitPort.view_id_supported)
+    model.script("planner", tool_turn(query()), tool_turn(by_id(2)))
+    assert data(runner.run(h.collect(h.message, h.session(), "Open the second plan")), "spec")
+
+
+def test_id_option_limit(harness, runner, model, revit):
+    """Mutations: accept an ID a browser can round, or reject the largest exactly representable option."""
+    limit = 2**53 - 1
+    revit.handler = model_handler(view_rows=[dict(FLOOR, Id=limit), dict(CEILING, Id=limit + 1), dict(FLOOR, Id=1)])
+    options = [dict(label=NAME + f" (FloorPlan, L1, id {n})", value=n) for n in (1, limit)]
+    h = harness()
+    session = h.session()
+    model.script("planner", tool_turn(query()), tool_turn(by_id(limit + 1)), tool_turn(ask(options)), tool_turn(by_id(limit)))
+    events = runner.run(h.collect(h.message, session, "Choose a plan"))
+    assert f"option limit of {limit}" in data(events, "tool")[3]["error"]
+    assert "unique view name or switch in Revit" in data(events, "tool")[3]["error"]
+    form, = data(events, "questions")
+    answer = {"ask_id": form["ask_id"], "items": [{"id": "view_id", **options[1]}]}
+    card, = data(runner.run(h.collect(h.message, session, "Second plan", answers=answer)), "spec")
+    assert card["spec"]["action"]["view_id"] == limit
+
+
+def test_round_two_release_contract():
+    """Mutation: omit the 0.2.0 compatibility, safety or host contract from either user-facing document."""
+    root = Path(__file__).resolve().parents[1]
+    notes = (root / "CHANGELOG.md").read_text("utf-8").split("## [0.2.0]", 1)[1].split("\n## ", 1)[0]
+    for doc in (notes, (root / "README.md").read_text("utf-8")):
+        for term in ("view_changed", "card_changed", "DocumentId", "view_id_supported", "no_view_id",
+                     "Activate view: id", "9,007,199,254,740,991", "minProperties", "maxProperties",
+                     "<name> (<type>, <level>, id <n>)"):
+            assert term in doc

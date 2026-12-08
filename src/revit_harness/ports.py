@@ -100,7 +100,10 @@ class RevitPort(Protocol):
     async def client(self) -> RevitClient: ...
     async def capture_active_view(self) -> dict: ...
     async def list_views(self) -> dict:
-        """Optional read returning Views (Id, Name, Type, Level), Total, Truncated and optional nullable ActiveViewId."""
+        """Return Views (Id, Name, Type, Level), Total, Truncated, optional ActiveViewId and DocumentId for IDs."""
+        ...
+    async def view_id_supported(self) -> bool:
+        """Optional capability read for ports accepting view_id."""
         ...
     async def open_view(self, name: str | None = None, *, view_id: int | None = None) -> dict:
         """Activate by exactly one of name or view_id. Return view_id, view_name and view_type or a bridge error."""
@@ -116,6 +119,8 @@ class RevitPort(Protocol):
 
 
 VIEW_SWITCH_HINT = "This add-in cannot switch views; switch in Revit."
+VIEW_ID_HINT = ("this add-in opens views by name only; updating the add-in to 0.7.0 or later lets me open "
+                "a view that shares its name")
 
 
 def _optional_method(revit, stub):
@@ -132,6 +137,10 @@ def view_opener(revit: RevitPort):
 
 def view_lister(revit: RevitPort):
     return _optional_method(revit, RevitPort.list_views)
+
+
+def view_id_capability(revit: RevitPort):
+    return _optional_method(revit, RevitPort.view_id_supported)
 
 
 class CallLog(Protocol):

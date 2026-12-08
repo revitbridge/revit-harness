@@ -10,7 +10,7 @@ from revit_bridge.spec.gate import Gate
 from revit_bridge.spec.models import TaskSpec
 
 from revit_harness import packs, views
-from revit_harness.errors import revit_unreachable
+from revit_harness.errors import ApiError, revit_unreachable
 
 
 class LocalRevit:
@@ -45,6 +45,13 @@ class LocalRevit:
 
     async def list_views(self) -> dict:
         return await views.list_views(await self.client(), ledger=self.ledger, host=self.host, scope=self.scope)
+
+    async def view_id_supported(self) -> bool:
+        try:
+            client = await self.client()
+        except ApiError:
+            return False
+        return await views.view_id_supported(client)
 
     async def disconnect(self):
         if self._client is not None:

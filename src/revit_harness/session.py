@@ -39,6 +39,7 @@ class Session:
     assistant_selection: RememberedSelection | None = None
     queried_views: dict[int, ViewRow] = field(default_factory=dict, repr=False)
     views_scope: str | None = None
+    views_document_id: str | None = None
     no_view_id_scope: str | None = None
     lean_last_execution: str | None = None
     turns: int = 0

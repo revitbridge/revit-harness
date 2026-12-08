@@ -6,18 +6,38 @@
 
 ### Added
 
-- The planner can open a view by an ID from this thread's views query.
-  When views share a name, the designer can choose by type and level.
-  The approval card shows the exact name, type and ID. The receipt reports
-  a rename and flags a returned ID that differs from the approved ID.
+- A views query remembers exposed IDs for the current thread, device scope and
+  open document. The fixed dry run returns `DocumentId` using the selection
+  read's document hash. A fresh query replaces the previous turn's choices.
+  Proposal rechecks the row, picks up a rename, refuses a deletion and asks
+  for a fresh query after a document change.
+- A question containing a remembered view ID requires distinct labels. Use
+  `<name> (<type>, <level>, id <n>)`, omitting the level when absent. Other
+  questions keep their existing rules. By-ID activation and choice values
+  share the browser-safe ceiling of 9,007,199,254,740,991. For larger IDs,
+  use a unique name or switch in Revit.
+- By-ID cards in both languages show `Activate view: id 321, FloorPlan - L1 - Architectural`,
+  with the escaped, bounded name last. Approval binds the document, ID, type
+  and exact name. The existing bridge document-stamp read catches a document
+  switch before issuing a token and clears the card with `card_changed`.
+  Hosts without a code reader rely on the receipt. A different ID fails the
+  receipt. A different type at the approved ID reports `view_changed` with
+  both types. A rename at the same ID and type reports the new name.
 
 ### Changed
 
 - Requires `revit-bridge==0.15.0`. By-ID activation requires Revit Bridge
   add-in 0.7.0 or later and its `features.activate_view_by_id` capability.
-- The optional port method is `open_view(name=None, *, view_id=None)`.
-  Existing name-only ports, by-name card text and by-name card IDs retain
-  their 0.1.3 behavior.
+- The optional port method `view_id_supported()` and public helper
+  `embed.view_id_supported(client)` use the bridge's connection-scoped
+  capability discovery. The planner checks once per eligible turn. Older
+  add-ins get name-only choices immediately and unreadable capabilities are
+  retried next turn. Ports accepting `view_id` without the method are assumed
+  capable. A post-approval `no_view_id` receipt explains the add-in update.
+- The planner describes and enforces exactly one argument to
+  `open_view(name=None, *, view_id=None)`. Its schema omits `minProperties`
+  and `maxProperties`. Name-only ports retain the 0.1.3 unique-exact-name
+  guidance, by-name card text and card IDs, and store no view IDs.
 
 ## [0.1.3] - 2026-12-08
 
