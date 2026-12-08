@@ -10,9 +10,12 @@ from copy import deepcopy
 from dataclasses import replace
 
 from pydantic import ValidationError
+from revit_bridge.revit.capabilities import MethodUnavailable
+from revit_bridge.spec.gate import GateError, confirmation_invalid
 from revit_bridge.spec.rules import validate_spec
 
 from revit_harness import lean, lean_spec, ports, profiles
+from revit_harness.cards import OpenViewSpec
 from revit_harness.context import parse_context
 from revit_harness.direct_reads import BuiltinStore, retire_token
 from revit_harness.errors import ApiError, turn_in_progress
@@ -34,6 +37,8 @@ def _validate_card(session, given):
         spec = lean_spec.stored_spec(given)
     except ValidationError as exc:
         raise ApiError(422, "invalid_spec", errors=[{"code": "invalid_spec", "param": None, "message": str(exc)}]) from None
+    if isinstance(spec, OpenViewSpec):
+        return spec, None
     pack = revit.pack_for(spec)
     if pack is None or pack.name != spec.action.tool:
         raise ApiError(404, "unknown_tool", f"Tool '{spec.action.tool}' not found", tool=spec.action.tool)
@@ -57,6 +62,44 @@ async def _gate_call(fn, *args, **kwargs):
         except asyncio.CancelledError as exc:
             cancelled = exc
     return task.result(), cancelled
+
+
+async def _open_confirmed_view(revit, token, projection, scope, on_write_start):
+    # Unlike run_pack, the native command doesn't consume an approval token.
+    try:
+        _, cancelled = await _gate_call(revit.gate.consume, token, projection, scope)
+    except GateError as exc:
+        return confirmation_invalid(exc)
+    if cancelled:
+        raise cancelled
+    if on_write_start is not None:
+        on_write_start()
+    try:
+        reply = await revit.open_view(projection["name"])
+    except MethodUnavailable:
+        reply = {"error": "unsupported_addin"}
+    if reply.get("error") == "unsupported_addin":
+        reply = {**reply, "hint": "This add-in cannot switch views; switch in Revit."}
+    return {**reply, "tool": "open_view", "success": not reply.get("error")}
+
+
+async def _run_confirmed_pack(revit, session, pack, token, projection, on_write_start):
+    client = await revit.client()
+    if on_write_start is not None and not pack.read_only:
+        on_write_start()
+    store = revit.store
+    selection_writer = (not pack.read_only and pack.name in SELECTION_WRITERS
+                        and revit.pack_origin(pack.name)[0] == "builtin")
+    if selection_writer:
+        store = BuiltinStore(user_dir=store.user_dir, builtin_dir=store.builtin_dir)
+    result = await revit.run_pack(store=store, client=client, name=projection["tool"],
+                                  params=projection["params"], token=token)
+    execution = revit.execution_payload(result)
+    if execution.get("success"):
+        session.ready_card = None
+        if selection_writer:
+            await remember_selection(session, pack.name)
+    return execution
 
 
 def _store_card(session, data):
@@ -299,21 +342,10 @@ class Harness:
             try:
                 if cancelled:
                     raise cancelled
-                client = await revit.client()
-                if on_write_start is not None and not pack.read_only:
-                    on_write_start()
-                store = revit.store
-                selection_writer = (not pack.read_only and pack.name in SELECTION_WRITERS
-                                    and revit.pack_origin(pack.name)[0] == "builtin")
-                if selection_writer:
-                    store = BuiltinStore(user_dir=store.user_dir, builtin_dir=store.builtin_dir)
-                result = await revit.run_pack(store=store, client=client, name=projection["tool"],
-                                              params=projection["params"], token=conf.token)
-                execution = revit.execution_payload(result)
-                if execution.get("success"):
-                    session.ready_card = None
-                    if selection_writer:
-                        await remember_selection(session, pack.name)
+                if isinstance(spec, OpenViewSpec):
+                    execution = await _open_confirmed_view(revit, conf.token, projection, scope, on_write_start)
+                else:
+                    execution = await _run_confirmed_pack(revit, session, pack, conf.token, projection, on_write_start)
             finally:
                 used, cancelled = await _gate_call(retire_token, gate, conf.token, projection, scope)
                 if used:

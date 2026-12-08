@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-08
+
+### Added
+
+- The lean planner can activate an existing Revit view by exact name with
+  `open_view`. The designer approves an `Activate view` card before the
+  add-in switches views. When the add-in lacks the command, the harness asks
+  the designer to switch in Revit.
+
 ## [0.1.1] - 2026-12-08
 
 ### Changed

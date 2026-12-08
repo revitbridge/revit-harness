@@ -16,7 +16,9 @@ from revit_harness.config_file import ConfigError
 from revit_harness.console import Output
 from revit_harness.context import RawContext, context_error
 from revit_harness.driver import binding_label, raise_for_status, selection_preview
-from revit_harness.cards import TASK_LIMIT, checked_lines, defaults_line, escape_controls, escaped_prefix, line_json
+from revit_harness.cards import (
+    TASK_LIMIT, OpenViewSpec, checked_lines, defaults_line, escape_controls, escaped_prefix, line_json,
+)
 from revit_harness.errors import ApiError
 from revit_harness.llm import LLMError
 from revit_harness.service import Approvals, Service
@@ -210,6 +212,10 @@ def _prompt_field(value, redactor, *, label=False):
 
 
 def approval_prompt(spec, pack, redactor, *, structured=False):
+    if isinstance(spec, OpenViewSpec):
+        return checked_lines([_prompt_redact(line, redactor) for line in spec.card_fields()])
+    if pack is None:
+        return None
     projection = spec.execution_projection()
     params = projection["params"]
     declared = {p["name"]: p for p in pack.parameters}
@@ -390,7 +396,7 @@ class MCPHost:
 
     async def prompt(self, spec, pack, structured):
         ctx = self.context.get()
-        prompt = approval_prompt(spec, pack, self.redactor, structured=structured) if pack else None
+        prompt = approval_prompt(spec, pack, self.redactor, structured=structured)
         if prompt is None:
             return "prompt_unsafe"
         schema = {"type": "object", "properties": {"yes": {"type": "boolean", "title": "Execute this change?"}},
@@ -405,7 +411,7 @@ class MCPHost:
 
     async def consume(self, ctx, stream):
         progress = 0
-        known = {"query", "run", "describe", "ask"}
+        known = {"query", "run", "describe", "ask", "open_view"}
         async with aclosing(stream):
             async for frame in stream:
                 event, data = frame["event"], frame["data"]

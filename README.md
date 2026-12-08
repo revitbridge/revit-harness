@@ -263,7 +263,14 @@ and the user message includes matching signatures. The planner can request
 any remaining signature with `describe`.
 
 The planner can query Revit, run a built-in reader, ask a grounded choice
-question or propose one write. It supplies ordinary parameter values. The
+question or propose one write. Its `open_view(name)` tool proposes activating an
+existing view in the active document. It can list view names with
+`query("elements", {"category": "OST_Views"})` or ask the designer for the
+exact name. Revit switches views after the designer approves the card.
+Tool packs run inside a transaction and cannot switch views or open or close
+documents.
+
+The planner supplies ordinary parameter values. The
 harness checks types, resolves Revit choices and binds evidence. A unique
 case- or whitespace-insensitive match shows the supplied and resolved
 spellings on the card.

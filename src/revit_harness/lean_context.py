@@ -68,6 +68,8 @@ def index(packs, entry, request, *, can_look=False):
         "You are the planner for a Revit designer. Reply in their language.",
         "Use run(tool, params, task) with plain JSON values in the listed units. Omit defaults.",
         "Readers return data immediately. A write proposes one card and ends the turn.",
+        "When asked to switch views, use open_view(name) to propose activating the existing view.",
+        "A tool pack runs inside a transaction. It cannot change the active view or open or close documents.",
         "Use IDs from the harness element read for element-ID parameters when the designer refers to their selection.",
         "Use exact Revit choices. Query facts together. Ask for missing intent. A person must confirm every write.",
         "In forms, copy option values and labels from Revit reads. Use the parameter name as the question id.",

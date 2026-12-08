@@ -1,7 +1,7 @@
 """Render approval fields without letting their contents create card lines."""
 import json
 import re
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 from revit_bridge.spec.models import Source, TaskSpec
@@ -138,6 +138,32 @@ class CardSpec(TaskSpec):
         return checked_lines(fields)
 
 
+class OpenViewAction(BaseModel):
+    kind: Literal["open_view"]
+    name: str
+
+    @field_validator("name")
+    @classmethod
+    def require_name(cls, value):
+        if not value.strip():
+            raise ValueError("open_view requires a nonempty view name")
+        return value
+
+
+class OpenViewSpec(CardSpec):
+    action: OpenViewAction
+
+    def execution_projection(self):
+        # A native command and a pack of the same name have distinct gate tokens.
+        return self.action.model_dump()
+
+    def card_fields(self):
+        fields = ["Activate view: " + escape_controls(self.action.name)]
+        if self.card_hint:
+            fields.append(escape_controls(self.card_hint))
+        return fields
+
+
 class Selection(BaseModel):
     document_id: str
     element_ids: list[int]
@@ -167,5 +193,8 @@ class SelectionSpec(CardSpec):
 
 
 def stored_spec(data):
+    action = data.get("action")
+    if isinstance(action, dict) and action.get("kind") == "open_view":
+        return OpenViewSpec.model_validate(data)
     model = SelectionSpec if "selection" in data else CardSpec
     return model.model_validate(data)

@@ -141,18 +141,31 @@ SNAPSHOT_RESULT = {
 LEVELS_RESULT = [{"Id": 1, "Name": "L1", "ElevationMm": 0.0}, {"Id": 2, "Name": "L2", "ElevationMm": 3500.0}]
 
 
-def model_handler(walls_before: int = 1, walls_after: int = 2, result=None):
+def model_handler(walls_before: int = 1, walls_after: int = 2, result=None, *, views=("Level 1", "Level 2")):
     """A fake add-in behind a small model: answers the snapshot block, the level query,
     the count probe of a ``count_delta`` validator (``walls_before`` until code has run,
     ``walls_after`` after) and any other code with ``result``."""
     state = {"ran": False}
+    active_view = dict(SNAPSHOT_RESULT["ActiveView"])
 
     def handler(request: dict) -> dict:
         method, rid = request.get("method"), request.get("id")
+        if method == "get_bridge_capabilities":
+            return FakeRevit.ok(rid, {"methods": ["activate_view_in_revit"]})
+        if method == "activate_view_in_revit":
+            name = request["params"]["name"]
+            if name not in views:
+                return FakeRevit.error(rid, -32000, f"View '{name}' not found")
+            view_id = views.index(name) + 1
+            active_view.update(Name=name, ViewType="FloorPlan", Level=f"L{view_id}")
+            return FakeRevit.ok(rid, {"view_id": view_id, "view_name": name, "view_type": "FloorPlan"})
         if method == "send_code_to_revit":
             code = request["params"]["code"]
             if "CategoryNames" in code:                                    # the snapshot block
-                return FakeRevit.code_result(rid, SNAPSHOT_RESULT)
+                return FakeRevit.code_result(rid, {**SNAPSHOT_RESULT, "ActiveView": active_view})
+            if '"OST_Views"' in code and "return new { Total = total, Items = items }" in code:
+                items = [{"Id": i, "Name": name, "Category": "Views"} for i, name in enumerate(views, 1)]
+                return FakeRevit.code_result(rid, {"Total": len(items), "Items": items})
             if code == DOCUMENT_PROBE:
                 return FakeRevit.code_result(rid, {"Title": "Project1", "RevitVersion": "2026"})
             if code == "return document.Title;":

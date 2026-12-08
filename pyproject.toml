@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "revit-harness"
-version = "0.1.1"
+version = "0.1.2"
 description = "Agent harness for Revit: one planning loop, a service protocol, CLI and MCP clients"
 readme = "README.md"
 license = "MIT"

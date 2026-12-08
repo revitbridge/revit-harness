@@ -7,6 +7,7 @@ from dataclasses import replace
 
 from revit_bridge.validators.base import extract_ids
 
+from revit_harness.cards import OpenViewSpec, card_json, escape_controls
 from revit_harness.context import image_message, image_metadata
 from revit_harness.errors import ApiError
 from revit_harness.events import Event
@@ -153,7 +154,7 @@ def affirmation(text):
 
 
 def additional_write(call, readers):
-    if call.name == "ask":
+    if call.name in ("ask", "open_view"):
         return True
     if call.name != "run":
         return False
@@ -174,6 +175,10 @@ def functions(shortened, *, can_look=False):
     questions = DesignerForm.model_json_schema()
     tools = [
         _function("run", "Read or propose one installed tool.", {"tool": string, "params": obj, "task": string}),
+        _function("open_view", "Propose activating an existing view. Use its exact name from the Revit model "
+                  "or designer. List names with query(kind='elements', args={'category':'OST_Views'}). "
+                  "If the read cannot identify the view, ask the designer for the exact name. Never guess.",
+                  {"name": string}),
         _function("query", "levels: {}; family_types/counts: categories array; elements: category and optional limit.",
                   {"kind": {"enum": ["levels", "family_types", "counts", "elements"], "type": "string"}, "args": obj}),
         {"type": "function", "function": {"name": "ask", "description": "Show a grounded choice form.",
@@ -223,6 +228,14 @@ async def _dispatch(name, args, session, reads, lines, shortened):
         if not isinstance(tool, str) or tool not in lines:
             raise ValueError(f"unknown tool {tool}")
         return ToolOutcome(lines[tool])
+    if name == "open_view":
+        if set(args) != {"name"}:
+            raise ValueError("open_view requires exactly one argument: name")
+        spec = OpenViewSpec(task="Activate view", action={"kind": "open_view", "name": args["name"]}, parameters=[],
+                            card_hint=session.entry.card_hint, language=session.language or "en",
+                            snapshot_fingerprint=reads.snapshot.fingerprint)
+        event = {"spec": spec.model_dump(mode="json"), "errors": [], "reconcile": {"ready": True}}
+        return ToolOutcome({"accepted": True}, spec_event=event)
     if name == "query":
         ident, data = await reads.query(args.get("kind"), args.get("args", {}))
         reads.values.update(_options(data.get("items", [])))
@@ -466,10 +479,20 @@ def report(receipt, session):
         if detail := item.get("detail"):
             line += " - " + one_line(detail, 240)
         lines.append(line)
+    native_view = spec.get("action", {}).get("kind") == "open_view"
     for key, label in (("error", "错误" if zh else "Error"), ("message", "说明" if zh else "Message"),
                        ("preconditions_failed", "前置条件失败" if zh else "Failed precondition"),
                        ("warnings", "警告" if zh else "Warning")):
         value = receipt.get(key)
         if value:
-            lines.extend(f"{label}: {one_line(v, 240)}" for v in (value if isinstance(value, list) else [value]))
+            for item in value if isinstance(value, list) else [value]:
+                shown = escape_controls(str(item)) if native_view else one_line(item, 240)
+                lines.append(f"{label}: {shown}")
+    if native_view:
+        if view := receipt.get("view_name"):
+            lines.append(("活动视图: " if zh else "Active view: ") + escape_controls(str(view)))
+        if hint := receipt.get("hint"):
+            lines.append(escape_controls(str(hint)))
+        if candidates := receipt.get("candidates"):
+            lines.append(("候选视图: " if zh else "Candidate views: ") + card_json(candidates))
     return "\n".join(lines)[:READ_CHARS]

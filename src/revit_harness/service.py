@@ -13,6 +13,7 @@ from weakref import WeakValueDictionary
 from anyio import CancelScope
 
 from revit_harness import auto
+from revit_harness.cards import OpenViewSpec
 from revit_harness.driver import message_language, form_reply, outcome
 from revit_harness.engine import Harness
 from revit_harness.entry import Entry
@@ -450,7 +451,8 @@ class Service:
         reason = self._reason(thread, session)
         if not reason and self.approvals.prompt:
             spec = stored_spec(p.card["spec"])
-            reason = await self.approvals.prompt(spec, h.ports.revit.pack_for(spec), p.structured)
+            pack = None if isinstance(spec, OpenViewSpec) else h.ports.revit.pack_for(spec)
+            reason = await self.approvals.prompt(spec, pack, p.structured)
         who = self.approvals.confirmed_by
         if p.structured:
             who = self.approvals.call_confirmed_by or who or "designer"
