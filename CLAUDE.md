@@ -45,7 +45,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Keep the card pending if a prompt fails. Client mode requires the owner's
   per-call permission prompt for structured calls. Never accept a caller-provided confirmer.
 - Ask for approval in the MCP client: a request during the call for clients before
-  protocol 2026-07-28, an `input_required` result for later ones. Accept an answer only
+  protocol 2026-07-28, an `input_required` result for later ones. A single-choice
+  form is asked the same way and never approves. Accept an answer only
   for a one-time ticket this server issued for that session and that exact text. The harness window
   (`window.py`) is an owner opt-in (`REVIT_HARNESS_WINDOW=1`), ask mode only, used only
   when the client cannot ask, with Cancel as the default and no keyboard shortcut that

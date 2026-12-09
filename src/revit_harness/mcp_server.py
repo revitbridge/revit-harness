@@ -39,7 +39,10 @@ INSTRUCTIONS = (
     "whether the key is present, whether Revit answers and the confirmation mode. Do not read the package's source, "
     "import revit_harness, start another copy or connect to Revit yourself to check or to act: that bypasses the "
     "designer's approval. Send the designer's words with harness_request and show the returned card or form as it is. "
-    "When several things fit a request, the harness asks; do not choose for the designer."
+    "When several things fit a request, the harness asks; do not choose for the designer. The designer chooses and "
+    "approves in the prompts this server opens in your client. When a card comes back and the confirmation mode is "
+    "ask, call harness_confirm straight away: the client's prompt is the confirmation, so do not also ask the "
+    "designer to type one. Ask in chat text only when a form comes back as a tool result."
 )
 MODEL_HELP = ("Set LLM_BASE_URL, LLM_MODEL and LLM_API_KEY in the environment of the program that starts this "
               "server, or add --models with the absolute path of a models file, then restart the server. List "
@@ -47,7 +50,38 @@ MODEL_HELP = ("Set LLM_BASE_URL, LLM_MODEL and LLM_API_KEY in the environment of
 APPROVAL_KEY = "approve"
 
 
+FORM_KEY = "choose"
+FORM_MESSAGE = "revit-harness needs a choice before it can continue."
 MAX_OPEN_PROMPTS = 64
+MAX_PROMPTS_PER_CALL = 4
+
+
+def form_schema(form):
+    """A flat schema the client can show as a form: one single choice per question.
+    None when a question takes several choices or free text; that form stays a tool result."""
+    questions = (form or {}).get("questions") or []
+    if not questions or any(q.get("multiple") or q.get("allow_other") for q in questions):
+        return None
+    properties = {}
+    for question in questions:
+        choices = [f"{number}. {option['label']}" for number, option in enumerate(question["options"], 1)]
+        properties[question["id"]] = {"type": "string", "title": question["text"], "enum": choices}
+    return {"type": "object", "properties": properties, "required": list(properties)}
+
+
+def form_replies(reply, question_ids):
+    """Option numbers from the client's answer, in question order; None unless every question is answered."""
+    content = getattr(reply, "content", None) or {}
+    if getattr(reply, "action", None) != "accept":
+        return None
+    replies = []
+    for name in question_ids:
+        chosen = content.get(name)
+        number = chosen.split(".", 1)[0] if isinstance(chosen, str) else ""
+        if not number.isdigit():
+            return None
+        replies.append(number)
+    return replies
 
 
 def prompt_hash(prompt):
@@ -335,6 +369,8 @@ class MCPHost:
         self.context = ContextVar("mcp_request")
         self.retry = ContextVar("mcp_retry", default=None)     # this call's params, for input_responses
         self.asking = ContextVar("mcp_asking", default=None)   # the input-required result to return
+        self.confirming = ContextVar("mcp_confirming", default=None)  # the session whose card is being approved
+        self.origin = ContextVar("mcp_origin", default=None)   # this call's validated arguments
         approvals = Approvals.mcp(self.mode, self.prompt, lambda: can_ask(self.context.get()) or window.available(),
                                   options.auto_budget)
         self.service = Service(self.h, approvals, run_label=self.label)
@@ -370,6 +406,7 @@ class MCPHost:
             session_id = getattr(args, "session_id", None)
             token = self.context.set(ctx)
             retry, asking = self.retry.set(params), self.asking.set({})  # a box the worker task can fill
+            origin = self.origin.set(args)
             try:
                 result = await self.dispatch(ctx, args)
                 if (ask := self.asking.get().get("result")) is not None:
@@ -378,6 +415,7 @@ class MCPHost:
                 self.context.reset(token)
                 self.retry.reset(retry)
                 self.asking.reset(asking)
+                self.origin.reset(origin)
             if isinstance(args, Status) and self.budget is not None:
                 result["auto"] = {"budget": self.budget.limit, "used": self.budget.used}
         except Exception as exc:
@@ -415,6 +453,14 @@ class MCPHost:
                 result = await self.service.dismiss(sid)
             elif isinstance(args, Call):
                 result = await self.consume(ctx, self.service.call(args.tool, args.params, args.task))
+            elif (ticket := self.continued(args)) is not None:
+                # The client calls the same tool again with the designer's answer to a prompt
+                # this server issued during it: go on from there, do not start the turn again.
+                sid = ticket["sid"]
+                answers = self.form_answers(ticket)
+                result = (await self.consume(ctx, self.service.turn_answer(sid, answers)) if answers
+                          else await self.service.thread_status(sid))
+                result = await self.follow(ctx, result, left_open=not answers)
             else:
                 if isinstance(args, Request):
                     profile = args.profile or self.h.profile.name
@@ -422,12 +468,13 @@ class MCPHost:
                         sid = (await self.service.thread_start(profile, args.language))["thread_id"]
                     else:
                         self.service.configure_thread(sid, profile, args.language)
-                    stream = self.service.turn_start(sid, args.message, context=args.context)
+                    result = await self.consume(ctx, self.service.turn_start(sid, args.message, context=args.context))
                 elif isinstance(args, Answer):
-                    stream = self.service.turn_answer(sid, args.answers)
+                    result = await self.consume(ctx, self.service.turn_answer(sid, args.answers))
                 else:
-                    stream = self.service.approval_respond(sid, "approve", expected=args.card_id)
-                result = await self.consume(ctx, stream)
+                    result = await self.approve(ctx, sid, args.card_id)
+                if not isinstance(args, Confirm):
+                    result = await self.follow(ctx, result)
             sid = result["session_id"]
             result = self.present(result)
         except Exception as exc:
@@ -479,14 +526,10 @@ class MCPHost:
                 reply = await ctx.session.elicit_form(prompt, schema, related_request_id=ctx.request_id)
             except NoBackChannelError:
                 # A one-time ticket: an answer counts only for a prompt this server issued, once.
-                ticket = secrets.token_urlsafe(16)
-                self.issued[ticket] = (prompt_hash(prompt), self.session_argument())
-                while len(self.issued) > MAX_OPEN_PROMPTS:
-                    self.issued.pop(next(iter(self.issued)))
-                self.asking.get()["result"] = (types.InputRequiredResult(
-                    input_requests={APPROVAL_KEY: types.ElicitRequest(params=types.ElicitRequestFormParams(
-                        message=prompt, requested_schema=schema))},
-                    request_state=ticket))
+                self.issue({"kind": "approve", "sid": self.session_argument(), "hash": prompt_hash(prompt),
+                            "origin": type(self.origin.get()).__name__},
+                           types.ElicitRequest(params=types.ElicitRequestFormParams(
+                               message=prompt, requested_schema=schema)), APPROVAL_KEY)
                 return "client_cannot_ask"  # replaced by the input-required result in call_tool
             except Exception as exc:
                 # Keep the client's own words: "cannot ask" alone hides a fixable incompatibility.
@@ -502,9 +545,67 @@ class MCPHost:
         answer = await asyncio.to_thread(window.ask_yes_no, prompt + WINDOW_QUESTION, WINDOW_TITLE)
         return None if answer == "yes" else "declined"
 
+    async def approve(self, ctx, sid, card_id):
+        token = self.confirming.set(sid)
+        try:
+            return await self.consume(ctx, self.service.approval_respond(sid, "approve", expected=card_id))
+        finally:
+            self.confirming.reset(token)
+
+    async def follow(self, ctx, result, left_open=False):
+        """After a request or an answer, show a single-choice form in the client, so the designer
+        picks there and not in chat text. Approval stays with harness_confirm."""
+        for _ in range(MAX_PROMPTS_PER_CALL):
+            if (left_open or self.mode == "never" or not can_ask(ctx) or result.get("state") != "form"
+                    or self.asking.get().get("result") is not None):
+                break
+            answers = await self.ask_form(ctx, result["session_id"], result.get("form"))
+            if not answers:
+                break
+            result = await self.consume(ctx, self.service.turn_answer(result["session_id"], answers))
+        return result
+
+    def issue(self, entry, request, key):
+        """Hand the client a prompt with a one-time ticket; the call returns input_required."""
+        ticket = secrets.token_urlsafe(16)
+        self.issued[ticket] = entry
+        while len(self.issued) > MAX_OPEN_PROMPTS:
+            self.issued.pop(next(iter(self.issued)))
+        self.asking.get()["result"] = types.InputRequiredResult(input_requests={key: request}, request_state=ticket)
+
+    def continued(self, args):
+        """The ticket of a prompt issued during an earlier round of this same request or answer call."""
+        if not isinstance(args, (Request, Answer)):
+            return None
+        state = getattr(self.retry.get(), "request_state", None)
+        entry = self.issued.get(state) if isinstance(state, str) else None
+        if entry is None or entry["kind"] != "form" or entry["origin"] != type(args).__name__:
+            return None
+        return self.issued.pop(state)
+
+    async def ask_form(self, ctx, sid, form):
+        """Show a single-choice form in the client. Returns the replies, or None when it stays open."""
+        schema = form_schema(form)
+        if schema is None:
+            return None
+        message = self.redactor.clean(FORM_MESSAGE)
+        try:
+            reply = await ctx.session.elicit_form(message, schema, related_request_id=ctx.request_id)
+        except NoBackChannelError:
+            request = types.ElicitRequest(params=types.ElicitRequestFormParams(message=message, requested_schema=schema))
+            self.issue({"kind": "form", "sid": sid, "ask_id": form["ask_id"], "origin": type(self.origin.get()).__name__,
+                        "questions": [q["id"] for q in form["questions"]]}, request, FORM_KEY)
+            return None
+        except Exception:
+            return None
+        return form_replies(reply, [q["id"] for q in form["questions"]])
+
+    def form_answers(self, ticket):
+        responses = getattr(self.retry.get(), "input_responses", None) or {}
+        return form_replies(responses.get(FORM_KEY), ticket["questions"])
+
     def session_argument(self):
-        arguments = getattr(self.retry.get(), "arguments", None) or {}
-        return arguments.get("session_id") if isinstance(arguments, dict) else None
+        return self.confirming.get()
 
     def answered(self, prompt):
         """True or False when this call carries the designer's answer to exactly this prompt, else None."""
@@ -513,7 +614,8 @@ class MCPHost:
         # A ticket is spent by any use: right answer, wrong answer, other card, other session.
         issued = self.issued.pop(state, None) if isinstance(state, str) else None
         responses = getattr(params, "input_responses", None) or {}
-        if issued != (prompt_hash(prompt), self.session_argument()) or APPROVAL_KEY not in responses:
+        if (not issued or issued["kind"] != "approve" or APPROVAL_KEY not in responses
+                or (issued["hash"], issued["sid"]) != (prompt_hash(prompt), self.session_argument())):
             return None  # never asked by this server, already used, or the card changed: ask again
         reply = responses[APPROVAL_KEY]
         action = getattr(reply, "action", None)

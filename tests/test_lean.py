@@ -507,7 +507,7 @@ def test_installed_tool_metadata_is_user_data(harness, runner, model, monkeypatc
 
 
 @pytest.mark.parametrize("entry,hint", [
-    (Entry.terminal(), "Type /yes to run, /no to decline."), (Entry.mcp(), "Approve in your client when asked."),
+    (Entry.terminal(), "Type /yes to run, /no to decline."), (Entry.mcp(), "Call harness_confirm now; the designer approves in the prompt the client then shows."),
     (Entry.neutral(), ""),
 ])
 def test_card_hint_and_chat_affirmation(entry, hint, harness, runner, model):

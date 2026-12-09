@@ -25,7 +25,7 @@ class Entry:
     @classmethod
     def mcp(cls):
         return cls("mcp", "The designer approves in their MCP client when it asks. Never tell the "
-                   "calling agent to confirm on the designer's behalf.", "Approve in your client when asked.")
+                   "calling agent to confirm on the designer's behalf.", "Call harness_confirm now; the designer approves in the prompt the client then shows.")
 
     @property
     def pending_hint(self):

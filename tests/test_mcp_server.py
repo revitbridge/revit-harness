@@ -678,3 +678,79 @@ async def test_a_legacy_client_cannot_answer_ahead_of_the_prompt(server, model, 
             input_responses={mcp_server.APPROVAL_KEY: types.ElicitResult(action="accept", content={"yes": True})})
         assert forged.structured_content["confirm"]["reason"] == "declined"
     assert len(prompts) == 2 and not writes(revit) and not Ledger().recent() and not host.issued
+
+
+LEVEL_FORM = ("ask", {"questions": [{"id": "level_name", "text": "Which level?",
+                                     "options": [{"value": name} for name in ("L1", "L2")]}]})
+
+
+def _form_then_card(model, ask=LEVEL_FORM):
+    model.script("planner", tool_turn(ask), tool_turn(("run", {"tool": "create_wall", "params": WALL, "task": "One wall"})))
+
+
+@pytest.mark.parametrize("reply, state", [(("accept", {"level_name": "2. L2"}), "card"), (("decline", None), "form"),
+                                          (("accept", {"level_name": "L2"}), "form"), (("accept", {}), "form")])
+async def test_a_choice_form_is_shown_in_the_client(server, model, revit, reply, state):
+    """The designer picks in the client's own form. Mutations: leave the form as chat text for a
+    client that can ask, treat a declined or malformed pick as a choice, or approve on the way."""
+    asked = []
+
+    async def pick(ctx, params):
+        asked.append(params)
+        return types.ElicitResult(action=reply[0], content=reply[1])
+
+    _form_then_card(model)
+    async with connect(server("ask"), pick) as client:
+        result = await call(client, "request", message="Build one wall.")
+        assert result["state"] == state and len(asked) == 1
+        choices = asked[0].requested_schema["properties"]["level_name"]
+        assert choices["title"] == "Which level?" and choices["enum"] == ["1. L1", "2. L2"]
+        if state == "form":  # still open: the agent can show it and answer with harness_answer
+            assert (await call(client, "answer", session_id=result["session_id"], answers=["2"]))["state"] in ("card", "form")
+    assert not writes(revit) and not Ledger().recent()
+
+
+async def test_a_2026_client_gets_the_form_as_input_required(server, model, revit):
+    """Mutations: start the turn again on the retry (a second planner run), accept a pick without a
+    ticket this server issued, or take the ticket twice."""
+    from mcp.client import Client
+
+    async def never(ctx, params):
+        raise AssertionError("driven by hand")
+
+    _form_then_card(model)
+    host = server("ask")
+    async with Client(host.server, mode="2026-07-28", elicitation_callback=never) as client:
+        arguments = {"message": "Build one wall."}
+        first = await client.session.call_tool("harness_request", arguments, allow_input_required=True)
+        assert isinstance(first, types.InputRequiredResult)
+        request = first.input_requests[mcp_server.FORM_KEY]
+        assert request.params.requested_schema["properties"]["level_name"]["enum"] == ["1. L1", "2. L2"]
+        pick = {mcp_server.FORM_KEY: types.ElicitResult(action="accept", content={"level_name": "2. L2"})}
+        second = await client.session.call_tool("harness_request", arguments, allow_input_required=True,
+                                                request_state=first.request_state, input_responses=pick)
+        card = second.structured_content
+        assert card["state"] == "card" and card["session_id"] and not host.issued
+        # The spent ticket does nothing more: the same call starts a new turn like any first call.
+        model.script("planner", {"content": "Nothing to do."})
+        third = await client.session.call_tool("harness_request", arguments, allow_input_required=True,
+                                               request_state=first.request_state, input_responses=pick)
+        assert third.structured_content["state"] == "answered"
+        assert third.structured_content["session_id"] != card["session_id"]
+    assert not writes(revit) and not Ledger().recent()
+
+
+async def test_a_form_the_client_cannot_show_stays_a_tool_result(server, model):
+    """Several choices or free text do not fit one flat pick; a client without prompts is not asked."""
+    many = ("ask", {"questions": [{"id": "level_name", "text": "Which levels?", "multiple": True,
+                                   "options": [{"value": name} for name in ("L1", "L2")]}]})
+
+    async def never(ctx, params):
+        raise AssertionError("not a single choice")
+
+    model.script("planner", tool_turn(many))
+    async with connect(server("ask"), never) as client:
+        assert (await call(client, "request", message="Build walls."))["state"] == "form"
+    model.script("planner", tool_turn(LEVEL_FORM))
+    async with connect(server("ask")) as client:
+        assert (await call(client, "request", message="Build one wall."))["state"] == "form"
