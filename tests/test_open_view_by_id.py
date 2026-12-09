@@ -8,6 +8,7 @@ from revit_bridge.mention_cache import DOCUMENT_STAMP
 from revit_bridge.spec.models import projection_hash
 
 from revit_harness import embed
+from revit_harness.engine import answers_for
 from tests.fake_model import text_turn, tool_turn
 from tests.fake_revit import model_handler
 from tests.test_engine import data, harness
@@ -541,3 +542,46 @@ def test_round_two_release_contract():
                      "Activate view: id", "9,007,199,254,740,991", "minProperties", "maxProperties",
                      "<name> (<type>, <level>, id <n>)"):
             assert term in doc
+
+
+@pytest.mark.parametrize("name", [" Lobby", "Lobby ", "N" * 600], ids=["leading", "trailing", "long"])
+@pytest.mark.parametrize("by_number", [False, True], ids=["web", "number"])
+def test_a_written_label_can_always_be_answered(name, by_number, harness, runner, model, revit):
+    """Mutation: show Revit text that the answer check refuses (edge spaces, over 500 characters)."""
+    rows = [dict(FLOOR, Name=name), dict(CEILING, Name=name)]
+    revit.handler = model_handler(view_rows=rows)
+    h = harness()
+    session = h.session()
+    model.script("planner", tool_turn(query()), tool_turn(ask([{"value": 321}, {"value": 322}])), tool_turn(by_id(322)))
+    form, = data(runner.run(h.collect(h.message, session, "Open it")), "questions")
+    shown = form["questions"][0]["options"]
+    labels = [o["label"] for o in shown]
+    assert len(set(labels)) == 2 and all(x == x.strip() and 0 < len(x) <= 500 for x in labels)
+    assert "id 322" in labels[1] or labels[1].endswith("characters)")
+    answer = (answers_for(form, ["2"]) if by_number
+              else {"ask_id": form["ask_id"], "items": [{"id": form["questions"][0]["id"], **shown[1]}]})
+    card, = data(runner.run(h.collect(h.message, session, "That one", answers=answer)), "spec")
+    assert card["card"].startswith("Activate view: id 322, CeilingPlan - ")
+
+
+def test_an_omitted_label_shows_the_single_read_label(harness, runner, model, revit):
+    """Mutations: show the raw value for a level whose name the read returned, or keep a trailing space."""
+    original = model_handler(view_rows=[FLOOR, CEILING])
+    names = []
+
+    def with_levels(request):
+        reply = original(request)
+        if "CategoryNames" in request.get("params", {}).get("code", ""):
+            snapshot = json.loads(reply["result"]["result"])
+            snapshot["Levels"][0]["Name"] = "Ground "
+            names[:] = [(level["Id"], level["Name"]) for level in snapshot["Levels"][:2]]
+            return revit.code_result(request["id"], snapshot)
+        return reply
+
+    revit.handler = with_levels
+    h = harness()
+    form = {"id": "level", "text": "Which level?", "options": [{"value": 1}, {"value": 2}]}
+    model.script("planner", tool_turn(("query", {"kind": "levels", "args": {}})), tool_turn(("ask", {"questions": [form]})))
+    shown, = data(runner.run(h.collect(h.message, h.session(), "Choose a level")), "questions")
+    assert [n for n, _ in names] == [1, 2] and names[1][1] not in ("1", "2")
+    assert [o["label"] for o in shown["questions"][0]["options"]] == ["Ground", names[1][1]]

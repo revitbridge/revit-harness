@@ -16,6 +16,8 @@
   tool and a label that no read returned is replaced, not refused. Earlier
   versions refused it, which cost a model request each time the model added
   or translated a word. A value that no read returned is still refused. A
+  written label is trimmed, falls back to the value when the Revit name is
+  empty, and is cut to 500 characters, so every shown choice can be answered. A
   remembered view ID is shown as `<name> (<type>, <level>, id <n>)`, omitting
   the level when absent. By-ID activation and choice values
   share the browser-safe ceiling of 9,007,199,254,740,991. For larger IDs,

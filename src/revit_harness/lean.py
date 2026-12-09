@@ -209,6 +209,15 @@ def functions(shortened, *, can_look=False, can_open_view=False, can_list_views=
     return tools
 
 
+def _shown(label, value):
+    """Fit Revit text to the limits every answer must pass: trimmed, not empty, at most 500 characters."""
+    text = str(label).strip() or str(value).strip()
+    if len(text) <= 500:
+        return text
+    suffix = f"... ({len(text)} characters)"
+    return text[:500 - len(suffix)].rstrip() + suffix
+
+
 def _read_label(question_id, opt, view, reads):
     """The text shown for a choice comes from the Revit read, never from the model."""
     key = compact(opt.value)
@@ -321,10 +330,10 @@ async def _dispatch(name, args, session, reads, lines, shortened):
         for question in form.questions:
             views = [session.queried_views.get(o.value) if type(o.value) is int else None for o in question.options]
             for opt, view in zip(question.options, views):
-                opt.label = _read_label(question.id, opt, view, reads)
+                opt.label = _shown(_read_label(question.id, opt, view, reads), opt.value)
             if len({opt.label for opt in question.options}) != len(question.options):
                 for opt, view in zip(question.options, views):
-                    opt.label = view.choice_label() if view else opt.label
+                    opt.label = _shown(view.choice_label(), opt.value) if view else opt.label
         event = form.event()
         return ToolOutcome({"awaiting_designer": True}, questions_event=event)
     raise ValueError(f"unknown function {name}")
