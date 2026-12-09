@@ -316,7 +316,8 @@ async def _dispatch(name, args, session, reads, lines, shortened):
                 if (compact(opt.value), opt.label) in reads.values:
                     continue
                 if not view or opt.label not in (view.choice_label(), view.choice_label(include_id=False)):
-                    raise ValueError(f"{question.id}: option {opt.label!r} must come from a Revit read")
+                    raise ValueError(f"{question.id}: option {opt.label!r} must come from a Revit read. "
+                                     "Copy the label exactly as the read returned it; do not translate it or add words.")
         event = form.event()
         return ToolOutcome({"awaiting_designer": True}, questions_event=event)
     raise ValueError(f"unknown function {name}")
