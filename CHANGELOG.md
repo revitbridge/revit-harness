@@ -96,6 +96,16 @@
   once. The MCP server writes its diagnostics from a background thread and
   drops them when 1000 are waiting, so a client that stops reading stderr does
   not stop the server. `app-server` writes stderr as UTF-8.
+- The trace shows how much of a reply was thinking. A `--trace` row has
+  `reasoning` (the provider's reasoning token count, null when it reports
+  none; `output` is unchanged), `finish` and `cut`. A `--trace-requests` file
+  has `reasoning_text`, `reasoning_chars`, `text_chars`, `finish`, `usage` and
+  `ended`, and is written for a cut, cancelled or failed call with what had
+  arrived. The `usage` event and a turn result's usage totals carry
+  `reasoning`.
+- At exit the MCP server waits up to one second for its queued diagnostics,
+  so a startup error is written and a reader that stopped reading does not
+  hold the exit.
 - `nearest_tools` rows now carry each tool's `parameters`. A cut reply and a
   turn at the model-request limit carry `nearest_tools` where a calling
   program waits. A refused `harness_call` names `harness_tools`, and the

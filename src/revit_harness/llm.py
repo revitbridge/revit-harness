@@ -411,10 +411,29 @@ class CallStats:
     retried: bool = False
     # The reply ended at its output limit: whatever it holds (text, a tool call) may be incomplete.
     cut: bool = False
+    # Reasoning tokens as the provider counted them (already part of ``usage.output`` where the
+    # provider includes them there); None when it reported none.
+    reasoning: int | None = None
+    # The reply's finish reason as sent: stop, length, tool_calls...; for the responses api the
+    # status, or the reason a reply is incomplete. None when none arrived.
+    finish: str | None = None
+    # Reasoning the provider streamed in plain form, for the opt-in request trace only. Never
+    # the encrypted content, and not kept for a call that carries an image.
+    reasoning_parts: list[str] = field(default_factory=list, repr=False)
     # Opt-in body observer. It receives the exact JSON payload, never HTTP headers.
     request_bodies: list[dict] | None = field(default=None, repr=False)
     # Shared only by calls in one turn. Each image URL maps to its full base64 body.
     image_marker_cache: dict[str, str] | None = field(default=None, repr=False)
+
+
+FINISH_CHARS = 40             # a finish reason is a short word
+REASONING_TEXT_CHARS = 400_000  # plain reasoning kept per call for the request trace
+
+
+def _keep_reasoning(stats: CallStats, text: str) -> None:
+    kept = sum(map(len, stats.reasoning_parts))
+    if kept < REASONING_TEXT_CHARS:
+        stats.reasoning_parts.append(clean_surrogates(text[:REASONING_TEXT_CHARS - kept]))
 
 
 # The largest count taken as a number: beyond it a value is not a token count (and could
@@ -814,13 +833,20 @@ async def stream_completion(
                             # repeat a running total, some split it over chunks. A later number
                             # replaces an earlier one; a missing one erases nothing.
                             stats.usage = stats.usage.merged(parse_usage(chunk["usage"]))
+                            thought = _count(_sub(chunk["usage"], "completion_tokens_details").get("reasoning_tokens"))
+                            if thought is not None:
+                                stats.reasoning = thought
                         choices = chunk.get("choices") or []
                         if not choices:
                             continue
                         choice = choices[0] if isinstance(choices[0], dict) else {}
                         if choice.get("finish_reason"):
                             finish = str(choice["finish_reason"])
+                            stats.finish = clean_surrogates(finish[:FINISH_CHARS])
                         delta = choice.get("delta") or {}
+                        thinking = delta.get("reasoning_content") or delta.get("reasoning")
+                        if isinstance(thinking, str) and not image_bodies:
+                            _keep_reasoning(stats, thinking)
                         token = delta.get("content")
                         if token:
                             wrote = True
@@ -1041,6 +1067,11 @@ async def stream_responses(
     if not isinstance(data, dict):
         raise LLMError("Model endpoint answered with something that is not a responses api object", status=502)
     stats.usage = parse_responses_usage(data.get("usage"))
+    stats.reasoning = _count(_sub(data.get("usage") if isinstance(data.get("usage"), dict) else {},
+                                  "output_tokens_details").get("reasoning_tokens"))
+    reason = data.get("incomplete_details") if isinstance(data.get("incomplete_details"), dict) else {}
+    ended = reason.get("reason") if data.get("status") == "incomplete" and reason.get("reason") else data.get("status")
+    stats.finish = clean_surrogates(str(ended)[:FINISH_CHARS]) if isinstance(ended, str) and ended else None
     if data.get("status") == "failed":
         if image_bodies:
             raise LLMError("Model endpoint reported the response failed", status=502)
@@ -1051,6 +1082,12 @@ async def stream_responses(
     output = data.get("output") if isinstance(data.get("output"), list) else []
     _check_reply(output, llm.api_key)
     text, calls = _reply_parts(output)
+    if not image_bodies:
+        for item in output:
+            if isinstance(item, dict) and item.get("type") == "reasoning":
+                for part in item.get("summary") or []:  # the plain summary; never encrypted_content
+                    if isinstance(part, dict) and isinstance(part.get("text"), str):
+                        _keep_reasoning(stats, part["text"])
     if image_bodies:
         await asyncio.to_thread(_check_image_echo, text, image_bodies, calls)
     _check_reply(text, llm.api_key)

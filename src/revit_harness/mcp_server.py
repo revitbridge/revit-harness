@@ -1158,6 +1158,13 @@ class MCPHost:
 
 async def serve(options):
     output = Output(options, Redactor()).background()  # a client that stops reading stderr must not stop the loop
+    try:
+        return await _serve(options, output)
+    finally:
+        output.flush()  # at most a second: a startup error is not lost, a blocked reader does not hold the exit
+
+
+async def _serve(options, output):
     host = None
 
     def show_warning(message, category, filename, lineno, file=None, line=None):

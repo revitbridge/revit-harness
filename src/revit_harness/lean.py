@@ -110,10 +110,13 @@ class Turn:
         ms = int((current().clock.monotonic() - started) * 1000)
         counts = stats.usage.as_dict()
         trace_fields = {"failed": True} if failed and getattr(self.calls_log, "include_failed", False) else {}
+        reasoning = None if failed else stats.reasoning
+        if getattr(self.calls_log, "include_details", False):
+            trace_fields.update(reasoning=reasoning, finish=stats.finish, cut=stats.cut)
         await asyncio.to_thread(self.calls_log.record_call, session_id=self.session.session_id, turn=self.turn,
                                 round=round_no, role=role, model=model, usage=counts, ms=ms,
                                 run_label=self.run_label, mode=self.profile.name, **trace_fields)
-        return Event("usage", {"role": role, "model": model, "round": round_no, **counts, "ms": ms})
+        return Event("usage", {"role": role, "model": model, "round": round_no, **counts, "reasoning": reasoning, "ms": ms})
 
     async def completion(self, role, target, context, tools, parts, calls):
         """Stream one metered request, collecting the text and native calls for its loop."""

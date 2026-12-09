@@ -300,11 +300,37 @@ milliseconds and input, output, cache-read and cache-write tokens. Unknown
 counts are JSON null. Failed or interrupted calls carry `"failed": true` in
 the trace and can have a row without an engine usage event.
 
+Each row also says how much of the reply was thinking. `reasoning` is the
+provider's own count of reasoning tokens
+(`completion_tokens_details.reasoning_tokens`, or
+`output_tokens_details.reasoning_tokens` on the responses api), null when the
+provider reports none and for a failed or cancelled call. `output` is
+unchanged: nothing is added to it or taken off, so where a provider counts
+thinking inside its output tokens, `reasoning` is a part of `output`.
+`finish` is the reply's finish reason as sent (`stop`, `length`,
+`tool_calls`; on the responses api the status, or the reason a reply is
+incomplete), and `"cut": true` marks a reply that ended at its output limit.
+The engine's `usage` event and the per-role usage totals of a turn result
+carry `reasoning` too; a total sums the calls that reported a number and is
+null when none did.
+
 `--trace-requests requests` also writes numbered JSON files with the outgoing
 request body, reply text and any returned tool calls. The directory can be
 reused across runs. These files contain prompts, model data and conversation
 history. Only enable them when you intend to retain that content. Headers
 are excluded and configured credentials are redacted on output. Image parts are recorded only as byte counts and SHA-256 hashes.
+
+The file of a call shows its input, output and thinking together. Besides
+`request`, `reply` and `tool_calls` it has `reasoning_text` (the reasoning the
+provider streamed in plain form: `reasoning_content` or `reasoning` deltas of
+a chat reply, the summary text of a responses reply; never the encrypted
+content; null when the provider sent none, and not kept for a call that
+carries an image), `reasoning_chars`, `text_chars`, `finish`, `usage` (input,
+output, cache_read, cache_write, reasoning) and `ended`: `completed`, `cut`
+(the output limit), `cancelled` (the planner's time budget or a closed
+stream) or `failed: <error type>`. A cut, cancelled or failed call is still
+written with what had arrived. Reasoning text is redacted like the rest of
+the file, and at most 400,000 characters of it are kept per call.
 
 ## The lean loop
 

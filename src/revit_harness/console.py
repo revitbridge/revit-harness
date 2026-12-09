@@ -8,6 +8,7 @@ import re
 import signal
 import sys
 import threading
+import time
 import traceback
 from contextlib import aclosing, contextmanager
 from pathlib import Path
@@ -27,6 +28,7 @@ _TERMINAL_CONTROLS = {code: json.dumps(chr(code))[1:-1] for code in (*range(32),
 _TERMINAL_CONTROLS.update({ord("\n"): "\n", ord("\t"): "    "})
 
 
+EXIT_FLUSH_SECONDS = 1.0  # how long a server waits at exit for its queued diagnostics
 DIAGNOSTIC_QUEUE = 1000  # diagnostics a server holds for a client that reads stderr slowly
 
 
@@ -87,6 +89,15 @@ class Output:
             self.queued = queue.Queue(maxsize=size)
             threading.Thread(target=self._drain, name="revit-harness-diagnostics", daemon=True).start()
         return self
+
+    def flush(self, seconds=EXIT_FLUSH_SECONDS):
+        """Wait until the queued diagnostics are written, at most ``seconds``: a startup error must
+        reach the owner, and a reader that stopped reading must not hold the exit."""
+        if self.queued is None:
+            return
+        deadline = time.monotonic() + seconds
+        while self.queued.unfinished_tasks and time.monotonic() < deadline:
+            time.sleep(0.01)
 
     def _drain(self):
         while True:

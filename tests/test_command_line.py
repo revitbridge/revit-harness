@@ -256,7 +256,9 @@ def test_responses_trace_matches_provider(cli, provider, tmp_path):
     result = cli("run", "Test", "--trace-requests", "requests")
     assert result.code == 0
     dump = (tmp_path / "requests/000001.json").read_text(encoding="utf-8")
-    assert json.loads(dump) == {"request": provider.sent[0]["body"], "reply": "OK"}
+    assert json.loads(dump) == {"request": provider.sent[0]["body"], "reply": "OK", "reasoning_text": None,
+                                "reasoning_chars": 0, "text_chars": 2, "finish": "completed", "ended": "completed",
+                                "usage": dict.fromkeys(("input", "output", "cache_read", "cache_write", "reasoning"))}
     assert provider.sent[0]["authorization"] not in dump and FAKE_KEY not in dump
 
 

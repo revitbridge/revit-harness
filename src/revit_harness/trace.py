@@ -1,4 +1,5 @@
 """Model-call accounting and opt-in request capture for one CLI session."""
+import asyncio
 import base64
 import bisect
 import hashlib
@@ -13,7 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from revit_harness import ports
-from revit_harness.llm import clean_surrogates
+from revit_harness.llm import _count as llm_count, clean_surrogates
 
 
 # Character escapes as code and JSON write them: \uXXXX, \UXXXXXXXX and \x with one to four
@@ -162,6 +163,7 @@ REDACTION_PASSES = 3
 class CallTrace(ports.MemoryCallLog):
     """Usage and request capture shared by active conversations."""
     include_failed = True
+    include_details = True  # takes reasoning, finish and cut for each call
 
     def __init__(self, path: Path | None, directory: Path | None, redactor: Redactor):
         super().__init__()
@@ -184,10 +186,13 @@ class CallTrace(ports.MemoryCallLog):
             self.number = max((int(p.stem) for p in directory.glob("*.json")
                                if p.stem.isascii() and p.stem.isdecimal() and len(p.stem) <= 12), default=0)
 
-    def record_call(self, *, failed=False, **fields):
+    def record_call(self, *, failed=False, reasoning=None, finish=None, cut=False, **fields):
         with self._record_lock:
             super().record_call(**fields)
-            self.rows[-1].update(entry=self.entry.get(), profile=fields.get("mode"))
+            self.rows[-1].update(entry=self.entry.get(), profile=fields.get("mode"),
+                                 reasoning=llm_count(reasoning), finish=finish)
+            if cut:
+                self.rows[-1]["cut"] = True
             if failed:
                 self.rows[-1]["failed"] = True
                 self._failed_rounds[fields["session_id"]].add((fields["turn"], fields["round"]))
@@ -214,7 +219,7 @@ class CallTrace(ports.MemoryCallLog):
             except Exception:
                 pass
 
-    def dump(self, request, reply, calls):
+    def dump(self, request, reply, calls, details=None):
         try:
             while True:
                 self.number += 1
@@ -227,6 +232,8 @@ class CallTrace(ports.MemoryCallLog):
                 data = {"request": request_projection(request), "reply": reply}
                 if calls:
                     data["tool_calls"] = calls
+                if details:
+                    data.update(details)
                 json.dump(self.redactor.clean(data), out, ensure_ascii=False)
         except OSError as exc:
             self._unwritten(exc)
@@ -248,6 +255,12 @@ class CallTrace(ports.MemoryCallLog):
                     total[field] = None
                 else:
                     total[field] += row[field]
+            # Thinking tokens where the provider counted them: summed over the calls that report
+            # a number, None when none does (most providers report none).
+            if row.get("reasoning") is not None:
+                total["reasoning"] = (total.get("reasoning") or 0) + row["reasoning"]
+            else:
+                total.setdefault("reasoning", None)
         return [{"role": role, "model": model, **counts} for (role, model), counts in groups.items()]
 
 
@@ -267,6 +280,7 @@ class ObservedModels(ports.FileModels):
             stats.request_bodies = []
             parts = []
             calls = []
+            ended = "completed"
             try:
                 async with aclosing(source):
                     async for item in source:
@@ -275,8 +289,20 @@ class ObservedModels(ports.FileModels):
                         else:
                             calls.extend(call.as_message_part() for call in item)
                         yield item
+            except (asyncio.CancelledError, GeneratorExit):
+                ended = "cancelled"  # stopped from outside: the planner's time budget, a closed stream
+                raise
+            except BaseException as exc:
+                ended = "failed: " + type(exc).__name__
+                raise
             finally:
+                # What arrived is written whatever ended the call, with the reason it ended.
+                text, thinking = "".join(parts), "".join(stats.reasoning_parts)
+                details = {"reasoning_text": thinking or None, "reasoning_chars": len(thinking),
+                           "text_chars": len(text), "finish": stats.finish,
+                           "ended": "cut" if stats.cut and ended == "completed" else ended,
+                           "usage": {**stats.usage.as_dict(), "reasoning": stats.reasoning}}
                 for i, body in enumerate(stats.request_bodies):
                     last = i == len(stats.request_bodies) - 1
-                    trace.dump(body, "".join(parts) if last else "", calls if last else [])
+                    trace.dump(body, text if last else "", calls if last else [], details if last else None)
         return capture()
