@@ -66,6 +66,9 @@ def outcome(harness, session, turn_events, *, redactor) -> dict:
             saved = event.data.get("saved_tool") if isinstance(event.data, dict) else None
             if isinstance(saved, dict) and saved.get("saved") is True:
                 result["new_tools"] = [{"name": saved["name"], "description": saved["description"]}]
+        elif event.name == "no_tool_fits":
+            result.update(no_tool_fits=True, nearest_tools=event.data["nearest_tools"],
+                          no_tool_reason=event.data["reason"])
         elif event.name == "error":
             errors.append(event.data)
     if form := harness.pending_form(session):

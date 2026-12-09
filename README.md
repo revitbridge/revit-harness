@@ -493,6 +493,37 @@ description for the tool the code is saved as, and `considered`: the installed
 tools the author looked at, each as `tool_name: why it does not fit` with a
 reason of at least 20 characters.
 
+Who writes the code depends on the entry. In `run`, `chat` and `bench` the
+planner is offered `write_code`. Under `mcp` and `app-server` a calling
+program is present and the planner is not: a planner that writes code spends
+minutes of one model call on it, and the calling agent writes it faster. There
+the planner has a `no_tool_fits` function instead and is told to call it at
+once. The turn ends after that one model request, and the result carries
+`no_tool_fits: true`, `no_tool_reason` and `nearest_tools` (names and
+descriptions of the installed tools closest to the request). The MCP result's
+text tells the agent to write the C# and submit it with `harness_code`, listing
+those tools in `considered`. `harness_code` is accepted either way. To let the
+planner write code there as well, the owner starts the server with
+`revit-harness mcp --planner-code` or `revit-harness app-server --planner-code`.
+
+The code is a C# method body, already inside a transaction, with only
+`document` and `parameters` in scope, ending with `return <object>;`.
+`{name}` is a placeholder only when `name` is a declared parameter: inside an
+ordinary string literal, or bare for a number or boolean. All other braces are
+plain C# and reach Revit as written: `new List<CurveLoop>{outer}`, object
+initializers, lambda bodies and interpolated strings need no escaping. The
+bridge's pack format reads every `{identifier}` as a placeholder, so in the
+template it saves the harness respells such braces without changing what the
+code means: `{x}` becomes `{ x }` in code and comments, the opening brace
+becomes its unicode escape (`\u007b`) in an ordinary string literal, and `{{x}}` in an interpolated
+string gets an empty hole after the doubled brace. The first run uses the code
+as submitted. Such text inside a verbatim, raw or character literal cannot be
+kept in a saved tool and is refused with its name (`invalid_tool`).
+
+Problems with the arguments (a missing default, a bad name, a short reason,
+code past the limits) are reported together in one refusal (`invalid_args`),
+numbered.
+
 Before any card the harness checks, in this order:
 
 1. Keys and size. A request that contains a configured key value, typed
@@ -509,8 +540,7 @@ Before any card the harness checks, in this order:
    with the candidates' names and descriptions.
 3. The tool is validated as a bridge pack and its code is rendered with the
    declared defaults. Every parameter needs a default: the first run uses
-   them. A `{name}` placeholder goes inside an ordinary string literal, or
-   bare for a number or boolean.
+   them.
 4. The bridge's sandbox review.
 5. A compile check in Revit that runs nothing. An add-in that cannot compile
    without running gets no `write_code`, and `harness_code` is refused.
@@ -542,7 +572,14 @@ execution report stands and names the failure. The terminal chat prints the
 same line and has no review step of its own; the MCP tool
 `harness_review_tools` is where the designer keeps or discards new tools.
 
-Set `write_code: false` on a profile to turn both routes off for it.
+Set `write_code: false` on a profile to turn both routes off for it: the
+planner then gets neither `write_code` nor `no_tool_fits`.
+
+A planner reply that ends at its output limit is not used and not sent again:
+half a tool call cannot be run, and asking again costs the same time and ends
+the same way. The turn ends with the error `planner_output_cut` and the advice
+to narrow the request to one step or, on MCP, to submit code with
+`harness_code`. The limit itself is unchanged.
 
 The planner and optional looker share up to four model requests per designer turn. To lower that
 limit for `--profile lean`, set its budget in the harness file.

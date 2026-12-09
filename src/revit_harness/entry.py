@@ -12,6 +12,9 @@ class Entry:
     name: str
     confirm_step: str = _NEUTRAL
     card_hint: str = ""
+    # Whether the planner is offered write_code. Off where a calling agent is present: the agent
+    # writes the code and submits it, and the planner only says that no tool fits.
+    planner_code: bool = True
 
     @classmethod
     def neutral(cls):
@@ -25,7 +28,8 @@ class Entry:
     @classmethod
     def mcp(cls):
         return cls("mcp", "The designer approves in their MCP client when it asks. Never tell the "
-                   "calling agent to confirm on the designer's behalf.", "Call harness_confirm now; the designer approves in the prompt the client then shows.")
+                   "calling agent to confirm on the designer's behalf.", "Call harness_confirm now; the designer approves in the prompt the client then shows.",
+                   planner_code=False)
 
     @property
     def pending_hint(self):

@@ -409,6 +409,8 @@ class CallStats:
     accepted: bool = False
     asked_usage: bool = False
     retried: bool = False
+    # The reply ended at its output limit: whatever it holds (text, a tool call) may be incomplete.
+    cut: bool = False
     # Opt-in body observer. It receives the exact JSON payload, never HTTP headers.
     request_bodies: list[dict] | None = field(default=None, repr=False)
     # Shared only by calls in one turn. Each image URL maps to its full base64 body.
@@ -853,6 +855,8 @@ async def stream_completion(
         await asyncio.to_thread(_check_image_echo, text, image_bodies, assembled)
         if text:
             yield text
+    if finish == "length" and stats is not None:
+        stats.cut = True
     if finish == "length" and not wrote and not assembled:
         raise output_limit_error(max_tokens_param, max_tokens)
     if memory is not None:
@@ -1051,6 +1055,8 @@ async def stream_responses(
         await asyncio.to_thread(_check_image_echo, text, image_bodies, calls)
     _check_reply(text, llm.api_key)
     incomplete = data.get("incomplete_details") if isinstance(data.get("incomplete_details"), dict) else {}
+    if data.get("status") == "incomplete" and incomplete.get("reason") == "max_output_tokens" and stats is not None:
+        stats.cut = True
     if (data.get("status") == "incomplete" and incomplete.get("reason") == "max_output_tokens"
             and not text and not calls):
         raise output_limit_error("max_output_tokens", max_tokens)

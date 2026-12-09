@@ -47,8 +47,9 @@ INSTRUCTIONS = (
     "approves in the prompts this server opens in your client. When a card comes back and the confirmation mode is "
     "ask, call harness_confirm straight away: the client's prompt is the confirmation, so do not also ask the "
     "designer to type one. Ask in chat text only when a form comes back as a tool result. "
-    "When no installed tool fits, the harness may run code written for the request and save it as a new tool: "
-    "such a result carries new_tools. Do not stop the work for them. Once the designer has granted every change, "
+    "When no installed tool fits, harness_request answers with no_tool_fits and the nearest tools: write the "
+    "C# yourself and submit it with harness_code, whose description states its rules. A successful run is saved "
+    "as a new tool: such a result carries new_tools. Do not stop the work for them. Once the designer has granted every change, "
     "a deletion or another hard-to-undo change comes back as agent_review_required instead of a prompt, from "
     "harness_call and harness_code too: check it against the designer's request, then approve it only with "
     "harness_confirm, giving the session_id, the card_id, review and a reason, and decline it when the request "
@@ -60,6 +61,8 @@ MODEL_HELP = ("Set LLM_BASE_URL, LLM_MODEL and LLM_API_KEY in the environment of
               "server, or add --models with the absolute path of a models file, then restart the server. List "
               "variable names in the client's configuration, never a key value. harness_call works without a model.")
 APPROVAL_KEY = "approve"
+NO_TOOL_HOW = (" Write the C# for this yourself and submit it with harness_code. List each tool in nearest_tools "
+               "in considered as 'tool_name: reason it does not fit'.")
 
 
 REVIEW_KEY = "review"
@@ -194,16 +197,27 @@ class Code(Arguments):
     duplicate of an installed tool, reviews and compiles the code, and prepares a code card the designer
     approves under the server confirmation mode. It never runs in the auto, client or never modes. Under
     the designer's grant for every change, code that passes every check runs without a prompt and is
-    reported. A successful run is saved as the named tool and listed for the designer's review."""
+    reported. A successful run is saved as the named tool and listed for the designer's review.
+    Rules: the code is a C# method body, already inside a transaction, with only document and parameters
+    in scope, ending with return <object>;. At most 120 lines, 8000 characters and 400 characters per
+    line: split larger work into several tools. {name} is a placeholder only when name is a declared
+    parameter; all other braces are plain C#. Every parameter needs a default. Code an installed tool
+    already has is refused. A refusal lists every problem it found."""
 
     task: str = Field(description="One sentence: what the code does.")
-    code: str = Field(description="A C# method body with document and parameters in scope, already inside a "
-                                  "transaction, ending with return <object>;. Write {name} for a declared parameter.")
-    name: str = Field(description="snake_case name the tool is saved under.")
-    description: str = Field(description="What the tool does, its inputs and what it returns.")
-    considered: list[str] = Field(description="Installed tools you looked at, each as 'tool_name: why it does not fit'.")
+    code: str = Field(description="A C# method body: only document and parameters are in scope, a transaction is "
+                                  "open, end with return <object>;. At most 120 lines, 8000 characters, 400 per "
+                                  "line. Write {name} for a declared parameter: inside an ordinary string literal, "
+                                  "or bare for a number or boolean.")
+    name: str = Field(description="snake_case name the tool is saved under: a lowercase letter, then 2 to 63 "
+                                  "lowercase letters, digits or _. A name that exists is refused.")
+    description: str = Field(description="What the tool does, its inputs and what it returns, in at most 500 characters.")
+    considered: list[str] = Field(description="Installed tools you looked at, each as 'tool_name: reason it does "
+                                              "not fit', the reason at least 20 characters. A similar tool that "
+                                              "is not listed is refused with its name.")
     parameters: list[dict] = Field(default_factory=list, description="Optional parameter objects {name, type, "
-                                   "description, default, unit}. The first run uses the defaults.")
+                                   "description, default, unit}. Every parameter needs a default: the first run "
+                                   "uses the defaults, so set them to this request's values.")
     session_id: str | None = Field(None, description=SESSION_ID + " Omit to use a new session.")
 
 
@@ -271,6 +285,10 @@ TURN_RESULT = {
         "granted": {"type": "boolean", "description": "This change ran under the designer's standing grant."},
         "tools_to_review": {**TOOL_ROWS, "description": "New tools awaiting the designer's keep-or-discard choice."},
         "kept": NAMES, "discarded": NAMES, "still_pending": NAMES,
+        "no_tool_fits": {"type": "boolean", "description": "No installed tool can do the request: write the code "
+                                                           "and submit it with harness_code."},
+        "nearest_tools": {**TOOL_ROWS, "description": "With no_tool_fits: the closest installed tools, for considered."},
+        "no_tool_reason": {"type": "string"},
         "not_deleted": {"type": "object", "description": "Discarded names whose pack was left alone, with the reason."},
         "errors": {"type": "array", "items": {"type": "object"}},
         "usage": {"type": "array", "items": {"type": "object"},
@@ -614,6 +632,8 @@ class MCPHost:
                     result = await self.follow(ctx, result)
             sid = result["session_id"]
             result = self.present(result)
+            if result.get("no_tool_fits"):
+                result["text"] = (result.get("text") or "") + NO_TOOL_HOW
             if self.asking.get().get("granted") and "execution" in result:
                 result["granted"] = True
             if (entry := self.asking.get().get("reviewed")) and "execution" in result:

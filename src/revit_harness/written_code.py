@@ -6,13 +6,16 @@ Nothing here executes code: the card it builds is run by the engine after approv
 from __future__ import annotations
 
 import asyncio
+import bisect
 import json
 import re
+import secrets
 import tempfile
 from copy import deepcopy
 from pathlib import Path
 
 from revit_bridge.capabilities import ToolStore
+from revit_bridge.capabilities.template import CODE, PLACEHOLDER_RE, STRING, Lexer
 from revit_bridge.revit import sandbox
 from revit_bridge.spec.rules import validate_spec
 
@@ -34,6 +37,7 @@ MAX_DIAGNOSTICS = 8
 FIELDS = ("task", "code", "parameters", "name", "description", "considered")
 REQUIRED = ("task", "code", "name", "description", "considered")
 TOOL_NAME = re.compile(r"[a-z][a-z0-9_]{2,63}")
+_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
 CANNOT_COMPILE = ("This Revit add-in cannot compile code without running it, so written code cannot be checked. "
                   "Nothing was proposed. Use an installed tool, or tell the designer the add-in needs an update.")
 _STOP_WORDS = frozenset("a an the of on in to with and or for by at from into between all every each one this that "
@@ -45,45 +49,67 @@ def refused(code: str, message: str, **extra) -> ToolOutcome:
 
 
 def arguments(args) -> dict:
-    """The request with its shapes checked. ValueError names what is wrong, never a value."""
+    """The request with its shapes checked. ValueError names everything that is wrong at once,
+    never a value, so one refusal is enough to fix the call."""
     if not isinstance(args, dict):
         raise ValueError("arguments must be a JSON object")
+    problems = []
     unknown = [key for key in args if key not in FIELDS]
     missing = [key for key in REQUIRED if key not in args]
     if unknown or missing:
-        raise ValueError(f"write_code takes {', '.join(FIELDS)} (parameters is optional). "
-                         f"Unknown: {', '.join(map(str, unknown[:8])) or 'none'}. Missing: {', '.join(missing) or 'none'}.")
-    task, code, name, description = (args[key] for key in ("task", "code", "name", "description"))
-    if not isinstance(task, str) or not one_line(task, TASK_LIMIT):
-        raise ValueError("task must be one sentence saying what the code does")
-    if not isinstance(code, str) or not code.strip():
-        raise ValueError("code must be C# text")
-    if not isinstance(name, str) or not TOOL_NAME.fullmatch(name):
-        raise ValueError("name must be snake_case: a lowercase ASCII letter, then 2 to 63 lowercase letters, digits or _")
-    if not isinstance(description, str) or not 0 < len(" ".join(description.split())) <= DESCRIPTION_LIMIT:
-        raise ValueError(f"description must say what the tool does, its inputs and what it returns, "
-                         f"in at most {DESCRIPTION_LIMIT} characters")
+        problems.append(f"write_code takes {', '.join(FIELDS)} (parameters is optional). "
+                        f"Unknown: {', '.join(map(str, unknown[:8])) or 'none'}. Missing: {', '.join(missing) or 'none'}")
+    task, code, name, description = (args.get(key) for key in ("task", "code", "name", "description"))
+    if "task" in args and (not isinstance(task, str) or not one_line(task, TASK_LIMIT)):
+        problems.append("task must be one sentence saying what the code does")
+    if "code" in args:
+        if not isinstance(code, str) or not code.strip():
+            problems.append("code must be C# text")
+    if "name" in args and (not isinstance(name, str) or not TOOL_NAME.fullmatch(name)):
+        problems.append("name must be snake_case: a lowercase ASCII letter, then 2 to 63 lowercase letters, digits or _")
+    if "description" in args and (not isinstance(description, str)
+                                  or not 0 < len(" ".join(description.split())) <= DESCRIPTION_LIMIT):
+        problems.append("description must say what the tool does, its inputs and what it returns, "
+                        f"in at most {DESCRIPTION_LIMIT} characters")
     parameters = args.get("parameters")
     parameters = [] if parameters is None else parameters
     if (not isinstance(parameters, list) or len(parameters) > MAX_PARAMETERS
             or not all(isinstance(item, dict) for item in parameters)):
-        raise ValueError(f"parameters must be a list of at most {MAX_PARAMETERS} parameter objects")
-    for item in parameters:
-        try:
-            shown = json.dumps(item.get("default"), ensure_ascii=False)
-        except (TypeError, ValueError):
-            raise ValueError("a parameter default must be a JSON value") from None
-        if len(shown) > DEFAULT_CHARS:
-            raise ValueError(f"a parameter default must be at most {DEFAULT_CHARS} characters as JSON")
-    considered = args["considered"]
-    if (not isinstance(considered, list) or len(considered) > MAX_CONSIDERED
-            or not all(isinstance(item, str) and len(item) <= 400 for item in considered)):
-        raise ValueError("considered must be a list of 'tool_name: why it does not fit' strings")
-    for item in considered:
-        tool, colon, why = item.partition(":")
-        if not colon or not tool.strip() or len(" ".join(why.split())) < MIN_REASON_CHARS:
-            raise ValueError("each considered entry must be 'tool_name: why it does not fit', with a reason of "
-                             f"at least {MIN_REASON_CHARS} characters")
+        problems.append(f"parameters must be a list of at most {MAX_PARAMETERS} parameter objects")
+    else:
+        for number, item in enumerate(parameters, 1):
+            # A name is echoed only when it is a plain identifier; anything else is named by position.
+            label = item.get("name") if isinstance(item.get("name"), str) and _IDENTIFIER.fullmatch(item["name"]) else None
+            label = f"parameter {label}" if label else f"parameter {number}"
+            if "default" not in item or item["default"] is None:
+                problems.append(f"{label} needs a default: the first run uses the defaults")
+                continue
+            try:
+                shown = json.dumps(item["default"], ensure_ascii=False)
+            except (TypeError, ValueError):
+                problems.append(f"the default of {label} must be a JSON value")
+                continue
+            if len(shown) > DEFAULT_CHARS:
+                problems.append(f"the default of {label} must be at most {DEFAULT_CHARS} characters as JSON")
+    considered = args.get("considered")
+    if "considered" in args:
+        if (not isinstance(considered, list) or len(considered) > MAX_CONSIDERED
+                or not all(isinstance(item, str) and len(item) <= 400 for item in considered)):
+            problems.append("considered must be a list of 'tool_name: why it does not fit' strings")
+        else:
+            bad = [number for number, item in enumerate(considered, 1)
+                   if not item.partition(":")[1] or not item.partition(":")[0].strip()
+                   or len(" ".join(item.partition(":")[2].split())) < MIN_REASON_CHARS]
+            if bad:
+                problems.append(f"considered entry {', '.join(map(str, bad))}: each must be 'tool_name: why it does "
+                                f"not fit', with a reason of at least {MIN_REASON_CHARS} characters")
+    if problems and isinstance(code, str) and (long := code_too_long(code)):
+        # Alone, code that is too long is refused as code_too_long; with other problems it is listed here.
+        problems.append(f"code cannot be shown whole on a card: {long}. Split the work into smaller tools")
+    if problems:
+        if len(problems) == 1:
+            raise ValueError(problems[0] + ".")
+        raise ValueError(f"{len(problems)} problems. " + " ".join(f"({n}) {text}." for n, text in enumerate(problems, 1)))
     return {"task": one_line(task, TASK_LIMIT), "code": code, "name": name,
             "description": " ".join(description.split()), "parameters": parameters, "considered": considered}
 
@@ -102,7 +128,7 @@ def similar_tools(store: ToolStore, tools, request: dict) -> list:
     spaced = request["name"].replace("_", " ")
     found = {}
     for text in (request["task"], request["description"]):
-        tool = store.match_tool(text)
+        tool = store.match_tool(text) if text else None
         if tool is not None:
             found.setdefault(tool.name, tool)
     wanted = _words(request["task"] + " " + spaced)
@@ -113,15 +139,107 @@ def similar_tools(store: ToolStore, tools, request: dict) -> list:
             ranked.append((-hits, tool.name, tool))
     for _, _, tool in sorted(ranked)[:3]:
         found.setdefault(tool.name, tool)
-    for query in (request["name"], spaced):
+    for query in (request["name"], spaced) if request["name"] else ():
         for tool in store.search(query):
             found.setdefault(tool.name, tool)
     return list(found.values())[:MAX_CANDIDATES]
 
 
+def nearest_tools(store: ToolStore, request_text: str, reason: str, named) -> list[dict]:
+    """The installed tools closest to a request no tool can do: the ones the planner named,
+    then the ones the duplicate guard would raise. A calling agent lists them in ``considered``."""
+    tools = store.list_tools()
+    by_name = {tool.name.casefold(): tool for tool in tools}
+    found = {}
+    for name in named:
+        tool = by_name.get(name.strip().casefold())
+        if tool is not None:
+            found.setdefault(tool.name, tool)
+    for tool in similar_tools(store, tools, {"task": request_text or "", "description": reason, "name": ""}):
+        found.setdefault(tool.name, tool)
+    return [{"name": tool.name, "description": one_line(tool.description, 300)}
+            for tool in list(found.values())[:MAX_CANDIDATES]]
+
+
 def same_code(code: str) -> str:
     """Code for the exact-duplicate check: runs of whitespace collapsed, comments left as they are."""
     return " ".join(code.split())
+
+
+# -- braces that are C#, not placeholders ----------------------------------------------------------
+#
+# The bridge's pack format reads every {identifier} in a template as a placeholder and refuses
+# one that names no declared parameter, wherever it stands: `new List<CurveLoop>{outer}` is
+# refused. The author never sees that rule. The harness rewrites such braces in the template it
+# saves into C# that means the same and that the bridge does not read as a placeholder, and
+# renders the first run from the code exactly as it was submitted.
+
+_INTERPOLATED = ("interpolated string literal", "interpolated verbatim string literal")
+_SPACED = (CODE, "line comment", "block comment")  # whitespace inside the braces changes nothing here
+
+
+def plain_braces(code: str, declared) -> tuple[list, list[str]]:
+    """The {identifier} sites of ``code`` that name no declared parameter and are not holes of an
+    interpolated string, as ``(start, end, name, context)``; and why the code cannot be read."""
+    try:
+        lexer = Lexer(code)
+        tokens = list(lexer.tokens())
+    except ValueError as exc:
+        return [], [str(exc)]
+    starts = [token.start for token in tokens]
+    sites = []
+    for match in PLACEHOLDER_RE.finditer(code):
+        if match[1] in declared or match.start() in lexer.native_holes:
+            continue
+        token = tokens[bisect.bisect_right(starts, match.start()) - 1]
+        sites.append((match.start(), match.end(), match[1], token.context))
+    return sites, []
+
+
+def shielded(code: str, declared) -> tuple[str | None, list[str]]:
+    """``code`` as a pack template: every brace pair that is plain C# is rewritten so the bridge
+    leaves it alone. In code and comments ``{x}`` becomes ``{ x }``; in an ordinary string literal
+    the opening brace becomes its unicode escape, which is the same character to the compiler; in
+    the text of an interpolated string an empty hole is put after the doubled brace."""
+    sites, problems = plain_braces(code, declared)
+    if problems:
+        return code, []  # unreadable for the lexer: the bridge reports why when it validates the pack
+    parts, position = [], 0
+    for start, end, name, context in sites:
+        if context in _SPACED:
+            text = "{ " + name + " }"
+        elif context == STRING:
+            text = "\\u007b" + name + "}"
+        elif context in _INTERPOLATED and code[start - 1:start] == "{":
+            # Text of an interpolated string, written {{x}}: an empty hole after the doubled brace
+            # adds nothing to the string and keeps the bridge from reading {x} as a placeholder.
+            text = '{{""}' + name + "}"
+        else:
+            problems.append(f"{{{name}}} inside a {context} cannot be kept as text in a saved tool: build that "
+                            "text with string concatenation in an ordinary string literal, or declare "
+                            f"{name} as a parameter")
+            continue
+        parts.append(code[position:start] + text)
+        position = end
+    return (None, problems) if problems else ("".join(parts) + code[position:], [])
+
+
+def _marked(code: str, declared) -> tuple[str, dict[str, str]]:
+    """``code`` with each plain brace pair replaced by a marker the bridge passes through, and
+    the text each marker stands for. A marker starts with a digit, so it is never a placeholder."""
+    sites, _ = plain_braces(code, declared)
+    if not sites:
+        return code, {}
+    stem = "0rh" + secrets.token_hex(6)
+    while stem in code:
+        stem = "0rh" + secrets.token_hex(6)
+    parts, position, markers = [], 0, {}
+    for number, (start, end, name, _context) in enumerate(sites):
+        marker = f"{stem}x{number}x"
+        markers[marker] = code[start:end]
+        parts.append(code[position:start] + marker)
+        position = end
+    return "".join(parts) + code[position:], markers
 
 
 def secret_in(args, secrets) -> bool:
@@ -160,7 +278,7 @@ def _guard(store: ToolStore, request: dict) -> ToolOutcome | None:
     if store.path_of(name) is not None or any(tool.name.casefold() == name.casefold() for tool in tools):
         return refused("name_taken", f"A tool named {name} exists. Use run with it if it does the task, "
                                      "or call write_code again with another name.")
-    wanted = same_code(request["code"])
+    wanted = same_code(request.get("template") or request["code"])
     for tool in tools:
         if same_code(tool.code_template or "") == wanted:
             return refused("duplicate_code", f"The installed tool {tool.name} has exactly this code. "
@@ -178,17 +296,33 @@ def _guard(store: ToolStore, request: dict) -> ToolOutcome | None:
 
 
 def _render(request: dict):
-    """Validate the tool as a bridge pack and render its code with the declared defaults, in a
-    scratch store that is deleted afterwards. Returns (code, normalized parameters, problems)."""
+    """Validate the tool as a bridge pack and render its first run with the declared defaults, in
+    scratch stores that are deleted afterwards. Returns (code, normalized parameters, problems).
+    The saved template is ``request["template"]``, where braces that are plain C# are shielded
+    from the bridge. The first run is rendered from the code as submitted: those braces are held
+    behind markers while the bridge fills the declared parameters, and put back unchanged."""
+    declared = {item.get("name") for item in request["parameters"] if isinstance(item.get("name"), str)}
+    marked, markers = _marked(request["code"], declared)
     with tempfile.TemporaryDirectory(prefix="revit-harness-code-") as scratch_dir:
-        scratch = ToolStore(user_dir=Path(scratch_dir, "user"), builtin_dir=Path(scratch_dir, "builtin"))
-        try:
-            tool = scratch.solidify(name=request["name"], code=request["code"], description=request["description"],
-                                    parameters=deepcopy(request["parameters"]), source_query=request["task"])
-        except ValueError as exc:
-            return None, [], [str(exc)]
-        code, problems = scratch.render(request["name"], {})
-        return code, tool.parameters, problems
+        def rendered(folder, template):
+            scratch = ToolStore(user_dir=Path(scratch_dir, folder, "user"), builtin_dir=Path(scratch_dir, folder, "builtin"))
+            try:
+                tool = scratch.solidify(name=request["name"], code=template, description=request["description"],
+                                        parameters=deepcopy(request["parameters"]), source_query=request["task"])
+            except ValueError as exc:
+                return None, [], [str(exc)]
+            code, problems = scratch.render(request["name"], {})
+            return code, tool.parameters, problems
+
+        code, parameters, problems = rendered("saved", request["template"])
+        if problems or code is None or not markers:
+            return code, parameters, problems
+        code, _, problems = rendered("first", marked)
+        if problems or code is None:
+            return None, parameters, problems
+        for marker, text in markers.items():
+            code = code.replace(marker, text)
+        return code, parameters, problems
 
 
 def _diagnostics(check: dict) -> list[str]:
@@ -208,6 +342,10 @@ async def propose(args, session, *, fingerprint=None) -> ToolOutcome:
                                          "reason: saved tools and the ledger are kept on disk.")
     if long := _too_long(request["code"]):
         return long
+    declared = {item.get("name") for item in request["parameters"] if isinstance(item.get("name"), str)}
+    request["template"], unkept = shielded(request["code"], declared)
+    if unkept:
+        return refused("invalid_tool", one_line("; ".join(unkept), 1200))
     revit = current().revit
     revit.require_tool_name(request["name"])
     if not await writes_code(revit):
@@ -217,8 +355,9 @@ async def propose(args, session, *, fingerprint=None) -> ToolOutcome:
     code, parameters, problems = await asyncio.to_thread(_render, request)
     if problems or code is None:
         return refused("invalid_tool", one_line("; ".join(problems) or "the code could not be rendered", 1200)
-                       + " Every parameter needs a default: the first run uses the defaults. Put a {name} "
-                         "placeholder inside an ordinary string literal, or bare for a number or boolean.")
+                       + " Every parameter needs a default: the first run uses the defaults. {name} is a "
+                         "placeholder only when name is a declared parameter: put it inside an ordinary string "
+                         "literal, or bare for a number or boolean. Any other braces are plain C#.")
     if long := _too_long(code):  # the defaults may lengthen the template
         return long
     safe, warnings = sandbox.review(code)
@@ -238,7 +377,7 @@ async def propose(args, session, *, fingerprint=None) -> ToolOutcome:
     spec = CodeSpec(task=request["task"], parameters=[], card_hint=session.entry.card_hint,
                     action={"kind": "execute_code", "code": code, "code_parameters": []},
                     save={"name": request["name"], "description": request["description"],
-                          "code_template": request["code"], "parameters": parameters},
+                          "code_template": request["template"], "parameters": parameters},
                     snapshot_fingerprint=fingerprint, language=session.language or "en")
     errors = validate_spec(spec, None)
     if errors:

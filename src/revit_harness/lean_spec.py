@@ -22,6 +22,7 @@ class ToolOutcome:
     spec_event: dict | None = None
     questions_event: dict | None = None
     read_tool: str | None = None
+    no_tool_event: dict | None = None  # the planner found no tool that fits: ends the turn
 
 
 async def bind_card(data, session):

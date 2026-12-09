@@ -23,7 +23,7 @@ class HarnessProfile:
     base: str
     model: str | None = None
     budget: Budget = Budget()
-    write_code: bool = True  # the planner may write code when no tool fits; harness_code is accepted
+    write_code: bool = True  # written code may run at all; the entry decides whether the planner writes it
 
 
 BUILTINS = {LEAN: HarnessProfile(LEAN, LEAN, budget=Budget(model_calls=LEAN_MAX_CALLS))}

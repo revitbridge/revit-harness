@@ -4,7 +4,7 @@ import asyncio
 import json
 import os
 import sys
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 
 from revit_harness import __version__
@@ -102,6 +102,10 @@ def _driving_options(commands):
                      help="'ask' prompts the designer (default). 'auto' refuses model cards and runs structured "
                           "calls within the exclusions and budget. 'client' trusts a client prompt. "
                           "'never' disables write approvals.")
+    for served in (app, mcp):
+        served.add_argument("--planner-code", action="store_true",
+                            help="let the planner write code itself when no tool fits (off by default here: "
+                                 "the calling program writes it)")
     mcp.add_argument("--auto-budget", type=int, metavar="N",
                      help="unattended executions per server process (auto mode only, default: AUTO_RUN_MAX_STEPS)")
     mcp.set_defaults(json=False, debug=False)
@@ -143,6 +147,7 @@ class BuildOptions:
     command: str | None = None
     entry: str = "neutral"
     unattended: bool = False
+    planner_code: bool = False
 
     @classmethod
     def from_cli(cls, args):
@@ -201,7 +206,11 @@ def build(options: BuildOptions, *, output=None, redactor=None):
     ports = Ports(revit, model_port, trace, secrets=lambda: frozenset(redactor.keys))
     entries = {"terminal": Entry.terminal, "mcp": Entry.mcp, "neutral": Entry.neutral}
     unattended = getattr(options, "unattended", False)
-    turn = TurnOptions(entry=entries[getattr(options, "entry", "neutral")](), unattended=unattended)
+    entry = entries[getattr(options, "entry", "neutral")]()
+    # Where a calling program is present (mcp, app-server) it writes the code when no tool fits, unless
+    # the owner says otherwise. Everywhere else the planner does, whatever wording the entry uses.
+    entry = replace(entry, planner_code=command not in ("mcp", "app-server") or bool(getattr(options, "planner_code", False)))
+    turn = TurnOptions(entry=entry, unattended=unattended)
     harness = Driver(ports, harness=registry, profile=profile, language=options.lang, options=turn)
     return harness, redactor, trace
 

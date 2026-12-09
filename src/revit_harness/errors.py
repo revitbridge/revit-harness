@@ -7,7 +7,7 @@ TURN_ERROR_CODES = frozenset({
     "declined", "document_changed", "excluded_tool", "execution_failed", "images_disabled",
     "invalid_answers", "invalid_args", "invalid_choice", "invalid_message", "invalid_session",
     "invalid_spec", "invalid_tool_name", "lean_needs_person", "lean_unsupported", "model_call_budget",
-    "no_open_form", "no_vision_model", "not_ready", "prompt_too_long", "prompt_unsafe", "revit_unreachable",
+    "no_open_form", "no_vision_model", "not_ready", "planner_output_cut", "prompt_too_long", "prompt_unsafe", "revit_unreachable",
     "selection_changed", "selection_target", "sessions_full", "snapshot_failed", "turn_error",
     "turn_in_progress", "turn_interrupted", "unknown_element", "unknown_profile", "unknown_session",
     "unknown_tool",

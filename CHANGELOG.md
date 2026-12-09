@@ -63,6 +63,21 @@
   carries `new_tools`. A failed or declined run saves nothing.
   `write_code: false` on a profile turns the feature off. It needs an add-in
   that compiles code without running it.
+- The entry decides who writes that code. `run`, `chat` and `bench` offer the
+  planner `write_code`. `mcp` and `app-server` do not: the planner calls
+  `no_tool_fits`, the turn ends after one model request and the result carries
+  `no_tool_fits`, `no_tool_reason` and `nearest_tools`, with the advice to
+  submit code with `harness_code`. `--planner-code` on either command gives the
+  planner `write_code` back.
+- In written code only `{name}` of a declared parameter is a placeholder. All
+  other braces are plain C# and reach Revit unchanged; the saved template
+  respells them so the bridge leaves them alone. `harness_code` states its
+  rules in its description and field descriptions, and reports every argument
+  problem in one refusal. A parameter without a default is now refused as
+  `invalid_args`.
+- A planner reply that ends at its output limit ends the turn with
+  `planner_output_cut` instead of being sent back to the model as bad
+  arguments and asked for again.
 - New tools await the designer's review. They are recorded in
   `harness/new_tools.json` under the bridge's data directory, listed by
   `harness_status` as `tools_to_review`, and kept or discarded with the new

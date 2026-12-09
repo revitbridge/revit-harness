@@ -71,7 +71,14 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   card shows the whole code: code past the card's limits gets no card, and nothing cuts it in
   the prompt. Refuse a request that contains a key `Ports.known_secrets()` returns, typed plainly
   or spelled with character escapes; an embedding host with other keys sets `Ports.secrets`. Save code as a tool only after a
-  successful run, and record it for the designer's review. Discard deletes a pack only while it
+  successful run, and record it for the designer's review. The profile flag `write_code` says
+  whether written code may run at all; `Entry.planner_code` says whether the planner writes it
+  (off under `mcp` and `app-server` unless the owner passes `--planner-code`; there the planner
+  calls `no_tool_fits` and the calling program submits code). Braces in written code that name
+  no declared parameter are the author's C#: never refuse them, and render the first run from
+  the code as submitted (`written_code.shielded` respells them only in the saved template).
+  A planner reply cut at its output limit ends the turn as `planner_output_cut`; never run or
+  resend it. Discard deletes a pack only while it
   is still the user tool that was saved, and never hides a built-in. On a client that shows
   forms, only the designer's own form answer discards a tool.
 - Ask for approval in the MCP client: a request during the call for clients before

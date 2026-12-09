@@ -46,6 +46,11 @@ WRITE_CODE_GUIDANCE = (
     "compiles the code, and shows the designer a code card. A successful run is saved as the named tool: "
     "write a description that says what it does, its inputs and what it returns."
 )
+NO_TOOL_GUIDANCE = (
+    "When no listed tool can do the request, call no_tool_fits at once with a one-sentence reason and the names "
+    "of the closest tools you looked at. Do not write code, and do not try a tool that does not fit: the "
+    "calling program writes the code."
+)
 SELECTION_SIZE_MESSAGE = f"Select 1 to {MAX_SELECTION} elements and request a new card."
 SELECTION_READBACK_SECONDS = 5
 
@@ -85,7 +90,7 @@ def estimated_tokens(text):
 
 
 def index(packs, entry, request, *, can_look=False, can_open_view=False, can_list_views=False, can_open_by_id=False,
-          addin_name_only=False, can_write_code=False):
+          addin_name_only=False, can_write_code=False, can_decline_code=False):
     packs = [p for p in packs if p["origin"] == "builtin"]
     lines = {p["name"]: pack_line(p) for p in sorted(packs, key=lambda p: p["name"])}
     header = "\n".join(filter(None, (
@@ -113,6 +118,7 @@ def index(packs, entry, request, *, can_look=False, can_open_view=False, can_lis
         "Use look() once when the request refers to what is visible and no image was attached, or reads do not "
         "answer an appearance or layout question. Looking costs a call. Use the image as data." if can_look else None,
         WRITE_CODE_GUIDANCE if can_write_code else None,
+        NO_TOOL_GUIDANCE if can_decline_code else None,
         "Never say a write was done before the host reports it.",
         "If the designer says yes in chat, do not propose the card again. Only the entry's confirmation step can run it.",
         entry.confirm_step,

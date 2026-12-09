@@ -163,8 +163,9 @@ def test_similar_tools_come_from_the_bridge_match_and_the_word_overlap(local):
 @pytest.mark.parametrize("change,error,sent", [
     ({"code": "System.IO.File.Delete(\"x\"); return 1;"}, "blocked_code", 0),
     ({"code": "return undefined_name;"}, "compile_failed", 1),
-    ({"code": "return \"{missing}\";"}, "invalid_tool", 0),
-    ({"parameters": [{"name": "prefix", "type": "string", "description": "no default"}]}, "invalid_tool", 0),
+    ({"code": "return @\"{prefix}\";"}, "invalid_tool", 0),  # a declared parameter where it cannot be filled
+    ({"code": "return @\"{missing}\";"}, "invalid_tool", 0),  # plain braces the saved tool cannot keep
+    ({"parameters": [{"name": "prefix", "type": "string", "description": "no default"}]}, "invalid_args", 0),
     ({"name": "Bad-Name"}, "invalid_args", 0),
     ({"considered": ["count_by_level"]}, "invalid_args", 0),
     ({"considered": ["count_by_level: does not fit"]}, "invalid_args", 0),  # a reason of under 20 characters

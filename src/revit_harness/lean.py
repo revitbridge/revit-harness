@@ -138,13 +138,38 @@ class Turn:
                     notice = (f"Output limit used up: the {role} ({target.model}) spent its whole output limit "
                               f"({exc.param} {exc.limit}) before it wrote a reply or called a tool - most likely on "
                               "thinking, which counts toward the limit. No spec card was proposed in this turn.")
-                raise LLMError(f"{notice} {current().limit_advice(target)}", status=exc.status) from None
+                advice = current().limit_advice(target)
+                if role == PLANNER:
+                    raise ApiError(exc.status or 502, "planner_output_cut",
+                                   f"{notice}{self.cut_advice()} {advice}") from None
+                raise LLMError(f"{notice} {advice}", status=exc.status) from None
             raise
         except BaseException:
             if getattr(self.calls_log, "include_failed", False):
                 await self.usage(role, target.llm.model, this_round, stats, started, failed=True)
             raise
         yield await self.usage(role, target.llm.model, this_round, stats, started)
+        if stats.cut and role == PLANNER:
+            # A reply cut at the output limit holds half a sentence or half a tool call. Asking again
+            # would cost the same minutes and end the same way, so the turn ends here.
+            seconds = int(current().clock.monotonic() - started)
+            if self.session.chinese:
+                notice = (f"规划员（{target.model}）的回复在输出上限（{target.max_tokens}）处被截断，用时 {seconds} 秒。"
+                          "该回复未被使用，也没有重新发送。本轮未生成任务卡。")
+            else:
+                notice = (f"The planner ({target.model}) was cut at its output limit ({target.max_tokens} tokens) "
+                          f"after {seconds} s. The cut reply was not used and the request was not sent again. "
+                          "No spec card was proposed in this turn.")
+            raise ApiError(502, "planner_output_cut", notice + self.cut_advice())
+
+    def cut_advice(self):
+        """What to do after a planner reply was cut: a smaller request or, where a calling agent
+        is present, code it writes itself."""
+        agent = self.session.entry.name == "mcp"
+        if self.session.chinese:
+            return " 请把请求缩小为一个步骤。" + ("或者自行编写代码，并通过 harness_code 提交。" if agent else "")
+        return (" Narrow the request to one step." +
+                (" Or write the code yourself and submit it with harness_code." if agent else ""))
 
 
 def feature_error(feature):
@@ -159,7 +184,7 @@ def affirmation(text):
 
 
 def additional_write(call, readers):
-    if call.name in ("ask", "open_view", "write_code"):
+    if call.name in ("ask", "open_view", "write_code", "no_tool_fits"):
         return True
     if call.name != "run":
         return False
@@ -176,7 +201,7 @@ def _function(name, description, properties, *, required=None):
 
 
 def functions(shortened, *, can_look=False, can_open_view=False, can_list_views=False, can_open_by_id=False,
-              can_write_code=False):
+              can_write_code=False, can_decline_code=False):
     string, obj = {"type": "string"}, {"type": "object"}
     questions = DesignerForm.model_json_schema()
     kinds = ["levels", "family_types", "counts", "elements"]
@@ -214,6 +239,11 @@ def functions(shortened, *, can_look=False, can_open_view=False, can_list_views=
             {"task": string, "code": string, "name": string, "description": string,
              "parameters": {"type": "array", "items": obj}, "considered": {"type": "array", "items": string}},
             required=list(written_code.REQUIRED)))
+    if can_decline_code:
+        tools.append(_function(
+            "no_tool_fits", "Say that no installed tool can do the request. Ends the turn; the calling program "
+                            "writes the code.",
+            {"reason": string, "considered": {"type": "array", "items": string}}))
     if shortened:
         tools.append(_function("describe", "Show a full installed tool line.", {"tool": string}))
     return tools
@@ -324,7 +354,19 @@ async def _propose_view(args, session, reads):
     return ToolOutcome(result, spec_event=event)
 
 
-async def _dispatch(name, args, session, reads, lines, shortened, can_write_code=False):
+async def _no_tool_fits(args, session):
+    reason, considered = args.get("reason"), args.get("considered")
+    if not isinstance(reason, str) or not one_line(reason, 300):
+        raise ValueError("reason must be one sentence saying why no listed tool can do the request")
+    if not isinstance(considered, list) or not all(isinstance(name, str) for name in considered):
+        raise ValueError("considered must be a list of the tool names you looked at")
+    reason = one_line(reason, 300)
+    nearest = await asyncio.to_thread(written_code.nearest_tools, current().revit.store, session.request_text,
+                                      reason, considered[:written_code.MAX_CONSIDERED])
+    return ToolOutcome({"accepted": True}, no_tool_event={"reason": reason, "nearest_tools": nearest})
+
+
+async def _dispatch(name, args, session, reads, lines, shortened, can_write_code=False, can_decline_code=False):
     if args is None:
         raise ValueError("arguments must be a JSON object")
     if name == "describe" and shortened:
@@ -336,6 +378,8 @@ async def _dispatch(name, args, session, reads, lines, shortened, can_write_code
         return await _propose_view(args, session, reads)
     if name == "write_code" and can_write_code:
         return await written_code.propose(args, session, fingerprint=reads.snapshot.fingerprint)
+    if name == "no_tool_fits" and can_decline_code:
+        return await _no_tool_fits(args, session)
     if name == "query":
         ident, data = await reads.query(args.get("kind"), args.get("args", {}))
         reads.values.update(_options(data.get("items", [])))
@@ -432,7 +476,10 @@ async def planner(run, target, text, attachments):
     can_look = run.options.images and (target.vision or looker is not None)
     capabilities = dict(can_look=can_look, can_open_view=view_opener(revit) is not None, can_list_views=can_list,
                         can_open_by_id=can_open_by_id,
-                        can_write_code=run.profile.write_code and await writes_code(revit))
+                        can_write_code=False, can_decline_code=False)
+    if run.profile.write_code and await writes_code(revit):
+        # The entry decides who writes code when no tool fits: the planner, or the calling program.
+        capabilities["can_write_code" if session.entry.planner_code else "can_decline_code"] = True
     prompt, lines, matches = index(packs, session.entry, session.request_text, addin_name_only=addin_name_only,
                                    **capabilities)
     readers = {p["name"]: p["parameters"] for p in packs if p["read_only"] and p["origin"] == "builtin"}
@@ -509,10 +556,11 @@ async def planner(run, target, text, attachments):
                                 yield event
                 else:
                     outcome = await _dispatch(call.name, args, session, reads, lines, shortened,
-                                              capabilities["can_write_code"])
+                                              capabilities["can_write_code"], capabilities["can_decline_code"])
             except (ValueError, ApiError, OSError) as exc:
                 outcome = ToolOutcome(exc.payload if isinstance(exc, ApiError) else {"error": "invalid_args", "message": str(exc)})
-            remaining = calls[i:] if outcome.spec_event or outcome.questions_event else ()
+            ends_turn = outcome.spec_event or outcome.questions_event or outcome.no_tool_event
+            remaining = calls[i:] if ends_turn else ()
             rejection = None
             if any(additional_write(later, readers) for later in remaining):
                 rejection = feature_error("more than one write in one message")
@@ -527,7 +575,7 @@ async def planner(run, target, text, attachments):
             yield run.tool_event(PLANNER, ident, call.name, shown, "error" if last_tool_error else "ok",
                                  ms=int((current().clock.monotonic() - start) * 1000), size=len(result["content"]),
                                  preview=result["content"][:TOOL_PREVIEW], **details)
-            if outcome.spec_event or outcome.questions_event:
+            if ends_turn:
                 for j, later in enumerate(remaining, i + 1):
                     shown = shown_arguments(later.arguments, parse_arguments(later.arguments))
                     yield run.tool_event(PLANNER, f"{run.turn}.{planner_round}.{j}", later.name, shown, "skipped")
@@ -546,7 +594,17 @@ async def planner(run, target, text, attachments):
         if not calls:
             return
         if terminal:
-            if card := terminal.spec_event:
+            if found := terminal.no_tool_event:
+                names = ", ".join(tool["name"] for tool in found["nearest_tools"])
+                if session.chinese:
+                    notice = f"没有已安装的工具能完成此请求：{found['reason']}" + (f" 最接近的工具：{names}。" if names else "")
+                else:
+                    notice = (f"No installed tool can do this: {found['reason']}"
+                              + (f" Closest tools: {names}." if names else ""))
+                session.add_message("assistant", notice)
+                yield Event("no_tool_fits", found)
+                yield Event("token", notice)
+            elif card := terminal.spec_event:
                 await bind_card(card, session)
                 card.update(run="confirm", run_reason="lean_needs_person")
                 yield Event("spec", card)

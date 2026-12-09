@@ -303,7 +303,8 @@ class Service:
             if entry not in entries:
                 raise ApiError(422, "invalid_args", "Unknown thread entry.")
             h = copy(h)  # Share ports and session store, isolate entry instructions.
-            h.options = replace(h.options, entry=entries[entry]())
+            # Who writes code when no tool fits is the host's setting, not the thread's.
+            h.options = replace(h.options, entry=replace(entries[entry](), planner_code=h.options.entry.planner_code))
         session = h.session()
         sid = session.session_id
         # Lifetime follows the engine's bounded session store, including expiry and eviction.
