@@ -22,8 +22,8 @@ from revit_harness.console import Output
 from revit_harness.context import RawContext, context_error
 from revit_harness.driver import binding_label, raise_for_status, selection_preview
 from revit_harness.cards import (
-    TASK_LIMIT, CodeSpec, OpenViewSpec, checked_lines, code_deletes, code_opaque, defaults_line, escape_controls,
-    escaped_prefix, line_json,
+    TASK_LIMIT, CodeSpec, OpenViewSpec, checked_lines, code_deletes, code_lingers, code_opaque, defaults_line,
+    escape_controls, escaped_prefix, line_json,
 )
 from revit_harness.errors import ApiError
 from revit_harness.llm import LLMError
@@ -660,6 +660,10 @@ class MCPHost:
                 decision["how"] = HOW[self.mode]
             if reason == "client_cannot_ask" and self.prompt_error:
                 decision["detail"] = self.prompt_error
+            if reason == "prompt_too_long":
+                decision["detail"] = ("The client cannot show the approval prompt, and this card is too long for "
+                                      "the harness window. Nothing was shown to the designer and nothing ran. "
+                                      "Use a client that can show the prompt.")
             result["card"]["confirm"] = decision
             if deciding and refusal:
                 result.update(state="card", confirm=decision,
@@ -754,6 +758,8 @@ class MCPHost:
         # The client cannot show the prompt: ask in this process's own window, which the client cannot answer.
         if not window.available():
             return "client_cannot_ask"
+        if len(prompt + WINDOW_QUESTION) > window.MAX_TEXT:
+            return "prompt_too_long"  # nothing was shown, so nobody declined: the card stays pending
         answer = await asyncio.to_thread(window.ask_yes_no, prompt + WINDOW_QUESTION, WINDOW_TITLE)
         return None if answer == "yes" else "declined"
 
@@ -869,7 +875,8 @@ class MCPHost:
         """Why the calling agent must review this card under the grant for every change, or None."""
         if isinstance(spec, CodeSpec):
             return ("code that deletes" if spec.deletes() else
-                    "code the harness cannot read through" if spec.opaque() else None)
+                    "code the harness cannot read through" if spec.opaque() else
+                    "code that keeps running after this run" if spec.lingers() else None)
         if isinstance(spec, OpenViewSpec):
             return None
         name = tool.casefold()
@@ -900,7 +907,7 @@ class MCPHost:
         facts = {"tool": clean(tool), "task": clean(spec.task), "why": why}
         if isinstance(spec, CodeSpec):
             lines = [(number, line.strip()) for number, line in enumerate(spec.action.code.splitlines(), 1)
-                     if code_deletes(line) or code_opaque(line)]
+                     if code_deletes(line) or code_opaque(line) or code_lingers(line)]
             facts.update(tool="write_code", name=clean(tool), lines_total=len(lines),
                          lines=[f"{number}: {clean(line)}" for number, line in lines[:10]])
             return facts
@@ -987,10 +994,20 @@ class MCPHost:
             except Exception as exc:
                 self.output.diagnostic("The client refused the review form: "
                                        + self.redactor.clean(f"{type(exc).__name__}: {exc}")[:300])
+                # Without the designer's own form answer nothing is deleted on this client: a relayed
+                # keep is harmless and is applied, a relayed discard is not.
                 failed = "The client could not show the review form. "
-                if relayed:
-                    return await self.apply_review(pending, keep, discard, result,
-                                                   note=failed + "The choice relayed in keep and discard was applied.")
+                if keep:
+                    note = failed + "The relayed keep was applied."
+                    if discard:
+                        note += (" The relayed discards were not applied and stay pending: on a client that "
+                                 "shows forms, only the designer's own answer discards a tool.")
+                    left = [row for row in listed if row["name"] not in keep]
+                    return await self.apply_review(pending, keep, [], result, note=note, tools_to_review=left)
+                if discard:
+                    return result(failed + "The relayed discards were not applied and stay pending: on a client "
+                                  "that shows forms, only the designer's own answer discards a tool.",
+                                  tools_to_review=listed)
                 return result(failed + waiting, tools_to_review=listed)
         content = getattr(reply, "content", None)
         if getattr(reply, "action", None) != "accept" or not isinstance(content, dict):
@@ -1000,7 +1017,7 @@ class MCPHost:
                                        [name for key, name in keys.items() if content.get(key) is False], result,
                                        note=note)
 
-    async def apply_review(self, pending, keep, discard, result, note=None):
+    async def apply_review(self, pending, keep, discard, result, note=None, **extra):
         """Drop the reviewed rows. A discarded tool's pack is deleted only while it is still the
         tool that was saved; a pack someone replaced, or a built-in of that name, is left alone."""
         revit = self.h.ports.revit
@@ -1019,7 +1036,7 @@ class MCPHost:
         parts = [label + ": " + ", ".join(names) for label, names in (("Kept", keep), ("Discarded", gone)) if names]
         parts += [f"{name}: {why}" for name, why in left.items()]
         text = ". ".join(parts) + "." if parts else "Nothing changed."
-        return result(f"{note} {text}" if note else text, kept=keep, discarded=gone, not_deleted=left)
+        return result(f"{note} {text}" if note else text, kept=keep, discarded=gone, not_deleted=left, **extra)
 
     async def consume(self, ctx, stream):
         progress = 0

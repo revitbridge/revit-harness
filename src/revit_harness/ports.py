@@ -208,12 +208,29 @@ def limit_advice(target: ModelTarget) -> str:
 
 @dataclass(frozen=True)
 class Ports:
+    """The dependencies of one harness. ``secrets`` returns key values written code must never
+    contain (see ``known_secrets``). A host whose keys are neither in ``LLM_API_KEY`` or
+    ``REVIT_BRIDGE_TOKEN`` nor named by the model port's models file must set it, or the check
+    cannot see them."""
     revit: RevitPort
     models: ModelPort = field(default_factory=FileModels)
     call_log: CallLog = field(default_factory=NullCallLog)
     clock: Clock = time
-    secrets: Callable[[], Iterable[str]] = tuple  # configured key values; written code must not contain one
+    secrets: Callable[[], Iterable[str]] = tuple
     limit_advice: Callable[[ModelTarget], str] = limit_advice
+
+    def known_secrets(self) -> frozenset[str]:
+        """Key values this harness knows: what the host listed, the two environment keys and the
+        keys of the model port's models file, read now so a rotated key is seen."""
+        keys = {*self.secrets(), os.environ.get("LLM_API_KEY", "").strip(),
+                os.environ.get("REVIT_BRIDGE_TOKEN", "").strip()}
+        entries = getattr(getattr(self.models, "models", None), "entries", None) or {}
+        for entry in entries.values():
+            try:
+                keys.add(entry.api_key())
+            except Exception:  # noqa: BLE001 - a custom entry without a key is not a reason to fail the check
+                continue
+        return frozenset(key for key in keys if isinstance(key, str) and key)
 
     @cached_property
     def accepts_view_id(self) -> bool:

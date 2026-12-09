@@ -1,6 +1,7 @@
 """Code the model writes when no tool fits: the planner's write_code and the MCP tool harness_code."""
 import hashlib
 import json
+import time
 
 import pytest
 from mcp import types
@@ -685,3 +686,183 @@ async def test_a_granted_run_that_is_never_sent_is_not_counted(server, revit):
         done = await call(client, "code", **other)
         assert done["execution"]["success"] and done["granted"] is True and host.granted_runs == 1
     assert [row["confirmed_by"] for row in Ledger().recent()] == ["designer:mcp-grant"]
+
+
+# -- second review round: commands by id, lingering code, escaped keys, the window, the run count ------
+
+@pytest.mark.parametrize("code,deletes,opaque,lingers", [
+    ("ui.PostCommand(RevitCommandId.LookupPostableCommandId((PostableCommand)32800));", False, True, False),
+    ('var id = RevitCommandId.LookupCommandId("ID_BUTTON_" + "DEL" + "ETE");', False, True, False),
+    ('var c = Enum.Parse(typeof(Kind), "Del" + "ete");', False, True, False),
+    ("Enum . TryParse(text, out kind); var k = Enum.ToObject(t, 3);", False, True, False),
+    ("instance.Disassemble();", True, False, False), ("AssemblyInstance x = null;", False, False, False),
+    ("app.DocumentChanged += (s, e) => { };", False, False, True),
+    ("UpdaterRegistry.RegisterUpdater(u); UpdaterRegistry.AddTrigger(id, f, c);", False, False, True),
+    ("var e = ExternalEvent.Create(h);", False, False, True), ("class H : IExternalEventHandler { }", False, False, True),
+    ("class U : IUpdater { }", False, False, True), ("uiapp.Idling += Tick;", False, False, True),
+    ("EventHandler<DocumentSavedEventArgs> h = null;", False, False, True),
+    ("app.DocumentOpened += A; app.DocumentSaving += B; app.DocumentClosing += C;", False, False, True),
+    ("ui.ViewActivated += V; ui.DialogBoxShowing += D; app.FailuresProcessing += F;", False, False, True),
+    ("ControlledApplication a = null;", False, False, True), ("app.\\u0049dling += Tick;", False, False, True),
+    ("var changedDocuments = 1; var idle = 2; link.Unload(null); wall.Pinned = true;", False, False, False),
+    (CODE, False, False, False),
+])
+def test_the_guards_for_commands_by_id_and_code_that_keeps_running(code, deletes, opaque, lingers):
+    """Mutations: drop a command lookup, an enum parse or an event name from its guard, leave
+    disassemble out of the deletes words, or flag an ordinary statement."""
+    assert (code_deletes(code), cards.code_opaque(code), cards.code_lingers(code)) == (deletes, opaque, lingers)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("body,why,line", [
+    ("ui.PostCommand(RevitCommandId.LookupPostableCommandId((PostableCommand)32800));",
+     "code the harness cannot read through", cards.CODE_OPAQUE),
+    ('ui.PostCommand(RevitCommandId.LookupCommandId("ID_BUTTON_" + "DEL" + "ETE"));',
+     "code the harness cannot read through", cards.CODE_OPAQUE),
+    ('var command = (PostableCommand)Enum.Parse(typeof(PostableCommand), "Del" + "ete");',
+     "code the harness cannot read through", cards.CODE_OPAQUE),
+    ("var assembly = document.GetElement(new ElementId(7L)) as AssemblyInstance;\nassembly.Disassemble();",
+     "code that deletes", cards.CODE_DELETES),
+    ("document.Application.DocumentChanged += (sender, args) => { };",
+     "code that keeps running after this run", cards.CODE_LINGERS),
+    ("UpdaterRegistry.AddTrigger(null, null, null);", "code that keeps running after this run", cards.CODE_LINGERS),
+])
+async def test_commands_by_id_and_lingering_code_never_run_unseen(body, why, line, server, revit):
+    """Mutations: leave a command looked up by id, a parsed enum, Disassemble, an event
+    subscription or an updater out of what is careful, so it runs under the wide grant."""
+    prompts = []
+    host = server("ask")
+    host.grants = {mcp_server.ALL_TOOLS}
+    hidden = {**HIDDEN, "code": "// " + MARK + "\n" + body + "\nreturn 1;"}
+    async with connect(host, accepting(prompts, {"yes": True, "everything": True})) as client:
+        held = await call(client, "code", **hidden)
+        assert held["state"] == "card", held
+        assert held["confirm"]["reason"] == "agent_review_required" and held["review"]["why"] == why
+        assert line in held["card"]["card"].splitlines() and held["review"]["lines"]
+        assert not ran(revit) and not prompts and not Ledger().recent() and host.granted_runs == 0
+        host.grants = set()
+        done = await call(client, "confirm", session_id=held["session_id"])
+        assert done["execution"]["success"] and len(prompts) == 1 and "granted" not in done
+        assert line in prompts[0].message.splitlines()
+        assert set(prompts[0].requested_schema["properties"]) == {"yes"} and not host.grants
+    assert [row["confirmed_by"] for row in Ledger().recent()] == ["designer:mcp"]
+
+
+SPELLED = "sk-test-AB_9z"  # a made-up key with the characters real keys have
+
+
+def test_a_key_spelled_with_escapes_is_redacted_in_linear_time():
+    """Mutations: search only for the key as typed, miss the U or x form, or let the escape
+    search start at every backslash of a long run (quadratic)."""
+    redactor = Redactor(SPELLED, *(f"other-key-{n}-value" for n in range(9)))
+    for spelled in ("sk\\u002dtest\\u002DAB_9z", "sk\\U0000002dtest-AB\\u005f9z", "sk\\x2dtest\\x002dAB_9z",
+                    "sk\\\\u002dtest\\\\\\x2dAB_9z", "\\u0073\\u006b-test-AB_9\\x7a", "sk-test-AB_9z"):
+        assert redactor.clean_text("a " + spelled + " b") == "a [redacted] b", spelled
+        assert redactor.spelled("a " + spelled + " b") == "a [redacted] b" or "\\" not in spelled
+    kept = "a\\u0041 \\x41 sk-test \\U00110000 \\u002d b"
+    assert redactor.clean_text(kept) == kept  # other escapes stay as written
+    started = time.perf_counter()
+    for text in ("\\" * 200_000 + "u", ("\\" * 3 + "u002d") * 20_000, "\\" * 200_000 + "x2", "\\u" * 100_000):
+        assert redactor.clean_text(text) == text
+        redactor.flush_tokens([text], final=False)
+    assert time.perf_counter() - started < 0.5
+
+
+@pytest.mark.parametrize("deltas", [
+    ["say sk", "\\u00", "2dtest-AB", "_9z now"], ["say sk\\", "x2dtest", "\\x2", "dAB_9z now"],
+    ["say s", "k-te", "st-AB_9z now"], ["say sk\\U0000", "002dtest-AB_9", "z now"],
+])
+def test_a_spelled_key_split_across_deltas_is_not_streamed_out(deltas):
+    """Mutation: hold a delta only for a key typed plainly, so the start of a key written with
+    an escape is sent before the rest arrives."""
+    redactor, pending, sent = Redactor(SPELLED), [], []
+    for delta in deltas:
+        pending.append(delta)
+        sent += redactor.flush_tokens(pending, final=False)
+        assert "sk" not in "".join(sent)
+    sent += redactor.flush_tokens(pending, final=True)
+    assert "".join(sent) == "say [redacted] now"
+    assert redactor.flush_tokens(["plain text "], final=False) == ["plain text "]
+    assert redactor.flush_tokens(["ends in a slash \\"], final=True) == ["ends in a slash \\"]
+
+
+def test_written_code_with_a_key_spelled_in_escapes_is_refused(harness, runner, model, revit, monkeypatch):
+    """Mutations: look for the key only as typed, so C# that spells it with escapes is saved; or
+    take the keys only from a host that set them, so an embedding host gets no check."""
+    monkeypatch.setenv("LLM_API_KEY", SPELLED)
+    h = harness()  # this host sets no secrets: the environment key is found all the same
+    assert SPELLED in h.ports.known_secrets()
+    for spelled in ("sk\\u002dtest-AB_9z", "sk\\x2dtest\\U0000002dAB_9z", SPELLED):
+        _, events = propose(h, runner, model, {**ARGS, "code": 'var k = "' + spelled + '";\n' + CODE})
+        assert tool_result(model)["error"] == "secret_in_code" and not data(events, "spec")
+    assert not checked(revit) and not ran(revit)
+    assert written_code.secret_in({"code": "sk\\u002dtest"}, {SPELLED}) is False
+
+
+def test_known_secrets_include_the_model_files_keys(monkeypatch):
+    """Mutation: use only the keys a host lists, so the keys of the models file are not checked."""
+    from types import SimpleNamespace as NS
+
+    from revit_harness import ports
+
+    monkeypatch.setenv("LLM_API_KEY", "")
+    monkeypatch.setenv("REVIT_BRIDGE_TOKEN", "bridge-token-for-tests")
+
+    def broken():
+        raise RuntimeError("no key")
+
+    models = NS(models=NS(entries={"a": NS(api_key=lambda: "entry-key-for-tests"), "b": NS(api_key=broken),
+                                   "c": NS(api_key=lambda: "")}))
+    bound = ports.Ports(revit=None, models=models, secrets=lambda: ["listed-key-for-tests", ""])
+    assert bound.known_secrets() == {"listed-key-for-tests", "bridge-token-for-tests", "entry-key-for-tests"}
+    assert ports.Ports(revit=None, models=NS()).known_secrets() == {"bridge-token-for-tests"}
+
+
+@pytest.mark.anyio
+async def test_a_card_too_long_for_the_window_is_not_reported_as_declined(server, revit, monkeypatch):
+    """Mutation: answer "declined" for a card the window never showed, as if the designer had
+    said no."""
+    def never(*args):
+        raise AssertionError("a window must not open for text it cannot show whole")
+
+    monkeypatch.setattr(mcp_server.window, "available", lambda: True)
+    monkeypatch.setattr(mcp_server.window, "ask_yes_no", never)
+    body = [f"var v{i:03} = {i}; // " + "pad " * 11 for i in range(cards.CODE_CARD_LINES - 2)]
+    code = "\n".join(["// " + MARK, *body, "return 1;"])
+    assert len(code) > mcp_server.window.MAX_TEXT
+    async with connect(server("ask")) as client:  # this client cannot show a prompt
+        held = await call(client, "code", **{**ARGS, "code": code, "parameters": [], "name": "many_lines"})
+        assert held["state"] == "card" and held["confirm"]["reason"] == "prompt_too_long"
+        assert "too long for the harness window" in held["confirm"]["detail"] and "execution" not in held
+        status = await call(client, "status", session_id=held["session_id"])
+        assert status["state"] == "card" and status["card"]["card_id"] == held["card"]["card_id"]
+    assert not ran(revit) and not Ledger().recent()
+
+
+@pytest.mark.anyio
+async def test_a_granted_run_counts_once_it_was_sent_and_not_before(server, revit, monkeypatch):
+    """Mutations: refund a run after any error, though the write was sent and then failed; or
+    never refund a card that was refused without an error before anything was sent."""
+    from types import SimpleNamespace as NS
+
+    host = server("ask")
+    host.grants = {mcp_server.ALL_TOOLS}
+    port = host.h.ports.revit
+    sent = []
+    run_code = port.run_code
+
+    async def fails_after_sending(**fields):
+        sent.append(await run_code(**fields))
+        raise RuntimeError("the connection dropped after the write")
+
+    async with connect(host, accepting([])) as client:
+        monkeypatch.setattr(port, "run_code", fails_after_sending)
+        failed = await call(client, "code", **ARGS)
+        assert failed["state"] == "error" and failed["status"] == 500 and len(ran(revit)) == 1 and len(sent) == 1
+        assert host.granted_runs == 1  # it reached Revit, so it counts
+        monkeypatch.setattr(port, "run_code", run_code)
+        monkeypatch.setattr(host.service, "budget", NS(reserve=lambda: False, exhausted=False, used=0, limit=0))
+        other = {**ARGS, "name": "label_level_count_b", "code": CODE.replace("n * {factor}", "n * {factor} + 0")}
+        refused = await call(client, "code", **other)
+        assert refused["state"] == "card" and refused["confirm"]["reason"] == "auto_budget"
+        assert host.granted_runs == 1 and len(ran(revit)) == 1  # refused before it was sent: not counted

@@ -110,7 +110,10 @@ class Output:
             self.event(Event("cli", {"state": state, **data}))
 
     def diagnostic(self, message):
-        print(terminal_text(self.redactor.clean(message)), file=sys.stderr, flush=True)
+        try:
+            print(terminal_text(self.redactor.clean(message)), file=sys.stderr, flush=True)
+        except (OSError, ValueError):
+            pass  # a reader that went away must not fail the turn that only wanted to log
 
     @contextmanager
     def logs(self, *extra_names):

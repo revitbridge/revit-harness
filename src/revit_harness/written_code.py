@@ -22,6 +22,7 @@ from revit_harness.cards import (
 )
 from revit_harness.lean_spec import ToolOutcome
 from revit_harness.ports import code_checker, current, writes_code
+from revit_harness.trace import readings
 
 
 MAX_CODE_CHARS = CODE_CARD_CHARS  # one limit: the card shows every character it lets through
@@ -124,7 +125,8 @@ def same_code(code: str) -> str:
 
 
 def secret_in(args, secrets) -> bool:
-    """Whether any text of the request contains a configured key value."""
+    """Whether any text of the request contains a configured key value, written plainly or with
+    character escapes (``-`` as a unicode or hex escape still spells the key in C#)."""
     def texts(value):
         if isinstance(value, str):
             yield value
@@ -137,7 +139,7 @@ def secret_in(args, secrets) -> bool:
                 yield from texts(item)
 
     keys = [key for key in secrets if key]
-    return any(key in text for text in texts(args) for key in keys)
+    return any(key in reading for text in texts(args) for reading in readings(text) for key in keys)
 
 
 def _too_long(code: str) -> ToolOutcome | None:
@@ -200,7 +202,7 @@ def _diagnostics(check: dict) -> list[str]:
 async def propose(args, session, *, fingerprint=None) -> ToolOutcome:
     """Run the guard and the checks. A refusal is a tool result; success carries the card's event."""
     request = arguments(args)
-    if secret_in(args, current().secrets()):
+    if secret_in(args, current().known_secrets()):
         return refused("secret_in_code", "The request contains a configured key value. Nothing was proposed. "
                                          "Never put a key in code, a task, a name, a description, a default or a "
                                          "reason: saved tools and the ledger are kept on disk.")

@@ -34,8 +34,8 @@
   choices, but nobody reads the card. Careful cards are not run unseen under
   it: tools on the exclusion list, `set_parameter`, `change_type`,
   `change_type_by_name`, `load_family`, `link_cad`, `link_revit_model`, tools
-  that are not built in and code that may delete or that calls by name at
-  run time come back as
+  that are not built in and code that may delete, that calls by name at
+  run time or that keeps running after the run come back as
   `agent_review_required` with a `review` object. The calling agent checks
   the card against the designer's request and approves it only with
   `harness_confirm`, giving the `session_id`, the `card_id`,
@@ -68,7 +68,9 @@
   `harness_status` as `tools_to_review`, and kept or discarded with the new
   MCP tool `harness_review_tools`: a form in a client that can ask, otherwise
   `keep` and `discard` relayed by the agent. A discarded tool is deleted only
-  while it is still the tool that was saved.
+  while it is still the tool that was saved. When a client that shows forms
+  fails to show this one, a relayed `keep` is applied and a relayed
+  `discard` is not.
 
 - A single-choice form is shown in the MCP client's own form when the client
   can ask: `harness_request` and `harness_answer` prompt for the choice and
@@ -147,8 +149,11 @@
   instead of `no_open_form`.
 - Any error while reading the exclusion list, not only a configuration
   error, means no grant applies; the approval prompt is still shown.
-- A key written with unicode escapes, as rendered code spells a string
-  default, is redacted like the key itself.
+- A key written with unicode or hex escapes, as rendered code
+  spells a string default, is redacted like the key itself, also when it
+  arrives split across streamed pieces.
+- A card too long for the harness window is refused as `prompt_too_long`.
+  Before, it was reported as `declined` although nothing had been shown.
 
 ## [0.1.3] - 2026-12-08
 

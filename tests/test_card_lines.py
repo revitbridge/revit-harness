@@ -387,3 +387,44 @@ def test_011_changed_section_documents_the_card_contract():
     for term in ("omitted_defaults", "card_hint", "card_id", "0.1.0", "Pack defaults",
                  "300", "invalid_spec", "card_changed", "control characters"):
         assert term in changed
+
+
+def test_a_diagnostic_never_fails_when_its_reader_went_away(monkeypatch):
+    class Gone:
+        def write(self, text):
+            raise OSError(22, "Invalid argument")
+
+        def flush(self):
+            raise OSError(22, "Invalid argument")
+
+    monkeypatch.setattr(console.sys, "stderr", Gone())
+    console.Output(SimpleNamespace(json=False, debug=False), Redactor()).diagnostic("run failed")
+
+
+def test_the_mcp_server_writes_its_diagnostics_as_utf8(monkeypatch):
+    from revit_harness import cli, mcp_server
+
+    class Piped:
+        encoding = "gbk"
+        seen = None
+
+        def isatty(self):
+            return False
+
+        def reconfigure(self, **options):
+            if "encoding" in options:
+                Piped.seen = options
+
+        def write(self, text):
+            return len(text)
+
+        def flush(self):
+            pass
+
+    async def serve(args):
+        return 0
+
+    monkeypatch.setattr(mcp_server, "serve", serve)
+    monkeypatch.setattr(cli.sys, "stderr", Piped())
+    assert cli.main(["mcp"]) == 0
+    assert Piped.seen == {"encoding": "utf-8", "errors": "backslashreplace"}

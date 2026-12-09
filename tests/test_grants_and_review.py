@@ -1,4 +1,5 @@
 """Standing grants, the calling agent's review of careful cards, and the designer's review of new tools."""
+import shutil
 from pathlib import Path
 from types import SimpleNamespace as NS
 
@@ -369,13 +370,17 @@ async def test_a_2026_client_reviews_through_input_required_and_a_stale_ticket_a
 
 # -- review fixes: what discard may delete, and a form the client fails to show -------------------
 
-async def test_discard_deletes_only_the_tool_that_was_saved(server):
+async def test_discard_deletes_only_the_tool_that_was_saved(server, tmp_path):
     """Mutations: delete whatever pack has the pending name, skip the code digest, skip the origin
-    check (a built-in would be removed), or use ToolStore.delete next to a built-in and leave a
-    .disabled marker that hides it."""
+    check (a built-in would be removed), use ToolStore.delete next to a built-in and leave a
+    .disabled marker that hides it, or keep the discarded copy's failure count against the built-in.
+    The built-in directory is a copy, so a wrong deletion cannot touch the installed package."""
     host = server("ask")
     revit = host.h.ports.revit
-    store = revit.store
+    installed = Path(revit.store.builtin_dir)
+    shutil.copytree(installed, tmp_path / "builtin")
+    store = revit.store = ToolStore(user_dir=revit.store.user_dir, builtin_dir=tmp_path / "builtin")
+    before = sorted(path.name for path in installed.iterdir())
     seed(host, "tool_a", "tool_b")
     store.delete("tool_a")  # replaced by hand since it was saved
     store.solidify(name="tool_a", code="return 2;", description="Written by hand.")
@@ -383,10 +388,12 @@ async def test_discard_deletes_only_the_tool_that_was_saved(server):
     level = store.load("create_level").code_template
     # A pending name a built-in has, recorded with the built-in's own code: only the origin protects it.
     revit.new_tools.add(name="create_wall", description="Walls.", task="t", code=builtin.code_template)
-    # A saved user copy that sits next to a built-in of the same name.
+    # A saved user copy that sits next to a built-in of the same name, with failures of its own.
     store.solidify(name="create_level", code="return 5;", description="Shadows the built-in.")
     revit.new_tools.add(name="create_level", description="Shadows the built-in.", task="t", code="return 5;")
+    store.record_usage("create_level", success=False)
     assert store.load("create_level").code_template == "return 5;"
+    assert store.usage.get("create_level")["failure_count"] == 1
     async with connect(host) as client:
         done = await call(client, "review_tools", discard=["tool_a", "tool_b", "create_wall", "create_level"])
     assert done["discarded"] == ["tool_b", "create_level"] and done["still_pending"] == [] and done["kept"] == []
@@ -395,8 +402,10 @@ async def test_discard_deletes_only_the_tool_that_was_saved(server):
     assert store.load("tool_a").code_template == "return 2;" and store.load("tool_b") is None
     assert store.load("create_wall").code_template == builtin.code_template
     assert store.load("create_level").code_template == level  # the built-in is back, not hidden
+    assert store.usage.get("create_level")["failure_count"] == 0
     assert not list(Path(store.user_dir).glob("*.disabled")) and revit.new_tools.pending() == []
     assert all(Path(store.builtin_dir, name + ".yaml").exists() for name in ("create_wall", "create_level"))
+    assert sorted(path.name for path in installed.iterdir()) == before
 
 
 def test_discard_checks_the_origin_before_the_digest(tmp_path):
@@ -417,28 +426,36 @@ def test_discard_checks_the_origin_before_the_digest(tmp_path):
     assert new_tools.discard(store, {"name": "gone", "code_sha256": "0" * 64}) == new_tools.NOT_DELETED
 
 
-async def test_a_review_form_the_client_fails_to_show_falls_back_to_the_relayed_choice(server):
-    """Mutations: leave the tools pending for ever when the client's form fails, apply the relayed
-    choice although the designer declined the form, or apply it without saying so."""
+async def test_a_review_form_the_client_fails_to_show_never_discards_by_relay(server):
+    """Mutations: delete a tool on the agent's word when a client that shows forms failed to show
+    this one, drop the relayed keep, leave the result silent about the discards, or apply
+    anything although the designer declined the form."""
     host = server("ask")
-    seed(host, "tool_a", "tool_b")
+    seed(host, "tool_a", "tool_b", "tool_c")
     replies = []
 
     async def answer(ctx, params):
         return replies.pop(0)
 
     broken = types.ErrorData(code=-32603, message="the form renderer crashed")
+    everything = {"tool_a", "tool_b", "tool_c"}
     async with connect(host, answer) as client:
         replies.append(broken)
         plain = await call(client, "review_tools")
         assert "could not show the review form" in plain["text"] and "keep and discard" in plain["text"]
-        assert plain["still_pending"] == ["tool_a", "tool_b"] and stored(host) == {"tool_a", "tool_b"}
+        assert plain["still_pending"] == ["tool_a", "tool_b", "tool_c"] and stored(host) == everything
         replies.append(types.ElicitResult(action="decline"))
         declined = await call(client, "review_tools", keep=["tool_a"], discard=["tool_b"])
-        assert "did not choose" in declined["text"] and declined["still_pending"] == ["tool_a", "tool_b"]
-        assert stored(host) == {"tool_a", "tool_b"}
+        assert "did not choose" in declined["text"] and declined["still_pending"] == ["tool_a", "tool_b", "tool_c"]
+        assert stored(host) == everything
+        replies.append(broken)
+        only = await call(client, "review_tools", discard=["tool_b"])
+        assert only["discarded"] == [] and only["still_pending"] == ["tool_a", "tool_b", "tool_c"]
+        assert "discards were not applied and stay pending" in only["text"] and stored(host) == everything
         replies.append(broken)
         done = await call(client, "review_tools", keep=["tool_a"], discard=["tool_b"])
-        assert (done["kept"], done["discarded"], done["still_pending"]) == (["tool_a"], ["tool_b"], [])
-        assert "could not show the review form" in done["text"] and "relayed in keep and discard was applied" in done["text"]
-    assert stored(host) == {"tool_a"} and not replies
+        assert (done["kept"], done["discarded"], done["still_pending"]) == (["tool_a"], [], ["tool_b", "tool_c"])
+        assert "could not show the review form" in done["text"] and "relayed keep was applied" in done["text"]
+        assert "discards were not applied and stay pending" in done["text"] and "not_deleted" not in done
+    assert stored(host) == everything and not replies
+    assert [row["name"] for row in host.h.ports.revit.new_tools.pending()] == ["tool_b", "tool_c"]

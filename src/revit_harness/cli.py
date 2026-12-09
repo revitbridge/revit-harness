@@ -301,6 +301,10 @@ def main(argv: list[str] | None = None, *, reader=None) -> int:
         except ImportError:
             print("The MCP Python SDK is required. Install revit-harness[mcp].", file=sys.stderr)
             return 2
+        # The client reads this server's stderr as UTF-8 and stops reading at the first byte
+        # that is not: a locale encoding (cp936 on a Chinese Windows) must never reach it.
+        if hasattr(sys.stderr, "reconfigure") and not sys.stderr.isatty():
+            sys.stderr.reconfigure(encoding="utf-8", errors="backslashreplace")
         return asyncio.run(serve(args))
     if args.command in ("run", "chat", "call"):
         if reader is None:

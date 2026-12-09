@@ -43,6 +43,7 @@ def discard(store, row: dict) -> str | None:
         return NOT_DELETED
     if tool_name_problem(name) is None and (Path(store.builtin_dir) / f"{name}.yaml").exists():
         path.unlink()  # ToolStore.delete would leave a .disabled marker that hides the built-in
+        store.usage.forget(name)  # the written tool's failures must not count against the built-in
     else:
         store.delete(name)
     return None

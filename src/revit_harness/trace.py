@@ -1,5 +1,6 @@
 """Model-call accounting and opt-in request capture for one CLI session."""
 import base64
+import bisect
 import hashlib
 import json
 import re
@@ -15,32 +16,93 @@ from revit_harness import ports
 from revit_harness.llm import clean_surrogates
 
 
+# Character escapes as code and JSON write them: \uXXXX, \UXXXXXXXX and \x with one to four
+# digits (C#) or exactly two (JSON-like text). An escape may start only where a run of
+# backslashes starts, so a long run is read once and the search stays linear.
+_ESCAPES = tuple(
+    re.compile(r"(?<!\\)\\+(?:u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8})|x([0-9a-fA-F]{%s}))" % digits)
+    for digits in ("1,4", "2"))
+_PARTIAL_ESCAPE = re.compile(r"(?<!\\)\\+(?:u[0-9a-fA-F]{0,3}|U[0-9a-fA-F]{0,7}|x[0-9a-fA-F]{0,3})?\Z")
+
+
+def unescaped(text, pattern=_ESCAPES[0]):
+    """``text`` with its character escapes decoded, and where each decoded escape came from:
+    ``(index in the decoded text, start, end in the original)``."""
+    parts, marks, position, length = [], [], 0, 0
+    for match in pattern.finditer(text):
+        point = int(match[1] or match[2] or match[3], 16)
+        if point > 0x10FFFF:
+            continue
+        parts.append(text[position:match.start()])
+        length += match.start() - position
+        marks.append((length, match.start(), match.end()))
+        parts.append(chr(point))
+        length += 1
+        position = match.end()
+    parts.append(text[position:])
+    return "".join(parts), marks
+
+
+def readings(text):
+    """The text as written and as each reading of its escapes decodes it."""
+    return [text, *(unescaped(text, pattern)[0] for pattern in _ESCAPES)] if "\\" in text else [text]
+
+
 class Redactor:
     def __init__(self, *keys):
         self.keys = set()
-        self._spelled = {}
         self.add(*keys)
 
     def add(self, *keys):
         self.keys.update(key for key in keys if key)
 
     def spelled(self, text):
-        """Redact keys written with unicode escapes. The bridge renders a string default into code
-        with some characters as ``\\uXXXX``, so a key with a hyphen would pass the plain search."""
-        if "\\u" not in text:
+        """Redact keys written with character escapes. The bridge renders a string default into
+        code with some characters as ``\\uXXXX``, so a key with a hyphen would pass the plain search."""
+        if "\\" not in text or not self.keys:
             return text
-        for key in sorted(self.keys, key=len, reverse=True):
-            pattern = self._spelled.get(key)
-            if pattern is None:
-                parts = (f"(?:{re.escape(ch)}|\\\\+u(?i:{ord(ch):04x}))" if ord(ch) < 0x10000 else re.escape(ch) for ch in key)
-                pattern = self._spelled[key] = re.compile("".join(parts))
-            text = pattern.sub("[redacted]", text)
-        return text
+        spans = []
+        for pattern in _ESCAPES:
+            decoded, marks = unescaped(text, pattern)
+            if not marks:
+                break
+            starts = [mark[0] for mark in marks]
+
+            def original(index, end=False):
+                at = bisect.bisect_right(starts, index) - 1
+                if at < 0:
+                    return index + end
+                decoded_at, start, stop = marks[at]
+                if index == decoded_at:
+                    return stop if end else start
+                return stop + (index - decoded_at - 1) + end
+
+            for key in self.keys:
+                found = decoded.find(key)
+                while found >= 0:
+                    spans.append((original(found), original(found + len(key) - 1, end=True)))
+                    found = decoded.find(key, found + 1)
+        if not spans:
+            return text
+        parts, position = [], 0
+        for start, stop in sorted(spans):
+            if start >= position:
+                parts.append(text[position:start] + "[redacted]")
+            position = max(position, stop)
+        return "".join(parts) + text[position:]
+
+    def _may_continue(self, text):
+        """Whether more text could still complete a key that ``text`` ends in, written plainly or
+        with escapes."""
+        if "\\" in text and _PARTIAL_ESCAPE.search(text):
+            return True  # an escape is still being written
+        return any(reading.endswith(key[:i]) for reading in readings(text) for key in self.keys
+                   for i in range(1, min(len(key), len(reading) + 1)))
 
     def clean_text(self, text, *, final=True):
+        if not final and self._may_continue(text):
+            return None  # The next delta can still complete a match.
         for key in sorted(self.keys, key=len, reverse=True):
-            if not final and any(text.endswith(key[:i]) for i in range(1, min(len(key), len(text) + 1))):
-                return None  # The next delta can still complete a match.
             text = text.replace(key, "[redacted]")
         return clean_surrogates(self.spelled(text))
 

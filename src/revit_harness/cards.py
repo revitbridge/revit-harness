@@ -24,13 +24,24 @@ WRITTEN_BY_MODEL = "Written by the model"
 CODE_DELETES = "This code deletes"
 CODE_OPAQUE = "This code calls by name at run time: the harness cannot read through it"
 _UNICODE_ESCAPE = re.compile(r"\\u([0-9a-fA-F]{4})|\\U([0-9a-fA-F]{8})")
-_DELETES = re.compile(r"delete|purge|remove|erase|ungroup", re.I)
-# Late binding: a call whose target is a string or a value built at run time, so the words
-# above need not appear in the text.
+CODE_LINGERS = "This code keeps running after this run"
+_DELETES = re.compile(r"delete|purge|remove|erase|ungroup|disassemble", re.I)
+# Late binding: a call whose target is a string, a number or a value built at run time (reflection,
+# a Revit command looked up by id, an enum parsed from text), so the words above need not appear.
 _OPAQUE = re.compile(
     r"\b(?:Get(?:Runtime)?(?:Method|Member|Field|Propert(?:y|ie)|Constructor|Event)s?|GetTypeInfo|InvokeMember"
     r"|Invoke|DynamicInvoke|CreateDelegate|CreateInstance|MethodInfo|MethodBase|MemberInfo|Expressions?|dynamic"
-    r"|Activator|Reflection|Assembly|Type\s*\.\s*GetType)\b",
+    r"|Activator|Reflection|Assembly|Type\s*\.\s*GetType"
+    r"|PostCommand|RevitCommandId|PostableCommand|LookupCommandId|LookupPostableCommandId"
+    r"|Enum\s*\.\s*(?:Parse|TryParse|ToObject))\b",
+    re.I)
+# Code that outlives the approved run: an event subscription, an external event or an updater
+# runs again later, with nobody approving that run.
+_LINGERS = re.compile(
+    r"\b(?:EventHandler|ExternalEvent|IExternalEventHandler|IUpdater|UpdaterRegistry|AddTrigger|Idling"
+    r"|Document(?:Changed|Opened|Opening|Created|Creating|Saving|Saved|SavingAs|SavedAs|Closing|Closed"
+    r"|Printing|Printed|Synchronizing\w*|Synchronized\w*)|ViewActivat(?:ed|ing)|DialogBoxShowing"
+    r"|FailuresProcessing|ControlledApplication)\b",
     re.I)
 
 
@@ -217,15 +228,22 @@ def _readable(code):
 
 def code_deletes(code):
     """Whether written code may delete: a textual check that errs on the side of yes. It looks for
-    delete, purge, remove, erase or ungroup anywhere, a comment or a string included, in the text
+    delete, purge, remove, erase, ungroup or disassemble anywhere, a comment or a string included, in the text
     as typed and as the compiler reads it."""
     return bool(_DELETES.search(code) or _DELETES.search(_readable(code)))
 
 
 def code_opaque(code):
     """Whether written code calls something the text does not name: reflection, a delegate made
-    from a name, an expression tree or ``dynamic``. Such code can delete without saying so."""
+    from a name, an expression tree, ``dynamic``, a Revit command looked up by id or an enum
+    parsed from text. Such code can delete without saying so."""
     return bool(_OPAQUE.search(code) or _OPAQUE.search(_readable(code)))
+
+
+def code_lingers(code):
+    """Whether written code may leave something running after the approved run: an event
+    subscription, an external event or an updater."""
+    return bool(_LINGERS.search(code) or _LINGERS.search(_readable(code)))
 
 
 def code_too_long(code):
@@ -270,6 +288,9 @@ class CodeSpec(CardSpec):
     def opaque(self):
         return code_opaque(self.action.code)
 
+    def lingers(self):
+        return code_lingers(self.action.code)
+
     def code_lines(self, clean=None):
         """The whole code as card lines. Nothing is cut: longer code gets no card (code_too_long)."""
         code = self.action.code
@@ -287,6 +308,8 @@ class CodeSpec(CardSpec):
             fields.append(CODE_DELETES)
         if self.opaque():
             fields.append(CODE_OPAQUE)
+        if self.lingers():
+            fields.append(CODE_LINGERS)
         fields.append(f"Save as tool: {escape_controls(tidy(self.save.name))}")
         fields.append(f"Description: {escape_controls(tidy(self.save.description))}")
         if self.save.parameters:

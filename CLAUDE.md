@@ -48,7 +48,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   designer's wider grant for every change, given the same way, which also covers model-chosen
   values, structured calls and clean written code. Under the wider grant a careful card
   (`CAREFUL` and `MCPHost.careful`: an excluded tool, a listed hard-to-undo tool, a tool that
-  is not built in, code that may delete or that calls by name at run time) never runs unseen:
+  is not built in, code that may delete, that calls by name, id or parsed text at run time, or
+  that keeps running after the run through an event or an updater) never runs unseen:
   it returns `agent_review_required` and runs only through `harness_confirm` with the session
   id, the card id, `review` and a reason. `harness_call` and `harness_code` take no review.
   Without that grant `review` changes nothing. A reserved run that is refused before it is sent
@@ -68,16 +69,18 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   `traceable` and never runs in the auto, client or never modes or with `run --yes`; under the
   designer's grant for every change, code that passes every check runs and is reported. A code
   card shows the whole code: code past the card's limits gets no card, and nothing cuts it in
-  the prompt. Refuse a request that contains a configured key. Save code as a tool only after a
+  the prompt. Refuse a request that contains a key `Ports.known_secrets()` returns, typed plainly
+  or spelled with character escapes; an embedding host with other keys sets `Ports.secrets`. Save code as a tool only after a
   successful run, and record it for the designer's review. Discard deletes a pack only while it
-  is still the user tool that was saved, and never hides a built-in.
+  is still the user tool that was saved, and never hides a built-in. On a client that shows
+  forms, only the designer's own form answer discards a tool.
 - Ask for approval in the MCP client: a request during the call for clients before
   protocol 2026-07-28, an `input_required` result for later ones. A single-choice
   form is asked the same way and never approves. Accept an answer only
   for a one-time ticket this server issued for that session and that exact text. The harness window
   (`window.py`) is an owner opt-in (`REVIT_HARNESS_WINDOW=1`), ask mode only, used only
   when the client cannot ask, with Cancel as the default and no keyboard shortcut that
-  approves. Tests never open a real window.
+  approves. A card too long for the window is refused as `prompt_too_long`, never as declined. Tests never open a real window.
 - Once a write starts, let it finish. Retry cancellation of interruptible work
   until the producer exits, including when a stream closes.
 - App-server approval mode comes only from the owner's command line and defaults
