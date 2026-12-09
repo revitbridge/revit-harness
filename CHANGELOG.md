@@ -12,6 +12,12 @@
   the next steps. It prints the whole report whatever is missing and never a
   key. The README has a new section, Verify an install, written for agents
   and apps as well as people.
+- The `harness_request` tool schema is one flat object. It kept `context`
+  under `allOf` with `unevaluatedProperties`; a client that builds its own
+  tool declaration from the schema then showed its model only `context`, and
+  the model had to guess the name of `message`. A call with wrong arguments
+  now names the unknown, missing and mistyped fields and lists the fields the
+  tool takes, without echoing a value.
 - Approval works with MCP clients on protocol 2026-07-28. That version has no
   server request in the middle of a call, so `harness_confirm` returns
   `input_required` with the approval prompt and the client calls again with

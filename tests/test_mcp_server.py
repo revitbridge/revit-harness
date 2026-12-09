@@ -94,7 +94,7 @@ async def test_list_and_status(server, monkeypatch):
     monkeypatch.delenv("LLM_API_KEY")
     async with connect(server()) as client:
         tools = {tool.name: tool for tool in (await client.list_tools()).tools}
-        fields = {"call": ["tool", "params", "task"], "request": ["message", "session_id", "profile", "language"], "answer": ["answers", "session_id"],
+        fields = {"call": ["tool", "params", "task"], "request": ["message", "context", "session_id", "profile", "language"], "answer": ["answers", "session_id"],
                   "confirm": ["session_id", "card_id"],
                   "decline": ["session_id"], "status": ["session_id"]}
         assert tools["harness_confirm"].input_schema["required"] == ["session_id"]
@@ -564,3 +564,27 @@ async def test_a_2026_client_is_asked_through_input_required(server, model, revi
         assert done["execution"]["success"] and row["confirmed_by"] == "designer:mcp" and len(writes(revit)) == 1
     else:
         assert done["confirm"]["reason"] == "declined" and not writes(revit) and not Ledger().recent()
+
+
+async def test_the_request_schema_is_one_flat_object(server):
+    """A client that builds its own tool declaration from the schema must see every field.
+    Mutation: move a field under allOf (one client then showed its model only "context")."""
+    async with connect(server()) as client:
+        tools = {tool.name: tool.input_schema for tool in (await client.list_tools()).tools}
+    for name, schema in tools.items():
+        assert not {"allOf", "anyOf", "oneOf", "unevaluatedProperties"} & set(schema), name
+        assert schema["type"] == "object" and schema["additionalProperties"] is False
+    request = tools["harness_request"]
+    assert list(request["properties"]) == ["message", "context", "session_id", "profile", "language"]
+    assert request["required"] == ["message"]
+
+
+async def test_wrong_arguments_are_named(server):
+    """Mutation: answer only "supply the fields described by the tool schema" and let the caller guess."""
+    async with connect(server()) as client:
+        wrong = await call(client, "request", text="secret words")
+        assert wrong["code"] == "invalid_arguments" and "secret words" not in str(wrong)
+        assert "unknown field: text" in wrong["text"] and "missing field: message" in wrong["text"]
+        assert "This tool takes message, context (optional), session_id (optional)" in wrong["text"]
+        typed = await call(client, "confirm", session_id=5)
+        assert "wrong type or value in: session_id" in typed["text"]

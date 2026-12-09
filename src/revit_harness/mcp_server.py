@@ -159,6 +159,22 @@ def can_ask(ctx):
     return elicitation is not None and (elicitation.form is not None or elicitation.url is None)
 
 
+def argument_error(exc, model):
+    """Name the fields that are wrong and the ones the tool takes. Never echo a value."""
+    unknown, missing, wrong = [], [], []
+    for issue in exc.errors(include_input=False, include_url=False):
+        name = str(issue["loc"][0]) if issue["loc"] else "arguments"
+        group = unknown if issue["type"] == "extra_forbidden" else missing if issue["type"] == "missing" else wrong
+        if name not in group:
+            group.append(name)
+    parts = [f"{label}: {', '.join(names[:8])}" for label, names in
+             (("unknown field", unknown), ("missing field", missing), ("wrong type or value in", wrong)) if names]
+    required = [name for name, field in model.model_fields.items() if field.is_required()]
+    optional = [name for name in model.model_fields if name not in required]
+    takes = "This tool takes " + ", ".join(required + [name + " (optional)" for name in optional]) + "."
+    return escape_controls("; ".join(parts) + ". " + takes)[:600]
+
+
 def error_result(session_id, exc, output):
     if not isinstance(exc, (ApiError, LLMError, ConfigError)):
         output.diagnostic(f"{type(exc).__name__}: {exc}")
@@ -325,13 +341,9 @@ class MCPHost:
     async def list_tools(self, ctx, params):
         tools = []
         for name, model in INPUTS.items():
+            # One flat object: clients that turn the schema into their own tool declaration
+            # dropped every field outside an allOf, so their model never saw "message".
             schema = model.model_json_schema()
-            if model is Request:
-                # Extend the v1 request fields with the optional attachment schema.
-                # Close the composed object only after both sets of properties are evaluated.
-                context = schema["properties"].pop("context")
-                schema["allOf"] = [{"properties": {"context": context}}]
-                schema["unevaluatedProperties"] = schema.pop("additionalProperties")
             description = " ".join(schema.pop("description").split()) + " " + RULE
             output = STATUS_RESULT if model is Status else TURN_RESULT
             tools.append(types.Tool(name=name, description=description, input_schema=schema,
@@ -349,7 +361,7 @@ class MCPHost:
             try:
                 args = model.model_validate(params.arguments or {})
             except ValidationError as exc:
-                detail = "Supply the fields described by the tool schema."
+                detail = argument_error(exc, model)
                 raise ApiError(422, "invalid_arguments", context_error(exc, detail) if model is Request else detail) from None
             session_id = getattr(args, "session_id", None)
             token = self.context.set(ctx)
