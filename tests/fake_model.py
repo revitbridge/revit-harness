@@ -176,7 +176,7 @@ class FakeModel:
 
             async def stalled():
                 yield sent
-                await asyncio.Event().wait()
+                await asyncio.sleep(30)  # then the reply just ends: a test that relied on a deadline fails
             return httpx.Response(200, content=stalled(), headers={"content-type": "text/event-stream"})
         return httpx.Response(200, text=self._stream(turn, asked), headers={"content-type": "text/event-stream"})
 

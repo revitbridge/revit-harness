@@ -67,6 +67,7 @@ MODEL_HELP = ("Set LLM_BASE_URL, LLM_MODEL and LLM_API_KEY in the environment of
               "variable names in the client's configuration, never a key value. harness_call works without a model.")
 APPROVAL_KEY = "approve"
 TOOLS_LIMIT, TOOLS_MAX = 20, 50  # harness_tools: rows by default and at most
+EXCLUDED_WHY = "excluded by the owner from unattended runs"
 CALL_HELP = "harness_tools lists every installed tool with its declared parameters (pass the tool name as query)."
 NO_TOOL_HOW = (" Write the C# for this yourself and submit it with harness_code. List each tool in nearest_tools "
                "in considered as 'tool_name: reason it does not fit'.")
@@ -183,8 +184,9 @@ class Request(Arguments):
     Attach optional raw context items (elements, image, points or text) to this turn.
     This turn can read Revit and prepare a proposal. It returns assistant text, a card, a form or an error.
     If you already know the tool, use harness_call; list tools and their parameters with harness_tools; if no
-    tool fits, write code and submit it with harness_code. harness_request asks the harness's own planner model
-    and can take up to the planner budget (60 seconds unless the owner changed it). A result with
+    tool fits, write code and submit it with harness_code. harness_request asks the harness's own planner model:
+    its model calls are bounded by the planner budget (60 seconds unless the owner changed it), and the reads
+    of Revit around them add to that. A result with
     planner_budget, no_tool_fits or the code planner_output_cut means the planner did not settle: do not send
     the same request again, even with more context; use harness_call or harness_code."""
 
@@ -306,7 +308,12 @@ TOOLS_RESULT = {
                            "writes": {"type": "boolean", "description": "False for a tool that only reads."},
                            "careful": {"type": "boolean", "description": "A write that is hard to undo: under the "
                                        "designer's grant for every change it needs your review."},
-                           "careful_reason": {"type": "string"}, "parameters": PARAMETER_ROWS}}},
+                           "careful_reason": {"type": "string"},
+                           "excluded": {"type": "boolean", "description": "On the owner's exclusion list: never "
+                                        "runs unattended."},
+                           "pending_review": {"type": "boolean", "description": "A newly written tool the designer "
+                                              "has not yet kept or discarded."},
+                           "parameters": PARAMETER_ROWS}}},
         "total": {"type": "integer", "description": "Installed tools."},
         "matched": {"type": "integer", "description": "Tools that matched the query; total without a query."},
         "text": {"type": "string"},
@@ -719,12 +726,20 @@ class MCPHost:
         installed = self.h.ports.revit.store.list_tools()
         query = " ".join((args.query or "").split())
         matched = ranked_tools(installed, query) if query else sorted(installed, key=lambda tool: tool.name)
+        excluded = self.exclusions() or ()
+        registry = getattr(self.h.ports.revit, "new_tools", None)
+        pending = {row["name"] for row in registry.pending()} if registry is not None else set()
         rows = []
         for tool in matched[:args.limit]:
             why = None if tool.read_only else self.careful(None, tool.name)
             row = {**tool_row(tool), "writes": not tool.read_only, "careful": why is not None}
+            if tool.name.casefold() in excluded:
+                row["excluded"] = True
+                why = why and EXCLUDED_WHY  # the owner's list, whatever the tool does
             if why:
                 row["careful_reason"] = why
+            if tool.name in pending:
+                row["pending_review"] = True
             rows.append(row)
         shown = f"{len(rows)} of {len(matched)} matching tools" if query else f"{len(rows)} of {len(installed)} installed tools"
         text = (f"{shown}. Call one with harness_call and its declared parameters. If none fits, write the code and "

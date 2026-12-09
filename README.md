@@ -551,7 +551,9 @@ same advice there.
 The MCP tool `harness_tools` lists the installed tools without asking a model
 or contacting Revit: `query` (optional words matched against names and
 descriptions, best match first) and `limit` (default 20, at most 50). Each row
-has `name`, `description`, `writes`, `careful` (with `careful_reason`) and
+has `name`, `description`, `writes`, `careful` (with `careful_reason`),
+`excluded: true` for a tool on the owner's exclusion list, `pending_review:
+true` for a newly written tool the designer has not yet kept or discarded, and
 `parameters`, each with `name`, `type`, `required`, and `unit`, `default` and
 `description` where declared. The result also carries `total`, `matched` and
 `text`. It works when the server started without a model. A calling agent that

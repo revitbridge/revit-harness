@@ -138,7 +138,7 @@ class Turn:
         try:
             try:
                 # No yield inside: the deadline must only ever cancel the model call itself.
-                async with asyncio.timeout(remaining):
+                async with asyncio.timeout(remaining) as deadline:
                     source = current().models.stream(target, context, tools=tools, stats=stats, memory=memory)
                     async with AsyncExitStack() as resources:
                         if close := getattr(source, "aclose", None):
@@ -149,8 +149,8 @@ class Turn:
                             else:
                                 calls[:] = item
             except TimeoutError:
-                if remaining is None:
-                    raise
+                if not deadline.expired():
+                    raise  # a timeout of the model stream itself, not the budget
                 timed_out = True
             finally:
                 if role == PLANNER:

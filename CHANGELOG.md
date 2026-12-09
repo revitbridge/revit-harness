@@ -85,7 +85,9 @@
   and `ran_tools`, and the advice not to send the request again.
 - New MCP tool `harness_tools`: the installed tools with their declared
   parameters, whether each writes and whether it is careful, with an optional
-  `query` and `limit`. It asks no model and works without one.
+  `query` and `limit`. It asks no model and works without one. A row is
+  marked `excluded` for an owner-excluded tool and `pending_review` for a new
+  tool awaiting the designer's choice.
 - Written code that subscribes to any event is recognised by the shape of the
   subscription, not by the event's name, as are `Register...` calls, failures
   processors, timers, continuations and threads: such a card never runs unseen

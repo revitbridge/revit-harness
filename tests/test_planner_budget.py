@@ -20,6 +20,7 @@ from tests.test_write_code import call, tool_result
 REQUEST = "Add a floor along the exterior walls."
 NO_REPEAT = "Do not send this request again."
 REAL_STREAM = ports.stream
+STALL_SECONDS = 30
 QUERY = tool_turn(("query", {"kind": "levels", "args": {}}))
 
 
@@ -48,7 +49,8 @@ class Stalled:
         began = time.monotonic()
         try:
             yield "Thinking about wall geometry"
-            await asyncio.Event().wait()
+            await asyncio.sleep(STALL_SECONDS)  # a removed deadline fails the test instead of hanging the run
+            raise AssertionError("the planner's deadline did not cancel this model call")
         finally:
             self.closed += 1
             self.hung = time.monotonic() - began
@@ -255,7 +257,8 @@ async def test_the_descriptions_route_the_agent_past_the_planner(server, revit):
         for sentence in ("If you already know the tool, use harness_call",
                          "list tools and their parameters with harness_tools",
                          "if no tool fits, write code and submit it with harness_code",
-                         "harness_request asks the harness's own planner model and can take up to the planner budget",
+                         "harness_request asks the harness's own planner model: its model calls are bounded by the planner budget",
+                         "the reads of Revit around them add to that",
                          "do not send the same request again"):
             assert sentence in tools["harness_request"], sentence
         assert "harness_tools lists each pack's declared parameters" in tools["harness_call"]

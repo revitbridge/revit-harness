@@ -216,7 +216,7 @@ def shielded(code: str, declared) -> tuple[str | None, list[str]]:
             # adds nothing to the string and keeps the bridge from reading {x} as a placeholder.
             text = '{{""}' + name + "}"
         else:
-            problems.append(f"{{{name}}} inside a {context} cannot be kept as text in a saved tool: build that "
+            problems.append(f"{{{name}}} inside {'an' if context[:1] in 'aeiou' else 'a'} {context} cannot be kept as text in a saved tool: build that "
                             "text with string concatenation in an ordinary string literal, or declare "
                             f"{name} as a parameter")
             continue
