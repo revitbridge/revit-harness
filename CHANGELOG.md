@@ -6,6 +6,20 @@
 
 ### Added
 
+- `revit-harness doctor` reports in one read-only pass the version and path
+  of the executable, the model routing and whether its key is present, whether
+  the Revit add-in answers, its version and whether it opens views by ID, and
+  the next steps. It prints the whole report whatever is missing and never a
+  key. The README has a new section, Verify an install, written for agents
+  and apps as well as people.
+- The MCP server starts when no model is configured. `harness_status` then
+  reports `model_error` and the steps to fix it, `harness_request` and
+  `harness_answer` answer `model_not_configured`, and `harness_call` works.
+  Before, the server exited at startup, the client saw no tools and an agent
+  asked to check the install had nothing to call. `harness_status` also
+  reports `version`. The server sends MCP `instructions`: verify with
+  `harness_status`, do not read the source or connect to Revit directly, pass
+  the designer's words unchanged.
 - A views query remembers exposed IDs for the current thread, device scope and
   open document. The fixed dry run returns `DocumentId` using the selection
   read's document hash. A fresh query replaces the previous turn's choices.

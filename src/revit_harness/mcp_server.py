@@ -4,6 +4,7 @@ import json
 import warnings
 from contextlib import aclosing
 from contextvars import ContextVar
+from dataclasses import replace
 from typing import Literal
 
 from mcp import types
@@ -11,7 +12,7 @@ from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from revit_harness import cli
+from revit_harness import __version__, cli
 from revit_harness.config_file import ConfigError
 from revit_harness.console import Output
 from revit_harness.context import RawContext, context_error
@@ -29,6 +30,17 @@ from revit_harness.trace import Redactor
 RULE = ("Only the designer approves a write. Call harness_call or harness_confirm only for a change the "
         "designer asked for. Use harness_call only with values the designer stated exactly; if you "
         "interpreted, converted or chose any value, use harness_request so a person confirms the card.")
+INSTRUCTIONS = (
+    "revit-harness plans and runs Revit changes for a designer and shows each change as a card a person approves. "
+    "To verify the install or the connection, call harness_status once: it reports the version, the model routing, "
+    "whether the key is present, whether Revit answers and the confirmation mode. Do not read the package's source, "
+    "import revit_harness, start another copy or connect to Revit yourself to check or to act: that bypasses the "
+    "designer's approval. Send the designer's words with harness_request and show the returned card or form as it is. "
+    "When several things fit a request, the harness asks; do not choose for the designer."
+)
+MODEL_HELP = ("Set LLM_BASE_URL, LLM_MODEL and LLM_API_KEY in the environment of the program that starts this "
+              "server, or add --models with the absolute path of a models file, then restart the server. List "
+              "variable names in the client's configuration, never a key value. harness_call works without a model.")
 HOW = {
     "ask": "Calling harness_confirm opens a yes/no prompt for the designer in the MCP client.",
     "auto": "Structured calls use the server execution budget. Model proposals follow the run --yes rule.",
@@ -275,7 +287,14 @@ def approval_prompt(spec, pack, redactor, *, structured=False):
 
 class MCPHost:
     def __init__(self, options, output):
-        self.h, self.redactor, self.trace = cli.build(cli.BuildOptions.from_cli(options), output=output)
+        built = cli.BuildOptions.from_cli(options)
+        self.model_error = None
+        try:
+            self.h, self.redactor, self.trace = cli.build(built, output=output)
+        except ConfigError as exc:
+            # Start anyway: a client that cannot see harness_status will probe the machine instead.
+            self.model_error = str(exc)
+            self.h, self.redactor, self.trace = cli.build(replace(built, command="call"), output=output)
         self.output = output
         self.mode = options.confirm
         self.label = options.label
@@ -284,7 +303,8 @@ class MCPHost:
                                   options.auto_budget)
         self.service = Service(self.h, approvals, run_label=self.label)
         self.budget = self.service.budget
-        self.server = Server("revit-harness", on_list_tools=self.list_tools, on_call_tool=self.call_tool)
+        self.server = Server("revit-harness", instructions=INSTRUCTIONS, on_list_tools=self.list_tools,
+                             on_call_tool=self.call_tool)
 
     async def list_tools(self, ctx, params):
         tools = []
@@ -330,15 +350,24 @@ class MCPHost:
                                     content=[types.TextContent(text=line_json(result))])
 
     async def dispatch(self, ctx, args):
+        if self.model_error and isinstance(args, (Request, Answer)):
+            raise ApiError(503, "model_not_configured", "No model is configured for requests in words: "
+                           f"{self.model_error} {MODEL_HELP}")
         if isinstance(args, Status) and args.session_id is None:
             models = self.h.ports.models
-            rows = cli.routing(models.models, models.allow_http, self.h.profile.model)
+            rows = {} if self.model_error else cli.routing(models.models, models.allow_http, self.h.profile.model)
             try:
                 await self.h.ports.revit.client()
                 reachable = True
             except ApiError:
                 reachable = False
-            return {"profile": self.h.profile.name, "roles": rows, "revit_reachable": reachable, "confirm_mode": self.mode}
+            status = {"profile": self.h.profile.name, "roles": rows, "revit_reachable": reachable,
+                      "confirm_mode": self.mode, "version": __version__}
+            if self.model_error:
+                status["model_error"] = f"{self.model_error} {MODEL_HELP}"
+            elif rows["planner"]["key"] == "missing":
+                status["model_error"] = "The planner's API key is not set in this server's environment. " + MODEL_HELP
+            return status
 
         sid = getattr(args, "session_id", None)
         before = self.service.turn_count(sid) if sid else 0

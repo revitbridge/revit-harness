@@ -458,3 +458,26 @@ async def test_stdio_pipes(server, revit, tmp_path, two_keys):
         if child.returncode is None:
             child.kill()
             child.communicate(timeout=10)
+
+
+async def test_the_server_starts_without_a_model_and_says_what_is_missing(server, monkeypatch):
+    """Mutations: refuse to start (the client then sees no tools and probes the machine),
+    run a request in words without a model, or leave the status silent about the cause."""
+    for var in ("LLM_API_KEY", "LLM_MODEL", "LLM_BASE_URL"):
+        monkeypatch.delenv(var)
+    host = server()
+    assert "harness_status" in host.server.instructions and "Do not read the package's source" in host.server.instructions
+    async with connect(host) as client:
+        assert len((await client.list_tools()).tools) == 6
+        status = await call(client, "status")
+        assert status["revit_reachable"] is True and status["roles"] == {} and status["version"]
+        assert "LLM_BASE_URL" in status["model_error"] and "never a key value" in status["model_error"]
+        refused = await call(client, "request", message="List the levels")
+        assert refused["state"] == "error" and refused["code"] == "model_not_configured"
+
+
+async def test_status_names_a_missing_key(server, monkeypatch):
+    monkeypatch.delenv("LLM_API_KEY")
+    async with connect(server()) as client:
+        status = await call(client, "status")
+        assert status["roles"]["planner"]["key"] == "missing" and "API key is not set" in status["model_error"]

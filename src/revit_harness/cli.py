@@ -255,6 +255,13 @@ def main(argv: list[str] | None = None, *, reader=None) -> int:
     check.add_argument("--models", type=Path, metavar="FILE")
     check.add_argument("--allow-http", action="store_true", help="allow plain HTTP to non-loopback model endpoints")
     profiles = commands.add_parser("profiles", help="list built-in and configured profiles")
+    doctor = commands.add_parser("doctor", help="report what is installed, connected and missing; changes nothing")
+    doctor.add_argument("--models", type=Path, metavar="FILE")
+    doctor.add_argument("--harness", type=Path, metavar="FILE")
+    doctor.add_argument("--allow-http", action="store_true")
+    doctor.add_argument("--host", help="override the Revit add-in host")
+    doctor.add_argument("--port", type=int, help="override the Revit add-in port")
+    doctor.add_argument("--json", action="store_true", help="print one JSON document")
     for command in (check, profiles):
         command.add_argument("--harness", type=Path, metavar="FILE")
         command.add_argument("--json", action="store_true", help="print one JSON document")
@@ -280,6 +287,9 @@ def main(argv: list[str] | None = None, *, reader=None) -> int:
         return 2
     if args.command == "bench":
         return command_bench(args)
+    if args.command == "doctor":
+        from revit_harness.doctor import command as command_doctor
+        return command_doctor(args)
     if args.command == "app-server":
         from revit_harness.app_server import serve
         if hasattr(sys.stdout, "reconfigure"):

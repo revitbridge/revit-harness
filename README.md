@@ -5,6 +5,7 @@ add-in from a terminal, another program, or Python. The harness streams text,
 tool calls, proposed operations and execution reports. It supports
 OpenAI-compatible Chat Completions and Responses endpoints. The `check` and
 `profiles` commands inspect configuration offline.
+To find out whether an install works, run `revit-harness doctor` (see [Verify an install](#verify-an-install)).
 
 ## Install
 
@@ -23,6 +24,57 @@ Live model operations require Revit on Windows with the Revit Bridge add-in runn
 You can run `revit-harness check` and `revit-harness profiles` offline.
 Add `--json` for machine-readable output. Configuration errors exit with
 status 2. A valid mapping with an unset key reports `missing`.
+
+## Verify an install
+
+This section is for a person, or for an agent or app that has been asked
+whether revit-harness is installed and working. One command answers it. It
+reads only, changes nothing, never prints a key and always prints the whole
+report, whatever is missing:
+
+```sh
+revit-harness doctor          # add --json for one JSON document
+```
+
+```text
+revit-harness 0.2.0  (C:	oolsenv\Scriptsevit-harness)
+MCP server: available
+Model planner: env / my-model, key set
+Revit: connected at 127.0.0.1:18080, add-in 0.7.0, open view by id: yes
+Ready: requests in words yes, structured calls yes
+```
+
+Run the executable the client is registered with, by its full path. Several
+copies can exist on one machine (a project environment, a tool install), and
+`revit-harness --version` on the PATH may be another copy.
+
+| Line | Meaning | If it is wrong |
+|---|---|---|
+| `Model` | The planner's endpoint, model and whether its key is present | Set `LLM_BASE_URL`, `LLM_MODEL` and `LLM_API_KEY` in the environment of the program that starts revit-harness, or pass `--models` with an absolute path. Never write a key into a file |
+| `Revit` | Whether the add-in answers, its version and whether it opens views by ID | Start Revit, open a model, switch the bridge on (Add-Ins tab, Revit Bridge) |
+| `Ready` | Requests in words need a model and Revit. Structured calls need only Revit | Follow the `Next:` lines the report prints |
+
+The exit status is 0 when requests in words are ready and 1 otherwise. In
+JSON the same facts are `models`, `revit`, `ready` and `next`.
+
+From an MCP client the same check is one call, `harness_status`. The server
+starts even when no model is configured, so the tool is always there; the
+status then carries `model_error` with the steps above, `harness_request`
+answers `model_not_configured`, and `harness_call` still works.
+
+Rules for an agent checking or using an install:
+
+- Use `doctor` or `harness_status`. Do not read the package's source, import
+  `revit_harness`, start a second copy or connect to the add-in's port to
+  check, and never to act. Anything done that way skips the designer's approval.
+- A client reads its MCP servers when a conversation starts. After registering
+  the server, open a new conversation before looking for the tools.
+- A client may start the server with a reduced environment. If `doctor` in a
+  terminal shows a key and `harness_status` does not, list the variable names
+  for the server in the client's configuration.
+- Pass the designer's words to `harness_request` unchanged and show the card
+  or form it returns. When several things fit, the harness asks; do not choose
+  for the designer or add a preference to the message.
 
 ## Architecture
 
