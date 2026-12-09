@@ -218,11 +218,20 @@ def _shown(label, value):
     return text[:500 - len(suffix)].rstrip() + suffix
 
 
+def _view_label(view):
+    """A view's choice label; a long name is cut in the middle so the id always stays visible."""
+    text = view.choice_label().strip()
+    if len(text) <= 500:
+        return text
+    tail = f"... (id {view.id})"
+    return text[:500 - len(tail)].rstrip() + tail
+
+
 def _read_label(question_id, opt, view, reads):
     """The text shown for a choice comes from the Revit read, never from the model."""
     key = compact(opt.value)
     if view and (opt.label in (None, view.name) or (key, opt.label) not in reads.values):
-        return view.choice_label()
+        return _view_label(view)
     if (key, opt.label) in reads.values:
         return opt.label
     known = sorted(label for value, label in reads.values if value == key)
@@ -333,7 +342,7 @@ async def _dispatch(name, args, session, reads, lines, shortened):
                 opt.label = _shown(_read_label(question.id, opt, view, reads), opt.value)
             if len({opt.label for opt in question.options}) != len(question.options):
                 for opt, view in zip(question.options, views):
-                    opt.label = _shown(view.choice_label(), opt.value) if view else opt.label
+                    opt.label = _view_label(view) if view else opt.label
         event = form.event()
         return ToolOutcome({"awaiting_designer": True}, questions_event=event)
     raise ValueError(f"unknown function {name}")

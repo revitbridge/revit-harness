@@ -557,7 +557,7 @@ def test_a_written_label_can_always_be_answered(name, by_number, harness, runner
     shown = form["questions"][0]["options"]
     labels = [o["label"] for o in shown]
     assert len(set(labels)) == 2 and all(x == x.strip() and 0 < len(x) <= 500 for x in labels)
-    assert "id 322" in labels[1] or labels[1].endswith("characters)")
+    assert labels[0].endswith("id 321)") and labels[1].endswith("id 322)")  # the id survives a cut
     answer = (answers_for(form, ["2"]) if by_number
               else {"ask_id": form["ask_id"], "items": [{"id": form["questions"][0]["id"], **shown[1]}]})
     card, = data(runner.run(h.collect(h.message, session, "That one", answers=answer)), "spec")
