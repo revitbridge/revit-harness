@@ -64,7 +64,7 @@ async def test_harness_tools_marks_excluded_tools_and_tools_awaiting_review(serv
         assert sum(1 for row in rows.values() if row.get("pending_review")) <= 1
         await call(client, "review_tools", keep=["tool_new"])
         kept = (await call(client, "tools", query="tool_new", limit=1))["tools"][0]
-        assert "pending_review" not in kept and kept["careful"] is False  # kept and clean: like a built-in
+        assert "pending_review" not in kept and "kept" not in kept and kept["careful"] is True
 
 
 # -- R4-5: pins ----------------------------------------------------------------------------------------

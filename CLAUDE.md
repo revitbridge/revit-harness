@@ -12,7 +12,7 @@ uv run revit-harness check --models models.example.yml --harness harness.example
 
 ## Layout
 
-- `written_code.py` checks code the model wrote (duplicate guard, pack validation, sandbox review, compile check), builds its card and saves it after a successful run. `new_tools.py` records saved tools the designer has not reviewed.
+- `written_code.py` checks code the model wrote (duplicate guard, pack validation, sandbox review, compile check), builds its card and saves it after a successful run. `new_tools.py` stores pending reviews and kept template digests.
 - `engine.py` owns session locking, pending cards, confirmation tokens and execution. `lean.py` runs the planner, meters model calls and reports execution receipts. `lean_context.py` builds the pack index and reads live project facts. `lean_spec.py` binds typed parameters and Revit choices for model cards and structured calls.
 - `models.py` resolves the planner and named model entries. `profiles.py` loads lean variants and budgets. `llm.py` implements the model transport. `trace.py` records usage and optional redacted request bodies.
 - `ports.py` binds dependencies to the consuming task. `local.py` implements the Revit port, `packs.py` adapts bridge pack data and `direct_reads.py` executes built-in read-only packs. Tests use a private TCP fake in `tests/fake_revit.py`.
@@ -48,11 +48,11 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   designer's wider grant for every change, given the same way, which also covers model-chosen
   values, structured calls and clean written code. Under the wider grant a careful card
   (`CAREFUL` and `MCPHost.careful`: an excluded tool, a listed hard-to-undo tool, a new tool
-  still pending the designer's review, a tool whose origin or code cannot be read, and code -
-  written now, or the stored template of a user tool the designer kept or the owner installed -
+  still pending the designer's review, a user tool without a matching kept digest, a tool whose
+  origin, review files or code cannot be read, and code - written now or stored in a user tool -
   that may delete, that calls by name, id or parsed text at run time, or
   that keeps running after the run through an event subscription of any name, a registration,
-  an updater, a timer or a thread) never runs unseen:
+  an updater, a timer, a thread, asynchronous dispatch or a continuation) never runs unseen:
   it returns `agent_review_required` and runs only through `harness_confirm` with the session
   id, the card id, `review` and a reason. `harness_call` and `harness_code` take no review.
   Without that grant `review` changes nothing. A reserved run that is refused before it is sent
@@ -90,13 +90,23 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   files only: no model, no Revit, no session, no ledger. Discard deletes a pack only while it
   is still the user tool that was saved, and never hides a built-in. On a client that shows
   forms, only the designer's own form answer discards a tool.
-- A session keeps its last `EXECUTIONS_KEPT` executions with their results (bounded, redacted,
+  Only a keep ticked in the client form or the owner's `tools --trust NAME` records trust.
+  Atomically store casefolded names and template SHA-256 digests in `kept_tools.json` next to
+  `new_tools.json`. A relayed keep clears the pending row without granting trust. A fresh
+  save must not inherit a previous keep. Unreadable review files authorize no user tools.
+- Both stdio servers queue diagnostics off the event loop. A failed write drops the line.
+  Bound the exit flush to one second, including when interpreter shutdown flushes stderr.
+- Count plain non-image reasoning as it arrives. Keep text only for request capture, up to
+  400,000 characters per call, and drop an unfinished key at the cut.
+- A session keeps its last `EXECUTIONS_KEPT` executions with their parameters and results (bounded, redacted,
   marked as host data) and shows them to the planner on every later turn. The repeat guard
   (`lean.repeated_read`) answers a `run` call from them without a card only when the same tool
-  with the same values in the same snapshot fingerprint already succeeded, only read
-  (`read_only`, or `cards.code_reads_only` on its code) and nothing that ran after it may have
-  written. The execution must be at most `REPEAT_READ_SECONDS` (300 seconds)
-  old on the bound monotonic clock. Keep the timestamp private. A write always gets its card.
+  with the same values in the same snapshot fingerprint already succeeded and the pack declares
+  `read_only`. Selection targets and written code always get their card. Every non-reader attempt
+  in any session advances the shared write counter before execution, including attempts that fail.
+  Reuse requires an unchanged count, no overlapping write and an age of at most
+  `REPEAT_READ_SECONDS` (300 seconds) on the bound monotonic clock. Keep the timestamp, counter
+  and call digest private.
 - The MCP `INSTRUCTIONS` are the whole operating protocol for the calling agent and stay under
   2500 characters. A result that needs a next step says it in `next`; no rule may depend on a
   prompt the designer pastes.

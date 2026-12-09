@@ -396,13 +396,13 @@ class Harness:
             yield Event("spec", card)
             yield Event("done", None)
 
-    async def _report_turn(self, session, receipt, language):
+    async def _report_turn(self, session, receipt, language, read_version=None):
         session.next_turn()
         if language:
             session.chinese = _prefers_chinese(language)
         report = lean.report(receipt, session)
         session.lean_last_execution = report
-        lean.remember_execution(session, receipt)
+        lean.remember_execution(session, receipt, read_version)
         yield Event("execution", deepcopy(receipt))
         yield Event("token", report)
         yield Event("done", None)
@@ -448,16 +448,17 @@ class Harness:
             projection = spec.execution_projection()
             scope = card[0]
             approval = _confirmation_token(revit, session, spec, projection, scope, confirmed_by)
-            if isinstance(spec, OpenViewSpec):
-                execution = await _open_confirmed_view(revit, session, approval, projection, scope, on_write_start)
-            elif isinstance(spec, CodeSpec):
-                async with approval as token:
-                    execution = await _run_confirmed_code(revit, session, spec, token, projection, on_write_start)
-            else:
-                async with approval as token:
-                    execution = await _run_confirmed_pack(revit, session, pack, token, projection, on_write_start)
+            with self.ports.writes.attempt(pack is not None and pack.read_only) as read_version:
+                if isinstance(spec, OpenViewSpec):
+                    execution = await _open_confirmed_view(revit, session, approval, projection, scope, on_write_start)
+                elif isinstance(spec, CodeSpec):
+                    async with approval as token:
+                        execution = await _run_confirmed_code(revit, session, spec, token, projection, on_write_start)
+                else:
+                    async with approval as token:
+                        execution = await _run_confirmed_pack(revit, session, pack, token, projection, on_write_start)
             session.confirmed_spec = spec.model_dump(mode="json")
-            stream = self._report_turn(session, execution, language or self.language or session.language)
+            stream = self._report_turn(session, execution, language or self.language or session.language, read_version)
             async with aclosing(stream):
                 async for event in stream:
                     yield event

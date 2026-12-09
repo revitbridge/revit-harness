@@ -2,12 +2,16 @@
 Also the bounded flush of the MCP server's diagnostics at exit."""
 import io
 import json
+import subprocess
+import sys
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
-from revit_harness import cli as cli_module, console, mcp_server
+from revit_harness import app_server, cli as cli_module, console, llm, mcp_server
+from revit_harness.trace import CallTrace, Redactor
 from tests.fake_model import FAKE_KEY, text_turn, tool_turn
 from tests.test_command_line import cli
 from tests.test_mcp_server import anyio_backend, connect, server
@@ -131,6 +135,7 @@ async def test_a_call_cancelled_at_the_budget_still_writes_what_arrived(server, 
     """Mutations: lose the request file of a cancelled call, write it without the reason it ended,
     or give the cancelled call's row a reasoning count."""
     host = server("ask", planner_budget=0.4, trace=tmp_path / "calls", trace_requests=tmp_path / "requests")
+    model.usage_delivery = "every_chunk"  # the stalled stream delivers reasoning_tokens before cancellation
     async with connect(host) as client:
         model.script("planner", {"content": "Still working", "reasoning": THOUGHT, "hang": True, "usage": USAGE})
         result = await call(client, "request", message="Add a floor along the exterior walls.")
@@ -139,6 +144,7 @@ async def test_a_call_cancelled_at_the_budget_still_writes_what_arrived(server, 
     assert row["failed"] is True and row["reasoning"] is None and row["finish"] is None and row["ms"] >= 300
     dump, = files(tmp_path)
     assert dump["ended"] == "cancelled" and dump["finish"] is None
+    assert dump["usage"]["reasoning"] == 30
     assert dump["reasoning_text"] == THOUGHT and dump["reply"] == "Still working"
     assert (dump["reasoning_chars"], dump["text_chars"]) == (len(THOUGHT), len("Still working"))
     assert "Still working" not in result["text"]
@@ -225,3 +231,106 @@ def test_a_blocked_reader_holds_the_exit_for_at_most_a_second(monkeypatch):
         asyncio.run(mcp_server.serve(options))
     monkeypatch.setattr(mcp_server, "_serve", returning)
     assert asyncio.run(mcp_server.serve(options)) == 0 and flushed == [1.0, 1.0]
+
+
+@pytest.mark.parametrize("entry", ["mcp", "app-server"])
+def test_process_exits_with_an_unread_diagnostic_pipe(entry):
+    """Mutations: write app-server diagnostics inline or let shutdown flush the blocked writer's stream."""
+    program = """
+import sys
+from revit_harness import cli, mcp_server
+
+def fail(*args, **kwargs):
+    output = kwargs.get('output') or args[-1]
+    for i in range(3000):
+        output.diagnostic('x' * 2048)
+    raise ValueError('host failed')
+
+mcp_server.MCPHost = cli.build = fail
+print('ready', flush=True)
+raise SystemExit(cli.main([sys.argv[1]]))
+"""
+    with subprocess.Popen([sys.executable, "-c", program, entry], stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, stdin=subprocess.DEVNULL) as child:
+        try:
+            assert child.stdout.readline().strip() == b"ready"
+            assert child.wait(timeout=5) == 2  # communicate() would drain stderr and hide the bug
+        finally:
+            child.kill()
+
+
+def test_diagnostic_writer_drops_one_bad_write_and_continues(monkeypatch):
+    """Mutation: stop the background writer after its first write error."""
+    written = io.StringIO()
+    class FailsOnce:
+        def write(self, text):
+            if text == "first":
+                raise OSError("write failed")
+            return written.write(text)
+        def flush(self):
+            pass
+    monkeypatch.setattr(sys, "stderr", FailsOnce())
+    output = console.Output(SimpleNamespace(json=False, debug=False), Redactor()).background()
+    for message in ("first", "second"):
+        output.diagnostic(message)
+    output.flush()
+    assert written.getvalue() == "second\n"
+
+
+def test_app_server_flushes_startup_diagnostics(monkeypatch):
+    """Mutation: queue app-server diagnostics but return before the writer flushes them."""
+    class Slow(io.StringIO):
+        def write(self, text):
+            time.sleep(.05)
+            return super().write(text)
+    def broken(*args, **kwargs):
+        assert kwargs["output"].queued is not None
+        raise ValueError("broken app configuration")
+    sink = Slow()
+    monkeypatch.setattr(sys, "stderr", sink)
+    monkeypatch.setattr(app_server.cli, "build", broken)
+    assert cli_module.main(["app-server"], reader=io.BytesIO()) == 2
+    assert "broken app configuration" in sink.getvalue()
+
+
+@pytest.mark.parametrize("capture", [False, True])
+def test_counting_reasoning_deltas_takes_linear_time(capture):
+    """Mutations: sum prior parts on each delta, or retain the text with capture off."""
+    stats = llm.CallStats(request_bodies=[] if capture else None)
+    started = time.monotonic()
+    for _ in range(100_000):
+        llm._keep_reasoning(stats, "hello")
+    assert time.monotonic() - started < 1.5
+    assert stats.reasoning_chars == 500_000
+    assert sum(map(len, stats.reasoning_parts)) == (llm.REASONING_TEXT_CHARS if capture else 0)
+
+
+@pytest.mark.parametrize("spelling", [FAKE_KEY, FAKE_KEY.replace("-", r"\u002d")])
+def test_traced_reasoning_cut_inside_a_key(cli, model, tmp_path, spelling):
+    """Mutation: truncate before redaction and write all but the final character of the key."""
+    padding = "." * (llm.REASONING_TEXT_CHARS - len(spelling) + 1)
+    model.script("planner", {"reasoning": padding + spelling, "content": "OK"})
+    assert run(cli).code == 0
+    dump, = files(tmp_path)
+    assert dump["reasoning_text"] == padding and dump["reasoning_chars"] == len(padding + spelling)
+
+
+@pytest.mark.parametrize("counts,total", [([None, 0, 5], 5), ([None, None], None), ([0], 0)])
+def test_reasoning_totals_preserve_null_and_zero(counts, total):
+    """Mutations: turn missing counts into zero or let one missing count erase the sum."""
+    trace = CallTrace(None, None, Redactor())
+    for i, reasoning in enumerate(counts):
+        trace.record_call(session_id="s", turn=1, round=i, role="planner", model="m", usage={}, ms=1,
+                          reasoning=reasoning)
+    assert trace.totals("s")[0]["reasoning"] == total
+
+
+def test_only_the_accepted_retry_has_reply_details(cli, model, tmp_path):
+    """Mutation: attach the final reply and reasoning details to the refused first request too."""
+    model.refuse_usage_option = True
+    model.script("planner", {"content": "OK", "reasoning": THOUGHT})
+    assert run(cli).code == 0
+    first, last = files(tmp_path)
+    assert first == {"request": model.refused[0], "reply": ""}
+    assert "stream_options" not in last["request"] and last["request"] == model.requests[0]
+    assert (last["reply"], last["reasoning_text"], last["ended"], last["finish"]) == ("OK", THOUGHT, "completed", "stop")

@@ -1,11 +1,9 @@
-"""Tools the model wrote that the designer has not reviewed yet: one JSON file per user.
-
-The tool itself is a pack in the bridge's tool store. This file only remembers which saved
-tools still await the designer's keep-or-discard choice, so the list survives a restart.
-"""
+"""Pending reviews and explicit trust in a particular user pack template."""
 from __future__ import annotations
 
 import hashlib
+import json
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -52,6 +50,7 @@ def discard(store, row: dict) -> str | None:
 class NewTools:
     def __init__(self, path: Path | str | None = None):
         self.file = LockedJsonFile(path if path is not None else default_path())
+        self.kept_file = LockedJsonFile(self.file.path.with_name("kept_tools.json"))
 
     @staticmethod
     def _rows(document: dict) -> list[dict]:
@@ -59,23 +58,82 @@ class NewTools:
         return [row for row in rows if isinstance(row, dict) and isinstance(row.get("name"), str)
                 and isinstance(row.get("description"), str)] if isinstance(rows, list) else []
 
-    def pending(self) -> list[dict]:
-        """The unreviewed tools, oldest first. An unreadable file reads as none."""
-        return self._rows(self.file.read())
+    @staticmethod
+    def _read(file, missing):
+        try:
+            return json.loads(file.path.read_text(encoding="utf-8-sig"))
+        except FileNotFoundError:
+            return missing
+
+    def pending(self, *, strict=False) -> list[dict]:
+        """The unreviewed tools, oldest first. Grant checks require a readable list."""
+        try:
+            document = self._read(self.file, {"tools": []})
+            if not isinstance(document, dict) or not isinstance(document.get("tools"), list):
+                raise ValueError("Invalid pending tool list.")
+            rows = self._rows(document)
+            if len(rows) != len(document["tools"]):
+                raise ValueError("Invalid pending tool row.")
+            return rows
+        except (ValueError, OSError, RecursionError):
+            if strict:
+                raise
+            return []
+
+    @staticmethod
+    def _digests(document):
+        if not isinstance(document, dict) or any(
+            tool_name_problem(name) or name != name.casefold() or not isinstance(digest, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", digest) for name, digest in document.items()
+        ):
+            raise ValueError("Invalid kept tool record.")
+        return document
+
+    def kept(self):
+        return self._digests(self._read(self.kept_file, {}))
+
+    def _update_kept(self, name, digest):
+        with self.kept_file.locked(required=True):
+            try:
+                rows = self._digests(self.kept_file.read_for_update())
+            except ValueError:
+                rows = {}  # no entry from a malformed document carries forward
+            name = name.casefold()
+            if digest is None:
+                if name not in rows:
+                    return
+                del rows[name]
+            else:
+                rows[name] = digest
+            self.kept_file.write(rows)
+
+    def trust(self, store, name):
+        if problem := tool_name_problem(name):
+            raise ValueError(problem)
+        origin, path = pack_origin(store, name)
+        tool = store.load(name) if origin == "user" and path is not None else None
+        if not tool or not isinstance(tool.code_template, str) or not tool.code_template.strip():
+            raise ValueError("Trust requires an installed user tool with a readable template.")
+        self._update_kept(name, code_digest(tool.code_template))
+
+    def untrust(self, name):
+        if problem := tool_name_problem(name):
+            raise ValueError(problem)
+        self._update_kept(name, None)
 
     def add(self, *, name: str, description: str, task: str, code: str) -> dict:
         row = {"name": name, "description": description, "task": task,
                "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                "code_sha256": code_digest(code)}
         with self.file.locked():
-            rows = [r for r in self._rows(self.file.read_for_update()) if r["name"] != name]
+            rows = [r for r in self._rows(self.file.read_for_update()) if r["name"].casefold() != name.casefold()]
             self.file.write({"tools": [*rows, row]})
         return row
 
     def remove(self, names) -> None:
-        gone = set(names)
+        gone = {name.casefold() for name in names}
         if not gone:
             return
         with self.file.locked():
             rows = self._rows(self.file.read_for_update())
-            self.file.write({"tools": [r for r in rows if r["name"] not in gone]})
+            self.file.write({"tools": [r for r in rows if r["name"].casefold() not in gone]})

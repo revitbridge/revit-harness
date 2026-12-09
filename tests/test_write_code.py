@@ -111,6 +111,28 @@ def test_written_code_runs_after_approval_is_saved_and_a_later_run_uses_the_tool
     assert 'prefix = "Z", count = n * 3' in ran(revit)[-1]["params"]["code"]
 
 
+@pytest.mark.anyio
+async def test_newly_saved_code_stays_careful_when_pending_write_fails(server, monkeypatch):
+    """Mutations: trust absence from pending, or let a fresh save inherit a previous identical keep."""
+    host = server("ask")
+    revit = host.h.ports.revit
+    name = ARGS["name"]
+    revit.store.solidify(name=name, code=ARGS["code"], parameters=ARGS["parameters"], description="Earlier copy.")
+    revit.new_tools.trust(revit.store, name)
+    revit.store.delete(name)
+    def unavailable(**kwargs):
+        raise OSError("simulated pending write failure")
+    monkeypatch.setattr(revit.new_tools, "add", unavailable)
+    host.grants = {"*"}
+    async with connect(host, accepting([])) as client:
+        done = await call(client, "code", **ARGS)
+        saved = done["execution"]["saved_tool"]
+        assert saved["saved"] and "simulated pending write failure" in saved["review_error"]
+        assert not revit.new_tools.pending() and not revit.new_tools.kept()
+        proposed = await call(client, "call", tool=name, params={})
+        assert proposed["confirm"]["reason"] == "agent_review_required" and "execution" not in proposed
+
+
 def test_the_harness_refuses_a_duplicate_tool(harness, runner, model, revit, local):
     """Mutations: accept a name that exists when it is listed in considered, skip the search for
     similar tools, leave the candidates' descriptions out, or still refuse once they are listed."""

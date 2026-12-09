@@ -397,12 +397,15 @@ async def save(revit, spec: CodeSpec) -> dict:
     """Save code that ran as a user tool and list it for the designer's review. Never raises:
     the execution report stands whatever happens here."""
     saved = spec.save
+    registry = getattr(revit, "new_tools", None)
     result = {"name": saved.name, "description": saved.description, "saved": False}
 
     def write():
         store = revit.store
         if store.path_of(saved.name) is not None:
             raise ValueError(f"a tool named {saved.name} exists now")
+        if registry is not None:
+            registry.untrust(saved.name)  # a fresh pack must not inherit an old keep of the same template
         store.solidify(name=saved.name, code=saved.code_template, description=saved.description,
                        parameters=deepcopy(saved.parameters), source_query=spec.task)
 
@@ -411,7 +414,6 @@ async def save(revit, spec: CodeSpec) -> dict:
     except Exception as exc:
         return {**result, "error": _failure(exc)}
     result["saved"] = True
-    registry = getattr(revit, "new_tools", None)
     if registry is not None:
         try:
             await asyncio.to_thread(registry.add, name=saved.name, description=saved.description,

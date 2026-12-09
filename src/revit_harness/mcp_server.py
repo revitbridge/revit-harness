@@ -355,6 +355,7 @@ TOOLS_RESULT = {
                                         "runs unattended."},
                            "pending_review": {"type": "boolean", "description": "A newly written tool the designer "
                                               "has not yet kept or discarded."},
+                           "kept": {"type": "boolean", "description": "The current user template matches its kept digest."},
                            "parameters": PARAMETER_ROWS}}},
         "total": {"type": "integer", "description": "Installed tools."},
         "matched": {"type": "integer", "description": "Tools that matched the query; total without a query."},
@@ -906,18 +907,22 @@ class MCPHost:
         query = " ".join((args.query or "").split())
         matched = ranked_tools(installed, query) if query else sorted(installed, key=lambda tool: tool.name)
         excluded = self.exclusions() or ()
-        registry = getattr(self.h.ports.revit, "new_tools", None)
-        pending = {row["name"] for row in registry.pending()} if registry is not None else set()
+        records = self.review_records()
+        pending, _ = records
         rows = []
         for tool in matched[:args.limit]:
-            why = None if tool.read_only else self.careful(None, tool.name, pending)
+            status = self.user_review(tool.name, records)
+            why = self.careful(None, tool.name, status)
             row = {**tool_row(tool), "writes": not tool.read_only, "careful": why is not None}
+            _, matches_keep = status
+            if matches_keep:
+                row["kept"] = True
             if tool.name.casefold() in excluded:
                 row["excluded"] = True
                 why = why and EXCLUDED_WHY  # the owner's list, whatever the tool does
             if why:
                 row["careful_reason"] = why
-            if tool.name in pending:
+            if pending and tool.name.casefold() in pending:
                 row["pending_review"] = True
             rows.append(row)
         shown = f"{len(rows)} of {len(matched)} matching tools" if query else f"{len(rows)} of {len(installed)} installed tools"
@@ -993,12 +998,14 @@ class MCPHost:
         code = isinstance(spec, CodeSpec)
         tool = ("open_view" if isinstance(spec, OpenViewSpec) else spec.save.name if code
                 else str(spec.execution_projection()["tool"]))
-        careful = self.careful(spec, tool)
+        status = (None, False) if code or isinstance(spec, OpenViewSpec) else self.user_review(tool)
+        careful = self.careful(spec, tool, status)
         # The per-tool grant covers neither code nor a structured call. The wider grant covers every
         # tool, model-chosen values and newly written code included: a code card exists only after
         # the sandbox review and the compile check passed. The harness still checks types, units and
         # Revit choices; it cannot check intent. A careful card is never offered or covered by it.
-        grantable = self.grantable(spec, tool, structured)
+        user_reason, _ = status
+        grantable = user_reason is None and self.grantable(spec, tool, structured)
         grantable_all = careful is None and self.grantable(None, tool)
         project_grant = await self.project_allowed(ctx)
         wide = project_grant or ctx.lifespan_context.allow_all or ALL_TOOLS in self.grants
@@ -1186,7 +1193,53 @@ class MCPHost:
         excluded = self.exclusions()
         return excluded is not None and (tool is None or tool.casefold() not in excluded)
 
-    def careful(self, spec, tool, pending=None):
+    def review_records(self):
+        registry = getattr(self.h.ports.revit, "new_tools", None)
+        if registry is None:
+            return None, None
+        try:
+            pending = {row["name"].casefold() for row in registry.pending(strict=True)}
+        except (OSError, ValueError, RecursionError):
+            pending = None
+        try:
+            kept = registry.kept()
+        except (OSError, ValueError, RecursionError):
+            kept = None
+        return pending, kept
+
+    def user_review(self, tool, records=None):
+        """The additional review reason for a user pack and whether its template matches a keep."""
+        revit = self.h.ports.revit
+        try:
+            origin, path = revit.pack_origin(tool)
+            if origin == "builtin":
+                return None, False
+            name = tool.casefold()
+            pending, kept = records if records is not None else self.review_records()
+            if pending is None:
+                return "pending review list unreadable", False
+            review = PENDING_WHY if name in pending else None
+            if path is None:
+                return review or "tool not built in", False
+            if kept is None:
+                return review or "kept tool record unreadable", False
+            if name not in kept:
+                return review or "tool not built in", False
+            template = getattr(revit.store.load(tool), "code_template", None)
+            if not isinstance(template, str) or not template.strip():
+                return review or "tool template unreadable", False
+            if new_tools.code_digest(template) != kept[name]:
+                return review or "tool template changed since keep", False
+            if review:
+                return review, True
+            why = ("code that deletes" if code_deletes(template) else
+                   "code the harness cannot read through" if code_opaque(template) else
+                   "code that keeps running after this run" if code_lingers(template) else None)
+            return why, True
+        except Exception:
+            return "tool not built in", False
+
+    def careful(self, spec, tool, status=None):
         """Why the calling agent must review this card under the grant for every change, or None."""
         if isinstance(spec, CodeSpec):
             return ("code that deletes" if spec.deletes() else
@@ -1199,24 +1252,8 @@ class MCPHost:
             return "deletes"
         if name in CAREFUL:
             return CAREFUL[name]
-        revit = self.h.ports.revit
-        try:
-            if revit.pack_origin(tool)[0] == "builtin":
-                return None
-            # A user tool: one the designer kept after review, or one the owner installed. It is
-            # careful only for what its own code may do, read by the same three guards as a code
-            # card. A new tool the designer has not reviewed yet stays careful.
-            if pending is None:
-                registry = getattr(revit, "new_tools", None)
-                pending = {row["name"] for row in registry.pending()} if registry is not None else set()
-            if name in {known.casefold() for known in pending}:
-                return PENDING_WHY
-            template = revit.store.load(tool).code_template
-            return ("code that deletes" if code_deletes(template) else
-                    "code the harness cannot read through" if code_opaque(template) else
-                    "code that keeps running after this run" if code_lingers(template) else None)
-        except Exception:
-            return "tool not built in"  # its origin or code cannot be read: never run it unseen
+        why, _ = status if status is not None else self.user_review(tool)
+        return why
 
     def agent_review(self):
         """The calling agent's reason for a careful card, cleaned; None unless this call is a
@@ -1322,8 +1359,8 @@ class MCPHost:
             except Exception as exc:
                 self.output.diagnostic("The client refused the review form: "
                                        + self.redactor.clean(f"{type(exc).__name__}: {exc}")[:300])
-                # Without the designer's own form answer nothing is deleted on this client: a relayed
-                # keep is harmless and is applied, a relayed discard is not.
+                # A relayed keep settles the pending row without granting trust. Only
+                # the designer's form answer may discard a tool on this client.
                 failed = "The client could not show the review form. "
                 if keep:
                     note = failed + "The relayed keep was applied."
@@ -1343,9 +1380,9 @@ class MCPHost:
         note = "The designer chose in the form; keep and discard from the call were not used." if relayed else None
         return await self.apply_review(pending, [name for key, name in keys.items() if content.get(key) is True],
                                        [name for key, name in keys.items() if content.get(key) is False], result,
-                                       note=note)
+                                       designer_form=True, note=note)
 
-    async def apply_review(self, pending, keep, discard, result, note=None, **extra):
+    async def apply_review(self, pending, keep, discard, result, *, designer_form=False, note=None, **extra):
         """Drop the reviewed rows. A discarded tool's pack is deleted only while it is still the
         tool that was saved; a pack someone replaced, or a built-in of that name, is left alone."""
         revit = self.h.ports.revit
@@ -1353,7 +1390,13 @@ class MCPHost:
 
         def work():
             left = {}
+            for name in keep:
+                if designer_form:
+                    revit.new_tools.trust(revit.store, name)
+                else:
+                    revit.new_tools.untrust(name)
             for name in discard:
+                revit.new_tools.untrust(name)
                 if (why := new_tools.discard(revit.store, rows[name])) is not None:
                     left[name] = why
             revit.new_tools.remove([*keep, *discard])

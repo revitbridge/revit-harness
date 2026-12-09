@@ -329,8 +329,10 @@ carries an image), `reasoning_chars`, `text_chars`, `finish`, `usage` (input,
 output, cache_read, cache_write, reasoning) and `ended`: `completed`, `cut`
 (the output limit), `cancelled` (the planner's time budget or a closed
 stream) or `failed: <error type>`. A cut, cancelled or failed call is still
-written with what had arrived. Reasoning text is redacted like the rest of
-the file, and at most 400,000 characters of it are kept per call.
+written with what had arrived. `reasoning_chars` counts the non-image reasoning
+characters received before redaction or truncation. Request capture keeps up
+to 400,000 characters as they arrive. It redacts known keys and drops a possible
+key prefix at the cut. With request capture off, only the count is accumulated.
 
 ## The lean loop
 
@@ -553,13 +555,13 @@ planner turn of that session gets them in its data block as
 `earlier_executions`: a note that this is data from the host, and for each
 execution `tool`, `params`, `success` and `result` (the result as JSON text,
 at most 6000 characters, then ` ... [cut by the host: N characters in total,
-the first 6000 shown]`) or `error` for a failed run. Keys are redacted. When
-the planner proposes a tool that already ran in the session with the same
-values and the same project fingerprint, and that tool only reads (a pack
-declared `read_only`, or code in which the harness finds no call or assignment
-that could change the model), the read is at most 300 seconds old and nothing that ran after it may have written,
-no card is issued: the planner's call is answered with the earlier result and
-it goes on. If the turn ends with nothing but such repeats, the result carries
+the first 6000 shown]`) or `error` for a failed run. Keys are redacted. Oversized
+`params` become JSON text cut to the same limit with the same marker.
+The planner can reuse a successful read from the last 300 seconds when the pack
+declares `read_only`, its values and project fingerprint match, and no session
+on this harness attempted a write during or after the read. A failed write also
+invalidates it. Selection targets and tools saved from written code get a card
+each time. If the turn ends with nothing but such repeats, the result carries
 `repeated_run: true`, `earlier_result` and, for a calling program,
 `nearest_tools` and the advice not to send the request again. A write always
 gets its card, however often it is proposed. The guard compares the project
@@ -571,7 +573,8 @@ or contacting Revit: `query` (optional words matched against names and
 descriptions, best match first) and `limit` (default 20, at most 50). Each row
 has `name`, `description`, `writes`, `careful` (with `careful_reason`),
 `excluded: true` for a tool on the owner's exclusion list, `pending_review:
-true` for a newly written tool the designer has not yet kept or discarded, and
+true` for a newly written tool awaiting review, `kept: true` for a user tool
+whose current template matches its recorded SHA-256, and
 `parameters`, each with `name`, `type`, `required`, and `unit`, `default` and
 `description` where declared. The result also carries `total`, `matched` and
 `text`. It works when the server started without a model. A calling agent that
@@ -631,8 +634,9 @@ looked up by id, an enum parsed from text) shows that the
 harness cannot read through it. Code that subscribes to an event (any event:
 the check looks for the shape of a subscription, not for a list of names),
 registers an external event, an updater, a failures processor or anything
-else through a `Register...` call, or starts a timer, a continuation or a
-thread shows `This code keeps running after this run`. The three checks read
+else through a `Register...` call, or uses timers, threads, asynchronous dispatch,
+progress callbacks or continuations shows `This code keeps running after this run`.
+The subscription check also reads across comments and preprocessor lines. The three checks read
 the text and err on the side of yes: an ordinary `label.Text += suffix;` is
 flagged too. A code card is a model card: `run --yes` and the MCP
 modes `auto`, `client` and `never` refuse it. Under the designer's grant for
@@ -900,8 +904,10 @@ server's memory. `harness_decline` dismisses a card. `harness_status` takes
 an ID for the pending work and session usage totals, or no arguments for
 model routing, key availability, Revit reachability and the confirmation
 mode. A busy session returns status 409 and code `turn_in_progress`.
-Clients that request progress receive stage and tool names. Diagnostics go
-to stderr and stdout carries JSON-RPC.
+Clients that request progress receive stage and tool names. Both stdio servers
+write UTF-8 diagnostics to stderr from a background queue. They drop diagnostics
+when 1000 lines are waiting, drop individual write errors, and allow up to one
+second for the queue to drain at exit. Stdout carries JSON-RPC.
 
 ### Automatic execution
 
@@ -954,11 +960,11 @@ cards go to the calling agent instead: tools on the exclusion list,
 `set_parameter`, `change_type`, `change_type_by_name`, `load_family`,
 `link_cad`, `link_revit_model`, a newly written tool the designer has not yet
 reviewed (`pending review`), and code that may delete, that the harness cannot
-read through or that keeps running after the run. That last check reads
-written code and also the stored code of a user tool: a tool the designer kept
-through `harness_review_tools`, or one the owner put in the user tool folder,
-is careful only for what its own code may do. A kept tool whose code is clean
-runs under either grant like a built-in tool. Such a card
+read through or that keeps running after the run. User tools need a matching
+kept record for either grant. A missing record, an edited template or an
+unreadable review file keeps the tool careful. A matching template still passes
+through all three code guards, the careful-name list and owner exclusions.
+A careful card under the grant for every change
 comes back from `harness_confirm`, `harness_call` or `harness_code` with
 `confirm.reason: agent_review_required` and a `review` object: the session
 and card ids, the tool, its
@@ -990,7 +996,12 @@ When the client offers a form and then fails to show it, only `keep` from
 that call is applied; the relayed discards are not applied and stay pending,
 and the result says so. On a client that shows forms, a tool is discarded
 only by the designer's own answer. A declined form changes nothing.
-Kept tools stay. A discarded tool is deleted from the user tool directory
+A keep ticked in the client's form records the tool name and current template
+digest. A relayed keep clears the pending row and leaves the tool careful.
+An owner can trust an installed user pack with `revit-harness tools --trust NAME`,
+remove its record with `--untrust NAME`, and inspect the saved names and digests
+with `--list`. Records live in `harness/kept_tools.json` beside `new_tools.json`.
+A discarded tool is deleted from the user tool directory
 only while it is still the tool that was saved: a pack that was replaced
 since, or a built-in tool of the same name, is left alone and reported as
 `not_deleted`. The rest stay pending and `harness_status` lists them as `tools_to_review`,

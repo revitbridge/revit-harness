@@ -80,6 +80,7 @@ class Output:
         self.in_text = False
         self.held_tokens = []
         self.queued = None  # diagnostics waiting for the writer thread (see background)
+        self._closed = False
 
     def background(self, size=DIAGNOSTIC_QUEUE):
         """Write diagnostics from a daemon thread. A server whose client stopped reading stderr
@@ -93,16 +94,33 @@ class Output:
     def flush(self, seconds=EXIT_FLUSH_SECONDS):
         """Wait until the queued diagnostics are written, at most ``seconds``: a startup error must
         reach the owner, and a reader that stopped reading must not hold the exit."""
-        if self.queued is None:
+        if self.queued is None or self._closed:
             return
         deadline = time.monotonic() + seconds
         while self.queued.unfinished_tasks and time.monotonic() < deadline:
             time.sleep(0.01)
+        self._closed = True
+        if self.queued.unfinished_tasks:
+            # A daemon already blocked in write owns the old stream's buffer lock.
+            # Interpreter shutdown must be able to flush sys.stderr without taking it.
+            sys.stderr = open(os.devnull, "w", encoding="utf-8")
+            while True:
+                try:
+                    self.queued.get_nowait()
+                except queue.Empty:
+                    break
+                self.queued.task_done()
+        try:
+            self.queued.put_nowait(None)
+        except queue.Full:
+            pass  # a producer already in diagnostic woke the closing writer
 
     def _drain(self):
         while True:
             text = self.queued.get()
             try:
+                if self._closed or text is None:
+                    return
                 print(text, file=sys.stderr, flush=True)
             except Exception:
                 pass  # a reader that went away, or a closed stream
@@ -145,6 +163,8 @@ class Output:
             self.event(Event("cli", {"state": state, **data}))
 
     def diagnostic(self, message):
+        if self._closed:
+            return
         try:
             text = terminal_text(self.redactor.clean(message))
             if self.queued is not None:

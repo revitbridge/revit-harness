@@ -6,9 +6,10 @@ import json
 from types import SimpleNamespace
 
 import pytest
+import yaml
 from revit_bridge.evidence.ledger import Ledger
 
-from revit_harness import cards, cli, lean, mcp_server, ports
+from revit_harness import cli, lean, mcp_server, ports
 from revit_harness.session import Session
 from tests.fake_model import FAKE_KEY, text_turn, tool_turn
 from tests.test_engine import data, harness
@@ -19,6 +20,13 @@ from tests.test_write_code import ARGS, call, compiling
 READER = "var rows = new FilteredElementCollector(document).OfClass(typeof(Wall)).GetElementCount();\nreturn rows;"
 WRITER = "// PinMarker\nwall.Pinned = true;\nreturn 1;"
 DELETER = "var gone = document.Delete(new ElementId(7L));\nreturn gone.Count;"
+
+
+def declared_reader(store, name="read_tops"):
+    store.solidify(name=name, code=READER, description="Reads wall tops.")
+    path = store.path_of(name)
+    pack = yaml.safe_load(path.read_text(encoding="utf-8"))
+    path.write_text(yaml.safe_dump({**pack, "read_only": True}), encoding="utf-8")
 
 
 def planner_data(model):
@@ -119,7 +127,7 @@ def test_a_failed_execution_carries_its_error_and_only_the_last_three_are_kept(r
 def test_an_identical_read_is_answered_from_the_session_and_gets_no_card(harness, runner, model, revit, local):
     """Mutations: issue a card for the repeat, end the turn at the repeat instead of answering the
     planner's call, or leave the turn result silent when the planner only repeated."""
-    local.store.solidify(name="read_tops", code=READER, description="Reads wall tops.")
+    declared_reader(local.store)
     h = harness()
     session = h.session()
     executed(h, runner, model, session, "read_tops")
@@ -139,21 +147,21 @@ def test_an_identical_read_is_answered_from_the_session_and_gets_no_card(harness
     assert not data(events, "repeated_run")
 
 
-def test_a_write_is_never_answered_from_an_earlier_run(harness, runner, model, revit, local):
-    """Mutation: let the guard match any identical call, so an identical write is skipped."""
-    local.store.solidify(name="pin_wall", code=WRITER, description="Pins the wall.")
+def test_flip_gets_its_card_twice(harness, runner, model, revit, local):
+    """Mutation: infer read-only from C# text and skip the second flipFacing call."""
+    local.store.solidify(name="flip_wall", code="i.flipFacing(); return 1;", description="Flips the wall.")
     h = harness()
     session = h.session()
-    executed(h, runner, model, session, "pin_wall")
-    events = ask(h, runner, model, session, run_turn("pin_wall"), text="Pin it again.")
+    executed(h, runner, model, session, "flip_wall")
+    events = ask(h, runner, model, session, run_turn("flip_wall"), text="Flip it again.")
     card, = data(events, "spec")
-    assert card["spec"]["action"]["tool"] == "pin_wall" and not data(events, "repeated_run")
+    assert card["spec"]["action"]["tool"] == "flip_wall" and not data(events, "repeated_run")
 
 
 def test_a_read_is_asked_again_after_a_write_or_in_another_project(harness, runner, model, revit, local):
     """Mutations: ignore the snapshot fingerprint or the values, or answer a read from before a
-    write that may have changed what it reads."""
-    local.store.solidify(name="read_tops", code=READER, description="Reads wall tops.")
+    write that may have changed what it reads, or reuse a selection-target card."""
+    declared_reader(local.store)
     local.store.solidify(name="pin_wall", code=WRITER, description="Pins the wall.")
     h = harness()
     session = h.session()
@@ -166,6 +174,9 @@ def test_a_read_is_asked_again_after_a_write_or_in_another_project(harness, runn
         assert lean.repeated_read(session, {"spec": {**spec, "snapshot_fingerprint": "another"}}) is None
         assert lean.repeated_read(session, {"spec": changed}) is None
         assert lean.repeated_read(session, {"spec": spec, "selection_target": True}) is None
+        local.store.solidify(name="read_tops", code=READER, description="Reader declaration withdrawn.")
+        assert lean.repeated_read(session, {"spec": spec}) is None
+        declared_reader(local.store)
     executed(h, runner, model, session, "pin_wall")
     events = ask(h, runner, model, session, run_turn("read_tops"), text="Read again.")
     assert data(events, "spec") and not data(events, "repeated_run")
@@ -174,7 +185,7 @@ def test_a_read_is_asked_again_after_a_write_or_in_another_project(harness, runn
 def test_repeat_read_expires_after_300_seconds(harness, runner, model, local):
     now = 41.
     h = harness(clock=SimpleNamespace(monotonic=lambda: now))
-    local.store.solidify(name="read_tops", code=READER, description="Reads wall tops.")
+    declared_reader(local.store)
     session = h.session()
     executed(h, runner, model, session, "read_tops")
     now += 300
@@ -185,15 +196,81 @@ def test_repeat_read_expires_after_300_seconds(harness, runner, model, local):
     assert data(events, "spec") and not data(events, "repeated_run")
 
 
-@pytest.mark.parametrize("code,reads", [
-    (READER, True), ("return a.b == c.d && a.e >= 2 ? 1 : 0;", True),
-    (WRITER, False), ("p.Set(3.0); return 1;", False), ("Wall.Create(document, line, id, false); return 1;", False),
-    ("x.Count++; return 1;", False), (DELETER, False), ("/* quiet */ w.Name /* */ = \"a\"; return 1;", False),
-    ("", False), (None, False),
-])
-def test_only_code_that_changes_nothing_is_taken_for_a_reader(code, reads):
-    """Mutation: take code that assigns a member, calls a writing API or deletes for a reader."""
-    assert cards.code_reads_only(code) is reads
+def test_memory_bounds_and_redacts_params_including_the_private_key(record_ports):
+    """Mutations: keep unbounded parameter values or use their unredacted JSON as the match key."""
+    record_ports.known_secrets = lambda: (FAKE_KEY,)
+    session = Session("s")
+    session.confirmed_spec = {"action": {"kind": "run_tool", "tool": "reader"},
+                              "omitted_defaults": {"label": FAKE_KEY + "w" * 40_000}}
+    lean.remember_execution(session, {"success": True}, read_version=0)
+    record, = session.executions
+    assert "[redacted]" in record["params"] and "[cut by the host:" in record["params"]
+    assert FAKE_KEY not in repr(record) and len(repr(record)) < lean.EXECUTION_RESULT_CHARS + 400
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("entry", ["call", "failed call", "code", "agent review"])
+async def test_write_in_another_session_invalidates_a_remembered_reader(server, model, monkeypatch, entry):
+    """Mutations: count only same-session writes, only successful writes, or miss a structured,
+    code or agent-reviewed attempt."""
+    host = server("ask")
+    revit = host.h.ports.revit
+    declared_reader(revit.store)
+    revit.new_tools.trust(revit.store, "read_tops")
+    revit.store.solidify(name="pin_wall", code=WRITER, description="Pins the wall.")
+    revit.new_tools.trust(revit.store, "pin_wall")
+    host.grants = {STAR}
+    async with connect(host, accepting([])) as client:
+        card = await requested(client, model, "read_tops")
+        sid = card["session_id"]
+        assert (await call(client, "confirm", session_id=sid))["execution"]["success"]
+        if entry == "failed call":
+            attempted = []
+            async def fail(**kwargs):
+                attempted.append(kwargs["name"])
+                raise OSError("simulated pack execution failure")
+            monkeypatch.setattr(revit, "run_pack", fail)
+        if entry == "agent review":
+            seed(host, "pending_write")
+            held = await call(client, "call", tool="pending_write", params={})
+            assert held["confirm"]["reason"] == "agent_review_required"
+            done = await call(client, "confirm", session_id=held["session_id"], card_id=held["card"]["card_id"],
+                              review="approve", review_reason=REASON)
+            assert done["agent_reviewed"]
+        else:
+            done = (await call(client, "code", **ARGS) if entry == "code" else
+                    await call(client, "call", tool="pin_wall", params={}))
+        if entry == "failed call":
+            assert attempted == ["pin_wall"] and done["code"] == "turn_error"
+        else:
+            assert done["execution"]["success"], done
+        model.turns.clear()
+        model.script("planner", run_turn("read_tops"), text_turn("Stale result reused."))
+        again = await call(client, "request", session_id=sid, message="Read the wall tops again.")
+        assert again["state"] == "card" and "repeated_run" not in again
+
+
+def test_read_overlapping_a_write_is_never_reusable():
+    """Mutation: tag a concurrent reader with the write count at completion, even during a write."""
+    counter = ports.WriteCounter()
+    with counter.attempt(True) as earlier:
+        with counter.attempt(False):
+            with counter.attempt(True) as overlapping:
+                assert overlapping is None
+        assert counter.read_version() != earlier
+
+
+def test_saved_written_reader_always_gets_its_card(harness, runner, model):
+    """Mutation: infer a reader from execute_code or from the code template of its saved pack."""
+    h = harness()
+    session = h.session()
+    first = ask(h, runner, model, session, tool_turn(("write_code", ARGS)))
+    assert data(first, "spec")
+    assert data(runner.run(h.collect(h.confirm, session)), "execution")[0]["success"]
+    for _ in range(2):
+        again = ask(h, runner, model, session, run_turn(ARGS["name"]), text_turn("Reused the written tool."))
+        assert data(again, "spec") and not data(again, "repeated_run")
+        assert data(runner.run(h.collect(h.confirm, session)), "execution")[0]["success"]
 
 
 # -- T5-4: kept user tools -----------------------------------------------------------------------
@@ -214,6 +291,7 @@ async def test_a_kept_clean_tool_runs_under_a_grant_like_a_built_in(grant, ident
     prompts = []
     host = server("ask")
     host.h.ports.revit.store.solidify(name="kept_reader", code=READER, description="Reads wall tops.")
+    host.h.ports.revit.new_tools.trust(host.h.ports.revit.store, "kept_reader")
     host.grants = {grant}
     async with connect(host, accepting(prompts)) as client:
         card = await requested(client, model, "kept_reader")
@@ -221,7 +299,7 @@ async def test_a_kept_clean_tool_runs_under_a_grant_like_a_built_in(grant, ident
         done = await call(client, "confirm", session_id=card["session_id"])
         assert done["execution"]["success"] and done["granted"] is True and "agent_reviewed" not in done
         row, = (await call(client, "tools", query="kept_reader"))["tools"][:1]
-        assert row["name"] == "kept_reader" and row["careful"] is False and "careful_reason" not in row
+        assert row["name"] == "kept_reader" and row["kept"] and row["careful"] is False and "careful_reason" not in row
     assert not prompts and identities() == [identity]
 
 
@@ -235,6 +313,8 @@ async def test_a_kept_tool_that_deletes_and_a_tool_pending_review_stay_careful(s
     store.solidify(name="kept_deleter", code=DELETER, description="Drops element 7.")
     store.solidify(name="kept_caller", code='typeof(Wall).GetMethod("Flip").Invoke(w, null); return 1;', description="Flips.")
     seed(host, "fresh_tool")
+    for name in ("kept_deleter", "kept_caller"):
+        host.h.ports.revit.new_tools.trust(store, name)
     assert host.careful(None, "kept_deleter") == "code that deletes"
     assert host.careful(None, "kept_caller") == "code the harness cannot read through"
     assert host.careful(None, "fresh_tool") == host.careful(None, "FRESH_TOOL") == "pending review"
@@ -314,7 +394,7 @@ async def test_a_turn_that_only_repeats_tells_the_agent_so(server, model):
     """Mutations: drop repeated_run or the earlier result from the turn result, or the advice."""
     prompts = []
     host = server("ask")
-    host.h.ports.revit.store.solidify(name="kept_reader", code=READER, description="Reads wall tops.")
+    declared_reader(host.h.ports.revit.store, "kept_reader")
     async with connect(host, accepting(prompts)) as client:
         card = await requested(client, model, "kept_reader")
         assert (await call(client, "confirm", session_id=card["session_id"]))["execution"]["success"]

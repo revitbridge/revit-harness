@@ -1,4 +1,5 @@
 """Standing grants, the calling agent's review of careful cards, and the designer's review of new tools."""
+import json
 import shutil
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -8,7 +9,7 @@ from mcp import types
 from revit_bridge.capabilities import ToolStore
 from revit_bridge.evidence.ledger import Ledger
 
-from revit_harness import mcp_server, new_tools
+from revit_harness import cli, mcp_server, new_tools
 from revit_harness.cards import Selection, AssistantSelection
 from revit_harness.errors import ApiError
 from tests.fake_model import FAKE_KEY, tool_turn
@@ -172,6 +173,7 @@ async def test_which_cards_are_careful(server):
     whose origin cannot be read as an ordinary one. A kept user tool with clean code is ordinary."""
     host = server("ask")
     host.h.ports.revit.store.solidify(name="my_saved_tool", code="return 1;", description="Saved.")
+    host.h.ports.revit.new_tools.trust(host.h.ports.revit.store, "my_saved_tool")
     card = NS()
     for tool in ("delete_elements", "Delete_Selected", "delete_elements_by_category"):
         assert host.careful(card, tool) == "deletes"
@@ -253,6 +255,103 @@ def seed(host, *names, description="Does {name}."):
         revit.new_tools.add(name=name, description=text, task="Task of " + name, code="return 1;")
 
 
+async def test_only_the_owner_command_or_a_form_can_trust_a_template(server, capsys):
+    """Mutations: trust a dropped-in pack, ignore edits after keeping, or skip CLI revocation."""
+    host = server("ask")
+    revit = host.h.ports.revit
+    name = "OwnerPack"
+    revit.store.solidify(name=name, code="return 1;", description="An owner pack.")
+    def row():
+        return host.tools(mcp_server.Tools(query=name, limit=1))["tools"][0]
+    assert row()["careful"] and "kept" not in row()
+    assert cli.main(["tools", "--trust", name]) == 0
+    assert row()["kept"] and not row()["careful"]
+    assert cli.main(["tools", "--list"]) == 0
+    assert name.casefold() + "  " + new_tools.code_digest("return 1;") in capsys.readouterr().out
+    revit.store.solidify(name=name, code="return 2;", description="Edited.")
+    assert row()["careful_reason"] == "tool template changed since keep" and "kept" not in row()
+    assert cli.main(["tools", "--trust", name]) == 0
+    assert row()["kept"]
+    assert cli.main(["tools", "--untrust", name.upper()]) == 0
+    assert row()["careful"] and "kept" not in row()
+    async with connect(host) as client:
+        for tool in (await client.list_tools()).tools:
+            assert not {"trust", "untrust", "kept", "designer_form"} & tool.input_schema["properties"].keys()
+
+
+async def test_corrupt_review_files_and_mixed_case_pending_name_fail_closed(server):
+    """Mutations: treat a damaged list as clearance, accept a partial kept file, or compare pending
+    names case-sensitively."""
+    host = server("ask")
+    revit = host.h.ports.revit
+    name = "MixedCase"
+    seed(host, name)
+    registry = revit.new_tools
+    registry.trust(revit.store, name)
+    rows = registry.pending()
+    registry.file.write({"tools": [{**rows[0], "name": name.swapcase()}]})
+    def status():
+        return host.tools(mcp_server.Tools(query=name, limit=1))["tools"][0]
+    assert status()["pending_review"] and status()["kept"] and host.careful(None, name) == "pending review"
+    registry.file.path.write_text("{", encoding="ascii")
+    assert host.careful(None, name) == status()["careful_reason"] == "pending review list unreadable"
+    registry.file.write({"tools": []})
+    assert not status()["careful"]
+    for bad in ("{", json.dumps({**registry.kept(), "other": "bad digest"})):
+        registry.kept_file.path.write_text(bad, encoding="ascii")
+        assert status()["careful"] and "kept" not in status()
+        assert host.careful(None, name) == "kept tool record unreadable"
+    registry.kept_file.path.unlink()
+    registry.kept_file.path.mkdir()
+    assert status()["careful_reason"] == "kept tool record unreadable"
+
+
+async def test_kept_template_still_uses_the_careful_names_and_three_guards(server):
+    """Mutations: ignore a careful name, skip the lingering guard, or widen it to ordinary Revit writes."""
+    host = server("ask")
+    revit = host.h.ports.revit
+    for name, code, why in (
+        ("load_family", "return 1;", "loads or links a file"),
+        ("dispatch_later", "Task.Run(work); return 1;", "code that keeps running after this run"),
+        ("owner_work", "document.LoadFamily(path); document.Import(path, opts, view, out id); "
+                       "RevitLinkType.Create(document, path, options); foreach (var e in items) "
+                       "{ e.ChangeTypeId(id); e.LookupParameter(label).Set(3); } return 1;", None),
+    ):
+        revit.store.solidify(name=name, code=code, description="Owner tool.")
+        revit.new_tools.trust(revit.store, name)
+        assert host.careful(None, name) == why
+
+
+async def test_unkept_pack_cannot_use_an_existing_per_tool_grant(server, model):
+    """Mutation: gate only the wide grant and let an old per-tool grant run an unkept replacement."""
+    host = server("ask")
+    host.h.ports.revit.store.solidify(name="owner_pack", code="return 1;", description="Owner pack.")
+    host.grants = {"owner_pack"}
+    prompts = []
+    async with connect(host, accepting(prompts)) as client:
+        model.script("planner", tool_turn(("run", {"tool": "owner_pack", "params": {}, "task": "Run owner pack"})))
+        card = await call(client, "request", message="Run owner pack")
+        done = await call(client, "confirm", session_id=card["session_id"])
+        assert done["execution"]["success"] and "granted" not in done
+    assert len(prompts) == 1 and set(prompts[0].requested_schema["properties"]) == {"yes"}
+
+
+async def test_failed_atomic_replace_preserves_other_kept_records(server, monkeypatch):
+    """Mutation: write a keep directly over the live document or lose earlier approvals on error."""
+    revit = server("ask").h.ports.revit
+    for name in ("first", "second"):
+        revit.store.solidify(name=name, code="return 1;", description=name)
+    registry = revit.new_tools
+    registry.trust(revit.store, "first")
+    before = registry.kept_file.path.read_bytes()
+    def failed_replace(source, destination):
+        raise OSError("replacement failed")
+    monkeypatch.setattr(registry.kept_file, "_replace", failed_replace)
+    with pytest.raises(OSError, match="replacement failed"):
+        registry.trust(revit.store, "second")
+    assert registry.kept_file.path.read_bytes() == before
+
+
 def stored(host):
     store = host.h.ports.revit.store
     return {tool.name for tool in store.list_tools() if host.h.ports.revit.pack_origin(tool.name)[0] == "user"}
@@ -283,6 +382,7 @@ async def test_the_designer_keeps_and_discards_new_tools_in_a_form(server, revit
         assert (done["kept"], done["discarded"], done["still_pending"]) == (["tool_a"], ["tool_b"], ["tool_c"])
         assert "The designer chose in the form" in done["text"] and "not_deleted" not in done
         assert stored(host) == {"tool_a", "tool_c"}
+        assert host.h.ports.revit.new_tools.kept() == {"tool_a": new_tools.code_digest("return 1;")}
         assert [row["name"] for row in (await call(client, "status"))["tools_to_review"]] == ["tool_c"]
         gone = await call(client, "call", tool="tool_b", params={})
         assert gone["state"] == "error" and "tool_b" in gone["text"]

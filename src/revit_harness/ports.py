@@ -211,6 +211,32 @@ def limit_advice(target: ModelTarget) -> str:
     return "Increase the model's output limit or request a shorter response."
 
 
+class WriteCounter:
+    """Shared by all sessions on these ports. An overlapping write also rules out reuse."""
+    def __init__(self):
+        self._count = 0
+        self._active = 0
+        self._lock = threading.Lock()
+
+    def read_version(self):
+        with self._lock:
+            return self._count if not self._active else None
+
+    @contextmanager
+    def attempt(self, read_only):
+        if read_only:
+            yield self.read_version()
+            return
+        with self._lock:
+            self._count += 1
+            self._active += 1
+        try:
+            yield None
+        finally:
+            with self._lock:
+                self._active -= 1
+
+
 @dataclass(frozen=True)
 class Ports:
     """The dependencies of one harness. ``secrets`` returns key values written code must never
@@ -223,6 +249,7 @@ class Ports:
     clock: Clock = time
     secrets: Callable[[], Iterable[str]] = tuple
     limit_advice: Callable[[ModelTarget], str] = limit_advice
+    writes: WriteCounter = field(default_factory=WriteCounter, repr=False, compare=False)
 
     def known_secrets(self) -> frozenset[str]:
         """Key values this harness knows: what the host listed, the two environment keys and the

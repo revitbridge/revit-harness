@@ -99,10 +99,10 @@
   subscription, not by the event's name, as are `Register...` calls, failures
   processors, timers, continuations and threads: such a card never runs unseen
   under the grant for every change.
-- Redaction repeats until no key is left in the text as typed or as spelled
+- Redaction makes up to three passes over the text as typed or as spelled
   with escapes. A log record that cannot be formatted and a trace file that
   cannot be written no longer fail the call; the trace failure is reported
-  once. The MCP server writes its diagnostics from a background thread and
+  once. Both stdio servers write their diagnostics from a background thread and
   drops them when 1000 are waiting, so a client that stops reading stderr does
   not stop the server. `app-server` writes stderr as UTF-8.
 - The trace shows how much of a reply was thinking. A `--trace` row has
@@ -112,9 +112,11 @@
   `ended`, and is written for a cut, cancelled or failed call with what had
   arrived. The `usage` event and a turn result's usage totals carry
   `reasoning`.
-- At exit the MCP server waits up to one second for its queued diagnostics,
-  so a startup error is written and a reader that stopped reading does not
-  hold the exit.
+- At exit both stdio servers wait up to one second for queued diagnostics.
+  Interpreter shutdown can finish even when a client leaves the stderr pipe full.
+- Reasoning capture counts deltas in linear time. Only request traces retain
+  text. They keep up to 400,000 characters, omit unfinished keys at the cut,
+  and report the full non-image character count in `reasoning_chars`.
 - `nearest_tools` rows now carry each tool's `parameters`. A cut reply and a
   turn at the model-request limit carry `nearest_tools` where a calling
   program waits. A refused `harness_call` names `harness_tools`, and the
@@ -191,9 +193,11 @@
   JSON text (at most 6000 characters, cut with a marker that gives the total
   length), or the error text of a failed run; redacted and marked as data
   from the host. `last_execution` is unchanged.
-- Repeat guard: a `run` call for a tool that already succeeded in the session
-  with the same values and the same project fingerprint, that only reads, with
-  nothing possibly written since, gets no card. The planner's call is answered
+- A repeated `run` can reuse the result of a declared `read_only` pack with
+  the same values and project fingerprint. Any overlapping or subsequent write
+  attempt in any session, including a failed attempt, prevents reuse. Oversized
+  remembered parameters use the result's redacted, 6000-character preview.
+  Selection targets and written code always get their card. The planner's repeat call is answered
   with the earlier result and the turn goes on. A turn that ends only
   repeating reports `repeated_run: true` and `earlier_result` (new event
   `repeated_run`; under `mcp` and `app-server` also `nearest_tools` and the
@@ -225,15 +229,17 @@
   `open_view(name=None, *, view_id=None)`. Its schema omits `minProperties`
   and `maxProperties`. Name-only ports retain the 0.1.3 unique-exact-name
   guidance, by-name card text and card IDs, and store no view IDs.
-- A user tool is no longer careful merely for not being built in. A tool the
-  designer kept through `harness_review_tools`, or that the owner installed in
-  the user tool folder, is careful only when its stored code may delete, calls
-  by name or keeps running (the three guards of a code card), or when it is on
-  the careful list or the exclusion list. So the per-tool grant and the grant
-  for every change cover a kept clean tool like a built-in. A new tool still
-  pending review stays careful, with the reason `pending review`; a tool whose
-  origin or code cannot be read stays `tool not built in`. `harness_tools`
-  rows follow the same rule.
+- User tool grants require a matching SHA-256 of the current template in
+  `harness/kept_tools.json`. The designer's review-form keep and the owner's
+  `revit-harness tools --trust NAME` record that digest. The owner can list
+  records with `--list` and remove one with `--untrust NAME`. Relayed keeps
+  settle pending reviews without granting trust. Missing or unreadable records,
+  pending tools and template edits require review. Matching templates still
+  pass through the three code guards and name lists. `harness_tools` marks a
+  matching record with `kept: true`.
+- Lingering-code checks recognize subscriptions split by directives or line
+  comments, asynchronous dispatch, progress callbacks, awaiters and task factories.
+  `Timer` and `Thread` match whole words with their API capitalization.
 
 ### Fixed
 

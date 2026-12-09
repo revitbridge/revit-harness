@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from revit_harness import cards, cli, console, mcp_server
-from revit_harness.trace import CallTrace, Redactor, readings
+from revit_harness.trace import REDACTION_PASSES, CallTrace, Redactor, readings
 from tests.fake_model import text_turn
 from tests.test_grants_and_review import seed, stored
 from tests.test_mcp_server import anyio_backend, connect, server
@@ -34,6 +34,15 @@ B = chr(92)  # a backslash, so that no escape sequence is typed into this file
     ("var t = new System . Threading . Timer(cb);", True), ("var t = new Timer(1000);", True),
     ("task.ContinueWith(t => 1);", True), ("ThreadPool.QueueUserWorkItem(w);", True),
     ("new Thread(Work).Start();", True),
+    ("app.Unlisted // comment\n += x => Log(x);", True),
+    ("app.Unlisted\n  #pragma warning disable\n += Handle;", True),
+    ("app.Unlisted += x => Log(x);", True),
+    ("ui.BeginInvoke(action);", True), ("System . Threading . Tasks;", True),
+    ("new Progress <int>(Report);", True), ("IProgress<int> p;", True),
+    ("work.GetAwaiter();", True), ("awaiter.OnCompleted(work);", True),
+    ("SynchronizationContext.Current;", True), ("new PeriodicTimer(span);", True),
+    ("Task . Run(work);", True), ("Task\n . Factory.StartNew(work);", True), ("await work;", True),
+    ("var timer = thread + 1;", False), ("class P : ifailuresprocessor { }", True),
     ("count.Value += 1;", False), ("total += n;", False), ("box.Total += n * 2;", False),
     ("text += name;", False), ('row.Name += "-copy";', False), ("p.Value += step.Size * 2;", False),
     ("var registered = 1; var timers = 2; var threads = 3; var preprocessor = 4;", False),
@@ -41,7 +50,8 @@ B = chr(92)  # a backslash, so that no escape sequence is typed into this file
 ])
 def test_a_subscription_is_recognised_by_its_shape_not_by_the_events_name(code, lingers):
     """Mutations: recognise only the named events, miss a method group, a delegate, a new handler,
-    a Register call, a timer, a continuation or a thread, or flag an ordinary statement."""
+    a Register call, a timer, a continuation, async dispatch or a thread, fail to strip a line
+    comment or directive between tokens, or flag an ordinary lowercase variable."""
     assert cards.code_lingers(code) is lingers
 
 
@@ -91,9 +101,21 @@ def test_nested_keys_and_repeated_spelled_keys_are_all_redacted():
         cleaned = redactor.clean_text(text)
         assert not spelled_keys(redactor, cleaned) and "AB_9z" not in cleaned and "k-tes" not in cleaned, text
     spelled = "sk" + B + "u002dtest-AB_9z"
-    twice = redactor.clean_text(f"first {spelled} then {spelled} end")
-    assert twice.count("[redacted]") == 2 and "AB_9z" not in twice and not spelled_keys(redactor, twice)
-    assert twice.startswith("first ") and twice.endswith(" end")
+    cleaned = redactor.clean_text("first " + " then ".join([spelled] * 6) + " end")
+    assert cleaned == "first " + " then ".join(["[redacted]"] * 6) + " end"
+
+
+def test_redaction_stops_while_the_text_is_still_changing(monkeypatch):
+    """Mutation: repeat until stable without enforcing REDACTION_PASSES."""
+    redactor = Redactor("redacted")  # each replacement contains another full match
+    spelled = redactor.spelled
+    calls = []
+    def counted(text):
+        calls.append(text)
+        assert len(calls) <= REDACTION_PASSES  # fail immediately even if the bound was removed
+        return spelled(text)
+    monkeypatch.setattr(redactor, "spelled", counted)
+    assert redactor.clean_text("redacted") == "[" * REDACTION_PASSES + "redacted" + "]" * REDACTION_PASSES
 
 
 # -- R3-3: logging and trace writes --------------------------------------------------------------------
@@ -272,6 +294,7 @@ async def test_after_a_form_error_tools_to_review_is_what_is_left(server):
     async with connect(host, broken) as client:
         done = await call(client, "review_tools", keep=["tool_a"], discard=["tool_b"])
         assert done["kept"] == ["tool_a"] and done["discarded"] == [] and "could not show the review form" in done["text"]
+        assert host.careful(None, "tool_a") == "tool not built in" and not host.h.ports.revit.new_tools.kept()
         left = [row["name"] for row in done["tools_to_review"]]
         assert left == done["still_pending"] == ["tool_b", "tool_c"] and stored(host) == {"tool_a", "tool_b", "tool_c"}
         assert [row["name"] for row in (await call(client, "status"))["tools_to_review"]] == left

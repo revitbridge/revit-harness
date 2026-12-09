@@ -1,5 +1,6 @@
 """One planner, turn-local Revit facts and a receipt-driven report."""
 import asyncio
+import hashlib
 import json
 import re
 from contextlib import AsyncExitStack, aclosing
@@ -8,7 +9,7 @@ from dataclasses import replace
 from revit_bridge.validators.base import extract_ids
 
 from revit_harness.trace import Redactor
-from revit_harness.cards import code_reads_only, OpenViewAction, OpenViewByIdAction, OpenViewSpec, card_json, escape_controls, view_preview
+from revit_harness.cards import OpenViewAction, OpenViewByIdAction, OpenViewSpec, card_json, escape_controls, view_preview
 from revit_harness.context import image_message, image_metadata
 from revit_harness.errors import ApiError
 from revit_harness.events import Event
@@ -749,61 +750,51 @@ REPEAT_READ_SECONDS = 300
 EXECUTION_RESULT_CHARS = 6000
 
 
-def _call_key(spec):
-    """What makes two calls the same: the tool, every value it runs with and the project it was
-    read in. None for a call that is never the same twice (a selection, a view switch)."""
-    action = spec.get("action") if isinstance(spec, dict) else None
-    if not isinstance(action, dict) or "selection" in spec:
-        return None
-    if action.get("kind") == "run_tool":
-        tool = action.get("tool")
-        params = {**(spec.get("omitted_defaults") or {}),
-                  **{p["name"]: p.get("value") for p in spec.get("parameters") or [] if isinstance(p, dict)}}
-    elif action.get("kind") == "execute_code" and isinstance(spec.get("save"), dict):
-        tool = spec["save"].get("name")  # the first run of written code uses the declared defaults
-        params = {p.get("name"): p.get("default") for p in spec["save"].get("parameters") or [] if isinstance(p, dict)}
-    else:
-        return None
-    return json.dumps([tool, params, spec.get("snapshot_fingerprint")], sort_keys=True, default=str, ensure_ascii=False)
-
-
-def _reads_only(spec):
-    """Whether what ran only read: a pack declared read-only, or code whose text changes nothing."""
+def _call_params(spec):
     action = spec.get("action") or {}
-    try:
-        if action.get("kind") == "execute_code":
-            return code_reads_only(action.get("code"))
-        pack = current().revit.store.load(action.get("tool"))
-        return pack is not None and (pack.read_only or code_reads_only(pack.code_template))
-    except Exception:
-        return False
+    if action.get("kind") == "run_tool":
+        return {**(spec.get("omitted_defaults") or {}),
+                **{p["name"]: p.get("value") for p in spec.get("parameters") or [] if isinstance(p, dict)}}
+    return {p["name"]: p.get("default") for p in (spec.get("save") or {}).get("parameters", [])}
 
 
-def remember_execution(session, receipt):
+def _call_key(spec, params):
+    fields = [spec["action"]["tool"], params, spec.get("snapshot_fingerprint")]
+    return hashlib.sha256(json.dumps(fields, sort_keys=True, default=str).encode("ascii")).hexdigest()
+
+
+def _bounded(text):
+    if len(text) <= EXECUTION_RESULT_CHARS:
+        return text
+    return (text[:EXECUTION_RESULT_CHARS]
+            + f" ... [cut by the host: {len(text)} characters in total, the first {EXECUTION_RESULT_CHARS} shown]")
+
+
+def remember_execution(session, receipt, read_version=None):
     """Keep what ran, with its result, for the planner's next turns in this session."""
     spec = session.confirmed_spec or session.spec
     spec = spec if isinstance(spec, dict) else {}
     action = spec.get("action") if isinstance(spec.get("action"), dict) else {}
-    key = _call_key(spec)
-    tool, params = (json.loads(key)[:2] if key else (receipt.get("tool") or action.get("tool") or action.get("kind"), {}))
+    params = _call_params(spec)
+    tool = (spec.get("save") or {}).get("name") or action.get("tool") or receipt.get("tool") or action.get("kind")
     success = receipt.get("success") is True
     try:
         redactor = Redactor(*current().known_secrets())
     except Exception:
         redactor = Redactor()
-    record = {"tool": one_line(tool or "?", 160), "params": params, "success": success}
+    clean_params = redactor.clean(params)
+    params_text = json.dumps(clean_params, ensure_ascii=False, default=str)
+    record = {"tool": one_line(redactor.clean(tool or "?"), 160), "success": success,
+              "params": clean_params if len(params_text) <= EXECUTION_RESULT_CHARS else _bounded(params_text)}
     if success:
         text = redactor.clean_text(json.dumps(receipt.get("result"), ensure_ascii=False, default=str))
-        if len(text) > EXECUTION_RESULT_CHARS:
-            text = (text[:EXECUTION_RESULT_CHARS]
-                    + f" ... [cut by the host: {len(text)} characters in total, the first {EXECUTION_RESULT_CHARS} shown]")
-        record["result"] = text
+        record["result"] = _bounded(text)
     else:
         errors = [receipt.get("error"), receipt.get("message"), *(receipt.get("preconditions_failed") or [])]
         record["error"] = redactor.clean_text(one_line("; ".join(str(e) for e in errors if e) or "failed", 600))
-    record["params"] = redactor.clean(record["params"])
-    record["_key"] = key if success else None
-    record["_reads"] = success and key is not None and _reads_only(spec)
+    reusable = success and read_version is not None and "selection" not in spec and action.get("kind") == "run_tool"
+    record["_key"] = _call_key(spec, params) if reusable else None
+    record["_write_count"] = read_version
     record["_executed_at"] = current().clock.monotonic()
     session.executions = [*session.executions, record][-EXECUTIONS_KEPT:]
 
@@ -814,19 +805,26 @@ def shown_execution(record):
 
 def repeated_read(session, card):
     """The earlier execution a proposed card repeats, when repeating it can tell nothing new: the
-    same tool with the same values in the same project, it succeeded within REPEAT_READ_SECONDS,
-    it only read, and nothing that ran after it may have written. A write always gets its card."""
-    if card.get("selection_target"):
+    same declared read_only pack with the same values and project fingerprint, successful within
+    REPEAT_READ_SECONDS, with no intervening write attempt in any session. Selection targets,
+    written code and packs without a read_only declaration always get a card."""
+    spec = card.get("spec") or {}
+    action = spec.get("action") or {}
+    if not session.executions or card.get("selection_target") or "selection" in spec or action.get("kind") != "run_tool":
         return None
-    key = _call_key(card.get("spec"))
-    if key is None:
+    try:
+        pack = current().revit.store.load(action["tool"])
+    except Exception:
         return None
+    if not pack or not pack.read_only:
+        return None
+    key = _call_key(spec, _call_params(spec))
+    version = current().writes.read_version()
     now = current().clock.monotonic()
     for record in reversed(session.executions):
-        if not record.get("_reads"):
-            break
         when = record.get("_executed_at")
-        if record.get("_key") == key and when is not None and 0 <= now - when <= REPEAT_READ_SECONDS:
+        if (record.get("_key") == key and record["_write_count"] == version
+                and when is not None and 0 <= now - when <= REPEAT_READ_SECONDS):
             return record
     return None
 

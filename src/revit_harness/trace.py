@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from revit_harness import ports
-from revit_harness.llm import _count as llm_count, clean_surrogates
+from revit_harness.llm import REASONING_TEXT_CHARS, _count as llm_count, clean_surrogates
 
 
 # Character escapes as code and JSON write them: \uXXXX, \UXXXXXXXX and \x with one to four
@@ -113,6 +113,38 @@ class Redactor:
             if text == before:
                 break
         return clean_surrogates(text)
+
+    def _key_tail(self, text):
+        """Start of the longest suffix that could still become a known key."""
+        start = len(text)
+        for key in self.keys:
+            for size in range(min(len(key) - 1, len(text)), 0, -1):
+                if text.endswith(key[:size]):
+                    start = min(start, len(text) - size)
+                    break
+        return start
+
+    def clean_cut(self, text):
+        """Redact complete keys and omit any unfinished key at a capture boundary."""
+        text = self.clean_text(text)
+        if not self.keys:
+            return text
+        partial = _PARTIAL_ESCAPE.search(text) if "\\" in text else None
+        end = partial.start() if partial else len(text)
+        # A short hex escape may already spell a character, or may continue. Check
+        # the text with that escape and the prefix before it in the latter case.
+        for prefix in (text, text[:end]) if partial else (text,):
+            end = min(end, self._key_tail(prefix))
+            if "\\" not in prefix:
+                continue
+            for pattern in _ESCAPES:
+                decoded, marks = unescaped(prefix, pattern)
+                if not marks:
+                    break
+                start = self._key_tail(decoded)
+                if start < len(decoded):
+                    end = min(end, start + sum(b - a - 1 for i, a, b in marks if i < start))
+        return text[:end]
 
     def flush_tokens(self, pending: list[str], *, final: bool) -> list[str]:
         """Drain safe deltas, holding a possible key prefix until more text arrives."""
@@ -298,7 +330,9 @@ class ObservedModels(ports.FileModels):
             finally:
                 # What arrived is written whatever ended the call, with the reason it ended.
                 text, thinking = "".join(parts), "".join(stats.reasoning_parts)
-                details = {"reasoning_text": thinking or None, "reasoning_chars": len(thinking),
+                if stats.reasoning_chars > REASONING_TEXT_CHARS:
+                    thinking = trace.redactor.clean_cut(thinking)
+                details = {"reasoning_text": thinking or None, "reasoning_chars": stats.reasoning_chars,
                            "text_chars": len(text), "finish": stats.finish,
                            "ended": "cut" if stats.cut and ended == "completed" else ended,
                            "usage": {**stats.usage.as_dict(), "reasoning": stats.reasoning}}

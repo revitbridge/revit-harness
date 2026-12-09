@@ -12,6 +12,7 @@ import pytest
 from revit_harness import llm as llm_module
 from revit_harness.llm import CallStats, LLMError, LLMSettings, Usage, parse_usage, stream_completion
 from tests.fake_model import USAGE_SHAPES, FakeModel, text_turn, tool_turn
+from tests.test_provider_compat import provider
 
 
 def use_model(monkeypatch, fake: FakeModel) -> FakeModel:
@@ -31,6 +32,33 @@ async def _collect(llm: LLMSettings, stats: CallStats, tools=None) -> list:
 
 
 LLM = LLMSettings(base_url="https://model.example/v1", model="m", api_key="fake-key-not-real")
+
+
+def test_usage_without_details_does_not_erase_reasoning(monkeypatch):
+    """Mutation: assign None when a later usage chunk lacks completion_tokens_details."""
+    fake = use_model(monkeypatch, FakeModel([]))
+    usage = {"completion_tokens_details": {"reasoning_tokens": 7}}
+    body = fake._stream(text_turn("OK", usage=usage), asked=True)
+    tail = 'data: {"choices": [], "usage": {"completion_tokens": 9}}\n\n'
+    monkeypatch.setattr(fake, "_stream", lambda *args: body.replace("data: [DONE]", tail + "data: [DONE]"))
+    fake.turns.append(text_turn("OK"))
+    stats = CallStats()
+    asyncio.run(_collect(LLM, stats))
+    assert stats.reasoning == 7 and stats.usage.output == 9
+
+
+@pytest.mark.parametrize("api", ["chat", "responses"])
+def test_image_reasoning_is_never_retained_even_with_capture(provider, api):
+    """Mutation: keep chat reasoning deltas or responses summaries from a call carrying an image."""
+    provider.chat.script("planner", {"content": "OK", "reasoning": "image description from reasoning"})
+    provider.replies.append({"status": "completed", "output": [
+        {"type": "reasoning", "summary": [{"type": "summary_text", "text": "image description"}]},
+        {"type": "message", "content": [{"type": "output_text", "text": "OK"}]}]})
+    stats = CallStats(request_bodies=[])
+    messages = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,YWJj"}}]}]
+    async def run_image():
+        return [part async for part in stream_completion(LLM, messages, stats=stats, api=api)]
+    assert "".join(asyncio.run(run_image())) == "OK" and stats.reasoning_parts == []
 
 
 # -- usage parsing ----------------------------------------------------------------------

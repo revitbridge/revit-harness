@@ -283,6 +283,11 @@ def main(argv: list[str] | None = None, *, reader=None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     grants = commands.add_parser("grants", help="list or revoke the designer's stored project grants")
     grants.add_argument("--revoke", metavar="PREFIX|all", help="remove one matching grant, or all project grants")
+    tools = commands.add_parser("tools", help="list or change trust in installed user tool templates")
+    actions = tools.add_mutually_exclusive_group(required=True)
+    actions.add_argument("--trust", metavar="NAME", help="trust the current template of a user tool")
+    actions.add_argument("--untrust", metavar="NAME", help="remove trust in a user tool")
+    actions.add_argument("--list", action="store_true", help="list recorded names and template digests")
     check = commands.add_parser("check", help="validate configuration and show model routing")
     check.add_argument("--models", type=Path, metavar="FILE")
     check.add_argument("--allow-http", action="store_true", help="allow plain HTTP to non-loopback model endpoints")
@@ -317,6 +322,28 @@ def main(argv: list[str] | None = None, *, reader=None) -> int:
                 from revit_harness.events import Event, to_json
                 print(to_json(Event("cli", {"state": "final", "outcome": "error", "exit_code": 2})), flush=True)
         return 2
+    if args.command == "tools":
+        from revit_bridge.capabilities import ToolStore
+        from revit_harness.new_tools import NewTools
+
+        registry = NewTools()
+        try:
+            if args.list:
+                kept = registry.kept()
+                if not kept:
+                    print("No kept tools.")
+                for name, digest in sorted(kept.items()):
+                    print(f"{name}  {digest}")
+            elif args.trust:
+                registry.trust(ToolStore(), args.trust)
+                print(f"Trusted the current template of {args.trust}.")
+            else:
+                registry.untrust(args.untrust)
+                print(f"Removed trust for {args.untrust}.")
+        except (ValueError, OSError, RuntimeError) as exc:
+            print(str(exc) if isinstance(exc, ValueError) else "Could not access the kept tool record.", file=sys.stderr)
+            return 2
+        return 0
     if args.command == "grants":
         from revit_harness.project_grants import ProjectGrants
         store = ProjectGrants()

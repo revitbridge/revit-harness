@@ -420,6 +420,7 @@ class CallStats:
     # Reasoning the provider streamed in plain form, for the opt-in request trace only. Never
     # the encrypted content, and not kept for a call that carries an image.
     reasoning_parts: list[str] = field(default_factory=list, repr=False)
+    reasoning_chars: int = 0
     # Opt-in body observer. It receives the exact JSON payload, never HTTP headers.
     request_bodies: list[dict] | None = field(default=None, repr=False)
     # Shared only by calls in one turn. Each image URL maps to its full base64 body.
@@ -431,9 +432,10 @@ REASONING_TEXT_CHARS = 400_000  # plain reasoning kept per call for the request 
 
 
 def _keep_reasoning(stats: CallStats, text: str) -> None:
-    kept = sum(map(len, stats.reasoning_parts))
-    if kept < REASONING_TEXT_CHARS:
-        stats.reasoning_parts.append(clean_surrogates(text[:REASONING_TEXT_CHARS - kept]))
+    remaining = REASONING_TEXT_CHARS - stats.reasoning_chars
+    stats.reasoning_chars += len(text)
+    if stats.request_bodies is not None and remaining > 0 and text:
+        stats.reasoning_parts.append(clean_surrogates(text[:remaining]))
 
 
 # The largest count taken as a number: beyond it a value is not a token count (and could
