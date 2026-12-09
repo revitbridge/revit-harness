@@ -21,18 +21,48 @@
 - In ask mode the approval prompt offers "do not ask again for <tool> until
   this server restarts". The designer gives the grant in the client's prompt;
   no tool argument and no agent can. The grant covers only cards the harness
-  can vouch for: switching the view, or a tool call where every value is the
-  designer's own words, the designer's selection or the tool's declared
-  default. A card with a value the model chose, converted or matched is still
+  can vouch for: switching the view, or a tool card where every value is the
+  tool's declared default or the designer's own selection in Revit. A value
+  that occurs in the request text does not qualify, nor does a selection the
+  assistant set, a structured call or written code: such a card is still
   shown every time and offers no grant. Tools on the exclusion list are never
   granted. After 20 runs the designer is asked again. `harness_status` lists
   the grants as `session_grants`.
 - The same prompt offers "do not ask again for any change until this server
-  restarts". That grant also covers cards with values the model chose: the
-  harness still checks types, units and Revit choices, but nobody reads the
-  card, so a valid value that is not what the designer meant is only seen in
-  the execution report. Tools on the exclusion list are still asked, and the
-  designer is asked again after 20 runs.
+  restarts". That grant also covers values the model chose, structured calls
+  and newly written code: the harness still checks types, units and Revit
+  choices, but nobody reads the card. Careful cards are not run unseen under
+  it: tools on the exclusion list, `set_parameter`, `change_type`,
+  `change_type_by_name`, `load_family`, `link_cad`, `link_revit_model`, tools
+  that are not built in and code that may delete come back as
+  `agent_review_required` with a `review` object. The calling agent checks
+  the card against the designer's request and calls again with
+  `review: "approve"`, a `review_reason` and, on `harness_confirm`, the
+  `card_id`. Without the grant `review` changes nothing. The designer is
+  asked again after 20 runs.
+- The ledger tells granted and reviewed runs from prompted ones:
+  `designer:mcp-grant`, `designer:mcp-call-grant` and `agent:mcp-review`. The
+  result of such a run carries `granted` or `agent_reviewed`, and
+  `harness_status` lists the reviewed changes with their reasons as
+  `agent_reviewed`.
+- Written code. When no installed tool fits, the planner's new `write_code`
+  function and the new MCP tool `harness_code` propose C#. The harness refuses
+  a name that exists and any likely duplicate not listed in `considered`,
+  validates the tool as a bridge pack, runs the sandbox review and a compile
+  check in Revit, and only then shows a code card (the bridge's
+  `execute_code` action) with the task, the name, the description, the
+  bounded code and the line `Written by the model`. A code card is never run
+  unattended and the per-tool grant never covers it. After a successful run
+  the code is saved as a user tool, usable with `run` at once, and the result
+  carries `new_tools`. A failed or declined run saves nothing.
+  `write_code: false` on a profile turns the feature off. It needs an add-in
+  that compiles code without running it.
+- New tools await the designer's review. They are recorded in
+  `harness/new_tools.json` under the bridge's data directory, listed by
+  `harness_status` as `tools_to_review`, and kept or discarded with the new
+  MCP tool `harness_review_tools`: a form in a client that can ask, otherwise
+  `keep` and `discard` relayed by the agent.
+
 - A single-choice form is shown in the MCP client's own form when the client
   can ask: `harness_request` and `harness_answer` prompt for the choice and
   go on to the card in the same call. A form with several choices or free
@@ -103,6 +133,13 @@
   `open_view(name=None, *, view_id=None)`. Its schema omits `minProperties`
   and `maxProperties`. Name-only ports retain the 0.1.3 unique-exact-name
   guidance, by-name card text and card IDs, and store no view IDs.
+
+### Fixed
+
+- A choice that arrives after its form closed returns the session status
+  instead of `no_open_form`.
+- Any error while reading the exclusion list, not only a configuration
+  error, means no grant applies; the approval prompt is still shown.
 
 ## [0.1.3] - 2026-12-08
 

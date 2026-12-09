@@ -1,6 +1,8 @@
 """Render approval fields without letting their contents create card lines."""
+import hashlib
 import json
 import re
+import unicodedata
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -12,6 +14,13 @@ from revit_harness.questions import MAX_OPTION_INTEGER
 
 TASK_LIMIT = 300
 VIEW_NAME_PREVIEW = 200
+DESCRIPTION_LIMIT = 500      # characters of a written tool's description
+CODE_CARD_LINES = 40         # lines of code a code card shows
+CODE_CARD_CHARS = 2400       # characters of code a code card shows
+WRITTEN_BY_MODEL = "Written by the model"
+CODE_DELETES = "This code deletes"
+_UNICODE_ESCAPE = re.compile(r"\\u([0-9a-fA-F]{4})|\\U([0-9a-fA-F]{8})")
+_DELETES = re.compile(r"delete|purge|remove|erase", re.I)
 
 
 def compact(value):
@@ -185,6 +194,82 @@ class OpenViewSpec(CardSpec):
         return fields
 
 
+def code_deletes(code):
+    """Whether written code may delete: a textual check that errs on the side of yes. It reads the
+    text as the C# compiler does (a unicode escape names its character, format characters drop out)
+    and looks for delete, purge, remove or erase anywhere, a comment or a string included."""
+    def decoded(match):
+        point = int(match[1] or match[2], 16)
+        return chr(point) if point < 0x110000 and not 0xD800 <= point <= 0xDFFF else match[0]
+
+    readable = "".join(ch for ch in _UNICODE_ESCAPE.sub(decoded, code) if unicodedata.category(ch) != "Cf")
+    return bool(_DELETES.search(code) or _DELETES.search(readable))
+
+
+class SavedTool(BaseModel):
+    """What a successful run of written code is saved as: the bridge's pack fields."""
+    model_config = ConfigDict(extra="forbid")
+    name: str
+    description: str = Field(min_length=1, max_length=DESCRIPTION_LIMIT)
+    code_template: str
+    parameters: list[dict] = Field(default_factory=list)
+
+
+class CodeSpec(CardSpec):
+    """A card for code the model wrote: the bridge's ``execute_code`` action plus the tool it is
+    saved as. The action's code is the template rendered with the declared defaults."""
+    save: SavedTool
+
+    @field_validator("action")
+    @classmethod
+    def require_code(cls, action):
+        if action.kind != "execute_code" or not (action.code or "").strip():
+            raise ValueError("a code card needs execute_code with code")
+        return action
+
+    def deletes(self):
+        return code_deletes(self.action.code)
+
+    def code_lines(self, clean=None):
+        """The code as card lines: whole lines up to the limits, then the line count and digest."""
+        code = self.action.code
+        shown = clean(code) if clean else code
+        lines = shown.splitlines()
+        fields, room = [], CODE_CARD_CHARS
+        for line in lines[:CODE_CARD_LINES]:
+            # Indentation stays as typed: only characters that are not printable are escaped.
+            text = "".join(ch if ch.isprintable() else json.dumps(ch)[1:-1] for ch in line.expandtabs(4))
+            fields.append("  " + text[:room])
+            room -= len(text)
+            if room < 0:
+                break
+        else:
+            if len(lines) <= CODE_CARD_LINES:
+                return fields
+        digest = hashlib.sha256(shown.encode("utf-8", errors="surrogatepass")).hexdigest()[:8]
+        return [*fields, f"... ({len(lines)} lines, sha256 {digest})"]
+
+    def card_fields(self, clean=None):
+        """``clean`` redacts each text before it is cut, so a cut never leaves part of a secret."""
+        tidy = clean or (lambda text: text)
+        fields = [f"Task: {escape_controls(tidy(self.task))}", WRITTEN_BY_MODEL]
+        if self.deletes():
+            fields.append(CODE_DELETES)
+        fields.append(f"Save as tool: {escape_controls(tidy(self.save.name))}")
+        fields.append(f"Description: {escape_controls(tidy(self.save.description))}")
+        if self.save.parameters:
+            items = [f"{escape_controls(tidy(str(p.get('name'))))}="
+                     + escaped_prefix(tidy(json.dumps(p.get("default"), ensure_ascii=False)), 80)[0]
+                     + (" " + escape_controls(tidy(str(p["unit"]))) if p.get("unit") else "")
+                     for p in self.save.parameters]
+            fields.append("Parameters (this run uses the defaults): " + ", ".join(items))
+        fields.append(f"Code ({len(self.action.code.splitlines())} lines):")
+        fields.extend(self.code_lines(clean))
+        if self.card_hint:
+            fields.append(escape_controls(self.card_hint))
+        return fields
+
+
 class Selection(BaseModel):
     document_id: str
     element_ids: list[int]
@@ -217,5 +302,7 @@ def stored_spec(data):
     action = data.get("action")
     if isinstance(action, dict) and action.get("kind") == "open_view":
         return OpenViewSpec.model_validate(data)
+    if isinstance(action, dict) and action.get("kind") == "execute_code":
+        return CodeSpec.model_validate(data)
     model = SelectionSpec if "selection" in data else CardSpec
     return model.model_validate(data)

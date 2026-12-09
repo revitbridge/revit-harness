@@ -483,6 +483,50 @@ form in the same message prevents either from being released. After confirmation
 the harness reports element IDs, validation details, warnings and failed
 preconditions directly from the receipt.
 
+### Writing code when no tool fits
+
+When no installed tool can do a request, the harness can run C# written for it.
+There are two routes and one pipeline. The planner calls its `write_code`
+function, or an MCP client calls `harness_code` with code its own agent wrote.
+Both give a task, the code, optional parameters, a snake_case name and a
+description for the tool the code is saved as, and `considered`: the installed
+tools the author looked at, each as `tool_name: why it does not fit`.
+
+Before any card the harness checks, in this order:
+
+1. The duplicate guard. A name that exists is refused. Tools that may already
+   do the task are looked up with the bridge's `match_tool` and `search` and
+   by shared words; any that is not listed in `considered` sends the call back
+   with the candidates' names and descriptions.
+2. The tool is validated as a bridge pack and its code is rendered with the
+   declared defaults. Every parameter needs a default: the first run uses
+   them. A `{name}` placeholder goes inside an ordinary string literal, or
+   bare for a number or boolean.
+3. The bridge's sandbox review.
+4. A compile check in Revit that runs nothing. An add-in that cannot compile
+   without running gets no `write_code`, and `harness_code` is refused.
+
+A refusal goes back to the author as a tool result with the reasons or the
+compiler's diagnostics. In the planner each attempt is one of the turn's
+model requests. Nothing is executed before approval.
+
+The code card uses the bridge's `execute_code` action. It shows the task, the
+line `Written by the model`, the name and description the tool is saved
+under, the defaults used, and the code up to 40 lines or 2,400 characters,
+then the line count and a digest. Code that may delete also shows
+`This code deletes`. A code card is a model card: `run --yes` and the MCP
+modes `auto`, `client` and `never` refuse it.
+
+After a successful run the code is saved as a user tool and listed as new,
+pending the designer's review. The report says
+`saved as tool <name>, pending your review`, and the tool is usable with `run`
+at once. A declined or failed run saves nothing. If saving fails, the
+execution report stands and names the failure. The terminal chat prints the
+same line and has no review step of its own; the MCP tool
+`harness_review_tools` is where the designer keeps or discards new tools.
+
+Set `write_code: false` on a profile to turn both routes off for it.
+
 The planner and optional looker share up to four model requests per designer turn. To lower that
 limit for `--profile lean`, set its budget in the harness file.
 
@@ -607,6 +651,7 @@ Each profile uses `base: lean`. Its optional `model` selects an entry in
 `models.yml`. Set `budget.model_calls` (1-4) or `budget.seconds` (10-1800)
 to limit planner requests in a turn. Set top-level `default` to select a
 profile at startup. A profile can also customize the built-in `lean` budget.
+`write_code: false` turns off written code for the profile (default: on).
 
 ## Use from an MCP client
 
@@ -669,6 +714,9 @@ The ledger records the execution route in `confirmed_by`.
 | `designer:cli-call` | Structured CLI `call`. |
 | `designer:mcp` | Model proposal approved in the MCP `ask` prompt. |
 | `designer:mcp-call` | Structured MCP call approved in the `ask` prompt. |
+| `designer:mcp-grant` | Model proposal run without a prompt under a grant the designer gave. |
+| `designer:mcp-call-grant` | Structured MCP call run without a prompt under the grant for every change. |
+| `agent:mcp-review` | A careful change the calling agent reviewed under the grant for every change. |
 | `designer:mcp-call-auto` | Structured MCP call executed in `auto` mode. |
 | `designer:mcp-call-client` | Structured MCP call approved through the owner's client. |
 | `host:read-only` | Direct read-only pack execution. |
@@ -713,6 +761,53 @@ model routing, key availability, Revit reachability and the confirmation
 mode. A busy session returns status 409 and code `turn_in_progress`.
 Clients that request progress receive stage and tool names. Diagnostics go
 to stderr and stdout carries JSON-RPC.
+
+### Automatic execution
+
+In `ask` mode the designer can stop being asked, in the approval prompt itself.
+No tool argument and no agent can give a grant. Grants live in the server
+process and end when it restarts.
+
+- **One tool.** "Do not ask again for <tool>" covers only cards the harness can
+  vouch for: switching the view, or a tool card whose every value is the tool's
+  declared default or the designer's own selection in Revit. A value found in
+  the request text does not qualify, nor does a selection the assistant set, a
+  structured `harness_call`, or written code. Tools on the exclusion list are
+  never granted.
+- **Every change.** "Do not ask again for any change" also covers values the
+  model chose, structured calls and newly written code that passed the sandbox
+  review and the compile check. Nobody reads those cards; the harness still
+  checks types, units and Revit choices.
+
+Under the grant for every change nothing stops for the designer. Careful
+cards go to the calling agent instead: tools on the exclusion list,
+`set_parameter`, `change_type`, `change_type_by_name`, `load_family`,
+`link_cad`, `link_revit_model`, every tool that is not built in (tools saved
+from written code included) and written code that may delete. Such a card
+comes back from `harness_confirm`, `harness_call` or `harness_code` with
+`confirm.reason: agent_review_required` and a `review` object: the tool, its
+parameters, the element count where the card gives it, the deleting lines of
+code, and why it is careful. The agent checks it against the designer's
+request and calls again with `review: "approve"` and a `review_reason` of 20
+to 500 characters; `harness_confirm` also needs the `card_id`. Otherwise it
+calls `harness_decline`. Without that grant `review` does nothing: the
+designer is asked as before.
+
+The ledger tells the routes apart (`designer:mcp-grant`,
+`designer:mcp-call-grant`, `agent:mcp-review`). The ledger has no free-text
+field, so the agent's reason is kept in the server process and listed by
+`harness_status` as `agent_reviewed`, with the tool, task, time and session.
+A result carries `granted: true` or `agent_reviewed: true`. After 20 runs
+under a grant the designer is asked again and may renew it.
+
+When the designer's whole request is done, the agent summarises what was
+done, lists every change it approved with its reason, and calls
+`harness_review_tools`. A client that can show a form asks the designer there,
+one tick per new tool, at most 20 at a time. Otherwise the list comes back
+and a second call passes `keep` and `discard` as the designer said in chat.
+Kept tools stay; discarded tools are deleted from the user tool directory;
+the rest stay pending and `harness_status` lists them as `tools_to_review`,
+also after a restart.
 
 ## Use from Python
 

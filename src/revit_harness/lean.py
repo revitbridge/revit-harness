@@ -17,7 +17,10 @@ from revit_harness.lean_context import (
 from revit_harness.lean_spec import ToolOutcome, bind_card, run_pack, targets_current_selection
 from revit_harness.llm import CallStats, LLMError, OutputLimitError, assistant_message, clean_surrogates, tool_message
 from revit_harness.models import LOOKER, PLANNER
-from revit_harness.ports import VIEW_ID_HINT, VIEW_SWITCH_HINT, current, view_id_capability, view_lister, view_opener
+from revit_harness import written_code
+from revit_harness.ports import (
+    VIEW_ID_HINT, VIEW_SWITCH_HINT, current, view_id_capability, view_lister, view_opener, writes_code,
+)
 from revit_harness.profiles import LEAN_MAX_CALLS
 from revit_harness.questions import MAX_OPTION_INTEGER, DesignerForm
 from revit_harness.views import view_error_text
@@ -156,7 +159,7 @@ def affirmation(text):
 
 
 def additional_write(call, readers):
-    if call.name in ("ask", "open_view"):
+    if call.name in ("ask", "open_view", "write_code"):
         return True
     if call.name != "run":
         return False
@@ -172,7 +175,8 @@ def _function(name, description, properties, *, required=None):
         "additionalProperties": False}}}
 
 
-def functions(shortened, *, can_look=False, can_open_view=False, can_list_views=False, can_open_by_id=False):
+def functions(shortened, *, can_look=False, can_open_view=False, can_list_views=False, can_open_by_id=False,
+              can_write_code=False):
     string, obj = {"type": "string"}, {"type": "object"}
     questions = DesignerForm.model_json_schema()
     kinds = ["levels", "family_types", "counts", "elements"]
@@ -204,6 +208,12 @@ def functions(shortened, *, can_look=False, can_open_view=False, can_list_views=
     if can_look:
         tools.append(_function("look", "Inspect the active view once.", {"view": {"type": "string", "enum": ["active"]}},
                                required=[]))
+    if can_write_code:
+        tools.append(_function(
+            "write_code", "Propose C# when no installed tool fits. The harness checks it and shows a code card.",
+            {"task": string, "code": string, "name": string, "description": string,
+             "parameters": {"type": "array", "items": obj}, "considered": {"type": "array", "items": string}},
+            required=list(written_code.REQUIRED)))
     if shortened:
         tools.append(_function("describe", "Show a full installed tool line.", {"tool": string}))
     return tools
@@ -314,7 +324,7 @@ async def _propose_view(args, session, reads):
     return ToolOutcome(result, spec_event=event)
 
 
-async def _dispatch(name, args, session, reads, lines, shortened):
+async def _dispatch(name, args, session, reads, lines, shortened, can_write_code=False):
     if args is None:
         raise ValueError("arguments must be a JSON object")
     if name == "describe" and shortened:
@@ -324,6 +334,8 @@ async def _dispatch(name, args, session, reads, lines, shortened):
         return ToolOutcome(lines[tool])
     if name == "open_view":
         return await _propose_view(args, session, reads)
+    if name == "write_code" and can_write_code:
+        return await written_code.propose(args, session, fingerprint=reads.snapshot.fingerprint)
     if name == "query":
         ident, data = await reads.query(args.get("kind"), args.get("args", {}))
         reads.values.update(_options(data.get("items", [])))
@@ -419,7 +431,8 @@ async def planner(run, target, text, attachments):
         looker = None
     can_look = run.options.images and (target.vision or looker is not None)
     capabilities = dict(can_look=can_look, can_open_view=view_opener(revit) is not None, can_list_views=can_list,
-                        can_open_by_id=can_open_by_id)
+                        can_open_by_id=can_open_by_id,
+                        can_write_code=run.profile.write_code and await writes_code(revit))
     prompt, lines, matches = index(packs, session.entry, session.request_text, addin_name_only=addin_name_only,
                                    **capabilities)
     readers = {p["name"]: p["parameters"] for p in packs if p["read_only"] and p["origin"] == "builtin"}
@@ -495,7 +508,8 @@ async def planner(run, target, text, attachments):
                             async for event in stream:
                                 yield event
                 else:
-                    outcome = await _dispatch(call.name, args, session, reads, lines, shortened)
+                    outcome = await _dispatch(call.name, args, session, reads, lines, shortened,
+                                              capabilities["can_write_code"])
             except (ValueError, ApiError, OSError) as exc:
                 outcome = ToolOutcome(exc.payload if isinstance(exc, ApiError) else {"error": "invalid_args", "message": str(exc)})
             remaining = calls[i:] if outcome.spec_event or outcome.questions_event else ()
@@ -574,7 +588,8 @@ def report(receipt, session):
     success, verified = receipt.get("success"), validation.get("passed")
     overall = False if success is False or verified is False else verified if success is True else None
     spec = session.confirmed_spec or session.spec or {}
-    name = receipt.get("tool") or spec.get("action", {}).get("tool", "?")
+    saving = spec.get("save") if spec.get("action", {}).get("kind") == "execute_code" else None
+    name = receipt.get("tool") or spec.get("action", {}).get("tool") or ("write_code" if saving else "?")
     no_check = success is True and receipt.get("validation") is None
     summary = ("已执行；未定义检查" if zh else "executed; no check was defined") if no_check else status(overall)
     lines = [f"{one_line(name, 160)}: {summary}"]
@@ -601,6 +616,16 @@ def report(receipt, session):
             for item in value if isinstance(value, list) else [value]:
                 shown = (view_error_text(str(item)) or escape_controls(str(item))) if native_view else one_line(item, 240)
                 lines.append(f"{label}: {shown}")
+    saved = receipt.get("saved_tool")
+    if saving and isinstance(saved, dict):
+        tool = one_line(saved.get("name"), 160)
+        if saved.get("saved") is not True:
+            lines.append((f"未保存为工具 {tool}: " if zh else f"Not saved as tool {tool}: ") + one_line(saved.get("error"), 240))
+        elif saved.get("review") == "pending":
+            lines.append(f"新工具: 已保存为工具 {tool}，待你确认是否保留" if zh else
+                         f"New tool: saved as tool {tool}, pending your review")
+        else:
+            lines.append(f"新工具: 已保存为工具 {tool}" if zh else f"New tool: saved as tool {tool}")
     if native_view:
         if success is True and (view := receipt.get("view_name")):
             action = spec["action"]

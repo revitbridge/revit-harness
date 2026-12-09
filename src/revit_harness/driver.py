@@ -63,6 +63,9 @@ def outcome(harness, session, turn_events, *, redactor) -> dict:
             result.update(card=event.data, state="card")
         elif event.name == "execution":
             result[event.name] = event.data
+            saved = event.data.get("saved_tool") if isinstance(event.data, dict) else None
+            if isinstance(saved, dict) and saved.get("saved") is True:
+                result["new_tools"] = [{"name": saved["name"], "description": saved["description"]}]
         elif event.name == "error":
             errors.append(event.data)
     if form := harness.pending_form(session):

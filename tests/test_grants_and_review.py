@@ -1,0 +1,360 @@
+"""Standing grants, the calling agent's review of careful cards, and the designer's review of new tools."""
+from types import SimpleNamespace as NS
+
+import pytest
+from mcp import types
+from revit_bridge.evidence.ledger import Ledger
+
+from revit_harness import mcp_server
+from revit_harness.cards import Selection, AssistantSelection
+from revit_harness.errors import ApiError
+from tests.fake_model import FAKE_KEY, tool_turn
+from tests.test_mcp_server import anyio_backend, call, connect, server
+
+pytestmark = pytest.mark.anyio
+GRID = {"name": "D2", "start_x": 2, "start_y": 0, "end_x": 5000, "end_y": 3000}
+REASON = "The designer asked for exactly this grid in this request."
+STAR = mcp_server.ALL_TOOLS
+
+
+def accepting(prompts, answer=None):
+    async def accept(ctx, params):
+        prompts.append(params)
+        return types.ElicitResult(action="accept", content=answer or {"yes": True})
+    return accept
+
+
+async def grid_card(client, model, message="Grid D2 from 2,0 to 5000,3000", **changes):
+    model.turns.clear()
+    model.script("planner", tool_turn(("run", {"tool": "create_grid", "params": {**GRID, **changes}, "task": "One grid"})))
+    card = await call(client, "request", message=message)
+    assert card["state"] == "card", card
+    return card
+
+
+def identities():
+    return [row["confirmed_by"] for row in Ledger().recent()]
+
+
+# -- what a grant may cover ------------------------------------------------------------------------
+
+def test_only_defaults_and_the_designers_own_selection_are_traceable():
+    """Mutations: vouch for a value because it occurs in the request text, for a selection the
+    assistant set, for a structured call, or for a default without its evidence."""
+    def card(*bindings, selection=None):
+        return NS(parameters=[NS(source=source, evidence=evidence) for source, evidence in bindings],
+                  selection=selection)
+
+    own = Selection(document_id="d", element_ids=[1])
+    assistant = AssistantSelection(document_id="d", element_ids=[1], set_by={"tool": "select_elements", "count": 1})
+    picked = ("tool", "tool:current_selection")
+    assert mcp_server.traceable(card(("default", "default:create_wall")))
+    assert mcp_server.traceable(card(("default", "default:x"), picked, selection=own))
+    assert mcp_server.traceable(card()) and mcp_server.traceable(card(selection=own))
+    assert not mcp_server.traceable(card(("default", "default:x")), structured=True)
+    assert not mcp_server.traceable(card(picked, selection=assistant))
+    assert not mcp_server.traceable(card(selection=assistant))
+    assert not mcp_server.traceable(card(picked))  # no selection on the card to vouch for
+    for source, evidence in (("designer", "literal:3000"), ("designer", "call:height=3000"), ("default", "literal:1"),
+                             ("preference", "preference:model_choice"), ("tool", "result:read_1#items.0.name"),
+                             ("answer", "q_height"), ("tool", "")):
+        assert not mcp_server.traceable(card(("default", "default:x"), (source, evidence))), (source, evidence)
+
+
+@pytest.mark.parametrize("message,changes", [
+    ("Grid D2 from 2,0 to 5000,3000", {}),                               # the 2 in "D2" is not a coordinate
+    ("Grid D2 from 2,0 to 5000,3000", {"end_x": 3000, "end_y": 5000}),   # every value occurs, swapped
+])
+async def test_values_found_in_the_request_text_do_not_make_a_card_grantable(message, changes, server, model):
+    """Mutations: treat Source.designer as traceable again, or let the per-tool grant skip the
+    traceable check when it is used."""
+    prompts = []
+    host = server("ask")
+    host.grants = {"create_grid"}
+    async with connect(host, accepting(prompts, {"yes": True, "always": True})) as client:
+        card = await grid_card(client, model, message, **changes)
+        sources = {p["name"]: p["source"] for p in card["card"]["spec"]["parameters"]}
+        assert sources["start_x"] == sources["end_x"] == "designer"  # the display hint still says so
+        done = await call(client, "confirm", session_id=card["session_id"])
+        assert done["execution"]["success"] and len(prompts) == 1 and "granted" not in done
+        assert set(prompts[0].requested_schema["properties"]) == {"yes", "everything"}
+    assert identities() == ["designer:mcp"] and host.grants == {"create_grid"}
+
+
+async def test_granted_runs_are_recorded_apart_from_prompted_ones(server, model):
+    """Mutations: record a granted run as designer:mcp, a granted structured call as a prompted
+    one, let the per-tool grant cover a structured call, or treat a review on an ordinary card as
+    an agent review."""
+    prompts = []
+    host = server("ask")
+    level = {"tool": "create_level", "params": {"name": "L9", "elevation": 9000.0}}
+    async with connect(host, accepting(prompts)) as client:
+        host.grants = {"create_level"}
+        asked = await call(client, "call", **level)
+        assert asked["execution"]["success"] and len(prompts) == 1 and "granted" not in asked
+        assert "always" not in prompts[0].requested_schema["properties"]
+        host.grants = {STAR}
+        called = await call(client, "call", **level, review="approve", review_reason=REASON)
+        # The fake returns one element id for every write, so a later receipt may fail validation;
+        # what matters is that the write is sent without a prompt and how it is recorded.
+        assert "execution" in called and called["granted"] is True and "agent_reviewed" not in called
+        card = await grid_card(client, model)
+        done = await call(client, "confirm", session_id=card["session_id"], card_id=card["card"]["card_id"],
+                          review="approve", review_reason=REASON)
+        assert "execution" in done and done["granted"] is True and "agent_reviewed" not in done
+        assert len(prompts) == 1 and host.granted_runs == 2 and not host.agent_reviewed
+        assert "agent_reviewed" not in await call(client, "status")
+    assert identities() == ["designer:mcp-grant", "designer:mcp-call-grant", "designer:mcp-call"]
+
+
+async def test_a_careful_tool_under_the_wide_grant_waits_for_the_agents_review(server, model, monkeypatch):
+    """Mutations: ignore the careful list where the grant is used, let the wide grant cover an
+    excluded tool, show the designer a prompt instead, or run on a review without its reason."""
+    monkeypatch.setenv("AUTO_RUN_EXCLUDE", "create_grid")
+    prompts = []
+    host = server("ask")
+    host.grants = {STAR}
+    async with connect(host, accepting(prompts)) as client:
+        card = await grid_card(client, model)
+        sid, card_id = card["session_id"], card["card"]["card_id"]
+        held = await call(client, "confirm", session_id=sid)
+        assert held["state"] == "card" and held["confirm"]["reason"] == "agent_review_required"
+        assert held["confirm"]["how"] == mcp_server.AGENT_REVIEW_HOW and "execution" not in held
+        assert held["review"]["tool"] == "create_grid" and held["review"]["why"] == "deletes"
+        assert held["review"]["params"]["name"] == '"D2"' and held["review"]["task"] == "One grid"
+        for bad in ({"review": "approve"}, {"review": "approve", "review_reason": "ok"}):
+            assert (await call(client, "confirm", session_id=sid, card_id=card_id, **bad))["confirm"]["reason"] == \
+                "agent_review_required"
+        assert (await call(client, "confirm", session_id=sid, review="approve", review_reason=REASON)
+                )["confirm"]["reason"] == "agent_review_required"  # the card id is part of a review
+        assert (await call(client, "confirm", session_id=sid, card_id="x" * 64, review="approve", review_reason=REASON)
+                )["confirm"]["reason"] == "card_changed"
+        assert not Ledger().recent() and not prompts and host.granted_runs == 0
+        done = await call(client, "confirm", session_id=sid, card_id=card_id, review="approve",
+                          review_reason="  " + REASON + "\n")
+        assert done["execution"]["success"] and done["agent_reviewed"] is True and not prompts
+        listed, = (await call(client, "status"))["agent_reviewed"]
+        assert (listed["tool"], listed["why"], listed["reason"], listed["session_id"]) == ("create_grid", "deletes", REASON, sid)
+        # A structured call of the same tool takes the same path.
+        direct = {"tool": "create_grid", "params": {**GRID, "name": "D3"}}
+        waiting = await call(client, "call", **direct)
+        assert waiting["confirm"]["reason"] == "agent_review_required" and waiting["review"]["why"] == "deletes"
+        assert (await call(client, "call", **direct, review="approve", review_reason=REASON))["agent_reviewed"] is True
+    assert identities() == ["agent:mcp-review", "agent:mcp-review"] and host.grants == {STAR} and not prompts
+
+
+async def test_without_the_wide_grant_a_careful_tool_is_asked_as_before(server, model, monkeypatch):
+    """Mutations: let review approve without the grant, let review create a grant, or offer the
+    wide grant on a deletion's prompt and take it."""
+    monkeypatch.setenv("AUTO_RUN_EXCLUDE", "create_grid")
+    prompts = []
+    host = server("ask")
+    host.grants = {"create_grid"}  # a per-tool grant never covers an excluded tool
+    async with connect(host, accepting(prompts, {"yes": True, "everything": True, "always": True})) as client:
+        card = await grid_card(client, model)
+        done = await call(client, "confirm", session_id=card["session_id"], card_id=card["card"]["card_id"],
+                          review="approve", review_reason=REASON)
+        assert done["execution"]["success"] and "agent_reviewed" not in done and "granted" not in done
+    assert len(prompts) == 1 and set(prompts[0].requested_schema["properties"]) == {"yes"}
+    assert identities() == ["designer:mcp"] and host.grants == {"create_grid"} and not host.agent_reviewed
+
+
+async def test_which_cards_are_careful(server):
+    """Mutations: drop a name from the list, compare names case-sensitively, or treat a tool that
+    is not built in as an ordinary one."""
+    host = server("ask")
+    host.h.ports.revit.store.solidify(name="my_saved_tool", code="return 1;", description="Saved.")
+    card = NS()
+    for tool in ("delete_elements", "Delete_Selected", "delete_elements_by_category"):
+        assert host.careful(card, tool) == "deletes"
+    for tool in ("set_parameter", "CHANGE_TYPE", "change_type_by_name"):
+        assert host.careful(card, tool) == "changes many elements' parameters or types"
+    for tool in ("load_family", "link_cad", "link_revit_model"):
+        assert host.careful(card, tool) == "loads or links a file"
+    assert host.careful(card, "my_saved_tool") == host.careful(card, "no_such_tool") == "tool not built in"
+    assert host.careful(card, "create_wall") is None and host.careful(card, "move_elements") is None
+
+
+async def test_the_run_limit_asks_the_designer_and_a_renewal_resets_it(server, model, monkeypatch):
+    """Mutations: keep no run limit for reviewed cards, or keep the old count when the designer
+    renews the grant."""
+    monkeypatch.setenv("AUTO_RUN_EXCLUDE", "create_wall")
+    prompts = []
+    host = server("ask")
+    host.grants, host.granted_runs = {STAR}, mcp_server.MAX_GRANTED_RUNS
+    async with connect(host, accepting(prompts, {"yes": True, "everything": True})) as client:
+        card = await grid_card(client, model)
+        done = await call(client, "confirm", session_id=card["session_id"])
+        assert done["execution"]["success"] and len(prompts) == 1 and "granted" not in done
+        assert "everything" in prompts[0].requested_schema["properties"] and host.granted_runs == 0
+        card = await grid_card(client, model, name="D3")
+        assert (await call(client, "confirm", session_id=card["session_id"]))["granted"] is True
+    assert len(prompts) == 1 and host.granted_runs == 1 and identities() == ["designer:mcp-grant", "designer:mcp"]
+
+
+async def test_a_card_whose_prompt_cannot_be_shown_is_refused_under_a_grant(server, model, monkeypatch):
+    """Mutation: check the grant before the prompt text, so an unsafe card runs unseen."""
+    host = server("ask")
+    host.grants = {STAR, "create_grid"}
+    monkeypatch.setattr(mcp_server, "approval_prompt", lambda *args, **kwargs: None)
+    async with connect(host, accepting([])) as client:
+        card = await grid_card(client, model)
+        refused = await call(client, "confirm", session_id=card["session_id"])
+        assert refused["confirm"]["reason"] == "prompt_unsafe" and "execution" not in refused
+    assert not Ledger().recent() and host.granted_runs == 0
+
+
+async def test_an_unreadable_exclusion_list_means_no_grant(server):
+    """Mutation: let an unexpected error from the exclusion list break the prompt or leave grants on."""
+    host = server("ask")
+    said = []
+    host.output = NS(diagnostic=said.append)
+
+    def broken():
+        raise RuntimeError("store offline " + FAKE_KEY)
+
+    host.service = NS(excluded_tools=broken)
+    assert not host.grantable(None, "create_wall") and not host.grantable(None, None)
+    assert len(said) == 1 and "RuntimeError" in said[0] and FAKE_KEY not in said[0]
+
+
+async def test_a_form_that_closed_meanwhile_returns_the_session_status(server):
+    """Mutation: raise no_open_form to the client when the designer's pick arrives after the form closed."""
+    host = server("ask")
+
+    async def gone(sid, answers, ask_id=None):
+        raise ApiError(422, "no_open_form", "There is no open question form in this session.")
+        yield
+
+    async def status(sid):
+        return {"session_id": sid, "state": "answered"}
+
+    host.service = NS(turn_answer=gone, thread_status=status)
+    assert await host.answer_form(None, "s1", ["1"], "ask-1") == {"session_id": "s1", "state": "answered"}
+    with pytest.raises(ApiError):
+        await host.answer_form(None, "s1", ["1"], None)
+
+
+# -- the designer reviews new tools ----------------------------------------------------------------
+
+def seed(host, *names, description="Does {name}."):
+    revit = host.h.ports.revit
+    for name in names:
+        text = description.format(name=name)
+        revit.store.solidify(name=name, code="return 1;", description=text)
+        revit.new_tools.add(name=name, description=text, task="Task of " + name, code="return 1;")
+
+
+def stored(host):
+    store = host.h.ports.revit.store
+    return {tool.name for tool in store.list_tools() if host.h.ports.revit.pack_origin(tool.name)[0] == "user"}
+
+
+async def test_the_designer_keeps_and_discards_new_tools_in_a_form(server, revit):
+    """Mutations: discard a tool the designer left alone, keep a
+    discarded tool in the store or in the record, let the agent pass keep or discard past the
+    form, or change something when the form is declined."""
+    host = server("ask")
+    seed(host, "tool_a", "tool_b", "tool_c")
+    asked, replies = [], [types.ElicitResult(action="decline"), types.ElicitResult(action="cancel"),
+                          types.ElicitResult(action="accept", content={"t1": True, "t2": False, "t9": False})]
+
+    async def answer(ctx, params):
+        asked.append(params)
+        return replies.pop(0)
+
+    before = len(revit.requests)
+    async with connect(host, answer) as client:
+        for _ in range(2):
+            unchanged = await call(client, "review_tools")
+            assert unchanged["still_pending"] == ["tool_a", "tool_b", "tool_c"] and not unchanged["kept"]
+            assert [row["name"] for row in unchanged["tools_to_review"]] == ["tool_a", "tool_b", "tool_c"]
+        assert stored(host) == {"tool_a", "tool_b", "tool_c"}
+        refused = await call(client, "review_tools", discard=["tool_a"])
+        assert refused["code"] == "designer_chooses" and stored(host) == {"tool_a", "tool_b", "tool_c"}
+        done = await call(client, "review_tools")
+        assert (done["kept"], done["discarded"], done["still_pending"]) == (["tool_a"], ["tool_b"], ["tool_c"])
+        assert stored(host) == {"tool_a", "tool_c"}
+        assert [row["name"] for row in (await call(client, "status"))["tools_to_review"]] == ["tool_c"]
+        gone = await call(client, "call", tool="tool_b", params={})
+        assert gone["state"] == "error" and "tool_b" in gone["text"]
+    form = asked[0].requested_schema
+    assert list(form["properties"]) == ["t1", "t2", "t3"] and form["required"] == []
+    assert form["properties"]["t2"] == {"type": "boolean", "default": True, "title": "tool_b: Does tool_b."}
+    assert "3 new tool(s)" in asked[0].message and len(asked) == 3
+    assert not [r for r in revit.requests[before:] if r.get("method") == "send_code_to_revit" and "return 1;" in str(r)]
+
+
+async def test_review_labels_are_cleaned_and_a_long_list_is_split(server):
+    """Mutations: send a description to the form as it is, use the tool name as the property key,
+    or put every tool in one form."""
+    host = server("ask")
+    host.redactor.add(FAKE_KEY)
+    seed(host, "tool_00", description="Key " + FAKE_KEY + " \x1b[2J\u202e " + "long " * 80)
+    seed(host, *(f"tool_{n:02}" for n in range(1, 22)))
+    asked = []
+    async with connect(host, accepting(asked, {})) as client:
+        left = await call(client, "review_tools")
+        assert len(left["still_pending"]) == 22 and not left["kept"] and not left["discarded"]
+    form, message = asked[0].requested_schema["properties"], asked[0].message
+    assert list(form) == [f"t{n}" for n in range(1, mcp_server.MAX_REVIEW_TOOLS + 1)]
+    title = form["t1"]["title"]
+    assert title.startswith("tool_00: Key [redacted] ") and len(title) <= 200
+    assert FAKE_KEY not in title and "\x1b" not in title and "\u202e" not in title
+    assert "20 new tool(s)" in message and "2 more remain" in message
+
+
+async def test_a_client_without_prompts_relays_the_designers_choice(server):
+    """Mutations: accept a name that is not awaiting review, apply half of a bad request, or
+    drop a tool that was named in neither list."""
+    host = server("ask")
+    async with connect(host) as client:
+        assert (await call(client, "review_tools"))["text"] == "There are no new tools to review."
+        seed(host, "tool_a", "tool_b", "tool_c")
+        listed = await call(client, "review_tools")
+        assert listed["tools_to_review"] == [{"name": n, "description": f"Does {n}."} for n in ("tool_a", "tool_b", "tool_c")]
+        assert "keep and discard" in listed["text"] and listed["still_pending"] == ["tool_a", "tool_b", "tool_c"]
+        unknown = await call(client, "review_tools", keep=["tool_a"], discard=["create_wall", "tool_zz"])
+        assert unknown["code"] == "unknown_tools" and "create_wall, tool_zz" in unknown["text"]
+        both = await call(client, "review_tools", keep=["tool_a"], discard=["tool_a"])
+        assert both["code"] == "invalid_arguments" and stored(host) == {"tool_a", "tool_b", "tool_c"}
+        done = await call(client, "review_tools", keep=["tool_a"], discard=["tool_b", "tool_b"])
+        assert (done["kept"], done["discarded"], done["still_pending"]) == (["tool_a"], ["tool_b"], ["tool_c"])
+    assert stored(host) == {"tool_a", "tool_c"} and host.h.ports.revit.store.load("create_wall") is not None
+    assert [row["name"] for row in host.h.ports.revit.new_tools.pending()] == ["tool_c"]
+
+
+async def test_a_2026_client_reviews_through_input_required_and_a_stale_ticket_asks_again(server):
+    """Mutations: apply an answer without a ticket this server issued, apply one given for another
+    list of tools, or take a ticket twice."""
+    from mcp.client import Client
+
+    async def never(ctx, params):
+        raise AssertionError("driven by hand")
+
+    def answer(**content):
+        return {mcp_server.REVIEW_KEY: types.ElicitResult(action="accept", content=content)}
+
+    host = server("ask")
+    seed(host, "tool_a", "tool_b")
+    async with Client(host.server, mode="2026-07-28", elicitation_callback=never) as client:
+        async def review(state=None, responses=None):
+            return await client.session.call_tool("harness_review_tools", {}, allow_input_required=True,
+                                                  request_state=state, input_responses=responses)
+
+        first = await review()
+        assert isinstance(first, types.InputRequiredResult)
+        form = first.input_requests[mcp_server.REVIEW_KEY].params.requested_schema["properties"]
+        assert [field["title"] for field in form.values()] == ["tool_a: Does tool_a.", "tool_b: Does tool_b."]
+        forged = await review("0" * 22, answer(t1=False, t2=False))
+        assert isinstance(forged, types.InputRequiredResult) and stored(host) == {"tool_a", "tool_b"}
+        seed(host, "tool_c")  # the list changed after the first form was issued
+        stale = await review(first.request_state, answer(t1=False, t2=False))
+        assert isinstance(stale, types.InputRequiredResult) and stored(host) == {"tool_a", "tool_b", "tool_c"}
+        assert len(stale.input_requests[mcp_server.REVIEW_KEY].params.requested_schema["properties"]) == 3
+        done = (await review(stale.request_state, answer(t1=False, t2=True))).structured_content
+        assert (done["kept"], done["discarded"], done["still_pending"]) == (["tool_b"], ["tool_a"], ["tool_c"])
+        again = await review(stale.request_state, answer(t1=False))
+        assert isinstance(again, types.InputRequiredResult) and stored(host) == {"tool_b", "tool_c"}
+        declined = await review(again.request_state, {mcp_server.REVIEW_KEY: types.ElicitResult(action="decline")})
+        assert declined.structured_content["still_pending"] == ["tool_c"] and stored(host) == {"tool_b", "tool_c"}

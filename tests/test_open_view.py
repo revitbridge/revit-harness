@@ -545,22 +545,26 @@ async def test_mcp_the_designer_can_grant_every_tool_but_not_deletions(server, m
 
 @pytest.mark.anyio
 async def test_a_grant_covers_only_cards_the_harness_can_vouch_for(server, monkeypatch):
-    """Mutations: treat a model-chosen value as traceable, grant an excluded tool, or grant outside ask mode."""
+    """Mutations: treat a value found in the request text or chosen by the model as traceable,
+    grant an excluded tool, grant a structured call, or grant outside ask mode."""
     from types import SimpleNamespace as NS
 
     from revit_harness import mcp_server
 
     def card(*bindings):
-        return NS(parameters=[NS(source=source, evidence=evidence) for source, evidence in bindings])
+        return NS(parameters=[NS(source=source, evidence=evidence) for source, evidence in bindings],
+                  selection=NS(set_by=None))
 
-    own = card(("designer", "literal:3000"), ("default", "default:create_wall"), ("tool", "tool:current_selection"))
+    own = card(("default", "default:create_wall"), ("tool", "tool:current_selection"))
     assert mcp_server.traceable(own)
-    for source, evidence in (("preference", "preference:model_choice"), ("preference", "preference:sketch_match"),
-                             ("tool", ""), ("tool", "choice:level")):
-        assert not mcp_server.traceable(card(("designer", "literal:1"), (source, evidence)))
+    for source, evidence in (("designer", "literal:3000"), ("preference", "preference:model_choice"),
+                             ("preference", "preference:sketch_match"), ("tool", ""), ("tool", "choice:level")):
+        assert not mcp_server.traceable(card(("default", "default:create_wall"), (source, evidence)))
     host = server("ask")
     assert host.grantable(own, "create_wall") and not host.grantable(own, "Delete_Elements")
+    assert not host.grantable(own, "create_wall", structured=True)
     assert not host.grantable(card(("preference", "preference:model_choice")), "create_wall")
+    assert not host.grantable(card(("designer", "literal:3000")), "create_wall")
     for mode in ("auto", "client", "never"):
         assert not server(mode).grantable(own, "create_wall")
     monkeypatch.setenv("AUTO_RUN_EXCLUDE", "no_such_tool")

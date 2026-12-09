@@ -12,6 +12,7 @@ uv run revit-harness check --models models.example.yml --harness harness.example
 
 ## Layout
 
+- `written_code.py` checks code the model wrote (duplicate guard, pack validation, sandbox review, compile check), builds its card and saves it after a successful run. `new_tools.py` records saved tools the designer has not reviewed.
 - `engine.py` owns session locking, pending cards, confirmation tokens and execution. `lean.py` runs the planner, meters model calls and reports execution receipts. `lean_context.py` builds the pack index and reads live project facts. `lean_spec.py` binds typed parameters and Revit choices for model cards and structured calls.
 - `models.py` resolves the planner and named model entries. `profiles.py` loads lean variants and budgets. `llm.py` implements the model transport. `trace.py` records usage and optional redacted request bodies.
 - `ports.py` binds dependencies to the consuming task. `local.py` implements the Revit port, `packs.py` adapts bridge pack data and `direct_reads.py` executes built-in read-only packs. Tests use a private TCP fake in `tests/fake_revit.py`.
@@ -41,13 +42,29 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
 - Keep MCP SDK imports inside `mcp_server.py`. Only the designer approves a
   write. Request and answer may read Revit and prepare a card. A lean model card
   requires a human prompt, or the designer's standing grant for that tool given in a prompt
-  (ask mode, this process only, never an excluded tool, only a card whose every value is the
-  designer's words, selection or the declared default; `traceable` in `mcp_server.py`), or the
-  designer's wider grant for every tool, given the same way, which also covers model-chosen
-  values. Both grants end after `MAX_GRANTED_RUNS` runs until renewed in a prompt. Structured calls honour the unattended exclusions before contacting Revit
+  (ask mode, this process only, never an excluded tool, never a structured call or written
+  code, only a card whose every value is the tool's declared default or the designer's own
+  selection, not one the assistant set; `traceable` in `mcp_server.py`), or the
+  designer's wider grant for every change, given the same way, which also covers model-chosen
+  values, structured calls and clean written code. Under the wider grant a careful card
+  (`CAREFUL` and `MCPHost.careful`: an excluded tool, a listed hard-to-undo tool, a tool that
+  is not built in, code that may delete) never runs unseen: it returns `agent_review_required`
+  and runs only when the calling agent sends `review`, a reason and the card id. Without that
+  grant `review` changes nothing. Both grants end after `MAX_GRANTED_RUNS` runs until renewed
+  in a prompt. Structured calls honour the unattended exclusions before contacting Revit
   and share the MCP server's process-wide unattended execution budget.
   Keep the card pending if a prompt fails. Client mode requires the owner's
   per-call permission prompt for structured calls. Never accept a caller-provided confirmer.
+  The one exception is the MCP approval prompt in ask mode: it may return `service.Approved`
+  with an identity listed in `Approvals.identities`, and the service records that name for that
+  one approval: `designer:mcp-grant` or `designer:mcp-call-grant` for a run under the designer's
+  grant without a prompt, `agent:mcp-review` for a careful card the calling agent reviewed. The
+  caller never supplies the name; the agent's reason is kept in `MCPHost.agent_reviewed`.
+- Written code (`write_code`, `harness_code`) reaches a card only after the duplicate guard,
+  the sandbox review and the add-in's compile check; never skip the check when the add-in
+  lacks it. A code card uses the bridge's `execute_code` action, is a model card, is never
+  `traceable` and is refused in unattended modes. Save it as a tool only after a successful
+  run, and record it for the designer's review.
 - Ask for approval in the MCP client: a request during the call for clients before
   protocol 2026-07-28, an `input_required` result for later ones. A single-choice
   form is asked the same way and never approves. Accept an answer only

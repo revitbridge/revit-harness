@@ -87,6 +87,7 @@ async def test_exact_tool_names(server):
     async with connect(server()) as client:
         assert {tool.name for tool in (await client.list_tools()).tools} == {
             "harness_call", "harness_request", "harness_answer", "harness_confirm", "harness_decline", "harness_status",
+            "harness_code", "harness_review_tools",
         }
 
 
@@ -94,8 +95,9 @@ async def test_list_and_status(server, monkeypatch):
     monkeypatch.delenv("LLM_API_KEY")
     async with connect(server()) as client:
         tools = {tool.name: tool for tool in (await client.list_tools()).tools}
-        fields = {"call": ["tool", "params", "task"], "request": ["message", "context", "session_id", "profile", "language"], "answer": ["answers", "session_id"],
-                  "confirm": ["session_id", "card_id"],
+        review = ["review", "review_reason"]
+        fields = {"call": ["tool", "params", "task", *review], "request": ["message", "context", "session_id", "profile", "language"], "answer": ["answers", "session_id"],
+                  "confirm": ["session_id", "card_id", *review],
                   "decline": ["session_id"], "status": ["session_id"]}
         assert tools["harness_confirm"].input_schema["required"] == ["session_id"]
         rule = ("Only the designer approves a write. Call harness_call or harness_confirm only for a change the "
@@ -470,7 +472,7 @@ async def test_the_server_starts_without_a_model_and_says_what_is_missing(server
     host = server()
     assert "harness_status" in host.server.instructions and "Do not read the package's source" in host.server.instructions
     async with connect(host) as client:
-        assert len((await client.list_tools()).tools) == 6
+        assert len((await client.list_tools()).tools) == 8
         status = await call(client, "status")
         assert status["revit_reachable"] is True and status["roles"] == {} and status["version"]
         assert "LLM_BASE_URL" in status["model_error"] and "never a key value" in status["model_error"]
@@ -799,10 +801,10 @@ def test_form_labels_are_cleaned_like_other_client_text():
     redactor = Redactor()
     redactor.add(FAKE_KEY)
     form = {"ask_id": "a", "questions": [{"id": "view_id", "text": "Which " + FAKE_KEY + "?", "options": [
-        {"value": 1, "label": "V" + FAKE_KEY + "x"}, {"value": 2, "label": "V[2J‮x"}]}]}
+        {"value": 1, "label": "V" + FAKE_KEY + "x"}, {"value": 2, "label": "V\x1b[2J\u202ex"}]}]}
     field = mcp_server.form_schema(form, redactor)["properties"]["view_id"]
     text = json.dumps(field, ensure_ascii=False)
-    assert FAKE_KEY not in text and "" not in text and "‮" not in text
+    assert FAKE_KEY not in text and "\x1b" not in text and "\u202e" not in text
     assert field["enum"][0] == "1. V[redacted]x" and field["title"] == "Which [redacted]?"
     for kind in ("multiple", "allow_other"):
         assert mcp_server.form_schema({"questions": [{**form["questions"][0], kind: True}]}, redactor) is None

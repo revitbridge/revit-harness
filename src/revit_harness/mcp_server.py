@@ -4,6 +4,7 @@ import hashlib
 import json
 import secrets
 import warnings
+from datetime import datetime, timezone
 from contextlib import aclosing
 from contextvars import ContextVar
 from dataclasses import replace
@@ -21,11 +22,14 @@ from revit_harness.console import Output
 from revit_harness.context import RawContext, context_error
 from revit_harness.driver import binding_label, raise_for_status, selection_preview
 from revit_harness.cards import (
-    TASK_LIMIT, OpenViewSpec, checked_lines, defaults_line, escape_controls, escaped_prefix, line_json,
+    TASK_LIMIT, CodeSpec, OpenViewSpec, checked_lines, code_deletes, defaults_line, escape_controls, escaped_prefix,
+    line_json,
 )
 from revit_harness.errors import ApiError
 from revit_harness.llm import LLMError
-from revit_harness.service import Approvals, Service
+from revit_harness.service import (
+    AGENT_REVIEW_IDENTITY, CALL_GRANT_IDENTITY, GRANT_IDENTITY, Approvals, Approved, Service,
+)
 from revit_harness.session import MAX_MESSAGE_CHARS
 from revit_harness.trace import Redactor
 
@@ -42,7 +46,14 @@ INSTRUCTIONS = (
     "When several things fit a request, the harness asks; do not choose for the designer. The designer chooses and "
     "approves in the prompts this server opens in your client. When a card comes back and the confirmation mode is "
     "ask, call harness_confirm straight away: the client's prompt is the confirmation, so do not also ask the "
-    "designer to type one. Ask in chat text only when a form comes back as a tool result."
+    "designer to type one. Ask in chat text only when a form comes back as a tool result. "
+    "When no installed tool fits, the harness may run code written for the request and save it as a new tool: "
+    "such a result carries new_tools. Do not stop the work for them. Once the designer has granted every change, "
+    "a deletion or another hard-to-undo change comes back as agent_review_required instead of a prompt: check it "
+    "against the designer's request before you approve it with a reason, and decline it when the request does "
+    "not call for it. When the designer's whole request is finished, summarise what was done, list every change "
+    "you approved this way with its "
+    "reason, name the new tools, and call harness_review_tools so the designer chooses which to keep."
 )
 MODEL_HELP = ("Set LLM_BASE_URL, LLM_MODEL and LLM_API_KEY in the environment of the program that starts this "
               "server, or add --models with the absolute path of a models file, then restart the server. List "
@@ -50,6 +61,19 @@ MODEL_HELP = ("Set LLM_BASE_URL, LLM_MODEL and LLM_API_KEY in the environment of
 APPROVAL_KEY = "approve"
 
 
+REVIEW_KEY = "review"
+MAX_REVIEW_TOOLS = 20  # new tools in one review form
+REVIEW_REASON_CHARS = (20, 500)
+AGENT_REVIEW = "agent_review_required"
+AGENT_REVIEW_HOW = (
+    "The designer granted every change, so this hard-to-undo change is not shown to them: you review it. Check "
+    "that the designer's request calls for exactly this. If it does, call again with card_id, review \"approve\" and "
+    f"review_reason ({REVIEW_REASON_CHARS[0]} to {REVIEW_REASON_CHARS[1]} characters saying why the request calls for "
+    "it). If it does not, call harness_decline and tell the designer why."
+)
+REVIEW_HELP = ("Only for a card returned as agent_review_required: \"approve\", after you checked it against "
+               "the designer's request. Ignored for every other card.")
+REASON_HELP = "With review: why the designer's request calls for this change, in 20 to 500 characters."
 FORM_KEY = "choose"
 FORM_MESSAGE = "revit-harness needs a choice before it can continue."
 MAX_OPEN_PROMPTS = 64
@@ -58,19 +82,38 @@ ALL_TOOLS = "*"  # the grant for every tool; no tool has this name
 MAX_GRANTED_RUNS = 20  # then the designer is asked again, and may renew the grant
 
 
-def traceable(spec):
-    """True when the harness can vouch for every value on the card without a person reading it:
-    switching the view changes nothing in the model; for a tool, each value must be the designer's
-    own words, the designer's selection, or the tool's declared default. A value the model chose,
-    converted or matched is not traceable, and such a card is always shown."""
+def traceable(spec, structured=False):
+    """True when the harness can vouch for every value on the card without a person reading it.
+    Switching the view changes nothing in the model. For a tool, every value must be the tool's
+    declared default or the designer's own selection in Revit, never one the assistant set. A value
+    that merely occurs in the request text does not qualify: nothing ties it to this parameter.
+    A structured call and code the model wrote are never traceable."""
+    if structured or isinstance(spec, CodeSpec):
+        return False
     if isinstance(spec, OpenViewSpec):
         return True
+    selection = getattr(spec, "selection", None)
+    own_selection = selection is not None and getattr(selection, "set_by", None) is None
+    if selection is not None and not own_selection:
+        return False
     for binding in spec.parameters:
         source = getattr(binding.source, "value", binding.source)
-        if source in ("designer", "default") or binding.evidence == "tool:current_selection":
+        if source == "default" and binding.evidence.startswith("default:"):
+            continue
+        if own_selection and binding.evidence == "tool:current_selection":
             continue
         return False
     return True
+
+
+# Tools whose cards the calling agent reviews under the grant for every change, with the reason.
+# The owner's exclusion list (deletions), tools that are not built in and code that deletes are
+# added where the card is judged (MCPHost.careful).
+CAREFUL = {
+    **dict.fromkeys(("set_parameter", "change_type", "change_type_by_name"),
+                    "changes many elements' parameters or types"),
+    **dict.fromkeys(("load_family", "link_cad", "link_revit_model"), "loads or links a file"),
+}
 
 
 def form_schema(form, redactor):
@@ -142,6 +185,36 @@ class Call(Arguments):
     tool: str = Field(description="Installed pack name.")
     params: dict = Field(description="Named, typed parameter values in the pack's declared units.")
     task: str | None = Field(None, description="Optional description of the structured call.")
+    review: Literal["approve"] | None = Field(None, description=REVIEW_HELP)
+    review_reason: str | None = Field(None, max_length=2000, description=REASON_HELP)
+
+
+class Code(Arguments):
+    """Propose C# you wrote when no installed tool can do the designer's request. The harness refuses a
+    duplicate of an installed tool, reviews and compiles the code, and prepares a code card the designer
+    approves under the server confirmation mode. It never runs unattended. A successful run is saved as
+    the named tool and listed for the designer's review."""
+
+    task: str = Field(description="One sentence: what the code does.")
+    code: str = Field(description="A C# method body with document and parameters in scope, already inside a "
+                                  "transaction, ending with return <object>;. Write {name} for a declared parameter.")
+    name: str = Field(description="snake_case name the tool is saved under.")
+    description: str = Field(description="What the tool does, its inputs and what it returns.")
+    considered: list[str] = Field(description="Installed tools you looked at, each as 'tool_name: why it does not fit'.")
+    parameters: list[dict] = Field(default_factory=list, description="Optional parameter objects {name, type, "
+                                   "description, default, unit}. The first run uses the defaults.")
+    session_id: str | None = Field(None, description=SESSION_ID + " Omit to use a new session.")
+    review: Literal["approve"] | None = Field(None, description=REVIEW_HELP)
+    review_reason: str | None = Field(None, max_length=2000, description=REASON_HELP)
+
+
+class ReviewTools(Arguments):
+    """Let the designer choose which newly written tools to keep. Call it when the designer's whole request
+    is finished. A client that can show a form asks the designer there; otherwise the list comes back and a
+    second call passes what the designer said in chat. It never touches Revit."""
+
+    keep: list[str] | None = Field(None, description="Only when the client cannot show a form: names the designer keeps.")
+    discard: list[str] | None = Field(None, description="Only when the client cannot show a form: names the designer discards.")
 
 
 class Existing(Arguments):
@@ -159,6 +232,8 @@ class Confirm(Existing):
     """Confirm the pending, ready card under the owner's confirmation mode. Returns the execution receipt and report."""
 
     card_id: str | None = Field(None, description="The displayed card ID. A mismatch refuses approval.")
+    review: Literal["approve"] | None = Field(None, description=REVIEW_HELP + " Needs card_id.")
+    review_reason: str | None = Field(None, max_length=2000, description=REASON_HELP)
 
 
 class Decline(Existing):
@@ -173,7 +248,11 @@ class Status(Arguments):
 
 
 INPUTS = {"harness_call": Call, "harness_request": Request, "harness_answer": Answer, "harness_confirm": Confirm,
-          "harness_decline": Decline, "harness_status": Status}
+          "harness_decline": Decline, "harness_status": Status, "harness_code": Code,
+          "harness_review_tools": ReviewTools}
+TOOL_ROWS = {"type": "array", "items": {"type": "object", "required": ["name", "description"],
+                                        "properties": {"name": {"type": "string"}, "description": {"type": "string"}}}}
+NAMES = {"type": "array", "items": {"type": "string"}}
 
 TURN_RESULT = {
     "type": "object",
@@ -186,6 +265,13 @@ TURN_RESULT = {
         "form": {"type": "object", "description": "Open questions, option labels and IDs."},
         "execution": {"type": "object", "description": "Revit execution receipt."},
         "confirm": {"type": "object", "description": "On refusal, the decision and its reason code."},
+        "new_tools": {**TOOL_ROWS, "description": "Tools written and saved in this turn, pending the designer's review."},
+        "review": {"type": "object", "description": "With agent_review_required: the tool, its parameters, "
+                                                     "counts where known and why the card needs your review."},
+        "agent_reviewed": {"type": "boolean", "description": "This change ran on the calling agent's review."},
+        "granted": {"type": "boolean", "description": "This change ran under the designer's standing grant."},
+        "tools_to_review": {**TOOL_ROWS, "description": "New tools awaiting the designer's keep-or-discard choice."},
+        "kept": NAMES, "discarded": NAMES, "still_pending": NAMES,
         "errors": {"type": "array", "items": {"type": "object"}},
         "usage": {"type": "array", "items": {"type": "object"},
                   "description": "Calls, tokens and milliseconds grouped by role and model. Session totals on status."},
@@ -205,6 +291,9 @@ STATUS_RESULT = {
     "properties": {
         "auto": {"type": "object", "required": ["budget", "used"],
                  "properties": {"budget": {"type": "integer"}, "used": {"type": "integer"}}},
+        "tools_to_review": TOOL_ROWS,
+        "agent_reviewed": {"type": "array", "items": {"type": "object"},
+                           "description": "Changes this server ran on the calling agent's review."},
     },
 }
 
@@ -309,6 +398,11 @@ def _prompt_field(value, redactor, *, label=False):
 
 
 def approval_prompt(spec, pack, redactor, *, structured=False):
+    if isinstance(spec, CodeSpec):
+        # Redact before the card cuts the code, so a cut never leaves part of a key.
+        hint = escape_controls(spec.card_hint) if spec.card_hint else None
+        fields = spec.card_fields(clean=lambda text: _prompt_redact(text, redactor))
+        return checked_lines([line for line in fields if line != hint])
     if isinstance(spec, OpenViewSpec):
         # The hint is for the calling agent, not for the designer reading the prompt.
         hint = escape_controls(spec.card_hint) if spec.card_hint else None
@@ -377,6 +471,7 @@ class MCPHost:
         built = cli.BuildOptions.from_cli(options)
         self.grants = set()  # tools the designer told this server, in a prompt, to stop asking about
         self.granted_runs = 0
+        self.agent_reviewed = []  # careful changes run on the calling agent's review, this process only
         self.excluded = None
         self.issued = {}  # ticket -> (hash of the prompt text, session id): approval prompts awaiting an answer
         self.model_error = None
@@ -414,7 +509,7 @@ class MCPHost:
             tools.append(types.Tool(name=name, description=description, input_schema=schema,
                                     output_schema=output,
                                     annotations=types.ToolAnnotations(read_only_hint=model is Status,
-                                                                      destructive_hint=model in (Confirm, Call))))
+                                                                      destructive_hint=model in (Confirm, Call, Code, ReviewTools))))
         return types.ListToolsResult(tools=tools)
 
     async def call_tool(self, ctx, params):
@@ -443,6 +538,11 @@ class MCPHost:
                 self.origin.reset(origin)
             if isinstance(args, Status) and self.budget is not None:
                 result["auto"] = {"budget": self.budget.limit, "used": self.budget.used}
+            if isinstance(args, Status) and result.get("state") != "error":
+                if pending := await self.pending_tools():
+                    result["tools_to_review"] = [{"name": row["name"], "description": row["description"]} for row in pending]
+                if self.agent_reviewed:
+                    result["agent_reviewed"] = list(self.agent_reviewed)
         except Exception as exc:
             result = error_result(session_id, exc, self.output)
         result = self.redactor.clean(result)
@@ -471,6 +571,8 @@ class MCPHost:
                 status["model_error"] = "The planner's API key is not set in this server's environment. " + MODEL_HELP
             return status
 
+        if isinstance(args, ReviewTools):
+            return await self.review_tools(ctx, args)
         sid = getattr(args, "session_id", None)
         before = self.service.turn_count(sid) if sid else 0
         try:
@@ -480,6 +582,13 @@ class MCPHost:
                 result = await self.service.dismiss(sid)
             elif isinstance(args, Call):
                 result = await self.consume(ctx, self.service.call(args.tool, args.params, args.task))
+            elif isinstance(args, Code):
+                request = args.model_dump(exclude={"session_id", "review", "review_reason"})
+                token = self.confirming.set(sid)  # an approval ticket is bound to the session given, if any
+                try:
+                    result = await self.consume(ctx, self.service.code(request, sid))
+                finally:
+                    self.confirming.reset(token)
             elif (ticket := self.continued(args)) is not None:
                 # The client calls the same tool again with the designer's answer to a prompt
                 # this server issued during it: go on from there, do not start the turn again.
@@ -504,6 +613,12 @@ class MCPHost:
                     result = await self.follow(ctx, result)
             sid = result["session_id"]
             result = self.present(result)
+            if self.asking.get().get("granted") and "execution" in result:
+                result["granted"] = True
+            if (entry := self.asking.get().get("reviewed")) and "execution" in result:
+                result["agent_reviewed"] = True
+                self.agent_reviewed.append({**entry, "session_id": sid,
+                                            "success": result["execution"].get("success") is True})
         except Exception as exc:
             sid = getattr(exc, "thread_id", sid)
             result = error_result(sid, exc, self.output)
@@ -525,7 +640,11 @@ class MCPHost:
             decision = {"allowed": reason is None}
             if reason:
                 decision["reason"] = reason
-            if reason != "prompt_unsafe":
+            if reason == AGENT_REVIEW:
+                decision["how"] = AGENT_REVIEW_HOW
+                if deciding and (facts := self.asking.get().get("review")):
+                    result["review"] = facts
+            elif reason != "prompt_unsafe":
                 decision["how"] = HOW[self.mode]
             if reason == "client_cannot_ask" and self.prompt_error:
                 decision["detail"] = self.prompt_error
@@ -546,16 +665,36 @@ class MCPHost:
         # A standing grant: the designer may tell this server, in the client's prompt, to stop asking
         # for one tool. It covers only cards the harness can vouch for (see traceable); any other
         # card of that tool is still asked. It lives in this process and is never written down.
-        tool = "open_view" if isinstance(spec, OpenViewSpec) else str(spec.execution_projection()["tool"])
-        grantable = self.grantable(spec, tool)
-        # The wider grant covers every tool outside the exclusion list, model-chosen values included.
-        # The harness still checks types, units and Revit choices; it cannot check intent.
-        grantable_all = self.grantable(None, tool)
-        granted = (grantable and tool.casefold() in self.grants) or (grantable_all and ALL_TOOLS in self.grants)
-        if granted and self.granted_runs < MAX_GRANTED_RUNS:
+        code = isinstance(spec, CodeSpec)
+        tool = ("open_view" if isinstance(spec, OpenViewSpec) else spec.save.name if code
+                else str(spec.execution_projection()["tool"]))
+        careful = self.careful(spec, tool)
+        # The per-tool grant covers neither code nor a structured call. The wider grant covers every
+        # tool, model-chosen values and newly written code included: a code card exists only after
+        # the sandbox review and the compile check passed. The harness still checks types, units and
+        # Revit choices; it cannot check intent. A careful card is never offered or covered by it.
+        grantable = self.grantable(spec, tool, structured)
+        grantable_all = careful is None and self.grantable(None, tool)
+        in_force = self.granted_runs < MAX_GRANTED_RUNS
+        box = self.asking.get()
+        if careful and in_force and ALL_TOOLS in self.grants and self.grantable(None, None):
+            # Under the grant for every change a careful card is not shown to the designer: the
+            # calling agent reviews it, and the run is recorded under the agent's own identity.
+            reason = self.agent_review()
+            if reason is None:
+                box["review"] = self.review_facts(spec, tool, careful)
+                return AGENT_REVIEW
             self.granted_runs += 1
+            box["reviewed"] = {**self.review_facts(spec, tool, careful), "reason": reason,
+                               "time": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+            self.output.diagnostic(f"Executed on the calling agent's review: {escape_controls(tool)}.")
+            return Approved(AGENT_REVIEW_IDENTITY)
+        granted = (grantable and tool.casefold() in self.grants) or (grantable_all and ALL_TOOLS in self.grants)
+        if granted and in_force:
+            self.granted_runs += 1
+            box["granted"] = True
             self.output.diagnostic(f"Executed under the designer's session grant: {escape_controls(tool)}.")
-            return None
+            return Approved(CALL_GRANT_IDENTITY if structured else GRANT_IDENTITY)
         if grantable:
             schema["properties"]["always"] = {
                 "type": "boolean", "default": False,
@@ -563,8 +702,9 @@ class MCPHost:
         if grantable_all:
             schema["properties"]["everything"] = {
                 "type": "boolean", "default": False,
-                "title": "Do not ask again for any change until this server restarts (values the model "
-                         f"chooses run unseen; deletions are still asked; asked again after {MAX_GRANTED_RUNS} runs)"}
+                "title": "Do not ask again for any change until this server restarts (values the model chooses "
+                         "run unseen; deletions and other hard-to-undo changes are reviewed by the calling "
+                         f"agent, not by you; asked again after {MAX_GRANTED_RUNS} runs)"}
 
         def decided(content):
             if content.get("yes") is not True:
@@ -628,7 +768,7 @@ class MCPHost:
         try:
             return await self.consume(ctx, self.service.turn_answer(sid, answers, ask_id))
         except ApiError as exc:
-            if exc.payload.get("error") != "form_changed":
+            if exc.payload.get("error") not in ("form_changed", "no_open_form" if ask_id is not None else None):
                 raise
             return await self.service.thread_status(sid)
 
@@ -691,21 +831,168 @@ class MCPHost:
         content = getattr(reply, "content", None)
         return content if getattr(reply, "action", None) == "accept" and isinstance(content, dict) else {}
 
-    def grantable(self, spec, tool):
-        """Whether a standing grant may cover this card: ask mode, a tool outside the owner's
-        exclusion list, and a card the harness can vouch for."""
-        if self.mode != "ask" or (spec is not None and not traceable(spec)):
-            return False
+    def exclusions(self):
+        """The owner's exclusion list, the same one unattended calls honour; None when unreadable."""
         if self.excluded is None:
-            try:  # the owner's exclusion list, the same one unattended calls honour
+            try:
                 self.excluded = self.service.excluded_tools()
-            except ConfigError:
+            except Exception as exc:
                 self.excluded = False  # an unreadable list: no standing grants at all
-        return self.excluded is not False and tool.casefold() not in self.excluded
+                self.output.diagnostic("The exclusion list could not be read, so no grant applies: "
+                                       + self.redactor.clean(escape_controls(f"{type(exc).__name__}: {exc}"))[:300])
+        return None if self.excluded is False else self.excluded
+
+    def grantable(self, spec, tool, structured=False):
+        """Whether a standing grant may cover this card: ask mode, a readable exclusion list with
+        the tool outside it and, for the per-tool grant (``spec`` given), a card the harness can
+        vouch for. ``tool`` None asks only whether grants apply at all."""
+        if self.mode != "ask" or (spec is not None and not traceable(spec, structured)):
+            return False
+        excluded = self.exclusions()
+        return excluded is not None and (tool is None or tool.casefold() not in excluded)
+
+    def careful(self, spec, tool):
+        """Why the calling agent must review this card under the grant for every change, or None."""
+        if isinstance(spec, CodeSpec):
+            return "code that deletes" if spec.deletes() else None
+        if isinstance(spec, OpenViewSpec):
+            return None
+        name = tool.casefold()
+        if name in (self.exclusions() or ()):
+            return "deletes"
+        if name in CAREFUL:
+            return CAREFUL[name]
+        try:
+            builtin = self.h.ports.revit.pack_origin(tool)[0] == "builtin"
+        except Exception:
+            builtin = False
+        return None if builtin else "tool not built in"
+
+    def agent_review(self):
+        """The calling agent's reason for a deletion, cleaned; None unless this call carries a
+        complete review: "approve", a reason of the required length and, on confirm, the card id."""
+        origin = self.origin.get()
+        if getattr(origin, "review", None) != "approve":
+            return None
+        if isinstance(origin, Confirm) and origin.card_id is None:
+            return None
+        reason = escape_controls(_prompt_redact(" ".join((origin.review_reason or "").split()), self.redactor))
+        low, high = REVIEW_REASON_CHARS
+        return reason if low <= len(reason) <= high else None
+
+    def review_facts(self, spec, tool, why):
+        """What the harness knows about a careful card, for the agent that reviews it."""
+        clean = lambda text: escape_controls(_prompt_redact(str(text), self.redactor), max_length=200)
+        facts = {"tool": clean(tool), "task": clean(spec.task), "why": why}
+        if isinstance(spec, CodeSpec):
+            lines = [(number, line.strip()) for number, line in enumerate(spec.action.code.splitlines(), 1)
+                     if code_deletes(line)]
+            facts.update(tool="write_code", name=clean(tool), lines_total=len(lines),
+                         lines=[f"{number}: {clean(line)}" for number, line in lines[:10]])
+            return facts
+        params = spec.execution_projection()["params"]
+        facts["params"] = {clean(name): _prompt_field(value, self.redactor) for name, value in list(params.items())[:30]}
+        ids = getattr(getattr(spec, "selection", None), "element_ids", None)
+        if ids is None and "element_ids" in params:
+            given = params["element_ids"]
+            ids = given if isinstance(given, list) else [part for part in str(given).split(",") if part.strip()]
+        if ids is not None:
+            facts["elements"] = len(ids)
+        return facts
+
+    async def pending_tools(self):
+        registry = getattr(self.h.ports.revit, "new_tools", None)
+        return await asyncio.to_thread(registry.pending) if registry is not None else []
+
+    def review_answered(self, names):
+        """The designer's answer to the review form for exactly these names, else None."""
+        params = self.retry.get()
+        state = getattr(params, "request_state", None)
+        issued = self.issued.pop(state, None) if isinstance(state, str) else None
+        responses = getattr(params, "input_responses", None) or {}
+        if not issued or issued["kind"] != "review" or REVIEW_KEY not in responses or issued["names"] != names:
+            return None  # not issued here, already used, or the list changed: ask again
+        return responses[REVIEW_KEY]
+
+    async def review_tools(self, ctx, args):
+        """The designer keeps or discards newly written tools. Revit is never contacted."""
+        pending = await self.pending_tools()
+        names = [row["name"] for row in pending]
+        listed = [{"name": row["name"], "description": row["description"]} for row in pending]
+
+        def result(text, kept=(), discarded=(), **extra):
+            left = [name for name in names if name not in kept and name not in discarded]
+            return {"session_id": None, "state": "answered", "text": text, "kept": list(kept),
+                    "discarded": list(discarded), "still_pending": left, **extra, "usage": []}
+
+        keep, discard = (list(dict.fromkeys(given or [])) for given in (args.keep, args.discard))
+        asks = can_ask(ctx)
+        if keep or discard:
+            if asks and pending:
+                raise ApiError(422, "designer_chooses", "This client shows the designer a form. "
+                               "Call harness_review_tools without keep or discard.")
+            unknown = [name for name in (*keep, *discard) if name not in names]
+            if unknown:
+                shown = ", ".join(escape_controls(name, max_length=100) for name in unknown[:20])
+                raise ApiError(422, "unknown_tools", "Not awaiting review: " + shown)
+            if both := [name for name in keep if name in discard]:
+                raise ApiError(422, "invalid_arguments", "Both kept and discarded: " + ", ".join(both[:20]))
+            return await self.apply_review(keep, discard, result)
+        if not pending:
+            return result("There are no new tools to review.")
+        waiting = (f"{len(names)} new tool(s) await the designer's review. Ask the designer which to keep, then call "
+                   "harness_review_tools with keep and discard.")
+        if not asks:
+            return result(waiting, tools_to_review=listed)
+        shown = pending[:MAX_REVIEW_TOOLS]
+        keys = {f"t{number}": row["name"] for number, row in enumerate(shown, 1)}
+        properties = {
+            key: {"type": "boolean", "default": True,
+                  "title": escape_controls(_prompt_redact(f"{row['name']}: {row['description']}", self.redactor),
+                                           max_length=200)}
+            for key, row in zip(keys, shown)}
+        schema = {"type": "object", "properties": properties, "required": []}
+        message = (f"revit-harness saved {len(shown)} new tool(s) while it worked. Keep the ticked ones; "
+                   "untick a tool to discard it.")
+        if rest := len(pending) - len(shown):
+            message += f" {rest} more remain for the next review."
+        message = self.redactor.clean(message)
+        reply = self.review_answered(list(keys.values()))
+        if reply is None:
+            try:
+                reply = await ctx.session.elicit_form(message, schema, related_request_id=ctx.request_id)
+            except NoBackChannelError:
+                request = types.ElicitRequest(params=types.ElicitRequestFormParams(message=message, requested_schema=schema))
+                self.issue({"kind": "review", "names": list(keys.values()), "origin": type(args).__name__},
+                           request, REVIEW_KEY)
+                return result(waiting, tools_to_review=listed)  # replaced by the input-required result
+            except Exception as exc:
+                self.output.diagnostic("The client refused the review form: "
+                                       + self.redactor.clean(f"{type(exc).__name__}: {exc}")[:300])
+                return result(waiting, tools_to_review=listed)
+        content = getattr(reply, "content", None)
+        if getattr(reply, "action", None) != "accept" or not isinstance(content, dict):
+            return result("The designer did not choose. Nothing changed.", tools_to_review=listed)
+        return await self.apply_review([name for key, name in keys.items() if content.get(key) is True],
+                                       [name for key, name in keys.items() if content.get(key) is False], result)
+
+    async def apply_review(self, keep, discard, result):
+        revit = self.h.ports.revit
+
+        def work():
+            for name in discard:
+                origin, path = revit.pack_origin(name)
+                if origin == "user" and path is not None:  # never hide a built-in tool
+                    revit.store.delete(name)
+            revit.new_tools.remove([*keep, *discard])
+
+        await asyncio.to_thread(work)
+        parts = [label + ": " + ", ".join(names) for label, names in (("Kept", keep), ("Discarded", discard)) if names]
+        return result(". ".join(parts) + "." if parts else "Nothing changed.", kept=keep, discarded=discard)
 
     async def consume(self, ctx, stream):
         progress = 0
-        known = {"query", "run", "describe", "ask", "open_view"}
+        known = {"query", "run", "describe", "ask", "open_view", "write_code"}
         async with aclosing(stream):
             async for frame in stream:
                 event, data = frame["event"], frame["data"]

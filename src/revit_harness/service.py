@@ -24,6 +24,9 @@ from revit_harness.profiles import HarnessProfile
 
 
 CANCEL_RETRY_SECONDS = 0.05
+GRANT_IDENTITY = "designer:mcp-grant"            # a model card run under the designer's standing grant, unprompted
+CALL_GRANT_IDENTITY = "designer:mcp-call-grant"  # a structured call run under the grant for every change
+AGENT_REVIEW_IDENTITY = "agent:mcp-review"       # a careful change the calling agent reviewed under that grant
 logger = logging.getLogger(__name__)
 
 
@@ -34,8 +37,15 @@ def execution_ok(receipt):
 
 
 @dataclass(frozen=True)
+class Approved:
+    """A prompt's acceptance that names, for the ledger, how this one approval was given.
+    The name must be one the owner's ``Approvals.identities`` lists."""
+    confirmed_by: str
+
+
+@dataclass(frozen=True)
 class Approvals:
-    """Owner configuration. A prompt returns None on acceptance or a refusal code."""
+    """Owner configuration. A prompt returns None or ``Approved`` on acceptance, or a refusal code."""
     mode: Literal["none", "person", "unattended"] = "none"
     confirmed_by: str | None = "designer"
     call_confirmed_by: str | None = None
@@ -43,6 +53,7 @@ class Approvals:
     prompt: Callable[..., Awaitable[str | None]] | None = None
     prompt_available: Callable[[], bool] | None = None
     budget: int | Literal["policy"] | None = "policy"
+    identities: frozenset[str] = frozenset()  # ledger names a prompt may return in ``Approved``
 
     def __post_init__(self):
         if self.mode not in ("none", "person", "unattended"):
@@ -66,7 +77,8 @@ class Approvals:
         if mode == "auto" and budget is None:
             budget = "policy"
         return cls(policy, "designer:mcp" if mode == "ask" else None, "designer:mcp-call" + suffix,
-                   mode == "ask", prompt if mode == "ask" else None, available if mode == "ask" else None, budget)
+                   mode == "ask", prompt if mode == "ask" else None, available if mode == "ask" else None, budget,
+                   frozenset({GRANT_IDENTITY, CALL_GRANT_IDENTITY, AGENT_REVIEW_IDENTITY}) if mode == "ask" else frozenset())
 
     @classmethod
     def bench(cls, unattended):
@@ -462,7 +474,14 @@ class Service:
             pack = None if isinstance(spec, OpenViewSpec) else h.ports.revit.pack_for(spec)
             reason = await self.approvals.prompt(spec, pack, p.structured)
         who = self.approvals.confirmed_by
-        if p.structured:
+        named = reason.confirmed_by if isinstance(reason, Approved) else None
+        if named is not None:
+            reason = None
+            if named not in self.approvals.identities:
+                raise ApiError(500, "approval_misconfigured", "The prompt named an identity the owner did not list.")
+        if named is not None:
+            who = named
+        elif p.structured:
             who = self.approvals.call_confirmed_by or who or "designer"
         elif not reason and (not who or not who.strip()):
             raise ApiError(500, "approval_misconfigured", "Model card approval requires a person label.")
@@ -501,6 +520,22 @@ class Service:
             result["text"] = json.dumps(result["execution"], ensure_ascii=False)
         if "execution" in result and not execution_ok(result["execution"]):
             result.update(state="error", code="execution_failed")
+        return result
+
+    async def code(self, request, thread_id=None):
+        """Check written code, prepare its card and ask for approval. It never runs unattended."""
+        sid = thread_id or (await self.thread_start())["thread_id"]
+        async with aclosing(self._stream(sid, self._code, request)) as stream:
+            async for frame in stream:
+                yield frame
+
+    async def _code(self, thread, session, emit, request):
+        stream = thread.harness.prepare_code(session, request, profile=thread.profile)
+        result = await self._drive(thread, session, emit, stream)
+        if "card" in result and result["state"] == "card":
+            prepared = result["card"]
+            result = await self._approve(thread, session, emit)
+            result.setdefault("card", prepared)
         return result
 
     def read_only_pack(self, tool):

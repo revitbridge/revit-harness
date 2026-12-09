@@ -11,6 +11,9 @@ TURN_ERROR_CODES = frozenset({
     "selection_changed", "selection_target", "sessions_full", "snapshot_failed", "turn_error",
     "turn_in_progress", "turn_interrupted", "unknown_element", "unknown_profile", "unknown_session",
     "unknown_tool",
+    # Written code: refusals of the duplicate guard and the checks before a code card.
+    "blocked_code", "compile_failed", "invalid_tool", "name_taken", "not_compiled", "similar_tools",
+    "unsupported_addin", "write_code_off",
 })
 
 

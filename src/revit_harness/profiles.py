@@ -23,6 +23,7 @@ class HarnessProfile:
     base: str
     model: str | None = None
     budget: Budget = Budget()
+    write_code: bool = True  # the planner may write code when no tool fits; harness_code is accepted
 
 
 BUILTINS = {LEAN: HarnessProfile(LEAN, LEAN, budget=Budget(model_calls=LEAN_MAX_CALLS))}
@@ -48,7 +49,7 @@ def _mapping(value, prefix: str, fields: tuple[str, ...], problems: list[str]) -
 
 
 def _profile(name: str, prefix: str, raw, problems: list[str]) -> HarnessProfile:
-    data = _mapping(raw, prefix, ("base", "model", "budget"), problems)
+    data = _mapping(raw, prefix, ("base", "model", "budget", "write_code"), problems)
     base = data.get("base")
     if "base" not in data:
         problems.append(f"{prefix}.base: missing")
@@ -58,11 +59,14 @@ def _profile(name: str, prefix: str, raw, problems: list[str]) -> HarnessProfile
     if "model" in data and not (isinstance(model, str) and ENTRY_NAME.fullmatch(model)):
         problems.append(f"{prefix}.model: must name a model entry")
 
+    if "write_code" in data and type(data["write_code"]) is not bool:
+        problems.append(f"{prefix}.write_code: must be true or false")
     budget = _mapping(data.get("budget", {}), f"{prefix}.budget", ("model_calls", "seconds"), problems)
     for key, low, high in (("model_calls", 1, LEAN_MAX_CALLS), ("seconds", 10, 1800)):
         if key in budget and (type(budget[key]) is not int or not low <= budget[key] <= high):
             problems.append(f"{prefix}.budget.{key}: must be a whole number from {low} to {high}")
-    return HarnessProfile(name, base, model, Budget(budget.get("model_calls"), budget.get("seconds")))
+    return HarnessProfile(name, base, model, Budget(budget.get("model_calls"), budget.get("seconds")),
+                          data.get("write_code") is not False)
 
 
 def parse_harness(data, path: Path) -> Harness:

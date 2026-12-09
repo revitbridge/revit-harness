@@ -108,6 +108,15 @@ class RevitPort(Protocol):
     async def open_view(self, name: str | None = None, *, view_id: int | None = None) -> dict:
         """Activate by exactly one of name or view_id. Return view_id, view_name and view_type or a bridge error."""
         ...
+    async def code_supported(self) -> bool:
+        """Optional capability read: the add-in compiles code without running it."""
+        ...
+    async def check_code(self, code: str, parameters: list | None = None) -> dict:
+        """Compile C# without running it. Return the bridge's ``check_code`` reply."""
+        ...
+    async def run_code(self, *, client: RevitClient, code: str, parameters: list, token: str) -> ExecutionResult:
+        """Run approved C# through the bridge's sandbox review, gate and ledger."""
+        ...
     async def snapshot_now(self, client: RevitClient, categories: list[str] | None = None) -> ProjectSnapshot: ...
     def list_packs(self, *, catalog: bool = False) -> list[dict]: ...
     def pack_for(self, spec: TaskSpec) -> SolidifiedTool | None: ...
@@ -141,6 +150,28 @@ def view_lister(revit: RevitPort):
 
 def view_id_capability(revit: RevitPort):
     return _optional_method(revit, RevitPort.view_id_supported)
+
+
+def code_checker(revit: RevitPort):
+    return _optional_method(revit, RevitPort.check_code)
+
+
+def code_runner(revit: RevitPort):
+    return _optional_method(revit, RevitPort.run_code)
+
+
+async def writes_code(revit: RevitPort) -> bool:
+    """Whether this port can compile-check and run written code now. A port without the
+    capability read is trusted to have both methods working."""
+    if code_checker(revit) is None or code_runner(revit) is None:
+        return False
+    capability = _optional_method(revit, RevitPort.code_supported)
+    if capability is None:
+        return True
+    try:
+        return await capability() is True
+    except Exception:
+        return False
 
 
 class CallLog(Protocol):

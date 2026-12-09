@@ -235,3 +235,28 @@ def spec_for(tool, **params):
             for k, v in params.items()
         ],
     }
+
+
+COMPILE_ERROR = {"id": "CS0103", "severity": "error", "line": 1, "column": 8,
+                 "message": "The name 'undefined_name' does not exist in the current context",
+                 "symbol": "undefined_name", "in_wrapper": False}
+
+
+def with_check_code(handler):
+    """Wrap a handler as an add-in that also compiles code without running it
+    (``check_code_in_revit``): code that mentions ``undefined_name`` does not compile."""
+    def checking(request: dict) -> dict:
+        method, rid = request.get("method"), request.get("id")
+        if method == "get_bridge_capabilities":
+            reply = handler(request)
+            info = reply.get("result")
+            if isinstance(info, dict):
+                info["methods"] = [*info.get("methods", []), "check_code_in_revit"]
+                info["features"] = {**info.get("features", {}), "check_code": True}
+            return reply
+        if method == "check_code_in_revit":
+            failed = "undefined_name" in request["params"]["code"]
+            return FakeRevit.ok(rid, {"compiled": not failed, "diagnostics": [COMPILE_ERROR] if failed else [],
+                                      "fingerprint": "fake"})
+        return handler(request)
+    return checking

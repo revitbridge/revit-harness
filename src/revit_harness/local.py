@@ -1,16 +1,18 @@
 """Revit ports for the local TCP add-in and the package's on-disk stores."""
 from __future__ import annotations
 
-from revit_bridge import view_commands
+from revit_bridge import checking, view_commands
 from revit_bridge.capabilities import ToolStore
 from revit_bridge.evidence.ledger import Ledger
-from revit_bridge.execution import run_pack
+from revit_bridge.execution import run_code, run_pack
 from revit_bridge.revit import RevitClient, RevitClientPool, RevitSettings
+from revit_bridge.revit.capabilities import discover
 from revit_bridge.spec.gate import Gate
 from revit_bridge.spec.models import TaskSpec
 
 from revit_harness import packs, views
 from revit_harness.errors import ApiError, revit_unreachable
+from revit_harness.new_tools import NewTools
 
 
 class LocalRevit:
@@ -19,11 +21,12 @@ class LocalRevit:
     channel = "host_ui"
 
     def __init__(self, *, client: RevitClient | None = None, store: ToolStore | None = None,
-                 gate: Gate | None = None, ledger: Ledger | None = None):
+                 gate: Gate | None = None, ledger: Ledger | None = None, new_tools: NewTools | None = None):
         self._client = client
         self.store = store if store is not None else ToolStore()
         self.gate = gate if gate is not None else Gate()
         self.ledger = ledger if ledger is not None else Ledger()
+        self.new_tools = new_tools if new_tools is not None else NewTools()
 
     async def client(self) -> RevitClient:
         try:
@@ -52,6 +55,20 @@ class LocalRevit:
         except ApiError:
             return False
         return await views.view_id_supported(client)
+
+    async def code_supported(self) -> bool:
+        try:
+            client = await self.client()
+        except ApiError:
+            return False
+        return (await discover(client)).can_check_code
+
+    async def check_code(self, code: str, parameters: list | None = None) -> dict:
+        return await checking.check_code(await self.client(), code, parameters)
+
+    async def run_code(self, *, client: RevitClient, code: str, parameters: list, token: str):
+        return await run_code(gate=self.gate, ledger=self.ledger, client=client, code=code, parameters=parameters,
+                              token=token, host=self.host, scope=self.scope)
 
     async def disconnect(self):
         if self._client is not None:

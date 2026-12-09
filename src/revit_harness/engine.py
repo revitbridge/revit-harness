@@ -14,15 +14,15 @@ from revit_bridge.revit.capabilities import MethodUnavailable
 from revit_bridge.spec.gate import GateError, confirmation_invalid
 from revit_bridge.spec.rules import validate_spec
 
-from revit_harness import lean, lean_spec, ports, profiles
-from revit_harness.cards import OpenViewSpec
+from revit_harness import lean, lean_spec, ports, profiles, written_code
+from revit_harness.cards import CodeSpec, OpenViewSpec
 from revit_harness.context import parse_context
 from revit_harness.direct_reads import BuiltinStore, retire_token
 from revit_harness.errors import ApiError, turn_in_progress
 from revit_harness.events import Event
 from revit_harness.lean_context import current_selection, remember_selection
 from revit_harness.llm import LLMError
-from revit_harness.ports import VIEW_ID_HINT, VIEW_SWITCH_HINT, Ports, TurnOptions, current, view_opener
+from revit_harness.ports import VIEW_ID_HINT, VIEW_SWITCH_HINT, Ports, TurnOptions, code_runner, current, view_opener
 from revit_harness.profiles import HarnessProfile
 from revit_harness.questions import DesignerAnswers
 from revit_harness.session import MAX_MESSAGE_CHARS, Session, SessionStore
@@ -39,6 +39,14 @@ def _validate_card(session, given):
     except ValidationError as exc:
         raise ApiError(422, "invalid_spec", errors=[{"code": "invalid_spec", "param": None, "message": str(exc)}]) from None
     if isinstance(spec, OpenViewSpec):
+        return spec, None
+    if isinstance(spec, CodeSpec):
+        if errors := validate_spec(spec, None):  # the sandbox review, again, on the stored code
+            raise ApiError(422, "invalid_spec", errors=[e.model_dump() for e in errors])
+        if revit.store.path_of(spec.save.name) is not None:
+            session.ready_card = session.spec = None
+            session.model_card = False
+            raise ApiError(409, "card_changed", f"A tool named {spec.save.name} exists now. Request a new card.")
         return spec, None
     pack = revit.pack_for(spec)
     if pack is None or pack.name != spec.action.tool:
@@ -157,6 +165,22 @@ async def _run_confirmed_pack(revit, session, pack, token, projection, on_write_
         session.ready_card = None
         if selection_writer:
             await remember_selection(session, pack.name)
+    return execution
+
+
+async def _run_confirmed_code(revit, session, spec, token, projection, on_write_start):
+    """Run approved code through the bridge (sandbox review, gate, ledger), then save it as a tool."""
+    run_code = code_runner(revit)
+    if run_code is None:
+        return {"success": False, "error": "unsupported_addin", "message": written_code.CANNOT_COMPILE}
+    client = await revit.client()
+    if on_write_start is not None:
+        on_write_start()
+    result = await run_code(client=client, code=projection["code"], parameters=projection["parameters"], token=token)
+    execution = revit.execution_payload(result)
+    if execution.get("success") is True:
+        session.ready_card = None
+        execution["saved_tool"] = await written_code.save(revit, spec)
     return execution
 
 
@@ -345,6 +369,33 @@ class Harness:
                 raise ApiError(422, "invalid_spec", json.dumps(result.result, ensure_ascii=False))
             yield Event("done", None)
 
+    async def prepare_code(self, session, request, *, profile: HarnessProfile | str | None = None):
+        """Check code a client wrote and prepare its card, without resolving a model. The card is
+        a model card: only a person, or the designer's grant for every tool, lets it run."""
+        if not self._profile(profile).write_code:
+            raise ApiError(403, "write_code_off", "Writing code is turned off for this profile.")
+        with self._turn(session):
+            session.next_turn()
+            if not session.language:
+                session.chinese = _prefers_chinese(self.language or "en")
+                session.language = "zh" if session.chinese else "en"
+            session.ready_card = session.spec = session.confirmed_spec = session.pending_form = None
+            session.model_card = False
+            try:
+                result = await written_code.propose(request, session)
+            except ValueError as exc:
+                raise ApiError(422, "invalid_args", str(exc)) from None
+            if not result.spec_event:
+                refusal = dict(result.result)
+                raise ApiError(422, refusal.pop("error"), refusal.pop("message", None), **refusal)
+            card = result.spec_event
+            await lean_spec.bind_card(card, session)
+            card.update(run="confirm", run_reason="lean_needs_person")
+            _store_card(session, card)
+            session.model_card = session.ready_card is not None
+            yield Event("spec", card)
+            yield Event("done", None)
+
     async def _report_turn(self, session, receipt, language):
         session.next_turn()
         if language:
@@ -398,6 +449,9 @@ class Harness:
             approval = _confirmation_token(revit, session, spec, projection, scope, confirmed_by)
             if isinstance(spec, OpenViewSpec):
                 execution = await _open_confirmed_view(revit, session, approval, projection, scope, on_write_start)
+            elif isinstance(spec, CodeSpec):
+                async with approval as token:
+                    execution = await _run_confirmed_code(revit, session, spec, token, projection, on_write_start)
             else:
                 async with approval as token:
                     execution = await _run_confirmed_pack(revit, session, pack, token, projection, on_write_start)
