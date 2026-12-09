@@ -184,8 +184,13 @@ def test_grounded_form(harness, runner, model):
     assert level["source"] == "tool" and level["evidence"].startswith("result:") and level["value"] == "L1"
     assert card["run_reason"] == "lean_needs_person"
     model.script("planner", tool_turn(("ask", {"questions": [{**question, "options": [
-        {"label": "Invented", "value": "L1"}, {"label": "L2", "value": "L2"}]}]})), text_turn("No options."))
+        {"label": "Invented", "value": "L1"}, {"value": "L2"}]}]})))
     out = runner.run(h.collect(h.message, s, "Choose another level."))
+    shown, = data(out, "questions")
+    assert [o["label"] for o in shown["questions"][0]["options"]] == ["L1", "L2"]  # the harness writes labels
+    model.script("planner", tool_turn(("ask", {"questions": [{**question, "options": [
+        {"value": "L9"}, {"value": "L2"}]}]})), text_turn("No options."))
+    out = runner.run(h.collect(h.message, s, "Choose again."))
     assert not data(out, "questions") and "must come from a Revit read" in model.requests[-1]["messages"][-1]["content"]
 
 

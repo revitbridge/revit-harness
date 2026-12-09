@@ -64,7 +64,7 @@ def test_shared_name_answer_activates_exact_id(harness, runner, model, revit, mo
     assert "exactly one of name or view_id" in tools["open_view"]["description"]
     assert schema["required"] == [] and schema["additionalProperties"] is False
     for source in (planner["messages"][0]["content"], tools["query"]["description"], tools["open_view"]["description"]):
-        for instruction in ("shared_views", "ask tool", "<name> (<type>, <level>, id <n>)", "integer view id as its value",
+        for instruction in ("shared_views", "ask tool", "integer view id as each option value",
                             "open_view(view_id)", "already identifies one type"):
             assert instruction in source
     assert len(native_reads(revit)) == 1
@@ -86,16 +86,28 @@ def test_shared_name_answer_activates_exact_id(harness, runner, model, revit, mo
     assert token.used_at and token.projection_hash == projection_hash(action) and token.spec_hash == pending["card_id"]
 
 
-@pytest.mark.parametrize("bad", [{"label": OPTIONS[0]["label"], "value": 123},
-                                 {"label": NAME + " (CeilingPlan, id 321)", "value": 321}])
-def test_ask_requires_exact_id_label_pair(bad, harness, runner, model, revit):
-    """Mutations: accept invented IDs or a real ID paired with the wrong view's label."""
+def test_ask_refuses_an_invented_view_id(harness, runner, model, revit):
+    """Mutation: accept an ID no read returned."""
     revit.handler = model_handler(view_rows=[FLOOR, CEILING])
     h = harness()
+    bad = {"label": OPTIONS[0]["label"], "value": 123}
     model.script("planner", tool_turn(query()), tool_turn(ask([bad, OPTIONS[1]])), text_turn("Which type?"))
     events = runner.run(h.collect(h.message, h.session(), "Open the architectural plan"))
     assert "must come from a Revit read" in last_tool_result(model.requests[-1])["message"]
     assert not data(events, "questions") and not data(events, "spec")
+
+
+@pytest.mark.parametrize("label", [None, NAME, NAME + " (CeilingPlan, id 321)", NAME + "\uff08\u697c\u5c42\u5e73\u9762\uff09",
+                                   NAME + " (FloorPlan, Level 1)"])
+def test_the_harness_writes_view_choice_labels(label, harness, runner, model, revit):
+    """Mutations: show the model's wording, another view's label, a translated label or a label without the ID."""
+    revit.handler = model_handler(view_rows=[FLOOR, CEILING])
+    h = harness()
+    first = {"value": 321} if label is None else {"label": label, "value": 321}
+    model.script("planner", tool_turn(query()), tool_turn(ask([first, {"value": 322}])))
+    events = runner.run(h.collect(h.message, h.session(), "Open the architectural plan"))
+    assert data(events, "questions")[0]["questions"][0]["options"] == OPTIONS
+    assert len(model.requests) == 2  # no refused attempt, no repair round
 
 
 @pytest.mark.parametrize("source", ["never", "filtered", "truncated", "other-thread", "older-read", "name-validation"])
@@ -202,7 +214,7 @@ def test_legacy_port_inspected_once_and_shared_name_explained(harness, runner, m
     shared = last_tool_result(model.requests[3])["message"]
     assert "Roof (FloorPlan, id 3)" in shared and "ROOF (CeilingPlan, id 4)" in shared
     prompt = model.requests[0]["messages"][0]["content"]
-    assert "When several views fit the request, use ask with their unique exact names as choices." in prompt
+    assert "When several views fit the request, use ask with their exact names as option values." in prompt
     assert "switch in Revit or rename one" in prompt and "0.7.0" not in prompt + shared
     assert data(runner.run(h.collect(h.message, session, "Open Level 2")), "spec")
     assert data(runner.run(h.collect(h.confirm, session)), "execution")[0]["success"]
@@ -294,14 +306,16 @@ def test_cross_filter_candidate_retains_its_exact_name(harness, runner, model, r
     detail, = [v for v in result["shared_views"]["Roof"] if v["id"] == 4]
     assert detail["name"] == "ROOF"
     form, = data(events, "questions")
-    answer = {"ask_id": form["ask_id"], "items": [{"id": "view_id", **options[1]}]}
+    shown = form["questions"][0]["options"]
+    assert [o["label"] for o in shown] == ["Roof (FloorPlan, Roof, id 3)", "ROOF (CeilingPlan, Roof, id 4)"]
+    answer = {"ask_id": form["ask_id"], "items": [{"id": "view_id", **shown[1]}]}
     card, = data(runner.run(h.collect(h.message, session, "Ceiling plan", answers=answer)), "spec")
     assert card["card"] == "Activate view: id 4, CeilingPlan - ROOF"
 
 
 @pytest.mark.parametrize("hostile_level", [False, True], ids=["same-name", "level-collision"])
-def test_colliding_view_labels_can_be_repaired(hostile_level, harness, runner, model, revit):
-    """Mutations: accept duplicate read names or colliding composed labels, or reject their ID-suffixed repair."""
+def test_colliding_view_labels_are_replaced(hostile_level, harness, runner, model, revit):
+    """Mutations: show duplicate read names or colliding composed labels."""
     first, second = FLOOR, CEILING
     label = NAME  # Both plain (value, label) pairs occur in the view query.
     if hostile_level:
@@ -315,16 +329,14 @@ def test_colliding_view_labels_can_be_repaired(hostile_level, harness, runner, m
         detail = ", ".join(filter(None, [row["Type"], row["Level"], f"id {row['Id']}"]))
         fixed.append(dict(label=f"{row['Name']} ({detail})", value=row["Id"]))
     h = harness()
-    model.script("planner", tool_turn(query()), tool_turn(ask(bad)), tool_turn(ask(fixed)))
+    model.script("planner", tool_turn(query()), tool_turn(ask(bad)))
     events = runner.run(h.collect(h.message, h.session(), "Choose a view"))
-    error = data(events, "tool")[3]["error"]
-    assert "labels must differ" in error and "<name> (<type>, <level>, id <n>)" in error
     assert data(events, "questions")[0]["questions"][0]["options"] == fixed
 
 
 @pytest.mark.parametrize("remembered", [False, True], ids=["level-ids", "one-remembered-id"])
 def test_question_scope_uses_any_remembered_value(remembered, harness, runner, model, revit):
-    """Mutations: check question ID, require all IDs to be views, or reject unrelated duplicate labels."""
+    """Mutations: check question ID, require all IDs to be views, or change unrelated duplicate labels."""
     original = model_handler(view_rows=[FLOOR, CEILING])
 
     def with_levels(request):
@@ -342,13 +354,12 @@ def test_question_scope_uses_any_remembered_value(remembered, harness, runner, m
     options = [dict(label="Same label", value=n) for n in (321 if remembered else 1, 2)]
     form = {"id": "level", "text": "Which level?", "options": options}
     model.script("planner", tool_turn(query(), ("query", {"kind": "levels", "args": {}})),
-                 tool_turn(("ask", {"questions": [form]})), text_turn("Please clarify."))
+                 tool_turn(("ask", {"questions": [form]})))
     h = harness()
     events = runner.run(h.collect(h.message, h.session(), "Choose a level"))
-    if remembered:
-        assert "labels must differ" in data(events, "tool")[-1]["error"] and not data(events, "questions")
-    else:
-        assert data(events, "questions")[0]["questions"][0]["options"] == options
+    if remembered:  # a duplicate label on a remembered view is replaced with the view's own label
+        options[0] = dict(label=OPTIONS[0]["label"], value=321)
+    assert data(events, "questions")[0]["questions"][0]["options"] == options
 
 
 @pytest.mark.parametrize("change", ["rename", "delete", "document", "device"])

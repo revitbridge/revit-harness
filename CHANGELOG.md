@@ -11,9 +11,13 @@
   read's document hash. A fresh query replaces the previous turn's choices.
   Proposal rechecks the row, picks up a rename, refuses a deletion and asks
   for a fresh query after a document change.
-- A question containing a remembered view ID requires distinct labels. Use
-  `<name> (<type>, <level>, id <n>)`, omitting the level when absent. Other
-  questions keep their existing rules. By-ID activation and choice values
+- The harness writes the label of every choice in a question from the Revit
+  read. The planner gives option values only; `label` is optional in the `ask`
+  tool and a label that no read returned is replaced, not refused. Earlier
+  versions refused it, which cost a model request each time the model added
+  or translated a word. A value that no read returned is still refused. A
+  remembered view ID is shown as `<name> (<type>, <level>, id <n>)`, omitting
+  the level when absent. By-ID activation and choice values
   share the browser-safe ceiling of 9,007,199,254,740,991. For larger IDs,
   use a unique name or switch in Revit.
 - By-ID cards in both languages show `Activate view: id 321, FloorPlan - L1 - Architectural`,

@@ -186,7 +186,7 @@ def functions(shortened, *, can_look=False, can_open_view=False, can_list_views=
     tools = [
         _function("run", "Read or propose one installed tool.", {"tool": string, "params": obj, "task": string}),
         _function("query", query_help, {"kind": {"enum": kinds, "type": "string"}, "args": obj}),
-        {"type": "function", "function": {"name": "ask", "description": "Show a grounded choice form.",
+        {"type": "function", "function": {"name": "ask", "description": "Show a choice form. Give option values from Revit reads; omit labels.",
                                          "parameters": questions}},
     ]
     if can_open_view:
@@ -196,7 +196,7 @@ def functions(shortened, *, can_look=False, can_open_view=False, can_list_views=
                              + SHARED_VIEW_ID_GUIDANCE, {"name": string, "view_id": {"type": "integer"}}, required=[])
         else:
             source = ("First use query(kind='views') unless the designer gave an exact name. "
-                      "If several views fit, use ask with unique names as choices. Exclude shared_names."
+                      "If several views fit, use ask with their exact names as option values. Exclude shared_names."
                       if can_list_views else "Ask the designer for the exact name.")
             tool = _function("open_view", "Propose activating an existing view by exact name. " + source + " Never guess.",
                              {"name": string})
@@ -207,6 +207,20 @@ def functions(shortened, *, can_look=False, can_open_view=False, can_list_views=
     if shortened:
         tools.append(_function("describe", "Show a full installed tool line.", {"tool": string}))
     return tools
+
+
+def _read_label(question_id, opt, view, reads):
+    """The text shown for a choice comes from the Revit read, never from the model."""
+    key = compact(opt.value)
+    if view and (opt.label in (None, view.name) or (key, opt.label) not in reads.values):
+        return view.choice_label()
+    if (key, opt.label) in reads.values:
+        return opt.label
+    known = sorted(label for value, label in reads.values if value == key)
+    if not known:
+        raise ValueError(f"{question_id}: option value {opt.value!r} must come from a Revit read")
+    named = [label for label in known if label not in (key, opt.value)]
+    return named[0] if len(named) == 1 else str(opt.value) if isinstance(opt.value, str) else known[0]
 
 
 def _options(data):
@@ -305,19 +319,12 @@ async def _dispatch(name, args, session, reads, lines, shortened):
     if name == "ask":
         form = DesignerForm.model_validate(args)
         for question in form.questions:
-            labels = {opt.label for opt in question.options}
-            if len(labels) != len(question.options) and any(
-                type(opt.value) is int and opt.value in session.queried_views for opt in question.options
-            ):
-                raise ValueError(f"{question.id}: view choice labels must differ. Include the id in each label: "
-                                 "<name> (<type>, <level>, id <n>) (omit the level if absent).")
-            for opt in question.options:
-                view = session.queried_views.get(opt.value) if type(opt.value) is int else None
-                if (compact(opt.value), opt.label) in reads.values:
-                    continue
-                if not view or opt.label not in (view.choice_label(), view.choice_label(include_id=False)):
-                    raise ValueError(f"{question.id}: option {opt.label!r} must come from a Revit read. "
-                                     "Copy the label exactly as the read returned it; do not translate it or add words.")
+            views = [session.queried_views.get(o.value) if type(o.value) is int else None for o in question.options]
+            for opt, view in zip(question.options, views):
+                opt.label = _read_label(question.id, opt, view, reads)
+            if len({opt.label for opt in question.options}) != len(question.options):
+                for opt, view in zip(question.options, views):
+                    opt.label = view.choice_label() if view else opt.label
         event = form.event()
         return ToolOutcome({"awaiting_designer": True}, questions_event=event)
     raise ValueError(f"unknown function {name}")

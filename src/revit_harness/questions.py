@@ -15,7 +15,7 @@ MAX_OPTION_INTEGER = 2**53 - 1
 class Option(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
     value: Label | int | float | bool
-    label: Label
+    label: Label | None = Field(default=None, description="Omit. The harness writes the label from the Revit read.")
 
     @field_validator("value")
     @classmethod
@@ -62,6 +62,7 @@ class DesignerForm(BaseModel):
 
 class AnswerItem(Option):
     id: Identifier
+    label: Label
 
 
 class DesignerAnswers(BaseModel):

@@ -282,8 +282,9 @@ the type, level and ID of every retrieved view sharing it, even across filters.
 Rows and their shared-name details are shown only when they fit in full.
 
 To switch views, the planner queries `views` first unless the designer gave
-an exact name. If several views fit, it offers unique names as choices through
-`ask`. Before proposing a card, `open_view(name)` validates against this
+an exact name. If several views fit, it offers their names as choices through
+`ask`. The planner supplies option values only; the harness writes each label
+from the read, so the model's wording never reaches the form. Before proposing a card, `open_view(name)` validates against this
 turn's read when the read succeeds, including after a form answer. A shared
 name returns matching candidates. A name missing from a complete list returns
 available candidates. If the read fails or the exact name is missing from a
@@ -295,8 +296,8 @@ For a shared name, the planner uses `ask` with an integer ID as the option value
 The label format is `<name> (<type>, <level>, id <n>)`, omitting the level when
 absent. For example, `L1 - Architectural (FloorPlan, L1, id 321)` and
 `L1 - Architectural (CeilingPlan, id 322)` stay distinct even if a name or
-level contains parentheses. A question containing any remembered view ID
-requires distinct labels. Other questions retain their existing label rules.
+level contains parentheses. The harness writes these labels itself; a label
+the planner supplies for a remembered view ID is replaced.
 By-ID activation accepts integers from 1 through 9,007,199,254,740,991 so
 option values round-trip through browser clients. For a larger ID, use a unique
 view name or switch in Revit.
@@ -322,8 +323,8 @@ type reports the new name.
 
 With a name-only port, the planner explains which views share the name and asks
 the designer to switch in Revit or rename one. It must not retry the same name.
-Legacy ports retain the 0.1.3 instruction: "When several views fit the request,
-use ask with their unique exact names as choices." They keep no view ID memory.
+Legacy ports are told: "When several views fit the request, use ask with their
+exact names as option values." They keep no view ID memory.
 Tool packs run inside a transaction and cannot switch views or open or close
 documents.
 
