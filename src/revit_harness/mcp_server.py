@@ -39,33 +39,42 @@ RULE = ("Only the designer approves a write. Call harness_call or harness_confir
         "designer asked for. Use harness_call only with values the designer stated exactly; if you "
         "interpreted, converted or chose any value, use harness_request so a person confirms the card.")
 INSTRUCTIONS = (
-    "revit-harness plans and runs Revit changes for a designer and shows each change as a card a person approves. "
-    "To verify the install or the connection, call harness_status once: it reports the version, the model routing, "
-    "whether the key is present, whether Revit answers and the confirmation mode. Do not read the package's source, "
-    "import revit_harness, start another copy or connect to Revit yourself to check or to act: that bypasses the "
-    "designer's approval. Send the designer's words with harness_request and show the returned card or form as it is. "
-    "When several things fit a request, the harness asks; do not choose for the designer. The designer chooses and "
-    "approves in the prompts this server opens in your client. When a card comes back and the confirmation mode is "
-    "ask, call harness_confirm straight away: the client's prompt is the confirmation, so do not also ask the "
-    "designer to type one. Ask in chat text only when a form comes back as a tool result. "
-    "When you already know which tool does the work, skip the planner: harness_tools lists the installed tools "
-    "with their parameters and asks no model, and harness_call runs one. harness_request asks the harness's own "
-    "planner model, which is bounded by a time budget; when it answers with planner_budget, do not send the "
-    "request again. "
-    "When no installed tool fits, harness_request answers with no_tool_fits and the nearest tools: write the "
-    "C# yourself and submit it with harness_code, whose description states its rules. A successful run is saved "
-    "as a new tool: such a result carries new_tools. Do not stop the work for them. Once the designer has granted every change, "
-    "a deletion or another hard-to-undo change comes back as agent_review_required instead of a prompt, from "
-    "harness_call and harness_code too: check it against the designer's request, then approve it only with "
-    "harness_confirm, giving the session_id, the card_id, review and a reason, and decline it when the request "
-    "does not call for it. When the designer's whole request is finished, summarise what was done, list every change "
-    "you approved this way with its "
-    "reason, name the new tools, and call harness_review_tools so the designer chooses which to keep."
+    "revit-harness runs Revit changes for a designer; each change is a card a person approves. Follow this "
+    "protocol; the designer does not need to paste any rules.\n"
+    "1. Routing. harness_tools lists the installed tools and their parameters (no model). When you know the tool, "
+    "use harness_call. When no tool fits, write the code and submit it with harness_code. Use harness_request "
+    "only for a sentence you cannot map to a tool: it asks the harness's own planner, which is slow. Never send "
+    "a request again after a result said not to (planner_budget, no_tool_fits, repeated_run, planner_output_cut). "
+    "harness_status checks the install and the connection. Do not read the package's source, import "
+    "revit_harness or connect to Revit yourself.\n"
+    "2. Approval. Only the designer approves a write, in the prompt this server opens in your client. When a "
+    "card comes back, call harness_confirm at once. Never ask the designer in chat to confirm a change and never "
+    "ask for a typed confirmation. A grant the designer gives in the prompt covers later runs. When several "
+    "things fit, the harness asks; do not choose for the designer. Ask in chat only when a form comes back as a "
+    "tool result, then pass the answer with harness_answer.\n"
+    "3. agent_review_required. The designer granted every change, so you review this hard-to-undo card: check "
+    "that the request calls for exactly this tool, these values and these elements. If so, call harness_confirm "
+    "with the session_id, the card_id, review \"approve\" and a review_reason; if not, call harness_decline and "
+    "say why.\n"
+    "4. Written code. A C# method body with only document and parameters in scope, already inside a transaction, ending "
+    "with return; every parameter has a default; list the tools you considered. A successful run saves the code "
+    "as a new tool (new_tools in the result): keep going, do not stop to report it.\n"
+    "5. End of task. If any result carried new_tools, call harness_review_tools once before your final summary, "
+    "so the designer chooses which to keep. List every change you approved by review, with its reason.\n"
+    "6. Results. Report element ids and what the harness returned; do not invent values. Give values in each "
+    "tool's declared units. Every result that needs a next step says so in its next field."
 )
 MODEL_HELP = ("Set LLM_BASE_URL, LLM_MODEL and LLM_API_KEY in the environment of the program that starts this "
               "server, or add --models with the absolute path of a models file, then restart the server. List "
               "variable names in the client's configuration, never a key value. harness_call works without a model.")
 APPROVAL_KEY = "approve"
+PENDING_WHY = "pending review"
+NEXT_CONFIRM = "Call harness_confirm now with this session_id; the designer approves in the client's prompt."
+NEXT_REVIEW = ("Check this card against the designer's request, then call harness_confirm with this session_id, "
+               "the card_id, review \"approve\" and a review_reason, or call harness_decline.")
+NEXT_NO_PLANNER = ("Do not send this request again. Call a listed tool with harness_call, or write the code and "
+                   "submit it with harness_code.")
+NEXT_NEW_TOOLS = "Keep working; call harness_review_tools once before your final summary."
 TOOLS_LIMIT, TOOLS_MAX = 20, 50  # harness_tools: rows by default and at most
 EXCLUDED_WHY = "excluded by the owner from unattended runs"
 CALL_HELP = "harness_tools lists every installed tool with its declared parameters (pass the tool name as query)."
@@ -120,7 +129,8 @@ def traceable(spec, structured=False):
 
 
 # Tools whose cards the calling agent reviews under the grant for every change, with the reason.
-# The owner's exclusion list (deletions), tools that are not built in and code that deletes are
+# The owner's exclusion list (deletions), new tools pending review, user tools whose own code may
+# delete, call by name or keep running, and code that deletes are
 # added where the card is judged (MCPHost.careful).
 CAREFUL = {
     **dict.fromkeys(("set_parameter", "change_type", "change_type_by_name"),
@@ -346,6 +356,11 @@ TURN_RESULT = {
                                                          "limit): the closest installed tools with their "
                                                          "parameters, for harness_call or for considered."},
         "no_tool_reason": {"type": "string"},
+        "next": {"type": "string", "description": "What to do next, in one line, when the result needs a next step."},
+        "repeated_run": {"type": "boolean", "description": "The planner only asked again for a read that already "
+                                                           "ran in this session; earlier_result holds its result."},
+        "earlier_result": {"type": "object", "description": "With repeated_run: the tool, its parameters and the "
+                                                            "result of the earlier execution."},
         "planner_budget": {"type": "boolean", "description": "The planner was stopped at its time budget. Do not "
                                                              "send the request again: use harness_call or harness_code."},
         "budget_s": {"type": "number", "description": "With planner_budget: the budget in seconds."},
@@ -701,6 +716,8 @@ class MCPHost:
             result = self.present(result)
             if result.get("no_tool_fits"):
                 result["text"] = (result.get("text") or "") + NO_TOOL_HOW
+            if step := self.next_step(result):
+                result["next"] = step
             if self.asking.get().get("granted") and "execution" in result:
                 result["granted"] = True
             if (entry := self.asking.get().get("reviewed")) and "execution" in result:
@@ -716,6 +733,8 @@ class MCPHost:
             result = error_result(sid, exc, self.output)
             if result["code"] == "excluded_tool":
                 result["confirm"] = {"allowed": False, "reason": result["code"]}
+            if step := self.next_step(result):
+                result["next"] = step
             if isinstance(args, Call) and result["code"] in ("invalid_args", "unknown_tool", "invalid_tool_name"):
                 result["text"] += " " + CALL_HELP
         result["usage"] = self.trace.totals(sid, after_turn=before if not isinstance(args, Status) else 0) if sid else []
@@ -731,7 +750,7 @@ class MCPHost:
         pending = {row["name"] for row in registry.pending()} if registry is not None else set()
         rows = []
         for tool in matched[:args.limit]:
-            why = None if tool.read_only else self.careful(None, tool.name)
+            why = None if tool.read_only else self.careful(None, tool.name, pending)
             row = {**tool_row(tool), "writes": not tool.read_only, "careful": why is not None}
             if tool.name.casefold() in excluded:
                 row["excluded"] = True
@@ -745,6 +764,22 @@ class MCPHost:
         text = (f"{shown}. Call one with harness_call and its declared parameters. If none fits, write the code and "
                 "submit it with harness_code.")
         return {"tools": rows, "total": len(installed), "matched": len(matched), "text": text}
+
+    def next_step(self, result):
+        """What the calling agent does next, in one line, for a result that needs a next step. The
+        same rules are in the server instructions; a client may not show those."""
+        steps = []
+        confirm = (result.get("card") or {}).get("confirm") or {}
+        if confirm.get("reason") == AGENT_REVIEW:
+            steps.append(NEXT_REVIEW)
+        elif result.get("state") == "card" and confirm.get("allowed") and self.mode == "ask":
+            steps.append(NEXT_CONFIRM)
+        if (result.get("no_tool_fits") or result.get("planner_budget") or result.get("repeated_run")
+                or result.get("code") == "planner_output_cut"):
+            steps.append(NEXT_NO_PLANNER)
+        if result.get("new_tools"):
+            steps.append(NEXT_NEW_TOOLS)
+        return " ".join(steps) or None
 
     def refund(self):
         """A run reserved under a grant that was never sent to Revit does not count against it."""
@@ -985,7 +1020,7 @@ class MCPHost:
         excluded = self.exclusions()
         return excluded is not None and (tool is None or tool.casefold() not in excluded)
 
-    def careful(self, spec, tool):
+    def careful(self, spec, tool, pending=None):
         """Why the calling agent must review this card under the grant for every change, or None."""
         if isinstance(spec, CodeSpec):
             return ("code that deletes" if spec.deletes() else
@@ -998,11 +1033,24 @@ class MCPHost:
             return "deletes"
         if name in CAREFUL:
             return CAREFUL[name]
+        revit = self.h.ports.revit
         try:
-            builtin = self.h.ports.revit.pack_origin(tool)[0] == "builtin"
+            if revit.pack_origin(tool)[0] == "builtin":
+                return None
+            # A user tool: one the designer kept after review, or one the owner installed. It is
+            # careful only for what its own code may do, read by the same three guards as a code
+            # card. A new tool the designer has not reviewed yet stays careful.
+            if pending is None:
+                registry = getattr(revit, "new_tools", None)
+                pending = {row["name"] for row in registry.pending()} if registry is not None else set()
+            if name in {known.casefold() for known in pending}:
+                return PENDING_WHY
+            template = revit.store.load(tool).code_template
+            return ("code that deletes" if code_deletes(template) else
+                    "code the harness cannot read through" if code_opaque(template) else
+                    "code that keeps running after this run" if code_lingers(template) else None)
         except Exception:
-            builtin = False
-        return None if builtin else "tool not built in"
+            return "tool not built in"  # its origin or code cannot be read: never run it unseen
 
     def agent_review(self):
         """The calling agent's reason for a careful card, cleaned; None unless this call is a

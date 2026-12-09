@@ -23,6 +23,7 @@ class ToolOutcome:
     questions_event: dict | None = None
     read_tool: str | None = None
     no_tool_event: dict | None = None  # the planner found no tool that fits: ends the turn
+    repeat: dict | None = None  # the earlier execution this call repeats; no card was issued
 
 
 async def bind_card(data, session):

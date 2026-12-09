@@ -47,8 +47,10 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   selection, not one the assistant set; `traceable` in `mcp_server.py`), or the
   designer's wider grant for every change, given the same way, which also covers model-chosen
   values, structured calls and clean written code. Under the wider grant a careful card
-  (`CAREFUL` and `MCPHost.careful`: an excluded tool, a listed hard-to-undo tool, a tool that
-  is not built in, code that may delete, that calls by name, id or parsed text at run time, or
+  (`CAREFUL` and `MCPHost.careful`: an excluded tool, a listed hard-to-undo tool, a new tool
+  still pending the designer's review, a tool whose origin or code cannot be read, and code -
+  written now, or the stored template of a user tool the designer kept or the owner installed -
+  that may delete, that calls by name, id or parsed text at run time, or
   that keeps running after the run through an event subscription of any name, a registration,
   an updater, a timer or a thread) never runs unseen:
   it returns `agent_review_required` and runs only through `harness_confirm` with the session
@@ -86,6 +88,15 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   files only: no model, no Revit, no session, no ledger. Discard deletes a pack only while it
   is still the user tool that was saved, and never hides a built-in. On a client that shows
   forms, only the designer's own form answer discards a tool.
+- A session keeps its last `EXECUTIONS_KEPT` executions with their results (bounded, redacted,
+  marked as host data) and shows them to the planner on every later turn. The repeat guard
+  (`lean.repeated_read`) answers a `run` call from them without a card only when the same tool
+  with the same values in the same snapshot fingerprint already succeeded, only read
+  (`read_only`, or `cards.code_reads_only` on its code) and nothing that ran after it may have
+  written. A write is never answered or skipped by the guard: it always gets its card.
+- The MCP `INSTRUCTIONS` are the whole operating protocol for the calling agent and stay under
+  2500 characters. A result that needs a next step says it in `next`; no rule may depend on a
+  prompt the designer pastes.
 - Ask for approval in the MCP client: a request during the call for clients before
   protocol 2026-07-28, an `input_required` result for later ones. A single-choice
   form is asked the same way and never approves. Accept an answer only

@@ -548,6 +548,24 @@ command; `0` means no budget. A client cannot change it. `run`, `chat` and
 turn that reaches the limit of model requests carry `nearest_tools` and the
 same advice there.
 
+A session remembers its last three executions with their results. Every later
+planner turn of that session gets them in its data block as
+`earlier_executions`: a note that this is data from the host, and for each
+execution `tool`, `params`, `success` and `result` (the result as JSON text,
+at most 6000 characters, then ` ... [cut by the host: N characters in total,
+the first 6000 shown]`) or `error` for a failed run. Keys are redacted. When
+the planner proposes a tool that already ran in the session with the same
+values and the same project fingerprint, and that tool only reads (a pack
+declared `read_only`, or code in which the harness finds no call or assignment
+that could change the model) and nothing that ran after it may have written,
+no card is issued: the planner's call is answered with the earlier result and
+it goes on. If the turn ends with nothing but such repeats, the result carries
+`repeated_run: true`, `earlier_result` and, for a calling program,
+`nearest_tools` and the advice not to send the request again. A write always
+gets its card, however often it is proposed. The guard compares the project
+fingerprint (title, version, levels), so it cannot see a change the designer
+made by hand in Revit between the two requests.
+
 The MCP tool `harness_tools` lists the installed tools without asking a model
 or contacting Revit: `query` (optional words matched against names and
 descriptions, best match first) and `limit` (default 20, at most 50). Each row
@@ -792,6 +810,16 @@ Set the named variables in the environment that launches the client.
 }
 ```
 
+No opening prompt is needed. The server gives the calling agent its whole
+operating protocol in the MCP `instructions`: which tool to use when, that the
+client's prompt is the approval and nothing is confirmed in chat, how to
+review a card the designer's grant hands to the agent, the rules for written
+code, to call `harness_review_tools` before the final summary, and to report
+only what the harness returned. Every result that needs a next step also says
+it in a one-line `next` field, for a client that drops or shortens the
+instructions. If your client wants the text in its own settings,
+`revit-harness mcp --print-instructions` prints it and exits.
+
 For Codex, register the stdio server with the CLI. For the default model,
 set `LLM_BASE_URL`, `LLM_MODEL` and `LLM_API_KEY`. To select a model file, append `--models` and the absolute path to your model file to
 the command below and set the variables named by its `api_key_env` entries.
@@ -893,9 +921,13 @@ process and end when it restarts.
 Under the grant for every change nothing stops for the designer. Careful
 cards go to the calling agent instead: tools on the exclusion list,
 `set_parameter`, `change_type`, `change_type_by_name`, `load_family`,
-`link_cad`, `link_revit_model`, every tool that is not built in (tools saved
-from written code included) and written code that may delete, that the
-harness cannot read through or that keeps running after the run. Such a card
+`link_cad`, `link_revit_model`, a newly written tool the designer has not yet
+reviewed (`pending review`), and code that may delete, that the harness cannot
+read through or that keeps running after the run. That last check reads
+written code and also the stored code of a user tool: a tool the designer kept
+through `harness_review_tools`, or one the owner put in the user tool folder,
+is careful only for what its own code may do. A kept tool whose code is clean
+runs under either grant like a built-in tool. Such a card
 comes back from `harness_confirm`, `harness_call` or `harness_code` with
 `confirm.reason: agent_review_required` and a `review` object: the session
 and card ids, the tool, its

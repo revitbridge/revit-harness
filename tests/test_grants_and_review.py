@@ -169,7 +169,7 @@ async def test_without_the_wide_grant_a_careful_tool_is_asked_as_before(server, 
 
 async def test_which_cards_are_careful(server):
     """Mutations: drop a name from the list, compare names case-sensitively, or treat a tool that
-    is not built in as an ordinary one."""
+    whose origin cannot be read as an ordinary one. A kept user tool with clean code is ordinary."""
     host = server("ask")
     host.h.ports.revit.store.solidify(name="my_saved_tool", code="return 1;", description="Saved.")
     card = NS()
@@ -179,7 +179,7 @@ async def test_which_cards_are_careful(server):
         assert host.careful(card, tool) == "changes many elements' parameters or types"
     for tool in ("load_family", "link_cad", "link_revit_model"):
         assert host.careful(card, tool) == "loads or links a file"
-    assert host.careful(card, "my_saved_tool") == host.careful(card, "no_such_tool") == "tool not built in"
+    assert host.careful(card, "no_such_tool") == "tool not built in" and host.careful(card, "my_saved_tool") is None
     assert host.careful(card, "create_wall") is None and host.careful(card, "move_elements") is None
 
 

@@ -58,13 +58,13 @@ async def test_harness_tools_marks_excluded_tools_and_tools_awaiting_review(serv
         assert wall["excluded"] is True and wall["careful"] is True
         assert wall["careful_reason"] == mcp_server.EXCLUDED_WHY and "deletes" not in wall["careful_reason"]
         new = (await call(client, "tools", query="tool_new", limit=1))["tools"][0]
-        assert new["pending_review"] is True and new["careful_reason"] == "tool not built in" and "excluded" not in new
+        assert new["pending_review"] is True and new["careful_reason"] == "pending review" and "excluded" not in new
         plain = rows["create_level"]
         assert "excluded" not in plain and "pending_review" not in plain and plain["careful"] is False
         assert sum(1 for row in rows.values() if row.get("pending_review")) <= 1
         await call(client, "review_tools", keep=["tool_new"])
         kept = (await call(client, "tools", query="tool_new", limit=1))["tools"][0]
-        assert "pending_review" not in kept
+        assert "pending_review" not in kept and kept["careful"] is False  # kept and clean: like a built-in
 
 
 # -- R4-5: pins ----------------------------------------------------------------------------------------

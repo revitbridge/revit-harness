@@ -112,6 +112,9 @@ def _driving_options(commands):
         served.add_argument("--planner-budget", type=float, metavar="SECONDS",
                             help="seconds the planner's model calls of one turn may take together before the turn "
                                  "is handed back to the calling program (default: 60; 0 for no budget)")
+    mcp.add_argument("--print-instructions", action="store_true",
+                     help="print the instructions this server gives the calling agent and exit, for a client "
+                          "whose settings need them pasted once")
     mcp.add_argument("--auto-budget", type=int, metavar="N",
                      help="unattended executions per server process (auto mode only, default: AUTO_RUN_MAX_STEPS)")
     mcp.set_defaults(json=False, debug=False)
@@ -330,6 +333,10 @@ def main(argv: list[str] | None = None, *, reader=None) -> int:
         except ImportError:
             print("The MCP Python SDK is required. Install revit-harness[mcp].", file=sys.stderr)
             return 2
+        if args.print_instructions:
+            from revit_harness.mcp_server import INSTRUCTIONS
+            print(INSTRUCTIONS)
+            return 0
         # The client reads this server's stderr as UTF-8 and stops reading at the first byte
         # that is not: a locale encoding (cp936 on a Chinese Windows) must never reach it.
         if hasattr(sys.stderr, "reconfigure") and not sys.stderr.isatty():

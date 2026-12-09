@@ -402,6 +402,7 @@ class Harness:
             session.chinese = _prefers_chinese(language)
         report = lean.report(receipt, session)
         session.lean_last_execution = report
+        lean.remember_execution(session, receipt)
         yield Event("execution", deepcopy(receipt))
         yield Event("token", report)
         yield Event("done", None)

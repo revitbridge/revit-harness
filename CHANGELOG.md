@@ -176,6 +176,32 @@
   Hosts without a code reader rely on the receipt. A different ID fails the
   receipt. A different type at the approved ID reports `view_changed` with
   both types. A rename at the same ID and type reports the new name.
+- A session keeps the results of what ran. The planner's data block had only
+  a one-line summary of the last execution, for one turn, so a planner asked
+  to continue proposed the same read again and the designer was prompted for
+  it each time. Every later turn of the session now gets `earlier_executions`:
+  the last three executions with tool, parameters, success and the result as
+  JSON text (at most 6000 characters, cut with a marker that gives the total
+  length), or the error text of a failed run; redacted and marked as data
+  from the host. `last_execution` is unchanged.
+- Repeat guard: a `run` call for a tool that already succeeded in the session
+  with the same values and the same project fingerprint, that only reads, with
+  nothing possibly written since, gets no card. The planner's call is answered
+  with the earlier result and the turn goes on. A turn that ends only
+  repeating reports `repeated_run: true` and `earlier_result` (new event
+  `repeated_run`; under `mcp` and `app-server` also `nearest_tools` and the
+  advice not to resend). A write always gets its card.
+- The planner's system text says that earlier results are in the data block
+  and that a read whose result is there must not be proposed; where the
+  calling program writes the code, `no_tool_fits` is also to be called when
+  the remaining step needs geometry or logic no tool offers.
+- The MCP `instructions` are now the complete operating protocol for the
+  calling agent (routing, approval, agent review, written code, end of task,
+  results), under 2500 characters, so the designer pastes no opening prompt.
+  MCP results that need a next step carry it as one line in the new field
+  `next`: a card to confirm, a card to review, `no_tool_fits`,
+  `planner_budget`, `repeated_run`, `planner_output_cut`, and `new_tools`.
+  `revit-harness mcp --print-instructions` prints the instructions and exits.
 
 ### Changed
 
@@ -191,6 +217,15 @@
   `open_view(name=None, *, view_id=None)`. Its schema omits `minProperties`
   and `maxProperties`. Name-only ports retain the 0.1.3 unique-exact-name
   guidance, by-name card text and card IDs, and store no view IDs.
+- A user tool is no longer careful merely for not being built in. A tool the
+  designer kept through `harness_review_tools`, or that the owner installed in
+  the user tool folder, is careful only when its stored code may delete, calls
+  by name or keeps running (the three guards of a code card), or when it is on
+  the careful list or the exclusion list. So the per-tool grant and the grant
+  for every change cover a kept clean tool like a built-in. A new tool still
+  pending review stays careful, with the reason `pending review`; a tool whose
+  origin or code cannot be read stays `tool not built in`. `harness_tools`
+  rows follow the same rule.
 
 ### Fixed
 

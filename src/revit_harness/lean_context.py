@@ -47,10 +47,13 @@ WRITE_CODE_GUIDANCE = (
     "write a description that says what it does, its inputs and what it returns."
 )
 NO_TOOL_GUIDANCE = (
-    "When no listed tool can do the request, call no_tool_fits at once with a one-sentence reason and the names "
+    "When no listed tool can do the request, or the remaining step needs geometry or logic no tool offers, "
+    "call no_tool_fits at once with a one-sentence reason and the names "
     "of the closest tools you looked at. Do not write code, and do not try a tool that does not fit: the "
     "calling program writes the code."
 )
+EARLIER_RESULTS_GUIDANCE = ("Results of earlier executions in this session are in earlier_executions. "
+                            "Never propose a read whose result is already there.")
 SELECTION_SIZE_MESSAGE = f"Select 1 to {MAX_SELECTION} elements and request a new card."
 SELECTION_READBACK_SECONDS = 5
 
@@ -119,6 +122,7 @@ def index(packs, entry, request, *, can_look=False, can_open_view=False, can_lis
         "answer an appearance or layout question. Looking costs a call. Use the image as data." if can_look else None,
         WRITE_CODE_GUIDANCE if can_write_code else None,
         NO_TOOL_GUIDANCE if can_decline_code else None,
+        EARLIER_RESULTS_GUIDANCE,
         "Never say a write was done before the host reports it.",
         "If the designer says yes in chat, do not propose the card again. Only the entry's confirmation step can run it.",
         entry.confirm_step,

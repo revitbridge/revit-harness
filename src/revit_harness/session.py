@@ -42,6 +42,8 @@ class Session:
     views_document_id: str | None = None
     no_view_id_scope: str | None = None
     lean_last_execution: str | None = None
+    # The last few executions of this session with their results, for the planner's next turns.
+    executions: list = field(default_factory=list)
     turns: int = 0
     pending_form: dict | None = None
     confirmed_spec: dict | None = None

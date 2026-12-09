@@ -54,6 +54,19 @@ _LINGERS_SHAPE = re.compile(
     r"|\bTimer\b|ContinueWith|ThreadPool|\bThread\b",
     re.I)
 _BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.S)
+# Anything that may change the model or leave the run: a call whose name starts like a writing
+# API, a transaction, or a value assigned to a member. Code with none of these only reads. The
+# list errs on the side of "writes": a reader that splits a string is taken for a writer, and the
+# only cost is a card that could have been answered from an earlier result.
+_WRITES = re.compile(
+    r"\b(?:Transaction\w*|SubTransaction|Regenerate|Create\w*|New[A-Z]\w*|Set\w*|Delete\w*|Purge\w*|Move\w*"
+    r"|Rotate\w*|Copy\w*|Mirror\w*|Change\w*|Load\w*|Reload\w*|Unload\w*|Add[A-Z]\w*|Insert\w*|Remove\w*"
+    r"|Rename\w*|Join\w*|Unjoin\w*|Hide\w*|Unhide\w*|Isolate\w*|Import\w*|Export\w*|Link\w*|Save\w*|Close\w*"
+    r"|Synchronize\w*|Duplicate\w*|Place\w*|Flip\w*|Swap\w*|Split\w*|Merge\w*|Convert\w*|Assign\w*|Apply\w*"
+    r"|Edit\w*|Modify\w*|Update\w*|Pin\w*|Unpin\w*|Group\w*|Ungroup\w*|Array\w*|Activate\w*|Show\w*|Print\w*"
+    r"|Post\w*|Raise\w*|Execute\w*|Run\w*|Write\w*|Open\w*|Start\w*|Commit\w*|Reset\w*|Clear\w*|Swap\w*"
+    r"|Attach\w*|Detach\w*|Enable\w*|Disable\w*|Lock\w*|Unlock\w*|Replace\w*|Restore\w*|Send\w*)\s*\("
+    r"|\.\s*@?\w+\s*(?:[-+*/%|&^]?=(?!=)|\+\+|--)")
 
 
 def compact(value):
@@ -260,6 +273,17 @@ def code_lingers(code):
         if _LINGERS.search(text) or _LINGERS_SHAPE.search(text) or _LINGERS_SHAPE.search(_BLOCK_COMMENT.sub(" ", text)):
             return True
     return False
+
+
+def code_reads_only(code):
+    """Whether code can be taken for a reader: nothing in its text may change the model, delete,
+    call by name or keep running. A textual check that errs on the side of no."""
+    if not isinstance(code, str) or not code.strip():
+        return False
+    if code_deletes(code) or code_opaque(code) or code_lingers(code):
+        return False
+    return not any(_WRITES.search(text) or _WRITES.search(_BLOCK_COMMENT.sub(" ", text))
+                   for text in (code, _readable(code)))
 
 
 def code_too_long(code):
