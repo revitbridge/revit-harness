@@ -407,10 +407,12 @@ def test_conflicting_calls_release_nothing(first, later, harness, runner, model)
 @pytest.mark.parametrize("first,kind", [(run(), "spec"), (ASK, "questions")])
 def test_trailing_reads_are_skipped(first, kind, harness, runner, model):
     h = harness("lean")
-    model.script("planner", tool_turn(first, run({}, "query_levels"), ("query", {"kind": "levels", "args": {}})))
+    read = run({}, "query_levels")
+    repeat = ("run", {**read[1], "repeat": True})
+    model.script("planner", tool_turn(first, read, repeat, ("query", {"kind": "levels", "args": {}})))
     events = runner.run(h.collect(h.message, h.session(), BRIEF))
     skipped = [e for e in data(events, "tool") if e["status"] == "skipped"]
-    assert [(e["id"], e["name"]) for e in skipped] == [("1.1.2", "run"), ("1.1.3", "query")]
+    assert [(e["id"], e["name"]) for e in skipped] == [("1.1.2", "run"), ("1.1.3", "run"), ("1.1.4", "query")]
     assert len(data(events, kind)) == 1 and not Ledger().recent()
 
 

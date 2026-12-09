@@ -230,8 +230,9 @@ class WriteCounter:
         with self._lock:
             self._count += 1
             self._active += 1
+            version = self._count if self._active == 1 else None
         try:
-            yield None
+            yield version
         finally:
             with self._lock:
                 self._active -= 1

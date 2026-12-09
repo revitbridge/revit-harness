@@ -20,7 +20,7 @@ from revit_harness.context import parse_context
 from revit_harness.direct_reads import BuiltinStore, retire_token
 from revit_harness.errors import ApiError, turn_in_progress
 from revit_harness.events import Event
-from revit_harness.lean_context import current_selection, remember_selection
+from revit_harness.lean_context import current_selection, remember_execution, remember_selection
 from revit_harness.llm import LLMError
 from revit_harness.ports import VIEW_ID_HINT, VIEW_SWITCH_HINT, Ports, TurnOptions, code_runner, current, view_opener
 from revit_harness.profiles import HarnessProfile
@@ -151,7 +151,7 @@ async def _open_confirmed_view(revit, session, approval, projection, scope, on_w
 
 async def _run_confirmed_pack(revit, session, pack, token, projection, on_write_start):
     client = await revit.client()
-    if on_write_start is not None and not pack.read_only:
+    if on_write_start is not None:
         on_write_start()
     store = revit.store
     selection_writer = (not pack.read_only and pack.name in SELECTION_WRITERS
@@ -402,7 +402,7 @@ class Harness:
             session.chinese = _prefers_chinese(language)
         report = lean.report(receipt, session)
         session.lean_last_execution = report
-        lean.remember_execution(session, receipt, read_version)
+        remember_execution(session, receipt, read_version)
         yield Event("execution", deepcopy(receipt))
         yield Event("token", report)
         yield Event("done", None)
@@ -448,7 +448,7 @@ class Harness:
             projection = spec.execution_projection()
             scope = card[0]
             approval = _confirmation_token(revit, session, spec, projection, scope, confirmed_by)
-            with self.ports.writes.attempt(pack is not None and pack.read_only) as read_version:
+            with self.ports.writes.attempt(False) as read_version:
                 if isinstance(spec, OpenViewSpec):
                     execution = await _open_confirmed_view(revit, session, approval, projection, scope, on_write_start)
                 elif isinstance(spec, CodeSpec):

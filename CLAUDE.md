@@ -13,7 +13,7 @@ uv run revit-harness check --models models.example.yml --harness harness.example
 ## Layout
 
 - `written_code.py` checks code the model wrote (duplicate guard, pack validation, sandbox review, compile check), builds its card and saves it after a successful run. `new_tools.py` stores pending reviews and kept template digests.
-- `engine.py` owns session locking, pending cards, confirmation tokens and execution. `lean.py` runs the planner, meters model calls and reports execution receipts. `lean_context.py` builds the pack index and reads live project facts. `lean_spec.py` binds typed parameters and Revit choices for model cards and structured calls.
+- `engine.py` owns session locking, pending cards, confirmation tokens and execution. `lean.py` runs the planner, meters model calls and reports execution receipts. `lean_context.py` builds the pack index, reads live project facts and remembers execution results. `lean_spec.py` binds typed parameters and Revit choices for model cards and structured calls.
 - `models.py` resolves the planner and named model entries. `profiles.py` loads lean variants and budgets. `llm.py` implements the model transport. `trace.py` records usage and optional redacted request bodies.
 - `ports.py` binds dependencies to the consuming task. `local.py` implements the Revit port, `packs.py` adapts bridge pack data and `direct_reads.py` executes built-in read-only packs. Tests use a private TCP fake in `tests/fake_revit.py`.
 - `session.py` holds bounded conversation state. `questions.py` verifies form answers. `entry.py` supplies client approval hints. `events.py` serializes events and `driver.py` composes form replies and turn outcomes.
@@ -91,20 +91,25 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   is still the user tool that was saved, and never hides a built-in. On a client that shows
   forms, only the designer's own form answer discards a tool.
   Only a keep ticked in the client form or the owner's `tools --trust NAME` records trust.
+  A form keep must match the pending row and its saved template digest. A mismatch
+  leaves the row pending and reports the reason under `not_kept`. The owner trusts the current file.
   Atomically store casefolded names and template SHA-256 digests in `kept_tools.json` next to
   `new_tools.json`. A relayed keep clears the pending row without granting trust. A fresh
   save must not inherit a previous keep. Unreadable review files authorize no user tools.
-- Both stdio servers queue diagnostics off the event loop. A failed write drops the line.
+- Both stdio servers queue diagnostics off the event loop. Duplicate fd 2 before starting the
+  writer and write UTF-8 bytes through its private descriptor. A failed write drops the line.
   Bound the exit flush to one second, including when interpreter shutdown flushes stderr.
 - Count plain non-image reasoning as it arrives. Keep text only for request capture, up to
   400,000 characters per call, and drop an unfinished key at the cut.
 - A session keeps its last `EXECUTIONS_KEPT` executions with their parameters and results (bounded, redacted,
-  marked as host data) and shows them to the planner on every later turn. The repeat guard
-  (`lean.repeated_read`) answers a `run` call from them without a card only when the same tool
-  with the same values in the same snapshot fingerprint already succeeded and the pack declares
-  `read_only`. Selection targets and written code always get their card. Every non-reader attempt
-  in any session advances the shared write counter before execution, including attempts that fail.
-  Reuse requires an unchanged count, no overlapping write and an age of at most
+  marked as host data) and shows them to the planner on every later turn. For the same tool,
+  values, selection and project fingerprint as a successful execution, remind the planner
+  once per turn with `already_ran` and the earlier result. An explicit `repeat: true` or a
+  second identical proposal in the same turn bypasses the reminder. Direct readers run
+  again and supply the next reminder's result. Calls requiring a card produce one.
+  Every non-direct-read attempt in any session
+  advances the shared write counter before execution, including attempts that fail.
+  A reminder requires an unchanged count, no overlapping write and an age of at most
   `REPEAT_READ_SECONDS` (300 seconds) on the bound monotonic clock. Keep the timestamp, counter
   and call digest private.
 - The MCP `INSTRUCTIONS` are the whole operating protocol for the calling agent and stay under
@@ -116,11 +121,15 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   the first request, structured call or written code when no grant applies, before planning.
   Only the designer's approval-mode form can create a project grant. Decline or close means
   ask each time. Resolve the complete project from client-declared file roots. Offer the project
-  choice only for a resolved project and show folder names only. Store the digest and redacted
-  metadata in the harness user directory, outside repositories. An unreadable or corrupt grant
-  store authorizes nothing. Conversation and project grants for everything use the existing
+  choice only for eligible roots and a writable store. Exclude the user's home, shallow
+  roots and UNC share roots. Show the full folder paths in the form. Store the digest and
+  redacted leaf labels, client and creation time outside repositories. Project grants expire
+  after 30 days. An unreadable or corrupt grant store authorizes nothing. Back up malformed
+  data on update and retain individually valid rows. Conversation and project grants for everything use the existing
   careful-card checks and session run limit. Without client forms keep the previous approval
-  behavior. Accept an answer only
+  behavior. Bound client form waits and open form tickets to `FORM_WAIT_SECONDS` (120 by default,
+  owner flag `mcp --form-wait`, 0 disables). A timeout leaves the decision pending. Before
+  the mode choice it releases the conversation lock without planning. Accept an answer only
   for a one-time ticket this server issued for that session and that exact text. The harness window
   (`window.py`) is an owner opt-in (`REVIT_HARNESS_WINDOW=1`), ask mode only, used only
   when the client cannot ask, with Cancel as the default and no keyboard shortcut that

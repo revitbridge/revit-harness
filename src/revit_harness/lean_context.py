@@ -20,6 +20,7 @@ from revit_harness.errors import ApiError
 from revit_harness.ports import VIEW_ID_HINT, VIEW_SWITCH_HINT, current, view_lister
 from revit_harness.questions import MAX_OPTION_INTEGER
 from revit_harness.session import RememberedSelection
+from revit_harness.trace import Redactor
 from revit_harness.views import ViewList
 
 
@@ -53,9 +54,83 @@ NO_TOOL_GUIDANCE = (
     "calling program writes the code."
 )
 EARLIER_RESULTS_GUIDANCE = ("Results of earlier executions in this session are in earlier_executions. "
-                            "Never propose a read whose result is already there.")
+                            "If the designer explicitly asks to run a tool again, call run with repeat: true.")
 SELECTION_SIZE_MESSAGE = f"Select 1 to {MAX_SELECTION} elements and request a new card."
 SELECTION_READBACK_SECONDS = 5
+
+
+EXECUTIONS_KEPT = 3
+REPEAT_READ_SECONDS = 300
+EXECUTION_RESULT_CHARS = 6000
+
+
+def _call_params(spec):
+    action = spec.get("action") or {}
+    if action.get("kind") == "run_tool":
+        return {**(spec.get("omitted_defaults") or {}),
+                **{p["name"]: p.get("value") for p in spec.get("parameters") or [] if isinstance(p, dict)}}
+    return {p["name"]: p.get("default") for p in (spec.get("save") or {}).get("parameters", [])}
+
+
+def call_digest(spec):
+    selection = spec.get("selection")
+    target = [selection["document_id"], selection["element_ids"]] if selection else None
+    fields = [spec["action"]["tool"], _call_params(spec), spec.get("snapshot_fingerprint"), target]
+    return hashlib.sha256(json.dumps(fields, sort_keys=True, default=str).encode("ascii")).hexdigest()
+
+
+def _bounded(text):
+    if len(text) <= EXECUTION_RESULT_CHARS:
+        return text
+    return (text[:EXECUTION_RESULT_CHARS]
+            + f" ... [cut by the host: {len(text)} characters in total, the first {EXECUTION_RESULT_CHARS} shown]")
+
+
+def remember_execution(session, receipt, read_version=None, *, spec=None):
+    """Keep what ran, with its result, for the planner's next turns in this session."""
+    spec = spec or session.confirmed_spec or session.spec
+    spec = spec if isinstance(spec, dict) else {}
+    action = spec.get("action") if isinstance(spec.get("action"), dict) else {}
+    params = _call_params(spec)
+    tool = (spec.get("save") or {}).get("name") or action.get("tool") or receipt.get("tool") or action.get("kind")
+    success = receipt.get("success") is True
+    try:
+        redactor = Redactor(*current().known_secrets())
+    except Exception:
+        redactor = Redactor()
+    clean_params = redactor.clean(params)
+    params_text = json.dumps(clean_params, ensure_ascii=False, default=str)
+    record = {"tool": one_line(redactor.clean(tool or "?"), 160), "success": success,
+              "params": clean_params if len(params_text) <= EXECUTION_RESULT_CHARS else _bounded(params_text)}
+    if success:
+        text = redactor.clean_text(json.dumps(receipt.get("result"), ensure_ascii=False, default=str))
+        record["result"] = _bounded(text)
+    else:
+        errors = [receipt.get("error"), receipt.get("message"), *(receipt.get("preconditions_failed") or [])]
+        record["error"] = redactor.clean_text(one_line("; ".join(str(e) for e in errors if e) or "failed", 600))
+    reusable = success and read_version is not None and action.get("kind") == "run_tool"
+    record["_key"] = call_digest(spec) if reusable else None
+    record["_write_count"] = read_version
+    record["_executed_at"] = current().clock.monotonic()
+    session.executions = [*session.executions, record][-EXECUTIONS_KEPT:]
+
+
+def shown_execution(record):
+    return {name: value for name, value in record.items() if not name.startswith("_")}
+
+
+def earlier_run(session, key):
+    """Find a recent successful execution of this exact proposal for the planner's nudge."""
+    if not session.executions:
+        return None
+    version = current().writes.read_version()
+    now = current().clock.monotonic()
+    for record in reversed(session.executions):
+        when = record.get("_executed_at")
+        if (record.get("_key") == key and record["_write_count"] == version
+                and when is not None and 0 <= now - when <= REPEAT_READ_SECONDS):
+            return record
+    return None
 
 
 def choice_source(parameter):

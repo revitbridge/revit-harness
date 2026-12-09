@@ -1,6 +1,5 @@
 """One planner, turn-local Revit facts and a receipt-driven report."""
 import asyncio
-import hashlib
 import json
 import re
 from contextlib import AsyncExitStack, aclosing
@@ -8,15 +7,16 @@ from dataclasses import replace
 
 from revit_bridge.validators.base import extract_ids
 
-from revit_harness.trace import Redactor
 from revit_harness.cards import OpenViewAction, OpenViewByIdAction, OpenViewSpec, card_json, escape_controls, view_preview
 from revit_harness.context import image_message, image_metadata
+from revit_harness.driver import repeat_advice
 from revit_harness.errors import ApiError
 from revit_harness.events import Event
 from revit_harness.lean_context import (
-    READ_CHARS, SHARED_VIEW_GUIDANCE, SHARED_VIEW_ID_GUIDANCE, Reads, compact, index, one_line, pack_line,
+    READ_CHARS, SHARED_VIEW_GUIDANCE, SHARED_VIEW_ID_GUIDANCE, Reads, call_digest, compact, earlier_run, index,
+    one_line, pack_line, shown_execution,
 )
-from revit_harness.lean_spec import ToolOutcome, bind_card, run_pack, targets_current_selection
+from revit_harness.lean_spec import ToolOutcome, bind_card, prepare_pack, read_prepared, targets_current_selection
 from revit_harness.llm import CallStats, LLMError, OutputLimitError, assistant_message, clean_surrogates, tool_message
 from revit_harness.models import LOOKER, PLANNER
 from revit_harness import written_code
@@ -96,6 +96,7 @@ class Turn:
         self.image_marker_cache = {}
         self.planner_seconds = 0.0  # time spent in this turn's planner model calls
         self.ran = []  # tools that ran in this turn, reported if the planner is stopped before it answers
+        self.run_calls = set()  # a second identical proposal in this turn bypasses the reminder
         self.repeated = None  # the earlier execution a run call of this turn repeated
         self.fresh = False  # whether any other call of this turn did something
 
@@ -297,7 +298,9 @@ def functions(shortened, *, can_look=False, can_open_view=False, can_list_views=
                        "get_element_parameters for views. If truncated, narrow the matched list with a filter. "
                        + (SHARED_VIEW_ID_GUIDANCE if can_open_by_id else SHARED_VIEW_GUIDANCE))
     tools = [
-        _function("run", "Read or propose one installed tool.", {"tool": string, "params": obj, "task": string}),
+        _function("run", "Read or propose one installed tool.",
+                  {"tool": string, "params": obj, "task": string, "repeat": {"type": "boolean"}},
+                  required=["tool", "params", "task"]),
         _function("query", query_help, {"kind": {"enum": kinds, "type": "string"}, "args": obj}),
         {"type": "function", "function": {"name": "ask", "description": "Show a choice form. Give option values from Revit reads; omit labels.",
                                          "parameters": questions}},
@@ -450,7 +453,8 @@ async def _no_tool_fits(args, session):
     return ToolOutcome({"accepted": True}, no_tool_event={"reason": reason, "nearest_tools": nearest})
 
 
-async def _dispatch(name, args, session, reads, lines, shortened, can_write_code=False, can_decline_code=False):
+async def _dispatch(name, args, run, reads, lines, shortened, can_write_code=False, can_decline_code=False):
+    session = run.session
     if args is None:
         raise ValueError("arguments must be a JSON object")
     if name == "describe" and shortened:
@@ -469,14 +473,25 @@ async def _dispatch(name, args, session, reads, lines, shortened, can_write_code
         reads.values.update(_options(data.get("items", [])))
         return ToolOutcome(_project({**data, "evidence_id": ident}))
     if name == "run":
-        outcome = await run_pack(args.get("tool"), args.get("params"), args.get("task"), session, reads=reads)
-        if outcome.spec_event and (earlier := repeated_read(session, outcome.spec_event)):
-            # The same read with the same values already ran here: answer from its result, no card.
-            return ToolOutcome({"already_ran": True, "message": "This exact call already ran in this session. "
-                                "Its result is below; do not propose it again. Go on with the next step.",
-                                **shown_execution(earlier)}, repeat=earlier)
-        if outcome.read_tool and outcome.result.get("success"):
-            reads.values.update(_options(outcome.result.get("result")))
+        repeat = args.get("repeat", False)
+        if type(repeat) is not bool:
+            raise ValueError("repeat must be a boolean")
+        outcome = await prepare_pack(args.get("tool"), args.get("params"), args.get("task"), session, reads=reads)
+        card = outcome.spec_event
+        if card:
+            if card.get("selection_target") and session.executions:
+                await bind_card(card, session)
+            key = call_digest(card["spec"])
+            repeat = repeat or key in run.run_calls
+            run.run_calls.add(key)
+            if not repeat and (earlier := earlier_run(session, key)):
+                return ToolOutcome({"already_ran": True, **shown_execution(earlier),
+                                    "message": "If the designer really asked to run it again, call run again with repeat: true."},
+                                   repeat=earlier)
+            if outcome.read_tool:
+                outcome = await read_prepared(outcome, session, reads)
+                if outcome.result.get("success"):
+                    reads.values.update(_options(outcome.result.get("result")))
         outcome.result = _project(outcome.result)
         return outcome
     if name == "ask":
@@ -649,7 +664,7 @@ async def planner(run, target, text, attachments):
                             async for event in stream:
                                 yield event
                 else:
-                    outcome = await _dispatch(call.name, args, session, reads, lines, shortened,
+                    outcome = await _dispatch(call.name, args, run, reads, lines, shortened,
                                               capabilities["can_write_code"], capabilities["can_decline_code"])
             except (ValueError, ApiError, OSError) as exc:
                 outcome = ToolOutcome(exc.payload if isinstance(exc, ApiError) else {"error": "invalid_args", "message": str(exc)})
@@ -694,8 +709,7 @@ async def planner(run, target, text, attachments):
         if not calls:
             if run.repeated and not run.fresh:
                 yield await run.only_repeated()
-                if advice := run.no_repeat():
-                    yield Event("token", advice)
+                yield Event("token", " " + repeat_advice(session.chinese))
             return
         if terminal:
             if found := terminal.no_tool_event:
@@ -709,7 +723,8 @@ async def planner(run, target, text, attachments):
                 yield Event("no_tool_fits", found)
                 yield Event("token", notice)
             elif card := terminal.spec_event:
-                await bind_card(card, session)
+                if "card_id" not in card:
+                    await bind_card(card, session)
                 card.update(run="confirm", run_reason="lean_needs_person")
                 yield Event("spec", card)
             else:
@@ -720,11 +735,13 @@ async def planner(run, target, text, attachments):
     notice = (f"已达到本轮 {limit} 次模型调用上限。最近的工具结果" if session.chinese else
               f"Turn ended at the limit of {limit} model requests. Latest tool result")
     latest = one_line(last_tool_error, TOOL_ERROR_TEXT) if last_tool_error else messages[-1]["content"][:READ_CHARS]
-    if run.repeated and not run.fresh:
+    only_repeated = run.repeated and not run.fresh
+    if only_repeated:
         yield await run.only_repeated()
     if run.agent:
         yield Event("planner_stopped", {"reason": "model_calls", "ran_tools": run.ran[-RAN_TOOLS:], **await run.nearest()})
-    yield Event("token", notice + ": " + latest + run.no_repeat())
+    advice = " " + repeat_advice(session.chinese) if only_repeated else run.no_repeat()
+    yield Event("token", notice + ": " + latest + advice)
 
 
 async def frames(run, target, text, attachments):
@@ -743,90 +760,6 @@ async def frames(run, target, text, attachments):
         return
     yield run.stage(PLANNER, target.model, "end")
     yield Event("done", None)
-
-
-EXECUTIONS_KEPT = 3
-REPEAT_READ_SECONDS = 300
-EXECUTION_RESULT_CHARS = 6000
-
-
-def _call_params(spec):
-    action = spec.get("action") or {}
-    if action.get("kind") == "run_tool":
-        return {**(spec.get("omitted_defaults") or {}),
-                **{p["name"]: p.get("value") for p in spec.get("parameters") or [] if isinstance(p, dict)}}
-    return {p["name"]: p.get("default") for p in (spec.get("save") or {}).get("parameters", [])}
-
-
-def _call_key(spec, params):
-    fields = [spec["action"]["tool"], params, spec.get("snapshot_fingerprint")]
-    return hashlib.sha256(json.dumps(fields, sort_keys=True, default=str).encode("ascii")).hexdigest()
-
-
-def _bounded(text):
-    if len(text) <= EXECUTION_RESULT_CHARS:
-        return text
-    return (text[:EXECUTION_RESULT_CHARS]
-            + f" ... [cut by the host: {len(text)} characters in total, the first {EXECUTION_RESULT_CHARS} shown]")
-
-
-def remember_execution(session, receipt, read_version=None):
-    """Keep what ran, with its result, for the planner's next turns in this session."""
-    spec = session.confirmed_spec or session.spec
-    spec = spec if isinstance(spec, dict) else {}
-    action = spec.get("action") if isinstance(spec.get("action"), dict) else {}
-    params = _call_params(spec)
-    tool = (spec.get("save") or {}).get("name") or action.get("tool") or receipt.get("tool") or action.get("kind")
-    success = receipt.get("success") is True
-    try:
-        redactor = Redactor(*current().known_secrets())
-    except Exception:
-        redactor = Redactor()
-    clean_params = redactor.clean(params)
-    params_text = json.dumps(clean_params, ensure_ascii=False, default=str)
-    record = {"tool": one_line(redactor.clean(tool or "?"), 160), "success": success,
-              "params": clean_params if len(params_text) <= EXECUTION_RESULT_CHARS else _bounded(params_text)}
-    if success:
-        text = redactor.clean_text(json.dumps(receipt.get("result"), ensure_ascii=False, default=str))
-        record["result"] = _bounded(text)
-    else:
-        errors = [receipt.get("error"), receipt.get("message"), *(receipt.get("preconditions_failed") or [])]
-        record["error"] = redactor.clean_text(one_line("; ".join(str(e) for e in errors if e) or "failed", 600))
-    reusable = success and read_version is not None and "selection" not in spec and action.get("kind") == "run_tool"
-    record["_key"] = _call_key(spec, params) if reusable else None
-    record["_write_count"] = read_version
-    record["_executed_at"] = current().clock.monotonic()
-    session.executions = [*session.executions, record][-EXECUTIONS_KEPT:]
-
-
-def shown_execution(record):
-    return {name: value for name, value in record.items() if not name.startswith("_")}
-
-
-def repeated_read(session, card):
-    """The earlier execution a proposed card repeats, when repeating it can tell nothing new: the
-    same declared read_only pack with the same values and project fingerprint, successful within
-    REPEAT_READ_SECONDS, with no intervening write attempt in any session. Selection targets,
-    written code and packs without a read_only declaration always get a card."""
-    spec = card.get("spec") or {}
-    action = spec.get("action") or {}
-    if not session.executions or card.get("selection_target") or "selection" in spec or action.get("kind") != "run_tool":
-        return None
-    try:
-        pack = current().revit.store.load(action["tool"])
-    except Exception:
-        return None
-    if not pack or not pack.read_only:
-        return None
-    key = _call_key(spec, _call_params(spec))
-    version = current().writes.read_version()
-    now = current().clock.monotonic()
-    for record in reversed(session.executions):
-        when = record.get("_executed_at")
-        if (record.get("_key") == key and record["_write_count"] == version
-                and when is not None and 0 <= now - when <= REPEAT_READ_SECONDS):
-            return record
-    return None
 
 
 def report(receipt, session):

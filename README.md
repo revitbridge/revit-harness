@@ -557,16 +557,21 @@ execution `tool`, `params`, `success` and `result` (the result as JSON text,
 at most 6000 characters, then ` ... [cut by the host: N characters in total,
 the first 6000 shown]`) or `error` for a failed run. Keys are redacted. Oversized
 `params` become JSON text cut to the same limit with the same marker.
-The planner can reuse a successful read from the last 300 seconds when the pack
-declares `read_only`, its values and project fingerprint match, and no session
-on this harness attempted a write during or after the read. A failed write also
-invalidates it. Selection targets and tools saved from written code get a card
-each time. If the turn ends with nothing but such repeats, the result carries
-`repeated_run: true`, `earlier_result` and, for a calling program,
-`nearest_tools` and the advice not to send the request again. A write always
-gets its card, however often it is proposed. The guard compares the project
-fingerprint (title, version, levels), so it cannot see a change the designer
-made by hand in Revit between the two requests.
+The harness never skips a call because it ran before. When the planner proposes
+the same tool, values, selection and project fingerprint as a successful run in
+this session within the last 300 seconds, it receives `already_ran: true` and
+the earlier result once. Calling `run` with `repeat: true`, or proposing the
+same call a second time in that turn, bypasses the reminder. A built-in reader
+with no selection target runs directly again and the next reminder uses its fresh
+result. A call that requires a card still produces one. When the planner finishes
+after just the reminder, the result includes `repeated_run: true`,
+`earlier_result` and guidance for requesting the repeat explicitly.
+
+The shared write counter advances on every execution attempt except a direct
+read, including failed attempts. An overlapping or intervening write prevents
+a reminder. The counter cannot see hand edits in Revit or writes through
+other programs connected to the same Revit, including the revit-bridge MCP
+server, a web host and the CLI.
 
 The MCP tool `harness_tools` lists the installed tools without asking a model
 or contacting Revit: `query` (optional words matched against names and
@@ -923,23 +928,36 @@ per-card approval behavior.
 The form has one required string enum, `approval_mode`. Clients using
 `input_required` receive `project_roots` for an advertised roots lookup and
 `approval_mode` for the designer's choice. Each reply uses the issued
-`request_state`. A stale or mismatched reply returns `invalid_approval_reply`.
+`request_state`. A mismatched or spent ticket returns `invalid_approval_reply`.
 A different change-capable call arriving while the choice is pending returns
 `approval_mode_pending` with a `next` instruction.
 
-The project comes from the client's MCP `roots/list`. The form displays only
-folder names. A grant applies to the complete set of roots, including in a
+The owner can set `mcp --form-wait SECONDS` for all client forms. The default
+is 120 seconds and 0 disables the deadline. An unanswered approval-mode form
+returns `approval_mode_unanswered` before planning. On an `input_required`
+client the next call gets a fresh form after the ticket expires. An unanswered
+card prompt returns a pending card with reason `approval_unanswered`. Retry
+with `harness_confirm`. Questions and tool reviews also stay pending on timeout.
+
+The project comes from the client's MCP `roots/list`. The approval form shows
+each full folder path. A home directory, a filesystem or drive root, a directory
+only one segment below that root, or a UNC share root makes the project ineligible.
+The project option requires a writable grant store outside Git checkouts.
+A grant applies to the complete set of roots, including in a
 multi-folder workspace. `harness_status` reports `grant_scope` as `none`,
 `conversation` or `project`, and `project_label` as the folder names or `null`.
 
-Run `revit-harness grants` to list the hash prefix, label and creation time.
+Grants expire 30 days after creation. Run `revit-harness grants` to list
+active grants with the hash prefix, folder label, client, creation and expiry.
 `revit-harness grants --revoke <prefix>` removes one unambiguous match.
 `revit-harness grants --revoke all` removes every stored grant. Revocation
 takes effect on subsequent approvals in running servers, too. The per-user
 file `<bridge data root>/harness/project_grants.json` stores a JSON object
 keyed by the SHA-256 digest of normalized roots. Each value contains `created`
-(UTC), `client` and `label`. Only the designer's answer in the client's form
-can create a project grant.
+(UTC), `client` and `label`. The label contains the final folder names.
+Only the designer's answer in the client's form can create a project grant.
+A malformed store grants nothing. The next update saves a `.bad` copy and
+retains individually valid rows.
 
 With **Ask each time**, the ordinary card prompt still offers two kinds of
 grant until the server restarts.
@@ -996,8 +1014,10 @@ When the client offers a form and then fails to show it, only `keep` from
 that call is applied; the relayed discards are not applied and stay pending,
 and the result says so. On a client that shows forms, a tool is discarded
 only by the designer's own answer. A declined form changes nothing.
-A keep ticked in the client's form records the tool name and current template
-digest. A relayed keep clears the pending row and leaves the tool careful.
+A keep ticked in the client's form records trust only if the installed template
+still matches the pending row's SHA-256. A mismatch leaves the tool pending and
+returns its reason under `not_kept`. A relayed keep clears the pending row and
+leaves the tool careful.
 An owner can trust an installed user pack with `revit-harness tools --trust NAME`,
 remove its record with `--untrust NAME`, and inspect the saved names and digests
 with `--list`. Records live in `harness/kept_tools.json` beside `new_tools.json`.

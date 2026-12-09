@@ -2,6 +2,8 @@
 import asyncio
 import json
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 from mcp import types
@@ -41,6 +43,67 @@ def choose(forms, choice):
     return answer
 
 
+async def test_unanswered_mode_releases_conversation_before_any_model_call(server, model):
+    """Mutations: hold the lock forever, mark asked on timeout, or plan under a default mode."""
+    host = server(form_wait=.08)
+    attempts = []
+
+    async def answer(ctx, params):
+        attempts.append(params)
+        if len(attempts) == 1:
+            await asyncio.Future()
+        return types.ElicitResult(action="decline")
+
+    async with designer(host, answer) as client:
+        held = await asyncio.wait_for(call(client, "request", message="Hello"), 3)
+        assert held["state"] == "error" and held["code"] == "approval_mode_unanswered"
+        assert held["next"] == "Tell the designer the approval form is waiting in the client, then send the same call again."
+        assert not model.requests
+        model.script("planner", text_turn("Ready."))
+        done = await asyncio.wait_for(call(client, "request", message="Hello"), 3)
+        assert done["state"] == "answered" and len(attempts) == 2 and len(model.requests) == 1
+
+
+async def test_open_mode_ticket_expires_without_planning(server, model):
+    """Mutations: retain the unanswered ticket forever, renew it on polling, or accept its late answer."""
+    host = server(form_wait=.15)
+    async with designer(host, choose([], 0), protocol="2026-07-28") as client:
+        async def request(message, **kwargs):
+            return await client.session.call_tool("harness_request", {"message": message},
+                                                  allow_input_required=True, **kwargs)
+        first = await request("One")
+        pending = (await request("Two")).structured_content
+        assert pending["code"] == "approval_mode_pending"
+        assert pending["next"] == "Tell the designer to answer the approval form in the client, then retry."
+        await asyncio.sleep(.17)
+        fresh = await request("Two")
+        assert MODE in fresh.input_requests and fresh.request_state != first.request_state
+        empty = await request("Two", request_state=fresh.request_state)
+        assert empty.structured_content["code"] == "approval_mode_unanswered" and not model.requests
+        late = await request("One", request_state=first.request_state, input_responses={
+            MODE: types.ElicitResult(action="accept", content={MODE: mcp_server.ALLOW_CONVERSATION})})
+        assert late.structured_content["code"] == "invalid_approval_reply" and not model.requests
+
+
+async def test_only_owner_can_disable_form_deadline(server, monkeypatch):
+    """Mutations: change the default, treat zero as an immediate deadline, or expose a tool argument."""
+    assert server().form_wait == mcp_server.FORM_WAIT_SECONDS == 120
+    captured = []
+    async def serve(options):
+        captured.append(options.form_wait)
+        return 0
+    monkeypatch.setattr(mcp_server, "serve", serve)
+    assert await asyncio.to_thread(cli.main, ["mcp", "--form-wait", ".25"]) == 0 and captured == [.25]
+    for bad in ("-1", "nan", "inf"):
+        assert cli.main(["mcp", "--form-wait", bad]) == 2
+    host = server(form_wait=0)
+    async with designer(host, choose([], 0), protocol="2026-07-28") as client:
+        for tool in (await client.list_tools()).tools:
+            assert "form_wait" not in tool.input_schema["properties"]
+        ticket = await client.session.call_tool("harness_request", {"message": "Hi"}, allow_input_required=True)
+        assert host.issued[ticket.request_state].expires is None
+
+
 async def test_initialize_and_list_roots_probe():
     uri = "file:///example/projects/Studio"
     seen = {}
@@ -64,6 +127,7 @@ async def test_initialize_and_list_roots_probe():
 @pytest.mark.parametrize("choice,scope", [(0, "none"), (1, "conversation"), (2, "project"),
                                           ("decline", "none"), ("cancel", "none")])
 async def test_first_change_asks_once_before_planning(server, model, choice, scope):
+    """Mutations: plan before choosing, default to a grant, or hide the full project path."""
     host, forms = server(), []
     pick = choose(forms, choice)
 
@@ -86,7 +150,8 @@ async def test_first_change_asks_once_before_planning(server, model, choice, sco
         assert "execution" in called
         assert [list(f) for f in forms if MODE in f] == [[MODE]]
         assert forms[0][MODE]["enum"] == ["Ask each time", "Allow everything in this conversation",
-                                          "Allow everything in this project (Studio, remembered)"]
+                                          "Allow everything in this project (/example/parent/Studio, remembered)"]
+        assert forms[0][MODE]["default"] == "Ask each time"
         assert len(forms) == (3 if scope == "none" else 1)
     suffix = {"project": "-project-grant", "conversation": "-grant", "none": ""}[scope]
     assert identities() == ["designer:mcp-call" + suffix, "designer:mcp" + suffix]
@@ -95,6 +160,7 @@ async def test_first_change_asks_once_before_planning(server, model, choice, sco
 
 @pytest.mark.parametrize("protocol", ["legacy", "2026-07-28"])
 async def test_project_grant_restart_isolation_and_live_revocation(server, capsys, protocol):
+    """Mutations: hide a folder in the form, store its path, or omit the client or expiry from the listing."""
     forms = []
     first = server()
     uris = [URI + "-" + FAKE_KEY, "file:///other/private/Annex"]
@@ -108,10 +174,12 @@ async def test_project_grant_restart_isolation_and_live_revocation(server, capsy
     assert len(digest) == 64
     row = rows[digest]
     assert row["label"] == "Studio-[redacted], Annex" and row["client"] == "Client [redacted]"
-    assert row["label"] in forms[0][MODE]["enum"][2]
+    option = forms[0][MODE]["enum"][2]
+    assert "/example/parent/Studio-[redacted]" in option and "/other/private/Annex" in option
     assert cli.main(["grants"]) == 0
     listing = capsys.readouterr().out
-    assert all(word in listing for word in (row["label"], row["created"], digest[:12]))
+    expiry = datetime.fromisoformat(row["created"]) + timedelta(days=30)
+    assert all(word in listing for word in (row["label"], row["created"], row["client"], expiry.isoformat(), digest[:12]))
     async with designer(server(), choose(forms, 0), uris=[uris[0]], protocol=protocol) as client:
         assert "granted" not in await call(client, "call", **LEVEL)
     forms.clear()
@@ -209,15 +277,23 @@ async def test_client_root_change_invalidates_project_authority(server, protocol
 
 
 async def test_project_store_cannot_write_inside_a_checkout(server, tmp_path, monkeypatch):
+    """Mutations: read a grant inside a checkout or offer the project choice there."""
     checkout = tmp_path / "checkout"
     checkout.mkdir()
     (checkout / ".git").touch()
     monkeypatch.setenv("REVIT_BRIDGE_DATA_DIR", str(checkout / "user-data"))
     forms = []
-    async with designer(server(), choose(forms, 2), uris=[URI]) as client:
+    store = ProjectGrants()
+    store.file.path.parent.mkdir(parents=True)
+    project = project_from_roots([URI], str)
+    rows = {project.digest: {"client": "Test", "label": project.label, "created": datetime.now(timezone.utc).isoformat()}}
+    store.file.write(rows)
+    async with designer(server(), choose(forms, 0), uris=[URI]) as client:
+        assert (await call(client, "status"))["grant_scope"] == "none"
         done = await call(client, "call", **LEVEL)
         assert "execution" in done and "granted" not in done and len(forms) == 2
-    assert not ProjectGrants().file.path.exists()
+        assert forms[0][MODE]["enum"] == [mcp_server.ASK_EACH, mcp_server.ALLOW_CONVERSATION]
+    assert store.file.read() == rows
 
 
 async def test_no_forms_no_project_authority(server):
@@ -290,3 +366,126 @@ def test_normalized_complete_roots_and_ambiguous_prefix(revit, capsys):
     assert capsys.readouterr().out.splitlines()[0].split()[0] == "a" * 63 + "1"
     assert cli.main(["grants", "--revoke", "aa"]) == 2 and len(store.entries()) == 2
     assert cli.main(["grants", "--revoke", "all"]) == 0 and not store.entries()
+
+
+@pytest.mark.parametrize("uri", ["file:///C:/", "file:///C:/Users", "file:///", "file:///home",
+                                 "file://server/share/", "file://server/c$", "file:///work/bad%01name",
+                                 "file:///work/a%2Fb", "file:///work/a%5cb", "file://not@host/share/studio"])
+def test_one_unsafe_root_prevents_project_identity(uri):
+    """Mutations: allow a drive or share root, a shallow path, controls, encoded separators or authority punctuation."""
+    assert project_from_roots([URI, uri], str) is None
+
+
+async def test_home_root_only_offers_a_conversation(server, monkeypatch, tmp_path):
+    """Mutation: grant the user's home or suppress a legitimate project below it."""
+    home = tmp_path / "designer"
+    monkeypatch.setattr(Path, "home", lambda: home)
+    assert project_from_roots([(home / "Studio").as_uri()], str).label == "Studio"
+    forms = []
+    async with designer(server(), choose(forms, 1), uris=[home.as_uri()]) as client:
+        assert (await call(client, "call", **LEVEL))["granted"]
+    assert forms[0][MODE]["enum"] == [mcp_server.ASK_EACH, mcp_server.ALLOW_CONVERSATION]
+
+
+async def test_project_choice_requires_a_writable_file(server):
+    """Mutation: offer a project grant when the file cannot be replaced."""
+    ProjectGrants().file.path.mkdir(parents=True)
+    forms = []
+    async with designer(server(), choose(forms, 0), uris=[URI]) as client:
+        await call(client, "call", **LEVEL)
+    assert forms[0][MODE]["enum"] == [mcp_server.ASK_EACH, mcp_server.ALLOW_CONVERSATION]
+
+
+async def test_later_writability_cannot_add_a_choice_to_an_issued_form(server, model):
+    """Mutation: reconstruct modern choices at reply time, authorizing a grant the form never offered."""
+    store = ProjectGrants()
+    store.file.path.mkdir(parents=True)
+    host = server()
+    async with designer(host, choose([], 0), uris=[URI], protocol="2026-07-28") as client:
+        args = {"message": "Hello"}
+        async def invoke(**retry):
+            return await client.session.call_tool("harness_request", args, allow_input_required=True, **retry)
+        roots = await invoke()
+        setup = await invoke(request_state=roots.request_state, input_responses={
+            mcp_server.ROOTS_KEY: types.ListRootsResult(roots=[types.Root(uri=URI)])})
+        options = setup.input_requests[MODE].params.requested_schema["properties"][MODE]["enum"]
+        assert len(options) == 2
+        store.file.path.rmdir()
+        model.script("planner", text_turn("Ready."))
+        result = await invoke(request_state=setup.request_state, input_responses={MODE: types.ElicitResult(
+            action="accept", content={MODE: "Allow everything in this project (/example/parent/Studio, remembered)"})})
+        assert result.structured_content["state"] == "answered" and not store.entries()
+
+
+async def test_expiry_is_thirty_days_from_creation(server):
+    """Mutations: honour an expired grant, expire it prematurely, or renew it on use."""
+    project = project_from_roots([URI], str)
+    store = ProjectGrants()
+    store.allow(project, "Designer")
+    rows = store.entries()
+    now = datetime.now(timezone.utc)
+    rows[project.digest]["created"] = (now - timedelta(days=30) + timedelta(minutes=1)).isoformat()
+    store.file.write(rows)
+    forms = []
+    async with designer(server(), choose(forms, 0), uris=[URI]) as client:
+        assert (await call(client, "call", **LEVEL))["granted"] and not forms
+    assert store.file.read() == rows
+    rows[project.digest]["created"] = (now - timedelta(days=30)).isoformat()
+    store.file.write(rows)
+    async with designer(server(), choose(forms, 0), uris=[URI]) as client:
+        assert "granted" not in await call(client, "call", **LEVEL)
+        assert MODE in forms[0]
+
+
+@pytest.mark.parametrize("damage", [{"extra": "field"}, {"created": "2026-01-01T00:00:00"}])
+@pytest.mark.parametrize("operation", ["allow", "revoke"])
+def test_invalid_rows_fail_closed_then_valid_rows_survive_repair(revit, damage, operation):
+    """Mutations: allow extra keys or a naive time, drop a valid sibling, or overwrite an earlier .bad copy."""
+    store = ProjectGrants()
+    project = project_from_roots([URI], str)
+    store.allow(project, "Designer")
+    valid = store.entries()
+    other = replace(project, digest="a" * 64)
+    rows = {**valid, other.digest: valid[project.digest], "b" * 64: {**valid[project.digest], **damage}}
+    store.file.write(rows)
+    original = store.file.path.read_bytes()
+    first_backup = store.file.path.with_suffix(".json.bad")
+    first_backup.write_bytes(b"prior backup")
+    assert not store.entries()
+    if operation == "allow":
+        store.allow(other, "New client")
+        assert store.entries()[other.digest]["client"] == "New client"
+    else:
+        assert store.revoke(other.digest) == 1 and other.digest not in store.entries()
+    assert store.entries()[project.digest] == valid[project.digest] and "b" * 64 not in store.file.read()
+    assert first_backup.read_bytes() == b"prior backup"
+    assert store.file.path.with_suffix(".json.bad.2").read_bytes() == original
+
+
+async def test_mode_form_error_never_grants_project(server):
+    """Mutation: interpret a failed elicitation as the project choice."""
+    async def answer(ctx, params):
+        if MODE in params.requested_schema["properties"]:
+            raise ValueError("Test form failed")
+        return types.ElicitResult(action="accept", content={"yes": True})
+    async with designer(server(), answer, uris=[URI]) as client:
+        result = await call(client, "call", **LEVEL)
+        assert result["execution"]["success"] and "granted" not in result
+        assert (await call(client, "status"))["grant_scope"] == "none"
+    assert not ProjectGrants().entries()
+
+
+@pytest.mark.parametrize("wrong", ["connection", "extra response"])
+async def test_mode_ticket_binds_connection_and_exact_response_keys(server, model, wrong):
+    """Mutations: share a mode ticket across connections, or accept unexpected input-response keys."""
+    host = server()
+    async with designer(host, choose([], 0), protocol="2026-07-28") as first:
+        async with designer(host, choose([], 0), protocol="2026-07-28") as other:
+            args = {"message": "Hello"}
+            ticket = await first.session.call_tool("harness_request", args, allow_input_required=True)
+            reply = types.ElicitResult(action="accept", content={MODE: mcp_server.ALLOW_CONVERSATION})
+            responses = {MODE: reply} if wrong == "connection" else {MODE: reply, "extra": reply}
+            client = other if wrong == "connection" else first
+            result = await client.session.call_tool("harness_request", args, allow_input_required=True,
+                                                    request_state=ticket.request_state, input_responses=responses)
+            assert result.structured_content["code"] == "invalid_approval_reply" and not model.requests

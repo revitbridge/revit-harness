@@ -200,7 +200,7 @@ class Blocked:
 def test_queued_diagnostics_are_dropped_when_the_writer_is_stuck(monkeypatch):
     """Mutations: write in the caller's thread, block when the queue is full, or lose the redaction."""
     stderr = Blocked()
-    monkeypatch.setattr(console.sys, "stderr", stderr)
+    monkeypatch.setattr(console, "_write_diagnostic", lambda fd, text: stderr.write(text + "\n"))
     redactor = Redactor("zz-or-v1-0f")
     output = console.Output(SimpleNamespace(json=False, debug=False), redactor).background(size=5)
     assert output.background() is output
@@ -210,6 +210,7 @@ def test_queued_diagnostics_are_dropped_when_the_writer_is_stuck(monkeypatch):
     assert time.monotonic() - started < 2 and stderr.entered.wait(5) and not stderr.lines
     stderr.release.set()
     output.queued.join()
+    output.flush()
     written = "".join(stderr.lines)
     assert "line 0 [redacted]" in written and "zz-or-v1-0f" not in written
     assert 1 <= written.count("line ") <= 7  # the one being written, the queue of five, and no more
@@ -221,8 +222,8 @@ async def test_a_turn_completes_while_stderr_is_not_being_read(server, model, mo
     """Mutation: write a diagnostic to stderr from the event loop, so a full pipe freezes the server."""
     stderr = Blocked()
     host = server("ask")
+    monkeypatch.setattr(console, "_write_diagnostic", lambda fd, text: stderr.write(text + "\n"))
     host.output.background()
-    monkeypatch.setattr(console.sys, "stderr", stderr)
     try:
         async with connect(host) as client:
             for number in range(1500):
@@ -234,6 +235,7 @@ async def test_a_turn_completes_while_stderr_is_not_being_read(server, model, mo
             assert stderr.entered.wait(5) and not stderr.lines
     finally:
         stderr.release.set()
+        host.output.flush()
 
 
 def test_the_mcp_server_queues_its_diagnostics_and_the_app_server_writes_utf8(monkeypatch):

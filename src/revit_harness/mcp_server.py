@@ -20,7 +20,7 @@ from revit_harness import __version__, cli, new_tools, window
 from revit_harness.config_file import ConfigError
 from revit_harness.console import Output
 from revit_harness.context import RawContext, context_error
-from revit_harness.driver import binding_label, raise_for_status, selection_preview
+from revit_harness.driver import binding_label, raise_for_status, repeat_advice, selection_preview
 from revit_harness.cards import (
     TASK_LIMIT, CodeSpec, OpenViewSpec, checked_lines, code_deletes, code_lingers, code_opaque, defaults_line,
     escape_controls, escaped_prefix, line_json,
@@ -46,7 +46,7 @@ INSTRUCTIONS = (
     "1. Routing. harness_tools lists the installed tools and their parameters (no model). When you know the tool, "
     "use harness_call. When no tool fits, write the code and submit it with harness_code. Use harness_request "
     "only for a sentence you cannot map to a tool: it asks the harness's own planner, which is slow. Never send "
-    "a request again after a result said not to (planner_budget, no_tool_fits, repeated_run, planner_output_cut). "
+    "a request again after a result said not to (planner_budget, no_tool_fits, planner_output_cut). "
     "harness_status checks the install and the connection. Do not read the package's source, import "
     "revit_harness or connect to Revit yourself.\n"
     "2. Approval. Only the designer approves a write, in the prompt this server opens in your client. When a "
@@ -102,6 +102,9 @@ FORM_KEY = "choose"
 FORM_MESSAGE = "revit-harness needs a choice before it can continue."
 MAX_OPEN_PROMPTS = 64
 MAX_PROMPTS_PER_CALL = 4
+FORM_WAIT_SECONDS = 120
+MODE_UNANSWERED = "Tell the designer the approval form is waiting in the client, then send the same call again."
+CARD_UNANSWERED = "Tell the designer the approval prompt is waiting in the client, then call harness_confirm again."
 ALL_TOOLS = "*"  # the grant for every tool; no tool has this name
 MAX_GRANTED_RUNS = 20  # then the designer is asked again, and may renew the grant
 MODE_KEY = "approval_mode"
@@ -122,6 +125,17 @@ class ApprovalConversation:
     allow_all: bool = False
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     pending: types.InputRequiredResult | None = None
+
+
+@dataclass
+class FormTicket:
+    connection: ApprovalConversation
+    key: str
+    binding: dict
+    expires: float | None
+
+    def expired(self):
+        return self.expires is not None and asyncio.get_running_loop().time() >= self.expires
 
 
 @asynccontextmanager
@@ -390,7 +404,7 @@ TURN_RESULT = {
                                                          "parameters, for harness_call or for considered."},
         "no_tool_reason": {"type": "string"},
         "next": {"type": "string", "description": "What to do next, in one line, when the result needs a next step."},
-        "repeated_run": {"type": "boolean", "description": "The planner only asked again for a read that already "
+        "repeated_run": {"type": "boolean", "description": "The planner only asked again for a tool that already "
                                                            "ran in this session; earlier_result holds its result."},
         "earlier_result": {"type": "object", "description": "With repeated_run: the tool, its parameters and the "
                                                             "result of the earlier execution."},
@@ -401,8 +415,9 @@ TURN_RESULT = {
                                                       "with their results as JSON text.",
                       "items": {"type": "object", "required": ["tool", "result"],
                                 "properties": {"tool": {"type": "string"}, "result": {"type": "string"}}}},
-        "code": {"type": "string", "description": "Machine-readable reason of an error or of a stopped planner."},
+        "code": {"type": "string", "description": "Machine-readable reason for an error, refusal or stopped planner."},
         "not_deleted": {"type": "object", "description": "Discarded names whose pack was left alone, with the reason."},
+        "not_kept": {"type": "object", "description": "Tools still pending review, with the reason each keep failed."},
         "errors": {"type": "array", "items": {"type": "object"}},
         "usage": {"type": "array", "items": {"type": "object"},
                   "description": "Calls, tokens and milliseconds grouped by role and model. Session totals on status."},
@@ -608,7 +623,9 @@ class MCPHost:
         self.project_grants = ProjectGrants()
         self.agent_reviewed = []  # careful changes run on the calling agent's review, this process only
         self.excluded = None
-        self.issued = {}  # ticket -> (hash of the prompt text, session id): approval prompts awaiting an answer
+        self.issued = {}
+        seconds = getattr(options, "form_wait", None)
+        self.form_wait = FORM_WAIT_SECONDS if seconds is None else seconds
         self.model_error = None
         self.prompt_error = None
         try:
@@ -685,7 +702,7 @@ class MCPHost:
                     result["agent_reviewed"] = list(self.agent_reviewed)
         except Exception as exc:
             result = error_result(session_id, exc, self.output)
-            if result["code"] in ("invalid_approval_reply", "approval_mode_pending"):
+            if result["code"] in ("invalid_approval_reply", "approval_mode_pending", "approval_mode_unanswered"):
                 result["next"] = result["text"]
         result = self.redactor.clean(result)
         return types.CallToolResult(structured_content=result, is_error=result.get("state") == "error",
@@ -695,7 +712,7 @@ class MCPHost:
         # Bind a continuation to the connection, root generation and exact invocation. Only a
         # digest of the validated arguments is retained while the client is displaying the form.
         state = ctx.lifespan_context
-        return {"kind": key, "conversation": state, "generation": state.generation,
+        return {"kind": key, "generation": state.generation,
                 "project": state.project if key == MODE_KEY else None,
                 "origin": type(args).__name__, "hash": prompt_hash(args.model_dump_json())}
 
@@ -713,16 +730,23 @@ class MCPHost:
         state = ctx.lifespan_context
         params = self.retry.get()
         responses = params.input_responses or {}
-        waiting = self.issued.get(params.request_state, {})
+        ticket = self.issued.get(params.request_state)
+        if ticket and (ticket.connection is not state or responses.keys() - {ticket.key}):
+            del self.issued[params.request_state]
+            raise ApiError(409, "invalid_approval_reply", "The form reply does not match its request. Retry the original call.")
+        waiting = ticket.binding if ticket else {}
         key = next((k for k in (ROOTS_KEY, MODE_KEY) if k in responses), None)
         if not key and waiting.get("kind") in (ROOTS_KEY, MODE_KEY):
             key = waiting["kind"]
         reply = None
         if key:
             issued = self.issued.pop(params.request_state, None)
-            if issued != self.scope_ticket(ctx, args, key) or responses.keys() - {key}:
+            if not issued or issued.binding != self.scope_ticket(ctx, args, key):
                 raise ApiError(409, "invalid_approval_reply", "The approval setup reply expired. Retry the original call.")
-            reply = responses.get(key, types.ElicitResult(action="cancel"))
+            if not issued.expired():
+                if key == MODE_KEY and key not in responses:
+                    raise ApiError(408, "approval_mode_unanswered", MODE_UNANSWERED)
+                reply = responses.get(key)
         if isinstance(args, (Tools, ReviewTools, Decline)):
             return None
         asks = self.mode == "ask" and can_ask(ctx)
@@ -773,26 +797,37 @@ class MCPHost:
     async def choose_mode(self, ctx, args, reply):
         state = ctx.lifespan_context
         project = state.project
-        choices = [ASK_EACH, ALLOW_CONVERSATION]
-        if project:
-            choices.append(f"Allow everything in this project ({project.label}, remembered)")
-        schema = {"type": "object", "required": [MODE_KEY], "properties": {
-            MODE_KEY: {"type": "string", "title": "Approval mode", "enum": choices, "default": ASK_EACH}}}
         entry = self.scope_ticket(ctx, args, MODE_KEY)
+        pending = state.pending
         if reply is None:
-            pending = state.pending
-            if pending and pending.request_state in self.issued:
-                if self.issued[pending.request_state] != entry:
-                    raise ApiError(409, "approval_mode_pending", "Finish the open approval mode form, then retry this call.")
-                return pending
+            if pending and (ticket := self.issued.get(pending.request_state)):
+                if not ticket.expired():
+                    if ticket.binding != entry:
+                        raise ApiError(409, "approval_mode_pending",
+                                       "Tell the designer to answer the approval form in the client, then retry.")
+                    return pending
+                del self.issued[pending.request_state]
+            choices = [ASK_EACH, ALLOW_CONVERSATION]
+            if project and await asyncio.to_thread(self.project_grants.writable):
+                choices.append(f"Allow everything in this project ({', '.join(project.folders)}, remembered)")
+            schema = {"type": "object", "required": [MODE_KEY], "properties": {
+                MODE_KEY: {"type": "string", "title": "Approval mode", "enum": choices, "default": ASK_EACH}}}
             try:
-                reply = await ctx.session.elicit_form(MODE_MESSAGE, schema, related_request_id=ctx.request_id)
+                reply = await self.elicit(ctx, MODE_MESSAGE, schema)
+            except TimeoutError:
+                raise ApiError(408, "approval_mode_unanswered", MODE_UNANSWERED) from None
             except NoBackChannelError:
                 request = types.ElicitRequest(params=types.ElicitRequestFormParams(message=MODE_MESSAGE, requested_schema=schema))
                 state.pending = self.issue(entry, request, MODE_KEY)
                 return state.pending
             except Exception:
                 reply = None
+        else:
+            if not pending or pending.request_state != self.retry.get().request_state:
+                raise ApiError(409, "invalid_approval_reply", "The approval setup reply expired. Retry the original call.")
+            # Writability may have changed. Use only the options actually offered on this ticket.
+            schema = pending.input_requests[MODE_KEY].params.requested_schema
+            choices = schema["properties"][MODE_KEY]["enum"]
         state.pending = None
         state.asked = True
         answer = form_replies(reply, {MODE_KEY: choices})
@@ -854,9 +889,9 @@ class MCPHost:
             elif (ticket := self.continued(args)) is not None:
                 # The client calls the same tool again with the designer's answer to a prompt
                 # this server issued during it: go on from there, do not start the turn again.
-                sid = ticket["sid"]
+                sid = ticket.binding["sid"]
                 answers = self.form_answers(ticket)
-                result = (await self.answer_form(ctx, sid, answers, ticket["ask_id"]) if answers
+                result = (await self.answer_form(ctx, sid, answers, ticket.binding["ask_id"]) if answers
                           else await self.service.thread_status(sid))
                 result = await self.follow(ctx, result, left_open=not answers)
             else:
@@ -935,11 +970,15 @@ class MCPHost:
         same rules are in the server instructions; a client may not show those."""
         steps = []
         confirm = (result.get("card") or {}).get("confirm") or {}
-        if confirm.get("reason") == AGENT_REVIEW:
+        if confirm.get("reason") == "approval_unanswered":
+            steps.append(CARD_UNANSWERED)
+        elif confirm.get("reason") == AGENT_REVIEW:
             steps.append(NEXT_REVIEW)
         elif result.get("state") == "card" and confirm.get("allowed") and self.mode == "ask":
             steps.append(NEXT_CONFIRM)
-        if (result.get("no_tool_fits") or result.get("planner_budget") or result.get("repeated_run")
+        if result.get("repeated_run"):
+            steps.append(repeat_advice())
+        elif (result.get("no_tool_fits") or result.get("planner_budget")
                 or result.get("code") == "planner_output_cut"):
             steps.append(NEXT_NO_PLANNER)
         if result.get("new_tools"):
@@ -983,6 +1022,8 @@ class MCPHost:
                 result.update(state="card", confirm=decision,
                               text=f"Confirmation refused ({reason}). The owner can run the same request in "
                                    "revit-harness chat or start the server with another confirmation mode.")
+                if reason == "approval_unanswered":
+                    result.update(code=reason, text="The approval prompt was not answered. The card is still pending.")
         return result
 
     async def prompt(self, spec, pack, structured):
@@ -1057,11 +1098,13 @@ class MCPHost:
         if can_ask(ctx):
             # 2026-07-28 clients take no request in the middle of a call: the call returns
             # "input required" with the prompt and the client calls again with the answer.
-            answer = self.answered(prompt)
-            if answer is not None:
-                return decided(answer)
             try:
-                reply = await ctx.session.elicit_form(prompt, schema, related_request_id=ctx.request_id)
+                answer = self.answered(prompt)
+                if answer is not None:
+                    return decided(answer)
+                reply = await self.elicit(ctx, prompt, schema)
+            except TimeoutError:
+                return "approval_unanswered"
             except NoBackChannelError:
                 # A one-time ticket: an answer counts only for a prompt this server issued, once.
                 self.issue({"kind": "approve", "sid": self.session_argument(), "hash": prompt_hash(prompt),
@@ -1113,10 +1156,15 @@ class MCPHost:
                 raise
             return await self.service.thread_status(sid)
 
+    async def elicit(self, ctx, message, schema):
+        async with asyncio.timeout(self.form_wait or None):
+            return await ctx.session.elicit_form(message, schema, related_request_id=ctx.request_id)
+
     def issue(self, entry, request, key):
         """Hand the client a prompt with a one-time ticket; the call returns input_required."""
         ticket = secrets.token_urlsafe(16)
-        self.issued[ticket] = entry
+        expires = asyncio.get_running_loop().time() + self.form_wait if self.form_wait and key != ROOTS_KEY else None
+        self.issued[ticket] = FormTicket(self.context.get().lifespan_context, key, entry, expires)
         while len(self.issued) > MAX_OPEN_PROMPTS:
             self.issued.pop(next(iter(self.issued)))
         self.asking.get()["result"] = types.InputRequiredResult(input_requests={key: request}, request_state=ticket)
@@ -1127,8 +1175,8 @@ class MCPHost:
         if not isinstance(args, (Request, Answer)):
             return None
         state = getattr(self.retry.get(), "request_state", None)
-        entry = self.issued.get(state) if isinstance(state, str) else None
-        if entry is None or entry["kind"] != "form" or entry["origin"] != type(args).__name__:
+        ticket = self.issued.get(state) if isinstance(state, str) else None
+        if ticket is None or ticket.binding["kind"] != "form" or ticket.binding["origin"] != type(args).__name__:
             return None
         return self.issued.pop(state)
 
@@ -1140,7 +1188,9 @@ class MCPHost:
         choices = {name: field["enum"] for name, field in schema["properties"].items()}
         message = self.redactor.clean(FORM_MESSAGE)
         try:
-            reply = await ctx.session.elicit_form(message, schema, related_request_id=ctx.request_id)
+            reply = await self.elicit(ctx, message, schema)
+        except TimeoutError:
+            return None
         except NoBackChannelError:
             request = types.ElicitRequest(params=types.ElicitRequestFormParams(message=message, requested_schema=schema))
             self.issue({"kind": "form", "sid": sid, "ask_id": form["ask_id"], "origin": type(self.origin.get()).__name__,
@@ -1154,7 +1204,7 @@ class MCPHost:
 
     def form_answers(self, ticket):
         responses = getattr(self.retry.get(), "input_responses", None) or {}
-        return form_replies(responses.get(FORM_KEY), ticket["choices"])
+        return form_replies(responses.get(FORM_KEY), ticket.binding["choices"]) if not ticket.expired() else None
 
     def session_argument(self):
         return self.confirming.get()
@@ -1166,9 +1216,11 @@ class MCPHost:
         # A ticket is spent by any use: right answer, wrong answer, other card, other session.
         issued = self.issued.pop(state, None) if isinstance(state, str) else None
         responses = getattr(params, "input_responses", None) or {}
-        if (not issued or issued["kind"] != "approve" or APPROVAL_KEY not in responses
-                or (issued["hash"], issued["sid"]) != (prompt_hash(prompt), self.session_argument())):
+        if (not issued or issued.binding["kind"] != "approve" or APPROVAL_KEY not in responses
+                or (issued.binding["hash"], issued.binding["sid"]) != (prompt_hash(prompt), self.session_argument())):
             return None  # never asked by this server, already used, or the card changed: ask again
+        if issued.expired():
+            raise TimeoutError
         reply = responses[APPROVAL_KEY]
         content = getattr(reply, "content", None)
         return content if getattr(reply, "action", None) == "accept" and isinstance(content, dict) else {}
@@ -1290,13 +1342,14 @@ class MCPHost:
         registry = getattr(self.h.ports.revit, "new_tools", None)
         return await asyncio.to_thread(registry.pending) if registry is not None else []
 
-    def review_answered(self, names):
-        """The designer's answer to the review form for exactly these names, else None."""
+    def review_answered(self, rows):
+        """The designer's answer for the pending rows shown in the form."""
         params = self.retry.get()
         state = getattr(params, "request_state", None)
         issued = self.issued.pop(state, None) if isinstance(state, str) else None
         responses = getattr(params, "input_responses", None) or {}
-        if not issued or issued["kind"] != "review" or REVIEW_KEY not in responses or issued["names"] != names:
+        if (not issued or issued.expired() or issued.binding["kind"] != "review" or REVIEW_KEY not in responses
+                or issued.binding["rows"] != rows):
             return None  # not issued here, already used, or the list changed: ask again
         return responses[REVIEW_KEY]
 
@@ -1347,13 +1400,15 @@ class MCPHost:
         if rest := len(pending) - len(shown):
             message += f" {rest} more remain for the next review."
         message = self.redactor.clean(message)
-        reply = self.review_answered(list(keys.values()))
+        reply = self.review_answered(shown)
         if reply is None:
             try:
-                reply = await ctx.session.elicit_form(message, schema, related_request_id=ctx.request_id)
+                reply = await self.elicit(ctx, message, schema)
+            except TimeoutError:
+                return result("The review form was not answered. The tools are still pending.", tools_to_review=listed)
             except NoBackChannelError:
                 request = types.ElicitRequest(params=types.ElicitRequestFormParams(message=message, requested_schema=schema))
-                self.issue({"kind": "review", "names": list(keys.values()), "origin": type(args).__name__},
+                self.issue({"kind": "review", "rows": shown, "origin": type(args).__name__},
                            request, REVIEW_KEY)
                 return result(waiting, tools_to_review=listed)  # replaced by the input-required result
             except Exception as exc:
@@ -1390,22 +1445,29 @@ class MCPHost:
 
         def work():
             left = {}
+            not_kept = {}
             for name in keep:
                 if designer_form:
-                    revit.new_tools.trust(revit.store, name)
+                    try:
+                        revit.new_tools.trust(revit.store, name, pending=rows[name])
+                    except ValueError as exc:
+                        not_kept[name] = str(exc)
                 else:
                     revit.new_tools.untrust(name)
             for name in discard:
                 revit.new_tools.untrust(name)
                 if (why := new_tools.discard(revit.store, rows[name])) is not None:
                     left[name] = why
-            revit.new_tools.remove([*keep, *discard])
-            return left
+            revit.new_tools.remove(discard if designer_form else [*keep, *discard])
+            return left, not_kept
 
-        left = await asyncio.to_thread(work)
+        left, not_kept = await asyncio.to_thread(work)
+        if not_kept:
+            extra["not_kept"] = not_kept
+            keep = [name for name in keep if name not in not_kept]
         gone = [name for name in discard if name not in left]
         parts = [label + ": " + ", ".join(names) for label, names in (("Kept", keep), ("Discarded", gone)) if names]
-        parts += [f"{name}: {why}" for name, why in left.items()]
+        parts += [f"{name}: {why}" for name, why in (left | not_kept).items()]
         text = ". ".join(parts) + "." if parts else "Nothing changed."
         return result(f"{note} {text}" if note else text, kept=keep, discarded=gone, not_deleted=left, **extra)
 

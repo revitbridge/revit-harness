@@ -2,6 +2,7 @@
 import argparse
 import asyncio
 import json
+import math
 import os
 import sys
 from collections import Counter
@@ -102,6 +103,8 @@ def _driving_options(commands):
     app.add_argument("--client-name", metavar="NAME")
     app.set_defaults(json=False, debug=False)
     mcp = commands.add_parser("mcp", help="serve the harness as MCP tools over stdio")
+    mcp.add_argument("--form-wait", type=float, metavar="SECONDS",
+                     help="maximum time to wait for a client form (default: 120 seconds, 0 for no limit)")
     mcp.add_argument("--confirm", choices=("ask", "auto", "client", "never"), default="ask",
                      help="'ask' prompts the designer (default). 'auto' refuses model cards and runs structured "
                           "calls within the exclusions and budget. 'client' trusts a client prompt. "
@@ -308,6 +311,9 @@ def main(argv: list[str] | None = None, *, reader=None) -> int:
         parser.error("subcommand not available in this version")
     try:
         args = parser.parse_args(argv)
+        if args.command == "mcp" and args.form_wait is not None:
+            if not math.isfinite(args.form_wait) or args.form_wait < 0:
+                raise _UsageError("--form-wait must be 0 (no limit) or a positive finite number of seconds.")
         if args.command == "mcp" and args.auto_budget is not None:
             if args.confirm != "auto":
                 raise _UsageError("--auto-budget requires --confirm auto.")
@@ -338,14 +344,16 @@ def main(argv: list[str] | None = None, *, reader=None) -> int:
                 registry.trust(ToolStore(), args.trust)
                 print(f"Trusted the current template of {args.trust}.")
             else:
-                registry.untrust(args.untrust)
-                print(f"Removed trust for {args.untrust}.")
+                if registry.untrust(args.untrust):
+                    print(f"Removed trust for {args.untrust}.")
+                else:
+                    print(f"No trust to remove for {args.untrust}.")
         except (ValueError, OSError, RuntimeError) as exc:
             print(str(exc) if isinstance(exc, ValueError) else "Could not access the kept tool record.", file=sys.stderr)
             return 2
         return 0
     if args.command == "grants":
-        from revit_harness.project_grants import ProjectGrants
+        from revit_harness.project_grants import ProjectGrants, expires_at
         store = ProjectGrants()
         if args.revoke is None:
             rows = store.entries()
@@ -354,7 +362,7 @@ def main(argv: list[str] | None = None, *, reader=None) -> int:
             prefixes = Counter(key[:12] for key in rows)
             for digest, row in sorted(rows.items()):
                 prefix = digest[:12] if prefixes[digest[:12]] == 1 else digest
-                print(f"{prefix}  {row['label']}  {row['created']}")
+                print(f"{prefix}  {row['label']}  {row['client']}  created {row['created']}  expires {expires_at(row).isoformat()}")
         else:
             try:
                 count = store.revoke(args.revoke)

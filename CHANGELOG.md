@@ -54,6 +54,15 @@
   `revit-harness grants` lists remembered grants and `--revoke <prefix|all>`
   removes them. Project executions use `designer:mcp-project-grant` or
   `designer:mcp-call-project-grant` and share the existing review and run limits.
+- Client forms have a 120-second deadline, configurable with the owner's
+  `mcp --form-wait SECONDS` (0 disables it). Unanswered approval forms leave
+  setup or the card pending. Expired mode tickets can be replaced on the next call.
+- The project form displays full paths and excludes home directories, shallow
+  roots and share roots. It offers project approval only with a writable store.
+  Project grants expire after 30 days. The grant listing includes client and
+  expiry. Store updates preserve a `.bad` backup and recover valid rows.
+- The stdio diagnostics writer uses its own copy of fd 2 so a full stderr
+  pipe on Windows allows the MCP SDK to initialize and the server to exit.
 - Written code. When no installed tool fits, the planner's new `write_code`
   function and the new MCP tool `harness_code` propose C#. The harness refuses
   a request that contains a configured key, code past 120 lines or 8,000
@@ -193,18 +202,15 @@
   JSON text (at most 6000 characters, cut with a marker that gives the total
   length), or the error text of a failed run; redacted and marked as data
   from the host. `last_execution` is unchanged.
-- A repeated `run` can reuse the result of a declared `read_only` pack with
-  the same values and project fingerprint. Any overlapping or subsequent write
-  attempt in any session, including a failed attempt, prevents reuse. Oversized
-  remembered parameters use the result's redacted, 6000-character preview.
-  Selection targets and written code always get their card. The planner's repeat call is answered
-  with the earlier result and the turn goes on. A turn that ends only
-  repeating reports `repeated_run: true` and `earlier_result` (new event
-  `repeated_run`; under `mcp` and `app-server` also `nearest_tools` and the
-  advice not to resend). A write always gets its card. Reads older than 300
-  seconds also get a fresh card because the designer can edit the model by hand.
-- The planner's system text says that earlier results are in the data block
-  and that a read whose result is there must not be proposed; where the
+- Within 300 seconds of a successful run, the planner receives the earlier
+  result once for the same tool, values, selection and project fingerprint.
+  An overlapping or intervening write attempt in any session prevents the
+  reminder. An explicit `repeat: true` or second identical call in the same
+  turn bypasses the reminder. Direct readers run again and other calls produce
+  their usual card. A turn ending after the reminder carries
+  `repeated_run: true`, `earlier_result` and advice on requesting the repeat.
+  Oversized remembered parameters use the result's redacted 6000-character preview.
+- The planner's system text points to earlier results and explicit repeats. Where the
   calling program writes the code, `no_tool_fits` is also to be called when
   the remaining step needs geometry or logic no tool offers.
 - The MCP `instructions` are now the complete operating protocol for the
@@ -231,8 +237,10 @@
   guidance, by-name card text and card IDs, and store no view IDs.
 - User tool grants require a matching SHA-256 of the current template in
   `harness/kept_tools.json`. The designer's review-form keep and the owner's
-  `revit-harness tools --trust NAME` record that digest. The owner can list
-  records with `--list` and remove one with `--untrust NAME`. Relayed keeps
+  `revit-harness tools --trust NAME` record that digest. A form keep checks
+  the digest against the pending review. A changed template stays pending
+  and appears with its reason in `not_kept`. The owner can list records with
+  `--list`. The `--untrust NAME` result says whether it removed trust. Relayed keeps
   settle pending reviews without granting trust. Missing or unreadable records,
   pending tools and template edits require review. Matching templates still
   pass through the three code guards and name lists. `harness_tools` marks a

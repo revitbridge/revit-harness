@@ -101,25 +101,35 @@ class NewTools:
             name = name.casefold()
             if digest is None:
                 if name not in rows:
-                    return
+                    return False
                 del rows[name]
             else:
                 rows[name] = digest
             self.kept_file.write(rows)
+            return True
 
-    def trust(self, store, name):
+    def trust(self, store, name, *, pending=None):
         if problem := tool_name_problem(name):
             raise ValueError(problem)
         origin, path = pack_origin(store, name)
         tool = store.load(name) if origin == "user" and path is not None else None
         if not tool or not isinstance(tool.code_template, str) or not tool.code_template.strip():
             raise ValueError("Trust requires an installed user tool with a readable template.")
-        self._update_kept(name, code_digest(tool.code_template))
+        digest = code_digest(tool.code_template)
+        if pending is None:
+            self._update_kept(name, digest)
+            return
+        with self.file.locked(required=True):
+            rows = self.pending(strict=True)
+            if pending not in rows or pending.get("code_sha256") != digest:
+                raise ValueError("Template or review row changed since the tool was saved.")
+            self._update_kept(name, digest)
+            self.file.write({"tools": [row for row in rows if row != pending]})
 
     def untrust(self, name):
         if problem := tool_name_problem(name):
             raise ValueError(problem)
-        self._update_kept(name, None)
+        return self._update_kept(name, None)
 
     def add(self, *, name: str, description: str, task: str, code: str) -> dict:
         row = {"name": name, "description": description, "task": task,

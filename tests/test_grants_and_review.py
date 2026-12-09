@@ -1,4 +1,5 @@
 """Standing grants, the calling agent's review of careful cards, and the designer's review of new tools."""
+import asyncio
 import json
 import shutil
 from pathlib import Path
@@ -255,8 +256,64 @@ def seed(host, *names, description="Does {name}."):
         revit.new_tools.add(name=name, description=text, task="Task of " + name, code="return 1;")
 
 
+async def test_unanswered_card_refunds_a_reservation_and_can_be_confirmed(server, model, monkeypatch):
+    """Mutations: fall back to a window, spend a reserved run, or drop the card after a prompt timeout."""
+    host = server(form_wait=.08)
+    elicit = host.elicit
+    prompts = []
+
+    async def reserving(ctx, message, schema):
+        if "yes" in schema["properties"] and not prompts:
+            host.granted_runs += 1
+            host.asking.get()["spent"] = True
+        return await elicit(ctx, message, schema)
+
+    async def answer(ctx, params):
+        prompts.append(params)
+        if len(prompts) == 1:
+            await asyncio.Future()
+        return types.ElicitResult(action="accept", content={"yes": True})
+
+    monkeypatch.setattr(host, "elicit", reserving)
+    async with connect(host, answer) as client:
+        card = await grid_card(client, model)
+        sid = card["session_id"]
+        held = await asyncio.wait_for(call(client, "confirm", session_id=sid), 3)
+        assert held["confirm"]["reason"] == held["code"] == "approval_unanswered"
+        assert held["state"] == "card" and held["card"]["card_id"] == card["card"]["card_id"]
+        assert held["next"] == "Tell the designer the approval prompt is waiting in the client, then call harness_confirm again."
+        assert not identities() and host.granted_runs == 0
+        assert (await call(client, "confirm", session_id=sid))["execution"]["success"]
+
+
+async def test_unanswered_review_keeps_even_relayed_choices_pending(server):
+    """Mutation: use the relayed keep or discard after a review form times out."""
+    host = server(form_wait=.08)
+    seed(host, "tool_a", "tool_b")
+    async def unanswered(ctx, params):
+        await asyncio.Future()
+    async with connect(host, unanswered) as client:
+        result = await asyncio.wait_for(call(client, "review_tools", keep=["tool_a"], discard=["tool_b"]), 3)
+        assert result["still_pending"] == ["tool_a", "tool_b"] and result["kept"] == result["discarded"] == []
+        assert len(await host.pending_tools()) == 2
+
+
+async def test_keep_checks_the_digest_of_what_ran_and_leaves_changed_tool_pending(server):
+    """Mutation: trust the replacement template on disk or remove its pending row on a failed keep."""
+    host = server()
+    seed(host, "tool_a", "tool_b")
+    revit = host.h.ports.revit
+    revit.store.solidify(name="tool_a", code="return 2;", description="Changed after execution.")
+    async with connect(host, accepting([], {"t1": True, "t2": True})) as client:
+        result = await call(client, "review_tools")
+    assert result["kept"] == ["tool_b"] and result["still_pending"] == ["tool_a"]
+    assert "changed" in result["not_kept"]["tool_a"].lower()
+    assert [row["name"] for row in revit.new_tools.pending()] == ["tool_a"]
+    assert revit.new_tools.kept() == {"tool_b": new_tools.code_digest("return 1;")}
+
+
 async def test_only_the_owner_command_or_a_form_can_trust_a_template(server, capsys):
-    """Mutations: trust a dropped-in pack, ignore edits after keeping, or skip CLI revocation."""
+    """Mutations: trust a dropped-in pack, ignore edits, or report that a missing trust entry was removed."""
     host = server("ask")
     revit = host.h.ports.revit
     name = "OwnerPack"
@@ -274,6 +331,8 @@ async def test_only_the_owner_command_or_a_form_can_trust_a_template(server, cap
     assert row()["kept"]
     assert cli.main(["tools", "--untrust", name.upper()]) == 0
     assert row()["careful"] and "kept" not in row()
+    assert cli.main(["tools", "--untrust", name]) == 0
+    assert "No trust to remove" in capsys.readouterr().out
     async with connect(host) as client:
         for tool in (await client.list_tools()).tools:
             assert not {"trust", "untrust", "kept", "designer_form"} & tool.input_schema["properties"].keys()

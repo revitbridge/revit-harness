@@ -12,7 +12,7 @@ from revit_harness.cards import TASK_LIMIT, CardSpec, SelectionSpec, one_line, s
 from revit_harness.direct_reads import try_read
 from revit_harness.driver import binding_label, selection_preview
 from revit_harness.errors import ApiError
-from revit_harness.lean_context import Reads, choice_source, compact, current_selection
+from revit_harness.lean_context import Reads, choice_source, compact, current_selection, remember_execution
 from revit_harness.ports import current
 
 
@@ -162,7 +162,7 @@ def _sketch_matches(pack, params, points):
     return matches
 
 
-async def run_pack(tool, params, task, session, *, reads=None, direct=False):
+async def prepare_pack(tool, params, task, session, *, reads=None, direct=False):
     """Build and validate the same pack spec for model proposals and structured calls."""
     revit = current().revit
     pack = load_pack(tool)
@@ -246,14 +246,6 @@ async def run_pack(tool, params, task, session, *, reads=None, direct=False):
     if errors or not report.ready:
         return ToolOutcome({"error": "invalid_spec", "errors": [e.model_dump() for e in errors],
                             "reconcile": report.model_dump()})
-    if pack.read_only and builtin and not selection_target:
-        result = await try_read(spec, session)
-        if result is None:
-            raise ValueError(f"{name} is unavailable for direct read on this device")
-        if result.get("success") and result.get("evidence_id"):
-            reads.record_reader(name, result)
-        return ToolOutcome(result, read_tool=name)
-
     event = {"spec": spec.model_dump(mode="json"), "errors": [e.model_dump() for e in errors],
              "reconcile": report.model_dump(mode="json")}
     if direct:
@@ -261,4 +253,24 @@ async def run_pack(tool, params, task, session, *, reads=None, direct=False):
     if selection_target:
         event["selection_target"] = True
         event["selection_param"] = selection_param
-    return ToolOutcome({"accepted": report.ready}, spec_event=event)
+    reader = name if pack.read_only and builtin and not selection_target else None
+    return ToolOutcome({"accepted": report.ready}, spec_event=event, read_tool=reader)
+
+
+async def read_prepared(outcome, session, reads):
+    name = outcome.read_tool
+    spec = outcome.spec_event["spec"]
+    version = current().writes.read_version()
+    result = await try_read(stored_spec(spec), session)
+    if result is None:
+        raise ValueError(f"{name} is unavailable for direct read on this device")
+    if result.get("success"):
+        remember_execution(session, result, version, spec=spec)
+        if reads is not None and result.get("evidence_id"):
+            reads.record_reader(name, result)
+    return ToolOutcome(result, read_tool=name)
+
+
+async def run_pack(tool, params, task, session, *, reads=None, direct=False):
+    outcome = await prepare_pack(tool, params, task, session, reads=reads, direct=direct)
+    return await read_prepared(outcome, session, reads) if outcome.read_tool else outcome

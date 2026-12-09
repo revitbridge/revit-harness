@@ -5,6 +5,12 @@ from revit_harness.errors import ApiError
 from revit_harness.session import MAX_MESSAGE_CHARS
 
 
+def repeat_advice(chinese=False):
+    if chinese:
+        return "已附上先前的结果\u3002如需再次运行该工具\uff0c请明确提出\u3002"
+    return "The earlier result is attached. If you want to run the tool again, ask explicitly."
+
+
 def selection_preview(ids, chinese):
     limit = 20
     count = len(ids)

@@ -1,15 +1,16 @@
-"""Results of earlier executions reach the planner's next turns, an identical read is not asked
-again, kept user tools are careful only for what their code does, and the server tells the
-calling agent what to do next."""
+"""Session execution history, repeat proposals, kept user tools and guidance for the calling agent."""
 import copy
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import yaml
 from revit_bridge.evidence.ledger import Ledger
 
-from revit_harness import cli, lean, mcp_server, ports
+from revit_harness import cli, lean_context, mcp_server, ports
+from revit_harness.driver import repeat_advice
+from revit_harness.lean_context import call_digest, earlier_run
 from revit_harness.session import Session
 from tests.fake_model import FAKE_KEY, text_turn, tool_turn
 from tests.test_engine import data, harness
@@ -22,8 +23,8 @@ WRITER = "// PinMarker\nwall.Pinned = true;\nreturn 1;"
 DELETER = "var gone = document.Delete(new ElementId(7L));\nreturn gone.Count;"
 
 
-def declared_reader(store, name="read_tops"):
-    store.solidify(name=name, code=READER, description="Reads wall tops.")
+def declared_reader(store, name="read_tops", code=READER):
+    store.solidify(name=name, code=code, description="Reads wall tops.")
     path = store.path_of(name)
     pack = yaml.safe_load(path.read_text(encoding="utf-8"))
     path.write_text(yaml.safe_dump({**pack, "read_only": True}), encoding="utf-8")
@@ -72,21 +73,21 @@ def test_later_turns_of_the_session_see_the_result_of_what_ran(harness, runner, 
         assert json.loads(item["result"]) == {"Status": "Created", "ElementId": 4242}
         assert not any(name.startswith("_") for name in item)
     system = model.requests[-1]["messages"][0]["content"]
-    assert "Never propose a read whose result is already there." in system
+    assert "call run with repeat: true" in system
 
 
 def remembered(result=None, **receipt):
     session = Session("s")
     session.confirmed_spec = {"action": {"kind": "run_tool", "tool": "read_tops"}, "parameters": [],
                               "snapshot_fingerprint": "f1"}
-    lean.remember_execution(session, {"success": True, "tool": "read_tops", "result": result, **receipt})
+    lean_context.remember_execution(session, {"success": True, "tool": "read_tops", "result": result, **receipt})
     return session
 
 
 @pytest.fixture
 def record_ports(monkeypatch):
     ports = SimpleNamespace(clock=SimpleNamespace(monotonic=lambda: 100.), known_secrets=lambda: (), revit=None)
-    monkeypatch.setattr(lean, "current", lambda: ports)
+    monkeypatch.setattr(lean_context, "current", lambda: ports)
     return ports
 
 
@@ -95,7 +96,7 @@ def test_a_long_result_is_cut_with_a_marker_and_its_total_length(record_ports):
     rows = [{"id": i, "top": 3000.5} for i in range(2000)]
     total = len(json.dumps(rows, ensure_ascii=False))
     record, = remembered(rows).executions
-    limit = lean.EXECUTION_RESULT_CHARS
+    limit = lean_context.EXECUTION_RESULT_CHARS
     assert record["result"].startswith(json.dumps(rows, ensure_ascii=False)[:limit])
     assert record["result"].endswith(f" ... [cut by the host: {total} characters in total, the first {limit} shown]")
     assert len(record["result"]) < limit + 100
@@ -118,7 +119,7 @@ def test_a_failed_execution_carries_its_error_and_only_the_last_three_are_kept(r
     assert failed["success"] is False and failed["error"] == "Wall 12 has no top constraint." and "result" not in failed
     assert failed["_key"] is None  # a failed run is never what a repeat is answered from
     for number in range(4):
-        lean.remember_execution(session, {"success": True, "tool": "read_tops", "result": number})
+        lean_context.remember_execution(session, {"success": True, "tool": "read_tops", "result": number})
     assert [record["result"] for record in session.executions] == ["1", "2", "3"]
 
 
@@ -147,15 +148,31 @@ def test_an_identical_read_is_answered_from_the_session_and_gets_no_card(harness
     assert not data(events, "repeated_run")
 
 
-def test_flip_gets_its_card_twice(harness, runner, model, revit, local):
-    """Mutation: infer read-only from C# text and skip the second flipFacing call."""
-    local.store.solidify(name="flip_wall", code="i.flipFacing(); return 1;", description="Flips the wall.")
+@pytest.mark.parametrize("claims_read_only", [False, True])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_flip_it_back(harness, runner, model, revit, local, claims_read_only, explicit):
+    """Mutations: skip a user-declared reader, nudge writers forever, or ignore an explicit repeat."""
+    code = "i.flipFacing(); return 1;"
+    if claims_read_only:
+        declared_reader(local.store, "flip_wall", code)
+    else:
+        local.store.solidify(name="flip_wall", code=code, description="Flips the wall.")
     h = harness()
     session = h.session()
     executed(h, runner, model, session, "flip_wall")
-    events = ask(h, runner, model, session, run_turn("flip_wall"), text="Flip it again.")
+    repeat = tool_turn(("run", {"tool": "flip_wall", "params": {}, "task": "Flip it back", "repeat": True}))
+    events = ask(h, runner, model, session, run_turn("flip_wall"), repeat if explicit else run_turn("flip_wall"),
+                 text="Flip it back.")
+    nudge = json.loads(model.requests[1]["messages"][-1]["content"])
+    assert nudge["already_ran"] is True and "repeat: true" in nudge["message"] and "4242" in nudge["result"]
+    schema = next(t["function"]["parameters"] for t in model.requests[1]["tools"] if t["function"]["name"] == "run")
+    assert schema["properties"]["repeat"]["type"] == "boolean" and "repeat" not in schema["required"]
     card, = data(events, "spec")
     assert card["spec"]["action"]["tool"] == "flip_wall" and not data(events, "repeated_run")
+    assert data(runner.run(h.collect(h.confirm, session)), "execution")[0]["success"]
+    assert len(Ledger().recent()) == 2
+    events = ask(h, runner, model, session, repeat)
+    assert data(events, "spec") and len(model.requests) == 1
 
 
 def test_a_read_is_asked_again_after_a_write_or_in_another_project(harness, runner, model, revit, local):
@@ -170,16 +187,89 @@ def test_a_read_is_asked_again_after_a_write_or_in_another_project(harness, runn
     changed = copy.deepcopy(spec)
     changed["omitted_defaults"] = {"level": "L2"}
     with ports.use(h.ports):
-        assert lean.repeated_read(session, {"spec": spec}) is session.executions[0]
-        assert lean.repeated_read(session, {"spec": {**spec, "snapshot_fingerprint": "another"}}) is None
-        assert lean.repeated_read(session, {"spec": changed}) is None
-        assert lean.repeated_read(session, {"spec": spec, "selection_target": True}) is None
-        local.store.solidify(name="read_tops", code=READER, description="Reader declaration withdrawn.")
-        assert lean.repeated_read(session, {"spec": spec}) is None
-        declared_reader(local.store)
+        assert earlier_run(session, call_digest(spec)) is session.executions[0]
+        assert earlier_run(session, call_digest({**spec, "snapshot_fingerprint": "another"})) is None
+        assert earlier_run(session, call_digest(changed)) is None
+        assert earlier_run(session, call_digest({**spec, "selection": {"document_id": "a", "element_ids": [1]}})) is None
     executed(h, runner, model, session, "pin_wall")
     events = ask(h, runner, model, session, run_turn("read_tops"), text="Read again.")
     assert data(events, "spec") and not data(events, "repeated_run")
+
+
+def test_selection_execution_never_answers_a_whole_model_card(harness, runner, model, selection):
+    """Mutation: omit selection from the executed digest or match before binding the proposed selection."""
+    h = harness()
+    session = h.session()
+    executed(h, runner, model, session, "zoom_to_elements")
+    spec = session.confirmed_spec
+    assert "selection" in spec
+    with ports.use(h.ports):
+        assert earlier_run(session, call_digest({k: v for k, v in spec.items() if k != "selection"})) is None
+    events = ask(h, runner, model, session, run_turn("zoom_to_elements"), text_turn("Already zoomed."))
+    assert data(events, "repeated_run")
+    selection.update(ids=["77"], count=1)
+    events = ask(h, runner, model, session, run_turn("zoom_to_elements"))
+    assert data(events, "spec")[0]["spec"]["selection"]["element_ids"] == [77]
+
+
+def assert_two_direct_level_reads(events):
+    assert not data(events, "spec") and not data(events, "questions")
+    first, second = [event["read"]["result"] for event in data(events, "tool") if "read" in event]
+    assert first["success"] and second["success"]
+    assert first["evidence_id"] != second["evidence_id"]
+    rows = Ledger().recent()
+    assert [row["id"] for row in rows] == [second["evidence_id"], first["evidence_id"]]
+    assert all(row["success"] and row["tool"] == "query_levels" and row["confirmed_by"] == "host:read-only"
+               for row in rows)
+
+
+def test_builtin_reader_runs_directly_on_explicit_repeat(harness, runner, model, monkeypatch):
+    """Mutations: execute before nudging, issue a card on explicit repeat, or remember the stale result."""
+    h = harness()
+    session = h.session()
+    read = run_turn("query_levels")
+    first = ask(h, runner, model, session, read, text_turn("Done."))
+    updated = [{"Id": 3, "Name": "Roof", "ElevationMm": 7000}]
+    monkeypatch.setattr("tests.fake_revit.LEVELS_RESULT", updated)
+    nudged = ask(h, runner, model, session, read, text_turn("Reported."))
+    assert json.loads(model.requests[1]["messages"][-1]["content"])["already_ran"] is True
+    earlier, = data(nudged, "repeated_run")
+    assert json.loads(earlier["earlier"]["result"]) != updated
+
+    repeat = tool_turn(("run", {"tool": "query_levels", "params": {}, "task": "Read again", "repeat": True}))
+    second = ask(h, runner, model, session, repeat, text_turn("Done."))
+    assert_two_direct_level_reads(first + nudged + second)
+    assert json.loads(model.requests[1]["messages"][-1]["content"])["result"] == updated
+    events = ask(h, runner, model, session, read, text_turn("Reported."))
+    latest, = data(events, "repeated_run")
+    assert json.loads(latest["earlier"]["result"]) == updated
+
+
+def test_second_identical_direct_read_in_one_turn_runs_directly(harness, runner, model):
+    """Mutations: nudge or issue a card on a turn's second identical direct read."""
+    h = harness()
+    session = h.session()
+    read = run_turn("query_levels")
+    events = ask(h, runner, model, session, read, read, text_turn("Done."))
+    assert_two_direct_level_reads(events)
+
+
+@pytest.mark.anyio
+async def test_structured_direct_read_can_nudge_a_later_planner_turn(server, model):
+    """Mutation: remember direct reader results only when the planner invoked the reader."""
+    async with connect(server()) as client:
+        first = await call(client, "call", tool="query_levels", params={})
+        assert first["execution"]["success"]
+        model.script("planner", run_turn("query_levels"), text_turn("Reported."))
+        repeat = await call(client, "request", session_id=first["session_id"], message="Which levels?")
+        assert repeat["repeated_run"] and repeat["earlier_result"]["tool"] == "query_levels"
+
+
+def test_readme_explains_repeat_choice_and_counter_scope():
+    """Mutation: document automatic skipping, or omit writes from other Revit programs."""
+    readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8").lower()
+    for phrase in ("the harness never skips a call", "revit-bridge mcp", "web host", "the cli"):
+        assert phrase in readme
 
 
 def test_repeat_read_expires_after_300_seconds(harness, runner, model, local):
@@ -202,10 +292,10 @@ def test_memory_bounds_and_redacts_params_including_the_private_key(record_ports
     session = Session("s")
     session.confirmed_spec = {"action": {"kind": "run_tool", "tool": "reader"},
                               "omitted_defaults": {"label": FAKE_KEY + "w" * 40_000}}
-    lean.remember_execution(session, {"success": True}, read_version=0)
+    lean_context.remember_execution(session, {"success": True}, read_version=0)
     record, = session.executions
     assert "[redacted]" in record["params"] and "[cut by the host:" in record["params"]
-    assert FAKE_KEY not in repr(record) and len(repr(record)) < lean.EXECUTION_RESULT_CHARS + 400
+    assert FAKE_KEY not in repr(record) and len(repr(record)) < lean_context.EXECUTION_RESULT_CHARS + 400
 
 
 @pytest.mark.anyio
@@ -217,7 +307,7 @@ async def test_write_in_another_session_invalidates_a_remembered_reader(server, 
     revit = host.h.ports.revit
     declared_reader(revit.store)
     revit.new_tools.trust(revit.store, "read_tops")
-    revit.store.solidify(name="pin_wall", code=WRITER, description="Pins the wall.")
+    declared_reader(revit.store, "pin_wall", WRITER)  # even a falsely flagged structured write counts
     revit.new_tools.trust(revit.store, "pin_wall")
     host.grants = {STAR}
     async with connect(host, accepting([])) as client:
@@ -260,17 +350,16 @@ def test_read_overlapping_a_write_is_never_reusable():
         assert counter.read_version() != earlier
 
 
-def test_saved_written_reader_always_gets_its_card(harness, runner, model):
+def test_first_run_of_a_saved_tool_is_distinct_from_execute_code(harness, runner, model):
     """Mutation: infer a reader from execute_code or from the code template of its saved pack."""
     h = harness()
     session = h.session()
     first = ask(h, runner, model, session, tool_turn(("write_code", ARGS)))
     assert data(first, "spec")
     assert data(runner.run(h.collect(h.confirm, session)), "execution")[0]["success"]
-    for _ in range(2):
-        again = ask(h, runner, model, session, run_turn(ARGS["name"]), text_turn("Reused the written tool."))
-        assert data(again, "spec") and not data(again, "repeated_run")
-        assert data(runner.run(h.collect(h.confirm, session)), "execution")[0]["success"]
+    again = ask(h, runner, model, session, run_turn(ARGS["name"]))
+    assert data(again, "spec") and not data(again, "repeated_run")
+    assert data(runner.run(h.collect(h.confirm, session)), "execution")[0]["success"]
 
 
 # -- T5-4: kept user tools -----------------------------------------------------------------------
@@ -361,7 +450,7 @@ async def test_each_state_that_needs_a_next_step_says_it(server):
     assert step({"state": "card", "card": {"confirm": {"allowed": True}}}) == mcp_server.NEXT_CONFIRM
     review = step({"state": "card", "card": {"confirm": {"allowed": False, "reason": "agent_review_required"}}})
     assert review == mcp_server.NEXT_REVIEW and "card_id" in review
-    for state in ({"no_tool_fits": True}, {"planner_budget": True}, {"repeated_run": True},
+    for state in ({"no_tool_fits": True}, {"planner_budget": True},
                   {"state": "error", "code": "planner_output_cut"}):
         assert step(state) == mcp_server.NEXT_NO_PLANNER, state
         assert "harness_call" in step(state) and "harness_code" in step(state)
@@ -403,8 +492,9 @@ async def test_a_turn_that_only_repeats_tells_the_agent_so(server, model):
         again = await call(client, "request", message="Now make the slab.", session_id=card["session_id"])
     assert again["state"] == "answered" and again["repeated_run"] is True and "card" not in again
     assert again["earlier_result"]["tool"] == "kept_reader" and "4242" in again["earlier_result"]["result"]
-    assert again["next"] == mcp_server.NEXT_NO_PLANNER and isinstance(again["nearest_tools"], list)
-    assert "Do not send this request again." in again["text"] and len(prompts) == 1
+    assert again["next"] == repeat_advice() and isinstance(again["nearest_tools"], list)
+    assert "Do not send this request again." not in again["text"] and repeat_advice() in again["text"]
+    assert len(prompts) == 1
 
 
 def test_the_instructions_can_be_printed_for_a_client_that_needs_them_pasted(capsys):

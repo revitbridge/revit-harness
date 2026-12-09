@@ -1,5 +1,6 @@
 """How much of a model reply was thinking: the usage row, the request file and the usage event.
 Also the bounded flush of the MCP server's diagnostics at exit."""
+import asyncio
 import io
 import json
 import subprocess
@@ -185,7 +186,7 @@ def test_a_startup_error_is_written_before_the_mcp_process_exits(monkeypatch):
 
     stderr = Slow()
     monkeypatch.setattr(mcp_server, "MCPHost", failing_host)
-    monkeypatch.setattr(console.sys, "stderr", stderr)
+    monkeypatch.setattr(console, "_write_diagnostic", lambda fd, text: stderr.write(text + "\n"))
     assert cli_module.main(["mcp"]) == 2
     written = stderr.getvalue()  # read at once: nothing may still be on its way
     assert "first line of the startup" in written and "the models file is broken" in written
@@ -202,7 +203,8 @@ def test_a_blocked_reader_holds_the_exit_for_at_most_a_second(monkeypatch):
             return super().write(text)
 
     monkeypatch.setattr(mcp_server, "MCPHost", failing_host)
-    monkeypatch.setattr(console.sys, "stderr", Blocked())
+    sink = Blocked()
+    monkeypatch.setattr(console, "_write_diagnostic", lambda fd, text: sink.write(text + "\n"))
     try:
         started = time.monotonic()
         assert cli_module.main(["mcp"]) == 2
@@ -259,22 +261,78 @@ raise SystemExit(cli.main([sys.argv[1]]))
             child.kill()
 
 
+@pytest.mark.anyio
+async def test_mcp_initializes_and_exits_with_stderr_already_full(server):
+    """Mutation: let the writer hold fd 2 while the Windows MCP SDK tries to duplicate it at startup."""
+    program = """
+from revit_harness import cli, mcp_server
+serve = mcp_server._serve
+async def noisy(options, output):
+    for i in range(3000):
+        output.diagnostic('x' * 2048)
+    return await serve(options, output)
+mcp_server._serve = noisy
+raise SystemExit(cli.main(['mcp']))
+"""
+    child = subprocess.Popen([sys.executable, "-c", program], stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        request = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "pipe-test", "version": "1"}}}
+        child.stdin.write(json.dumps(request).encode("ascii") + b"\n")
+        child.stdin.flush()
+        reply = json.loads(await asyncio.wait_for(asyncio.to_thread(child.stdout.readline), 12))
+        assert reply["id"] == 1 and reply["result"]["serverInfo"]["name"] == "revit-harness"
+        child.stdin.close()
+        assert await asyncio.to_thread(child.wait, 6) == 0
+    finally:
+        if child.poll() is None:
+            child.kill()
+        child.wait()
+        child.stdin.close()
+        child.stdout.close()
+        child.stderr.close()
+
+
 def test_diagnostic_writer_drops_one_bad_write_and_continues(monkeypatch):
     """Mutation: stop the background writer after its first write error."""
     written = io.StringIO()
     class FailsOnce:
         def write(self, text):
-            if text == "first":
+            if text == "first\n":
                 raise OSError("write failed")
             return written.write(text)
         def flush(self):
             pass
-    monkeypatch.setattr(sys, "stderr", FailsOnce())
+    sink = FailsOnce()
+    monkeypatch.setattr(console, "_write_diagnostic", lambda fd, text: sink.write(text + "\n"))
     output = console.Output(SimpleNamespace(json=False, debug=False), Redactor()).background()
     for message in ("first", "second"):
         output.diagnostic(message)
     output.flush()
     assert written.getvalue() == "second\n"
+
+
+def test_writer_owns_and_closes_duplicate_and_finishes_partial_writes(monkeypatch):
+    """Mutations: duplicate fd 2 in the worker, write to fd 2 itself, leak the copy, or lose short writes."""
+    writes = bytearray()
+    closed = threading.Event()
+    owner = threading.current_thread()
+    def duplicate(fd):
+        assert fd == 2 and threading.current_thread() is owner
+        return 17
+    def write(fd, data):
+        assert fd == 17 and threading.current_thread() is not owner
+        writes.extend(data[:1])
+        return 1
+    def close(fd):
+        assert fd == 17
+        closed.set()
+    monkeypatch.setattr(console, "os", SimpleNamespace(dup=duplicate, write=write, close=close))
+    output = console.Output(SimpleNamespace(json=False, debug=False), Redactor()).background()
+    output.diagnostic("line \u58c1")
+    output.flush()
+    assert closed.wait(2) and writes == "line \u58c1\n".encode("utf-8")
 
 
 def test_app_server_flushes_startup_diagnostics(monkeypatch):
@@ -287,7 +345,7 @@ def test_app_server_flushes_startup_diagnostics(monkeypatch):
         assert kwargs["output"].queued is not None
         raise ValueError("broken app configuration")
     sink = Slow()
-    monkeypatch.setattr(sys, "stderr", sink)
+    monkeypatch.setattr(console, "_write_diagnostic", lambda fd, text: sink.write(text + "\n"))
     monkeypatch.setattr(app_server.cli, "build", broken)
     assert cli_module.main(["app-server"], reader=io.BytesIO()) == 2
     assert "broken app configuration" in sink.getvalue()
@@ -315,7 +373,7 @@ def test_traced_reasoning_cut_inside_a_key(cli, model, tmp_path, spelling):
     assert dump["reasoning_text"] == padding and dump["reasoning_chars"] == len(padding + spelling)
 
 
-@pytest.mark.parametrize("counts,total", [([None, 0, 5], 5), ([None, None], None), ([0], 0)])
+@pytest.mark.parametrize("counts,total", [([None, 0, 5], 5), ([5, None], 5), ([None, None], None), ([0], 0)])
 def test_reasoning_totals_preserve_null_and_zero(counts, total):
     """Mutations: turn missing counts into zero or let one missing count erase the sum."""
     trace = CallTrace(None, None, Redactor())

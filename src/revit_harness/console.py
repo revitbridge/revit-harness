@@ -36,6 +36,15 @@ def terminal_text(text):
     return text.translate(_TERMINAL_CONTROLS)
 
 
+def _write_diagnostic(fd, text):
+    data = memoryview((text + "\n").encode("utf-8", errors="backslashreplace"))
+    while data:
+        size = os.write(fd, data)
+        if not size:
+            raise OSError("Incomplete diagnostic write")
+        data = data[size:]
+
+
 def _question_field(text):
     return escape_controls(text.replace("\t", " "))
 
@@ -87,8 +96,13 @@ class Output:
         would otherwise block in the write, inside the event loop. When the queue is full the
         diagnostic is dropped: the turn matters more than its log line."""
         if self.queued is None:
+            try:
+                fd = os.dup(2)
+            except OSError:
+                self._closed = True
+                return self
             self.queued = queue.Queue(maxsize=size)
-            threading.Thread(target=self._drain, name="revit-harness-diagnostics", daemon=True).start()
+            threading.Thread(target=self._drain, args=(fd,), name="revit-harness-diagnostics", daemon=True).start()
         return self
 
     def flush(self, seconds=EXIT_FLUSH_SECONDS):
@@ -101,9 +115,6 @@ class Output:
             time.sleep(0.01)
         self._closed = True
         if self.queued.unfinished_tasks:
-            # A daemon already blocked in write owns the old stream's buffer lock.
-            # Interpreter shutdown must be able to flush sys.stderr without taking it.
-            sys.stderr = open(os.devnull, "w", encoding="utf-8")
             while True:
                 try:
                     self.queued.get_nowait()
@@ -115,17 +126,20 @@ class Output:
         except queue.Full:
             pass  # a producer already in diagnostic woke the closing writer
 
-    def _drain(self):
-        while True:
-            text = self.queued.get()
-            try:
-                if self._closed or text is None:
-                    return
-                print(text, file=sys.stderr, flush=True)
-            except Exception:
-                pass  # a reader that went away, or a closed stream
-            finally:
-                self.queued.task_done()
+    def _drain(self, fd):
+        try:
+            while True:
+                text = self.queued.get()
+                try:
+                    if self._closed or text is None:
+                        return
+                    _write_diagnostic(fd, text)
+                except Exception:
+                    pass  # a reader that went away, or a closed stream
+                finally:
+                    self.queued.task_done()
+        finally:
+            os.close(fd)
 
     def line(self, text, *, dim=False, reset=False):
         self.end_text()

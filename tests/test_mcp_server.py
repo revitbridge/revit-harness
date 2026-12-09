@@ -610,6 +610,23 @@ NOT_YES = {"decline": ("decline", None), "cancel": ("cancel", None), "no-content
            "decline-with-yes": ("decline", {"yes": True})}
 
 
+async def test_expired_modern_card_ticket_keeps_card_pending(server, model):
+    """Mutation: accept a late yes or lose the pending card after a modern approval ticket expires."""
+    from mcp.client import Client
+
+    host = server(form_wait=.15)
+    async with Client(host.server, mode="2026-07-28", elicitation_callback=ask_each_then(None)) as client:
+        sid = await _wall_card(client, model)
+        first = await _confirm(client, sid)
+        await asyncio.sleep(.17)
+        late = (await _confirm(client, sid, first.request_state, YES["accept-yes"])).structured_content
+        assert late["state"] == "card" and late["code"] == "approval_unanswered"
+        assert late["next"] == mcp_server.CARD_UNANSWERED and not Ledger().recent()
+        fresh = await _confirm(client, sid)
+        done = (await _confirm(client, sid, fresh.request_state, YES["accept-yes"])).structured_content
+        assert done["execution"]["success"]
+
+
 async def _wall_card(client, model):
     model.script("planner", tool_turn(("run", {"tool": "create_wall", "params": WALL, "task": "One wall"})))
     return (await client.call_tool("harness_request", {"message": "Build one wall."})).structured_content["session_id"]
@@ -698,6 +715,18 @@ LEVEL_FORM = ("ask", {"questions": [{"id": "level_name", "text": "Which level?",
 
 def _form_then_card(model, ask=LEVEL_FORM):
     model.script("planner", tool_turn(ask), tool_turn(("run", {"tool": "create_wall", "params": WALL, "task": "One wall"})))
+
+
+async def test_unanswered_question_stays_open_for_harness_answer(server, model):
+    """Mutation: await clarification forever or submit a default answer on timeout."""
+    async def unanswered(ctx, params):
+        await asyncio.Future()
+    _form_then_card(model)
+    async with connect(server(form_wait=.08), unanswered) as client:
+        pending = await asyncio.wait_for(call(client, "request", message="Build a wall"), 3)
+        assert pending["state"] == "form" and len(model.requests) == 1
+        done = await call(client, "answer", session_id=pending["session_id"], answers=["2"])
+        assert done["state"] == "card"
 
 
 @pytest.mark.parametrize("reply, state", [(("accept", {"level_name": "2. L2"}), "card"), (("decline", None), "form"),

@@ -5,17 +5,21 @@ import ntpath
 import posixpath
 import re
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from revit_bridge.jsonfile import LockedJsonFile
 from revit_bridge.paths import data_root
+
+PROJECT_GRANT_DAYS = 30
 
 
 @dataclass(frozen=True)
 class Project:
     digest: str
     label: str
+    folders: tuple[str, ...]
 
 
 def project_from_roots(uris, clean):
@@ -38,17 +42,32 @@ def project_from_roots(uris, clean):
         if path.startswith("//"):
             return None
         normalized = posixpath.normpath(path)
-        label = posixpath.basename(normalized)
-        if not label or re.fullmatch(r"[A-Za-z]:", label):
+        drive = re.match(r"^/[A-Za-z]:(?:/|$)", normalized)
+        below_root = normalized[3:] if drive else normalized
+        if len(below_root.strip("/").split("/")) < 2:
             return None
-        if authority or re.match(r"^/[A-Za-z]:/", normalized):
+        label = posixpath.basename(normalized)
+        folder = normalized[1:] if drive else normalized
+        if authority:
+            folder = "//" + authority + normalized
+        home = Path.home().as_posix()
+        if authority or drive:
+            if ntpath.normcase(folder) == ntpath.normcase(home):
+                return None
             normalized = ntpath.normcase(normalized).replace("\\", "/")
-        roots[(authority, normalized)] = clean(label)
+        elif folder == home:
+            return None
+        roots[(authority, normalized)] = (clean(label), clean(folder))
     if not roots:
         return None
     keys = sorted(roots)
     encoded = json.dumps(keys, ensure_ascii=True, separators=(",", ":")).encode("ascii")
-    return Project(hashlib.sha256(encoded).hexdigest(), ", ".join(roots[key] for key in keys))
+    return Project(hashlib.sha256(encoded).hexdigest(), ", ".join(roots[key][0] for key in keys),
+                   tuple(roots[key][1] for key in keys))
+
+
+def expires_at(row):
+    return datetime.fromisoformat(row["created"]) + timedelta(days=PROJECT_GRANT_DAYS)
 
 
 class ProjectGrants:
@@ -62,24 +81,42 @@ class ProjectGrants:
         directories = {parent, *parent.parents, *file.resolve().parents}
         return not any((directory / ".git").exists() for directory in directories)
 
+    def writable(self):
+        try:
+            self._check_location()
+            path = self.file.path
+            # Taking the real writer lock probes creation and deletion in the store directory.
+            with self.file.locked(required=True):
+                if path.exists():
+                    if not path.is_file():
+                        return False
+                    with path.open("r+b"):
+                        pass
+                return True
+        except (OSError, RuntimeError, ValueError):
+            return False
+
     @staticmethod
-    def _validated(rows):
-        for digest, row in rows.items():
-            if (not re.fullmatch(r"[0-9a-f]{64}", digest) or not isinstance(row, dict)
-                    or row.keys() != {"label", "client", "created"}
-                    or not all(isinstance(s, str) and s and s.isprintable() and "/" not in s and "\\" not in s
-                               for s in row.values())):
-                return {}
-            try:
-                if datetime.fromisoformat(row["created"]).tzinfo is None:
-                    return {}
-            except ValueError:
-                return {}
-        return rows
+    def _valid(digest, row):
+        if (not re.fullmatch(r"[0-9a-f]{64}", digest) or not isinstance(row, dict)
+                or row.keys() != {"label", "client", "created"}
+                or not all(isinstance(s, str) and s and s.isprintable() and "/" not in s and "\\" not in s
+                           for s in row.values())):
+            return False
+        try:
+            return expires_at(row).tzinfo is not None
+        except (ValueError, OverflowError):
+            return False
 
     def entries(self):
         try:
-            return self._validated(self.file.read()) if self._user_file() else {}
+            if not self._user_file():
+                return {}
+            rows = self.file.read()
+            if not all(self._valid(key, row) for key, row in rows.items()):
+                return {}
+            now = datetime.now(timezone.utc)
+            return {key: row for key, row in rows.items() if expires_at(row) > now}
         except (OSError, RuntimeError):
             return {}
 
@@ -87,18 +124,25 @@ class ProjectGrants:
         if not self._user_file():
             raise ValueError("Project grants need a user data directory outside a Git checkout.")
 
+    def _rows_for_update(self):
+        rows = self.file.read_for_update()
+        valid = {key: row for key, row in rows.items() if self._valid(key, row)}
+        if len(valid) != len(rows):
+            self.file._keep_bad(self.file.path.read_bytes())
+        return valid
+
     def allow(self, project, client):
         self._check_location()
         row = {"created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                "client": client, "label": project.label}
         with self.file.locked(required=True):
-            rows = self._validated(self.file.read_for_update())
+            rows = self._rows_for_update()
             self.file.write({**rows, project.digest: row})
 
     def revoke(self, prefix):
         self._check_location()
         with self.file.locked(required=True):
-            rows = self._validated(self.file.read_for_update())
+            rows = self._rows_for_update()
             if prefix == "all":
                 matches = list(rows)
             else:
