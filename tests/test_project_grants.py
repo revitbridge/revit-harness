@@ -3,7 +3,7 @@ import asyncio
 import json
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import pytest
 from mcp import types
@@ -14,7 +14,7 @@ from revit_harness import cli, mcp_server
 from revit_harness.project_grants import ProjectGrants, project_from_roots
 from tests.fake_model import FAKE_KEY, text_turn
 from tests.test_grants_and_review import REASON, grid_card, identities
-from tests.test_mcp_server import anyio_backend, server
+from tests.test_mcp_server import TIMEOUT_NEXT, anyio_backend, server
 from tests.test_write_code import ARGS, DELETING, call, compiling
 
 
@@ -57,7 +57,7 @@ async def test_unanswered_mode_releases_conversation_before_any_model_call(serve
     async with designer(host, answer) as client:
         held = await asyncio.wait_for(call(client, "request", message="Hello"), 3)
         assert held["state"] == "error" and held["code"] == "approval_mode_unanswered"
-        assert held["next"] == "Tell the designer the approval form is waiting in the client, then send the same call again."
+        assert held["next"] == TIMEOUT_NEXT
         assert not model.requests
         model.script("planner", text_turn("Ready."))
         done = await asyncio.wait_for(call(client, "request", message="Hello"), 3)
@@ -80,9 +80,46 @@ async def test_open_mode_ticket_expires_without_planning(server, model):
         assert MODE in fresh.input_requests and fresh.request_state != first.request_state
         empty = await request("Two", request_state=fresh.request_state)
         assert empty.structured_content["code"] == "approval_mode_unanswered" and not model.requests
+        assert empty.structured_content["next"] == TIMEOUT_NEXT
         late = await request("One", request_state=first.request_state, input_responses={
             MODE: types.ElicitResult(action="accept", content={MODE: mcp_server.ALLOW_CONVERSATION})})
         assert late.structured_content["code"] == "invalid_approval_reply" and not model.requests
+
+
+async def test_late_project_choice_gets_a_new_mode_form_before_planning(server, model):
+    """Mutation: accept a project choice on the first use of a correctly bound but expired mode ticket."""
+    host = server(form_wait=.15)
+    model.script("planner", text_turn("Ready."))
+    async with designer(host, choose([], 2), uris=[URI], protocol="2026-07-28") as client:
+        async def request(**retry):
+            return await client.session.call_tool("harness_request", {"message": "Hello"},
+                                                  allow_input_required=True, **retry)
+
+        roots = await request()
+        first = await request(request_state=roots.request_state, input_responses={
+            mcp_server.ROOTS_KEY: types.ListRootsResult(roots=[types.Root(uri=URI)])})
+        choices = first.input_requests[MODE].params.requested_schema["properties"][MODE]["enum"]
+        project = types.ElicitResult(action="accept", content={MODE: choices[2]})
+        await asyncio.sleep(host.form_wait + .02)
+        fresh = await request(request_state=first.request_state, input_responses={MODE: project})
+        assert isinstance(fresh, types.InputRequiredResult) and fresh.request_state != first.request_state
+        assert fresh.input_requests[MODE].params.requested_schema["properties"][MODE]["enum"] == choices
+    assert not ProjectGrants().file.read() and not model.requests
+
+
+async def test_client_with_a_slash_cannot_invalidate_other_project_grants(server):
+    """Mutation: store X/1.0 verbatim, causing the row check to disable every grant."""
+    store = ProjectGrants()
+    sibling_uri = URI + "-other"
+    sibling = project_from_roots([sibling_uri], str)
+    store.allow(sibling, "First client")
+    async with designer(server(), choose([], 2), uris=[URI], name="X/1.0") as client:
+        assert (await call(client, "call", **LEVEL))["granted"]
+    rows = store.entries()
+    project = project_from_roots([URI], str)
+    assert set(rows) == {sibling.digest, project.digest} and "/" not in rows[project.digest]["client"]
+    async with designer(server(), choose([], 0), uris=[sibling_uri]) as client:
+        assert (await call(client, "status"))["grant_scope"] == "project"
 
 
 async def test_only_owner_can_disable_form_deadline(server, monkeypatch):
@@ -369,11 +406,40 @@ def test_normalized_complete_roots_and_ambiguous_prefix(revit, capsys):
 
 
 @pytest.mark.parametrize("uri", ["file:///C:/", "file:///C:/Users", "file:///", "file:///home",
-                                 "file://server/share/", "file://server/c$", "file:///work/bad%01name",
-                                 "file:///work/a%2Fb", "file:///work/a%5cb", "file://not@host/share/studio"])
+                                 "file://server/share/", "file:////server/share", "file://server/c$", "file:///work/bad%01name",
+                                 "file:///work/a%2Fb", "file:///work/a%5cb", "file://not@host/share/studio",
+                                 "file://::1/c$/sample/studio"])
 def test_one_unsafe_root_prevents_project_identity(uri):
-    """Mutations: allow a drive or share root, a shallow path, controls, encoded separators or authority punctuation."""
+    """Mutations: allow a share in the authority or path, a shallow root, controls, encoded separators or a bad authority."""
     assert project_from_roots([URI, uri], str) is None
+
+
+def test_windows_home_comparison_ignores_drive_and_folder_case(monkeypatch):
+    """Mutation: compare Windows home case-sensitively after normalizing the URI."""
+    monkeypatch.setattr(Path, "home", lambda: PureWindowsPath("C:/Users/Designer"))
+    assert project_from_roots(["file:///c:/users/designer/"], str) is None
+    assert project_from_roots(["file:///c:/users/designer/Studio"], str).label == "Studio"
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "127.0.0.2", "[::1]"])
+def test_loopback_drive_share_uses_local_depth_home_and_identity(monkeypatch, host):
+    """Mutations: count the administrative share as a directory, or give a local project a second digest."""
+    monkeypatch.setattr(Path, "home", lambda: PureWindowsPath("C:/Users/Designer"))
+    base = f"file://{host}/c$"
+    for suffix in ("", "/Users", "/users/designer/", "/../Users/Designer"):
+        assert project_from_roots([base + suffix], str) is None
+    assert project_from_roots([f"file://{host}/./c$/Users/Designer"], str) is None
+    project = project_from_roots([base + "/Users/Designer/Studio"], str)
+    assert project == project_from_roots(["file:///c:/Users/Designer/Studio"], str)
+    assert project.digest != project_from_roots(["file://files/c$/Users/Designer/Studio"], str).digest
+
+
+@pytest.mark.parametrize("mount", ["/mnt/data", "/Volumes/Studio%20Disk", "/media/designer/backup"])
+def test_whole_volume_mount_is_too_shallow_but_its_project_is_eligible(mount):
+    """Mutations: accept a volume mount as a project or reject project folders below it."""
+    uri = "file://" + mount
+    assert project_from_roots([URI, uri + "/./"], str) is None
+    assert project_from_roots([uri + "/Studio"], str).label == "Studio"
 
 
 async def test_home_root_only_offers_a_conversation(server, monkeypatch, tmp_path):
@@ -435,6 +501,50 @@ async def test_expiry_is_thirty_days_from_creation(server):
     async with designer(server(), choose(forms, 0), uris=[URI]) as client:
         assert "granted" not in await call(client, "call", **LEVEL)
         assert MODE in forms[0]
+
+
+def test_future_creation_allows_one_day_of_clock_skew(revit):
+    """Mutations: accept far-future creation times, disallow a day's skew, or carry invalid rows into an update."""
+    store = ProjectGrants()
+    project = project_from_roots([URI], str)
+    store.allow(project, "Designer")
+    rows = store.entries()
+    now = datetime.now(timezone.utc)
+    allowed = (now + timedelta(days=1)).isoformat()
+    too_late = (now + timedelta(days=1, minutes=1)).isoformat()
+    rows[project.digest]["created"] = allowed
+    store.file.write(rows)
+    assert store.entries() == rows
+    store.file.write({**rows, "b" * 64: {**rows[project.digest], "created": too_late}})
+    original = store.file.path.read_bytes()
+    assert not store.entries()
+    other = replace(project, digest="a" * 64)
+    store.allow(other, "Designer")
+    assert set(store.file.read()) == {project.digest, other.digest}
+    assert store.entries()[project.digest]["created"] == allowed
+    assert store.file.path.with_suffix(".json.bad").read_bytes() == original
+
+
+@pytest.mark.parametrize("operation", ["allow", "revoke", "revoke all"])
+def test_expired_grants_do_not_match_revoke_and_are_pruned_on_write(revit, operation):
+    """Mutations: match or count an expired prefix, keep expired rows on write, or back them up as corrupt."""
+    store = ProjectGrants()
+    project = replace(project_from_roots([URI], str), digest="a" * 64)
+    store.allow(project, "Designer")
+    active = store.entries()
+    expired = (datetime.now(timezone.utc) - timedelta(days=31)).isoformat()
+    expired_key = "ab" + "0" * 62
+    store.file.write({**active, expired_key: {**active[project.digest], "created": expired}})
+    assert store.entries() == active and expired_key in store.file.read()
+    assert cli.main(["grants", "--revoke", "ab"]) == 2
+    if operation == "allow":
+        other = replace(project, digest="c" * 64)
+        store.allow(other, "Designer")
+        assert set(store.file.read()) == {project.digest, other.digest}
+    else:
+        assert store.revoke("a" if operation == "revoke" else "all") == 1
+        assert store.file.read() == {}
+    assert not store.file.path.with_suffix(".json.bad").exists()
 
 
 @pytest.mark.parametrize("damage", [{"extra": "field"}, {"created": "2026-01-01T00:00:00"}])

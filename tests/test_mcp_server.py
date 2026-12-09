@@ -28,6 +28,8 @@ from tests.test_command_line import writes
 
 
 pytestmark = pytest.mark.anyio
+TIMEOUT_NEXT = ("The designer did not answer in time. Tell the designer, "
+                "then send the same call again to show the form again.")
 
 
 @pytest.fixture
@@ -621,7 +623,7 @@ async def test_expired_modern_card_ticket_keeps_card_pending(server, model):
         await asyncio.sleep(.17)
         late = (await _confirm(client, sid, first.request_state, YES["accept-yes"])).structured_content
         assert late["state"] == "card" and late["code"] == "approval_unanswered"
-        assert late["next"] == mcp_server.CARD_UNANSWERED and not Ledger().recent()
+        assert late["next"] == TIMEOUT_NEXT and not Ledger().recent()
         fresh = await _confirm(client, sid)
         done = (await _confirm(client, sid, fresh.request_state, YES["accept-yes"])).structured_content
         assert done["execution"]["success"]
@@ -718,15 +720,39 @@ def _form_then_card(model, ask=LEVEL_FORM):
 
 
 async def test_unanswered_question_stays_open_for_harness_answer(server, model):
-    """Mutation: await clarification forever or submit a default answer on timeout."""
+    """Mutations: await clarification forever, omit retry guidance or submit a default answer on timeout."""
     async def unanswered(ctx, params):
         await asyncio.Future()
     _form_then_card(model)
     async with connect(server(form_wait=.08), unanswered) as client:
         pending = await asyncio.wait_for(call(client, "request", message="Build a wall"), 3)
         assert pending["state"] == "form" and len(model.requests) == 1
+        assert pending["next"] == TIMEOUT_NEXT
         done = await call(client, "answer", session_id=pending["session_id"], answers=["2"])
         assert done["state"] == "card"
+
+
+async def test_late_question_form_pick_leaves_the_question_open(server, model):
+    """Mutation: use a valid pick from an expired question ticket to continue planning."""
+    from mcp.client import Client
+
+    host = server(form_wait=.15)
+    _form_then_card(model)
+    args = {"message": "Build one wall."}
+    async with Client(host.server, mode="2026-07-28", elicitation_callback=ask_each_then(None)) as client:
+        async def request(**retry):
+            return await client.session.call_tool("harness_request", args, allow_input_required=True, **retry)
+
+        mode = await request()
+        ticket = await request(request_state=mode.request_state, input_responses={
+            mcp_server.MODE_KEY: types.ElicitResult(action="decline")})
+        field = ticket.input_requests[mcp_server.FORM_KEY].params.requested_schema["properties"]["level_name"]
+        pick = types.ElicitResult(action="accept", content={"level_name": field["enum"][1]})
+        await asyncio.sleep(host.form_wait + .02)
+        late = await request(request_state=ticket.request_state, input_responses={mcp_server.FORM_KEY: pick})
+        result = late.structured_content
+        assert result["state"] == "form" and result["form"]["questions"][0]["id"] == "level_name"
+        assert result["next"] == TIMEOUT_NEXT and len(model.requests) == 1
 
 
 @pytest.mark.parametrize("reply, state", [(("accept", {"level_name": "2. L2"}), "card"), (("decline", None), "form"),

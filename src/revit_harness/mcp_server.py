@@ -103,8 +103,9 @@ FORM_MESSAGE = "revit-harness needs a choice before it can continue."
 MAX_OPEN_PROMPTS = 64
 MAX_PROMPTS_PER_CALL = 4
 FORM_WAIT_SECONDS = 120
-MODE_UNANSWERED = "Tell the designer the approval form is waiting in the client, then send the same call again."
-CARD_UNANSWERED = "Tell the designer the approval prompt is waiting in the client, then call harness_confirm again."
+FORM_UNANSWERED = ("The designer did not answer in time. Tell the designer, "
+                   "then send the same call again to show the form again.")
+MODE_UNANSWERED = CARD_UNANSWERED = FORM_UNANSWERED
 ALL_TOOLS = "*"  # the grant for every tool; no tool has this name
 MAX_GRANTED_RUNS = 20  # then the designer is asked again, and may renew the grant
 MODE_KEY = "approval_mode"
@@ -890,10 +891,7 @@ class MCPHost:
                 # The client calls the same tool again with the designer's answer to a prompt
                 # this server issued during it: go on from there, do not start the turn again.
                 sid = ticket.binding["sid"]
-                answers = self.form_answers(ticket)
-                result = (await self.answer_form(ctx, sid, answers, ticket.binding["ask_id"]) if answers
-                          else await self.service.thread_status(sid))
-                result = await self.follow(ctx, result, left_open=not answers)
+                result = await self.resume_form(ctx, sid, ticket)
             else:
                 if isinstance(args, Request):
                     profile = args.profile or self.h.profile.name
@@ -1134,14 +1132,14 @@ class MCPHost:
         finally:
             self.confirming.reset(token)
 
-    async def follow(self, ctx, result, left_open=False):
+    async def follow(self, ctx, result):
         """After a request or an answer, show a single-choice form in the client, so the designer
         picks there and not in chat text. Approval stays with harness_confirm."""
         for _ in range(MAX_PROMPTS_PER_CALL):
-            if (left_open or self.mode == "never" or not can_ask(ctx) or result.get("state") != "form"
+            if (self.mode == "never" or not can_ask(ctx) or result.get("state") != "form"
                     or self.asking.get().get("result") is not None):
                 break
-            answers = await self.ask_form(ctx, result["session_id"], result.get("form"))
+            answers = await self.ask_form(ctx, result)
             if not answers:
                 break
             result = await self.answer_form(ctx, result["session_id"], answers, result["form"]["ask_id"])
@@ -1180,8 +1178,9 @@ class MCPHost:
             return None
         return self.issued.pop(state)
 
-    async def ask_form(self, ctx, sid, form):
+    async def ask_form(self, ctx, result):
         """Show a single-choice form in the client. Returns the replies, or None when it stays open."""
+        sid, form = result["session_id"], result["form"]
         schema = form_schema(form, self.redactor)
         if schema is None:
             return None
@@ -1190,6 +1189,7 @@ class MCPHost:
         try:
             reply = await self.elicit(ctx, message, schema)
         except TimeoutError:
+            result["next"] = FORM_UNANSWERED
             return None
         except NoBackChannelError:
             request = types.ElicitRequest(params=types.ElicitRequestFormParams(message=message, requested_schema=schema))
@@ -1202,9 +1202,19 @@ class MCPHost:
             return None
         return form_replies(reply, choices)
 
-    def form_answers(self, ticket):
+    async def resume_form(self, ctx, sid, ticket):
+        ask_id = ticket.binding["ask_id"]
+        if ticket.expired():
+            result = await self.service.thread_status(sid)
+            if (result.get("form") or {}).get("ask_id") == ask_id:
+                result["next"] = FORM_UNANSWERED
+            return result
         responses = getattr(self.retry.get(), "input_responses", None) or {}
-        return form_replies(responses.get(FORM_KEY), ticket.binding["choices"]) if not ticket.expired() else None
+        answers = form_replies(responses.get(FORM_KEY), ticket.binding["choices"])
+        if not answers:
+            return await self.service.thread_status(sid)
+        result = await self.answer_form(ctx, sid, answers, ask_id)
+        return await self.follow(ctx, result)
 
     def session_argument(self):
         return self.confirming.get()
@@ -1405,7 +1415,7 @@ class MCPHost:
             try:
                 reply = await self.elicit(ctx, message, schema)
             except TimeoutError:
-                return result("The review form was not answered. The tools are still pending.", tools_to_review=listed)
+                return result("The tools are still pending review.", tools_to_review=listed, next=FORM_UNANSWERED)
             except NoBackChannelError:
                 request = types.ElicitRequest(params=types.ElicitRequestFormParams(message=message, requested_schema=schema))
                 self.issue({"kind": "review", "rows": shown, "origin": type(args).__name__},

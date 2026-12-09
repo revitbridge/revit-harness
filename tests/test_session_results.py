@@ -1,4 +1,5 @@
 """Session execution history, repeat proposals, kept user tools and guidance for the calling agent."""
+import asyncio
 import copy
 import json
 from pathlib import Path
@@ -11,6 +12,8 @@ from revit_bridge.evidence.ledger import Ledger
 from revit_harness import cli, lean_context, mcp_server, ports
 from revit_harness.driver import repeat_advice
 from revit_harness.lean_context import call_digest, earlier_run
+from revit_harness.profiles import Budget
+from revit_harness.service import Service
 from revit_harness.session import Session
 from tests.fake_model import FAKE_KEY, text_turn, tool_turn
 from tests.test_engine import data, harness
@@ -123,6 +126,34 @@ def test_a_failed_execution_carries_its_error_and_only_the_last_three_are_kept(r
     assert [record["result"] for record in session.executions] == ["1", "2", "3"]
 
 
+def test_planner_sees_three_distinct_card_runs_and_three_distinct_direct_reads(harness, runner, model, local):
+    """Mutations: share three slots, classify a user pack by read_only, or append a duplicate digest."""
+    h = harness()
+    session = h.session()
+
+    def read(limit):
+        turn = run_turn("count_by_level", category="OST_Walls", limit=limit)
+        events = ask(h, runner, model, session, turn, text_turn("Counted."))
+        receipt, = [row["read"]["result"] for row in data(events, "tool") if "read" in row]
+        assert receipt["success"]
+
+    def items():
+        ask(h, runner, model, session, text_turn("Noted."))
+        return [(row["tool"], row["params"].get("limit")) for row in planner_data(model)["earlier_executions"]["items"]]
+
+    for i in range(1, 5):
+        name = f"card_{i}"
+        declared_reader(local.store, name)
+        executed(h, runner, model, session, name)
+        read(i)
+    assert items() == [("card_2", None), ("count_by_level", 2), ("card_3", None), ("count_by_level", 3),
+                       ("card_4", None), ("count_by_level", 4)]
+    executed(h, runner, model, session, "card_3")
+    read(3)
+    assert items() == [("card_2", None), ("count_by_level", 2), ("card_4", None), ("count_by_level", 4),
+                       ("card_3", None), ("count_by_level", 3)]
+
+
 # -- T5-2: the repeat guard ----------------------------------------------------------------------
 
 def test_an_identical_read_is_answered_from_the_session_and_gets_no_card(harness, runner, model, revit, local):
@@ -146,6 +177,56 @@ def test_an_identical_read_is_answered_from_the_session_and_gets_no_card(harness
                                                        ("query", {"kind": "levels"})), text_turn("Done."), text="More.")
     assert [tool["name"] for tool in data(events, "tool") if tool.get("status") == "running"] == ["run", "query"]
     assert not data(events, "repeated_run")
+
+
+def test_repeat_advice_reaches_the_designer_at_the_model_call_limit(harness, runner, model, local):
+    """Mutation: drop the repeat advice from the final token when the reminder uses the last model call."""
+    declared_reader(local.store)
+    h = harness(budget=Budget(model_calls=1))
+    session = h.session()
+    executed(h, runner, model, session, "read_tops")
+    events = ask(h, runner, model, session, run_turn("read_tops"))
+    assert len(model.requests) == 1 and data(events, "repeated_run")[0]["earlier"]["tool"] == "read_tops"
+    final = data(events, "token")[-1]
+    assert "limit of 1 model requests" in final and final.endswith(repeat_advice())
+
+
+def test_user_read_only_flag_cannot_allow_cancellation_during_a_write(harness, runner, model, local, monkeypatch):
+    """Mutation: skip the write-start mark for a user pack that declares read_only."""
+    declared_reader(local.store, "pin_wall", WRITER)
+    h = harness()
+    service = Service(h, "person")
+    model.script("planner", run_turn("pin_wall"))
+    entered, release = asyncio.Event(), asyncio.Event()
+    run_pack = local.run_pack
+
+    async def hold_pack(**kwargs):
+        entered.set()
+        await release.wait()
+        return await run_pack(**kwargs)
+
+    monkeypatch.setattr(local, "run_pack", hold_pack)
+
+    async def exercise():
+        sid = (await service.thread_start())["thread_id"]
+        card = [frame async for frame in service.turn_start(sid, "Pin the wall.")]
+        assert card[-1]["data"]["state"] == "card"
+        before = h.ports.writes.read_version()
+
+        async def approve():
+            return [frame async for frame in service.approval_respond(sid, "approve")]
+
+        task = asyncio.create_task(approve())
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            assert h.ports.writes.read_version() is None
+            assert not service.cancel_turn(sid)
+        finally:
+            release.set()
+            frames = await task
+        assert frames[-1]["data"]["execution"]["success"] and h.ports.writes.read_version() == before + 1
+
+    runner.run(exercise())
 
 
 @pytest.mark.parametrize("claims_read_only", [False, True])

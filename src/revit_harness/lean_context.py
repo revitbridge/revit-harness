@@ -86,7 +86,7 @@ def _bounded(text):
             + f" ... [cut by the host: {len(text)} characters in total, the first {EXECUTION_RESULT_CHARS} shown]")
 
 
-def remember_execution(session, receipt, read_version=None, *, spec=None):
+def remember_execution(session, receipt, read_version=None, *, spec=None, direct_read=False):
     """Keep what ran, with its result, for the planner's next turns in this session."""
     spec = spec or session.confirmed_spec or session.spec
     spec = spec if isinstance(spec, dict) else {}
@@ -112,7 +112,12 @@ def remember_execution(session, receipt, read_version=None, *, spec=None):
     record["_key"] = call_digest(spec) if reusable else None
     record["_write_count"] = read_version
     record["_executed_at"] = current().clock.monotonic()
-    session.executions = [*session.executions, record][-EXECUTIONS_KEPT:]
+    record["_direct_read"] = direct_read
+    history = [old for old in session.executions if not reusable or old["_key"] != record["_key"]]
+    same_kind = [old for old in history if old["_direct_read"] == direct_read]
+    if len(same_kind) >= EXECUTIONS_KEPT:
+        history.remove(same_kind[0])
+    session.executions = [*history, record]
 
 
 def shown_execution(record):

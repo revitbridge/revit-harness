@@ -14,7 +14,7 @@ from revit_harness import cli, mcp_server, new_tools
 from revit_harness.cards import Selection, AssistantSelection
 from revit_harness.errors import ApiError
 from tests.fake_model import FAKE_KEY, tool_turn
-from tests.test_mcp_server import anyio_backend, call, connect, server
+from tests.test_mcp_server import TIMEOUT_NEXT, anyio_backend, call, connect, server
 
 pytestmark = pytest.mark.anyio
 GRID = {"name": "D2", "start_x": 2, "start_y": 0, "end_x": 5000, "end_y": 3000}
@@ -257,7 +257,7 @@ def seed(host, *names, description="Does {name}."):
 
 
 async def test_unanswered_card_refunds_a_reservation_and_can_be_confirmed(server, model, monkeypatch):
-    """Mutations: fall back to a window, spend a reserved run, or drop the card after a prompt timeout."""
+    """Mutations: open a fallback window, spend a reservation, drop the card or give stale retry guidance."""
     host = server(form_wait=.08)
     elicit = host.elicit
     prompts = []
@@ -281,13 +281,13 @@ async def test_unanswered_card_refunds_a_reservation_and_can_be_confirmed(server
         held = await asyncio.wait_for(call(client, "confirm", session_id=sid), 3)
         assert held["confirm"]["reason"] == held["code"] == "approval_unanswered"
         assert held["state"] == "card" and held["card"]["card_id"] == card["card"]["card_id"]
-        assert held["next"] == "Tell the designer the approval prompt is waiting in the client, then call harness_confirm again."
+        assert held["next"] == TIMEOUT_NEXT
         assert not identities() and host.granted_runs == 0
         assert (await call(client, "confirm", session_id=sid))["execution"]["success"]
 
 
 async def test_unanswered_review_keeps_even_relayed_choices_pending(server):
-    """Mutation: use the relayed keep or discard after a review form times out."""
+    """Mutations: apply relayed choices after timeout or omit the instruction to show the form again."""
     host = server(form_wait=.08)
     seed(host, "tool_a", "tool_b")
     async def unanswered(ctx, params):
@@ -295,7 +295,52 @@ async def test_unanswered_review_keeps_even_relayed_choices_pending(server):
     async with connect(host, unanswered) as client:
         result = await asyncio.wait_for(call(client, "review_tools", keep=["tool_a"], discard=["tool_b"]), 3)
         assert result["still_pending"] == ["tool_a", "tool_b"] and result["kept"] == result["discarded"] == []
+        assert result["next"] == TIMEOUT_NEXT
         assert len(await host.pending_tools()) == 2
+
+
+async def test_expired_review_ticket_cannot_keep_or_discard(server):
+    """Mutation: accept an expired review ticket when the pending rows still match the form."""
+    from mcp.client import Client
+
+    host = server(form_wait=.15)
+    seed(host, "tool_a", "tool_b")
+    rows = await host.pending_tools()
+    async with Client(host.server, mode="2026-07-28", elicitation_callback=accepting([])) as client:
+        async def review(**retry):
+            return await client.session.call_tool("harness_review_tools", {}, allow_input_required=True, **retry)
+
+        first = await review()
+        key = mcp_server.REVIEW_KEY
+        assert key in first.input_requests
+        await asyncio.sleep(host.form_wait + .02)
+        fresh = await review(request_state=first.request_state, input_responses={
+            key: types.ElicitResult(action="accept", content={"t1": True, "t2": False})})
+        assert isinstance(fresh, types.InputRequiredResult) and fresh.request_state != first.request_state
+        assert key in fresh.input_requests
+    assert await host.pending_tools() == rows and stored(host) == {"tool_a", "tool_b"}
+    assert not host.h.ports.revit.new_tools.kept()
+
+
+@pytest.mark.parametrize("resave", [False, True], ids=["removed", "resaved"])
+async def test_keep_requires_the_pending_row_shown_to_the_designer(server, resave):
+    """Mutation: trust a matching template digest after its pending row was removed or replaced."""
+    host = server()
+    seed(host, "tool_a")
+    registry = host.h.ports.revit.new_tools
+
+    async def keep(ctx, params):
+        if resave:
+            registry.add(name="tool_a", description="Revised description", task="New task", code="return 1;")
+        else:
+            registry.remove(["tool_a"])
+        return types.ElicitResult(action="accept", content={"t1": True})
+
+    async with connect(host, keep) as client:
+        result = await call(client, "review_tools")
+    assert not result["kept"] and "changed" in result["not_kept"]["tool_a"].lower()
+    assert not registry.kept()
+    assert [row["task"] for row in registry.pending()] == (["New task"] if resave else [])
 
 
 async def test_keep_checks_the_digest_of_what_ran_and_leaves_changed_tool_pending(server):

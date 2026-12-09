@@ -57,10 +57,16 @@
 - Client forms have a 120-second deadline, configurable with the owner's
   `mcp --form-wait SECONDS` (0 disables it). Unanswered approval forms leave
   setup or the card pending. Expired mode tickets can be replaced on the next call.
+  Timeout results for mode, card, question and review forms tell the caller to
+  inform the designer and repeat the call to show the form again.
 - The project form displays full paths and excludes home directories, shallow
   roots and share roots. It offers project approval only with a writable store.
   Project grants expire after 30 days. The grant listing includes client and
   expiry. Store updates preserve a `.bad` backup and recover valid rows.
+  Loopback administrative shares use the local drive's identity and eligibility
+  checks. Whole-volume mount roots are ineligible. Grant timestamps allow one
+  day of clock skew. Writes prune expired grants and revocation matches active
+  grants only.
 - The stdio diagnostics writer uses its own copy of fd 2 so a full stderr
   pipe on Windows allows the MCP SDK to initialize and the server to exit.
 - Written code. When no installed tool fits, the planner's new `write_code`
@@ -198,7 +204,8 @@
   a one-line summary of the last execution, for one turn, so a planner asked
   to continue proposed the same read again and the designer was prompted for
   it each time. Every later turn of the session now gets `earlier_executions`:
-  the last three executions with tool, parameters, success and the result as
+  up to three card runs and three direct reads, with a fresh result replacing
+  an earlier record with the same key. Each includes tool, parameters, success and the result as
   JSON text (at most 6000 characters, cut with a marker that gives the total
   length), or the error text of a failed run; redacted and marked as data
   from the host. `last_execution` is unchanged.

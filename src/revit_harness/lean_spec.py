@@ -265,7 +265,7 @@ async def read_prepared(outcome, session, reads):
     if result is None:
         raise ValueError(f"{name} is unavailable for direct read on this device")
     if result.get("success"):
-        remember_execution(session, result, version, spec=spec)
+        remember_execution(session, result, version, spec=spec, direct_read=True)
         if reads is not None and result.get("evidence_id"):
             reads.record_reader(name, result)
     return ToolOutcome(result, read_tool=name)

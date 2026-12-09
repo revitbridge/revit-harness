@@ -6,6 +6,7 @@ import posixpath
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from ipaddress import ip_address
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
@@ -13,6 +14,7 @@ from revit_bridge.jsonfile import LockedJsonFile
 from revit_bridge.paths import data_root
 
 PROJECT_GRANT_DAYS = 30
+DRIVE_PATH = re.compile(r"/([A-Za-z])([:$])(?:/(.*))?")
 
 
 @dataclass(frozen=True)
@@ -20,6 +22,33 @@ class Project:
     digest: str
     label: str
     folders: tuple[str, ...]
+
+
+def _loopback(authority):
+    authority = authority.removesuffix(".")
+    if authority == "localhost":
+        return True
+    if authority.startswith("[") and authority.endswith("]"):
+        authority = authority[1:-1]
+    elif ":" in authority:
+        return False
+    try:
+        return ip_address(authority).is_loopback
+    except ValueError:
+        return False
+
+
+def _normalized_root(authority, path):
+    normalized = posixpath.normpath(path)
+    # Anchor parents at the drive even if the first component below it is "..".
+    drive = DRIVE_PATH.fullmatch(path) or DRIVE_PATH.fullmatch(normalized)
+    if drive:
+        letter, marker, tail = drive.groups()
+        if marker == ":" or _loopback(authority):
+            normalized = "/" + letter + ":" + posixpath.normpath("/" + (tail or "").lstrip("/"))
+            if marker == "$":
+                authority = ""
+    return ("" if authority == "localhost" else authority), normalized
 
 
 def project_from_roots(uris, clean):
@@ -34,14 +63,13 @@ def project_from_roots(uris, clean):
         if (url.scheme != "file" or url.query or url.fragment or not path.startswith("/")
                 or not path.isprintable() or "\\" in path or re.search("%(?:2f|5c)", url.path, re.I)):
             return None
-        authority = url.netloc.lower()
-        if authority == "localhost":
-            authority = ""
-        if authority and not re.fullmatch(r"[\w.-]+", authority):
-            return None
         if path.startswith("//"):
             return None
-        normalized = posixpath.normpath(path)
+        authority, normalized = _normalized_root(url.netloc.lower(), path)
+        if authority and not re.fullmatch(r"[\w.-]+", authority):
+            return None
+        if not authority and re.fullmatch(r"/(?:mnt/[^/]+|Volumes/[^/]+|media/[^/]+/[^/]+)", normalized):
+            return None
         drive = re.match(r"^/[A-Za-z]:(?:/|$)", normalized)
         below_root = normalized[3:] if drive else normalized
         if len(below_root.strip("/").split("/")) < 2:
@@ -97,14 +125,15 @@ class ProjectGrants:
             return False
 
     @staticmethod
-    def _valid(digest, row):
+    def _valid(digest, row, now):
         if (not re.fullmatch(r"[0-9a-f]{64}", digest) or not isinstance(row, dict)
                 or row.keys() != {"label", "client", "created"}
                 or not all(isinstance(s, str) and s and s.isprintable() and "/" not in s and "\\" not in s
                            for s in row.values())):
             return False
         try:
-            return expires_at(row).tzinfo is not None
+            created = datetime.fromisoformat(row["created"])
+            return created.tzinfo is not None and created <= now + timedelta(days=1)
         except (ValueError, OverflowError):
             return False
 
@@ -113,9 +142,9 @@ class ProjectGrants:
             if not self._user_file():
                 return {}
             rows = self.file.read()
-            if not all(self._valid(key, row) for key, row in rows.items()):
-                return {}
             now = datetime.now(timezone.utc)
+            if not all(self._valid(key, row, now) for key, row in rows.items()):
+                return {}
             return {key: row for key, row in rows.items() if expires_at(row) > now}
         except (OSError, RuntimeError):
             return {}
@@ -126,10 +155,11 @@ class ProjectGrants:
 
     def _rows_for_update(self):
         rows = self.file.read_for_update()
-        valid = {key: row for key, row in rows.items() if self._valid(key, row)}
+        now = datetime.now(timezone.utc)
+        valid = {key: row for key, row in rows.items() if self._valid(key, row, now)}
         if len(valid) != len(rows):
             self.file._keep_bad(self.file.path.read_bytes())
-        return valid
+        return {key: row for key, row in valid.items() if expires_at(row) > now}
 
     def allow(self, project, client):
         self._check_location()

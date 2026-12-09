@@ -101,7 +101,9 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Bound the exit flush to one second, including when interpreter shutdown flushes stderr.
 - Count plain non-image reasoning as it arrives. Keep text only for request capture, up to
   400,000 characters per call, and drop an unfinished key at the cut.
-- A session keeps its last `EXECUTIONS_KEPT` executions with their parameters and results (bounded, redacted,
+- A session keeps its last `EXECUTIONS_KEPT` card runs and `EXECUTIONS_KEPT` direct reads.
+  Replace an earlier record with the same non-null call digest and preserve run
+  order across both groups. The session keeps their parameters and results (bounded, redacted,
   marked as host data) and shows them to the planner on every later turn. For the same tool,
   values, selection and project fingerprint as a successful execution, remind the planner
   once per turn with `already_ran` and the earlier result. An explicit `repeat: true` or a
@@ -122,13 +124,16 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Only the designer's approval-mode form can create a project grant. Decline or close means
   ask each time. Resolve the complete project from client-declared file roots. Offer the project
   choice only for eligible roots and a writable store. Exclude the user's home, shallow
-  roots and UNC share roots. Show the full folder paths in the form. Store the digest and
+  roots, UNC share roots and whole-volume mount roots. Resolve loopback drive shares
+  to their local drive paths first. Show the full folder paths in the form. Store the digest and
   redacted leaf labels, client and creation time outside repositories. Project grants expire
-  after 30 days. An unreadable or corrupt grant store authorizes nothing. Back up malformed
-  data on update and retain individually valid rows. Conversation and project grants for everything use the existing
+  after 30 days. A creation time more than a day ahead is invalid. An unreadable or
+  corrupt grant store authorizes nothing. Back up malformed data on update, retain
+  valid unexpired rows and match revocations only against those rows. Conversation and project grants for everything use the existing
   careful-card checks and session run limit. Without client forms keep the previous approval
   behavior. Bound client form waits and open form tickets to `FORM_WAIT_SECONDS` (120 by default,
-  owner flag `mcp --form-wait`, 0 disables). A timeout leaves the decision pending. Before
+  owner flag `mcp --form-wait`, 0 disables). A timeout leaves the decision pending and
+  tells the caller to inform the designer and send the same call again to show the form. Before
   the mode choice it releases the conversation lock without planning. Accept an answer only
   for a one-time ticket this server issued for that session and that exact text. The harness window
   (`window.py`) is an owner opt-in (`REVIT_HARNESS_WINDOW=1`), ask mode only, used only

@@ -550,8 +550,9 @@ command; `0` means no budget. A client cannot change it. `run`, `chat` and
 turn that reaches the limit of model requests carry `nearest_tools` and the
 same advice there.
 
-A session remembers its last three executions with their results. Every later
-planner turn of that session gets them in its data block as
+A session remembers up to three card runs and three direct reads. Running a
+call with the same execution key refreshes its result and moves it to the most
+recent position. Every later planner turn gets these results in run order in
 `earlier_executions`: a note that this is data from the host, and for each
 execution `tool`, `params`, `success` and `result` (the result as JSON text,
 at most 6000 characters, then ` ... [cut by the host: N characters in total,
@@ -936,12 +937,16 @@ The owner can set `mcp --form-wait SECONDS` for all client forms. The default
 is 120 seconds and 0 disables the deadline. An unanswered approval-mode form
 returns `approval_mode_unanswered` before planning. On an `input_required`
 client the next call gets a fresh form after the ticket expires. An unanswered
-card prompt returns a pending card with reason `approval_unanswered`. Retry
-with `harness_confirm`. Questions and tool reviews also stay pending on timeout.
+card prompt returns a pending card with reason `approval_unanswered`. Questions
+and tool reviews also stay pending. A timeout result tells the caller to inform
+the designer and send the same call again to show the form again.
 
 The project comes from the client's MCP `roots/list`. The approval form shows
 each full folder path. A home directory, a filesystem or drive root, a directory
 only one segment below that root, or a UNC share root makes the project ineligible.
+Loopback administrative shares such as `//localhost/c$/` use the corresponding
+local drive path. Whole-volume mount roots at `/mnt/<volume>`, `/Volumes/<volume>`
+and `/media/<user>/<volume>` are also ineligible.
 The project option requires a writable grant store outside Git checkouts.
 A grant applies to the complete set of roots, including in a
 multi-folder workspace. `harness_status` reports `grant_scope` as `none`,
@@ -949,15 +954,17 @@ multi-folder workspace. `harness_status` reports `grant_scope` as `none`,
 
 Grants expire 30 days after creation. Run `revit-harness grants` to list
 active grants with the hash prefix, folder label, client, creation and expiry.
-`revit-harness grants --revoke <prefix>` removes one unambiguous match.
+`revit-harness grants --revoke <prefix>` removes one unambiguous active match.
+Each store write drops expired grants.
 `revit-harness grants --revoke all` removes every stored grant. Revocation
 takes effect on subsequent approvals in running servers, too. The per-user
 file `<bridge data root>/harness/project_grants.json` stores a JSON object
 keyed by the SHA-256 digest of normalized roots. Each value contains `created`
 (UTC), `client` and `label`. The label contains the final folder names.
 Only the designer's answer in the client's form can create a project grant.
-A malformed store grants nothing. The next update saves a `.bad` copy and
-retains individually valid rows.
+A creation time more than one day in the future makes a row invalid. A malformed
+store grants nothing. The next update saves a `.bad` copy and retains valid,
+unexpired rows.
 
 With **Ask each time**, the ordinary card prompt still offers two kinds of
 grant until the server restarts.
