@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import sys
+from collections import Counter
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 
@@ -280,6 +281,8 @@ def main(argv: list[str] | None = None, *, reader=None) -> int:
     parser = parser_type(prog="revit-harness", description=__doc__)
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     commands = parser.add_subparsers(dest="command", required=True)
+    grants = commands.add_parser("grants", help="list or revoke the designer's stored project grants")
+    grants.add_argument("--revoke", metavar="PREFIX|all", help="remove one matching grant, or all project grants")
     check = commands.add_parser("check", help="validate configuration and show model routing")
     check.add_argument("--models", type=Path, metavar="FILE")
     check.add_argument("--allow-http", action="store_true", help="allow plain HTTP to non-loopback model endpoints")
@@ -314,6 +317,26 @@ def main(argv: list[str] | None = None, *, reader=None) -> int:
                 from revit_harness.events import Event, to_json
                 print(to_json(Event("cli", {"state": "final", "outcome": "error", "exit_code": 2})), flush=True)
         return 2
+    if args.command == "grants":
+        from revit_harness.project_grants import ProjectGrants
+        store = ProjectGrants()
+        if args.revoke is None:
+            rows = store.entries()
+            if not rows:
+                print("No stored project grants.")
+            prefixes = Counter(key[:12] for key in rows)
+            for digest, row in sorted(rows.items()):
+                prefix = digest[:12] if prefixes[digest[:12]] == 1 else digest
+                print(f"{prefix}  {row['label']}  {row['created']}")
+        else:
+            try:
+                count = store.revoke(args.revoke)
+            except (ValueError, OSError, RuntimeError) as exc:
+                print(str(exc) if isinstance(exc, ValueError) else "Could not update the project grant file.",
+                      file=sys.stderr)
+                return 2
+            print(f"Revoked {count} project grant(s).")
+        return 0
     if args.command == "bench":
         return command_bench(args)
     if args.command == "doctor":

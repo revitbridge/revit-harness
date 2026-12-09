@@ -59,12 +59,22 @@ async def server(tmp_path, monkeypatch, revit):
         await host.h.ports.revit.disconnect()
 
 
+def ask_each_then(elicit):
+    """Choose per-card approval for tests exercising the subsequent card and choice forms."""
+    async def answer(ctx, params):
+        if mcp_server.MODE_KEY in params.requested_schema["properties"]:
+            return types.ElicitResult(action="accept", content={mcp_server.MODE_KEY: mcp_server.ASK_EACH})
+        return await elicit(ctx, params)
+    return answer
+
+
 @asynccontextmanager
 async def connect(host, elicit=None):
     async with create_client_server_memory_streams() as (client_streams, server_streams):
         server_task = asyncio.create_task(host.server.run(*server_streams, host.server.create_initialization_options()))
         try:
-            async with ClientSession(*client_streams, elicitation_callback=elicit, read_timeout_seconds=10) as client:
+            callback = ask_each_then(elicit) if elicit else None
+            async with ClientSession(*client_streams, elicitation_callback=callback, read_timeout_seconds=10) as client:
                 await client.initialize()
                 yield client
         finally:
@@ -547,7 +557,7 @@ async def test_a_2026_client_is_asked_through_input_required(server, model, revi
 
     model.script("planner", tool_turn(("run", {"tool": "create_wall", "params": WALL, "task": "One wall"})))
     host = server("ask")
-    async with Client(host.server, mode="2026-07-28", elicitation_callback=answer) as client:
+    async with Client(host.server, mode="2026-07-28", elicitation_callback=ask_each_then(answer)) as client:
         card = (await client.call_tool("harness_request", {"message": "Build one wall."})).structured_content
         assert card["card"]["confirm"]["allowed"] is True and not prompts and not writes(revit)
         sid = card["session_id"]
@@ -622,7 +632,7 @@ async def test_only_an_issued_ticket_approves_and_only_once(server, model, revit
     async def never(ctx, params):
         raise AssertionError("this test drives the rounds by hand")
 
-    async with Client(host.server, mode="2026-07-28", elicitation_callback=never) as client:
+    async with Client(host.server, mode="2026-07-28", elicitation_callback=ask_each_then(never)) as client:
         one = await _wall_card(client, model)
         asked = await _confirm(client, one)
         text = asked.input_requests[mcp_server.APPROVAL_KEY].params.message
@@ -653,7 +663,7 @@ async def test_only_accept_with_yes_true_approves(server, model, revit, shape):
     async def never(ctx, params):
         raise AssertionError("driven by hand")
 
-    async with Client(server("ask").server, mode="2026-07-28", elicitation_callback=never) as client:
+    async with Client(server("ask").server, mode="2026-07-28", elicitation_callback=ask_each_then(never)) as client:
         sid = await _wall_card(client, model)
         asked = await _confirm(client, sid)
         refused = await _confirm(client, sid, asked.request_state, NOT_YES[shape])
@@ -727,7 +737,10 @@ async def test_a_2026_client_gets_the_form_as_input_required(server, model, revi
     host = server("ask")
     async with Client(host.server, mode="2026-07-28", elicitation_callback=never) as client:
         arguments = {"message": "Build one wall."}
-        first = await client.session.call_tool("harness_request", arguments, allow_input_required=True)
+        mode = await client.session.call_tool("harness_request", arguments, allow_input_required=True)
+        first = await client.session.call_tool("harness_request", arguments, allow_input_required=True,
+                                               request_state=mode.request_state,
+                                               input_responses={mcp_server.MODE_KEY: types.ElicitResult(action="decline")})
         assert isinstance(first, types.InputRequiredResult)
         request = first.input_requests[mcp_server.FORM_KEY]
         assert request.params.requested_schema["properties"]["level_name"]["enum"] == ["1. L1", "2. L2"]
@@ -774,8 +787,8 @@ async def test_a_pick_answers_only_the_form_that_was_shown(server, model, revit)
         raise AssertionError("driven by hand")
 
     model.script("planner", {"content": "Hello."}, tool_turn(LEVEL_FORM), tool_turn(TOP_FORM))
-    async with Client(server("ask").server, mode="2026-07-28", elicitation_callback=never) as client:
-        opened = await client.session.call_tool("harness_request", {"message": "Hi"}, allow_input_required=True)
+    async with Client(server("ask").server, mode="2026-07-28", elicitation_callback=ask_each_then(never)) as client:
+        opened = await client.call_tool("harness_request", {"message": "Hi"})
         sid = opened.structured_content["session_id"]
         arguments = {"message": "Build one wall.", "session_id": sid}
         first = await client.session.call_tool("harness_request", arguments, allow_input_required=True)

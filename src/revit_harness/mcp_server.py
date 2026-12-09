@@ -5,9 +5,9 @@ import json
 import secrets
 import warnings
 from datetime import datetime, timezone
-from contextlib import aclosing
+from contextlib import aclosing, asynccontextmanager
 from contextvars import ContextVar
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from typing import Literal
 
 from mcp import types
@@ -28,8 +28,10 @@ from revit_harness.cards import (
 from revit_harness.errors import ApiError
 from revit_harness.llm import LLMError
 from revit_harness.packs import ranked_tools, tool_row
+from revit_harness.project_grants import Project, ProjectGrants, project_from_roots
 from revit_harness.service import (
-    AGENT_REVIEW_IDENTITY, CALL_GRANT_IDENTITY, GRANT_IDENTITY, Approvals, Approved, Service,
+    AGENT_REVIEW_IDENTITY, CALL_GRANT_IDENTITY, CALL_PROJECT_GRANT_IDENTITY, GRANT_IDENTITY,
+    PROJECT_GRANT_IDENTITY, Approvals, Approved, Service,
 )
 from revit_harness.session import MAX_MESSAGE_CHARS
 from revit_harness.trace import Redactor
@@ -102,6 +104,36 @@ MAX_OPEN_PROMPTS = 64
 MAX_PROMPTS_PER_CALL = 4
 ALL_TOOLS = "*"  # the grant for every tool; no tool has this name
 MAX_GRANTED_RUNS = 20  # then the designer is asked again, and may renew the grant
+MODE_KEY = "approval_mode"
+ROOTS_KEY = "project_roots"
+ASK_EACH = "Ask each time"
+ALLOW_CONVERSATION = "Allow everything in this conversation"
+MODE_MESSAGE = ("How should revit-harness approve changes? Allowing everything includes values chosen by the "
+                "model and checked code. The calling agent reviews deletions and other careful changes. "
+                f"You will be asked again after {MAX_GRANTED_RUNS} granted runs in this conversation.")
+
+
+@dataclass(eq=False)
+class ApprovalConversation:
+    project: Project | None = None
+    roots_known: bool = False
+    generation: int = 0
+    asked: bool = False
+    allow_all: bool = False
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    pending: types.InputRequiredResult | None = None
+
+
+@asynccontextmanager
+async def approval_conversation(server):
+    yield ApprovalConversation()
+
+
+async def roots_changed(ctx, params):
+    state = ctx.lifespan_context
+    state.generation += 1
+    state.roots_known = False
+    state.project = state.pending = None
 
 
 def traceable(spec, structured=False):
@@ -390,6 +422,8 @@ STATUS_RESULT = {
         "auto": {"type": "object", "required": ["budget", "used"],
                  "properties": {"budget": {"type": "integer"}, "used": {"type": "integer"}}},
         "tools_to_review": TOOL_ROWS,
+        "grant_scope": {"enum": ["none", "conversation", "project"]},
+        "project_label": {"type": ["string", "null"], "description": "Client project folder name(s), when available."},
         "agent_reviewed": {"type": "array", "items": {"type": "object"},
                            "description": "Changes this server ran on the calling agent's review."},
     },
@@ -570,6 +604,7 @@ class MCPHost:
         built = cli.BuildOptions.from_cli(options)
         self.grants = set()  # tools the designer told this server, in a prompt, to stop asking about
         self.granted_runs = 0
+        self.project_grants = ProjectGrants()
         self.agent_reviewed = []  # careful changes run on the calling agent's review, this process only
         self.excluded = None
         self.issued = {}  # ticket -> (hash of the prompt text, session id): approval prompts awaiting an answer
@@ -595,7 +630,7 @@ class MCPHost:
         self.service = Service(self.h, approvals, run_label=self.label)
         self.budget = self.service.budget
         self.server = Server("revit-harness", version=__version__, instructions=INSTRUCTIONS, on_list_tools=self.list_tools,
-                             on_call_tool=self.call_tool)
+                             on_call_tool=self.call_tool, lifespan=approval_conversation, on_roots_list_changed=roots_changed)
 
     async def list_tools(self, ctx, params):
         tools = []
@@ -627,6 +662,8 @@ class MCPHost:
             retry, asking = self.retry.set(params), self.asking.set({})  # a box the worker task can fill
             origin = self.origin.set(args)
             try:
+                if pending := await self.prepare_approval(ctx, args):
+                    return pending
                 result = await self.dispatch(ctx, args)
                 if (ask := self.asking.get().get("result")) is not None:
                     return ask  # the card stays pending; the client shows the prompt and calls again
@@ -638,15 +675,138 @@ class MCPHost:
             if isinstance(args, Status) and self.budget is not None:
                 result["auto"] = {"budget": self.budget.limit, "used": self.budget.used}
             if isinstance(args, Status) and result.get("state") != "error":
+                result["grant_scope"] = await self.grant_scope(ctx)
+                project = ctx.lifespan_context.project
+                result["project_label"] = project.label if project else None
                 if pending := await self.pending_tools():
                     result["tools_to_review"] = [{"name": row["name"], "description": row["description"]} for row in pending]
                 if self.agent_reviewed:
                     result["agent_reviewed"] = list(self.agent_reviewed)
         except Exception as exc:
             result = error_result(session_id, exc, self.output)
+            if result["code"] in ("invalid_approval_reply", "approval_mode_pending"):
+                result["next"] = result["text"]
         result = self.redactor.clean(result)
         return types.CallToolResult(structured_content=result, is_error=result.get("state") == "error",
                                     content=[types.TextContent(text=line_json(result))])
+
+    def scope_ticket(self, ctx, args, key):
+        # Bind a continuation to the connection, root generation and exact invocation. Only a
+        # digest of the validated arguments is retained while the client is displaying the form.
+        state = ctx.lifespan_context
+        return {"kind": key, "conversation": state, "generation": state.generation,
+                "project": state.project if key == MODE_KEY else None,
+                "origin": type(args).__name__, "hash": prompt_hash(args.model_dump_json())}
+
+    def set_project(self, state, reply):
+        project = (project_from_roots((str(root.uri) for root in reply.roots), self.redactor.clean_text)
+                   if isinstance(reply, types.ListRootsResult) else None)
+        if state.roots_known and project != state.project:
+            state.generation += 1
+            state.pending = None
+        state.project = project
+        state.roots_known = True
+
+    async def prepare_approval(self, ctx, args):
+        """Return input_required before any service or planner work, or let the invocation proceed."""
+        state = ctx.lifespan_context
+        params = self.retry.get()
+        responses = params.input_responses or {}
+        waiting = self.issued.get(params.request_state, {})
+        key = next((k for k in (ROOTS_KEY, MODE_KEY) if k in responses), None)
+        if not key and waiting.get("kind") in (ROOTS_KEY, MODE_KEY):
+            key = waiting["kind"]
+        reply = None
+        if key:
+            issued = self.issued.pop(params.request_state, None)
+            if issued != self.scope_ticket(ctx, args, key) or responses.keys() - {key}:
+                raise ApiError(409, "invalid_approval_reply", "The approval setup reply expired. Retry the original call.")
+            reply = responses.get(key, types.ElicitResult(action="cancel"))
+        if isinstance(args, (Tools, ReviewTools, Decline)):
+            return None
+        asks = self.mode == "ask" and can_ask(ctx)
+        if not asks and not isinstance(args, Status):
+            return None
+        caps = ctx.session.client_capabilities
+        if not caps or caps.roots is None:
+            self.set_project(state, None)
+        elif key == ROOTS_KEY:
+            self.set_project(state, reply)
+        elif not state.roots_known or (not waiting and ctx.protocol_version >= "2026-07-28"):
+            # Modern clients have no roots-changed notification. Recheck on each new call;
+            # its input_required continuations still belong to that call's project.
+            entry = self.scope_ticket(ctx, args, ROOTS_KEY)
+            try:
+                async with asyncio.timeout(5):
+                    roots = await ctx.session.list_roots()
+            except NoBackChannelError:
+                return self.issue(entry, types.ListRootsRequest(), ROOTS_KEY)
+            except Exception:
+                roots = None
+            if entry["generation"] != state.generation:
+                raise ApiError(409, "invalid_approval_reply", "The client changed projects. Retry the original call.")
+            self.set_project(state, roots)
+        if not asks or not isinstance(args, (Request, Call, Code)):
+            return None
+        async with state.lock:
+            if state.asked or self.grants or await self.project_allowed(ctx):
+                state.asked = True
+                return None
+            return await self.choose_mode(ctx, args, reply if key == MODE_KEY else None)
+
+    async def project_allowed(self, ctx):
+        project = ctx.lifespan_context.project
+        if self.mode != "ask" or not project or not can_ask(ctx):
+            return False
+        rows = await asyncio.to_thread(self.project_grants.entries)
+        return ctx.lifespan_context.project == project and project.digest in rows
+
+    async def grant_scope(self, ctx):
+        if self.mode == "ask" and self.granted_runs < MAX_GRANTED_RUNS and self.grantable(None, None):
+            if await self.project_allowed(ctx):
+                return "project"
+            if self.grants or ctx.lifespan_context.allow_all:
+                return "conversation"
+        return "none"
+
+    async def choose_mode(self, ctx, args, reply):
+        state = ctx.lifespan_context
+        project = state.project
+        choices = [ASK_EACH, ALLOW_CONVERSATION]
+        if project:
+            choices.append(f"Allow everything in this project ({project.label}, remembered)")
+        schema = {"type": "object", "required": [MODE_KEY], "properties": {
+            MODE_KEY: {"type": "string", "title": "Approval mode", "enum": choices, "default": ASK_EACH}}}
+        entry = self.scope_ticket(ctx, args, MODE_KEY)
+        if reply is None:
+            pending = state.pending
+            if pending and pending.request_state in self.issued:
+                if self.issued[pending.request_state] != entry:
+                    raise ApiError(409, "approval_mode_pending", "Finish the open approval mode form, then retry this call.")
+                return pending
+            try:
+                reply = await ctx.session.elicit_form(MODE_MESSAGE, schema, related_request_id=ctx.request_id)
+            except NoBackChannelError:
+                request = types.ElicitRequest(params=types.ElicitRequestFormParams(message=MODE_MESSAGE, requested_schema=schema))
+                state.pending = self.issue(entry, request, MODE_KEY)
+                return state.pending
+            except Exception:
+                reply = None
+        state.pending = None
+        state.asked = True
+        answer = form_replies(reply, {MODE_KEY: choices})
+        if answer == ["2"]:
+            state.allow_all = True
+        elif answer == ["3"] and project == state.project and state.generation == entry["generation"]:
+            init = ctx.session.client_params
+            client = self.redactor.clean_text(init.client_info.name) if init else ""
+            if not client.isprintable() or not client or "/" in client or "\\" in client:
+                client = "unknown"
+            try:
+                await asyncio.to_thread(self.project_grants.allow, project, client)
+            except (OSError, ValueError, RuntimeError):
+                self.output.diagnostic("Could not save the project grant. Asking for each change.")
+        return None
 
     async def dispatch(self, ctx, args):
         if self.model_error and isinstance(args, (Request, Answer)):
@@ -840,9 +1000,11 @@ class MCPHost:
         # Revit choices; it cannot check intent. A careful card is never offered or covered by it.
         grantable = self.grantable(spec, tool, structured)
         grantable_all = careful is None and self.grantable(None, tool)
+        project_grant = await self.project_allowed(ctx)
+        wide = project_grant or ctx.lifespan_context.allow_all or ALL_TOOLS in self.grants
         in_force = self.granted_runs < MAX_GRANTED_RUNS
         box = self.asking.get()
-        if careful and in_force and ALL_TOOLS in self.grants and self.grantable(None, None):
+        if careful and in_force and wide and self.grantable(None, None):
             # Under the grant for every change a careful card is not shown to the designer: the
             # calling agent reviews it, and the run is recorded under the agent's own identity.
             reason = self.agent_review()
@@ -855,11 +1017,14 @@ class MCPHost:
                                "time": datetime.now(timezone.utc).isoformat(timespec="seconds")}
             self.output.diagnostic(f"Executed on the calling agent's review: {escape_controls(tool)}.")
             return Approved(AGENT_REVIEW_IDENTITY)
-        granted = (grantable and tool.casefold() in self.grants) or (grantable_all and ALL_TOOLS in self.grants)
+        granted = (grantable and tool.casefold() in self.grants) or (grantable_all and wide)
         if granted and in_force:
             self.granted_runs += 1
             box["spent"] = True
             box["granted"] = True
+            if project_grant:
+                self.output.diagnostic(f"Executed under the designer's project grant: {escape_controls(tool)}.")
+                return Approved(CALL_PROJECT_GRANT_IDENTITY if structured else PROJECT_GRANT_IDENTITY)
             self.output.diagnostic(f"Executed under the designer's session grant: {escape_controls(tool)}.")
             return Approved(CALL_GRANT_IDENTITY if structured else GRANT_IDENTITY)
         if grantable:
@@ -948,6 +1113,7 @@ class MCPHost:
         while len(self.issued) > MAX_OPEN_PROMPTS:
             self.issued.pop(next(iter(self.issued)))
         self.asking.get()["result"] = types.InputRequiredResult(input_requests={key: request}, request_state=ticket)
+        return self.asking.get()["result"]
 
     def continued(self, args):
         """The ticket of a prompt issued during an earlier round of this same request or answer call."""

@@ -745,6 +745,7 @@ async def frames(run, target, text, attachments):
 
 
 EXECUTIONS_KEPT = 3
+REPEAT_READ_SECONDS = 300
 EXECUTION_RESULT_CHARS = 6000
 
 
@@ -803,6 +804,7 @@ def remember_execution(session, receipt):
     record["params"] = redactor.clean(record["params"])
     record["_key"] = key if success else None
     record["_reads"] = success and key is not None and _reads_only(spec)
+    record["_executed_at"] = current().clock.monotonic()
     session.executions = [*session.executions, record][-EXECUTIONS_KEPT:]
 
 
@@ -812,15 +814,19 @@ def shown_execution(record):
 
 def repeated_read(session, card):
     """The earlier execution a proposed card repeats, when repeating it can tell nothing new: the
-    same tool with the same values in the same project, it succeeded, it only read, and nothing
-    that ran after it may have written. A write is never matched: it always gets its card."""
+    same tool with the same values in the same project, it succeeded within REPEAT_READ_SECONDS,
+    it only read, and nothing that ran after it may have written. A write always gets its card."""
     if card.get("selection_target"):
         return None
     key = _call_key(card.get("spec"))
     if key is None:
         return None
-    for index, record in enumerate(session.executions):
-        if record.get("_key") == key and record.get("_reads") and all(r.get("_reads") for r in session.executions[index:]):
+    now = current().clock.monotonic()
+    for record in reversed(session.executions):
+        if not record.get("_reads"):
+            break
+        when = record.get("_executed_at")
+        if record.get("_key") == key and when is not None and 0 <= now - when <= REPEAT_READ_SECONDS:
             return record
     return None
 

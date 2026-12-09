@@ -64,8 +64,10 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   The one exception is the MCP approval prompt in ask mode: it may return `service.Approved`
   with an identity listed in `Approvals.identities`, and the service records that name for that
   one approval: `designer:mcp-grant` or `designer:mcp-call-grant` for a run under the designer's
-  grant without a prompt, `agent:mcp-review` for a careful card the calling agent reviewed. The
-  caller never supplies the name; the agent's reason is kept in `MCPHost.agent_reviewed`.
+  conversation grant without a prompt, `designer:mcp-project-grant` or
+  `designer:mcp-call-project-grant` under a project grant, and `agent:mcp-review` for a careful
+  card the calling agent reviewed. The caller never supplies the name; the agent's reason is kept
+  in `MCPHost.agent_reviewed`.
 - Written code (`write_code`, `harness_code`) reaches a card only after the duplicate guard,
   the sandbox review and the add-in's compile check; never skip the check when the add-in
   lacks it. A code card uses the bridge's `execute_code` action, is a model card, is never
@@ -93,13 +95,22 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   (`lean.repeated_read`) answers a `run` call from them without a card only when the same tool
   with the same values in the same snapshot fingerprint already succeeded, only read
   (`read_only`, or `cards.code_reads_only` on its code) and nothing that ran after it may have
-  written. A write is never answered or skipped by the guard: it always gets its card.
+  written. The execution must be at most `REPEAT_READ_SECONDS` (300 seconds)
+  old on the bound monotonic clock. Keep the timestamp private. A write always gets its card.
 - The MCP `INSTRUCTIONS` are the whole operating protocol for the calling agent and stay under
   2500 characters. A result that needs a next step says it in `next`; no rule may depend on a
   prompt the designer pastes.
 - Ask for approval in the MCP client: a request during the call for clients before
   protocol 2026-07-28, an `input_required` result for later ones. A single-choice
-  form is asked the same way and never approves. Accept an answer only
+  task clarification form is asked the same way and never approves. In ask mode prompt once before
+  the first request, structured call or written code when no grant applies, before planning.
+  Only the designer's approval-mode form can create a project grant. Decline or close means
+  ask each time. Resolve the complete project from client-declared file roots. Offer the project
+  choice only for a resolved project and show folder names only. Store the digest and redacted
+  metadata in the harness user directory, outside repositories. An unreadable or corrupt grant
+  store authorizes nothing. Conversation and project grants for everything use the existing
+  careful-card checks and session run limit. Without client forms keep the previous approval
+  behavior. Accept an answer only
   for a one-time ticket this server issued for that session and that exact text. The harness window
   (`window.py`) is an owner opt-in (`REVIT_HARNESS_WINDOW=1`), ask mode only, used only
   when the client cannot ask, with Cancel as the default and no keyboard shortcut that

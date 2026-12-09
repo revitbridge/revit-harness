@@ -1,0 +1,292 @@
+"""Project identity and approval scope over an in-memory MCP connection."""
+import asyncio
+import json
+from dataclasses import replace
+
+import pytest
+from mcp import types
+from mcp.client import Client
+from mcp.server import Server
+
+from revit_harness import cli, mcp_server
+from revit_harness.project_grants import ProjectGrants, project_from_roots
+from tests.fake_model import FAKE_KEY, text_turn
+from tests.test_grants_and_review import REASON, grid_card, identities
+from tests.test_mcp_server import anyio_backend, server
+from tests.test_write_code import ARGS, DELETING, call, compiling
+
+
+pytestmark = pytest.mark.anyio
+URI = "file:///example/parent/Studio"
+LEVEL = {"tool": "create_level", "params": {"name": "L9", "elevation": 9000.0}}
+MODE = mcp_server.MODE_KEY
+
+
+def designer(host, answer=None, *, uris=(), protocol="legacy", name="Fake designer"):
+    async def roots(ctx):
+        return types.ListRootsResult(roots=[types.Root(uri=uri) for uri in uris])
+    return Client(host.server, mode=protocol, list_roots_callback=roots if uris else None,
+                  client_info=types.Implementation(name=name, version="1"), elicitation_callback=answer)
+
+
+def choose(forms, choice):
+    async def answer(ctx, params):
+        fields = params.requested_schema["properties"]
+        forms.append(fields)
+        if MODE in fields:
+            if isinstance(choice, int):
+                return types.ElicitResult(action="accept", content={MODE: fields[MODE]["enum"][choice]})
+            return types.ElicitResult(action=choice)
+        return types.ElicitResult(action="accept", content={"yes": True})
+    return answer
+
+
+async def test_initialize_and_list_roots_probe():
+    uri = "file:///example/projects/Studio"
+    seen = {}
+
+    async def roots(ctx):
+        return types.ListRootsResult(roots=[types.Root(uri=uri)])
+
+    async def inspect(ctx, params):
+        init = ctx.session.client_params
+        seen["client"] = init.client_info.name
+        seen["capability"] = init.capabilities.roots is not None
+        seen["uris"] = [str(root.uri) for root in (await ctx.session.list_roots()).roots]
+        return types.ListToolsResult(tools=[])
+
+    async with Client(Server("probe", on_list_tools=inspect), mode="legacy", list_roots_callback=roots,
+                      client_info=types.Implementation(name="probe-designer", version="1")) as client:
+        await client.list_tools()
+    assert seen == {"client": "probe-designer", "capability": True, "uris": [uri]}
+
+
+@pytest.mark.parametrize("choice,scope", [(0, "none"), (1, "conversation"), (2, "project"),
+                                          ("decline", "none"), ("cancel", "none")])
+async def test_first_change_asks_once_before_planning(server, model, choice, scope):
+    host, forms = server(), []
+    pick = choose(forms, choice)
+
+    async def answer(ctx, params):
+        if MODE in params.requested_schema["properties"]:
+            assert not model.requests
+        return await pick(ctx, params)
+
+    async with designer(host, answer, uris=[URI]) as client:
+        status = await call(client, "status")
+        assert (status["grant_scope"], status["project_label"]) == ("none", "Studio")
+        await call(client, "tools")
+        assert not forms
+        card = await grid_card(client, model)
+        sid = card["session_id"]
+        assert (await call(client, "status", session_id=sid))["grant_scope"] == scope
+        done = await call(client, "confirm", session_id=sid)
+        assert "execution" in done
+        called = await call(client, "call", **LEVEL)
+        assert "execution" in called
+        assert [list(f) for f in forms if MODE in f] == [[MODE]]
+        assert forms[0][MODE]["enum"] == ["Ask each time", "Allow everything in this conversation",
+                                          "Allow everything in this project (Studio, remembered)"]
+        assert len(forms) == (3 if scope == "none" else 1)
+    suffix = {"project": "-project-grant", "conversation": "-grant", "none": ""}[scope]
+    assert identities() == ["designer:mcp-call" + suffix, "designer:mcp" + suffix]
+    assert bool(ProjectGrants().entries()) == (scope == "project")
+
+
+@pytest.mark.parametrize("protocol", ["legacy", "2026-07-28"])
+async def test_project_grant_restart_isolation_and_live_revocation(server, capsys, protocol):
+    forms = []
+    first = server()
+    uris = [URI + "-" + FAKE_KEY, "file:///other/private/Annex"]
+    async with designer(first, choose(forms, 2), uris=uris, protocol=protocol, name="Client " + FAKE_KEY) as client:
+        assert (await call(client, "call", **LEVEL))["granted"]
+    store = ProjectGrants()
+    raw = store.file.path.read_text(encoding="utf-8")
+    assert all(word not in raw for word in (FAKE_KEY, "file:", "private", "example", "parent", "other", "/"))
+    rows = json.loads(raw)
+    digest, = rows
+    assert len(digest) == 64
+    row = rows[digest]
+    assert row["label"] == "Studio-[redacted], Annex" and row["client"] == "Client [redacted]"
+    assert row["label"] in forms[0][MODE]["enum"][2]
+    assert cli.main(["grants"]) == 0
+    listing = capsys.readouterr().out
+    assert all(word in listing for word in (row["label"], row["created"], digest[:12]))
+    async with designer(server(), choose(forms, 0), uris=[uris[0]], protocol=protocol) as client:
+        assert "granted" not in await call(client, "call", **LEVEL)
+    forms.clear()
+    restarted = server()
+    async with designer(restarted, choose(forms, 0), uris=list(reversed(uris)), protocol=protocol) as client:
+        assert (await call(client, "status"))["grant_scope"] == "project"
+        assert (await call(client, "call", **LEVEL))["granted"] and not forms
+        assert cli.main(["grants", "--revoke", digest[:9]]) == 0
+        assert (await call(client, "status"))["grant_scope"] == "none"
+        assert "granted" not in await call(client, "call", **LEVEL)
+        assert len(forms) == 1 and "yes" in forms[0]
+    assert not store.entries()
+
+
+@pytest.mark.parametrize("mode", ["never", "client", "auto"])
+async def test_other_modes_skip_setup(server, model, mode):
+    forms = []
+    async with designer(server(mode), choose(forms, 2), uris=[URI]) as client:
+        model.script("planner", text_turn("Ready."))
+        assert (await call(client, "request", message="Hello"))["state"] == "answered"
+        assert (await call(client, "status"))["grant_scope"] == "none"
+    assert not forms and not ProjectGrants().entries()
+
+
+async def test_conversation_without_roots_and_a_new_connection(server):
+    host, forms = server(), []
+    async with designer(host, choose(forms, 1)) as client:
+        assert (await call(client, "call", **LEVEL))["granted"]
+        assert forms[0][MODE]["enum"] == ["Ask each time", "Allow everything in this conversation"]
+        assert (await call(client, "status"))["project_label"] is None
+    async with designer(host, choose(forms, 0)) as client:
+        assert "granted" not in await call(client, "call", **LEVEL)
+    assert len(forms) == 3 and not ProjectGrants().entries()
+
+
+async def test_concurrent_first_calls_share_one_designer_choice(server, model):
+    opened, release = asyncio.Event(), asyncio.Event()
+    forms = []
+    pick = choose(forms, 1)
+
+    async def answer(ctx, params):
+        opened.set()
+        await release.wait()
+        return await pick(ctx, params)
+
+    model.script("planner", text_turn("Ready."))
+    async with designer(server(), answer) as client:
+        first = asyncio.create_task(call(client, "request", message="Hello"))
+        await asyncio.wait_for(opened.wait(), 5)
+        second = asyncio.create_task(call(client, "call", **LEVEL))
+        status = await call(client, "status")
+        assert status["grant_scope"] == "none" and not model.requests and not identities()
+        release.set()
+        result, change = await asyncio.gather(first, second)
+    assert result["state"] == "answered" and change["granted"] and len(forms) == 1
+
+
+async def test_modern_mode_ticket_is_one_use_for_exactly_one_call(server, model):
+    async def never(ctx, params):
+        raise AssertionError("The test drives the input_required exchange.")
+
+    host = server()
+    async with designer(host, never, protocol="2026-07-28") as client:
+        async def request(message, ticket=None):
+            responses = {MODE: types.ElicitResult(action="accept", content={MODE: mcp_server.ALLOW_CONVERSATION})}
+            return await client.session.call_tool("harness_request", {"message": message}, allow_input_required=True,
+                                                  request_state=ticket, input_responses=responses if ticket else None)
+
+        first = await request("First")
+        assert MODE in first.input_requests
+        assert (await request("Second")).structured_content["code"] == "approval_mode_pending"
+        bad = await request("First", "unissued")
+        assert bad.structured_content["code"] == "invalid_approval_reply"
+        crossed = await request("Second", first.request_state)
+        assert crossed.structured_content["code"] == "invalid_approval_reply" and not model.requests
+        second = await request("First")
+        model.script("planner", text_turn("Ready."))
+        assert (await request("First", second.request_state)).structured_content["state"] == "answered"
+        replay = await request("First", second.request_state)
+        assert replay.structured_content["code"] == "invalid_approval_reply" and len(model.requests) == 1
+        assert (await call(client, "status"))["grant_scope"] == "conversation"
+
+
+@pytest.mark.parametrize("protocol", ["legacy", "2026-07-28"])
+async def test_client_root_change_invalidates_project_authority(server, protocol):
+    uris, forms = [URI], []
+    async with designer(server(), choose(forms, 2), uris=uris, protocol=protocol) as client:
+        assert (await call(client, "call", **LEVEL))["granted"]
+        uris[0] = "file:///different/Studio"
+        if protocol == "legacy":
+            await client.session.send_roots_list_changed()
+        assert (await call(client, "status"))["grant_scope"] == "none"
+        assert "granted" not in await call(client, "call", **LEVEL)
+        assert len(forms) == 2 and "yes" in forms[1]
+
+
+async def test_project_store_cannot_write_inside_a_checkout(server, tmp_path, monkeypatch):
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    (checkout / ".git").touch()
+    monkeypatch.setenv("REVIT_BRIDGE_DATA_DIR", str(checkout / "user-data"))
+    forms = []
+    async with designer(server(), choose(forms, 2), uris=[URI]) as client:
+        done = await call(client, "call", **LEVEL)
+        assert "execution" in done and "granted" not in done and len(forms) == 2
+    assert not ProjectGrants().file.path.exists()
+
+
+async def test_no_forms_no_project_authority(server):
+    async with designer(server(), choose([], 2), uris=[URI]) as client:
+        assert (await call(client, "call", **LEVEL))["granted"]
+    async with designer(server(), uris=[URI]) as client:
+        assert (await call(client, "status"))["grant_scope"] == "none"
+        assert (await call(client, "call", **LEVEL))["confirm"]["reason"] == "client_cannot_ask"
+
+
+async def test_careful_code_budget_and_tool_arguments(server, monkeypatch):
+    host, forms = server(), []
+    monkeypatch.setattr(mcp_server, "MAX_GRANTED_RUNS", 2)
+    async with designer(host, choose(forms, 2), uris=[URI]) as client:
+        for tool in (await client.list_tools()).tools:
+            schema = tool.input_schema
+            assert schema["additionalProperties"] is False
+            assert not {MODE, "scope", "grant_scope", "revoke"} & schema["properties"].keys()
+        for name, args in [("request", {"message": "Hi"}), ("code", ARGS), ("call", LEVEL)]:
+            refused = await call(client, name, grant_scope="project", **args)
+            assert refused["code"] == "invalid_arguments"
+        assert not forms and not ProjectGrants().entries()
+        careful = await call(client, "code", **DELETING)
+        assert len(forms) == 1 and MODE in forms[0]
+        assert careful["confirm"]["reason"] == "agent_review_required" and not identities()
+        done = await call(client, "confirm", session_id=careful["session_id"], card_id=careful["card"]["card_id"],
+                          review="approve", review_reason=REASON)
+        assert done["agent_reviewed"] and (await call(client, "call", **LEVEL))["granted"]
+        assert (await call(client, "status"))["grant_scope"] == "none"
+        assert "granted" not in await call(client, "call", **LEVEL)
+        assert len(forms) == 2 and "yes" in forms[1]
+    assert identities() == ["designer:mcp-call", "designer:mcp-call-project-grant", "agent:mcp-review"]
+
+
+@pytest.mark.parametrize("damage", ["broken JSON", "malformed row", "unreadable"])
+async def test_corrupt_store_never_grants(server, damage):
+    forms = []
+    async with designer(server(), choose(forms, 2), uris=[URI]) as client:
+        assert (await call(client, "call", **LEVEL))["granted"]
+    store = ProjectGrants()
+    if damage == "unreadable":
+        store.file.path.unlink()
+        store.file.path.mkdir()
+    else:
+        rows = store.entries()
+        if damage == "malformed row":
+            rows["bad"] = {}
+        store.file.path.write_text(json.dumps(rows) if damage == "malformed row" else "{", encoding="utf-8")
+    forms.clear()
+    async with designer(server(), choose(forms, 0), uris=[URI]) as client:
+        assert "granted" not in await call(client, "call", **LEVEL)
+    assert MODE in forms[0] and len(forms) == 2
+
+
+def test_normalized_complete_roots_and_ambiguous_prefix(revit, capsys):
+    def project(*uris):
+        return project_from_roots(uris, str)
+    studio = project("file:///C:/sample/Studio%20A/")
+    assert studio.label == "Studio A"
+    assert studio.digest == project("file://localhost/c:/Sample/./studio%20a").digest
+    assert project(URI, URI) == project(URI)
+    assert project(URI, "https://sample.example/path") is None
+    assert project("file:///sample/foo?query") is None
+    assert project("file://files/one/Studio").digest != project("file://files/two/Studio").digest
+    assert project("file:///sample/A").digest != project("file:///sample/a").digest
+    store = ProjectGrants()
+    for last in "12":
+        store.allow(replace(studio, digest="a" * 63 + last), "Test")
+    assert cli.main(["grants"]) == 0
+    assert capsys.readouterr().out.splitlines()[0].split()[0] == "a" * 63 + "1"
+    assert cli.main(["grants", "--revoke", "aa"]) == 2 and len(store.entries()) == 2
+    assert cli.main(["grants", "--revoke", "all"]) == 0 and not store.entries()

@@ -47,6 +47,13 @@
   result of such a run carries `granted` or `agent_reviewed`, and
   `harness_status` lists the reviewed changes with their reasons as
   `agent_reviewed`.
+- Ask mode offers the designer a conversation or remembered project grant in
+  the client's form before the first change-capable call reaches the planner.
+  A project is the complete set of client-declared file roots.
+  `harness_status` reports `grant_scope` and `project_label`.
+  `revit-harness grants` lists remembered grants and `--revoke <prefix|all>`
+  removes them. Project executions use `designer:mcp-project-grant` or
+  `designer:mcp-call-project-grant` and share the existing review and run limits.
 - Written code. When no installed tool fits, the planner's new `write_code`
   function and the new MCP tool `harness_code` propose C#. The harness refuses
   a request that contains a configured key, code past 120 lines or 8,000
@@ -190,7 +197,8 @@
   with the earlier result and the turn goes on. A turn that ends only
   repeating reports `repeated_run: true` and `earlier_result` (new event
   `repeated_run`; under `mcp` and `app-server` also `nearest_tools` and the
-  advice not to resend). A write always gets its card.
+  advice not to resend). A write always gets its card. Reads older than 300
+  seconds also get a fresh card because the designer can edit the model by hand.
 - The planner's system text says that earlier results are in the data block
   and that a read whose result is there must not be proposed; where the
   calling program writes the code, `no_tool_fits` is also to be called when

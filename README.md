@@ -557,7 +557,7 @@ the first 6000 shown]`) or `error` for a failed run. Keys are redacted. When
 the planner proposes a tool that already ran in the session with the same
 values and the same project fingerprint, and that tool only reads (a pack
 declared `read_only`, or code in which the harness finds no call or assignment
-that could change the model) and nothing that ran after it may have written,
+that could change the model), the read is at most 300 seconds old and nothing that ran after it may have written,
 no card is issued: the planner's call is answered with the earlier result and
 it goes on. If the turn ends with nothing but such repeats, the result carries
 `repeated_run: true`, `earlier_result` and, for a calling program,
@@ -855,6 +855,8 @@ The ledger records the execution route in `confirmed_by`.
 | `designer:mcp-call` | Structured MCP call approved in the `ask` prompt. |
 | `designer:mcp-grant` | Model proposal run without a prompt under a grant the designer gave. |
 | `designer:mcp-call-grant` | Structured MCP call run without a prompt under the grant for every change. |
+| `designer:mcp-project-grant` | Model or written-code card run under the remembered project grant. |
+| `designer:mcp-call-project-grant` | Structured MCP call run under the remembered project grant. |
 | `agent:mcp-review` | A careful change the calling agent reviewed under the grant for every change. |
 | `designer:mcp-call-auto` | Structured MCP call executed in `auto` mode. |
 | `designer:mcp-call-client` | Structured MCP call approved through the owner's client. |
@@ -903,9 +905,38 @@ to stderr and stdout carries JSON-RPC.
 
 ### Automatic execution
 
-In `ask` mode the designer can stop being asked, in the approval prompt itself.
-No tool argument and no agent can give a grant. Grants live in the server
-process and end when it restarts.
+In `--confirm ask` mode, the first `harness_request`, `harness_call` or
+`harness_code` in a conversation asks how to approve changes before the planner
+runs. The client's form offers **Ask each time**, **Allow everything in this
+conversation**, and **Allow everything in this project** when the client supplies
+project folders. Closing or declining selects **Ask each time** and continues the
+request. The conversation remembers that answer. A stored project grant skips
+the question on the next connection. Clients without forms keep their existing
+per-card approval behavior.
+
+The form has one required string enum, `approval_mode`. Clients using
+`input_required` receive `project_roots` for an advertised roots lookup and
+`approval_mode` for the designer's choice. Each reply uses the issued
+`request_state`. A stale or mismatched reply returns `invalid_approval_reply`.
+A different change-capable call arriving while the choice is pending returns
+`approval_mode_pending` with a `next` instruction.
+
+The project comes from the client's MCP `roots/list`. The form displays only
+folder names. A grant applies to the complete set of roots, including in a
+multi-folder workspace. `harness_status` reports `grant_scope` as `none`,
+`conversation` or `project`, and `project_label` as the folder names or `null`.
+
+Run `revit-harness grants` to list the hash prefix, label and creation time.
+`revit-harness grants --revoke <prefix>` removes one unambiguous match.
+`revit-harness grants --revoke all` removes every stored grant. Revocation
+takes effect on subsequent approvals in running servers, too. The per-user
+file `<bridge data root>/harness/project_grants.json` stores a JSON object
+keyed by the SHA-256 digest of normalized roots. Each value contains `created`
+(UTC), `client` and `label`. Only the designer's answer in the client's form
+can create a project grant.
+
+With **Ask each time**, the ordinary card prompt still offers two kinds of
+grant until the server restarts.
 
 - **One tool.** "Do not ask again for <tool>" covers only cards the harness can
   vouch for: switching the view, or a tool card whose every value is the tool's
@@ -939,8 +970,10 @@ to 500 characters. `harness_call` and `harness_code` take no review. Otherwise
 the agent calls `harness_decline`. Without that grant `review` does nothing: the
 designer is asked as before.
 
-The ledger tells the routes apart (`designer:mcp-grant`,
-`designer:mcp-call-grant`, `agent:mcp-review`). The ledger has no free-text
+The ledger records conversation grants as `designer:mcp-grant` and
+`designer:mcp-call-grant`, project grants as `designer:mcp-project-grant`
+and `designer:mcp-call-project-grant`, and agent review as `agent:mcp-review`.
+The ledger has no free-text
 field, so the agent's reason is kept in the server process and listed by
 `harness_status` as `agent_reviewed`, with the tool, task, time and session.
 A result carries `granted: true` or `agent_reviewed: true`. After 20 runs

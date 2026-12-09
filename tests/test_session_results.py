@@ -3,11 +3,12 @@ again, kept user tools are careful only for what their code does, and the server
 calling agent what to do next."""
 import copy
 import json
+from types import SimpleNamespace
 
 import pytest
 from revit_bridge.evidence.ledger import Ledger
 
-from revit_harness import cards, cli, lean, mcp_server
+from revit_harness import cards, cli, lean, mcp_server, ports
 from revit_harness.session import Session
 from tests.fake_model import FAKE_KEY, text_turn, tool_turn
 from tests.test_engine import data, harness
@@ -74,7 +75,14 @@ def remembered(result=None, **receipt):
     return session
 
 
-def test_a_long_result_is_cut_with_a_marker_and_its_total_length():
+@pytest.fixture
+def record_ports(monkeypatch):
+    ports = SimpleNamespace(clock=SimpleNamespace(monotonic=lambda: 100.), known_secrets=lambda: (), revit=None)
+    monkeypatch.setattr(lean, "current", lambda: ports)
+    return ports
+
+
+def test_a_long_result_is_cut_with_a_marker_and_its_total_length(record_ports):
     """Mutations: pass a result of any size on, or cut it without saying so."""
     rows = [{"id": i, "top": 3000.5} for i in range(2000)]
     total = len(json.dumps(rows, ensure_ascii=False))
@@ -87,16 +95,15 @@ def test_a_long_result_is_cut_with_a_marker_and_its_total_length():
     assert short["result"] == '{"count": 3}'
 
 
-def test_a_key_inside_a_result_or_an_error_never_reaches_the_planner(monkeypatch):
+def test_a_key_inside_a_result_or_an_error_never_reaches_the_planner(record_ports):
     """Mutation: store the result or the error text without redaction."""
-    from types import SimpleNamespace as NS
-    monkeypatch.setattr(lean, "current", lambda: NS(known_secrets=lambda: frozenset({FAKE_KEY}), revit=None))
+    record_ports.known_secrets = lambda: frozenset({FAKE_KEY})
     good, = remembered({"note": "key " + FAKE_KEY}).executions
     bad, = remembered(success=False, error="refused " + FAKE_KEY).executions
     assert FAKE_KEY not in json.dumps([good, bad]) and "[redacted]" in good["result"] and "[redacted]" in bad["error"]
 
 
-def test_a_failed_execution_carries_its_error_and_only_the_last_three_are_kept():
+def test_a_failed_execution_carries_its_error_and_only_the_last_three_are_kept(record_ports):
     """Mutations: drop the error text of a failed run, keep every execution, or keep the oldest."""
     session = remembered(success=False, error="Wall 12 has no top constraint.")
     failed, = session.executions
@@ -152,14 +159,29 @@ def test_a_read_is_asked_again_after_a_write_or_in_another_project(harness, runn
     session = h.session()
     executed(h, runner, model, session, "read_tops")
     spec = session.confirmed_spec
-    assert lean.repeated_read(session, {"spec": spec}) is session.executions[0]
-    assert lean.repeated_read(session, {"spec": {**spec, "snapshot_fingerprint": "another"}}) is None
     changed = copy.deepcopy(spec)
     changed["omitted_defaults"] = {"level": "L2"}
-    assert lean.repeated_read(session, {"spec": changed}) is None
-    assert lean.repeated_read(session, {"spec": spec, "selection_target": True}) is None
+    with ports.use(h.ports):
+        assert lean.repeated_read(session, {"spec": spec}) is session.executions[0]
+        assert lean.repeated_read(session, {"spec": {**spec, "snapshot_fingerprint": "another"}}) is None
+        assert lean.repeated_read(session, {"spec": changed}) is None
+        assert lean.repeated_read(session, {"spec": spec, "selection_target": True}) is None
     executed(h, runner, model, session, "pin_wall")
     events = ask(h, runner, model, session, run_turn("read_tops"), text="Read again.")
+    assert data(events, "spec") and not data(events, "repeated_run")
+
+
+def test_repeat_read_expires_after_300_seconds(harness, runner, model, local):
+    now = 41.
+    h = harness(clock=SimpleNamespace(monotonic=lambda: now))
+    local.store.solidify(name="read_tops", code=READER, description="Reads wall tops.")
+    session = h.session()
+    executed(h, runner, model, session, "read_tops")
+    now += 300
+    events = ask(h, runner, model, session, run_turn("read_tops"), text_turn("Reported."))
+    assert data(events, "repeated_run") and not data(events, "spec")
+    now += .001
+    events = ask(h, runner, model, session, run_turn("read_tops"))
     assert data(events, "spec") and not data(events, "repeated_run")
 
 

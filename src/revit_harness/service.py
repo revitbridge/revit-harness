@@ -26,6 +26,8 @@ from revit_harness.profiles import HarnessProfile
 CANCEL_RETRY_SECONDS = 0.05
 GRANT_IDENTITY = "designer:mcp-grant"            # a model card run under the designer's standing grant, unprompted
 CALL_GRANT_IDENTITY = "designer:mcp-call-grant"  # a structured call run under the grant for every change
+PROJECT_GRANT_IDENTITY = "designer:mcp-project-grant"
+CALL_PROJECT_GRANT_IDENTITY = "designer:mcp-call-project-grant"
 AGENT_REVIEW_IDENTITY = "agent:mcp-review"       # a careful change the calling agent reviewed under that grant
 logger = logging.getLogger(__name__)
 
@@ -78,7 +80,8 @@ class Approvals:
             budget = "policy"
         return cls(policy, "designer:mcp" if mode == "ask" else None, "designer:mcp-call" + suffix,
                    mode == "ask", prompt if mode == "ask" else None, available if mode == "ask" else None, budget,
-                   frozenset({GRANT_IDENTITY, CALL_GRANT_IDENTITY, AGENT_REVIEW_IDENTITY}) if mode == "ask" else frozenset())
+                   frozenset({GRANT_IDENTITY, CALL_GRANT_IDENTITY, PROJECT_GRANT_IDENTITY, CALL_PROJECT_GRANT_IDENTITY,
+                              AGENT_REVIEW_IDENTITY}) if mode == "ask" else frozenset())
 
     @classmethod
     def bench(cls, unattended):
