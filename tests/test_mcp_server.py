@@ -509,7 +509,7 @@ async def test_the_harness_window_asks_when_the_client_cannot(server, model, rev
         assert not shown
         done = await call(session, "confirm", session_id=card["session_id"])
     (text, title), = shown
-    assert "create_wall" in text and "Execute this in Revit?" in text and title.startswith("revit-harness")
+    assert "create_wall" in text and "Click OK to execute" in text and title.startswith("revit-harness")
     if executed:
         row, = Ledger().recent()
         assert done["execution"]["success"] and row["confirmed_by"] == "designer:mcp" and len(writes(revit)) == 1
@@ -527,6 +527,8 @@ def test_no_window_outside_a_desktop(monkeypatch):
     monkeypatch.setattr(mcp_server.window.sys, "platform", "linux")
     assert mcp_server.window.available() is False
     assert mcp_server.window.ask_yes_no("x" * (mcp_server.window.MAX_TEXT + 1), "t") == "no"
+    w = mcp_server.window  # Cancel is the default, no Yes button (it answers to the Y key), no focus grab
+    assert w.FLAGS & w.MB_DEFBUTTON2 and w.FLAGS & 0xF == w.MB_OKCANCEL and not w.FLAGS & 0x10000
 
 
 @pytest.mark.parametrize("yes,executed", [(True, True), (False, False)])

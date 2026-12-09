@@ -52,7 +52,7 @@ def prompt_state(prompt):
 
 
 WINDOW_TITLE = "revit-harness - approve a change in Revit"
-WINDOW_QUESTION = "\n\nExecute this in Revit?  /  是否在 Revit 中执行?"
+WINDOW_QUESTION = "\n\nClick OK to execute this in Revit.  /  点击“确定”在 Revit 中执行。"
 HOW = {
     "ask": "Calling harness_confirm opens a yes/no prompt for the designer in the MCP client.",
     "auto": "Structured calls use the server execution budget. Model proposals follow the run --yes rule.",

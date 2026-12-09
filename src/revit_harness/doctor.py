@@ -154,6 +154,16 @@ def command(args):
     data = asyncio.run(report(args.models, args.harness, args.allow_http, args.host, args.port))
     redactor = Redactor()
     redactor.add(os.environ.get("LLM_API_KEY", "").strip(), os.environ.get("REVIT_BRIDGE_TOKEN", "").strip())
-    data = redactor.clean(data)
+    code = 0 if data["ready"]["requests_in_words"] else 1
+    data = _clean_values(data, redactor)
     print(json.dumps(data, ensure_ascii=False) if args.json else text(data))
-    return 0 if data["ready"]["requests_in_words"] else 1
+    return code
+
+
+def _clean_values(value, redactor):
+    """Redact text values only. Field names are fixed words; rewriting them breaks the report."""
+    if isinstance(value, dict):
+        return {key: _clean_values(item, redactor) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_clean_values(item, redactor) for item in value]
+    return redactor.clean_text(value) if isinstance(value, str) else value

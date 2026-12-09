@@ -44,6 +44,11 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   and share the MCP server's process-wide unattended execution budget.
   Keep the card pending if a prompt fails. Client mode requires the owner's
   per-call permission prompt for structured calls. Never accept a caller-provided confirmer.
+- Ask for approval in the MCP client: a request during the call for clients before
+  protocol 2026-07-28, an `input_required` result for later ones. The harness window
+  (`window.py`) is an owner opt-in (`REVIT_HARNESS_WINDOW=1`), ask mode only, used only
+  when the client cannot ask, with Cancel as the default and no keyboard shortcut that
+  approves. Tests never open a real window.
 - Once a write starts, let it finish. Retry cancellation of interruptible work
   until the producer exits, including when a stream closes.
 - App-server approval mode comes only from the owner's command line and defaults

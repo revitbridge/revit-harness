@@ -25,8 +25,9 @@
   stderr. Before, it only said `client_cannot_ask`.
 - A last resort the owner switches on with `REVIT_HARNESS_WINDOW=1` (Windows
   only, off by default): in `ask` mode, when the client cannot show the
-  prompt, the server asks in its own yes/no window on the designer's desktop,
-  with the same card text, No as the default button and a 120-second limit.
+  prompt, the server asks in its own window on the designer's desktop, with the
+  same card text, OK and Cancel buttons (Cancel is the default, no keyboard
+  shortcut approves) and a 120-second limit.
   Approval belongs in the client; this is for a client that cannot ask at all.
 - The MCP server starts when no model is configured. `harness_status` then
   reports `model_error` and the steps to fix it, `harness_request` and
