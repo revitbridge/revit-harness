@@ -27,6 +27,12 @@
   shown every time and offers no grant. Tools on the exclusion list are never
   granted. After 20 runs the designer is asked again. `harness_status` lists
   the grants as `session_grants`.
+- The same prompt offers "do not ask again for any change until this server
+  restarts". That grant also covers cards with values the model chose: the
+  harness still checks types, units and Revit choices, but nobody reads the
+  card, so a valid value that is not what the designer meant is only seen in
+  the execution report. Tools on the exclusion list are still asked, and the
+  designer is asked again after 20 runs.
 - A single-choice form is shown in the MCP client's own form when the client
   can ask: `harness_request` and `harness_answer` prompt for the choice and
   go on to the card in the same call. A form with several choices or free

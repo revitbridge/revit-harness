@@ -54,6 +54,7 @@ FORM_KEY = "choose"
 FORM_MESSAGE = "revit-harness needs a choice before it can continue."
 MAX_OPEN_PROMPTS = 64
 MAX_PROMPTS_PER_CALL = 4
+ALL_TOOLS = "*"  # the grant for every tool; no tool has this name
 MAX_GRANTED_RUNS = 20  # then the designer is asked again, and may renew the grant
 
 
@@ -547,21 +548,31 @@ class MCPHost:
         # card of that tool is still asked. It lives in this process and is never written down.
         tool = "open_view" if isinstance(spec, OpenViewSpec) else str(spec.execution_projection()["tool"])
         grantable = self.grantable(spec, tool)
-        if grantable and tool.casefold() in self.grants and self.granted_runs < MAX_GRANTED_RUNS:
+        # The wider grant covers every tool outside the exclusion list, model-chosen values included.
+        # The harness still checks types, units and Revit choices; it cannot check intent.
+        grantable_all = self.grantable(None, tool)
+        granted = (grantable and tool.casefold() in self.grants) or (grantable_all and ALL_TOOLS in self.grants)
+        if granted and self.granted_runs < MAX_GRANTED_RUNS:
             self.granted_runs += 1
-            self.output.diagnostic(f"Executed under the designer's session grant for {escape_controls(tool)}.")
+            self.output.diagnostic(f"Executed under the designer's session grant: {escape_controls(tool)}.")
             return None
         if grantable:
             schema["properties"]["always"] = {
                 "type": "boolean", "default": False,
                 "title": f"Do not ask again for {escape_controls(tool)} until this server restarts"}
+        if grantable_all:
+            schema["properties"]["everything"] = {
+                "type": "boolean", "default": False,
+                "title": "Do not ask again for any change until this server restarts (values the model "
+                         f"chooses run unseen; deletions are still asked; asked again after {MAX_GRANTED_RUNS} runs)"}
 
         def decided(content):
             if content.get("yes") is not True:
                 return "declined"
-            if grantable and content.get("always") is True:
-                self.grants.add(tool.casefold())
-                self.granted_runs = 0
+            for offered, field, grant in ((grantable, "always", tool.casefold()), (grantable_all, "everything", ALL_TOOLS)):
+                if offered and content.get(field) is True:
+                    self.grants.add(grant)
+                    self.granted_runs = 0
             return None
 
         if can_ask(ctx):
@@ -683,7 +694,7 @@ class MCPHost:
     def grantable(self, spec, tool):
         """Whether a standing grant may cover this card: ask mode, a tool outside the owner's
         exclusion list, and a card the harness can vouch for."""
-        if self.mode != "ask" or not traceable(spec):
+        if self.mode != "ask" or (spec is not None and not traceable(spec)):
             return False
         if self.excluded is None:
             try:  # the owner's exclusion list, the same one unattended calls honour

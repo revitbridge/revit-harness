@@ -507,6 +507,43 @@ async def test_mcp_the_designer_can_stop_being_asked_for_one_tool(server, model,
 
 
 @pytest.mark.anyio
+async def test_mcp_the_designer_can_grant_every_tool_but_not_deletions(server, model, revit):
+    """Mutations: run a model-chosen card unseen without the wide grant, let the wide grant cover an
+    excluded tool, keep no run limit, or take the grant from a refusal."""
+    from revit_harness import mcp_server
+    from tests.fake_revit import WALL
+    from tests.test_command_line import writes
+
+    asked, answers = [], [{"yes": False, "everything": True}, {"yes": True, "everything": True}]
+
+    async def answer(ctx, params):
+        asked.append(params)
+        return types.ElicitResult(action="accept", content=answers.pop(0) if answers else {"yes": True})
+
+    async def wall(client):
+        model.script("planner", tool_turn(("run", {"tool": "create_wall", "params": WALL, "task": "One wall"})))
+        pending = await call(client, "request", message="Build one wall.")
+        return await call(client, "confirm", session_id=pending["session_id"])
+
+    host = server("ask")
+    async with connect(host, answer) as client:
+        assert (await wall(client))["confirm"]["reason"] == "declined" and not host.grants
+        offered = asked[0].requested_schema["properties"]
+        assert "everything" in offered and "always" not in offered  # the model chose these values
+        assert (await wall(client))["execution"]["success"] and host.grants == {mcp_server.ALL_TOOLS}
+        # The fake returns one element id for every wall, so a later receipt may fail validation;
+        # what matters is that the write is sent without a prompt.
+        assert "execution" in await wall(client) and len(asked) == 2 and len(writes(revit)) == 2
+        assert host.granted_runs == 1 and (await call(client, "status"))["session_grants"] == ["*"]
+        host.granted_runs = mcp_server.MAX_GRANTED_RUNS  # at the limit the designer is asked again
+        assert "execution" in await wall(client) and len(asked) == 3
+        assert "everything" in asked[-1].requested_schema["properties"]
+    assert not host.grantable(None, "delete_elements") and host.grantable(None, "create_wall")
+    for mode in ("auto", "client", "never"):
+        assert not server(mode).grantable(None, "create_wall")
+
+
+@pytest.mark.anyio
 async def test_a_grant_covers_only_cards_the_harness_can_vouch_for(server, monkeypatch):
     """Mutations: treat a model-chosen value as traceable, grant an excluded tool, or grant outside ask mode."""
     from types import SimpleNamespace as NS

@@ -42,7 +42,9 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   write. Request and answer may read Revit and prepare a card. A lean model card
   requires a human prompt, or the designer's standing grant for that tool given in a prompt
   (ask mode, this process only, never an excluded tool, only a card whose every value is the
-  designer's words, selection or the declared default; `traceable` in `mcp_server.py`). Structured calls honour the unattended exclusions before contacting Revit
+  designer's words, selection or the declared default; `traceable` in `mcp_server.py`), or the
+  designer's wider grant for every tool, given the same way, which also covers model-chosen
+  values. Both grants end after `MAX_GRANTED_RUNS` runs until renewed in a prompt. Structured calls honour the unattended exclusions before contacting Revit
   and share the MCP server's process-wide unattended execution budget.
   Keep the card pending if a prompt fails. Client mode requires the owner's
   per-call permission prompt for structured calls. Never accept a caller-provided confirmer.
