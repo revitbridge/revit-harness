@@ -40,7 +40,9 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
 - Keep FastAPI and Starlette out of core modules. Keep the CLI usable without a web host.
 - Keep MCP SDK imports inside `mcp_server.py`. Only the designer approves a
   write. Request and answer may read Revit and prepare a card. A lean model card
-  requires a human prompt. Structured calls honour the unattended exclusions before contacting Revit
+  requires a human prompt, or the designer's standing grant for that tool given in a prompt
+  (ask mode, this process only, never an excluded tool, only a card whose every value is the
+  designer's words, selection or the declared default; `traceable` in `mcp_server.py`). Structured calls honour the unattended exclusions before contacting Revit
   and share the MCP server's process-wide unattended execution budget.
   Keep the card pending if a prompt fails. Client mode requires the owner's
   per-call permission prompt for structured calls. Never accept a caller-provided confirmer.

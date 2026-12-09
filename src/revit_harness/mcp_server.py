@@ -54,6 +54,22 @@ FORM_KEY = "choose"
 FORM_MESSAGE = "revit-harness needs a choice before it can continue."
 MAX_OPEN_PROMPTS = 64
 MAX_PROMPTS_PER_CALL = 4
+MAX_GRANTED_RUNS = 20  # then the designer is asked again, and may renew the grant
+
+
+def traceable(spec):
+    """True when the harness can vouch for every value on the card without a person reading it:
+    switching the view changes nothing in the model; for a tool, each value must be the designer's
+    own words, the designer's selection, or the tool's declared default. A value the model chose,
+    converted or matched is not traceable, and such a card is always shown."""
+    if isinstance(spec, OpenViewSpec):
+        return True
+    for binding in spec.parameters:
+        source = getattr(binding.source, "value", binding.source)
+        if source in ("designer", "default") or binding.evidence == "tool:current_selection":
+            continue
+        return False
+    return True
 
 
 def form_schema(form, redactor):
@@ -358,6 +374,9 @@ def approval_prompt(spec, pack, redactor, *, structured=False):
 class MCPHost:
     def __init__(self, options, output):
         built = cli.BuildOptions.from_cli(options)
+        self.grants = set()  # tools the designer told this server, in a prompt, to stop asking about
+        self.granted_runs = 0
+        self.excluded = None
         self.issued = {}  # ticket -> (hash of the prompt text, session id): approval prompts awaiting an answer
         self.model_error = None
         self.prompt_error = None
@@ -443,6 +462,8 @@ class MCPHost:
                 reachable = False
             status = {"profile": self.h.profile.name, "roles": rows, "revit_reachable": reachable,
                       "confirm_mode": self.mode, "version": __version__}
+            if self.grants:
+                status["session_grants"] = sorted(self.grants)
             if self.model_error:
                 status["model_error"] = f"{self.model_error} {MODEL_HELP}"
             elif rows["planner"]["key"] == "missing":
@@ -521,12 +542,34 @@ class MCPHost:
             return "prompt_unsafe"
         schema = {"type": "object", "properties": {"yes": {"type": "boolean", "title": "Execute this change?"}},
                   "required": ["yes"]}
+        # A standing grant: the designer may tell this server, in the client's prompt, to stop asking
+        # for one tool. It covers only cards the harness can vouch for (see traceable); any other
+        # card of that tool is still asked. It lives in this process and is never written down.
+        tool = "open_view" if isinstance(spec, OpenViewSpec) else str(spec.execution_projection()["tool"])
+        grantable = self.grantable(spec, tool)
+        if grantable and tool.casefold() in self.grants and self.granted_runs < MAX_GRANTED_RUNS:
+            self.granted_runs += 1
+            self.output.diagnostic(f"Executed under the designer's session grant for {escape_controls(tool)}.")
+            return None
+        if grantable:
+            schema["properties"]["always"] = {
+                "type": "boolean", "default": False,
+                "title": f"Do not ask again for {escape_controls(tool)} until this server restarts"}
+
+        def decided(content):
+            if content.get("yes") is not True:
+                return "declined"
+            if grantable and content.get("always") is True:
+                self.grants.add(tool.casefold())
+                self.granted_runs = 0
+            return None
+
         if can_ask(ctx):
             # 2026-07-28 clients take no request in the middle of a call: the call returns
             # "input required" with the prompt and the client calls again with the answer.
             answer = self.answered(prompt)
             if answer is not None:
-                return None if answer else "declined"
+                return decided(answer)
             try:
                 reply = await ctx.session.elicit_form(prompt, schema, related_request_id=ctx.request_id)
             except NoBackChannelError:
@@ -542,8 +585,7 @@ class MCPHost:
                 self.output.diagnostic("The client refused the approval prompt: " + self.prompt_error)
                 reply = None
             if reply is not None:
-                accepted = reply.action == "accept" and (reply.content or {}).get("yes") is True
-                return None if accepted else "declined"
+                return decided(reply.content or {}) if reply.action == "accept" else "declined"
         # The client cannot show the prompt: ask in this process's own window, which the client cannot answer.
         if not window.available():
             return "client_cannot_ask"
@@ -625,7 +667,7 @@ class MCPHost:
         return self.confirming.get()
 
     def answered(self, prompt):
-        """True or False when this call carries the designer's answer to exactly this prompt, else None."""
+        """The content of the designer's answer to exactly this prompt ({} for a refusal), else None."""
         params = self.retry.get()
         state = getattr(params, "request_state", None)
         # A ticket is spent by any use: right answer, wrong answer, other card, other session.
@@ -635,9 +677,20 @@ class MCPHost:
                 or (issued["hash"], issued["sid"]) != (prompt_hash(prompt), self.session_argument())):
             return None  # never asked by this server, already used, or the card changed: ask again
         reply = responses[APPROVAL_KEY]
-        action = getattr(reply, "action", None)
-        content = getattr(reply, "content", None) or {}
-        return action == "accept" and content.get("yes") is True
+        content = getattr(reply, "content", None)
+        return content if getattr(reply, "action", None) == "accept" and isinstance(content, dict) else {}
+
+    def grantable(self, spec, tool):
+        """Whether a standing grant may cover this card: ask mode, a tool outside the owner's
+        exclusion list, and a card the harness can vouch for."""
+        if self.mode != "ask" or not traceable(spec):
+            return False
+        if self.excluded is None:
+            try:  # the owner's exclusion list, the same one unattended calls honour
+                self.excluded = self.service.excluded_tools()
+            except ConfigError:
+                self.excluded = False  # an unreadable list: no standing grants at all
+        return self.excluded is not False and tool.casefold() not in self.excluded
 
     async def consume(self, ctx, stream):
         progress = 0

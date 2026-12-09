@@ -467,3 +467,64 @@ def test_open_view_release_notes_and_tool_list():
                    'action: {"kind": "open_view", "name": ...}', "with no `tool`",
                    "`revit-bridge` writes the ledger entry for a view switch", "omits the approver's identity"):
         assert phrase in changed
+
+
+@pytest.mark.anyio
+async def test_mcp_the_designer_can_stop_being_asked_for_one_tool(server, model, revit):
+    """The grant is the designer's answer in the client's prompt. Mutations: grant on a refusal,
+    grant another tool, keep no limit on runs, or hide the grant from status."""
+    from revit_harness import mcp_server
+    from tests.fake_revit import WALL
+
+    revit.handler = model_handler(views=("Level 1", "Level 2"))
+    asked, answers = [], [{"yes": False, "always": True}, {"yes": True, "always": True}]
+
+    async def answer(ctx, params):
+        asked.append(params)
+        return types.ElicitResult(action="accept", content=answers.pop(0) if answers else {"yes": True})
+
+    async def switch(client):
+        model.script("planner", tool_turn(("open_view", {"name": "Level 2"})))
+        pending = await call(client, "request", message="Switch views")
+        return await call(client, "confirm", session_id=pending["session_id"])
+
+    host = server("ask")
+    async with connect(host, answer) as client:
+        assert (await switch(client))["confirm"]["reason"] == "declined" and not host.grants
+        assert (await switch(client))["execution"]["success"] and host.grants == {"open_view"}
+        assert "always" in asked[0].requested_schema["properties"] and len(asked) == 2
+        for _ in range(mcp_server.MAX_GRANTED_RUNS):  # no prompt while the grant lasts
+            assert (await switch(client))["execution"]["success"]
+        assert len(asked) == 2 and (await call(client, "status"))["session_grants"] == ["open_view"]
+        assert (await switch(client))["execution"]["success"] and len(asked) == 3  # asked again after the limit
+        # A card with values the model chose is always shown, and offers no grant.
+        model.script("planner", tool_turn(("run", {"tool": "create_wall", "params": WALL, "task": "One wall"})))
+        wall = await call(client, "request", message="Build one wall.")
+        answers.append({"yes": True, "always": True})
+        assert (await call(client, "confirm", session_id=wall["session_id"]))["execution"]["success"]
+        assert "always" not in asked[-1].requested_schema["properties"] and host.grants == {"open_view"}
+    assert len(activations(revit)) == mcp_server.MAX_GRANTED_RUNS + 2
+
+
+@pytest.mark.anyio
+async def test_a_grant_covers_only_cards_the_harness_can_vouch_for(server, monkeypatch):
+    """Mutations: treat a model-chosen value as traceable, grant an excluded tool, or grant outside ask mode."""
+    from types import SimpleNamespace as NS
+
+    from revit_harness import mcp_server
+
+    def card(*bindings):
+        return NS(parameters=[NS(source=source, evidence=evidence) for source, evidence in bindings])
+
+    own = card(("designer", "literal:3000"), ("default", "default:create_wall"), ("tool", "tool:current_selection"))
+    assert mcp_server.traceable(own)
+    for source, evidence in (("preference", "preference:model_choice"), ("preference", "preference:sketch_match"),
+                             ("tool", ""), ("tool", "choice:level")):
+        assert not mcp_server.traceable(card(("designer", "literal:1"), (source, evidence)))
+    host = server("ask")
+    assert host.grantable(own, "create_wall") and not host.grantable(own, "Delete_Elements")
+    assert not host.grantable(card(("preference", "preference:model_choice")), "create_wall")
+    for mode in ("auto", "client", "never"):
+        assert not server(mode).grantable(own, "create_wall")
+    monkeypatch.setenv("AUTO_RUN_EXCLUDE", "no_such_tool")
+    assert not server("ask").grantable(own, "create_wall")

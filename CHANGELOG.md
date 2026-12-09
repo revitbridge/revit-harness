@@ -18,6 +18,15 @@
   the model had to guess the name of `message`. A call with wrong arguments
   now names the unknown, missing and mistyped fields and lists the fields the
   tool takes, without echoing a value.
+- In ask mode the approval prompt offers "do not ask again for <tool> until
+  this server restarts". The designer gives the grant in the client's prompt;
+  no tool argument and no agent can. The grant covers only cards the harness
+  can vouch for: switching the view, or a tool call where every value is the
+  designer's own words, the designer's selection or the tool's declared
+  default. A card with a value the model chose, converted or matched is still
+  shown every time and offers no grant. Tools on the exclusion list are never
+  granted. After 20 runs the designer is asked again. `harness_status` lists
+  the grants as `session_grants`.
 - A single-choice form is shown in the MCP client's own form when the client
   can ask: `harness_request` and `harness_answer` prompt for the choice and
   go on to the card in the same call. A form with several choices or free

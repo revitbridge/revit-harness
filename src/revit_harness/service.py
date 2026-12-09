@@ -299,6 +299,11 @@ class Service:
         self.threads[sid] = session.service_thread
         return {"thread_id": sid}
 
+    def excluded_tools(self):
+        """Tools the owner keeps out of any execution without a prompt (case-folded names)."""
+        policy = self.policy or auto.Policy.from_env(store=self.harness.ports.revit.store)
+        return policy.excluded
+
     def configure_thread(self, thread_id, profile, language=None):
         thread, _ = self._thread(thread_id)
         thread.profile = self._profile(profile)
