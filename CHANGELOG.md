@@ -86,6 +86,16 @@
 - New MCP tool `harness_tools`: the installed tools with their declared
   parameters, whether each writes and whether it is careful, with an optional
   `query` and `limit`. It asks no model and works without one.
+- Written code that subscribes to any event is recognised by the shape of the
+  subscription, not by the event's name, as are `Register...` calls, failures
+  processors, timers, continuations and threads: such a card never runs unseen
+  under the grant for every change.
+- Redaction repeats until no key is left in the text as typed or as spelled
+  with escapes. A log record that cannot be formatted and a trace file that
+  cannot be written no longer fail the call; the trace failure is reported
+  once. The MCP server writes its diagnostics from a background thread and
+  drops them when 1000 are waiting, so a client that stops reading stderr does
+  not stop the server. `app-server` writes stderr as UTF-8.
 - `nearest_tools` rows now carry each tool's `parameters`. A cut reply and a
   turn at the model-request limit carry `nearest_tools` where a calling
   program waits. A refused `harness_call` names `harness_tools`, and the

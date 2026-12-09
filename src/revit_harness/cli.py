@@ -209,6 +209,8 @@ def build(options: BuildOptions, *, output=None, redactor=None):
     if options.trace_requests and output is not None:
         output.diagnostic("Request traces contain the conversation, including model requests and replies.")
     trace = CallTrace(options.trace, options.trace_requests, redactor)
+    if output is not None:
+        trace.on_error = output.diagnostic
     model_port = ObservedModels(models, allow_http=allow_http, trace=trace)
     ports = Ports(revit, model_port, trace, secrets=lambda: frozenset(redactor.keys))
     entries = {"terminal": Entry.terminal, "mcp": Entry.mcp, "neutral": Entry.neutral}
@@ -318,6 +320,9 @@ def main(argv: list[str] | None = None, *, reader=None) -> int:
         from revit_harness.app_server import serve
         if hasattr(sys.stdout, "reconfigure"):
             sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
+        # As under mcp: the client reads stderr as UTF-8, never in the locale's encoding.
+        if hasattr(sys.stderr, "reconfigure") and not sys.stderr.isatty():
+            sys.stderr.reconfigure(encoding="utf-8", errors="backslashreplace")
         return asyncio.run(serve(args, reader if reader is not None else sys.stdin.buffer))
     if args.command == "mcp":
         try:

@@ -582,10 +582,13 @@ is cut, in the card or in the approval prompt. Code that may delete also
 shows `This code deletes`. Code that calls by name at run time (reflection, a
 delegate made from a name, an expression tree, `dynamic`, a Revit command
 looked up by id, an enum parsed from text) shows that the
-harness cannot read through it. Code that subscribes to an event or registers
-an external event or an updater shows `This code keeps running after this
-run`. The three checks read the text and err on the
-side of yes. A code card is a model card: `run --yes` and the MCP
+harness cannot read through it. Code that subscribes to an event (any event:
+the check looks for the shape of a subscription, not for a list of names),
+registers an external event, an updater, a failures processor or anything
+else through a `Register...` call, or starts a timer, a continuation or a
+thread shows `This code keeps running after this run`. The three checks read
+the text and err on the side of yes: an ordinary `label.Text += suffix;` is
+flagged too. A code card is a model card: `run --yes` and the MCP
 modes `auto`, `client` and `never` refuse it. Under the designer's grant for
 every change, code that passes every check and trips none of these three
 runs without a prompt and is reported.

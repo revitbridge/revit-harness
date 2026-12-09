@@ -102,9 +102,16 @@ class Redactor:
     def clean_text(self, text, *, final=True):
         if not final and self._may_continue(text):
             return None  # The next delta can still complete a match.
-        for key in sorted(self.keys, key=len, reverse=True):
-            text = text.replace(key, "[redacted]")
-        return clean_surrogates(self.spelled(text))
+        # Taking one key out can leave another spelled across the gap, partly plain and partly in
+        # escapes: repeat until nothing changes. Three passes bound the work.
+        for _ in range(REDACTION_PASSES):
+            before = text
+            for key in sorted(self.keys, key=len, reverse=True):
+                text = text.replace(key, "[redacted]")
+            text = self.spelled(text)
+            if text == before:
+                break
+        return clean_surrogates(text)
 
     def flush_tokens(self, pending: list[str], *, final: bool) -> list[str]:
         """Drain safe deltas, holding a possible key prefix until more text arrives."""
@@ -149,6 +156,9 @@ def request_projection(value):
     return value
 
 
+REDACTION_PASSES = 3
+
+
 class CallTrace(ports.MemoryCallLog):
     """Usage and request capture shared by active conversations."""
     include_failed = True
@@ -164,6 +174,8 @@ class CallTrace(ports.MemoryCallLog):
         self._record_lock = threading.Lock()
         self._failed_rounds = defaultdict(set)
         self.number = 0
+        self.on_error = None  # told once, in words, when the trace cannot be written
+        self._write_failed = False
         if path:
             with path.open("a", encoding="utf-8"):
                 pass
@@ -184,22 +196,40 @@ class CallTrace(ports.MemoryCallLog):
             row = self.rows[-1].copy()
             del row["mode"]
             row["time"] = datetime.now(timezone.utc).isoformat()
-            with self.path.open("a", encoding="utf-8") as out:
-                out.write(json.dumps(self.redactor.clean(row), ensure_ascii=False) + "\n")
+            try:
+                with self.path.open("a", encoding="utf-8") as out:
+                    out.write(json.dumps(self.redactor.clean(row), ensure_ascii=False) + "\n")
+            except OSError as exc:
+                self._unwritten(exc)
+
+    def _unwritten(self, exc):
+        """A trace that cannot be written never fails the model call it describes. Say so once."""
+        if self._write_failed:
+            return
+        self._write_failed = True
+        if self.on_error is not None:
+            try:
+                self.on_error(f"The trace could not be written ({type(exc).__name__}: {exc}). The model call goes "
+                              "on; later trace failures are not reported.")
+            except Exception:
+                pass
 
     def dump(self, request, reply, calls):
-        while True:
-            self.number += 1
-            try:
-                out = (self.directory / f"{self.number:06}.json").open("x", encoding="utf-8")
-                break
-            except FileExistsError:
-                continue
-        with out:
-            data = {"request": request_projection(request), "reply": reply}
-            if calls:
-                data["tool_calls"] = calls
-            json.dump(self.redactor.clean(data), out, ensure_ascii=False)
+        try:
+            while True:
+                self.number += 1
+                try:
+                    out = (self.directory / f"{self.number:06}.json").open("x", encoding="utf-8")
+                    break
+                except FileExistsError:
+                    continue
+            with out:
+                data = {"request": request_projection(request), "reply": reply}
+                if calls:
+                    data["tool_calls"] = calls
+                json.dump(self.redactor.clean(data), out, ensure_ascii=False)
+        except OSError as exc:
+            self._unwritten(exc)
 
     def failed_rounds(self, session_id):
         with self._record_lock:

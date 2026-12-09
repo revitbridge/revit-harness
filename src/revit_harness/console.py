@@ -3,6 +3,7 @@ import asyncio
 import json
 import logging
 import os
+import queue
 import re
 import signal
 import sys
@@ -24,6 +25,9 @@ from revit_harness.service import Approvals, Service
 
 _TERMINAL_CONTROLS = {code: json.dumps(chr(code))[1:-1] for code in (*range(32), *range(127, 160))}
 _TERMINAL_CONTROLS.update({ord("\n"): "\n", ord("\t"): "    "})
+
+
+DIAGNOSTIC_QUEUE = 1000  # diagnostics a server holds for a client that reads stderr slowly
 
 
 def terminal_text(text):
@@ -73,6 +77,26 @@ class Output:
         self.redactor = redactor
         self.in_text = False
         self.held_tokens = []
+        self.queued = None  # diagnostics waiting for the writer thread (see background)
+
+    def background(self, size=DIAGNOSTIC_QUEUE):
+        """Write diagnostics from a daemon thread. A server whose client stopped reading stderr
+        would otherwise block in the write, inside the event loop. When the queue is full the
+        diagnostic is dropped: the turn matters more than its log line."""
+        if self.queued is None:
+            self.queued = queue.Queue(maxsize=size)
+            threading.Thread(target=self._drain, name="revit-harness-diagnostics", daemon=True).start()
+        return self
+
+    def _drain(self):
+        while True:
+            text = self.queued.get()
+            try:
+                print(text, file=sys.stderr, flush=True)
+            except Exception:
+                pass  # a reader that went away, or a closed stream
+            finally:
+                self.queued.task_done()
 
     def line(self, text, *, dim=False, reset=False):
         self.end_text()
@@ -111,9 +135,13 @@ class Output:
 
     def diagnostic(self, message):
         try:
-            print(terminal_text(self.redactor.clean(message)), file=sys.stderr, flush=True)
-        except (OSError, ValueError):
-            pass  # a reader that went away must not fail the turn that only wanted to log
+            text = terminal_text(self.redactor.clean(message))
+            if self.queued is not None:
+                self.queued.put_nowait(text)
+            else:
+                print(text, file=sys.stderr, flush=True)
+        except (OSError, ValueError, queue.Full):
+            pass  # a reader that went away or stopped reading must not fail the turn that only wanted to log
 
     @contextmanager
     def logs(self, *extra_names):
@@ -122,7 +150,10 @@ class Output:
 
         class Handler(logging.Handler):
             def emit(self, record):
-                output.diagnostic(self.format(record) if output.debug else record.getMessage())
+                try:  # a record that cannot be formatted must never raise into the code that logged it
+                    output.diagnostic(self.format(record) if output.debug else record.getMessage())
+                except Exception:
+                    pass
 
         handler = Handler()
         loggers = [logging.getLogger(name) for name in ("revit_harness", "revit_bridge", *extra_names)]

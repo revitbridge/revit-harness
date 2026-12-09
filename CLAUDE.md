@@ -49,7 +49,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   values, structured calls and clean written code. Under the wider grant a careful card
   (`CAREFUL` and `MCPHost.careful`: an excluded tool, a listed hard-to-undo tool, a tool that
   is not built in, code that may delete, that calls by name, id or parsed text at run time, or
-  that keeps running after the run through an event or an updater) never runs unseen:
+  that keeps running after the run through an event subscription of any name, a registration,
+  an updater, a timer or a thread) never runs unseen:
   it returns `agent_review_required` and runs only through `harness_confirm` with the session
   id, the card id, `review` and a reason. `harness_call` and `harness_code` take no review.
   Without that grant `review` changes nothing. A reserved run that is refused before it is sent

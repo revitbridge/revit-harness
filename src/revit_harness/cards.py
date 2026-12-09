@@ -43,6 +43,17 @@ _LINGERS = re.compile(
     r"|Printing|Printed|Synchronizing\w*|Synchronized\w*)|ViewActivat(?:ed|ing)|DialogBoxShowing"
     r"|FailuresProcessing|ControlledApplication)\b",
     re.I)
+# The shape of a subscription or of work handed to later, whatever the event is called: a member
+# that gets a handler added (a lambda, a delegate, a new handler, a method group), any event
+# arguments type, any Register...( call, a failures processor, a timer, a continuation or a thread.
+# An ordinary `label.Text += suffix;` matches too: that only makes the card one a person or the
+# reviewing agent reads.
+_LINGERS_SHAPE = re.compile(
+    r"\.\s*@?\w+\s*\+=\s*(?:\(|async\b|delegate\b|new\b|\w+\s*=>|@?[A-Za-z_][\w.\s]*;)"
+    r"|\b\w*EventArgs\b|\bRegister\w*\s*\(|\bI\w*Failures\w*Processor\b"
+    r"|\bTimer\b|ContinueWith|ThreadPool|\bThread\b",
+    re.I)
+_BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.S)
 
 
 def compact(value):
@@ -242,8 +253,13 @@ def code_opaque(code):
 
 def code_lingers(code):
     """Whether written code may leave something running after the approved run: an event
-    subscription, an external event or an updater."""
-    return bool(_LINGERS.search(code) or _LINGERS.search(_readable(code)))
+    subscription (to any event, recognised by its shape), an external event, an updater, a
+    registration, a timer, a continuation or a thread. It reads the text as typed and as the
+    compiler reads it, and the shape also with block comments taken out from between the tokens."""
+    for text in (code, _readable(code)):
+        if _LINGERS.search(text) or _LINGERS_SHAPE.search(text) or _LINGERS_SHAPE.search(_BLOCK_COMMENT.sub(" ", text)):
+            return True
+    return False
 
 
 def code_too_long(code):

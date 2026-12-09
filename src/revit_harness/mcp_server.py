@@ -1157,7 +1157,7 @@ class MCPHost:
 
 
 async def serve(options):
-    output = Output(options, Redactor())
+    output = Output(options, Redactor()).background()  # a client that stops reading stderr must not stop the loop
     host = None
 
     def show_warning(message, category, filename, lineno, file=None, line=None):
