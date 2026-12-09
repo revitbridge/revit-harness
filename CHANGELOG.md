@@ -21,8 +21,9 @@
 - Approval works with MCP clients on protocol 2026-07-28. That version has no
   server request in the middle of a call, so `harness_confirm` returns
   `input_required` with the approval prompt and the client calls again with
-  the designer's answer. The answer counts only for the exact text that was
-  shown; a card that changed in between is asked again. Before, the prompt
+  the designer's answer. Each prompt carries a one-time ticket: an answer
+  counts only for a prompt this server issued, for the same session and the
+  exact text shown, and only once. Anything else is asked again. Before, the prompt
   could not be sent and every confirmation ended in `client_cannot_ask`.
   Clients on earlier versions are asked with a request during the call, as
   before.

@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import json
+import secrets
 import warnings
 from contextlib import aclosing
 from contextvars import ContextVar
@@ -46,13 +47,15 @@ MODEL_HELP = ("Set LLM_BASE_URL, LLM_MODEL and LLM_API_KEY in the environment of
 APPROVAL_KEY = "approve"
 
 
-def prompt_state(prompt):
-    """Ties an answer to the exact text the designer was shown. The client echoes it back."""
+MAX_OPEN_PROMPTS = 64
+
+
+def prompt_hash(prompt):
     return hashlib.sha256(prompt.encode("utf-8")).hexdigest()
 
 
 WINDOW_TITLE = "revit-harness - approve a change in Revit"
-WINDOW_QUESTION = "\n\nClick OK to execute this in Revit.  /  点击“确定”在 Revit 中执行。"
+WINDOW_QUESTION = "\n\nClick OK to execute this in Revit.  /  点击 \"确定\" 在 Revit 中执行。"
 HOW = {
     "ask": "Calling harness_confirm opens a yes/no prompt for the designer in the MCP client.",
     "auto": "Structured calls use the server execution budget. Model proposals follow the run --yes rule.",
@@ -316,6 +319,7 @@ def approval_prompt(spec, pack, redactor, *, structured=False):
 class MCPHost:
     def __init__(self, options, output):
         built = cli.BuildOptions.from_cli(options)
+        self.issued = {}  # ticket -> (hash of the prompt text, session id): approval prompts awaiting an answer
         self.model_error = None
         self.prompt_error = None
         try:
@@ -474,10 +478,15 @@ class MCPHost:
             try:
                 reply = await ctx.session.elicit_form(prompt, schema, related_request_id=ctx.request_id)
             except NoBackChannelError:
+                # A one-time ticket: an answer counts only for a prompt this server issued, once.
+                ticket = secrets.token_urlsafe(16)
+                self.issued[ticket] = (prompt_hash(prompt), self.session_argument())
+                while len(self.issued) > MAX_OPEN_PROMPTS:
+                    self.issued.pop(next(iter(self.issued)))
                 self.asking.get()["result"] = (types.InputRequiredResult(
                     input_requests={APPROVAL_KEY: types.ElicitRequest(params=types.ElicitRequestFormParams(
                         message=prompt, requested_schema=schema))},
-                    request_state=prompt_state(prompt)))
+                    request_state=ticket))
                 return "client_cannot_ask"  # replaced by the input-required result in call_tool
             except Exception as exc:
                 # Keep the client's own words: "cannot ask" alone hides a fixable incompatibility.
@@ -493,12 +502,19 @@ class MCPHost:
         answer = await asyncio.to_thread(window.ask_yes_no, prompt + WINDOW_QUESTION, WINDOW_TITLE)
         return None if answer == "yes" else "declined"
 
+    def session_argument(self):
+        arguments = getattr(self.retry.get(), "arguments", None) or {}
+        return arguments.get("session_id") if isinstance(arguments, dict) else None
+
     def answered(self, prompt):
         """True or False when this call carries the designer's answer to exactly this prompt, else None."""
         params = self.retry.get()
+        state = getattr(params, "request_state", None)
+        # A ticket is spent by any use: right answer, wrong answer, other card, other session.
+        issued = self.issued.pop(state, None) if isinstance(state, str) else None
         responses = getattr(params, "input_responses", None) or {}
-        if APPROVAL_KEY not in responses or getattr(params, "request_state", None) != prompt_state(prompt):
-            return None  # no answer, or an answer to a card that has since changed: ask again
+        if issued != (prompt_hash(prompt), self.session_argument()) or APPROVAL_KEY not in responses:
+            return None  # never asked by this server, already used, or the card changed: ask again
         reply = responses[APPROVAL_KEY]
         action = getattr(reply, "action", None)
         content = getattr(reply, "content", None) or {}

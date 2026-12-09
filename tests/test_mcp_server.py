@@ -553,6 +553,8 @@ async def test_a_2026_client_is_asked_through_input_required(server, model, revi
         assert isinstance(first, types.InputRequiredResult) and not writes(revit)
         request = first.input_requests[mcp_server.APPROVAL_KEY]
         assert "create_wall" in request.params.message and first.request_state
+        # The state is a one-time ticket, not something the client can compute from the text.
+        assert first.request_state != hashlib.sha256(request.params.message.encode()).hexdigest()
         stale = await client.session.call_tool(
             "harness_confirm", {"session_id": sid}, allow_input_required=True, request_state="0" * 64,
             input_responses={mcp_server.APPROVAL_KEY: types.ElicitResult(action="accept", content={"yes": True})})
@@ -588,3 +590,91 @@ async def test_wrong_arguments_are_named(server):
         assert "This tool takes message, context (optional), session_id (optional)" in wrong["text"]
         typed = await call(client, "confirm", session_id=5)
         assert "wrong type or value in: session_id" in typed["text"]
+
+
+YES = {"accept-yes": ("accept", {"yes": True})}
+NOT_YES = {"decline": ("decline", None), "cancel": ("cancel", None), "no-content": ("accept", None),
+           "text-true": ("accept", {"yes": "true"}), "one": ("accept", {"yes": 1}), "false": ("accept", {"yes": False}),
+           "decline-with-yes": ("decline", {"yes": True})}
+
+
+async def _wall_card(client, model):
+    model.script("planner", tool_turn(("run", {"tool": "create_wall", "params": WALL, "task": "One wall"})))
+    return (await client.call_tool("harness_request", {"message": "Build one wall."})).structured_content["session_id"]
+
+
+async def _confirm(client, sid, state=None, reply=None):
+    responses = {mcp_server.APPROVAL_KEY: types.ElicitResult(action=reply[0], content=reply[1])} if reply else None
+    return await client.session.call_tool("harness_confirm", {"session_id": sid}, allow_input_required=True,
+                                          request_state=state, input_responses=responses)
+
+
+async def test_only_an_issued_ticket_approves_and_only_once(server, model, revit):
+    """Mutations: accept an answer the server never asked for (a state the client computed from the
+    card text, or any state on a first call), accept a ticket twice, or accept one session's ticket
+    for another session's identical card."""
+    from mcp.client import Client
+
+    host = server("ask")
+
+    async def never(ctx, params):
+        raise AssertionError("this test drives the rounds by hand")
+
+    async with Client(host.server, mode="2026-07-28", elicitation_callback=never) as client:
+        one = await _wall_card(client, model)
+        asked = await _confirm(client, one)
+        text = asked.input_requests[mcp_server.APPROVAL_KEY].params.message
+        guessed = hashlib.sha256(text.encode()).hexdigest()
+        two = await _wall_card(client, model)
+        # A pre-answer on the first call, with a state computed from the text or invented.
+        for state in (guessed, "0" * 22, ""):
+            again = await _confirm(client, two, state, YES["accept-yes"])
+            assert isinstance(again, types.InputRequiredResult) and not writes(revit)
+        # Session one's ticket does not open session two's identical card, and is spent by the attempt.
+        crossed = await _confirm(client, two, asked.request_state, YES["accept-yes"])
+        assert isinstance(crossed, types.InputRequiredResult) and not writes(revit)
+        spent = await _confirm(client, one, asked.request_state, YES["accept-yes"])
+        assert isinstance(spent, types.InputRequiredResult) and not writes(revit)
+        # The ticket from the latest request for session one works, once.
+        done = await _confirm(client, one, spent.request_state, YES["accept-yes"])
+        assert done.structured_content["execution"]["success"] and len(writes(revit)) == 1
+        replay = await _confirm(client, two, spent.request_state, YES["accept-yes"])
+        assert isinstance(replay, types.InputRequiredResult) and len(writes(revit)) == 1
+    assert len(host.issued) <= mcp_server.MAX_OPEN_PROMPTS
+
+
+@pytest.mark.parametrize("shape", sorted(NOT_YES))
+async def test_only_accept_with_yes_true_approves(server, model, revit, shape):
+    """Mutations: a truthy yes, or ignoring the action."""
+    from mcp.client import Client
+
+    async def never(ctx, params):
+        raise AssertionError("driven by hand")
+
+    async with Client(server("ask").server, mode="2026-07-28", elicitation_callback=never) as client:
+        sid = await _wall_card(client, model)
+        asked = await _confirm(client, sid)
+        refused = await _confirm(client, sid, asked.request_state, NOT_YES[shape])
+        assert refused.structured_content["confirm"]["reason"] == "declined"
+    assert not writes(revit) and not Ledger().recent()
+
+
+async def test_a_legacy_client_cannot_answer_ahead_of_the_prompt(server, model, revit):
+    """Before 2026-07-28 the prompt is a request during the call. Mutation: take input_responses
+    from such a client in place of the prompt."""
+    prompts = []
+
+    async def decline(ctx, params):
+        prompts.append(params.message)
+        return types.ElicitResult(action="decline")
+
+    host = server("ask")
+    model.script("planner", tool_turn(("run", {"tool": "create_wall", "params": WALL, "task": "One wall"})))
+    async with connect(host, decline) as client:
+        sid = (await call(client, "request", message="Build one wall."))["session_id"]
+        assert (await call(client, "confirm", session_id=sid))["confirm"]["reason"] == "declined"
+        forged = await client.call_tool(
+            "harness_confirm", {"session_id": sid}, request_state=hashlib.sha256(prompts[0].encode()).hexdigest(),
+            input_responses={mcp_server.APPROVAL_KEY: types.ElicitResult(action="accept", content={"yes": True})})
+        assert forged.structured_content["confirm"]["reason"] == "declined"
+    assert len(prompts) == 2 and not writes(revit) and not Ledger().recent() and not host.issued
