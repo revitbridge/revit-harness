@@ -1,11 +1,13 @@
 """Standing grants, the calling agent's review of careful cards, and the designer's review of new tools."""
+from pathlib import Path
 from types import SimpleNamespace as NS
 
 import pytest
 from mcp import types
+from revit_bridge.capabilities import ToolStore
 from revit_bridge.evidence.ledger import Ledger
 
-from revit_harness import mcp_server
+from revit_harness import mcp_server, new_tools
 from revit_harness.cards import Selection, AssistantSelection
 from revit_harness.errors import ApiError
 from tests.fake_model import FAKE_KEY, tool_turn
@@ -94,7 +96,7 @@ async def test_granted_runs_are_recorded_apart_from_prompted_ones(server, model)
         assert asked["execution"]["success"] and len(prompts) == 1 and "granted" not in asked
         assert "always" not in prompts[0].requested_schema["properties"]
         host.grants = {STAR}
-        called = await call(client, "call", **level, review="approve", review_reason=REASON)
+        called = await call(client, "call", **level)
         # The fake returns one element id for every write, so a later receipt may fail validation;
         # what matters is that the write is sent without a prompt and how it is recorded.
         assert "execution" in called and called["granted"] is True and "agent_reviewed" not in called
@@ -139,7 +141,12 @@ async def test_a_careful_tool_under_the_wide_grant_waits_for_the_agents_review(s
         direct = {"tool": "create_grid", "params": {**GRID, "name": "D3"}}
         waiting = await call(client, "call", **direct)
         assert waiting["confirm"]["reason"] == "agent_review_required" and waiting["review"]["why"] == "deletes"
-        assert (await call(client, "call", **direct, review="approve", review_reason=REASON))["agent_reviewed"] is True
+        assert "harness_confirm" in waiting["confirm"]["how"] and "execution" not in waiting
+        ids = {"session_id": waiting["session_id"], "card_id": waiting["card"]["card_id"]}
+        assert {key: waiting["review"][key] for key in ids} == ids
+        refused = await call(client, "call", **direct, review="approve", review_reason=REASON)
+        assert refused["code"] == "invalid_arguments" and len(Ledger().recent()) == 1  # no review outside confirm
+        assert (await call(client, "confirm", **ids, review="approve", review_reason=REASON))["agent_reviewed"] is True
     assert identities() == ["agent:mcp-review", "agent:mcp-review"] and host.grants == {STAR} and not prompts
 
 
@@ -270,10 +277,10 @@ async def test_the_designer_keeps_and_discards_new_tools_in_a_form(server, revit
             assert unchanged["still_pending"] == ["tool_a", "tool_b", "tool_c"] and not unchanged["kept"]
             assert [row["name"] for row in unchanged["tools_to_review"]] == ["tool_a", "tool_b", "tool_c"]
         assert stored(host) == {"tool_a", "tool_b", "tool_c"}
-        refused = await call(client, "review_tools", discard=["tool_a"])
-        assert refused["code"] == "designer_chooses" and stored(host) == {"tool_a", "tool_b", "tool_c"}
-        done = await call(client, "review_tools")
+        # The form is shown whatever the agent passed, and the designer's ticks decide.
+        done = await call(client, "review_tools", discard=["tool_a"], keep=["tool_b"])
         assert (done["kept"], done["discarded"], done["still_pending"]) == (["tool_a"], ["tool_b"], ["tool_c"])
+        assert "The designer chose in the form" in done["text"] and "not_deleted" not in done
         assert stored(host) == {"tool_a", "tool_c"}
         assert [row["name"] for row in (await call(client, "status"))["tools_to_review"]] == ["tool_c"]
         gone = await call(client, "call", tool="tool_b", params={})
@@ -358,3 +365,80 @@ async def test_a_2026_client_reviews_through_input_required_and_a_stale_ticket_a
         assert isinstance(again, types.InputRequiredResult) and stored(host) == {"tool_b", "tool_c"}
         declined = await review(again.request_state, {mcp_server.REVIEW_KEY: types.ElicitResult(action="decline")})
         assert declined.structured_content["still_pending"] == ["tool_c"] and stored(host) == {"tool_b", "tool_c"}
+
+
+# -- review fixes: what discard may delete, and a form the client fails to show -------------------
+
+async def test_discard_deletes_only_the_tool_that_was_saved(server):
+    """Mutations: delete whatever pack has the pending name, skip the code digest, skip the origin
+    check (a built-in would be removed), or use ToolStore.delete next to a built-in and leave a
+    .disabled marker that hides it."""
+    host = server("ask")
+    revit = host.h.ports.revit
+    store = revit.store
+    seed(host, "tool_a", "tool_b")
+    store.delete("tool_a")  # replaced by hand since it was saved
+    store.solidify(name="tool_a", code="return 2;", description="Written by hand.")
+    builtin = store.load("create_wall")
+    level = store.load("create_level").code_template
+    # A pending name a built-in has, recorded with the built-in's own code: only the origin protects it.
+    revit.new_tools.add(name="create_wall", description="Walls.", task="t", code=builtin.code_template)
+    # A saved user copy that sits next to a built-in of the same name.
+    store.solidify(name="create_level", code="return 5;", description="Shadows the built-in.")
+    revit.new_tools.add(name="create_level", description="Shadows the built-in.", task="t", code="return 5;")
+    assert store.load("create_level").code_template == "return 5;"
+    async with connect(host) as client:
+        done = await call(client, "review_tools", discard=["tool_a", "tool_b", "create_wall", "create_level"])
+    assert done["discarded"] == ["tool_b", "create_level"] and done["still_pending"] == [] and done["kept"] == []
+    assert done["not_deleted"] == {"tool_a": new_tools.NOT_DELETED, "create_wall": new_tools.NOT_DELETED}
+    assert "tool_a: changed since it was saved; not deleted" in done["text"]
+    assert store.load("tool_a").code_template == "return 2;" and store.load("tool_b") is None
+    assert store.load("create_wall").code_template == builtin.code_template
+    assert store.load("create_level").code_template == level  # the built-in is back, not hidden
+    assert not list(Path(store.user_dir).glob("*.disabled")) and revit.new_tools.pending() == []
+    assert all(Path(store.builtin_dir, name + ".yaml").exists() for name in ("create_wall", "create_level"))
+
+
+def test_discard_checks_the_origin_before_the_digest(tmp_path):
+    """Mutation: drop the origin check: a built-in whose code matches the row would be unlinked.
+    Uses a scratch store, so a wrong deletion cannot touch the installed packs."""
+    builtin = ToolStore(user_dir=tmp_path / "seed", builtin_dir=tmp_path / "unused")
+    builtin.solidify(name="shipped_tool", code="return 9;", description="Ships with the wheel.")
+    store = ToolStore(user_dir=tmp_path / "user", builtin_dir=tmp_path / "seed")
+    row = {"name": "shipped_tool", "code_sha256": new_tools.code_digest("return 9;")}
+    assert store.load("shipped_tool").code_template == "return 9;"
+    assert new_tools.discard(store, row) == new_tools.NOT_DELETED
+    assert store.load("shipped_tool") is not None and not list((tmp_path / "user").glob("*.disabled"))
+    store.solidify(name="mine", code="return 3;", description="Mine.")
+    assert new_tools.discard(store, {"name": "mine", "code_sha256": "0" * 64}) == new_tools.NOT_DELETED
+    assert new_tools.discard(store, {"name": "mine"}) == new_tools.NOT_DELETED and store.load("mine") is not None
+    assert new_tools.discard(store, {"name": "mine", "code_sha256": new_tools.code_digest("return 3;")}) is None
+    assert store.load("mine") is None
+    assert new_tools.discard(store, {"name": "gone", "code_sha256": "0" * 64}) == new_tools.NOT_DELETED
+
+
+async def test_a_review_form_the_client_fails_to_show_falls_back_to_the_relayed_choice(server):
+    """Mutations: leave the tools pending for ever when the client's form fails, apply the relayed
+    choice although the designer declined the form, or apply it without saying so."""
+    host = server("ask")
+    seed(host, "tool_a", "tool_b")
+    replies = []
+
+    async def answer(ctx, params):
+        return replies.pop(0)
+
+    broken = types.ErrorData(code=-32603, message="the form renderer crashed")
+    async with connect(host, answer) as client:
+        replies.append(broken)
+        plain = await call(client, "review_tools")
+        assert "could not show the review form" in plain["text"] and "keep and discard" in plain["text"]
+        assert plain["still_pending"] == ["tool_a", "tool_b"] and stored(host) == {"tool_a", "tool_b"}
+        replies.append(types.ElicitResult(action="decline"))
+        declined = await call(client, "review_tools", keep=["tool_a"], discard=["tool_b"])
+        assert "did not choose" in declined["text"] and declined["still_pending"] == ["tool_a", "tool_b"]
+        assert stored(host) == {"tool_a", "tool_b"}
+        replies.append(broken)
+        done = await call(client, "review_tools", keep=["tool_a"], discard=["tool_b"])
+        assert (done["kept"], done["discarded"], done["still_pending"]) == (["tool_a"], ["tool_b"], [])
+        assert "could not show the review form" in done["text"] and "relayed in keep and discard was applied" in done["text"]
+    assert stored(host) == {"tool_a"} and not replies

@@ -34,12 +34,14 @@
   choices, but nobody reads the card. Careful cards are not run unseen under
   it: tools on the exclusion list, `set_parameter`, `change_type`,
   `change_type_by_name`, `load_family`, `link_cad`, `link_revit_model`, tools
-  that are not built in and code that may delete come back as
+  that are not built in and code that may delete or that calls by name at
+  run time come back as
   `agent_review_required` with a `review` object. The calling agent checks
-  the card against the designer's request and calls again with
-  `review: "approve"`, a `review_reason` and, on `harness_confirm`, the
-  `card_id`. Without the grant `review` changes nothing. The designer is
-  asked again after 20 runs.
+  the card against the designer's request and approves it only with
+  `harness_confirm`, giving the `session_id`, the `card_id`,
+  `review: "approve"` and a `review_reason`. Without the grant `review`
+  changes nothing. The designer is
+  asked again after 20 runs that were sent to Revit.
 - The ledger tells granted and reviewed runs from prompted ones:
   `designer:mcp-grant`, `designer:mcp-call-grant` and `agent:mcp-review`. The
   result of such a run carries `granted` or `agent_reviewed`, and
@@ -47,12 +49,16 @@
   `agent_reviewed`.
 - Written code. When no installed tool fits, the planner's new `write_code`
   function and the new MCP tool `harness_code` propose C#. The harness refuses
-  a name that exists and any likely duplicate not listed in `considered`,
+  a request that contains a configured key, code past 120 lines or 8,000
+  characters, a name that exists, code an installed tool already has and any
+  likely duplicate not listed in `considered`,
   validates the tool as a bridge pack, runs the sandbox review and a compile
   check in Revit, and only then shows a code card (the bridge's
   `execute_code` action) with the task, the name, the description, the
-  bounded code and the line `Written by the model`. A code card is never run
-  unattended and the per-tool grant never covers it. After a successful run
+  whole code and the line `Written by the model`. A code card never runs in
+  the `auto`, `client` or `never` modes or with `run --yes`, and the per-tool
+  grant never covers it. Under the designer's grant for every change, code
+  that passes every check runs and is reported. After a successful run
   the code is saved as a user tool, usable with `run` at once, and the result
   carries `new_tools`. A failed or declined run saves nothing.
   `write_code: false` on a profile turns the feature off. It needs an add-in
@@ -61,7 +67,8 @@
   `harness/new_tools.json` under the bridge's data directory, listed by
   `harness_status` as `tools_to_review`, and kept or discarded with the new
   MCP tool `harness_review_tools`: a form in a client that can ask, otherwise
-  `keep` and `discard` relayed by the agent.
+  `keep` and `discard` relayed by the agent. A discarded tool is deleted only
+  while it is still the tool that was saved.
 
 - A single-choice form is shown in the MCP client's own form when the client
   can ask: `harness_request` and `harness_answer` prompt for the choice and
@@ -140,6 +147,8 @@
   instead of `no_open_form`.
 - Any error while reading the exclusion list, not only a configuration
   error, means no grant applies; the approval prompt is still shown.
+- A key written with unicode escapes, as rendered code spells a string
+  default, is redacted like the key itself.
 
 ## [0.1.3] - 2026-12-08
 

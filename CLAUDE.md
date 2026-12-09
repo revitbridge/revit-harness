@@ -48,9 +48,11 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   designer's wider grant for every change, given the same way, which also covers model-chosen
   values, structured calls and clean written code. Under the wider grant a careful card
   (`CAREFUL` and `MCPHost.careful`: an excluded tool, a listed hard-to-undo tool, a tool that
-  is not built in, code that may delete) never runs unseen: it returns `agent_review_required`
-  and runs only when the calling agent sends `review`, a reason and the card id. Without that
-  grant `review` changes nothing. Both grants end after `MAX_GRANTED_RUNS` runs until renewed
+  is not built in, code that may delete or that calls by name at run time) never runs unseen:
+  it returns `agent_review_required` and runs only through `harness_confirm` with the session
+  id, the card id, `review` and a reason. `harness_call` and `harness_code` take no review.
+  Without that grant `review` changes nothing. A reserved run that is refused before it is sent
+  does not count. Both grants end after `MAX_GRANTED_RUNS` runs until renewed
   in a prompt. Structured calls honour the unattended exclusions before contacting Revit
   and share the MCP server's process-wide unattended execution budget.
   Keep the card pending if a prompt fails. Client mode requires the owner's
@@ -63,8 +65,12 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
 - Written code (`write_code`, `harness_code`) reaches a card only after the duplicate guard,
   the sandbox review and the add-in's compile check; never skip the check when the add-in
   lacks it. A code card uses the bridge's `execute_code` action, is a model card, is never
-  `traceable` and is refused in unattended modes. Save it as a tool only after a successful
-  run, and record it for the designer's review.
+  `traceable` and never runs in the auto, client or never modes or with `run --yes`; under the
+  designer's grant for every change, code that passes every check runs and is reported. A code
+  card shows the whole code: code past the card's limits gets no card, and nothing cuts it in
+  the prompt. Refuse a request that contains a configured key. Save code as a tool only after a
+  successful run, and record it for the designer's review. Discard deletes a pack only while it
+  is still the user tool that was saved, and never hides a built-in.
 - Ask for approval in the MCP client: a request during the call for clients before
   protocol 2026-07-28, an `input_required` result for later ones. A single-choice
   form is asked the same way and never approves. Accept an answer only

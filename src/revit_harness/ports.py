@@ -5,7 +5,7 @@ import inspect
 import os
 import threading
 import time
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -212,6 +212,7 @@ class Ports:
     models: ModelPort = field(default_factory=FileModels)
     call_log: CallLog = field(default_factory=NullCallLog)
     clock: Clock = time
+    secrets: Callable[[], Iterable[str]] = tuple  # configured key values; written code must not contain one
     limit_advice: Callable[[ModelTarget], str] = limit_advice
 
     @cached_property

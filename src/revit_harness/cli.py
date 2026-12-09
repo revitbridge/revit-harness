@@ -198,7 +198,7 @@ def build(options: BuildOptions, *, output=None, redactor=None):
         output.diagnostic("Request traces contain the conversation, including model requests and replies.")
     trace = CallTrace(options.trace, options.trace_requests, redactor)
     model_port = ObservedModels(models, allow_http=allow_http, trace=trace)
-    ports = Ports(revit, model_port, trace)
+    ports = Ports(revit, model_port, trace, secrets=lambda: frozenset(redactor.keys))
     entries = {"terminal": Entry.terminal, "mcp": Entry.mcp, "neutral": Entry.neutral}
     unattended = getattr(options, "unattended", False)
     turn = TurnOptions(entry=entries[getattr(options, "entry", "neutral")](), unattended=unattended)

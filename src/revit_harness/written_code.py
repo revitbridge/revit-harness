@@ -6,6 +6,7 @@ Nothing here executes code: the card it builds is run by the engine after approv
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import tempfile
 from copy import deepcopy
@@ -15,12 +16,16 @@ from revit_bridge.capabilities import ToolStore
 from revit_bridge.revit import sandbox
 from revit_bridge.spec.rules import validate_spec
 
-from revit_harness.cards import DESCRIPTION_LIMIT, TASK_LIMIT, CodeSpec, one_line
+from revit_harness.cards import (
+    CODE_CARD_CHARS, CODE_CARD_LINES, CODE_LINE_CHARS, DEFAULT_CHARS, DESCRIPTION_LIMIT, TASK_LIMIT, CodeSpec,
+    code_too_long, one_line,
+)
 from revit_harness.lean_spec import ToolOutcome
 from revit_harness.ports import code_checker, current, writes_code
 
 
-MAX_CODE_CHARS = 20_000
+MAX_CODE_CHARS = CODE_CARD_CHARS  # one limit: the card shows every character it lets through
+MIN_REASON_CHARS = 20             # of a considered entry's reason
 MAX_PARAMETERS = 20
 MAX_CONSIDERED = 20
 MAX_CANDIDATES = 5
@@ -50,8 +55,8 @@ def arguments(args) -> dict:
     task, code, name, description = (args[key] for key in ("task", "code", "name", "description"))
     if not isinstance(task, str) or not one_line(task, TASK_LIMIT):
         raise ValueError("task must be one sentence saying what the code does")
-    if not isinstance(code, str) or not code.strip() or len(code) > MAX_CODE_CHARS:
-        raise ValueError(f"code must be C# text of at most {MAX_CODE_CHARS} characters")
+    if not isinstance(code, str) or not code.strip():
+        raise ValueError("code must be C# text")
     if not isinstance(name, str) or not TOOL_NAME.fullmatch(name):
         raise ValueError("name must be snake_case: a lowercase ASCII letter, then 2 to 63 lowercase letters, digits or _")
     if not isinstance(description, str) or not 0 < len(" ".join(description.split())) <= DESCRIPTION_LIMIT:
@@ -62,14 +67,22 @@ def arguments(args) -> dict:
     if (not isinstance(parameters, list) or len(parameters) > MAX_PARAMETERS
             or not all(isinstance(item, dict) for item in parameters)):
         raise ValueError(f"parameters must be a list of at most {MAX_PARAMETERS} parameter objects")
+    for item in parameters:
+        try:
+            shown = json.dumps(item.get("default"), ensure_ascii=False)
+        except (TypeError, ValueError):
+            raise ValueError("a parameter default must be a JSON value") from None
+        if len(shown) > DEFAULT_CHARS:
+            raise ValueError(f"a parameter default must be at most {DEFAULT_CHARS} characters as JSON")
     considered = args["considered"]
     if (not isinstance(considered, list) or len(considered) > MAX_CONSIDERED
             or not all(isinstance(item, str) and len(item) <= 400 for item in considered)):
         raise ValueError("considered must be a list of 'tool_name: why it does not fit' strings")
     for item in considered:
         tool, colon, why = item.partition(":")
-        if not colon or not tool.strip() or not why.strip():
-            raise ValueError("each considered entry must be 'tool_name: why it does not fit'")
+        if not colon or not tool.strip() or len(" ".join(why.split())) < MIN_REASON_CHARS:
+            raise ValueError("each considered entry must be 'tool_name: why it does not fit', with a reason of "
+                             f"at least {MIN_REASON_CHARS} characters")
     return {"task": one_line(task, TASK_LIMIT), "code": code, "name": name,
             "description": " ".join(description.split()), "parameters": parameters, "considered": considered}
 
@@ -105,13 +118,52 @@ def similar_tools(store: ToolStore, tools, request: dict) -> list:
     return list(found.values())[:MAX_CANDIDATES]
 
 
+def same_code(code: str) -> str:
+    """Code for the exact-duplicate check: runs of whitespace collapsed, comments left as they are."""
+    return " ".join(code.split())
+
+
+def secret_in(args, secrets) -> bool:
+    """Whether any text of the request contains a configured key value."""
+    def texts(value):
+        if isinstance(value, str):
+            yield value
+        elif isinstance(value, dict):
+            for key, item in value.items():
+                yield from texts(key)
+                yield from texts(item)
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                yield from texts(item)
+
+    keys = [key for key in secrets if key]
+    return any(key in text for text in texts(args) for key in keys)
+
+
+def _too_long(code: str) -> ToolOutcome | None:
+    problem = code_too_long(code)
+    if problem is None:
+        return None
+    return refused("code_too_long",
+                   f"A code card shows the whole code, and this cannot be shown whole: {problem}. Split the work "
+                   f"into smaller tools, each at most {CODE_CARD_LINES} lines and {CODE_CARD_CHARS} characters "
+                   f"with no line over {CODE_LINE_CHARS} characters, and propose them one at a time.")
+
+
 def _guard(store: ToolStore, request: dict) -> ToolOutcome | None:
-    """Refuse a name that exists, and any likely duplicate the caller did not list in ``considered``."""
+    """Refuse a name that exists, code an installed tool already has, and any likely duplicate
+    the caller did not list in ``considered``."""
     name = request["name"]
     tools = store.list_tools()
     if store.path_of(name) is not None or any(tool.name.casefold() == name.casefold() for tool in tools):
         return refused("name_taken", f"A tool named {name} exists. Use run with it if it does the task, "
                                      "or call write_code again with another name.")
+    wanted = same_code(request["code"])
+    for tool in tools:
+        if same_code(tool.code_template or "") == wanted:
+            return refused("duplicate_code", f"The installed tool {tool.name} has exactly this code. "
+                                             "Use run with it; nothing new is saved.",
+                           candidates=[{"name": tool.name, "description": one_line(tool.description, 300)}])
     listed = {item.partition(":")[0].strip().casefold() for item in request["considered"]}
     unseen = [tool for tool in similar_tools(store, tools, request) if tool.name.casefold() not in listed]
     if unseen:
@@ -148,6 +200,12 @@ def _diagnostics(check: dict) -> list[str]:
 async def propose(args, session, *, fingerprint=None) -> ToolOutcome:
     """Run the guard and the checks. A refusal is a tool result; success carries the card's event."""
     request = arguments(args)
+    if secret_in(args, current().secrets()):
+        return refused("secret_in_code", "The request contains a configured key value. Nothing was proposed. "
+                                         "Never put a key in code, a task, a name, a description, a default or a "
+                                         "reason: saved tools and the ledger are kept on disk.")
+    if long := _too_long(request["code"]):
+        return long
     revit = current().revit
     revit.require_tool_name(request["name"])
     if not await writes_code(revit):
@@ -159,6 +217,8 @@ async def propose(args, session, *, fingerprint=None) -> ToolOutcome:
         return refused("invalid_tool", one_line("; ".join(problems) or "the code could not be rendered", 1200)
                        + " Every parameter needs a default: the first run uses the defaults. Put a {name} "
                          "placeholder inside an ordinary string literal, or bare for a number or boolean.")
+    if long := _too_long(code):  # the defaults may lengthen the template
+        return long
     safe, warnings = sandbox.review(code)
     if not safe:
         return refused("blocked_code", "The sandbox review refused this code: " + one_line("; ".join(warnings), 600))

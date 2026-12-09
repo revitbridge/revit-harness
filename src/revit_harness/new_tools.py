@@ -12,6 +12,8 @@ from pathlib import Path
 from revit_bridge.jsonfile import LockedJsonFile
 from revit_bridge.paths import data_root
 
+from revit_harness.packs import pack_origin, tool_name_problem
+
 FILE_NAME = "new_tools.json"
 FIELDS = ("name", "description", "task", "created", "code_sha256")
 
@@ -19,6 +21,31 @@ FIELDS = ("name", "description", "task", "created", "code_sha256")
 def default_path() -> Path:
     """``<bridge data root>/harness/new_tools.json`` (``REVIT_BRIDGE_DATA_DIR`` moves the root)."""
     return data_root() / "harness" / FILE_NAME
+
+
+def code_digest(code: str) -> str:
+    return hashlib.sha256(code.encode("utf-8", errors="surrogatepass")).hexdigest()
+
+
+NOT_DELETED = "changed since it was saved; not deleted"
+
+
+def discard(store, row: dict) -> str | None:
+    """Delete the pack a pending row names, only when it is still the tool that was saved: a user
+    pack whose code has the recorded digest. Returns None when it was deleted, else why not.
+    A built-in pack is never deleted or hidden: next to one, only the user file is removed."""
+    name = row["name"]
+    origin, path = pack_origin(store, name)
+    if origin != "user" or path is None:
+        return NOT_DELETED
+    tool = store.load(name)
+    if tool is None or code_digest(tool.code_template or "") != row.get("code_sha256"):
+        return NOT_DELETED
+    if tool_name_problem(name) is None and (Path(store.builtin_dir) / f"{name}.yaml").exists():
+        path.unlink()  # ToolStore.delete would leave a .disabled marker that hides the built-in
+    else:
+        store.delete(name)
+    return None
 
 
 class NewTools:
@@ -38,7 +65,7 @@ class NewTools:
     def add(self, *, name: str, description: str, task: str, code: str) -> dict:
         row = {"name": name, "description": description, "task": task,
                "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-               "code_sha256": hashlib.sha256(code.encode("utf-8", errors="surrogatepass")).hexdigest()}
+               "code_sha256": code_digest(code)}
         with self.file.locked():
             rows = [r for r in self._rows(self.file.read_for_update()) if r["name"] != name]
             self.file.write({"tools": [*rows, row]})

@@ -523,7 +523,8 @@ class Service:
         return result
 
     async def code(self, request, thread_id=None):
-        """Check written code, prepare its card and ask for approval. It never runs unattended."""
+        """Check written code, prepare its card and ask for approval. The card is a model card: it
+        never runs in an unattended mode, only on the prompt's answer."""
         sid = thread_id or (await self.thread_start())["thread_id"]
         async with aclosing(self._stream(sid, self._code, request)) as stream:
             async for frame in stream:

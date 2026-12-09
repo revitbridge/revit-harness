@@ -490,20 +490,28 @@ There are two routes and one pipeline. The planner calls its `write_code`
 function, or an MCP client calls `harness_code` with code its own agent wrote.
 Both give a task, the code, optional parameters, a snake_case name and a
 description for the tool the code is saved as, and `considered`: the installed
-tools the author looked at, each as `tool_name: why it does not fit`.
+tools the author looked at, each as `tool_name: why it does not fit` with a
+reason of at least 20 characters.
 
 Before any card the harness checks, in this order:
 
-1. The duplicate guard. A name that exists is refused. Tools that may already
+1. Keys and size. A request that contains a configured key value is refused
+   (`secret_in_code`). Code of more than 120 lines or 8,000 characters, or
+   with a line over 400 characters, is refused (`code_too_long`): split the
+   work into smaller tools. The same limits apply to the code after the
+   defaults are filled in.
+2. The duplicate guard. A name that exists is refused. Code that an installed
+   tool already has, compared with whitespace collapsed, is refused whatever
+   name it is given. Tools that may already
    do the task are looked up with the bridge's `match_tool` and `search` and
    by shared words; any that is not listed in `considered` sends the call back
    with the candidates' names and descriptions.
-2. The tool is validated as a bridge pack and its code is rendered with the
+3. The tool is validated as a bridge pack and its code is rendered with the
    declared defaults. Every parameter needs a default: the first run uses
    them. A `{name}` placeholder goes inside an ordinary string literal, or
    bare for a number or boolean.
-3. The bridge's sandbox review.
-4. A compile check in Revit that runs nothing. An add-in that cannot compile
+4. The bridge's sandbox review.
+5. A compile check in Revit that runs nothing. An add-in that cannot compile
    without running gets no `write_code`, and `harness_code` is refused.
 
 A refusal goes back to the author as a tool result with the reasons or the
@@ -512,10 +520,15 @@ model requests. Nothing is executed before approval.
 
 The code card uses the bridge's `execute_code` action. It shows the task, the
 line `Written by the model`, the name and description the tool is saved
-under, the defaults used, and the code up to 40 lines or 2,400 characters,
-then the line count and a digest. Code that may delete also shows
-`This code deletes`. A code card is a model card: `run --yes` and the MCP
-modes `auto`, `client` and `never` refuse it.
+under, the defaults used, a digest of the code and the whole code: nothing
+is cut, in the card or in the approval prompt. Code that may delete also
+shows `This code deletes`. Code that calls by name at run time (reflection, a
+delegate made from a name, an expression tree, `dynamic`) shows that the
+harness cannot read through it. Both checks read the text and err on the
+side of yes. A code card is a model card: `run --yes` and the MCP
+modes `auto`, `client` and `never` refuse it. Under the designer's grant for
+every change, code that passes every check and trips neither of these two
+runs without a prompt and is reported.
 
 After a successful run the code is saved as a user tool and listed as new,
 pending the designer's review. The report says
@@ -783,14 +796,17 @@ Under the grant for every change nothing stops for the designer. Careful
 cards go to the calling agent instead: tools on the exclusion list,
 `set_parameter`, `change_type`, `change_type_by_name`, `load_family`,
 `link_cad`, `link_revit_model`, every tool that is not built in (tools saved
-from written code included) and written code that may delete. Such a card
+from written code included) and written code that may delete or that the
+harness cannot read through. Such a card
 comes back from `harness_confirm`, `harness_call` or `harness_code` with
-`confirm.reason: agent_review_required` and a `review` object: the tool, its
-parameters, the element count where the card gives it, the deleting lines of
+`confirm.reason: agent_review_required` and a `review` object: the session
+and card ids, the tool, its
+parameters, the element count where the card gives it, the flagged lines of
 code, and why it is careful. The agent checks it against the designer's
-request and calls again with `review: "approve"` and a `review_reason` of 20
-to 500 characters; `harness_confirm` also needs the `card_id`. Otherwise it
-calls `harness_decline`. Without that grant `review` does nothing: the
+request and approves it only with `harness_confirm`: the `session_id`, the
+`card_id`, `review: "approve"` and a `review_reason` of 20
+to 500 characters. `harness_call` and `harness_code` take no review. Otherwise
+the agent calls `harness_decline`. Without that grant `review` does nothing: the
 designer is asked as before.
 
 The ledger tells the routes apart (`designer:mcp-grant`,
@@ -798,15 +814,22 @@ The ledger tells the routes apart (`designer:mcp-grant`,
 field, so the agent's reason is kept in the server process and listed by
 `harness_status` as `agent_reviewed`, with the tool, task, time and session.
 A result carries `granted: true` or `agent_reviewed: true`. After 20 runs
-under a grant the designer is asked again and may renew it.
+under a grant the designer is asked again and may renew it. A run that was
+refused before anything was sent to Revit does not count.
 
 When the designer's whole request is done, the agent summarises what was
 done, lists every change it approved with its reason, and calls
 `harness_review_tools`. A client that can show a form asks the designer there,
-one tick per new tool, at most 20 at a time. Otherwise the list comes back
+one tick per new tool, at most 20 at a time, whatever the call passed.
+Otherwise the list comes back
 and a second call passes `keep` and `discard` as the designer said in chat.
-Kept tools stay; discarded tools are deleted from the user tool directory;
-the rest stay pending and `harness_status` lists them as `tools_to_review`,
+When the client offers a form and then fails to show it, `keep` and `discard`
+from that call are applied and the result says so; a declined form changes
+nothing.
+Kept tools stay. A discarded tool is deleted from the user tool directory
+only while it is still the tool that was saved: a pack that was replaced
+since, or a built-in tool of the same name, is left alone and reported as
+`not_deleted`. The rest stay pending and `harness_status` lists them as `tools_to_review`,
 also after a restart.
 
 ## Use from Python

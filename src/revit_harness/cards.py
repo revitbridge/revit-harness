@@ -15,12 +15,23 @@ from revit_harness.questions import MAX_OPTION_INTEGER
 TASK_LIMIT = 300
 VIEW_NAME_PREVIEW = 200
 DESCRIPTION_LIMIT = 500      # characters of a written tool's description
-CODE_CARD_LINES = 40         # lines of code a code card shows
-CODE_CARD_CHARS = 2400       # characters of code a code card shows
+# A code card shows the whole code it runs. Code past these limits gets no card at all.
+CODE_CARD_LINES = 120
+CODE_CARD_CHARS = 8000
+CODE_LINE_CHARS = 400
+DEFAULT_CHARS = 400          # a written tool's parameter default, as JSON
 WRITTEN_BY_MODEL = "Written by the model"
 CODE_DELETES = "This code deletes"
+CODE_OPAQUE = "This code calls by name at run time: the harness cannot read through it"
 _UNICODE_ESCAPE = re.compile(r"\\u([0-9a-fA-F]{4})|\\U([0-9a-fA-F]{8})")
-_DELETES = re.compile(r"delete|purge|remove|erase", re.I)
+_DELETES = re.compile(r"delete|purge|remove|erase|ungroup", re.I)
+# Late binding: a call whose target is a string or a value built at run time, so the words
+# above need not appear in the text.
+_OPAQUE = re.compile(
+    r"\b(?:Get(?:Runtime)?(?:Method|Member|Field|Propert(?:y|ie)|Constructor|Event)s?|GetTypeInfo|InvokeMember"
+    r"|Invoke|DynamicInvoke|CreateDelegate|CreateInstance|MethodInfo|MethodBase|MemberInfo|Expressions?|dynamic"
+    r"|Activator|Reflection|Assembly|Type\s*\.\s*GetType)\b",
+    re.I)
 
 
 def compact(value):
@@ -194,16 +205,40 @@ class OpenViewSpec(CardSpec):
         return fields
 
 
-def code_deletes(code):
-    """Whether written code may delete: a textual check that errs on the side of yes. It reads the
-    text as the C# compiler does (a unicode escape names its character, format characters drop out)
-    and looks for delete, purge, remove or erase anywhere, a comment or a string included."""
+def _readable(code):
+    """The text as the C# compiler reads it: a unicode escape names its character and format
+    characters drop out."""
     def decoded(match):
         point = int(match[1] or match[2], 16)
         return chr(point) if point < 0x110000 and not 0xD800 <= point <= 0xDFFF else match[0]
 
-    readable = "".join(ch for ch in _UNICODE_ESCAPE.sub(decoded, code) if unicodedata.category(ch) != "Cf")
-    return bool(_DELETES.search(code) or _DELETES.search(readable))
+    return "".join(ch for ch in _UNICODE_ESCAPE.sub(decoded, code) if unicodedata.category(ch) != "Cf")
+
+
+def code_deletes(code):
+    """Whether written code may delete: a textual check that errs on the side of yes. It looks for
+    delete, purge, remove, erase or ungroup anywhere, a comment or a string included, in the text
+    as typed and as the compiler reads it."""
+    return bool(_DELETES.search(code) or _DELETES.search(_readable(code)))
+
+
+def code_opaque(code):
+    """Whether written code calls something the text does not name: reflection, a delegate made
+    from a name, an expression tree or ``dynamic``. Such code can delete without saying so."""
+    return bool(_OPAQUE.search(code) or _OPAQUE.search(_readable(code)))
+
+
+def code_too_long(code):
+    """Why this code cannot be shown whole on a card, or None."""
+    lines = code.splitlines()
+    if len(lines) > CODE_CARD_LINES:
+        return f"it has {len(lines)} lines; the limit is {CODE_CARD_LINES}"
+    if len(code) > CODE_CARD_CHARS:
+        return f"it has {len(code)} characters; the limit is {CODE_CARD_CHARS}"
+    for number, line in enumerate(lines, 1):
+        if len(line) > CODE_LINE_CHARS:
+            return f"line {number} has {len(line)} characters; the limit is {CODE_LINE_CHARS}"
+    return None
 
 
 class SavedTool(BaseModel):
@@ -225,45 +260,45 @@ class CodeSpec(CardSpec):
     def require_code(cls, action):
         if action.kind != "execute_code" or not (action.code or "").strip():
             raise ValueError("a code card needs execute_code with code")
+        if problem := code_too_long(action.code):
+            raise ValueError("a code card shows the whole code: " + problem)
         return action
 
     def deletes(self):
         return code_deletes(self.action.code)
 
+    def opaque(self):
+        return code_opaque(self.action.code)
+
     def code_lines(self, clean=None):
-        """The code as card lines: whole lines up to the limits, then the line count and digest."""
+        """The whole code as card lines. Nothing is cut: longer code gets no card (code_too_long)."""
         code = self.action.code
         shown = clean(code) if clean else code
-        lines = shown.splitlines()
-        fields, room = [], CODE_CARD_CHARS
-        for line in lines[:CODE_CARD_LINES]:
-            # Indentation stays as typed: only characters that are not printable are escaped.
-            text = "".join(ch if ch.isprintable() else json.dumps(ch)[1:-1] for ch in line.expandtabs(4))
-            fields.append("  " + text[:room])
-            room -= len(text)
-            if room < 0:
-                break
-        else:
-            if len(lines) <= CODE_CARD_LINES:
-                return fields
-        digest = hashlib.sha256(shown.encode("utf-8", errors="surrogatepass")).hexdigest()[:8]
-        return [*fields, f"... ({len(lines)} lines, sha256 {digest})"]
+        # Indentation stays as typed: only characters that are not printable are escaped.
+        return ["  " + "".join(ch if ch.isprintable() else json.dumps(ch)[1:-1] for ch in line.expandtabs(4))
+                for line in shown.splitlines()]
 
     def card_fields(self, clean=None):
-        """``clean`` redacts each text before it is cut, so a cut never leaves part of a secret."""
+        """Every field is shown whole, so redacting the finished text hides a secret as well as
+        ``clean`` does here, field by field."""
         tidy = clean or (lambda text: text)
         fields = [f"Task: {escape_controls(tidy(self.task))}", WRITTEN_BY_MODEL]
         if self.deletes():
             fields.append(CODE_DELETES)
+        if self.opaque():
+            fields.append(CODE_OPAQUE)
         fields.append(f"Save as tool: {escape_controls(tidy(self.save.name))}")
         fields.append(f"Description: {escape_controls(tidy(self.save.description))}")
         if self.save.parameters:
             items = [f"{escape_controls(tidy(str(p.get('name'))))}="
-                     + escaped_prefix(tidy(json.dumps(p.get("default"), ensure_ascii=False)), 80)[0]
+                     + escape_controls(tidy(json.dumps(p.get("default"), ensure_ascii=False)))
                      + (" " + escape_controls(tidy(str(p["unit"]))) if p.get("unit") else "")
                      for p in self.save.parameters]
             fields.append("Parameters (this run uses the defaults): " + ", ".join(items))
-        fields.append(f"Code ({len(self.action.code.splitlines())} lines):")
+        code = self.action.code
+        digest = hashlib.sha256(code.encode("utf-8", errors="surrogatepass")).hexdigest()[:16]
+        fields.append(f"Code sha256: {digest}")
+        fields.append(f"Code ({len(code.splitlines())} lines):")
         fields.extend(self.code_lines(clean))
         if self.card_hint:
             fields.append(escape_controls(self.card_hint))

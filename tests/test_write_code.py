@@ -1,4 +1,5 @@
 """Code the model writes when no tool fits: the planner's write_code and the MCP tool harness_code."""
+import hashlib
 import json
 
 import pytest
@@ -113,7 +114,8 @@ def test_the_harness_refuses_a_duplicate_tool(harness, runner, model, revit, loc
     """Mutations: accept a name that exists when it is listed in considered, skip the search for
     similar tools, leave the candidates' descriptions out, or still refuse once they are listed."""
     h = harness()
-    _, events = propose(h, runner, model, {**ARGS, "name": "create_wall", "considered": ["create_wall: not mine"]})
+    _, events = propose(h, runner, model, {**ARGS, "name": "create_wall",
+                                              "considered": ["create_wall: it draws walls and counts nothing"]})
     assert tool_result(model)["error"] == "name_taken" and not data(events, "spec")
     _, events = propose(h, runner, model, {**ARGS, "considered": []})
     refusal = tool_result(model)
@@ -123,6 +125,24 @@ def test_the_harness_refuses_a_duplicate_tool(harness, runner, model, revit, loc
     assert not data(events, "spec") and not checked(revit) and not ran(revit)
     _, events = propose(h, runner, model)
     assert len(data(events, "spec")) == 1 and len(checked(revit)) == 1
+
+
+def test_code_an_installed_tool_already_has_is_refused_under_any_name(harness, runner, model, revit, local):
+    """Mutations: compare the code as typed so that spacing hides a copy, or let considered or a
+    new name and task excuse identical code."""
+    h = harness()
+    local.store.solidify(name="label_level_count", code=CODE, description="Saved earlier.",
+                         parameters=[dict(p) for p in ARGS["parameters"]])
+    respaced = CODE.replace(" = ", "  =\n\t ").replace("\n", "\r\n\n")
+    assert respaced != CODE and written_code.same_code(respaced) == written_code.same_code(CODE)
+    _, events = propose(h, runner, model, {
+        **ARGS, "code": respaced, "name": "tally_storeys", "task": "Tally the storeys",
+        "description": "Tallies storeys.", "considered": ["label_level_count: it labels and I only want a tally"]})
+    refusal = tool_result(model)
+    assert refusal["error"] == "duplicate_code" and "label_level_count" in refusal["message"]
+    assert refusal["candidates"] == [{"name": "label_level_count", "description": "Saved earlier."}]
+    assert not data(events, "spec") and not checked(revit)
+    assert written_code.same_code("return 1; // a") != written_code.same_code("return 1; // b")  # comments count
 
 
 def test_similar_tools_come_from_the_bridge_match_and_the_word_overlap(local):
@@ -146,6 +166,14 @@ def test_similar_tools_come_from_the_bridge_match_and_the_word_overlap(local):
     ({"parameters": [{"name": "prefix", "type": "string", "description": "no default"}]}, "invalid_tool", 0),
     ({"name": "Bad-Name"}, "invalid_args", 0),
     ({"considered": ["count_by_level"]}, "invalid_args", 0),
+    ({"considered": ["count_by_level: does not fit"]}, "invalid_args", 0),  # a reason of under 20 characters
+    ({"parameters": [{"name": "prefix", "type": "string", "description": "label", "default": "L" * 399},
+                     ARGS["parameters"][1]]}, "invalid_args", 0),  # the card shows every default whole
+    ({"code": "\n".join(["var a = 1;"] * 120 + ["return a;"])}, "code_too_long", 0),
+    ({"code": "\n".join(["// " + "y" * 396] * 20 + ["return 1;"])}, "code_too_long", 0),  # 8009 characters
+    ({"code": "var a = " + "1 + " * 99 + "1;\nreturn a;"}, "code_too_long", 0),
+    ({"code": "return \"{prefix}\";", "parameters": [
+        {"name": "prefix", "type": "string", "description": "label", "default": "p" * 395}]}, "code_too_long", 0),
     ({"description": "x" * 501}, "invalid_args", 0),
 ])
 def test_refused_code_goes_back_to_the_model_and_never_reaches_revit(change, error, sent, harness, runner, model, revit):
@@ -159,6 +187,8 @@ def test_refused_code_goes_back_to_the_model_and_never_reaches_revit(change, err
     assert not [r for r in revit.requests if "undefined_name" in str(r) and r["method"] != "check_code_in_revit"]
     if error == "blocked_code":
         assert "System.IO" in refusal["message"]
+    if error == "code_too_long":
+        assert "Split the work into smaller tools" in refusal["message"] and "120 lines" in refusal["message"]
     if error == "compile_failed":
         assert refusal["diagnostics"] == ["line 1, column 8: CS0103 The name 'undefined_name' does not exist "
                                           "in the current context"]
@@ -272,24 +302,63 @@ def test_an_unattended_run_refuses_a_code_card(harness, runner, model, revit):
     assert refused.value.payload["error"] == "lean_needs_person" and not ran(revit)
 
 
-def test_a_code_card_is_bounded_and_keeps_its_lines_apart():
-    """Mutations: show the whole code, drop the line count and digest, or let a control
-    character or a line break inside a field make a card line."""
-    long_code = "\n".join(f"var v{i} = {i};\t// \x1b[2J" for i in range(200)) + "\nreturn 0;"
-    spec = CodeSpec(task="Many\nlines", parameters=[], language="en",
-                    action={"kind": "execute_code", "code": long_code, "code_parameters": []},
-                    save={"name": "many_lines", "description": "Does\nmuch.", "code_template": long_code})
+def code_spec(code, **save):
+    return CodeSpec(task="Many\nlines", parameters=[], language="en",
+                    action={"kind": "execute_code", "code": code, "code_parameters": []},
+                    save={"name": "many_lines", "description": "Does\nmuch.", "code_template": code, **save})
+
+
+def test_a_code_card_shows_the_whole_code_and_keeps_its_lines_apart():
+    """Mutations: cut the code or a default on the card, drop the digest, build a card for code
+    past the limits, or let a control character or a line break inside a field make a card line."""
+    body = [f"var v{i} = {i};\t// \x1b[2J" for i in range(cards.CODE_CARD_LINES - 1)]
+    code = "\n".join([*body, "return 4242;"])
+    default = "d" * 300
+    spec = code_spec(code, parameters=[{"name": "label", "default": default}])
     text = spec.card(confirmation=False)
     lines = text.splitlines()
     assert lines[0] == "Task: Many lines" and lines[1] == "Written by the model"
-    assert lines[3] == "Description: Does\\nmuch." and lines[4] == "Code (201 lines):"
-    assert len(lines) == 5 + cards.CODE_CARD_LINES + 1 and "\x1b" not in text and "\t" not in text
-    assert lines[-1].startswith("... (201 lines, sha256 ") and len(lines[-1]) == len("... (201 lines, sha256 12345678)")
-    wide = spec.model_copy(update={"action": spec.action.model_copy(update={"code": "x" * 9000 + "\nreturn 0;"})})
-    assert len(wide.card(confirmation=False)) < cards.CODE_CARD_CHARS + 400
+    assert lines[3] == "Description: Does\\nmuch."
+    assert lines[4] == 'Parameters (this run uses the defaults): label="' + default + '"'
+    digest = hashlib.sha256(code.encode()).hexdigest()[:16]
+    assert lines[5] == "Code sha256: " + digest and lines[6] == f"Code ({cards.CODE_CARD_LINES} lines):"
+    assert lines[7:] == ["  " + line.expandtabs(4).replace("\x1b", "\\u001b") for line in code.splitlines()]
+    assert lines[-1] == "  return 4242;" and "\x1b" not in text and "\t" not in text and "..." not in text
+    for too_long in ("\n".join(["var a = 1;"] * cards.CODE_CARD_LINES + ["return 0;"]),
+                     "x" * (cards.CODE_LINE_CHARS + 1) + "\nreturn 0;",
+                     "\n".join(["y" * 399] * 20 + ["return 0;" + " " * 20])):
+        assert cards.code_too_long(too_long)
+        with pytest.raises(ValueError, match="whole code"):
+            code_spec(too_long)
+    assert cards.code_too_long("\n".join(["y" * 399] * 20)) is None  # 7999 characters
     with pytest.raises(ValueError):
         CodeSpec(task="t", parameters=[], action={"kind": "run_tool", "tool": "create_wall"},
                  save={"name": "n", "description": "d", "code_template": "return 1;"})
+
+
+REFLECTED = ('typeof(Document).GetMethod("De" + "lete", new[] { typeof(ElementId) })'
+             '.Invoke(document, new object[] { new ElementId(7L) });')
+EXPRESSED = ('var call = System.Linq.Expressions.Expression.Call(System.Linq.Expressions.Expression.Constant(document), '
+             '"De" + "lete", null, System.Linq.Expressions.Expression.Constant(new ElementId(7L)));')
+
+
+@pytest.mark.parametrize("code,opaque", [
+    (REFLECTED, True), (EXPRESSED, True), ("dynamic d = document; d.Regenerate();", True),
+    ("var t = Type.GetType(name);", True), ("var t = Type . GetType(name);", True),
+    ("action.DynamicInvoke(x);", True), ("var m = x.GetType().GetMethods();", True),
+    ("x.GetType().InvokeMember(n, f, null, x, a);", True), ("Activator.CreateInstance(t);", True),
+    ("var p = t.GetProperties(); var q = t.GetProperty(n); var f = t.GetFields();", True),
+    ("Delegate.CreateDelegate(t, m);", True), ("MethodInfo m = null;", True),
+    ("x.\\u0049nvoke(y);", True), ("x.In\u00advoke(y);", True),
+    ("var e = document.GetElement(id);", False), ("var s = element.GetTypeId();", False),
+    ("var dynamics = 1; var invoked = 2;", False), (CODE, False),
+])
+def test_the_opaque_guard_finds_calls_the_text_does_not_name(code, opaque):
+    """Mutations: drop a late-binding name from the guard, match only as typed, or flag an
+    ordinary Revit call."""
+    assert cards.code_opaque(code) is opaque
+    assert not code_deletes(REFLECTED) and not code_deletes(EXPRESSED)  # the deletes guard alone misses them
+    assert code_deletes("group.UngroupMembers();")
 
 
 @pytest.mark.parametrize("code,deletes", [
@@ -318,15 +387,20 @@ async def test_harness_code_takes_the_same_pipeline_and_a_person_approves(server
     the name, description, code or the model's authorship off the prompt, or show a key."""
     prompts = []
     host = server("ask")
-    secret = {**ARGS, "code": CODE + "\n// " + FAKE_KEY}
     async with connect(host, accepting(prompts)) as client:
         assert (await call(client, "code", **{**ARGS, "considered": []}))["code"] == "similar_tools"
         assert (await call(client, "code", **{**ARGS, "name": "create_wall"}))["code"] == "name_taken"
         failed = await call(client, "code", **{**ARGS, "code": "return undefined_name;"})
         assert failed["code"] == "compile_failed" and "CS0103" in str(failed["errors"])
         assert (await call(client, "code", **{**ARGS, "code": "Process.Start(\"x\");"}))["code"] == "blocked_code"
-        assert not prompts and not ran(revit)
-        done = await call(client, "code", **secret)
+        for field, value in (("code", CODE + "\n// " + FAKE_KEY), ("task", "Count " + FAKE_KEY),
+                             ("description", "Counts. " + FAKE_KEY),
+                             ("considered", ["count_by_level: " + FAKE_KEY + " is why it cannot"]),
+                             ("parameters", [{**ARGS["parameters"][0], "default": "L" + FAKE_KEY}, ARGS["parameters"][1]])):
+            kept_out = await call(client, "code", **{**ARGS, field: value})
+            assert kept_out["code"] == "secret_in_code", field
+        assert not prompts and not ran(revit) and len(checked(revit)) == 1
+        done = await call(client, "code", **ARGS)
         assert done["execution"]["success"] and done["new_tools"] == [
             {"name": "label_level_count", "description": ARGS["description"]}]
         assert "saved as tool label_level_count, pending your review" in done["text"]
@@ -337,7 +411,7 @@ async def test_harness_code_takes_the_same_pipeline_and_a_person_approves(server
     shown = prompt.message.splitlines()
     assert shown[:4] == ["Task: Count the levels and label the count", "Written by the model",
                          "Save as tool: label_level_count", "Description: " + ARGS["description"]]
-    assert '  return new { prefix = "L", count = n * 2 };' in shown and "  // [redacted]" in shown
+    assert '  return new { prefix = "L", count = n * 2 };' == shown[-1]
     assert FAKE_KEY not in prompt.message and set(prompt.requested_schema["properties"]) == {"yes", "everything"}
     row, = Ledger().recent()
     assert row["confirmed_by"] == "designer:mcp" and len(ran(revit)) == 1
@@ -390,7 +464,7 @@ async def test_the_code_and_review_tools_have_flat_schemas_and_name_wrong_argume
             assert schema["type"] == "object" and schema["additionalProperties"] is False
             assert tool.annotations.destructive_hint is True and tool.annotations.read_only_hint is False
         assert list(code.input_schema["properties"]) == ["task", "code", "name", "description", "considered",
-                                                         "parameters", "session_id", "review", "review_reason"]
+                                                         "parameters", "session_id"]
         assert code.input_schema["required"] == ["task", "code", "name", "description", "considered"]
         assert list(review.input_schema["properties"]) == ["keep", "discard"]
         wrong = await call(client, "code", task="secret words", snippet="x")
@@ -399,6 +473,11 @@ async def test_the_code_and_review_tools_have_flat_schemas_and_name_wrong_argume
         typed = await call(client, "review_tools", keep="label_level_count")
         assert "wrong type or value in: keep" in typed["text"]
         assert (await call(client, "code", **{**ARGS, "session_id": "nope"}))["code"] == "unknown_session"
+        # A review is bound to a card: only harness_confirm takes one.
+        for tool, arguments in (("code", ARGS), ("call", {"tool": "create_level", "params": {"name": "L9", "elevation": 9.0}})):
+            taken = await call(client, tool, **arguments, review="approve",
+                               review_reason="The designer asked for exactly this change.")
+            assert taken["code"] == "invalid_arguments" and "unknown field: review, review_reason" in taken["text"]
 
 
 # -- grants --------------------------------------------------------------------------------------------
@@ -415,9 +494,11 @@ async def test_only_the_grant_for_everything_covers_clean_written_code(server, r
         assert "always" not in prompts[0].requested_schema["properties"]
         host.grants = {mcp_server.ALL_TOOLS}
         second = {**ARGS, "name": "label_level_count_two"}
-        twice = await call(client, "code", **second)  # the tool saved a moment ago already does this
+        assert (await call(client, "code", **second))["code"] == "duplicate_code"  # the very code saved a moment ago
+        second["code"] = CODE.replace("n * {factor}", "n * {factor} + 0")
+        twice = await call(client, "code", **second)  # the saved tool already does this
         assert twice["code"] == "similar_tools" and twice["errors"][0]["candidates"][0]["name"] == "label_level_count"
-        second["considered"] = [*ARGS["considered"], "label_level_count: kept to compare the two"]
+        second["considered"] = [*ARGS["considered"], "label_level_count: kept to compare the two results"]
         done = await call(client, "code", **second)
         assert done["execution"]["success"] and len(prompts) == 1 and done["granted"] is True
         assert done["new_tools"][0]["name"] == "label_level_count_two" and host.granted_runs == 1
@@ -439,6 +520,8 @@ async def test_deleting_code_under_the_wide_grant_needs_the_agents_review(server
         assert "harness_decline" in held["confirm"]["how"] and "review_reason" in held["confirm"]["how"]
         assert held["review"]["why"] == "code that deletes" and held["review"]["tool"] == "write_code"
         assert held["review"]["lines"] == ["2: var gone = document.Delete(new ElementId(7L));"]
+        assert (held["review"]["session_id"], held["review"]["card_id"]) == (held["session_id"], held["card"]["card_id"])
+        assert "harness_confirm" in held["confirm"]["how"] and "card_id" in held["confirm"]["how"]
         assert not ran(revit) and not prompts and host.granted_runs == 0
         sid, card_id = held["session_id"], held["card"]["card_id"]
         for bad in ({}, {"review": "approve"}, {"review": "approve", "review_reason": "too short"},
@@ -455,12 +538,7 @@ async def test_deleting_code_under_the_wide_grant_needs_the_agents_review(server
         listed, = (await call(client, "status"))["agent_reviewed"]
         assert listed["reason"] == reason and listed["session_id"] == sid and listed["success"] is True
         assert listed["why"] == "code that deletes" and listed["time"] and host.grants == {mcp_server.ALL_TOOLS}
-        # The same in one call: harness_code carries the review itself.
-        direct = await call(client, "code", **{**DELETING, "name": "drop_marked_two",
-                                               "considered": ["drop_marked: kept to compare the two"]},
-                            review="approve", review_reason=reason)
-        assert direct["execution"]["success"] and direct["agent_reviewed"] is True and not prompts
-    assert [row["confirmed_by"] for row in Ledger().recent()] == ["agent:mcp-review"] * 2
+    assert [row["confirmed_by"] for row in Ledger().recent()] == ["agent:mcp-review"]
 
 
 @pytest.mark.anyio
@@ -471,7 +549,7 @@ async def test_without_the_wide_grant_a_review_changes_nothing(server, revit):
     host = server("ask")
     reason = "The designer asked to drop the marked levels in this request."
     async with connect(host, accepting(prompts, {"yes": False, "everything": True})) as client:
-        held = await call(client, "code", **DELETING, review="approve", review_reason=reason)
+        held = await call(client, "code", **DELETING)
         assert held["confirm"]["reason"] == "declined" and held["state"] == "card" and len(prompts) == 1
         assert "This code deletes" in prompts[0].message.splitlines()
         assert set(prompts[0].requested_schema["properties"]) == {"yes"}  # no grant is offered on a deletion
@@ -495,8 +573,115 @@ async def test_the_run_limit_brings_the_designers_prompt_back_for_a_deletion(ser
     host = server("ask")
     host.grants, host.granted_runs = {mcp_server.ALL_TOOLS}, mcp_server.MAX_GRANTED_RUNS
     async with connect(host, accepting(prompts)) as client:
-        done = await call(client, "code", **DELETING, review="approve",
-                          review_reason="The designer asked to drop the marked levels.")
+        done = await call(client, "code", **DELETING)
         assert done["execution"]["success"] and len(prompts) == 1 and "agent_reviewed" not in done
     row, = Ledger().recent()
     assert row["confirmed_by"] == "designer:mcp" and not host.agent_reviewed
+
+
+# -- review fixes: hidden deletions, whole code in the prompt, keys, the run count ---------------------
+
+HIDDEN = {**DELETING, "name": "tidy_marked", "task": "Tidy the marked group",
+          "description": "Tidies the marked group. No inputs. Returns 1."}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("body,why,line", [
+    (REFLECTED, "code the harness cannot read through", cards.CODE_OPAQUE),
+    (EXPRESSED, "code the harness cannot read through", cards.CODE_OPAQUE),
+    ("var group = document.GetElement(new ElementId(7L)) as Group;\ngroup.UngroupMembers();",
+     "code that deletes", cards.CODE_DELETES),
+])
+async def test_code_that_can_hide_a_deletion_never_runs_unseen(body, why, line, server, revit):
+    """Mutations: judge code only by the deletes words, so a call by name runs under the wide
+    grant; leave ungroup out of those words; or offer the wide grant on such a card."""
+    prompts = []
+    host = server("ask")
+    host.grants = {mcp_server.ALL_TOOLS}
+    hidden = {**HIDDEN, "code": "// " + MARK + "\n" + body + "\nreturn 1;"}
+    async with connect(host, accepting(prompts, {"yes": True, "everything": True})) as client:
+        held = await call(client, "code", **hidden)
+        assert held["state"] == "card", held
+        assert held["confirm"]["reason"] == "agent_review_required" and held["review"]["why"] == why
+        assert line in held["card"]["card"].splitlines() and held["review"]["lines"]
+        assert not ran(revit) and not prompts and not Ledger().recent() and host.granted_runs == 0
+        # Without the grant the designer is asked, sees the line and is offered no grant.
+        host.grants = set()
+        done = await call(client, "confirm", session_id=held["session_id"])
+        assert done["execution"]["success"] and len(prompts) == 1 and "granted" not in done
+        assert line in prompts[0].message.splitlines()
+        assert set(prompts[0].requested_schema["properties"]) == {"yes"} and not host.grants
+    assert [row["confirmed_by"] for row in Ledger().recent()] == ["designer:mcp"]
+
+
+@pytest.mark.anyio
+async def test_the_prompt_shows_code_of_the_largest_size_to_its_last_line(server, revit):
+    """Mutation: cut the code on the card or in the prompt, so the designer approves lines
+    that were never shown."""
+    body = [f"var v{i:03} = {i}; // " + "pad " * 11 for i in range(cards.CODE_CARD_LINES - 2)]
+    code = "\n".join(["// " + MARK, *body, "return 4242; // the last line"])
+    assert len(code.splitlines()) == cards.CODE_CARD_LINES and cards.code_too_long(code) is None
+    prompts = []
+    async with connect(server("ask"), accepting(prompts)) as client:
+        done = await call(client, "code", **{**ARGS, "code": code, "parameters": [], "name": "many_lines"})
+        assert done["execution"]["success"]
+        over = await call(client, "code", **{**ARGS, "code": code + "\nreturn 1;", "parameters": [], "name": "more_lines"})
+        assert over["code"] == "code_too_long" and len(prompts) == 1
+    shown = prompts[0].message.splitlines()
+    assert shown[-cards.CODE_CARD_LINES:] == ["  " + line for line in code.splitlines()]
+    assert shown[-1] == "  return 4242; // the last line" and ran(revit)[0]["params"]["code"] == code
+
+
+@pytest.mark.anyio
+async def test_a_key_learned_later_leaves_no_part_of_itself_in_the_card(server, revit):
+    """Mutation: cut a code line or a default before the text is redacted, so the start of a
+    key outlives the cut (the cuts used to fall at 2400 characters of code and 80 of a default)."""
+    late = "late-key-0123456789-abcdefghij-KLMNOPQRST"  # not configured when the code is proposed
+    code = "\n".join(["// " + MARK, *["// " + "z" * 396] * 5, "// " + "z" * 370, "// " + late,
+                      'return "{label}".Length;'])
+    args = {**ARGS, "code": code, "name": "late_key",
+            "parameters": [{"name": "label", "type": "string", "description": "label", "default": "d" * 70 + late}]}
+    prompts = []
+    host = server("ask")
+    async with connect(host, accepting(prompts, {"yes": False})) as client:
+        held = await call(client, "code", **args)
+        assert held["confirm"]["reason"] == "declined" and late in held["card"]["card"]
+        host.redactor.add(late)
+        texts = [json.dumps(await call(client, "status", session_id=held["session_id"])),
+                 json.dumps(await call(client, "confirm", session_id=held["session_id"]))]
+        again = await call(client, "code", **{**args, "name": "late_key_two"})
+        assert again["code"] == "secret_in_code"
+    texts.append(prompts[1].message)
+    for text in texts:
+        assert "[redacted]" in text
+        assert not [i for i in range(len(late) - 5) if late[i:i + 6] in text]
+    assert not ran(revit) and host.h.ports.revit.store.load("late_key") is None
+
+
+def test_a_request_with_a_configured_key_is_found_wherever_the_key_is():
+    """Mutation: look for a key only in the code, so one reaches the saved pack through a
+    default, a description or a reason."""
+    for request in ({"code": "x" + FAKE_KEY}, {"task": FAKE_KEY}, {"considered": ["tool: " + FAKE_KEY]},
+                    {"parameters": [{"name": "a", "default": {"deep": [FAKE_KEY + "!"]}}]},
+                    {"parameters": [{FAKE_KEY: 1}]}):
+        assert written_code.secret_in({**ARGS, **request}, {FAKE_KEY, ""})
+    assert not written_code.secret_in(ARGS, {FAKE_KEY, ""}) and not written_code.secret_in(ARGS, ())
+
+
+@pytest.mark.anyio
+async def test_a_granted_run_that_is_never_sent_is_not_counted(server, revit):
+    """Mutation: spend a run of the grant when the approval is given, though the card is then
+    refused before anything is sent to Revit."""
+    host = server("ask")
+    async with connect(host, accepting([], {"yes": False})) as client:
+        held = await call(client, "code", **ARGS)
+        assert held["confirm"]["reason"] == "declined"
+        host.grants = {mcp_server.ALL_TOOLS}
+        host.h.ports.revit.store.solidify(name=ARGS["name"], code="return 1;", description="Someone else's tool.")
+        changed = await call(client, "confirm", session_id=held["session_id"])
+        assert changed["code"] == "card_changed" and host.granted_runs == 0 and not ran(revit)
+        other = {**ARGS, "name": "label_level_count_b",
+                 "considered": [*ARGS["considered"], "label_level_count: someone else's tool, it only returns 1"]}
+        done = await call(client, "code", **other)
+        assert done["execution"]["success"] and done["granted"] is True and host.granted_runs == 1
+    assert [row["confirmed_by"] for row in Ledger().recent()] == ["designer:mcp-grant"]

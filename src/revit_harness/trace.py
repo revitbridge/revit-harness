@@ -2,6 +2,7 @@
 import base64
 import hashlib
 import json
+import re
 import threading
 from collections import defaultdict
 from contextlib import aclosing
@@ -17,17 +18,31 @@ from revit_harness.llm import clean_surrogates
 class Redactor:
     def __init__(self, *keys):
         self.keys = set()
+        self._spelled = {}
         self.add(*keys)
 
     def add(self, *keys):
         self.keys.update(key for key in keys if key)
+
+    def spelled(self, text):
+        """Redact keys written with unicode escapes. The bridge renders a string default into code
+        with some characters as ``\\uXXXX``, so a key with a hyphen would pass the plain search."""
+        if "\\u" not in text:
+            return text
+        for key in sorted(self.keys, key=len, reverse=True):
+            pattern = self._spelled.get(key)
+            if pattern is None:
+                parts = (f"(?:{re.escape(ch)}|\\\\+u(?i:{ord(ch):04x}))" if ord(ch) < 0x10000 else re.escape(ch) for ch in key)
+                pattern = self._spelled[key] = re.compile("".join(parts))
+            text = pattern.sub("[redacted]", text)
+        return text
 
     def clean_text(self, text, *, final=True):
         for key in sorted(self.keys, key=len, reverse=True):
             if not final and any(text.endswith(key[:i]) for i in range(1, min(len(key), len(text) + 1))):
                 return None  # The next delta can still complete a match.
             text = text.replace(key, "[redacted]")
-        return clean_surrogates(text)
+        return clean_surrogates(self.spelled(text))
 
     def flush_tokens(self, pending: list[str], *, final: bool) -> list[str]:
         """Drain safe deltas, holding a possible key prefix until more text arrives."""

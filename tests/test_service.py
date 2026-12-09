@@ -844,3 +844,28 @@ def test_turn_error_logs_traceback_without_payload(harness, runner, monkeypatch,
     record, = [r for r in caplog.records if r.name == "revit_harness.service"]
     assert record.levelname == "ERROR" and record.exc_info and "in broken" in caplog.text
     assert all(private not in caplog.text for private in (request, key, image))
+
+
+def test_a_prompt_can_only_name_an_identity_the_owner_listed(harness, runner, model, revit):
+    """Mutation: record whatever name the prompt returns, so a prompt could write any identity
+    into the ledger."""
+    from revit_harness.service import Approved
+
+    names = ["x", "designer:listed"]
+
+    async def prompt(*args):
+        return Approved(names[0])
+
+    h = harness()
+    model.script("planner", tool_turn(run()))
+    service = Service(h, Approvals("person", "designer:test", prompt=prompt,
+                                   identities=frozenset({"designer:listed"})))
+    sid = runner.run(service.thread_start())["thread_id"]
+    runner.run(completed(service.turn_start(sid, BRIEF)))
+    failed = runner.run(completed(service.approval_respond(sid, "approve")))
+    assert (failed["code"], failed["status"]) == ("approval_misconfigured", 500)
+    assert not writes(revit) and not Ledger().recent() and service.has_pending_card(sid)
+    names.pop(0)
+    done = runner.run(completed(service.approval_respond(sid, "approve")))
+    assert done["execution"]["success"] and len(writes(revit)) == 1
+    assert [row["confirmed_by"] for row in Ledger().recent()] == ["designer:listed"]
