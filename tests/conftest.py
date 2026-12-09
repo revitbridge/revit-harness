@@ -12,6 +12,12 @@ from tests.fake_model import FakeModel
 
 
 @pytest.fixture(autouse=True)
+def _no_approval_window(monkeypatch):
+    """No test may open a real window on the machine that runs it."""
+    monkeypatch.setenv("REVIT_HARNESS_WINDOW", "0")
+
+
+@pytest.fixture(autouse=True)
 def _fresh_usage_option_memory():
     """Which endpoints refused ``stream_options`` is process state: no test inherits it."""
     llm.reset_usage_option_memory()

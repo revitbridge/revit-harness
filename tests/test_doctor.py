@@ -65,3 +65,44 @@ def test_text_form(no_model, revit, capsys):
     assert cli.main(["doctor"]) == 1
     out = capsys.readouterr().out
     assert out.startswith("revit-harness ") and "Model: not configured" in out and "Revit: connected at" in out
+
+
+@pytest.mark.parametrize("var,value", [("REVIT_BRIDGE_PORT", "abc"), ("REVIT_BRIDGE_TIMEOUT", "abc")])
+def test_a_bad_revit_setting_is_a_line_of_the_report(no_model, monkeypatch, capsys, var, value):
+    """Mutation: crash with a traceback and no JSON."""
+    monkeypatch.setenv(var, value)
+    code, data = run(capsys)
+    assert code == 1 and data["revit"]["reachable"] is False and var in data["revit"]["error"]
+    assert any("Fix the Revit connection settings" in step for step in data["next"])
+
+
+def test_port_zero_is_not_ready(no_model, revit, capsys):
+    code, data = run(capsys, "--port", "0")
+    assert data["ready"]["structured_calls"] is False and "between 1 and 65535" in data["revit"]["error"]
+
+
+def test_a_profile_the_server_would_refuse_is_not_ready(no_model, monkeypatch, revit, tmp_path, capsys):
+    """Mutations: skip profile validation, or ignore the explicit files."""
+    monkeypatch.setenv("LLM_API_KEY", FAKE_KEY)
+    monkeypatch.setenv("LLM_MODEL", "scripted")
+    monkeypatch.setenv("LLM_BASE_URL", "https://fake.example/v1")
+    bad = tmp_path / "h.yml"
+    bad.write_text("profiles:\n  x:\n    base: lean\n    model: nope\n", encoding="utf-8")
+    code, data = run(capsys, "--harness", str(bad))
+    assert code == 1 and data["models"]["ok"] is False and "nope" in data["models"]["error"]
+    code, data = run(capsys, "--models", str(tmp_path / "missing.yml"))
+    assert code == 1 and data["models"]["ok"] is False
+
+
+def test_model_ready_but_revit_away(no_model, monkeypatch, capsys):
+    """Mutation: ready ignores Revit."""
+    monkeypatch.setenv("LLM_API_KEY", FAKE_KEY)
+    monkeypatch.setenv("LLM_MODEL", "scripted")
+    monkeypatch.setenv("LLM_BASE_URL", "https://fake.example/v1")
+    monkeypatch.setenv("REVIT_BRIDGE_TIMEOUT", "2")
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        closed = probe.getsockname()[1]
+    code, data = run(capsys, "--port", str(closed))
+    assert code == 1 and data["models"]["ok"] is True
+    assert data["ready"] == {"requests_in_words": False, "structured_calls": False}

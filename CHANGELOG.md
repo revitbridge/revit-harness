@@ -12,6 +12,14 @@
   the next steps. It prints the whole report whatever is missing and never a
   key. The README has a new section, Verify an install, written for agents
   and apps as well as people.
+- When a client that advertises an approval prompt then fails it,
+  `harness_confirm` reports the client's own error in `confirm.detail` and on
+  stderr. Before, it only said `client_cannot_ask`.
+- A last resort the owner switches on with `REVIT_HARNESS_WINDOW=1` (Windows
+  only, off by default): in `ask` mode, when the client cannot show the
+  prompt, the server asks in its own yes/no window on the designer's desktop,
+  with the same card text, No as the default button and a 120-second limit.
+  Approval belongs in the client; this is for a client that cannot ask at all.
 - The MCP server starts when no model is configured. `harness_status` then
   reports `model_error` and the steps to fix it, `harness_request` and
   `harness_answer` answer `model_not_configured`, and `harness_call` works.

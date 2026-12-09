@@ -148,6 +148,8 @@ async def test_ask_refusals_retain_card(server, model, revit, action, yes, reaso
             assert card["card"]["confirm"]["reason"] == "client_cannot_ask"
         refused = await call(client, "confirm", session_id=sid)
         assert refused["state"] == "card" and "execution" not in refused
+        if action == "error":  # the client's own error is reported, not hidden
+            assert "broken test client" in refused["confirm"]["detail"]
         assert refused["confirm"]["allowed"] is False and refused["confirm"]["reason"] == reason
         assert (await call(client, "status", session_id=sid))["card"]["spec"] == card["card"]["spec"]
         assert not writes(revit) and not Ledger().recent()
@@ -481,3 +483,47 @@ async def test_status_names_a_missing_key(server, monkeypatch):
     async with connect(server()) as client:
         status = await call(client, "status")
         assert status["roles"]["planner"]["key"] == "missing" and "API key is not set" in status["model_error"]
+
+
+@pytest.mark.parametrize("client", ["no-elicitation", "broken-elicitation"])
+@pytest.mark.parametrize("answer,executed", [("yes", True), ("no", False), ("timeout", False)])
+async def test_the_harness_window_asks_when_the_client_cannot(server, model, revit, monkeypatch, client, answer, executed):
+    """Mutations: execute without the window, treat a timeout or No as approval, skip the window
+    for a client that advertises a prompt and then fails, or show something other than the card."""
+    shown = []
+
+    def window_answer(text, title, timeout=None):
+        shown.append((text, title))
+        return answer
+
+    monkeypatch.setattr(mcp_server.window, "available", lambda: True)
+    monkeypatch.setattr(mcp_server.window, "ask_yes_no", window_answer)
+    model.script("planner", tool_turn(("run", {"tool": "create_wall", "params": WALL, "task": "One wall"})))
+
+    async def broken(ctx, params):
+        raise ValueError("broken test client")
+
+    async with connect(server("ask"), broken if client == "broken-elicitation" else None) as session:
+        card = await call(session, "request", message="Build one wall.")
+        assert card["card"]["confirm"]["allowed"] is True
+        assert not shown
+        done = await call(session, "confirm", session_id=card["session_id"])
+    (text, title), = shown
+    assert "create_wall" in text and "Execute this in Revit?" in text and title.startswith("revit-harness")
+    if executed:
+        row, = Ledger().recent()
+        assert done["execution"]["success"] and row["confirmed_by"] == "designer:mcp" and len(writes(revit)) == 1
+    else:
+        assert done["confirm"] == {"allowed": False, "reason": "declined", "how": done["confirm"]["how"]}
+        assert "execution" not in done and not writes(revit) and not Ledger().recent()
+
+
+def test_no_window_outside_a_desktop(monkeypatch):
+    """The test run itself must never open one; an oversized text is refused unseen."""
+    assert mcp_server.window.available() is False
+    monkeypatch.delenv("REVIT_HARNESS_WINDOW")
+    assert mcp_server.window.available() is False  # off unless the owner switches it on
+    monkeypatch.setenv("REVIT_HARNESS_WINDOW", "1")
+    monkeypatch.setattr(mcp_server.window.sys, "platform", "linux")
+    assert mcp_server.window.available() is False
+    assert mcp_server.window.ask_yes_no("x" * (mcp_server.window.MAX_TEXT + 1), "t") == "no"

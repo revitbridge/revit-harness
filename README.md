@@ -39,7 +39,7 @@ revit-harness doctor          # add --json for one JSON document
 ```text
 revit-harness 0.2.0  (C:\tools\venv\Scripts\revit-harness)
 MCP server: available
-Model planner: env / my-model, key set
+Model planner: environment / my-model, key set
 Revit: connected at 127.0.0.1:18080, add-in 0.7.0, open view by id: yes
 Ready: requests in words yes, structured calls yes
 ```
@@ -54,7 +54,8 @@ copies can exist on one machine (a project environment, a tool install), and
 | `Revit` | Whether the add-in answers, its version and whether it opens views by ID | Start Revit, open a model, switch the bridge on (Add-Ins tab, Revit Bridge) |
 | `Ready` | Requests in words need a model and Revit. Structured calls need only Revit | Follow the `Next:` lines the report prints |
 
-The exit status is 0 when requests in words are ready and 1 otherwise. In
+The exit status is 0 when requests in words are ready, 1 otherwise and 2 for a
+wrong command line. In
 JSON the same facts are `models`, `revit`, `ready` and `next`.
 
 From an MCP client the same check is one call, `harness_status`. The server
@@ -655,7 +656,7 @@ The owner sets the mode when registering the server.
 
 | `--confirm` | Approval for `harness_call` writes and `harness_confirm` proposals |
 | --- | --- |
-| `ask` (default) | The client shows the tool, an indented line per parameter and a labeled task when present. String values appear in double quotes, followed by any unit and server annotation. Accepting with **yes** executes the change. A decline, cancellation or unavailable prompt leaves the card pending. |
+| `ask` (default) | The client shows the tool, an indented line per parameter and a labeled task when present. String values appear in double quotes, followed by any unit and server annotation. Accepting with **yes** executes the change. When the client advertises a prompt and then fails it, the refusal carries the client's error in `confirm.detail`. For a client that cannot ask at all, the owner can set `REVIT_HARNESS_WINDOW=1` (Windows, off by default): the harness then asks in its own yes/no window on the designer's desktop, No as the default, 120-second limit. A decline, cancellation, timeout or unavailable prompt leaves the card pending. |
 | `auto` | With `harness_call`, the calling agent is responsible for the values it passes. The harness checks types, Revit choices and the exclusion list. It cannot tell whether the designer meant those values. Eligible writes use the server budget. Model cards receive `lean_needs_person`. |
 | `client` | The owner configures the client to prompt the designer before every `harness_call` and `harness_confirm`. A lean model card requires `ask` and returns `lean_needs_person` in client mode. |
 | `never` | The server displays cards and refuses every execution request. |

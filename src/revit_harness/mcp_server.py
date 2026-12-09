@@ -1,4 +1,5 @@
 """Stdio MCP schemas, progress messages and designer elicitation for the service."""
+import asyncio
 import hashlib
 import json
 import warnings
@@ -12,7 +13,7 @@ from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from revit_harness import __version__, cli
+from revit_harness import __version__, cli, window
 from revit_harness.config_file import ConfigError
 from revit_harness.console import Output
 from revit_harness.context import RawContext, context_error
@@ -41,6 +42,8 @@ INSTRUCTIONS = (
 MODEL_HELP = ("Set LLM_BASE_URL, LLM_MODEL and LLM_API_KEY in the environment of the program that starts this "
               "server, or add --models with the absolute path of a models file, then restart the server. List "
               "variable names in the client's configuration, never a key value. harness_call works without a model.")
+WINDOW_TITLE = "revit-harness - approve a change in Revit"
+WINDOW_QUESTION = "\n\nExecute this in Revit?  /  是否在 Revit 中执行?"
 HOW = {
     "ask": "Calling harness_confirm opens a yes/no prompt for the designer in the MCP client.",
     "auto": "Structured calls use the server execution budget. Model proposals follow the run --yes rule.",
@@ -289,21 +292,23 @@ class MCPHost:
     def __init__(self, options, output):
         built = cli.BuildOptions.from_cli(options)
         self.model_error = None
+        self.prompt_error = None
         try:
             self.h, self.redactor, self.trace = cli.build(built, output=output)
         except ConfigError as exc:
             # Start anyway: a client that cannot see harness_status will probe the machine instead.
             self.model_error = str(exc)
+            output.diagnostic("Started without a model: " + self.model_error)
             self.h, self.redactor, self.trace = cli.build(replace(built, command="call"), output=output)
         self.output = output
         self.mode = options.confirm
         self.label = options.label
         self.context = ContextVar("mcp_request")
-        approvals = Approvals.mcp(self.mode, self.prompt, lambda: can_ask(self.context.get()),
+        approvals = Approvals.mcp(self.mode, self.prompt, lambda: can_ask(self.context.get()) or window.available(),
                                   options.auto_budget)
         self.service = Service(self.h, approvals, run_label=self.label)
         self.budget = self.service.budget
-        self.server = Server("revit-harness", instructions=INSTRUCTIONS, on_list_tools=self.list_tools,
+        self.server = Server("revit-harness", version=__version__, instructions=INSTRUCTIONS, on_list_tools=self.list_tools,
                              on_call_tool=self.call_tool)
 
     async def list_tools(self, ctx, params):
@@ -416,6 +421,8 @@ class MCPHost:
                 decision["reason"] = reason
             if reason != "prompt_unsafe":
                 decision["how"] = HOW[self.mode]
+            if reason == "client_cannot_ask" and self.prompt_error:
+                decision["detail"] = self.prompt_error
             result["card"]["confirm"] = decision
             if deciding and refusal:
                 result.update(state="card", confirm=decision,
@@ -430,13 +437,22 @@ class MCPHost:
             return "prompt_unsafe"
         schema = {"type": "object", "properties": {"yes": {"type": "boolean", "title": "Execute this change?"}},
                   "required": ["yes"]}
-        try:
-            reply = await ctx.session.elicit_form(prompt, schema, related_request_id=ctx.request_id)
-        except Exception:
+        if can_ask(ctx):
+            try:
+                reply = await ctx.session.elicit_form(prompt, schema, related_request_id=ctx.request_id)
+            except Exception as exc:
+                # Keep the client's own words: "cannot ask" alone hides a fixable incompatibility.
+                self.prompt_error = self.redactor.clean(escape_controls(f"{type(exc).__name__}: {exc}"))[:400]
+                self.output.diagnostic("The client refused the approval prompt: " + self.prompt_error)
+                reply = None
+            if reply is not None:
+                accepted = reply.action == "accept" and (reply.content or {}).get("yes") is True
+                return None if accepted else "declined"
+        # The client cannot show the prompt: ask in this process's own window, which the client cannot answer.
+        if not window.available():
             return "client_cannot_ask"
-        if reply.action != "accept" or (reply.content or {}).get("yes") is not True:
-            return "declined"
-        return None
+        answer = await asyncio.to_thread(window.ask_yes_no, prompt + WINDOW_QUESTION, WINDOW_TITLE)
+        return None if answer == "yes" else "declined"
 
     async def consume(self, ctx, stream):
         progress = 0
