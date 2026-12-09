@@ -12,6 +12,14 @@
   the next steps. It prints the whole report whatever is missing and never a
   key. The README has a new section, Verify an install, written for agents
   and apps as well as people.
+- Approval works with MCP clients on protocol 2026-07-28. That version has no
+  server request in the middle of a call, so `harness_confirm` returns
+  `input_required` with the approval prompt and the client calls again with
+  the designer's answer. The answer counts only for the exact text that was
+  shown; a card that changed in between is asked again. Before, the prompt
+  could not be sent and every confirmation ended in `client_cannot_ask`.
+  Clients on earlier versions are asked with a request during the call, as
+  before.
 - When a client that advertises an approval prompt then fails it,
   `harness_confirm` reports the client's own error in `confirm.detail` and on
   stderr. Before, it only said `client_cannot_ask`.

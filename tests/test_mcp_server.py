@@ -527,3 +527,38 @@ def test_no_window_outside_a_desktop(monkeypatch):
     monkeypatch.setattr(mcp_server.window.sys, "platform", "linux")
     assert mcp_server.window.available() is False
     assert mcp_server.window.ask_yes_no("x" * (mcp_server.window.MAX_TEXT + 1), "t") == "no"
+
+
+@pytest.mark.parametrize("yes,executed", [(True, True), (False, False)])
+async def test_a_2026_client_is_asked_through_input_required(server, model, revit, yes, executed):
+    """A 2026-07-28 client takes no request in the middle of a call. Mutations: fail with
+    client_cannot_ask, execute on the first call, or accept an answer given for another text."""
+    from mcp.client import Client
+
+    prompts = []
+
+    async def answer(ctx, params):
+        prompts.append(params.message)
+        return types.ElicitResult(action="accept", content={"yes": yes})
+
+    model.script("planner", tool_turn(("run", {"tool": "create_wall", "params": WALL, "task": "One wall"})))
+    host = server("ask")
+    async with Client(host.server, mode="2026-07-28", elicitation_callback=answer) as client:
+        card = (await client.call_tool("harness_request", {"message": "Build one wall."})).structured_content
+        assert card["card"]["confirm"]["allowed"] is True and not prompts and not writes(revit)
+        sid = card["session_id"]
+        first = await client.session.call_tool("harness_confirm", {"session_id": sid}, allow_input_required=True)
+        assert isinstance(first, types.InputRequiredResult) and not writes(revit)
+        request = first.input_requests[mcp_server.APPROVAL_KEY]
+        assert "create_wall" in request.params.message and first.request_state
+        stale = await client.session.call_tool(
+            "harness_confirm", {"session_id": sid}, allow_input_required=True, request_state="0" * 64,
+            input_responses={mcp_server.APPROVAL_KEY: types.ElicitResult(action="accept", content={"yes": True})})
+        assert isinstance(stale, types.InputRequiredResult) and not writes(revit)  # asked again, nothing ran
+        done = (await client.call_tool("harness_confirm", {"session_id": sid})).structured_content
+    assert len(prompts) == 1 and "create_wall" in prompts[0]
+    if executed:
+        row, = Ledger().recent()
+        assert done["execution"]["success"] and row["confirmed_by"] == "designer:mcp" and len(writes(revit)) == 1
+    else:
+        assert done["confirm"]["reason"] == "declined" and not writes(revit) and not Ledger().recent()

@@ -11,6 +11,7 @@ from typing import Literal
 from mcp import types
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
+from mcp.shared.exceptions import NoBackChannelError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from revit_harness import __version__, cli, window
@@ -42,6 +43,14 @@ INSTRUCTIONS = (
 MODEL_HELP = ("Set LLM_BASE_URL, LLM_MODEL and LLM_API_KEY in the environment of the program that starts this "
               "server, or add --models with the absolute path of a models file, then restart the server. List "
               "variable names in the client's configuration, never a key value. harness_call works without a model.")
+APPROVAL_KEY = "approve"
+
+
+def prompt_state(prompt):
+    """Ties an answer to the exact text the designer was shown. The client echoes it back."""
+    return hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+
+
 WINDOW_TITLE = "revit-harness - approve a change in Revit"
 WINDOW_QUESTION = "\n\nExecute this in Revit?  /  是否在 Revit 中执行?"
 HOW = {
@@ -304,6 +313,8 @@ class MCPHost:
         self.mode = options.confirm
         self.label = options.label
         self.context = ContextVar("mcp_request")
+        self.retry = ContextVar("mcp_retry", default=None)     # this call's params, for input_responses
+        self.asking = ContextVar("mcp_asking", default=None)   # the input-required result to return
         approvals = Approvals.mcp(self.mode, self.prompt, lambda: can_ask(self.context.get()) or window.available(),
                                   options.auto_budget)
         self.service = Service(self.h, approvals, run_label=self.label)
@@ -342,10 +353,15 @@ class MCPHost:
                 raise ApiError(422, "invalid_arguments", context_error(exc, detail) if model is Request else detail) from None
             session_id = getattr(args, "session_id", None)
             token = self.context.set(ctx)
+            retry, asking = self.retry.set(params), self.asking.set({})  # a box the worker task can fill
             try:
                 result = await self.dispatch(ctx, args)
+                if (ask := self.asking.get().get("result")) is not None:
+                    return ask  # the card stays pending; the client shows the prompt and calls again
             finally:
                 self.context.reset(token)
+                self.retry.reset(retry)
+                self.asking.reset(asking)
             if isinstance(args, Status) and self.budget is not None:
                 result["auto"] = {"budget": self.budget.limit, "used": self.budget.used}
         except Exception as exc:
@@ -438,8 +454,19 @@ class MCPHost:
         schema = {"type": "object", "properties": {"yes": {"type": "boolean", "title": "Execute this change?"}},
                   "required": ["yes"]}
         if can_ask(ctx):
+            # 2026-07-28 clients take no request in the middle of a call: the call returns
+            # "input required" with the prompt and the client calls again with the answer.
+            answer = self.answered(prompt)
+            if answer is not None:
+                return None if answer else "declined"
             try:
                 reply = await ctx.session.elicit_form(prompt, schema, related_request_id=ctx.request_id)
+            except NoBackChannelError:
+                self.asking.get()["result"] = (types.InputRequiredResult(
+                    input_requests={APPROVAL_KEY: types.ElicitRequest(params=types.ElicitRequestFormParams(
+                        message=prompt, requested_schema=schema))},
+                    request_state=prompt_state(prompt)))
+                return "client_cannot_ask"  # replaced by the input-required result in call_tool
             except Exception as exc:
                 # Keep the client's own words: "cannot ask" alone hides a fixable incompatibility.
                 self.prompt_error = self.redactor.clean(escape_controls(f"{type(exc).__name__}: {exc}"))[:400]
@@ -453,6 +480,17 @@ class MCPHost:
             return "client_cannot_ask"
         answer = await asyncio.to_thread(window.ask_yes_no, prompt + WINDOW_QUESTION, WINDOW_TITLE)
         return None if answer == "yes" else "declined"
+
+    def answered(self, prompt):
+        """True or False when this call carries the designer's answer to exactly this prompt, else None."""
+        params = self.retry.get()
+        responses = getattr(params, "input_responses", None) or {}
+        if APPROVAL_KEY not in responses or getattr(params, "request_state", None) != prompt_state(prompt):
+            return None  # no answer, or an answer to a card that has since changed: ask again
+        reply = responses[APPROVAL_KEY]
+        action = getattr(reply, "action", None)
+        content = getattr(reply, "content", None) or {}
+        return action == "accept" and content.get("yes") is True
 
     async def consume(self, ctx, stream):
         progress = 0
