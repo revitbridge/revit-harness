@@ -13,6 +13,9 @@ from revit_harness.models import ENV_ENTRY, ModelsFile, load_models, resolve, re
 from revit_harness.profiles import BUILTINS, Harness, load_harness
 
 
+PLANNER_BUDGET_SECONDS = 60.0  # default under mcp and app-server
+
+
 class _UsageError(Exception):
     pass
 
@@ -106,6 +109,9 @@ def _driving_options(commands):
         served.add_argument("--planner-code", action="store_true",
                             help="let the planner write code itself when no tool fits (off by default here: "
                                  "the calling program writes it)")
+        served.add_argument("--planner-budget", type=float, metavar="SECONDS",
+                            help="seconds the planner's model calls of one turn may take together before the turn "
+                                 "is handed back to the calling program (default: 60; 0 for no budget)")
     mcp.add_argument("--auto-budget", type=int, metavar="N",
                      help="unattended executions per server process (auto mode only, default: AUTO_RUN_MAX_STEPS)")
     mcp.set_defaults(json=False, debug=False)
@@ -148,6 +154,7 @@ class BuildOptions:
     entry: str = "neutral"
     unattended: bool = False
     planner_code: bool = False
+    planner_budget: float | None = None
 
     @classmethod
     def from_cli(cls, args):
@@ -210,7 +217,15 @@ def build(options: BuildOptions, *, output=None, redactor=None):
     # Where a calling program is present (mcp, app-server) it writes the code when no tool fits, unless
     # the owner says otherwise. Everywhere else the planner does, whatever wording the entry uses.
     entry = replace(entry, planner_code=command not in ("mcp", "app-server") or bool(getattr(options, "planner_code", False)))
-    turn = TurnOptions(entry=entry, unattended=unattended)
+    # A calling program waits on each turn: the planner gets a time budget there, and nowhere else.
+    budget = None
+    if command in ("mcp", "app-server"):
+        budget = getattr(options, "planner_budget", None)
+        budget = PLANNER_BUDGET_SECONDS if budget is None else budget
+        if budget < 0 or budget != budget:
+            raise ConfigError("--planner-budget must be 0 (no budget) or a positive number of seconds.")
+        budget = budget or None
+    turn = TurnOptions(entry=entry, unattended=unattended, planner_budget=budget)
     harness = Driver(ports, harness=registry, profile=profile, language=options.lang, options=turn)
     return harness, redactor, trace
 

@@ -108,7 +108,7 @@ def test_no_tool_fits_ends_the_turn_after_one_model_call(harness, runner, model,
     found, = data(events, "no_tool_fits")
     assert len(model.requests) == 1 and not data(events, "spec") and not data(events, "error")
     assert found["reason"] == REASON and found["nearest_tools"][0]["name"] == "count_by_level"
-    assert "not_a_tool" not in str(found) and all(set(row) == {"name", "description"} for row in found["nearest_tools"])
+    assert "not_a_tool" not in str(found) and all(set(row) == {"name", "description", "parameters"} for row in found["nearest_tools"])
     assert "".join(data(events, "token")).startswith("No installed tool can do this: " + REASON)
     assert not checked(revit) and not ran(revit)
 

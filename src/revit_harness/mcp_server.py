@@ -27,6 +27,7 @@ from revit_harness.cards import (
 )
 from revit_harness.errors import ApiError
 from revit_harness.llm import LLMError
+from revit_harness.packs import ranked_tools, tool_row
 from revit_harness.service import (
     AGENT_REVIEW_IDENTITY, CALL_GRANT_IDENTITY, GRANT_IDENTITY, Approvals, Approved, Service,
 )
@@ -47,6 +48,10 @@ INSTRUCTIONS = (
     "approves in the prompts this server opens in your client. When a card comes back and the confirmation mode is "
     "ask, call harness_confirm straight away: the client's prompt is the confirmation, so do not also ask the "
     "designer to type one. Ask in chat text only when a form comes back as a tool result. "
+    "When you already know which tool does the work, skip the planner: harness_tools lists the installed tools "
+    "with their parameters and asks no model, and harness_call runs one. harness_request asks the harness's own "
+    "planner model, which is bounded by a time budget; when it answers with planner_budget, do not send the "
+    "request again. "
     "When no installed tool fits, harness_request answers with no_tool_fits and the nearest tools: write the "
     "C# yourself and submit it with harness_code, whose description states its rules. A successful run is saved "
     "as a new tool: such a result carries new_tools. Do not stop the work for them. Once the designer has granted every change, "
@@ -61,6 +66,8 @@ MODEL_HELP = ("Set LLM_BASE_URL, LLM_MODEL and LLM_API_KEY in the environment of
               "server, or add --models with the absolute path of a models file, then restart the server. List "
               "variable names in the client's configuration, never a key value. harness_call works without a model.")
 APPROVAL_KEY = "approve"
+TOOLS_LIMIT, TOOLS_MAX = 20, 50  # harness_tools: rows by default and at most
+CALL_HELP = "harness_tools lists every installed tool with its declared parameters (pass the tool name as query)."
 NO_TOOL_HOW = (" Write the C# for this yourself and submit it with harness_code. List each tool in nearest_tools "
                "in considered as 'tool_name: reason it does not fit'.")
 
@@ -174,7 +181,12 @@ class Arguments(BaseModel):
 class Request(Arguments):
     """Send one designer message to the configured planner. Sessions live in this server process's memory.
     Attach optional raw context items (elements, image, points or text) to this turn.
-    This turn can read Revit and prepare a proposal. It returns assistant text, a card, a form or an error."""
+    This turn can read Revit and prepare a proposal. It returns assistant text, a card, a form or an error.
+    If you already know the tool, use harness_call; list tools and their parameters with harness_tools; if no
+    tool fits, write code and submit it with harness_code. harness_request asks the harness's own planner model
+    and can take up to the planner budget (60 seconds unless the owner changed it). A result with
+    planner_budget, no_tool_fits or the code planner_output_cut means the planner did not settle: do not send
+    the same request again, even with more context; use harness_call or harness_code."""
 
     message: str = Field(max_length=MAX_MESSAGE_CHARS, description="The designer's message in their own words.")
     context: RawContext = Field(default_factory=list, description="Raw items attached to this turn.")
@@ -185,7 +197,8 @@ class Request(Arguments):
 
 class Call(Arguments):
     """Call one installed pack with values the designer stated in the pack's declared units.
-    A write follows the server confirmation mode."""
+    A write follows the server confirmation mode. No model is asked. harness_tools lists each
+    pack's declared parameters."""
 
     tool: str = Field(description="Installed pack name.")
     params: dict = Field(description="Named, typed parameter values in the pack's declared units.")
@@ -219,6 +232,16 @@ class Code(Arguments):
                                    "description, default, unit}. Every parameter needs a default: the first run "
                                    "uses the defaults, so set them to this request's values.")
     session_id: str | None = Field(None, description=SESSION_ID + " Omit to use a new session.")
+
+
+class Tools(Arguments):
+    """List the installed tools with their declared parameters, to choose one for harness_call or to fill
+    considered for harness_code. No model is asked, Revit is not contacted and nothing is written."""
+
+    query: str | None = Field(None, max_length=200, description="Optional words to match against tool names and "
+                              "descriptions; the best matches come first. Omit to list tools by name.")
+    limit: int = Field(TOOLS_LIMIT, ge=1, le=TOOLS_MAX, description=f"How many tools to return, 1 to {TOOLS_MAX}. "
+                                                                    f"Default {TOOLS_LIMIT}.")
 
 
 class ReviewTools(Arguments):
@@ -262,9 +285,33 @@ class Status(Arguments):
 
 INPUTS = {"harness_call": Call, "harness_request": Request, "harness_answer": Answer, "harness_confirm": Confirm,
           "harness_decline": Decline, "harness_status": Status, "harness_code": Code,
-          "harness_review_tools": ReviewTools}
+          "harness_review_tools": ReviewTools, "harness_tools": Tools}
 TOOL_ROWS = {"type": "array", "items": {"type": "object", "required": ["name", "description"],
                                         "properties": {"name": {"type": "string"}, "description": {"type": "string"}}}}
+PARAMETER_ROWS = {"type": "array", "description": "The tool's declared parameters.", "items": {
+    "type": "object", "required": ["name", "type", "required"],
+    "properties": {"name": {"type": "string"}, "type": {"type": "string"}, "unit": {"type": "string"},
+                   "required": {"type": "boolean", "description": "False when the default is used if omitted."},
+                   "default": {}, "description": {"type": "string"}}}}
+NEAREST_ROWS = {"type": "array", "items": {"type": "object", "required": ["name", "description", "parameters"],
+                                           "properties": {"name": {"type": "string"}, "description": {"type": "string"},
+                                                          "parameters": PARAMETER_ROWS}}}
+TOOLS_RESULT = {
+    "type": "object",
+    "required": ["tools", "total", "matched", "text"],
+    "properties": {
+        "tools": {"type": "array", "items": {
+            "type": "object", "required": ["name", "description", "writes", "careful", "parameters"],
+            "properties": {"name": {"type": "string"}, "description": {"type": "string"},
+                           "writes": {"type": "boolean", "description": "False for a tool that only reads."},
+                           "careful": {"type": "boolean", "description": "A write that is hard to undo: under the "
+                                       "designer's grant for every change it needs your review."},
+                           "careful_reason": {"type": "string"}, "parameters": PARAMETER_ROWS}}},
+        "total": {"type": "integer", "description": "Installed tools."},
+        "matched": {"type": "integer", "description": "Tools that matched the query; total without a query."},
+        "text": {"type": "string"},
+    },
+}
 NAMES = {"type": "array", "items": {"type": "string"}}
 
 TURN_RESULT = {
@@ -287,8 +334,19 @@ TURN_RESULT = {
         "kept": NAMES, "discarded": NAMES, "still_pending": NAMES,
         "no_tool_fits": {"type": "boolean", "description": "No installed tool can do the request: write the code "
                                                            "and submit it with harness_code."},
-        "nearest_tools": {**TOOL_ROWS, "description": "With no_tool_fits: the closest installed tools, for considered."},
+        "nearest_tools": {**NEAREST_ROWS, "description": "When the planner did not settle (no_tool_fits, "
+                                                         "planner_budget, planner_output_cut, the model-call "
+                                                         "limit): the closest installed tools with their "
+                                                         "parameters, for harness_call or for considered."},
         "no_tool_reason": {"type": "string"},
+        "planner_budget": {"type": "boolean", "description": "The planner was stopped at its time budget. Do not "
+                                                             "send the request again: use harness_call or harness_code."},
+        "budget_s": {"type": "number", "description": "With planner_budget: the budget in seconds."},
+        "ran_tools": {"type": "array", "description": "Reads that ran in this turn before the planner was stopped, "
+                                                      "with their results as JSON text.",
+                      "items": {"type": "object", "required": ["tool", "result"],
+                                "properties": {"tool": {"type": "string"}, "result": {"type": "string"}}}},
+        "code": {"type": "string", "description": "Machine-readable reason of an error or of a stopped planner."},
         "not_deleted": {"type": "object", "description": "Discarded names whose pack was left alone, with the reason."},
         "errors": {"type": "array", "items": {"type": "object"}},
         "usage": {"type": "array", "items": {"type": "object"},
@@ -524,10 +582,10 @@ class MCPHost:
             # dropped every field outside an allOf, so their model never saw "message".
             schema = model.model_json_schema()
             description = " ".join(schema.pop("description").split()) + " " + RULE
-            output = STATUS_RESULT if model is Status else TURN_RESULT
+            output = STATUS_RESULT if model is Status else TOOLS_RESULT if model is Tools else TURN_RESULT
             tools.append(types.Tool(name=name, description=description, input_schema=schema,
                                     output_schema=output,
-                                    annotations=types.ToolAnnotations(read_only_hint=model is Status,
+                                    annotations=types.ToolAnnotations(read_only_hint=model in (Status, Tools),
                                                                       destructive_hint=model in (Confirm, Call, Code, ReviewTools))))
         return types.ListToolsResult(tools=tools)
 
@@ -590,6 +648,8 @@ class MCPHost:
                 status["model_error"] = "The planner's API key is not set in this server's environment. " + MODEL_HELP
             return status
 
+        if isinstance(args, Tools):
+            return await asyncio.to_thread(self.tools, args)
         if isinstance(args, ReviewTools):
             return await self.review_tools(ctx, args)
         sid = getattr(args, "session_id", None)
@@ -649,8 +709,27 @@ class MCPHost:
             result = error_result(sid, exc, self.output)
             if result["code"] == "excluded_tool":
                 result["confirm"] = {"allowed": False, "reason": result["code"]}
+            if isinstance(args, Call) and result["code"] in ("invalid_args", "unknown_tool", "invalid_tool_name"):
+                result["text"] += " " + CALL_HELP
         result["usage"] = self.trace.totals(sid, after_turn=before if not isinstance(args, Status) else 0) if sid else []
         return result
+
+    def tools(self, args):
+        """The installed tools as a calling agent needs them. Reads pack files only."""
+        installed = self.h.ports.revit.store.list_tools()
+        query = " ".join((args.query or "").split())
+        matched = ranked_tools(installed, query) if query else sorted(installed, key=lambda tool: tool.name)
+        rows = []
+        for tool in matched[:args.limit]:
+            why = None if tool.read_only else self.careful(None, tool.name)
+            row = {**tool_row(tool), "writes": not tool.read_only, "careful": why is not None}
+            if why:
+                row["careful_reason"] = why
+            rows.append(row)
+        shown = f"{len(rows)} of {len(matched)} matching tools" if query else f"{len(rows)} of {len(installed)} installed tools"
+        text = (f"{shown}. Call one with harness_call and its declared parameters. If none fits, write the code and "
+                "submit it with harness_code.")
+        return {"tools": rows, "total": len(installed), "matched": len(matched), "text": text}
 
     def refund(self):
         """A run reserved under a grant that was never sent to Revit does not count against it."""

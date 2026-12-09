@@ -24,6 +24,7 @@ from revit_harness.cards import (
     code_too_long, one_line,
 )
 from revit_harness.lean_spec import ToolOutcome
+from revit_harness.packs import STOP_WORDS, ranked_tools, tool_row
 from revit_harness.ports import code_checker, current, writes_code
 from revit_harness.trace import readings
 
@@ -40,8 +41,7 @@ TOOL_NAME = re.compile(r"[a-z][a-z0-9_]{2,63}")
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
 CANNOT_COMPILE = ("This Revit add-in cannot compile code without running it, so written code cannot be checked. "
                   "Nothing was proposed. Use an installed tool, or tell the designer the add-in needs an update.")
-_STOP_WORDS = frozenset("a an the of on in to with and or for by at from into between all every each one this that "
-                        "is are be it its as given new revit model element elements".split())
+_STOP_WORDS = STOP_WORDS
 
 
 def refused(code: str, message: str, **extra) -> ToolOutcome:
@@ -115,7 +115,7 @@ def arguments(args) -> dict:
 
 
 def _words(text: str) -> set[str]:
-    return set(re.findall(r"[a-z0-9]+|[㐀-鿿]", text.casefold())) - _STOP_WORDS
+    return set(re.findall(r"[a-z0-9]+|[\u3400-\u9fff]", text.casefold())) - _STOP_WORDS
 
 
 def similar_tools(store: ToolStore, tools, request: dict) -> list:
@@ -157,8 +157,9 @@ def nearest_tools(store: ToolStore, request_text: str, reason: str, named) -> li
             found.setdefault(tool.name, tool)
     for tool in similar_tools(store, tools, {"task": request_text or "", "description": reason, "name": ""}):
         found.setdefault(tool.name, tool)
-    return [{"name": tool.name, "description": one_line(tool.description, 300)}
-            for tool in list(found.values())[:MAX_CANDIDATES]]
+    for tool in ranked_tools(tools, (request_text or "") + " " + reason):  # fill up with the tools that share most words
+        found.setdefault(tool.name, tool)
+    return [tool_row(tool) for tool in list(found.values())[:MAX_CANDIDATES]]
 
 
 def same_code(code: str) -> str:

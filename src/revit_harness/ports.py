@@ -36,10 +36,15 @@ class TurnOptions:
     entry: Entry = Entry.neutral()
     unattended: bool = False
     images: bool = True
+    # Seconds all planner model calls of one turn may take together; None is no budget. Set by the
+    # owner where a calling agent waits on the turn. A client never sets it.
+    planner_budget: float | None = None
 
     def __post_init__(self):
         if self.direct_run_limit < 0:
             raise ValueError("direct_run_limit must be non-negative")
+        if self.planner_budget is not None and self.planner_budget <= 0:
+            raise ValueError("planner_budget must be positive, or None for no budget")
 
 
 def stream(target: ModelTarget, context: list[dict], *, tools: list[dict] | None,

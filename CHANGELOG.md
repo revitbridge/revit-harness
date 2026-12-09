@@ -78,6 +78,18 @@
 - A planner reply that ends at its output limit ends the turn with
   `planner_output_cut` instead of being sent back to the model as bad
   arguments and asked for again.
+- Under `mcp` and `app-server` the planner's model calls of one turn share a
+  time budget of 60 seconds (`--planner-budget SECONDS`, `0` for none). At
+  the budget the running call is cancelled and the turn returns
+  `code: planner_budget` with `planner_budget`, `budget_s`, `nearest_tools`
+  and `ran_tools`, and the advice not to send the request again.
+- New MCP tool `harness_tools`: the installed tools with their declared
+  parameters, whether each writes and whether it is careful, with an optional
+  `query` and `limit`. It asks no model and works without one.
+- `nearest_tools` rows now carry each tool's `parameters`. A cut reply and a
+  turn at the model-request limit carry `nearest_tools` where a calling
+  program waits. A refused `harness_call` names `harness_tools`, and the
+  `harness_request` description says when not to use it.
 - New tools await the designer's review. They are recorded in
   `harness/new_tools.json` under the bridge's data directory, listed by
   `harness_status` as `tools_to_review`, and kept or discarded with the new

@@ -27,6 +27,7 @@ from revit_harness.views import view_error_text
 
 
 TOOL_PREVIEW = 2000          # characters of a tool result in its closing ``tool`` event
+RAN_TOOLS = 8                # tool results reported when the planner is stopped before it answers
 TOOL_ERROR_TEXT = 500        # characters of the error text in a closing ``tool`` event
 # Arguments whose JSON text is longer than TOOL_ARGS_LIMIT go out in both tool events as
 # {"_truncated": true, "_chars": <length>, "_head": <first TOOL_ARGS_HEAD characters>}.
@@ -71,6 +72,14 @@ def parse_arguments(raw: str) -> dict | None:
     return clean_surrogates(value) if r"\u" in raw else value
 
 
+class PlannerStopped(Exception):
+    """The planner was stopped before it settled. Not a failure of the turn: what ran stays reported."""
+
+    def __init__(self, notice, data):
+        super().__init__(notice)
+        self.data = data
+
+
 class Turn:
     def __init__(self, session, profile, options, run_label):
         self.session = session
@@ -83,6 +92,8 @@ class Turn:
         self.limit = min(LEAN_MAX_CALLS, profile.budget.model_calls or LEAN_MAX_CALLS)
         self.calls_log = current().call_log
         self.image_marker_cache = {}
+        self.planner_seconds = 0.0  # time spent in this turn's planner model calls
+        self.ran = []  # tools that ran in this turn, reported if the planner is stopped before it answers
 
     def stage(self, role, model, status):
         data = {"role": role, "model": model, "status": status}
@@ -114,18 +125,33 @@ class Turn:
             notice = (f"本轮已达到预算上限（seconds = {seconds}）。本轮未生成任务卡。" if self.session.chinese else
                       f"Turn budget reached (seconds = {seconds}). No spec card was proposed in this turn.")
             raise LLMError(notice)
+        budget = self.options.planner_budget if role == PLANNER else None
+        remaining = None if budget is None else budget - self.planner_seconds
+        if remaining is not None and remaining <= 0:
+            raise await self.out_of_time(target, budget)
         self.round += 1
         this_round = self.round
+        timed_out = False
         try:
-            source = current().models.stream(target, context, tools=tools, stats=stats, memory=memory)
-            async with AsyncExitStack() as resources:
-                if close := getattr(source, "aclose", None):
-                    resources.push_async_callback(close)
-                async for item in source:
-                    if isinstance(item, str):
-                        parts.append(item)
-                    else:
-                        calls[:] = item
+            try:
+                # No yield inside: the deadline must only ever cancel the model call itself.
+                async with asyncio.timeout(remaining):
+                    source = current().models.stream(target, context, tools=tools, stats=stats, memory=memory)
+                    async with AsyncExitStack() as resources:
+                        if close := getattr(source, "aclose", None):
+                            resources.push_async_callback(close)  # closes the streamed request, also when cancelled
+                        async for item in source:
+                            if isinstance(item, str):
+                                parts.append(item)
+                            else:
+                                calls[:] = item
+            except TimeoutError:
+                if remaining is None:
+                    raise
+                timed_out = True
+            finally:
+                if role == PLANNER:
+                    self.planner_seconds += current().clock.monotonic() - started
         except LLMError as exc:
             if stats.accepted:          # the endpoint took the call: it may have cost tokens
                 yield await self.usage(role, target.llm.model, this_round, stats, started, failed=True)
@@ -141,13 +167,18 @@ class Turn:
                 advice = current().limit_advice(target)
                 if role == PLANNER:
                     raise ApiError(exc.status or 502, "planner_output_cut",
-                                   f"{notice}{self.cut_advice()} {advice}") from None
+                                   f"{notice}{self.cut_advice()} {advice}", **await self.nearest()) from None
                 raise LLMError(f"{notice} {advice}", status=exc.status) from None
             raise
         except BaseException:
             if getattr(self.calls_log, "include_failed", False):
                 await self.usage(role, target.llm.model, this_round, stats, started, failed=True)
             raise
+        if timed_out:
+            parts.clear()
+            calls.clear()
+            yield await self.usage(role, target.llm.model, this_round, stats, started, failed=True)
+            raise await self.out_of_time(target, budget)
         yield await self.usage(role, target.llm.model, this_round, stats, started)
         if stats.cut and role == PLANNER:
             # A reply cut at the output limit holds half a sentence or half a tool call. Asking again
@@ -160,16 +191,58 @@ class Turn:
                 notice = (f"The planner ({target.model}) was cut at its output limit ({target.max_tokens} tokens) "
                           f"after {seconds} s. The cut reply was not used and the request was not sent again. "
                           "No spec card was proposed in this turn.")
-            raise ApiError(502, "planner_output_cut", notice + self.cut_advice())
+            raise ApiError(502, "planner_output_cut", notice + self.cut_advice(), **await self.nearest())
+
+    @property
+    def agent(self):
+        """Whether a calling program waits on this turn and can act itself."""
+        return self.session.entry.name == "mcp" or not self.session.entry.planner_code
+
+    async def nearest(self):
+        """For a calling program: the installed tools closest to the request, with their parameters."""
+        if not self.agent:
+            return {}
+        try:
+            rows = await asyncio.to_thread(written_code.nearest_tools, current().revit.store,
+                                           self.session.request_text, "", [])
+        except Exception:
+            rows = []
+        return {"nearest_tools": rows}
+
+    def no_repeat(self):
+        """What a calling program does instead of asking the planner again."""
+        if not self.agent:
+            return ""
+        mcp = self.session.entry.name == "mcp"
+        if self.session.chinese:
+            return (" 不要再次发送此请求。" + ("请用 harness_call 调用列出的工具，或自行编写代码并通过 harness_code 提交。" if mcp
+                                        else "请直接调用列出的工具，或自行编写代码并提交。"))
+        return (" Do not send this request again. " +
+                ("Call a listed tool with harness_call (harness_tools lists every tool and its parameters), "
+                 "or write the code and submit it with harness_code." if mcp else
+                 "Call a listed tool directly, or write the code and submit it."))
+
+    async def out_of_time(self, target, budget):
+        found = await self.nearest()
+        names = ", ".join(tool["name"] for tool in found.get("nearest_tools", ()))
+        if self.session.chinese:
+            notice = (f"规划员（{target.model}）在 {budget:g} 秒内没有得出结果，已被停止。" + self.no_repeat()
+                      + (f" 最接近的工具：{names}。" if names else ""))
+        else:
+            notice = (f"The planner ({target.model}) did not settle in {budget:g} s and was stopped."
+                      + (self.no_repeat() or " Narrow the request to one step.")
+                      + (f" Closest tools: {names}." if names else ""))
+        return PlannerStopped(notice, {"reason": "planner_budget", "budget_s": budget, "ran_tools": self.ran[-RAN_TOOLS:],
+                                       "nearest_tools": found.get("nearest_tools", [])})
 
     def cut_advice(self):
         """What to do after a planner reply was cut: a smaller request or, where a calling agent
         is present, code it writes itself."""
         agent = self.session.entry.name == "mcp"
         if self.session.chinese:
-            return " 请把请求缩小为一个步骤。" + ("或者自行编写代码，并通过 harness_code 提交。" if agent else "")
+            return " 请把请求缩小为一个步骤。" + ("或者自行编写代码，并通过 harness_code 提交。" if agent else "") + self.no_repeat()
         return (" Narrow the request to one step." +
-                (" Or write the code yourself and submit it with harness_code." if agent else ""))
+                (" Or write the code yourself and submit it with harness_code." if agent else "")) + self.no_repeat()
 
 
 def feature_error(feature):
@@ -572,6 +645,8 @@ async def planner(run, target, text, attachments):
             details = {"error": last_tool_error} if last_tool_error else {}
             if outcome.read_tool:
                 details["read"] = {"name": outcome.read_tool, "result": outcome.result}
+            if not last_tool_error and (outcome.read_tool or call.name == "query"):
+                run.ran.append({"tool": outcome.read_tool or call.name, "result": result["content"][:READ_CHARS]})
             yield run.tool_event(PLANNER, ident, call.name, shown, "error" if last_tool_error else "ok",
                                  ms=int((current().clock.monotonic() - start) * 1000), size=len(result["content"]),
                                  preview=result["content"][:TOOL_PREVIEW], **details)
@@ -616,7 +691,9 @@ async def planner(run, target, text, attachments):
     notice = (f"已达到本轮 {limit} 次模型调用上限。最近的工具结果" if session.chinese else
               f"Turn ended at the limit of {limit} model requests. Latest tool result")
     latest = one_line(last_tool_error, TOOL_ERROR_TEXT) if last_tool_error else messages[-1]["content"][:READ_CHARS]
-    yield Event("token", notice + ": " + latest)
+    if run.agent:
+        yield Event("planner_stopped", {"reason": "model_calls", "ran_tools": run.ran[-RAN_TOOLS:], **await run.nearest()})
+    yield Event("token", notice + ": " + latest + run.no_repeat())
 
 
 async def frames(run, target, text, attachments):
@@ -625,6 +702,10 @@ async def frames(run, target, text, attachments):
         async with aclosing(planner(run, target, text, attachments)) as stream:
             async for event in stream:
                 yield event
+    except PlannerStopped as exc:
+        run.session.add_message("assistant", str(exc))
+        yield Event("planner_stopped", exc.data)
+        yield Event("token", str(exc))
     except (LLMError, ApiError) as exc:
         yield run.stage(PLANNER, target.model, "end")
         yield Event("error", {"detail": str(exc), **(exc.payload if isinstance(exc, ApiError) else {})})

@@ -87,7 +87,7 @@ async def test_exact_tool_names(server):
     async with connect(server()) as client:
         assert {tool.name for tool in (await client.list_tools()).tools} == {
             "harness_call", "harness_request", "harness_answer", "harness_confirm", "harness_decline", "harness_status",
-            "harness_code", "harness_review_tools",
+            "harness_code", "harness_review_tools", "harness_tools",
         }
 
 
@@ -472,7 +472,7 @@ async def test_the_server_starts_without_a_model_and_says_what_is_missing(server
     host = server()
     assert "harness_status" in host.server.instructions and "Do not read the package's source" in host.server.instructions
     async with connect(host) as client:
-        assert len((await client.list_tools()).tools) == 8
+        assert len((await client.list_tools()).tools) == 9
         status = await call(client, "status")
         assert status["revit_reachable"] is True and status["roles"] == {} and status["version"]
         assert "LLM_BASE_URL" in status["model_error"] and "never a key value" in status["model_error"]

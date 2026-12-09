@@ -78,7 +78,11 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   no declared parameter are the author's C#: never refuse them, and render the first run from
   the code as submitted (`written_code.shielded` respells them only in the saved template).
   A planner reply cut at its output limit ends the turn as `planner_output_cut`; never run or
-  resend it. Discard deletes a pack only while it
+  resend it. `TurnOptions.planner_budget` bounds the planner's model calls of one turn (60 s under
+  `mcp` and `app-server`, owner flag `--planner-budget`, never a client argument): at the budget
+  the call is cancelled, its stream closed, and the turn ends as a `planner_stopped` event, not an
+  error. Never put a `yield` inside the deadline in `Turn.completion`. `harness_tools` reads pack
+  files only: no model, no Revit, no session, no ledger. Discard deletes a pack only while it
   is still the user tool that was saved, and never hides a built-in. On a client that shows
   forms, only the designer's own form answer discards a tool.
 - Ask for approval in the MCP client: a request during the call for clients before

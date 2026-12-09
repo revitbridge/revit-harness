@@ -506,6 +506,32 @@ those tools in `considered`. `harness_code` is accepted either way. To let the
 planner write code there as well, the owner starts the server with
 `revit-harness mcp --planner-code` or `revit-harness app-server --planner-code`.
 
+Under `mcp` and `app-server` the planner also has a time budget: all planner
+model calls of one turn may take 60 seconds together. When the budget runs
+out, the running model call is cancelled and its request closed, and the turn
+ends as an ordinary result, not an error: `code: planner_budget`,
+`planner_budget: true`, `budget_s`, `nearest_tools` (name, description and
+declared parameters of the closest installed tools) and, when reads already
+ran in the turn, `ran_tools` with their results. The text says that the
+planner did not settle, that the request must not be sent again, and to call a
+listed tool or submit code instead. Nothing is rolled back and no card is left
+pending. The owner sets the budget with `--planner-budget SECONDS` on either
+command; `0` means no budget. A client cannot change it. `run`, `chat` and
+`bench` have no budget. With `--trace`, the cancelled call is a row with
+`failed: true` and its milliseconds. A reply cut at the output limit and a
+turn that reaches the limit of model requests carry `nearest_tools` and the
+same advice there.
+
+The MCP tool `harness_tools` lists the installed tools without asking a model
+or contacting Revit: `query` (optional words matched against names and
+descriptions, best match first) and `limit` (default 20, at most 50). Each row
+has `name`, `description`, `writes`, `careful` (with `careful_reason`) and
+`parameters`, each with `name`, `type`, `required`, and `unit`, `default` and
+`description` where declared. The result also carries `total`, `matched` and
+`text`. It works when the server started without a model. A calling agent that
+knows the tool uses `harness_tools` and `harness_call` and never waits on the
+planner.
+
 The code is a C# method body, already inside a transaction, with only
 `document` and `parameters` in scope, ending with `return <object>;`.
 `{name}` is a placeholder only when `name` is a declared parameter: inside an

@@ -69,8 +69,17 @@ def outcome(harness, session, turn_events, *, redactor) -> dict:
         elif event.name == "no_tool_fits":
             result.update(no_tool_fits=True, nearest_tools=event.data["nearest_tools"],
                           no_tool_reason=event.data["reason"])
+        elif event.name == "planner_stopped":
+            # The planner was stopped; whatever ran before stays in the result.
+            result["nearest_tools"] = event.data.get("nearest_tools", [])
+            if event.data.get("ran_tools"):
+                result["ran_tools"] = event.data["ran_tools"]
+            if event.data["reason"] == "planner_budget":
+                result.update(code="planner_budget", planner_budget=True, budget_s=event.data["budget_s"])
         elif event.name == "error":
             errors.append(event.data)
+            if "nearest_tools" in event.data:
+                result["nearest_tools"] = event.data["nearest_tools"]
     if form := harness.pending_form(session):
         result.update(form=form, state="form")
     result["text"] = "".join(tokens)

@@ -110,6 +110,60 @@ def tool_listing(tool, store: ToolStore, *, catalog: bool = False) -> dict:
     return item
 
 
+DESCRIPTION_CHARS = 300
+_WORD = re.compile(r"[a-z0-9]+|[\u3400-\u9fff]")
+
+
+def _trimmed(text: object, limit: int) -> str:
+    return " ".join(str(text or "").split())[:limit]
+
+
+def declared_parameters(tool) -> list[dict]:
+    """What a caller must know to fill a tool's parameters: name, type, unit, whether a value is
+    required, the default and the description."""
+    rows = []
+    for p in tool.parameters:
+        row = {"name": p.get("name"), "type": str(p.get("type", "string")),
+               "required": bool(p["required"]) if "required" in p else "default" not in p}
+        if p.get("unit"):
+            row["unit"] = p["unit"]
+        if "default" in p:
+            row["default"] = p["default"]
+        if p.get("description"):
+            row["description"] = _trimmed(p["description"], 200)
+        rows.append(row)
+    return rows
+
+
+def tool_row(tool) -> dict:
+    """A tool as a calling program is shown it."""
+    return {"name": tool.name, "description": _trimmed(tool.description, DESCRIPTION_CHARS),
+            "parameters": declared_parameters(tool)}
+
+
+STOP_WORDS = frozenset("a an the of on in to with and or for by at from into between all every each one this that "
+                       "is are be it its as given new revit model element elements".split())
+
+
+def tool_words(text: str) -> set[str]:
+    return set(_WORD.findall(str(text).casefold())) - STOP_WORDS
+
+
+def ranked_tools(tools, query: str) -> list:
+    """The tools that share a word with ``query``, most shared words first, then by name. A tool
+    whose name contains the whole query comes before the rest."""
+    wanted = tool_words(query)
+    whole = "_".join(str(query).casefold().split())
+    scored = []
+    for tool in tools:
+        hits = len(wanted & tool_words(" ".join([tool.name, tool.display_name or "", tool.description or "",
+                                                 *(tool.applies_when or ())])))
+        named = bool(whole) and whole in tool.name.casefold()
+        if hits or named:
+            scored.append((not named, -hits, tool.name, tool))
+    return [row[-1] for row in sorted(scored, key=lambda row: row[:3])]
+
+
 def list_packs(store: ToolStore, *, catalog: bool = False) -> list[dict]:
     """Every pack, read from disk now (no cache: a pack another process just wrote is in it)."""
     return [tool_listing(t, store, catalog=catalog) for t in store.list_tools()]
