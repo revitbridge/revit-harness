@@ -689,7 +689,10 @@ def _form_then_card(model, ask=LEVEL_FORM):
 
 
 @pytest.mark.parametrize("reply, state", [(("accept", {"level_name": "2. L2"}), "card"), (("decline", None), "form"),
-                                          (("accept", {"level_name": "L2"}), "form"), (("accept", {}), "form")])
+                                          (("accept", {"level_name": "L2"}), "form"), (("accept", {}), "form"),
+                                          (("accept", {"level_name": "7. nope"}), "form"),
+                                          (("accept", {"level_name": "1.5. L1"}), "form"),
+                                          (("decline", {"level_name": "2. L2"}), "form")])
 async def test_a_choice_form_is_shown_in_the_client(server, model, revit, reply, state):
     """The designer picks in the client's own form. Mutations: leave the form as chat text for a
     client that can ask, treat a declined or malformed pick as a choice, or approve on the way."""
@@ -754,3 +757,52 @@ async def test_a_form_the_client_cannot_show_stays_a_tool_result(server, model):
     model.script("planner", tool_turn(LEVEL_FORM))
     async with connect(server("ask")) as client:
         assert (await call(client, "request", message="Build one wall."))["state"] == "form"
+
+
+TOP_FORM = ("ask", {"questions": [{"id": "level_name", "text": "Which TOP level?",
+                                   "options": [{"value": name} for name in ("L1", "L2")]}]})
+
+
+async def test_a_pick_answers_only_the_form_that_was_shown(server, model, revit):
+    """Mutation: let a ticket for one form answer the session's next form (the planner then gets
+    a choice the designer made for a different question)."""
+    from mcp.client import Client
+
+    async def never(ctx, params):
+        raise AssertionError("driven by hand")
+
+    model.script("planner", {"content": "Hello."}, tool_turn(LEVEL_FORM), tool_turn(TOP_FORM))
+    async with Client(server("ask").server, mode="2026-07-28", elicitation_callback=never) as client:
+        opened = await client.session.call_tool("harness_request", {"message": "Hi"}, allow_input_required=True)
+        sid = opened.structured_content["session_id"]
+        arguments = {"message": "Build one wall.", "session_id": sid}
+        first = await client.session.call_tool("harness_request", arguments, allow_input_required=True)
+        assert first.input_requests[mcp_server.FORM_KEY].params.requested_schema["properties"]["level_name"]["title"] == "Which level?"
+        # The session moves on to another form before the first pick arrives.
+        moved = await client.session.call_tool("harness_answer", {"session_id": sid, "answers": ["1"]},
+                                               allow_input_required=True)
+        assert isinstance(moved, types.InputRequiredResult)
+        pick = {mcp_server.FORM_KEY: types.ElicitResult(action="accept", content={"level_name": "2. L2"})}
+        late = await client.session.call_tool("harness_request", arguments, allow_input_required=True,
+                                              request_state=first.request_state, input_responses=pick)
+        # The late pick is dropped and the current form is asked; the planner is not called again
+        # (its script is used up, so a call would fail the turn).
+        assert isinstance(late, types.InputRequiredResult)
+        assert late.input_requests[mcp_server.FORM_KEY].params.requested_schema["properties"]["level_name"]["title"] == "Which TOP level?"
+        status = await client.session.call_tool("harness_status", {"session_id": sid})
+        assert status.structured_content["state"] == "form"
+    assert not writes(revit)
+
+
+def test_form_labels_are_cleaned_like_other_client_text():
+    """Mutation: send a Revit name to the client's form as it is (a key or a terminal escape in it)."""
+    redactor = Redactor()
+    redactor.add(FAKE_KEY)
+    form = {"ask_id": "a", "questions": [{"id": "view_id", "text": "Which " + FAKE_KEY + "?", "options": [
+        {"value": 1, "label": "V" + FAKE_KEY + "x"}, {"value": 2, "label": "V[2J‮x"}]}]}
+    field = mcp_server.form_schema(form, redactor)["properties"]["view_id"]
+    text = json.dumps(field, ensure_ascii=False)
+    assert FAKE_KEY not in text and "" not in text and "‮" not in text
+    assert field["enum"][0] == "1. V[redacted]x" and field["title"] == "Which [redacted]?"
+    for kind in ("multiple", "allow_other"):
+        assert mcp_server.form_schema({"questions": [{**form["questions"][0], kind: True}]}, redactor) is None

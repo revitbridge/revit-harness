@@ -447,7 +447,9 @@ async def test_mcp_existing_confirmation_prompts_for_the_view(by_id, server, mod
         assert not activations(revit)
         done = await call(client, "confirm", session_id=pending["session_id"])
         title = "Activate view: " + ("id 2, FloorPlan - " if by_id else "") + ODD_SHOWN
-        assert prompts == [pending["card"]["card"]] and prompts[0].splitlines()[0] == title
+        # The designer's prompt is the card without the line that tells the agent which tool to call.
+        shown = pending["card"]["card"].splitlines()
+        assert "harness_confirm" in shown[-1] and prompts == [chr(10).join(shown[:-1])] and shown[0] == title
         assert done["execution"]["success"] and activations(revit) == [args]
 
 

@@ -56,7 +56,7 @@ MAX_OPEN_PROMPTS = 64
 MAX_PROMPTS_PER_CALL = 4
 
 
-def form_schema(form):
+def form_schema(form, redactor):
     """A flat schema the client can show as a form: one single choice per question.
     None when a question takes several choices or free text; that form stays a tool result."""
     questions = (form or {}).get("questions") or []
@@ -64,23 +64,26 @@ def form_schema(form):
         return None
     properties = {}
     for question in questions:
-        choices = [f"{number}. {option['label']}" for number, option in enumerate(question["options"], 1)]
-        properties[question["id"]] = {"type": "string", "title": question["text"], "enum": choices}
+        # Labels come from Revit reads: clean them like every other text sent to the client.
+        shown = [escape_controls(_prompt_redact(str(text), redactor))
+                 for text in (question["text"], *(option["label"] for option in question["options"]))]
+        choices = [f"{number}. {label}" for number, label in enumerate(shown[1:], 1)]
+        properties[question["id"]] = {"type": "string", "title": shown[0], "enum": choices}
     return {"type": "object", "properties": properties, "required": list(properties)}
 
 
-def form_replies(reply, question_ids):
-    """Option numbers from the client's answer, in question order; None unless every question is answered."""
+def form_replies(reply, choices):
+    """Option numbers from the client's answer, in question order. ``choices`` maps each question
+    to the exact strings offered; None unless every question got one of them."""
     content = getattr(reply, "content", None) or {}
-    if getattr(reply, "action", None) != "accept":
+    if getattr(reply, "action", None) != "accept" or not isinstance(content, dict):
         return None
     replies = []
-    for name in question_ids:
+    for name, offered in choices.items():
         chosen = content.get(name)
-        number = chosen.split(".", 1)[0] if isinstance(chosen, str) else ""
-        if not number.isdigit():
+        if not isinstance(chosen, str) or chosen not in offered:
             return None
-        replies.append(number)
+        replies.append(str(offered.index(chosen) + 1))
     return replies
 
 
@@ -290,7 +293,9 @@ def _prompt_field(value, redactor, *, label=False):
 
 def approval_prompt(spec, pack, redactor, *, structured=False):
     if isinstance(spec, OpenViewSpec):
-        return checked_lines([_prompt_redact(line, redactor) for line in spec.card_fields()])
+        # The hint is for the calling agent, not for the designer reading the prompt.
+        hint = escape_controls(spec.card_hint) if spec.card_hint else None
+        return checked_lines([_prompt_redact(line, redactor) for line in spec.card_fields() if line != hint])
     if pack is None:
         return None
     projection = spec.execution_projection()
@@ -458,7 +463,7 @@ class MCPHost:
                 # this server issued during it: go on from there, do not start the turn again.
                 sid = ticket["sid"]
                 answers = self.form_answers(ticket)
-                result = (await self.consume(ctx, self.service.turn_answer(sid, answers)) if answers
+                result = (await self.answer_form(ctx, sid, answers, ticket["ask_id"]) if answers
                           else await self.service.thread_status(sid))
                 result = await self.follow(ctx, result, left_open=not answers)
             else:
@@ -562,8 +567,17 @@ class MCPHost:
             answers = await self.ask_form(ctx, result["session_id"], result.get("form"))
             if not answers:
                 break
-            result = await self.consume(ctx, self.service.turn_answer(result["session_id"], answers))
+            result = await self.answer_form(ctx, result["session_id"], answers, result["form"]["ask_id"])
         return result
+
+    async def answer_form(self, ctx, sid, answers, ask_id):
+        """Answer exactly the form the designer was shown; a form that changed meanwhile stays open."""
+        try:
+            return await self.consume(ctx, self.service.turn_answer(sid, answers, ask_id))
+        except ApiError as exc:
+            if exc.payload.get("error") != "form_changed":
+                raise
+            return await self.service.thread_status(sid)
 
     def issue(self, entry, request, key):
         """Hand the client a prompt with a one-time ticket; the call returns input_required."""
@@ -585,24 +599,27 @@ class MCPHost:
 
     async def ask_form(self, ctx, sid, form):
         """Show a single-choice form in the client. Returns the replies, or None when it stays open."""
-        schema = form_schema(form)
+        schema = form_schema(form, self.redactor)
         if schema is None:
             return None
+        choices = {name: field["enum"] for name, field in schema["properties"].items()}
         message = self.redactor.clean(FORM_MESSAGE)
         try:
             reply = await ctx.session.elicit_form(message, schema, related_request_id=ctx.request_id)
         except NoBackChannelError:
             request = types.ElicitRequest(params=types.ElicitRequestFormParams(message=message, requested_schema=schema))
             self.issue({"kind": "form", "sid": sid, "ask_id": form["ask_id"], "origin": type(self.origin.get()).__name__,
-                        "questions": [q["id"] for q in form["questions"]]}, request, FORM_KEY)
+                        "choices": choices}, request, FORM_KEY)
             return None
-        except Exception:
+        except Exception as exc:
+            self.output.diagnostic("The client refused the choice form: "
+                                   + self.redactor.clean(f"{type(exc).__name__}: {exc}")[:300])
             return None
-        return form_replies(reply, [q["id"] for q in form["questions"]])
+        return form_replies(reply, choices)
 
     def form_answers(self, ticket):
         responses = getattr(self.retry.get(), "input_responses", None) or {}
-        return form_replies(responses.get(FORM_KEY), ticket["questions"])
+        return form_replies(responses.get(FORM_KEY), ticket["choices"])
 
     def session_argument(self):
         return self.confirming.get()

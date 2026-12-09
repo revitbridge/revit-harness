@@ -34,5 +34,5 @@ class Entry:
     def pending_hint_for(self, chinese):
         if chinese:
             return {"terminal": "输入 /yes 执行，或输入 /no 拒绝。",
-                    "mcp": "请在客户端提示时批准执行。"}.get(self.name, "请在宿主应用中确认待执行的任务卡。")
+                    "mcp": "请立即调用 harness_confirm；设计者在客户端随后弹出的提示中批准。"}.get(self.name, "请在宿主应用中确认待执行的任务卡。")
         return escape_controls(self.card_hint) or "Confirm the pending card in the host application."

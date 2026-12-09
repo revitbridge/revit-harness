@@ -24,12 +24,6 @@
   text, or a client without prompts, gets the form as a tool result as before.
   The server instructions tell the agent to call `harness_confirm` as soon as
   a card comes back in ask mode, so the designer is not asked twice.
-- A single-choice form is shown in the MCP client's own form when the client
-  can ask: `harness_request` and `harness_answer` prompt for the choice and
-  go on to the card in the same call. A form with several choices or free
-  text, or a client without prompts, gets the form as a tool result as before.
-  The server instructions tell the agent to call `harness_confirm` as soon as
-  a card comes back in ask mode, so the designer is not asked twice.
 - Approval works with MCP clients on protocol 2026-07-28. That version has no
   server request in the middle of a call, so `harness_confirm` returns
   `input_required` with the approval prompt and the client calls again with

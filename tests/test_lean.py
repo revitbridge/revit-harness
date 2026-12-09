@@ -525,7 +525,7 @@ def test_card_hint_and_chat_affirmation(entry, hint, harness, runner, model):
 
 
 @pytest.mark.parametrize("entry,hint", [(Entry.terminal(), "输入 /yes 执行，或输入 /no 拒绝。"),
-                                        (Entry.mcp(), "请在客户端提示时批准执行。"),
+                                        (Entry.mcp(), "请立即调用 harness_confirm；设计者在客户端随后弹出的提示中批准。"),
                                         (Entry.neutral(), "请在宿主应用中确认待执行的任务卡。")])
 def test_pending_hint_uses_card_language(entry, hint, harness, runner, model):
     h = harness("lean", options=TurnOptions(entry=entry))

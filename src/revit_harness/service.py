@@ -383,15 +383,18 @@ class Service:
             async for frame in frames:
                 yield frame
 
-    async def turn_answer(self, thread_id, replies):
-        async with aclosing(self._stream(thread_id, self._answer, replies)) as frames:
+    async def turn_answer(self, thread_id, replies, ask_id=None):
+        async with aclosing(self._stream(thread_id, self._answer, replies, ask_id)) as frames:
             async for frame in frames:
                 yield frame
 
-    async def _answer(self, thread, session, emit, replies):
+    async def _answer(self, thread, session, emit, replies, ask_id=None):
         form = thread.harness.pending_form(session)
         if not form:
             raise ApiError(422, "no_open_form", "There is no open question form in this session.")
+        if ask_id is not None and form["ask_id"] != ask_id:
+            # The reply was given to an earlier form; it must not answer this one.
+            raise ApiError(409, "form_changed", "The open question form has changed. Answer the current form.")
         text, answers = form_reply(form, replies, session.language)
         return await self._message(thread, session, emit, text, answers)
 
