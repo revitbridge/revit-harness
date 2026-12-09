@@ -37,7 +37,7 @@ revit-harness doctor          # add --json for one JSON document
 ```
 
 ```text
-revit-harness 0.2.0  (C:	oolsenv\Scriptsevit-harness)
+revit-harness 0.2.0  (C:\tools\venv\Scripts\revit-harness)
 MCP server: available
 Model planner: env / my-model, key set
 Revit: connected at 127.0.0.1:18080, add-in 0.7.0, open view by id: yes
