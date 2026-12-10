@@ -17,6 +17,7 @@ from revit_harness.cards import CODE_LIMITS, VALUE_LIMITS, compact
 from revit_harness.errors import ApiError
 from tests.fake_model import FAKE_KEY, text_turn, tool_turn
 from tests.fake_revit import COMPILE_ERROR, model_handler, with_check_code
+from tests.test_grants_and_review import accepting
 from tests.test_mcp_route import READ, READ_MARKER, large_view_list
 from tests.test_mcp_server import LEVEL_FORM, anyio_backend, connect, server
 from tests.test_planner_budget import stall
@@ -200,7 +201,7 @@ async def test_coder_retries_end_at_shared_model_call_limit(server, models_file,
     """Mutation: give coder repairs a fresh call allowance or return a rejected proposal on exhaustion."""
     bad = tool_turn(("write_code", {**ARGS, "code": "x" * 401}))
     model.turns.extend([handoff(), bad, bad, bad])
-    async with connect(server(models=models_file(), route="delegate")) as client:
+    async with connect(server(models=models_file(), route="delegate"), accepting([])) as client:
         result = await call(client, "request", message=ARGS["task"])
     assert "limit of 4 model requests" in result["text"] and "card" not in result and "ran_tools" not in result
     assert result["code"] == result["stop_code"] == "model_calls" and result["next"] == mcp_server.NEXT_NO_PLANNER
@@ -340,7 +341,7 @@ async def test_fourth_call_handoff_preserves_reason_without_sending_reads(server
     reason = "Missing join.\n  No installed tool " + "matches " * 60
     model.turns.extend([READ] * 3 + [tool_turn(("no_tool_fits", {"reason": reason, "considered": [],
                                                                 "facts": ["1.3.1"]}))])
-    async with connect(server(models=models_file(), route="delegate")) as client:
+    async with connect(server(models=models_file(), route="delegate"), accepting([])) as client:
         result = await call(client, "request", message=ARGS["task"])
     assert result["no_tool_reason"] == lean.one_line(reason, 300) and result["no_tool_reason"] in result["text"]
     assert result["no_tool_fits"] and result["code"] == result["stop_code"] == "no_tool_fits"
@@ -350,9 +351,10 @@ async def test_fourth_call_handoff_preserves_reason_without_sending_reads(server
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("stop", mcp_server.DELEGATE_STOPS)
+@pytest.mark.parametrize("prompts", [True, False], ids=["can-ask", "cannot-ask"])
 async def test_each_delegate_stop_hands_control_to_caller(server, models_file, model, compiling, stop, tmp_path,
-                                                         monkeypatch, revit):
-    """Mutation: leave any planning exit unnamed or without actionable fallback, or return to planner code."""
+                                                         monkeypatch, revit, prompts):
+    """Mutation: lose a planning exit or offer a write handoff without any way to approve it."""
     options = {"route": "delegate", "models": models_file(key=stop != "coder_not_configured")}
     request = {"message": ARGS["task"]}
     scripts = {
@@ -383,11 +385,15 @@ async def test_each_delegate_stop_hands_control_to_caller(server, models_file, m
         host.h.ports = replace(host.h.ports, clock=clock)
         host.h.profile = replace(host.h.profile, budget=replace(host.h.profile.budget, seconds=10))
     model.turns.extend(scripts[stop])
-    async with connect(host) as client:
+    async with connect(host, accepting([]) if prompts else None) as client:
         instructions = (await client.initialize()).instructions
         result = await call(client, "request", **request)
-    assert result["stop_code"] == stop and stop in instructions
-    assert result["next"] == mcp_server.NEXT_NO_PLANNER and result["wrote"] is False
+    if prompts:
+        assert result["stop_code"] == stop and result["next"] == mcp_server.NEXT_NO_PLANNER
+    else:
+        assert result["stop_code"] == "needs_person" and "this client cannot show an approval form" in result["next"]
+        assert "do not call harness_call for this change" in result["next"] and "read-only tool" in result["next"]
+    assert stop in instructions and result["wrote"] is False
     assert result["code"] == ("revit_unreachable" if stop == "request_failed" else stop)
     assert not {"form", "card", "execution"}.intersection(result) and not checked(revit) and not ran(revit)
     assert all("write_code" not in tool_names(r) for r in model.requests if r["model"] == "dispatch-model")
@@ -410,7 +416,7 @@ async def test_looker_requires_room_for_planner_and_reports_model_calls(server, 
     """Mutation: use the direct looker budget code on delegate, or spend the planner's final call on the looker."""
     profile = tmp_path / "harness.yml"
     profile.write_text("profiles: {lean: {base: lean, budget: {model_calls: 1}}}", encoding="ascii")
-    async with connect(server(models=settings(tmp_path, "looker"), harness=profile, route="delegate")) as client:
+    async with connect(server(models=settings(tmp_path, "looker"), harness=profile, route="delegate"), accepting([])) as client:
         result = await call(client, "request", message="Inspect", context=[IMAGE])
     assert result["code"] == result["stop_code"] == "model_calls" and not model.requests
     assert result["next"] == mcp_server.NEXT_NO_PLANNER

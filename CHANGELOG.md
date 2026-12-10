@@ -33,9 +33,16 @@
   report `wrote: false` and include the error when the last tool failed.
   Delegate checks the live card's confirmation reason. A blocked card directs
   the caller to decline it. Auto and never return a terminal stop on both a
-  model proposal and its dismissal. A planning handoff identifies any open
+  model proposal and its dismissal. Client mode returns `client_approves`
+  for a model proposal so the client can prompt for the agent's replacement
+  structured call. Ask mode without an approval UI ends writes with a report
+  to the designer. Pending cards retain standing prompt and validation
+  refusals. Transient confirmation failures name the retry condition.
+  Session status accepts the agent review history in its output schema.
+  A planning handoff identifies any open
   form and lists up to five other sessions' cards in `pending_cards`, with
-  a count of the rest. The caller declines a form or card its own call
+  a count of the rest. Only delegate decline can close a form.
+  The caller declines a form or card its own call
   replaces. Profile switches take effect once the new turn starts. Caller
   errors give retry instructions. A delegate
   handoff on the final model call keeps its reason and nearby tools. Code cards

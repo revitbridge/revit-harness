@@ -1061,7 +1061,15 @@ the approval problem. For `needs_person`, `approvals_off` or `auto_budget`,
 decline the card if directed, report the reason to the designer and end the
 request. Do not resend it or run the same change through a structured call.
 In auto and never modes a declined model proposal carries the same terminal
-stop as its card. Caller errors give
+stop as its card. In client mode, `client_approves` directs the caller to
+decline the model card and make the same eligible structured change with
+its own `harness_call`. The client asks the designer for permission.
+In ask mode, if neither the client nor the harness window can ask, report
+the approval problem for a write. Direct built-in reads remain available.
+A card whose fields cannot be displayed safely or whose prompt exceeds the
+window limit keeps its refusal on subsequent status, request and confirm
+calls. A transient refusal describes what must change before retrying.
+Caller errors give
 retry instructions and a busy session asks the caller to wait.
 
 A planning stop with an open question hands the request back. The form stays
@@ -1191,8 +1199,8 @@ An example exchange with a model containing levels L1 and L2:
 the displayed ID refuses a stale card with `card_changed` before the prompt.
 
 Reuse the returned session ID for each follow-up. Sessions live in the
-server's memory. `harness_decline` dismisses a card or closes an open question
-form when the session has no card. `harness_status` takes
+server's memory. `harness_decline` dismisses a card. Only the delegate route
+also closes an open question form when the session has no card. `harness_status` takes
 an ID for the pending work and session usage totals, or no arguments for
 model routing, key availability, Revit reachability and the confirmation
 mode. A busy session returns status 409 and code `turn_in_progress`.

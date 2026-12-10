@@ -1,10 +1,12 @@
 """The owner chooses who drives an MCP turn. Both routes use the same approval gate."""
 import argparse
 import ast
+import asyncio
 import json
 from pathlib import Path
 
 import pytest
+from mcp import types
 
 from revit_harness import cli, mcp_server
 from revit_harness.cards import CodeSpec
@@ -12,11 +14,12 @@ from revit_harness.errors import ApiError, TURN_ERROR_CODES
 from tests.fake_model import text_turn, tool_turn
 from tests.fake_revit import WALL, model_handler, with_check_code
 from tests.test_command_line import writes
-from tests.test_grants_and_review import GRID, accepting, grid_card, identities
+from tests.test_grants_and_review import GRID, REASON, accepting, grid_card, identities
 from tests.test_mcp_server import LEVEL_FORM, anyio_backend, call, connect, server
 from tests.test_planner_budget import stall
+from tests.test_project_grants import designer as designer_client
 from tests.test_session_results import declared_reader, run_turn
-from tests.test_write_code import ARGS, checked, compiling, ran, tool_names
+from tests.test_write_code import ARGS, MARK, call as call_code, checked, compiling, ran, tool_names
 
 
 DIRECT = Path(__file__).with_name("mcp_direct_protocol.json")
@@ -67,7 +70,7 @@ async def test_delegate_protocol_routes_first_and_preserves_schemas_and_rule(ser
             base = expected["output_schema"]
         if "stop_code" in base["properties"]:
             stop = output["properties"]["stop_code"]
-            assert stop["enum"] == [*base["properties"]["stop_code"]["enum"], *mcp_server.DELEGATE_END]
+            assert stop["enum"] == [*base["properties"]["stop_code"]["enum"], *mcp_server.DELEGATE_END, "client_approves"]
             base["properties"]["stop_code"] = stop
         if name in ("harness_request", "harness_answer"):
             wrote = tool.output_schema["properties"]["wrote"]
@@ -225,7 +228,7 @@ async def test_pending_form_survives_model_stop_and_busy_turn(server, model, mon
     """Mutation: loop on an answer without a planner or lose the busy session and its open form."""
     host = server(route="delegate")
     model.turns.append(tool_turn(LEVEL_FORM))
-    async with connect(host) as client:
+    async with connect(host, accepting([])) as client:
         form = await call(client, "request", message="Choose a level.")
         sid, fid = form["session_id"], form["form"]["ask_id"]
         with host.h.find_session(sid).bridge_turn:
@@ -251,7 +254,7 @@ async def test_failed_profile_switch_leaves_form_answerable(server, model, tmp_p
     monkeypatch.setenv("FAKE_ORIGINAL_KEY", "fake-original-key")
     monkeypatch.delenv("FAKE_OTHER_KEY", raising=False)
     model.turns.extend([text_turn("Ready."), tool_turn(LEVEL_FORM), text_turn("Answered.")])
-    async with connect(server(route="delegate")) as client:
+    async with connect(server(route="delegate"), accepting([])) as client:
         initial = await call(client, "request", message="Start.")
         form = await call(client, "request", session_id=initial["session_id"], message="Choose a level.", profile="original")
         sid, fid = form["session_id"], form["form"]["ask_id"]
@@ -287,8 +290,130 @@ async def test_blocked_planner_card_directs_agent_to_decline(server, model, mode
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("mode,stop", [("auto", "needs_person"), ("never", "approvals_off"),
+                                      ("client", "client_approves"), ("ask", "needs_person")])
+async def test_planning_stop_and_decline_keep_blocked_model_disposition(server, model, revit, monkeypatch, mode, stop):
+    """Mutation: only prioritize a standing refusal on non-stops, or drop its disposition on decline."""
+    async with connect(server(mode, route="delegate")) as client:
+        card = await grid_card(client, model)
+        sid = card["session_id"]
+        monkeypatch.delenv("LLM_API_KEY")
+        stopped = await call(client, "request", session_id=sid, message=GRID_REQUEST)
+        dismissed = await call(client, "decline", session_id=sid)
+        for result in (card, stopped, dismissed):
+            assert result["stop_code"] == stop
+            assert ("harness_decline" in result["next"]) == (result is not dismissed)
+            if mode == "client":
+                assert "your own harness_call" in result["next"] and "client will ask the designer" in result["next"]
+            else:
+                assert "do not call harness_call" in result["next"]
+        assert stopped["code"] == "model_not_configured"
+        if mode == "client":
+            assert not ran(revit, "Grid.Create(")
+            done = await call(client, "call", tool="create_grid", params=GRID)
+            assert done["execution"]["success"] and identities() == ["designer:mcp-call-client"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["auto", "never"])
+async def test_direct_decline_only_dismisses_cards_and_uses_direct_enum(server, model, mode):
+    """Mutation: remove the route gate on either the pending disposition or form dismissal."""
+    async with connect(server(mode)) as client:
+        schema = next(t.output_schema for t in (await client.list_tools()).tools if t.name == "harness_decline")
+        card = await grid_card(client, model)
+        dismissed = await call(client, "decline", session_id=card["session_id"])
+        assert dismissed["text"] == "Card declined."
+        assert "stop_code" not in dismissed or dismissed["stop_code"] in schema["properties"]["stop_code"]["enum"]
+        model.turns.append(tool_turn(LEVEL_FORM))
+        form = await call(client, "request", message="Choose a level.")
+        sid = form["session_id"]
+        refused = await call(client, "decline", session_id=sid)
+        assert (refused["code"], refused["text"]) == ("invalid_spec", "There is no ready card.")
+        assert (await call(client, "status", session_id=sid))["form"] == form["form"]
+
+
+@pytest.mark.anyio
+async def test_delegate_empty_decline_names_both_items(server, model):
+    """Mutation: return the card-only error on the delegate route."""
+    async with connect(server(route="delegate")) as client:
+        card = await grid_card(client, model)
+        await call(client, "decline", session_id=card["session_id"])
+        empty = await call(client, "decline", session_id=card["session_id"])
+        assert (empty["code"], empty["text"]) == ("invalid_spec", "There is no ready card or open question form.")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("reason", ["prompt_too_long", "prompt_unsafe"])
+async def test_standing_prompt_failure_belongs_to_that_pending_card(server, model, monkeypatch, reason):
+    """Mutation: forget a prompt-only refusal, tell the caller to reconfirm, or poison the replacement proposal."""
+    host = server(route="delegate")
+    async with connect(host, accepting([]) if reason == "prompt_unsafe" else None) as client:
+        with monkeypatch.context() as patch:
+            patch.setattr(mcp_server.window, "available", lambda: True)
+            patch.setattr(mcp_server.window, "ask_yes_no", lambda *_: pytest.fail("Unexpected window"))
+            card = await grid_card(client, model)
+            sid = card["session_id"]
+            if reason == "prompt_unsafe":
+                patch.setattr(mcp_server, "approval_prompt", lambda *args, **kwargs: None)
+            else:
+                patch.setattr(mcp_server.window, "MAX_TEXT", 1)
+            refused = await call(client, "confirm", session_id=sid)
+            status = await call(client, "status", session_id=sid)
+            patch.delenv("LLM_API_KEY")
+            stop = await call(client, "request", session_id=sid, message=GRID_REQUEST)
+            for result in (refused, status, stop):
+                assert result["stop_code"] == "needs_person" and "harness_decline" in result["next"]
+                assert mcp_server.BLOCK_REASONS[reason] in result["next"] and "harness_confirm" not in result["next"]
+            assert status["card"]["confirm"]["reason"] == reason
+            assert card["card"]["card_id"] in stop["next"]
+            await call(client, "decline", session_id=sid)
+        if reason == "prompt_too_long":
+            monkeypatch.setattr(mcp_server.window, "available", lambda: True)
+        model.turns.append(GRID_TURN)
+        fresh = await call(client, "request", session_id=sid, message=GRID_REQUEST)
+        assert fresh["card"]["confirm"]["allowed"]
+
+
+@pytest.mark.anyio
+async def test_no_prompt_stop_ends_writes_and_permits_a_read(server, monkeypatch):
+    """Mutation: offer a write handoff on a bare stop without a prompt, or forbid the read fallback."""
+    host = server(route="delegate")
+    monkeypatch.delenv("LLM_API_KEY")
+    async with connect(host) as client:
+        stop = await call(client, "request", message=GRID_REQUEST)
+        assert stop["stop_code"] == "needs_person" and "this client cannot show an approval form" in stop["next"]
+        assert "do not call harness_call for this change" in stop["next"] and "read-only tool" in stop["next"]
+        assert (await call(client, "call", tool="query_levels", params={}))["execution"]["success"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("code,standing", [("invalid_spec", True), ("revit_unreachable", False)])
+async def test_engine_confirmation_failure_uses_card_disposition(server, model, monkeypatch, code, standing):
+    """Mutation: record only prompt returns, or permanently block a card after a connection failure."""
+    from revit_harness import engine
+
+    def fail_check(*args):
+        raise ApiError(422 if standing else 503, code, "Could not check the proposal.")
+
+    async with connect(server(route="delegate"), accepting([])) as client:
+        card = await grid_card(client, model)
+        sid = card["session_id"]
+        with monkeypatch.context() as patch:
+            patch.setattr(engine, "_validate_card", fail_check)
+            refused = await call(client, "confirm", session_id=sid)
+        assert refused["code"] == code
+        status = await call(client, "status", session_id=sid)
+        if standing:
+            assert refused["stop_code"] == "needs_person" and "harness_decline" in refused["next"]
+            assert status["card"]["confirm"]["reason"] == code
+        else:
+            assert "connection" in refused["next"] and status["card"]["confirm"]["allowed"]
+            assert (await call(client, "confirm", session_id=sid))["execution"]["success"]
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("mode,budget,reason,explanation", [
-    ("ask", None, "client_cannot_ask", "this client cannot ask the designer for approval"),
+    ("ask", None, "client_cannot_ask", "this client cannot show an approval form"),
     ("auto", 0, "auto_budget", "the remaining execution budget cannot cover this change"),
 ])
 async def test_stopped_request_over_blocked_structured_card_keeps_handoff(
@@ -301,10 +426,13 @@ async def test_stopped_request_over_blocked_structured_card_keeps_handoff(
         assert prepared["card"]["confirm"]["reason"] == refused["confirm"]["reason"] == reason
         monkeypatch.delenv("LLM_API_KEY")
         stopped = await call(client, "request", session_id=sid, message="List the levels.")
-        assert stopped["stop_code"] == "model_not_configured"
         step = stopped["next"]
         assert explanation in step.lower() and "harness_confirm" not in step
-        assert step.index("harness_decline") < step.index(mcp_server.NEXT_NO_PLANNER)
+        if mode == "ask":
+            assert stopped["stop_code"] == "needs_person" and "do not call harness_call" in step
+        else:
+            assert stopped["stop_code"] == "model_not_configured"
+            assert step.index("harness_decline") < step.index(mcp_server.NEXT_NO_PLANNER)
         assert (await call(client, "decline", session_id=sid))["text"] == "Card declined."
         receipt = await call(client, "call", tool="query_levels", params={})
         assert receipt["execution"]["success"] and not ran(revit, "Grid.Create(")
@@ -372,19 +500,22 @@ async def test_new_session_stop_names_replaceable_cards_before_granted_write(ser
         assert len(ran(revit, "Grid.Create(")) == 1
 
 
+def name(node):
+    return getattr(node, "id", getattr(node, "attr", None))
+
+
+def literals(node, constants=None):
+    if isinstance(node, ast.IfExp):
+        yield from literals(node.body, constants)
+        yield from literals(node.orelse, constants)
+    elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+        yield node.value
+    elif isinstance(node, ast.Name) and constants and node.id in constants:
+        yield constants[node.id]
+
+
 def emitted_codes():
     sources = [ast.parse(path.read_text(encoding="utf-8")) for path in Path(mcp_server.__file__).parent.rglob("*.py")]
-
-    def name(node):
-        return getattr(node, "id", getattr(node, "attr", None))
-
-    def literals(node):
-        if isinstance(node, ast.IfExp):
-            yield from literals(node.body)
-            yield from literals(node.orelse)
-        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-            yield node.value
-
     classes = [node for source in sources for node in ast.walk(source) if isinstance(node, ast.ClassDef)]
     errors = {"ApiError"}
     while subclasses := {c.name for c in classes if any(name(base) in errors for base in c.bases)} - errors:
@@ -403,6 +534,60 @@ def emitted_codes():
                     if isinstance(key, ast.Constant) and key.value == "code":
                         emitted.update(literals(value))
     return emitted
+
+
+def test_every_confirm_refusal_has_one_disposition():
+    """Mutation: return, assign or raise a new refusal in the prompt, service or engine without a next step."""
+    # Include errors during preflight, and stop at execution receipts. A failed batch
+    # entry is a result of a spent card, not a refusal to confirm a pending one.
+    paths = {
+        "mcp_server": "prepare_approval prompt answered wait_form batch_prompt approve error_result",
+        "service": "_thread _respond _approve _confirm_proposal _approval_block _reason _batch_limit _execute_batch _stream",
+        "engine": "confirm execute_batch _turn _execute _validate_card _check_selection _run_verified "
+                  "_compare_project _open_confirmed_view",
+        "cards": "checked_lines _check_display_size bound_card bound_prompt",
+        "approval": "approval_prompt check_prompt_size",
+        "errors": "revit_unreachable turn_in_progress",
+        "confirm_reads": "_verify",
+        "packs": "pack_for require_tool_name invalid_tool_name snapshot_now",
+        "views": "active_document_id",
+        "lean_context": "current_selection _selection_result",
+    }
+    returns_reason = {"prompt", "_approval_block", "_reason", "_batch_limit"}
+    emitted = set()
+    for module, names in paths.items():
+        tree = ast.parse(Path(mcp_server.__file__).with_name(module + ".py").read_text(encoding="utf-8"))
+        constants = {name(target): node.value.value for node in tree.body if isinstance(node, ast.Assign)
+                     and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)
+                     for target in node.targets}
+        functions = {fn.name: fn for fn in ast.walk(tree) if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef))}
+        for method in names.split():
+            for node in ast.walk(functions[method]):
+                if isinstance(node, ast.Return) and method in returns_reason:
+                    emitted.update(literals(node.value, constants))
+                elif isinstance(node, ast.Assign) and any(name(t) == "reason" for t in node.targets):
+                    emitted.update(literals(node.value, constants))
+                elif isinstance(node, ast.Call):
+                    called = name(node.func)
+                    if called in ("ApiError", "ProjectCheckError"):
+                        if len(node.args) > 1:
+                            emitted.update(literals(node.args[1], constants))
+                        for kw in node.keywords:
+                            if kw.arg == "error":
+                                emitted.update(literals(kw.value, constants))
+                    elif called == "_refused":
+                        emitted.update(literals(node.args[-1], constants))
+                    for kw in node.keywords:
+                        if kw.arg in ("code", "refusal"):
+                            emitted.update(literals(kw.value, constants))
+                elif isinstance(node, ast.Dict):
+                    for key, value in zip(node.keys, node.values):
+                        if isinstance(key, ast.Constant) and key.value in ("code", "refusal"):
+                            emitted.update(literals(value, constants))
+    blocks, transient = set(mcp_server.BLOCK_REASONS), set(mcp_server.CONFIRM_RETRY)
+    assert not blocks & transient
+    assert not emitted - (blocks | transient)
+    assert all(mcp_server.BLOCK_REASONS.values()) and all(mcp_server.CONFIRM_RETRY.values())
 
 
 def test_every_emitted_error_code_is_classified():
@@ -473,123 +658,241 @@ GRID_REQUEST = "Create grid D2 from 2,0 to 5000,3000."
 GRID_TURN = tool_turn(("run", {"tool": "create_grid", "params": GRID, "task": "One grid"}))
 
 
-@pytest.mark.anyio
-@pytest.mark.parametrize("mode,prompts,budget", [
-    ("ask", True, None), ("ask", False, None), ("auto", False, 0), ("auto", False, 2), ("never", False, None),
-], ids=["ask", "cannot-ask", "auto-empty", "auto-left", "never"])
-@pytest.mark.parametrize("pending", ["card", "form", "other", "none"])
-@pytest.mark.parametrize("available", [True, False], ids=["online", "offline"])
-async def test_delegate_walk(server, model, revit, monkeypatch, tmp_path, mode, prompts, budget, pending, available):
-    """Mutations: confirm a blocked card, resend after decline, bypass approval on handoff, or run a late form twice."""
-    # A failed switch to the default planner leaves the form's original profile usable for a late answer.
-    entries = {name: {"base_url": "https://fake.example/v1", "model": name, "api_key_env": key}
-               for name, key in (("main", "LLM_API_KEY"), ("original", "FAKE_FORM_KEY"))}
-    (tmp_path / "models.yml").write_text(json.dumps({"models": entries, "roles": {"planner": "main"}}))
-    (tmp_path / "harness.yml").write_text("profiles: {original: {base: lean, model: original}}")
-    monkeypatch.setenv("FAKE_FORM_KEY", "fake-original-key")
-    host = server(mode, route="delegate", auto_budget=budget)
-    seen = set()
+class DelegateWalk:
+    """Follow public instructions. The fake designer and the fake Revit are independent witnesses."""
 
-    def propose(_):
-        model.turns.append(propose)  # Resending the same change always produces the same proposal.
-        return GRID_TURN
+    def __init__(self, client, host, revit, mode, choice, message, replacement):
+        self.client, self.host, self.revit = client, host, revit
+        self.mode, self.choice = mode, choice
+        self.message, self.replacement = message, replacement
+        self.seen = set()
+        self.prompts = []
+        self.model_proposed = False
+        self.review_grant = False
+        self.document = revit.document_id
+        self.connection = None
 
-    async with connect(host, accepting([]) if prompts else None) as client:
-        if pending in ("card", "other"):
-            original = await grid_card(client, model, message=GRID_REQUEST)
-        else:
-            model.turns.append(tool_turn(LEVEL_FORM) if pending == "form" else text_turn("Ready."))
-            original = await call(client, "request", message=GRID_REQUEST, profile="original")
-        sid = original["session_id"]
-        if not available:
-            monkeypatch.delenv("LLM_API_KEY")
-        if pending == "other" and available:
-            model.turns.extend([READ] * 4)  # Handoff with the same write pending in a different session.
-        model.turns.append(propose)
+    def live(self):
+        return [(sid, self.host.h.find_session(sid, touch=False)) for sid, thread in list(self.host.service.threads.items())
+                if thread.connection is self.connection and self.host.service.has_thread(sid)]
 
-        async def act(action, session=None, **arguments):
-            # Ignore fresh session/card IDs and turn numbers. Compare live decisions and the
-            # target's relationship to them, so resends across fresh sessions cannot mask a cycle.
-            live = []
-            for ident in host.service.threads:
-                item = host.h.find_session(ident, touch=False)
-                if item and (item.ready_card or item.pending_form):
-                    live.append((ident == session, "card" if item.ready_card else "form", item.model_card))
-            state_action = (tuple(sorted(live)), action, session is None, tuple(sorted(
-                (k, str(v)) for k, v in arguments.items() if k != "card_id")))
-            assert state_action not in seen, f"Cycle at {state_action}"
-            seen.add(state_action)
-            args = {"session_id": session} if session is not None else {}
-            result = await call(client, action, **args, **arguments)
-            assert len(ran(revit, "Grid.Create(")) <= 1, "The same grid was sent to Revit twice"
-            return result
+    async def act(self, action, sid=None, **args):
+        state = []
+        for ident, session in self.live():
+            if session.ready_card or session.pending_form:
+                proposal = self.host.service.threads[ident].proposal
+                state.append((ident == sid, session.model_card, "card" if session.ready_card else "form",
+                              (proposal.blocked if proposal else None) or ""))
+        # A fresh ID for the same change is not progress.
+        key = (tuple(sorted(state)), action, sid is None, json.dumps(
+            {k: v for k, v in args.items() if k != "card_id"}, sort_keys=True))
+        assert key not in self.seen, f"Repeated state and action: {key}"
+        self.seen.add(key)
+        before = len(self.revit.requests)
+        asked = len(self.prompts)
+        client_approved = self.mode == "client" and action == "call" and args == {"tool": "create_grid", "params": GRID}
+        if sid is not None:
+            args["session_id"] = sid
+        result = await call_code(self.client, action, **args)
+        if self.connection is None and result.get("session_id") in self.host.service.threads:
+            self.connection = self.host.service.threads[result["session_id"]].connection
+        self.model_proposed |= any(session.model_card for _, session in self.live())
+        for marker, label, value in (("Grid.Create(", "create_grid", "D2"), ("Grid.Create(", "create_grid", "D3"),
+                                     (MARK, ARGS["name"], MARK)):
+            sent = [row for row in ran(self.revit, marker) if value in str(row["params"])]
+            assert len(sent) <= 1, f"The same write was sent twice: {label}"
+            if sent and sent[0] in self.revit.requests[before:]:
+                prompted = any(label in text and value in text for text in self.prompts[asked:])
+                reviewed = self.review_grant and action == "confirm" and args.get("review_reason") == REASON
+                unattended = (self.mode == "auto" and not self.model_proposed and action == "call"
+                              and self.host.budget.limit > 0)
+                assert self.document == self.revit.document_id and (
+                    prompted or reviewed or client_approved or unattended), f"Write without designer approval: {label}"
+        return result
 
-        if pending == "other" or not available:
-            result = await act("request", None if pending == "other" else sid, message=GRID_REQUEST)
-        elif pending == "none" and prompts:
-            result = await act("request", "expired", message=GRID_REQUEST)
-        elif pending == "none" and budget == 0:
-            result = await act("request", sid, message=GRID_REQUEST, context=[{"type": "text", "text": "x" * 4001}])
-        else:
-            result = await act("answer", sid, answers=[] if pending == "form" else ["L2"])
+    async def after_run(self):
+        # Even a session absent from pending_cards can still accept an old card or a late answer.
+        for sid, _ in self.live():
+            status = await call(self.client, "status", session_id=sid)
+            if status.get("form"):
+                await self.finish(await self.act("answer", sid, answers=["L2"]))
+            elif card := status.get("card"):
+                if card["confirm"]["allowed"]:
+                    status = await self.act("confirm", sid, card_id=card["card_id"])
+                await self.finish(status)
 
-        takeover = False
+    async def finish(self, result):
         while True:
             step = result.get("next", "")
-            target = result.get("session_id")
+            sid = result.get("session_id")
             stop = result.get("stop_code")
-            if result.get("execution", {}).get("success"):
-                if takeover and pending == "form":
-                    # A late UI answer is a separate event after the replacement has run.
-                    late = await act("answer", sid, answers=["L2"])
-                    if late.get("code") != "no_open_form":
-                        result = late
-                        continue
-                outcome = "takeover" if takeover else "result"
-                break
-            if "harness_confirm" in step:
-                result = await act("confirm", target)
+            decision = (result.get("confirm") or {}).get("reason")
+            if result.get("execution", {}).get("success") or (
+                    result.get("results") and all(row["status"] == "done" for row in result["results"])):
+                await self.after_run()
+                return
+            if decision == "agent_review_required" and "harness_confirm" in step:
+                result = await self.act("confirm", sid, card_id=result["card"]["card_id"],
+                                        review="approve", review_reason=REASON)
+                continue
+            optional = "harness_confirm" in step and "harness_decline" in step
+            if "harness_confirm" in step and not (optional and self.choice == "decline"):
+                result = await self.act("confirm", sid)
                 continue
             if "harness_decline" in step:
-                matching = next((row for row in result.get("pending_cards", []) if row["task"] == "One grid"), None)
-                declined = await act("decline", matching["session_id"] if matching else target)
-                assert declined["text"] in ("Card declined.", "Form declined.")
-                if mode in ("never", "auto") and stop in ("approvals_off", "needs_person"):
-                    assert declined.get("stop_code") == stop, "Lost terminal stop on decline"
-                if declined.get("stop_code"):
-                    result = declined
-                    continue
-                if not stop:
-                    # Dismissing the obstruction alone has not fulfilled the original request.
-                    result = await act("request", target, message=GRID_REQUEST)
-                    continue
-            if stop in ("needs_person", "approvals_off", "auto_budget"):
-                assert "designer" in step and "do not resend" in step.lower()
-                assert "do not call harness_call" in step.lower()
-                outcome = "report"
-                break
-            if stop in mcp_server.DELEGATE_STOPS and "harness_call" in step:
-                takeover = True
-                result = await act("call", tool="create_grid", params=GRID)
+                matching = next((r for r in result.get("pending_cards", []) if r["task"] == "One grid"), None)
+                if matching or not result.get("pending_cards"):
+                    dismissed = await self.act("decline", matching["session_id"] if matching else sid)
+                    if dismissed.get("next"):
+                        result = dismissed
+                        continue
+                    if not stop:
+                        result = await self.act("request", sid, message=self.message)
+                        continue
+            if stop in ("needs_person", "auto_budget", "approvals_off") and (
+                    "Tell the designer" in step or "Report" in step and "designer" in step):
+                return
+            if (stop in mcp_server.DELEGATE_STOPS or stop == "client_approves") and "harness_call" in step:
+                if self.replacement == "code" and "harness_code" in step:
+                    result = await self.act("code", **ARGS)
+                elif self.replacement == "batch":
+                    result = await self.act("call", calls=[{"tool": "create_grid", "params": GRID},
+                        {"tool": "create_grid", "params": {**GRID, "name": "D3", "start_x": 42}}])
+                else:
+                    result = await self.act("call", tool="create_grid", params=GRID)
             elif "harness_answer" in step:
-                result = await act("answer", target, answers=["L2"])
+                result = await self.act("answer", sid, answers=["L2"])
             elif "without session_id" in step:
-                result = await act("request", message=GRID_REQUEST)
+                result = await self.act("request", message=self.message)
             elif "harness_request" in step or "Correct the call and send it again." in step:
-                result = await act("request", target, message=GRID_REQUEST)
+                result = await self.act("request", sid, message=self.message)
+            elif "report" in step.lower() and "designer" in step:
+                return
+            elif result.get("state") == "answered" and result.get("text") and not step:
+                return
             else:
-                pytest.fail(f"No action for {result.get('code')} after {result['text']!r}: {step!r}")
+                pytest.fail(f"No result, report or actionable handoff at {result.get('code')}: {step!r}")
 
-        count = len(ran(revit, "Grid.Create("))
-        # A confirmable pending card finishes without its planner. A blocked model proposal
-        # in auto/never still needs the designer, including on a different session's handoff.
-        expected_takeover = ((not available and pending in ("form", "none")) or
-                             (mode == "ask" and (pending == "other" or
-                                                (not available and pending == "card" and not prompts))))
-        assert takeover == expected_takeover
-        can_write = prompts or (mode == "auto" and budget and expected_takeover)
-        assert count == int(bool(can_write))
-        assert outcome == ("report" if not can_write else "takeover" if expected_takeover else "result")
+
+# Outcome guide (not an oracle):
+# confirmable card | confirm and run, or decline and resume the task
+# blocked model    | decline and report in auto/never; client-approved structured call in client
+# no prompt        | report a write; reads can still run
+# stopped planner  | close replaced forms/cards, then run the replacement with its own approval
+WALK_MODES = [("ask", True, None), ("ask", False, None), ("auto", False, 0), ("auto", False, 2),
+              ("never", False, None), ("client", False, None)]
+WALKS = [(mode, prompts, budget, pending, planner, choice, "single")
+         for mode, prompts, budget in WALK_MODES for pending in ("card", "form", "other", "none")
+         for planner in ("online", "offline")
+         for choice in (("confirm", "decline") if pending == "card" and mode == "ask" and prompts else ("confirm",))]
+WALKS += [("ask", True, None, "form", "both-offline", "confirm", "single"),
+          ("ask", False, None, "window", "offline", "confirm", "single"),
+          ("ask", True, None, "review", "offline", "confirm", "single"),
+          ("ask", True, None, "legacy", "offline", "confirm", "single"),
+          ("ask", True, None, "document", "offline", "confirm", "single"),
+          ("ask", True, None, "none", "offline", "confirm", "batch"),
+          ("ask", True, None, "none", "offline", "confirm", "code"),
+          ("ask", True, None, "coder", "online", "confirm", "code")]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode,prompts,budget,pending,planner,choice,replacement", WALKS)
+async def test_delegate_walk(server, model, revit, monkeypatch, tmp_path, mode, prompts, budget,
+                             pending, planner, choice, replacement):
+    """Mutations: loop on a refusal, leave a replacement live, bypass its approval or lose an actionable end."""
+    entries = {name: {"base_url": "https://fake.example/v1", "model": name, "api_key_env": key}
+               for name, key in (("main", "LLM_API_KEY"), ("original", "FAKE_FORM_KEY"))}
+    roles = {"planner": "main"}
+    if pending == "coder":
+        roles["coder"] = "original"
+    (tmp_path / "models.yml").write_text(json.dumps({"models": entries, "roles": roles}))
+    (tmp_path / "harness.yml").write_text("profiles: {original: {base: lean, model: original}}")
+    monkeypatch.setenv("FAKE_FORM_KEY", "fake-original-key")
+    if pending == "window":
+        monkeypatch.setattr(mcp_server.window, "available", lambda: True)
+        monkeypatch.setattr(mcp_server.window, "MAX_TEXT", 10)
+        monkeypatch.setattr(mcp_server.window, "ask_yes_no", lambda *_: pytest.fail("Opened an oversized window"))
+    if pending == "review":
+        monkeypatch.setenv("AUTO_RUN_EXCLUDE", "create_grid")
+    if pending == "document":
+        revit.document_changes = True
+    if replacement == "batch":
+        original_handler = revit.handler
+
+        def count_grids(request):
+            code = request.get("params", {}).get("code", "")
+            if "GetElementCount" in code and "Enum.Parse(typeof(BuiltInCategory)" in code:
+                return revit.code_result(request["id"], len(ran(revit, "Grid.Create(")))
+            return original_handler(request)
+
+        revit.handler = count_grids
+    host = server(mode, route="delegate", auto_budget=budget, form_wait=.08 if pending == "legacy" else 10)
+    message = ARGS["task"] if replacement == "code" else GRID_REQUEST
+    if replacement == "batch":
+        message += " Also create grid D3 from 42,0 to 5000,3000."
+    release, answered = asyncio.Event(), asyncio.Event()
+
+    async def designer(ctx, form):
+        fields = form.requested_schema["properties"]
+        if mcp_server.MODE_KEY in fields:
+            walk.review_grant = True
+            return types.ElicitResult(action="accept", content={mcp_server.MODE_KEY: mcp_server.ALLOW_CONVERSATION})
+        if "decision" in fields:
+            walk.prompts.append(form.message)
+            return types.ElicitResult(action="accept", content={"decision": "once"})
+        if pending == "legacy":
+            await release.wait()
+            answered.set()
+            return types.ElicitResult(action="accept", content={"level_name": fields["level_name"]["enum"][1]})
+        return types.ElicitResult(action="decline")
+
+    def propose(_):
+        model.turns.append(propose)
+        return GRID_TURN
+
+    connection = designer_client(host, designer) if pending == "review" else connect(host, designer if prompts else None)
+    async with connection as client:
+        walk = DelegateWalk(client, host, revit, mode, choice, message, replacement)
+        if pending == "coder":
+            model.turns.extend([tool_turn(("no_tool_fits", {"reason": ARGS["task"], "considered": ["count_by_level"]})),
+                                tool_turn(("write_code", ARGS))])
+            result = await walk.act("request", message=message)
+            await walk.finish(result)
+            return
+        if pending in ("form", "legacy"):
+            first = tool_turn(LEVEL_FORM)
+        elif pending == "none":
+            first = text_turn("Ready.")
+        else:
+            first = GRID_TURN
+        model.turns.append(first)
+        initial = await walk.act("request", message=message, profile="original")
+        sid = initial["session_id"]
+        if planner != "online":
+            monkeypatch.delenv("LLM_API_KEY")
+        if planner == "both-offline":
+            monkeypatch.delenv("FAKE_FORM_KEY")
+        if pending == "other" and planner == "online":
+            model.turns.extend([READ] * 4)
+        model.turns.append(propose)
+        if pending == "window":
+            await walk.act("confirm", sid)  # Discover the standing window refusal before the planner stop.
+        if pending == "document":
+            revit.switch_document()
+        if planner == "both-offline":
+            result = await walk.act("answer", sid, answers=["L2"])
+        elif pending == "other" or planner != "online":
+            result = await walk.act("request", None if pending == "other" else sid, message=message)
+        elif pending == "none" and prompts:
+            result = await walk.act("request", "expired", message=message)
+        elif pending == "none" and budget == 0:
+            result = await walk.act("request", sid, message=message, context=[{"type": "text", "text": "x" * 4001}])
+        else:
+            result = await walk.act("answer", sid, answers=[] if pending == "form" else ["L2"])
+        if pending == "legacy":
+            release.set()
+            await asyncio.wait_for(answered.wait(), 2)  # A real, valid late selection is on its way back.
+        await walk.finish(result)
 
 
 @pytest.mark.anyio
@@ -615,7 +918,7 @@ async def test_delegate_answer_at_call_limit_bounds_last_error_after_redaction(s
     monkeypatch.setenv("REVIT_BRIDGE_TOKEN", key)
     bad = tool_turn(("unknown_" + key * 100, {}))
     model.turns.extend([tool_turn(LEVEL_FORM), READ, READ, READ, bad])
-    async with connect(server(route="delegate")) as client:
+    async with connect(server(route="delegate"), accepting([])) as client:
         form = await call(client, "request", message="Choose a level.")
         result = await call(client, "answer", session_id=form["session_id"], answers=["L2"])
     assert result["wrote"] is False and result["stop_code"] == "model_calls"
@@ -648,6 +951,7 @@ async def test_delegate_returns_final_text_or_full_card_without_large_reads(serv
         elif ending == "limit":
             assert "limit of 4 model requests" in result["text"] and "ran_tools" not in result
         else:
+            assert "card" in result, model.requests[-1]["messages"][-1]["content"]
             card = result["card"]
             assert card["spec"]["save"]["code_template"] == body
             assert card["card"] == CodeSpec.model_validate(card["spec"]).card(confirmation=False)
@@ -664,7 +968,7 @@ async def test_delegate_budget_returns_fallback_and_usage_without_read_receipts(
     """Mutation: echo ran_tools on timeout, or hide the reason and tools needed for fallback."""
     stalled = stall(after=1)
     model.script("planner", READ)
-    async with connect(server(route="delegate", planner_budget=0.5)) as client:
+    async with connect(server(route="delegate", planner_budget=0.5), accepting([])) as client:
         reply = await client.call_tool("harness_request", {"message": "Count the views."})
         result = measured_result(reply, 6000)
         assert stalled.closed == 1 and result["code"] == "planner_budget" and result["usage"][0]["calls"] == 2

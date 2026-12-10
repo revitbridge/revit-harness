@@ -41,6 +41,20 @@ CALL_PROJECT_GRANT_IDENTITY = "designer:mcp-call-project-grant"
 AGENT_REVIEW_IDENTITY = "agent:mcp-review"       # a careful change the calling agent reviewed under that grant
 logger = logging.getLogger(__name__)
 
+# Standing refusals for one proposal. Capability failures belong to the client
+# that tried to display it; another client can still ask the designer.
+BLOCK_REASONS = {
+    "approvals_off": "this server does not run writes",
+    "lean_needs_person": "this change needs a person",
+    "client_cannot_ask": "this client cannot show an approval form",
+    "auto_budget": "the remaining execution budget cannot cover this change",
+    "prompt_too_long": "the complete approval prompt does not fit in the harness window",
+    "prompt_unsafe": "the server cannot safely display every field of this card",
+    "invalid_args": "the complete card or approval prompt exceeds the display limit",
+    "invalid_spec": "the server cannot validate this card for execution",
+    "invalid_tool_name": "the card does not name a valid installed tool",
+}
+
 
 @dataclass(frozen=True)
 class Approved:
@@ -102,6 +116,8 @@ class Proposal:
     card: dict
     language: str | None
     structured: bool
+    blocked: str | None = None
+    blocked_connection: object | None = None
 
 
 @dataclass(frozen=True)
@@ -307,7 +323,7 @@ class Service:
                 model = BatchSpec.model_validate(spec) if spec.get("kind") == "batch" else stored_spec(spec)
                 ident = model.spec_hash()
             reason = self._reason(self.threads[thread_id], session)
-            return PendingDecision("card", ident, spec.get("task") or "", None if reason == "not_ready" else reason)
+            return PendingDecision("card", ident, spec.get("task") or "", reason)
         if session.pending_form is not None:
             return PendingDecision("form", session.pending_form["ask_id"])
 
@@ -401,6 +417,10 @@ class Service:
                 return reason
         if not p or p.card["spec"] != thread.harness.pending(session) or thread.harness.pending_form(session):
             return "not_ready"
+        # Capacity was just rechecked. An overlapping run may have returned its reservation.
+        if p.blocked and p.blocked != "auto_budget" and (
+                p.blocked_connection is None or p.blocked_connection is self.connection.get()):
+            return p.blocked
         if self.approvals.prompt_available and not self.approvals.prompt_available():
             return "client_cannot_ask"
         return None
@@ -533,16 +553,17 @@ class Service:
             return self._refused(thread, session, "approvals_off")
         return await self._approve(thread, session, emit)
 
-    async def dismiss(self, thread_id):
-        """Dismiss the pending card, or the open form if there is no card."""
-        return await self._dismiss(*self._thread(thread_id), allow_form=True)
+    async def dismiss(self, thread_id, *, allow_form=False):
+        """Dismiss the pending card. A delegate may also close its open question."""
+        return await self._dismiss(*self._thread(thread_id), allow_form=allow_form)
 
     async def _dismiss(self, thread, session, *, allow_form=False):
         if not thread.harness.pending(session):
             if allow_form and session.pending_form is not None:
                 await thread.harness.decline(session, form=True)
                 return self._snapshot(thread, session) | {"text": "Form declined."}
-            raise ApiError(422, "invalid_spec", "There is no ready card.")
+            message = "There is no ready card or open question form." if allow_form else "There is no ready card."
+            raise ApiError(422, "invalid_spec", message)
         if self.on_decision:
             self.on_decision("decline", None)
         await thread.harness.decline(session)
@@ -550,6 +571,7 @@ class Service:
         return self._snapshot(thread, session) | {"text": "Card declined."}
 
     def _refused(self, thread, session, reason):
+        self._remember_block(thread.proposal, reason)
         result = self._snapshot(thread, session)
         decision = {"allowed": False, "reason": reason}
         if "card" in result:
@@ -557,6 +579,20 @@ class Service:
         return result | {"refusal": reason, "confirm": decision}
 
     async def _approve(self, thread, session, emit):
+        proposal = thread.proposal
+        try:
+            return await self._confirm_proposal(thread, session, emit)
+        except ApiError as exc:
+            self._remember_block(proposal, exc.payload["error"])
+            raise
+
+    def _remember_block(self, proposal, reason):
+        if proposal and reason in BLOCK_REASONS:
+            proposal.blocked = reason
+            client_specific = reason in ("client_cannot_ask", "prompt_too_long")
+            proposal.blocked_connection = self.connection.get() if client_specific else None
+
+    async def _confirm_proposal(self, thread, session, emit):
         h, p = thread.harness, thread.proposal
         if not p:
             raise ApiError(422, "not_ready", "There is no ready card.")

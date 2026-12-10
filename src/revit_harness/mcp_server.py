@@ -35,7 +35,7 @@ from revit_harness.models import configured_keys, short_key_notes
 from revit_harness.packs import ranked_tools, tool_row
 from revit_harness.project_grants import GrantChanged, Project, ProjectGrants, project_from_roots
 from revit_harness.service import (
-    AGENT_REVIEW_IDENTITY, CALL_GRANT_IDENTITY, CALL_PROJECT_GRANT_IDENTITY, GRANT_IDENTITY,
+    AGENT_REVIEW_IDENTITY, BLOCK_REASONS, CALL_GRANT_IDENTITY, CALL_PROJECT_GRANT_IDENTITY, GRANT_IDENTITY,
     PROJECT_GRANT_IDENTITY, Approvals, Approved, Service,
 )
 from revit_harness.session import MAX_MESSAGE_CHARS
@@ -77,6 +77,7 @@ DELEGATE_STOPS = ("planner_budget", "no_tool_fits", "planner_output_cut", "model
                   "invalid_args", "model_not_configured", "provider_error", "empty_reply", "lean_unsupported",
                   "turn_budget", "no_vision_model", "request_failed")
 DELEGATE_END = ("needs_person", "approvals_off", "auto_budget")
+CLIENT_APPROVES = "client_approves"
 DELEGATE_HOST_FAILURES = frozenset({
     "bad_reply", "capture_failed", "harness_error", "no_dry_run", "revit_unreachable", "snapshot_failed",
     "turn_error", "views_read_failed",
@@ -98,7 +99,9 @@ DELEGATE_INSTRUCTIONS = (
     "or re-derive its results. Use harness_call or harness_code yourself " + DELEGATE_FALLBACK + ". "
     "Never resend a stopped request. Follow next for pending cards and forms. For " + ", ".join(DELEGATE_END) +
     ", report to the designer and end. Never take over that change. Decline a form your own call replaces. "
-    "Answering it needs the planner. "
+    "Answering it needs the planner. For client_approves, decline the model card, then use your own harness_call "
+    "for the same change. Your client asks the designer to approve it. Without an approval UI, report writes "
+    "to the designer. A listed read-only tool can still handle a read. "
     "In harness_call, name every derived parameter in derived. Never present "
     "a derived value as stated. Use harness_status for connection checks.\n"
     "Relay forms and cards. For a returned question, use harness_answer with what the designer already said, "
@@ -125,12 +128,6 @@ STALE_ANSWER = object()
 PENDING_WHY = "pending review"
 NEXT_CONFIRM = "Call harness_confirm now with this session_id; the designer approves in the client's prompt."
 NEXT_DECLINE = "Decline this card first with harness_decline."
-BLOCK_REASONS = {
-    "approvals_off": "this server does not run writes",
-    "lean_needs_person": "this change needs a person",
-    "client_cannot_ask": "this client cannot ask the designer for approval",
-    "auto_budget": "the remaining execution budget cannot cover this change",
-}
 NEXT_REVIEW = ("Check this card against the designer's request, then call harness_confirm with this session_id, "
                "the card_id, review \"approve\" and a review_reason, or call harness_decline.")
 NEXT_NO_PLANNER = ("Do not send this request again. Call a listed tool with harness_call, or write the code and "
@@ -169,6 +166,30 @@ FORM_OPEN = ("The form is still open in the designer's client. Call the same too
 FORM_UNANSWERED = ("The designer did not answer in time. Tell the designer, "
                    "then send the same call again to show the form again.")
 MODE_UNANSWERED = CARD_UNANSWERED = FORM_UNANSWERED
+CONFIRM_RETRY = {
+    "approval_misconfigured": "Confirm after the owner corrects the server's approval identity.",
+    "approval_unanswered": CARD_UNANSWERED,
+    AGENT_REVIEW: NEXT_REVIEW,
+    "declined": "Report the designer's decline. Confirm again only if the designer asks to reconsider this card.",
+    "card_changed": "Check harness_status for the current card ID. Confirm only the reviewed ID with the approved "
+                    "tool still eligible. Otherwise decline the card and report to the designer.",
+    "document_changed": "Report the document change to the designer. A new card needs the intended document.",
+    "selection_changed": "Report the selection change to the designer. A new card needs the intended selection.",
+    "grant_budget": "Confirm after the designer renews the grant or approves the whole batch in a prompt.",
+    "not_ready": "Check harness_status. Confirmation needs a ready card in this session.",
+    "unknown_session": "Check the session ID. Confirmation needs the live session that issued the card.",
+    "unknown_tool": "Confirm after the server has the approved tool installed again.",
+    "revit_unreachable": "Confirm after the connection to the intended Revit document is restored.",
+    "snapshot_failed": "Confirm after Revit can read the intended project's state.",
+    "turn_in_progress": "Wait for the running turn to finish, then check the card with harness_status.",
+    "turn_interrupted": "Check harness_status and the execution result before retrying an interrupted confirmation.",
+    "turn_error": "Report the error and check the card and Revit state before trying confirmation again.",
+    "harness_error": "Report the server error and verify the card and Revit state before retrying.",
+    "invalid_approval_reply": "Retry the original call with the current approval form.",
+    "invalid_arguments": "Correct the confirmation arguments and use the current session and card IDs.",
+    "approval_mode_unanswered": MODE_UNANSWERED,
+    "form_limit": "Collect an existing form with its original call, then retry.",
+}
 ALL_TOOLS = "*"  # the grant for every tool; no tool has this name
 MAX_GRANTED_RUNS = 20  # then the designer is asked again, and may renew the grant
 MODE_KEY = "approval_mode"
@@ -471,7 +492,8 @@ DELEGATE_DESCRIPTIONS = {
     Request: "First send the designer's message in their own words with any context items. The harness planner "
              "reads Revit, chooses tools and writes code when enabled. " + DELEGATE_REPORT + " "
              + DELEGATE_CODE_REVIEW + " Use harness_call or harness_code yourself " + DELEGATE_FALLBACK + ".",
-    Call: "Call an installed tool " + DELEGATE_FALLBACK + ". Send the designer's message to harness_request first.",
+    Call: "Call an installed tool " + DELEGATE_FALLBACK + ", or after client_approves directs you to replace "
+          "a model card. Send the designer's message to harness_request first.",
     Code: "Submit a C# card when no installed tool fits, " + DELEGATE_FALLBACK + ". Use harness_request first. "
           "The harness reviews and compiles the code. A successful run saves the tool for designer review.",
 }
@@ -567,7 +589,7 @@ TURN_RESULT = {
 DELEGATE_RESULT = {
     **TURN_RESULT, "properties": {
         **TURN_RESULT["properties"],
-        "stop_code": {"enum": [*DELEGATE_STOPS, *DELEGATE_END], "description": "Follow next for handoff or reporting."},
+        "stop_code": {"enum": [*DELEGATE_STOPS, *DELEGATE_END, CLIENT_APPROVES], "description": "Follow next for handoff or reporting."},
     },
 }
 DELEGATE_TURN_RESULT = {
@@ -589,9 +611,16 @@ CONFIG_RESULT = {
         "revit_reachable": {"type": "boolean"}, "confirm_mode": {"enum": list(HOW)},
     },
 }
+
+
+def status_branch(turn):
+    # Status reports the review history at the top level, including for a single session.
+    return {**turn, "properties": {k: v for k, v in turn["properties"].items() if k != "agent_reviewed"}}
+
+
 STATUS_RESULT = {
     "type": "object",
-    "oneOf": [CONFIG_RESULT, TURN_RESULT],
+    "oneOf": [CONFIG_RESULT, status_branch(TURN_RESULT)],
     "properties": {
         "notes": {"type": "array", "items": {"type": "string"}},
         "route": {"enum": ["direct", "delegate"]},
@@ -675,8 +704,7 @@ class MCPHost:
         self.asking = ContextVar("mcp_asking", default=None)   # the input-required result to return
         self.confirming = ContextVar("mcp_confirming", default=None)  # the session whose card is being approved
         self.origin = ContextVar("mcp_origin", default=None)   # this call's validated arguments
-        approvals = Approvals.mcp(self.mode, self.prompt, lambda: can_ask(self.context.get()) or window.available(),
-                                  options.auto_budget)
+        approvals = Approvals.mcp(self.mode, self.prompt, self.prompt_available, options.auto_budget)
         self.service = Service(self.h, approvals, run_label=self.label, batch_eligibility=self.batch_eligibility,
                                grant_limit=MAX_GRANTED_RUNS if self.mode == "ask" else None)
         self.budget = self.service.budget
@@ -687,6 +715,10 @@ class MCPHost:
     @property
     def granted_runs(self):
         return self.service.grant_budget.used if self.service.grant_budget else 0
+
+    def prompt_available(self):
+        ctx = self.context.get()
+        return can_ask(ctx) or window.available()
 
     @granted_runs.setter
     def granted_runs(self, value):
@@ -723,7 +755,7 @@ class MCPHost:
             if self.route == "delegate" and output is TURN_RESULT:
                 output = DELEGATE_TURN_RESULT if model in (Request, Answer) else DELEGATE_RESULT
             elif self.route == "delegate" and model is Status:
-                output = {**STATUS_RESULT, "oneOf": [CONFIG_RESULT, DELEGATE_RESULT]}
+                output = {**STATUS_RESULT, "oneOf": [CONFIG_RESULT, status_branch(DELEGATE_RESULT)]}
             tools.append(types.Tool(name=name, description=description, input_schema=schema,
                                     output_schema=output,
                                     annotations=types.ToolAnnotations(read_only_hint=model in (Status, Tools),
@@ -732,6 +764,7 @@ class MCPHost:
 
     async def call_tool(self, ctx, params):
         token = self.context.set(ctx)  # Approval availability also applies to validation errors and next.
+        connection = self.service.connection.set(ctx.lifespan_context.connection_id)
         times = None
         try:
             if params.name != "harness_call" or not self.trace.path:
@@ -739,6 +772,7 @@ class MCPHost:
             with call_times(self.h.ports.clock) as times:
                 return await self._call_tool(ctx, params)
         finally:
+            self.service.connection.reset(connection)
             self.context.reset(token)
             if times is not None:
                 await asyncio.to_thread(self.trace.record_phases, times)
@@ -785,7 +819,6 @@ class MCPHost:
                 elif self.mode == "ask" and can_ask(ctx) and self.service.read_only_pack(args.tool, args.params):
                     call_kind = "read"
             session_id = getattr(args, "session_id", None)
-            connection = self.service.connection.set(ctx.lifespan_context.connection_id)
             retry, asking = self.retry.set(params), self.asking.set({"delegate_request": delegate})
             origin = self.origin.set(args)
             try:
@@ -799,7 +832,6 @@ class MCPHost:
                             sid=result["session_id"], arguments=prompt_hash(args.model_dump_json()))
                     return ask  # the card stays pending; the client shows the prompt and calls again
             finally:
-                self.service.connection.reset(connection)
                 self.retry.reset(retry)
                 self.asking.reset(asking)
                 self.origin.reset(origin)
@@ -833,11 +865,28 @@ class MCPHost:
             if delegate is not None:
                 result.update(delegate)
                 self.delegate_next(result, ctx.lifespan_context.connection_id)
+            elif self.route == "delegate" and model in (Confirm, Call, Code) and result.get("state") == "error":
+                pending = self.service.pending_decision(result.get("session_id"))
+                if model is Confirm or (pending and pending.kind == "card"):
+                    self.confirm_error_next(result, pending)
             result = self.redactor.clean(result)
             if delegate and "last_tool_error" in result:
                 result["last_tool_error"] = result["last_tool_error"][:TOOL_ERROR_TEXT]
             return types.CallToolResult(structured_content=result, is_error=result.get("state") == "error",
                                         content=[types.TextContent(text=line_json(result))])
+
+    def confirm_error_next(self, result, pending):
+        reason = result["code"]
+        if pending and pending.reason in BLOCK_REASONS:
+            block = self.report_block(pending.reason)
+            result.update(block, next=NEXT_DECLINE + " " + block["next"])
+        elif reason == "card_changed" and not pending:
+            result.update(stop_code="needs_person", next="Report the card change to the designer. "
+                          "Check the intended project before requesting a new card.")
+        elif reason in CONFIRM_RETRY:
+            result.setdefault("next", CONFIRM_RETRY[reason])
+        else:
+            result.setdefault("next", "Report the confirmation error to the designer and check harness_status.")
 
     def delegate_next(self, result, connection=None):
         code = result.get("code")
@@ -847,15 +896,18 @@ class MCPHost:
         pending = self.service.pending_decision(sid)
         stop = code in DELEGATE_STOPS or code in DELEGATE_HOST_FAILURES
         steps = []
-        if pending and pending.reason:
+        if pending and pending.reason in BLOCK_REASONS:
             decline = f"The card {pending.ident} of session {sid} is still pending. {NEXT_DECLINE}"
             if code == "turn_in_progress":
                 decline = "Wait for the running turn to finish. " + decline
-            if not stop or pending.reason in ("approvals_off", "lean_needs_person"):
+            if not stop or pending.reason != "auto_budget":
                 block = self.report_block(pending.reason)
                 result.update(block, next=decline + " " + block["next"])
                 return
             steps.append(decline + " " + self.block_reason(pending.reason).capitalize() + ".")
+        elif pending and pending.reason in CONFIRM_RETRY:
+            result["next"] = CONFIRM_RETRY[pending.reason]
+            return
         elif pending and (pending.kind == "card" or not stop):
             if pending.kind == "form":
                 action = "Answer this form first with harness_answer."
@@ -878,8 +930,13 @@ class MCPHost:
                     result["additional_pending_cards"] = len(cards) - 5
                 steps.append("Check pending_cards. Decline a pending card with harness_decline if your own call "
                              "replaces it. Follow any terminal stop on the decline before continuing.")
-            steps.append(NEXT_NO_PLANNER)
-            result.update(stop_code=code if code in DELEGATE_STOPS else "request_failed", next=" ".join(steps))
+            if self.mode == "ask" and not self.prompt_available():
+                block = self.report_block("client_cannot_ask")
+                steps.append(block["next"] + " For a read, call a listed read-only tool with harness_call.")
+                result.update(block, next=" ".join(steps))
+            else:
+                steps.append(NEXT_NO_PLANNER)
+                result.update(stop_code=code if code in DELEGATE_STOPS else "request_failed", next=" ".join(steps))
         elif code in DELEGATE_RETRY:
             if code in ("turn_in_progress", "sessions_full"):
                 result["next"] = "Wait for a running turn to finish, then send the call again."
@@ -903,9 +960,12 @@ class MCPHost:
     def block_reason(self, reason):
         if reason == "lean_needs_person" and self.mode == "auto":
             return "this change needs a person and this server is running unattended"
-        return BLOCK_REASONS.get(reason, "approval is blocked (" + reason.replace("_", " ") + ")")
+        return BLOCK_REASONS[reason]
 
     def report_block(self, reason):
+        if reason == "lean_needs_person" and self.mode == "client":
+            return {"stop_code": CLIENT_APPROVES, "next": "Make the same change with your own harness_call. "
+                    "Your client will ask the designer to approve it. If no eligible listed tool fits, report to the designer."}
         return {"stop_code": reason if reason in DELEGATE_END else "needs_person",
                 "next": f"Tell the designer {self.block_reason(reason)}. Do not resend and do not call harness_call "
                         "for this change."}
@@ -1139,8 +1199,8 @@ class MCPHost:
                 result = await self.service.thread_status(sid)
             elif isinstance(args, Decline):
                 pending = self.service.pending_decision(sid) if self.route == "delegate" else None
-                result = await self.service.dismiss(sid)
-                if pending and pending.reason in ("lean_needs_person", "approvals_off"):
+                result = await self.service.dismiss(sid, allow_form=self.route == "delegate")
+                if pending and pending.reason in BLOCK_REASONS:
                     result.update(self.report_block(pending.reason))
                 ctx.lifespan_context.drop((APPROVAL_KEY, sid))
                 ctx.lifespan_context.drop((FORM_KEY, sid))
@@ -1277,7 +1337,7 @@ class MCPHost:
     def next_step(self, result):
         """What the calling agent does next, in one line, for a result that needs a next step. The
         same rules are in the server instructions; a client may not show those."""
-        if result.get("stop_code") in DELEGATE_END:
+        if result.get("stop_code") in (*DELEGATE_END, CLIENT_APPROVES):
             return result["next"]
         steps = []
         confirm = (result.get("card") or {}).get("confirm") or {}
@@ -1285,6 +1345,8 @@ class MCPHost:
             steps.append(FORM_OPEN if self.asking.get().get("form_open") else CARD_UNANSWERED)
         elif confirm.get("reason") == AGENT_REVIEW:
             steps.append(NEXT_REVIEW)
+        elif self.route == "delegate" and (step := CONFIRM_RETRY.get(confirm.get("reason"))):
+            steps.append(step)
         elif result.get("state") == "card" and confirm.get("allowed"):
             if self.mode == "ask":
                 steps.append(NEXT_CONFIRM)
@@ -1314,8 +1376,7 @@ class MCPHost:
         if "card" in result:
             confirm = result["card"]["confirm"]
             reason = refusal if deciding and refusal else confirm.get("reason")
-            if (self.route == "delegate" and reason and reason != "not_ready"
-                    and (not deciding or reason in BLOCK_REASONS)):
+            if self.route == "delegate" and reason in BLOCK_REASONS:
                 block = self.report_block(reason)
                 result.update(block, next=NEXT_DECLINE + " " + block["next"])
             if reason == "approvals_off":
@@ -1501,7 +1562,7 @@ class MCPHost:
                             "card_id": card_id, "text": prompt_hash(prompt), "origin": type(self.origin.get()).__name__},
                            types.ElicitRequest(params=types.ElicitRequestFormParams(
                                message=prompt, requested_schema=schema)), APPROVAL_KEY)
-                return "client_cannot_ask"  # replaced by the input-required result in call_tool
+                return "approval_unanswered"  # replaced by the input-required result in call_tool
             except Exception as exc:
                 # Keep the client's own words: "cannot ask" alone hides a fixable incompatibility.
                 self.prompt_error = self.redactor.clean(escape_controls(f"{type(exc).__name__}: {exc}"))[:400]
