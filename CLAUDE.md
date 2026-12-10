@@ -83,7 +83,7 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   one ordered, hashed card. Validate every entry before releasing the card.
   Refuse mixed reads and writes, careful tools, selection targets, unkept user
   tools, code and dry runs. Keep complete supplied params and derived marks
-  and complete display lines on a card of at most 60,000 JSON characters.
+  and complete display lines on a proposal of at most 60,000 JSON characters.
   Apply the strictest entry's single-call approval rule once, with no per-tool
   grant option. Check the current project grant when preparing a batch. Its
   card prompt is the only designer decision for the set. A marked entry under
@@ -129,9 +129,17 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   name. Sandbox-review the inline default rendering as well as the executed body.
   Compile-check the body with the same arguments that execution receives.
   In the card and approval form, show the summary, code digest and whole body
-  before parameter values, with indices for bound arguments. Preserve escapes
-  across continuation lines. For singles and batches, cap the displayed prompt
-  at 30,000 characters and the complete card at 60,000 JSON characters. Refuse
+  before parameter values, with indices for bound arguments. Prefix each displayed
+  code line with two spaces, its one-based number aligned to the last number,
+  and `: `. Use the same numbering for agent review excerpts. Wrap with
+  `    | ` and no number. Preserve escapes, including `\s{N}`, across wraps.
+  For singles and batches, cap the displayed prompt at 30,000 characters and the
+  measured card at 60,000 JSON characters, including source evidence even when
+  supplied values fit the input limits. Exclude the volatile `confirm` metadata
+  and Revit's bounded selection IDs in the selection record and its picker binding
+  from the card measurement. Measure the preview, count and all caller-supplied
+  IDs. Hash and ticket the full spec. A single reviewed structured call can
+  bind a built-in ID-list picker that defaults to the current selection. Refuse
   oversized proposals with the measured size, limit and advice to shorten or
   split the data. Recheck the limits before approval.
   Refuse a request that contains a key `Ports.known_secrets()` returns, typed plainly

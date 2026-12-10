@@ -297,7 +297,7 @@ def _constant_literals(template, tokens):
     words, literals = [], {}
     for token in tokens:
         if token.context == CODE:
-            words.extend(re.findall(r"@?\w+|::|=>|==|\S", template[token.start:token.end]))
+            words.extend(re.findall(r"@?\w+|::|=>|==|!=|\?\?|\?\.|\S", template[token.start:token.end]))
         elif token.context.endswith("literal"):
             literals[len(words)] = token
             words.append('""')
@@ -314,30 +314,62 @@ def _constant_literals(template, tokens):
 
     def until(start, delimiters):
         end = start
-        while end < len(words) and words[end] not in delimiters:
+        while end < len(words) and words[end] not in delimiters and words[end] not in (")", "]", "}"):
             end = ends.get(end, end) + 1
         return end
 
+    def conditional_assignment(start, end):
+        # A colon after the RHS belongs to the '?' before the assigned name. A
+        # nullable parameter can have a conditional default with its own '?'.
+        nested = 0
+        while start < end:
+            if words[start] == "?":
+                nested += 1
+            elif words[start] == ":":
+                if not nested:
+                    return True
+                nested -= 1
+            start = ends.get(start, start) + 1
+        return False
+
     protected = set()
     stop = 0
+    attribute_end = -2
+    switch_bodies = set()
     for i, word in enumerate(words):
         before = words[i - 1] if i else ""
         if word == "const":
-            stop = until(i + 1, {";"})
+            stop = max(stop, until(i + 1, {";"}))
         elif word == "case":
-            stop = until(i + 1, {":", "when"})
-        elif word == "[" and i in ends and before in ("", "{", "}", ";", "(", ",", "]", "=", "=>", "return"):
+            stop = max(stop, until(i + 1, {":", ";", "when"}))
+        elif word == "is":
+            stop = max(stop, until(i + 1, {",", ";", "?", "??", ":", "&", "|", "^", "==", "!=", "=>", "when",
+                                           "from", "in", "select", "group", "by", "into", "join", "on", "equals",
+                                           "let", "orderby", "where"}))
+        elif word == "{" and before == "switch":
+            switch_bodies.add(i)
+            stop = max(stop, until(i + 1, {"=>", "when"}))
+        elif word == "," and parent.get(i) in switch_bodies:
+            # A comma in a generic call in the previous arm's result is not an arm separator.
+            end = until(i + 1, {"=>", "when", ","})
+            if end < len(words) and words[end] in ("=>", "when"):
+                stop = max(stop, end)
+        elif word == "[" and i in ends and (before in ("", "{", "}", ";", "(", ",", "=", "=>", "return")
+                                            or i - 1 == attribute_end):
             # Attribute sections precede a declaration, a lambda or another attribute.
             after = words[ends[i] + 1:ends[i] + 2]
             if after and (after[0] in ("(", "[") or re.match(r"@?\w", after[0])):
-                stop = max(stop, ends[i])
+                attribute_end = ends[i]
+                stop = max(stop, attribute_end)
         elif word == "=" and i >= 2 and (group := parent.get(i)) is not None and words[group] == "(":
             # A typed name in a parameter list. An assignment argument has no type;
             # for/using/fixed declarations initialize ordinary runtime variables.
-            if (re.fullmatch(r"@?\w+", before) and
+            if (re.fullmatch(r"@?\w+", before) and words[i - 2] != "let" and
                     (re.fullmatch(r"@?\w+", words[i - 2]) or words[i - 2] in ("]", ">", "?", "*", ")"))
                     and (not group or words[group - 1] not in ("for", "using", "fixed"))):
-                stop = max(stop, until(i + 1, {",", ")"}))
+                end = until(i + 1, {",", ";"})
+                if words[i - 2] != "?" or not conditional_assignment(i + 1, end):
+                    stop = max(stop, end)
         if i in literals:
             token = literals[i]
             if i < stop or _UTF8_SUFFIX.match(template, token.end):

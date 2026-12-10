@@ -88,7 +88,7 @@ def test_written_code_runs_after_approval_is_saved_and_a_later_run_uses_the_tool
     assert lines[:4] == ["Task: Count the levels and label the count", "Written by the model",
                          "Save as tool: label_level_count",
                          "Description: Counts levels. Inputs: prefix, factor. Returns prefix and count."]
-    assert '  return new { prefix = "L", count = n * 2 };' in lines
+    assert '  3: return new { prefix = "L", count = n * 2 };' in lines
     assert not ran(revit) and not Ledger().recent() and local.store.load("label_level_count") is None
     out = runner.run(h.collect(h.confirm, session))
     receipt, = data(out, "execution")
@@ -228,8 +228,12 @@ def test_code_proposal_with_short_enough_prompt_refuses_oversize_wire_card(harne
 @pytest.mark.parametrize("code", [
     'const /* note */ string s = ("start" + "{prefix}"); return s;',
     'switch ("name") { case /* note */ ("{prefix}"): return 1; } return 0;',
+    pytest.param('return "name" switch { "other" => 0, "{prefix}" => 1, _ => 2 };', id="switch-arm-pattern"),
+    pytest.param('return "name" is "{prefix}";', id="is-pattern"),
     '[System.Obsolete("use " + "{prefix}")] string F() => ""; return F();',
+    '[System.Diagnostics.DebuggerStepThrough][System.Obsolete("{prefix}")] string F() => ""; return F();',
     'string F(int n, string s = ("{prefix}")) => s; return F(1);',
+    'string F(string? s = true ? "{prefix}" : "") => s; return F();',
     'return "{prefix}"u8.Length;',
 ])
 def test_long_constant_slot_names_parameter_before_compile(code, harness, runner, model, revit):
@@ -239,6 +243,26 @@ def test_long_constant_slot_names_parameter_before_compile(code, harness, runner
     refusal = tool_result(model)
     assert refusal["error"] == "invalid_tool" and "constant" in refusal["message"] and "prefix" in refusal["message"]
     assert not data(events, "spec") and not checked(revit)
+
+
+@pytest.mark.parametrize("code", [
+    pytest.param('var xs = new[] { 1 }; return (from i in xs let n = "{prefix}" select n).First();', id="query-let"),
+    pytest.param('string Read(Dictionary<string, Dictionary<string, object>> j) => '
+                 'j["a"]["{prefix}"] as string; return 1;', id="indexer-as"),
+    pytest.param('bool Read(Dictionary<string, Dictionary<string, object>> j) => '
+                 'j["a"]["{prefix}"] is string; return 1;', id="indexer-is"),
+    pytest.param('string s; return (true ? s = "{prefix}" : "");', id="conditional-assignment"),
+    pytest.param('switch (2) { case 2: break; case 1: goto case 2; } return "{prefix}";', id="last-goto-case"),
+    pytest.param('return 1 switch { 1 when string.IsNullOrEmpty("{prefix}") => "", _ => "{prefix}" };',
+                 id="guard-and-arm-result"),
+    pytest.param('return document.Title is string s && s.Equals("{prefix}");', id="runtime-after-is"),
+    pytest.param('string F<T,U>(string s) => s; return 1 switch { 1 => F<int,int>("{prefix}"), _ => "" };',
+                 id="generic-call-in-arm-result"),
+])
+def test_runtime_string_slots_bind_outside_constant_contexts(code):
+    """Mutation: extend a constant context into a query, indexer, assignment, guard or runtime expression."""
+    bound = written_code._bind_strings(code, [{"name": "prefix", "default": "x" * 500}])
+    assert bound == code.replace('"{prefix}"', '((string)parameters[0])')
 
 
 def test_binding_keeps_short_strings_inline_and_counts_unicode_characters(harness, runner, model, revit):
@@ -509,6 +533,26 @@ def code_spec(code, **save):
                     save={"name": "many_lines", "description": "Does\nmuch.", "code_template": code, **save})
 
 
+def test_code_cannot_supply_a_continuation_or_line_number():
+    """Mutation: render raw code indentation, trust a typed number or number a soft wrap as new code."""
+    source = ["//" + "x" * 398, "", "bool done = false // keep the flag off;", "  | (n > 0);",
+              "/*", "13: text inside a comment", "*/", "", "  // indented", "return done;"]
+    spec = code_spec("\n".join(source))
+    for display in (spec.card(confirmation=False), mcp_server.approval_prompt(spec, None, Redactor())):
+        lines = display.split("Code (10 lines):\n")[1].splitlines()
+        assert "   4:   | (n > 0);" in lines and "   6: 13: text inside a comment" in lines
+        assert lines[1].startswith("    | ") and all(len(line) <= 400 for line in lines)
+        restored = []
+        for line in lines:
+            if line.startswith("    | "):
+                restored[-1] += line[6:]
+            else:
+                prefix = f"  {len(restored) + 1:2}: "
+                assert line.startswith(prefix)
+                restored.append(line[len(prefix):])
+        assert restored == source
+
+
 def test_a_code_card_shows_the_whole_code_and_keeps_its_lines_apart():
     """Mutations: cut the code or a default on the card, drop the digest, build a card for code
     past the limits, or let a control character or a line break inside a field make a card line."""
@@ -523,8 +567,9 @@ def test_a_code_card_shows_the_whole_code_and_keeps_its_lines_apart():
     assert lines[-1] == 'Parameters (this run uses the defaults): label="' + default + '"'
     digest = hashlib.sha256(code.encode()).hexdigest()[:16]
     assert lines[4] == "Code sha256: " + digest and lines[5] == f"Code ({cards.CODE_CARD_LINES} lines):"
-    assert lines[6:-1] == ["  " + line.expandtabs(4).replace("\x1b", "\\u001b") for line in code.splitlines()]
-    assert lines[-2] == "  return 4242;" and "\x1b" not in text and "\t" not in text and "..." not in text
+    assert lines[6:-1] == [f"  {n:3}: " + line.expandtabs(4).replace("\x1b", "\\u001b")
+                           for n, line in enumerate(code.splitlines(), 1)]
+    assert lines[-2] == "  120: return 4242;" and "\x1b" not in text and "\t" not in text and "..." not in text
     for too_long in ("\n".join(["var a = 1;"] * cards.CODE_CARD_LINES + ["return 0;"]),
                      "x" * (cards.CODE_LINE_CHARS + 1) + "\nreturn 0;",
                      "\n".join(["y" * 399] * 20 + ["return 0;" + " " * 20])):
@@ -636,7 +681,7 @@ async def test_harness_code_takes_the_same_pipeline_and_a_person_approves(server
     shown = prompt.message.splitlines()
     assert shown[:4] == ["Task: Count the levels and label the count", "Written by the model",
                          "Save as tool: label_level_count", "Description: " + ARGS["description"]]
-    assert '  return new { prefix = "L", count = n * 2 };' == shown[-2]
+    assert '  3: return new { prefix = "L", count = n * 2 };' == shown[-2]
     assert shown[-1] == 'Parameters (this run uses the defaults): prefix="L", factor=2'
     assert FAKE_KEY not in prompt.message and approval_options(prompt) == {"decline", "once", "all"}
     row, = Ledger().recent()
@@ -745,7 +790,7 @@ async def test_deleting_code_under_the_wide_grant_needs_the_agents_review(server
         assert "This code deletes" in held["card"]["card"].splitlines()
         assert "harness_decline" in held["confirm"]["how"] and "review_reason" in held["confirm"]["how"]
         assert held["review"]["why"] == "code that deletes" and held["review"]["tool"] == "write_code"
-        assert held["review"]["lines"] == ["2: var gone = document.Delete(new ElementId(7L));"]
+        assert held["review"]["lines"] == ["  2: var gone = document.Delete(new ElementId(7L));"]
         assert (held["review"]["session_id"], held["review"]["card_id"]) == (held["session_id"], held["card"]["card_id"])
         assert "harness_confirm" in held["confirm"]["how"] and "card_id" in held["confirm"]["how"]
         assert not ran(revit) and not prompts and host.granted_runs == 0
@@ -854,8 +899,8 @@ async def test_the_prompt_shows_code_of_the_largest_size_to_its_last_line(server
         over = await call(client, "code", **{**ARGS, "code": code + "\nreturn 1;", "parameters": [], "name": "more_lines"})
         assert over["code"] == "code_too_long" and len(prompts) == 1
     shown = prompts[0].message.splitlines()
-    assert shown[-cards.CODE_CARD_LINES:] == ["  " + line for line in code.splitlines()]
-    assert shown[-1] == "  return 4242; // the last line"
+    assert shown[-cards.CODE_CARD_LINES:] == [f"  {n:3}: {line}" for n, line in enumerate(code.splitlines(), 1)]
+    assert shown[-1] == "  120: return 4242; // the last line"
     assert ran(revit)[0]["params"]["code"] == callback(code, expected="doc-1")
 
 

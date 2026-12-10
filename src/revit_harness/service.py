@@ -364,11 +364,11 @@ class Service:
         return None
 
     def _checked_card(self, card, confirm):
-        displayed = bound_card({**card, "confirm": confirm})
+        bound_card(card)
         if keys := self.harness.ports.known_secrets():
             # Replacing even a short key with "[redacted]" can enlarge the wire card.
-            bound_card(Redactor(*keys).clean(displayed))
-        return displayed
+            bound_card(card, clean=Redactor(*keys).clean)
+        return {**card, "confirm": confirm}
 
     def _snapshot(self, thread, session, events=()):
         if p := thread.proposal:
@@ -387,7 +387,7 @@ class Service:
         try:
             return self._snapshot(thread, session, events)
         except ApiError:
-            # The completed card (including approval fields) could not be issued.
+            # The completed card could not be issued.
             thread.proposal = session.ready_card = session.spec = None
             session.model_card = False
             raise
@@ -714,8 +714,9 @@ class Service:
             raise ApiError(403, "excluded_tool", f"{tool} is excluded from unattended execution.")
         # MCP client mode delegates its permission UI to the client. It supplies no card review.
         unattended = self.unattended or (self.approvals.mode == "person" and not self.approvals.person_present)
+        allow_selection = dry_run or self.approvals.prompt is not None
         stream = thread.harness.prepare_call(session, tool, params, task, derived=derived, unattended=unattended,
-                                             read_only=read_only)
+                                             read_only=read_only, allow_selection=allow_selection)
         with entry_timing(1):
             result = await self._drive(thread, session, emit, stream, structured=True)
         if "card" in result and not dry_run:

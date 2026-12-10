@@ -26,7 +26,7 @@ from revit_harness.document_changes import read_status
 from revit_harness.driver import raise_for_status, repeat_advice
 from revit_harness.cards import (
     CODE_LIMITS, VALUE_LIMITS, CodeSpec, OpenViewSpec, bound_card, bound_prompt, code_deletes, code_lingers,
-    code_opaque, escape_controls, line_json,
+    code_opaque, escape_controls, line_json, wrapped_field,
 )
 from revit_harness.errors import ApiError
 from revit_harness.llm import LLMError
@@ -1010,7 +1010,7 @@ class MCPHost:
             result = self.present(result)
             if card := result.get("card"):
                 try:
-                    result["card"] = bound_card(self.redactor.clean(card))
+                    bound_card(card, clean=self.redactor.clean)
                 except ApiError:
                     if call_kind == "write":
                         await self.service.dismiss(sid)
@@ -1600,10 +1600,11 @@ class MCPHost:
         clean = lambda text: escape_controls(_prompt_redact(str(text), self.redactor), max_length=200)
         facts = {"tool": clean(tool), "task": clean(spec.task), "why": why}
         if isinstance(spec, CodeSpec):
-            lines = [(number, line.strip()) for number, line in enumerate(spec.action.code.splitlines(), 1)
+            numbered = spec.code_lines(lambda text: _prompt_redact(text, self.redactor))
+            lines = [shown for line, shown in zip(spec.action.code.splitlines(), numbered)
                      if code_deletes(line) or code_opaque(line) or code_lingers(line)]
             facts.update(tool="write_code", name=clean(tool), lines_total=len(lines),
-                         lines=[f"{number}: {clean(line)}" for number, line in lines[:10]])
+                         lines=["\n".join(wrapped_field(line)) for line in lines[:10]])
             return facts
         params = spec.execution_projection()["params"]
         facts["params"] = {clean(name): _prompt_field(value, self.redactor) for name, value in list(params.items())[:30]}

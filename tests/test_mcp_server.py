@@ -643,6 +643,53 @@ async def _confirm(client, sid, state=None, reply=None):
                                           request_state=state, input_responses=responses)
 
 
+async def test_approval_ticket_covers_ids_beyond_selection_preview(server, model, selection):
+    """Mutation: size the full wire card on MCP, or bind its ticket only to the displayed 20 IDs."""
+    from mcp.client import Client
+
+    host = server()
+    ids = list(range(1000000, 1005000))
+    selection.update(ids=list(map(str, ids)), count=len(ids))
+    async with Client(host.server, mode="2026-07-28", elicitation_callback=ask_each_then(None)) as client:
+        async def propose(**session):
+            plan = {"tool": "zoom_to_elements", "params": {}, "task": "Zoom to the selection"}
+            model.script("planner", tool_turn(("run", plan)))
+            return await call(client, "request", message=plan["task"], **session)
+
+        first = await propose()
+        sid = first["session_id"]
+        ticket = await _confirm(client, sid)
+        prompt = ticket.input_requests["approve"].params.message
+        assert "4,980 more; 5,000 from the current selection" in prompt and str(ids[-1]) not in prompt
+        selection["ids"][-1] = str(ids[-1] + 1)
+        second = await propose(session_id=sid)
+        assert first["card"]["card_id"] != second["card"]["card_id"]
+        fresh = await _confirm(client, sid, ticket.request_state, YES["accept-yes"])
+        assert isinstance(fresh, types.InputRequiredResult) and fresh.request_state != ticket.request_state
+        assert fresh.input_requests["approve"].params.message == prompt
+        assert host.issued[fresh.request_state].binding["card_id"] == second["card"]["card_id"]
+        assert not Ledger().recent()
+
+
+async def test_single_structured_call_approves_5000_selected_ids(server, selection):
+    """Mutation: refuse the reviewed direct picker, measure its full list, or dispatch the preview."""
+    shown = []
+
+    async def approve(ctx, prompt):
+        shown.append(prompt.message)
+        return types.ElicitResult(action="accept", content={"decision": "once"})
+
+    ids = list(map(str, range(1000000, 1005000)))
+    selection.update(ids=ids, count=len(ids))
+    async with connect(server(), approve) as client:
+        done = await call(client, "call", tool="zoom_to_elements", params={})
+    prompt, = shown
+    assert ids[19] in prompt and ids[20] not in prompt and "5,000 from the current selection" in prompt
+    assert done["execution"]["success"] and done["card"]["selection_count"] == 5000
+    row, = Ledger().recent()
+    assert row["params"]["element_ids"] == ",".join(ids)
+
+
 @pytest.mark.parametrize("oversized", ["prompt", "card"])
 async def test_confirm_rechecks_both_limits_on_single_card_before_wide_grant(oversized, server, model, revit, monkeypatch):
     """Mutation: cap only proposals or batches, or check the returned card after a granted write."""
@@ -661,7 +708,7 @@ async def test_confirm_rechecks_both_limits_on_single_card_before_wide_grant(ove
             expected, limit = 30001, 30000
         else:
             card = host.service.threads[sid].proposal.card
-            expected = len(mcp_server.line_json({**card, "confirm": {"allowed": True}}))
+            expected = len(mcp_server.line_json(card))
             card["card"] += "c" * (60001 - expected)
             expected, limit = 60001, 60000
         refusal = await call(client, "confirm", session_id=sid)

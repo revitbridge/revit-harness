@@ -56,7 +56,7 @@ async def bind_card(data, session, *, model=False):
             binding.display = selection_preview(ids, chinese) or f"{compact(value)} ({binding_label(binding, chinese)})"
             spec.parameters.append(binding)
             spec.omitted_defaults.pop(binding.name)
-        check_prompt_size(spec, current().revit.pack_for(spec), current().known_secrets())
+        check_prompt_size(spec, current().revit.pack_for(spec), current().known_secrets(), structured=not model)
     if model:
         data.update(run="confirm", run_reason="lean_needs_person")
     data.update(single_card(spec, data))
@@ -208,7 +208,7 @@ def check_batch_entry(tool, params, derived):
 
 
 async def prepare_pack(tool, params, task, session, *, reads=None, direct=False, derived=(), read_only=False,
-                       unattended=False):
+                       unattended=False, allow_selection=False):
     """Build and validate the same pack spec for model proposals and structured calls."""
     revit = current().revit
     pack = load_pack(tool)
@@ -229,7 +229,8 @@ async def prepare_pack(tool, params, task, session, *, reads=None, direct=False,
     if selection_param and params.get(selection_param["name"]) == "":
         params = {k: v for k, v in params.items() if k != selection_param["name"]}
     check_params(pack, params)
-    if direct and selection_target:
+    if direct and selection_target and (unattended or not allow_selection or not selection_param
+                                        or selection_param["name"] != "element_ids"):
         raise ApiError(422, "selection_target", "This call targets the current selection. Supply explicit element IDs.")
     live_params = [p for p in pack.parameters if p["name"] in params and choice_source(p)]
     if reads is None and (not direct or live_params):
@@ -343,7 +344,7 @@ async def read_prepared(outcome, session, reads):
 
 @timed("prepare")
 async def run_pack(tool, params, task, session, *, reads=None, direct=False, derived=(), read_only=False,
-                   unattended=False):
+                   unattended=False, allow_selection=False):
     outcome = await prepare_pack(tool, params, task, session, reads=reads, direct=direct, derived=derived,
-                                 read_only=read_only, unattended=unattended)
+                                 read_only=read_only, unattended=unattended, allow_selection=allow_selection)
     return await read_prepared(outcome, session, reads) if outcome.read_tool else outcome

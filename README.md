@@ -505,8 +505,10 @@ to preview the write card or `--json` for JSON-line events.
 `--params-json FILE` reads a typed JSON object and `--params-json -` reads
 one from stdin. You can add other named parameters with `--param`. Supply
 each name once. Write numbers as plain ASCII decimals, such as `-300` or
-`3.5`. To use an empty-string default, omit that parameter. A selection
-target requires explicit element IDs. Writes print the card and the receipt's
+`3.5`. To use an empty-string default, omit that parameter. CLI calls that
+execute immediately require explicit element IDs for a selection target.
+In an interactive dry run, an optional built-in ID-list picker can bind the
+current selection. Writes print the card and the receipt's
 coded report. A read-only call prints its result.
 
 An MCP client with those same values can make a structured call in one request.
@@ -518,6 +520,9 @@ harness_call({"tool":"create_level","params":{"name":"L3","elevation":6000}})
 Both interfaces check the pack schema, resolve Revit choices against a fresh
 read, and use the bridge validation, confirmation token and ledger. Neither
 needs a model request. MCP applies the owner's confirmation mode to the call.
+In ask mode, a single call can omit a built-in `element_ids` picker that
+defaults to the current selection. The card binds the selected IDs and
+confirmation checks the live selection again. Box tools keep their corner defaults.
 
 If the designer asked for a level 6 m above zero and the agent converted that to
 millimetres, pass `"derived":["elevation"]` alongside `tool` and `params`. Each
@@ -566,7 +571,7 @@ The harness validates the entries before releasing one `state: "card"`.
 Its `card.kind` is `batch`. The ordered `entries` have a one-based `index`,
 `tool`, supplied `params`, `derived` names and display `lines`. The card
 includes the project identity and the document stamp when available. Its
-`card_id` binds every entry in order. The complete card, including all
+`card_id` binds every entry in order. The batch proposal, including all
 parameter values, display lines and derived marks, must fit in 60,000 JSON characters.
 Careful tools, tools targeting the current selection, written code, unkept
 user tools, and dry runs require separate calls.
@@ -759,9 +764,17 @@ coordinates in its default for the first run, and read it with
 `var points = "{outline}";`. Later calls can supply a different outline.
 
 Single and batch approval prompts allow up to 30,000 displayed characters,
-including escapes and continuation lines. The complete card allows up to
-60,000 JSON characters. An oversized proposal reports the measured size
-and limit so the caller can shorten the data or split it across calls.
+including escapes and continuation lines. The card limit is 60,000 JSON
+characters. It counts the display text, values and source evidence. A direct
+call repeats designer-stated values in its evidence, so a call within the
+16,000-character input limit can still exceed the card limit. The refusal
+reports the measured size and limit. Use shorter values or send fewer per call.
+
+The card measurement excludes the host's current `confirm` field and the
+ID lists copied from Revit's bounded selection into the selection record and
+picker value. The preview and count still contribute to the display limits.
+The card hash and approval ticket cover every selected ID. IDs supplied as
+parameters count toward the input, card and prompt limits.
 
 The code is a C# method body, already inside a transaction, with only
 `document` and `parameters` in scope, ending with `return <object>;`.
@@ -816,8 +829,14 @@ model requests. Nothing is executed before approval.
 The code card uses the bridge's `execute_code` action. It shows the task, the
 line `Written by the model`, the name and description the tool is saved
 under, a digest of the code, the whole code and then the defaults used.
-The approval prompt follows the same order. Code that may delete also
-shows `This code deletes`. Code that calls by name at run time (reflection, a
+The approval prompt follows the same order. Each source line begins with two
+spaces, its one-based number right-aligned to the width of the last number,
+a colon and a space, as in `  12: return count;`. A wrapped line continues
+with four spaces, a vertical bar and a space (`    | `). Only the first
+segment has a number. Tabs expand to four-column stops for display.
+`spec.action.code` carries the executed body with its original whitespace.
+Code excerpts in agent review use the same numbering. Code that may delete
+also shows `This code deletes`. Code that calls by name at run time (reflection, a
 delegate made from a name, an expression tree, `dynamic`, a Revit command
 looked up by id, an enum parsed from text) shows that the
 harness cannot read through it. Code that subscribes to an event (any event:

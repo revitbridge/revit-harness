@@ -16,7 +16,7 @@ from revit_harness.errors import ApiError
 from revit_harness.events import Event
 from revit_harness.service import Approvals, Service
 from revit_harness.trace import Redactor
-from tests.fake_model import tool_turn
+from tests.fake_model import text_turn, tool_turn
 from tests.fake_revit import SNAPSHOT_RESULT, WALL, spec_for
 from tests.test_app_server import initialize, pipe
 from tests.test_command_line import cli, writes
@@ -35,10 +35,110 @@ def test_complete_prompt_and_card_fit_at_the_exact_character_limits():
     assert cards.bound_prompt(prompt) == prompt and cards.bound_card(card) == card
 
 
-@pytest.mark.parametrize("escaped", [r'\"', r'\\\"', r"\u0001"])
+@pytest.mark.parametrize("source,evidence", [
+    ("agent", "agent:derived"), ("designer", "call:element_ids"), ("tool", "result:explicit_picker"),
+])
+def test_selection_size_exemption_follows_the_binding_source(source, evidence, monkeypatch):
+    """Mutation: exempt a typed ID list because its text or its parameter name matches the selection."""
+    ids = list(range(1000000, 1000100))
+    value = ",".join(map(str, ids))
+    binding = {"name": "element_ids", "source": source, "evidence": evidence, "value": value}
+    spec = {"selection": {"document_id": "sample", "element_ids": ids}, "parameters": [binding]}
+    size = len(cards.line_json({"spec": {**spec, "selection": {**spec["selection"], "element_ids": []}}}))
+    monkeypatch.setattr(cards, "CARD_CHARS", size - 1)
+    with pytest.raises(ApiError, match=f"card as JSON has {size} characters"):
+        cards.bound_card({"spec": spec})
+
+
+def test_status_reason_can_change_at_publication_limit(harness, runner, monkeypatch):
+    """Mutation: size a volatile confirm reason after accepting the same card with allowed=true."""
+    available = True
+    service = Service(harness(), Approvals("person", prompt_available=lambda: available))
+
+    def propose():
+        return runner.run(completed(service.call("create_level", {"name": "L3", "elevation": 10}, dry_run=True)))
+
+    first = propose()["card"]
+    assert first["confirm"] == {"allowed": True}
+    monkeypatch.setattr(cards, "CARD_CHARS", len(cards.line_json(first)))
+    second = propose()
+    assert second["card"] == first
+    available = False
+    status = runner.run(service.thread_status(second["session_id"]))["card"]
+    assert status == {**first, "confirm": {"allowed": False, "reason": "client_cannot_ask"}}
+
+
+def test_oversize_redacted_publication_clears_ready_card(harness, runner, monkeypatch):
+    """Mutation: leave the engine's card confirmable after the service refuses its redacted size."""
+    keys = []
+    service = Service(harness(secrets=lambda: keys), "person")
+
+    def propose():
+        return runner.run(completed(service.call("create_level", {"name": "demo" * 20, "elevation": 0}, dry_run=True)))
+
+    card = propose()["card"]
+    monkeypatch.setattr(cards, "CARD_CHARS", len(cards.line_json(card)))
+    keys.append("demo")
+    refused = propose()
+    assert refused["code"] == "invalid_args" and "card as JSON" in refused["text"]
+    sid = refused["session_id"]
+    assert not service.has_pending_card(sid) and "card" not in runner.run(service.thread_status(sid))
+    assert runner.run(completed(service.approval_respond(sid, "approve")))["code"] == "not_ready"
+
+
+def test_planner_measures_prompt_with_source_labels(harness, runner, model, monkeypatch):
+    """Mutation: measure a planner proposal as structured, leaving its source labels out of the prompt."""
+    h = harness()
+    proposal = ("run", {"tool": "create_level", "params": {"name": "L3", "elevation": 30}, "task": "Add L3"})
+
+    def propose():
+        session = h.session()
+        model.script("planner", tool_turn(proposal), text_turn("Done."))
+        return runner.run(h.collect(h.message, session, "Add L3")), session
+
+    events, _ = propose()
+    spec = cards.stored_spec(data(events, "spec")[0]["spec"])
+    pack = h.ports.revit.pack_for(spec)
+    prompt = mcp_server.approval_prompt(spec, pack, Redactor())
+    assert " (from your request)" in prompt and " (chosen by the model)" in prompt
+    without_labels = prompt.replace(" (from your request)", "").replace(" (chosen by the model)", "")
+    monkeypatch.setattr(cards, "PROMPT_CHARS", len(without_labels))
+    model.turns.clear()
+    events, session = propose()
+    assert not data(events, "spec") and h.pending(session) is None
+    assert f"approval prompt has {len(prompt)} characters" in model.requests[-1]["messages"][-1]["content"]
+
+
+@pytest.mark.parametrize("limit,label", [("CARD_CHARS", "card as JSON"), ("PROMPT_CHARS", "approval prompt")])
+def test_engine_confirmation_rechecks_display_limits(harness, runner, monkeypatch, revit, limit, label):
+    """Mutation: rely on MCP to recheck sizes, allowing an embedding host to confirm an oversized card."""
+    h = harness()
+    session = h.session()
+    runner.run(h.collect(h.prepare_call, session, "create_level", {"name": "L3", "elevation": 30}))
+    monkeypatch.setattr(cards, limit, 1)
+    with pytest.raises(ApiError, match=f"displayed {label}"):
+        runner.run(h.collect(h.confirm, session))
+    assert not h.ports.revit.gate._tokens and not writes(revit)
+
+
+def test_stated_values_at_input_limit_get_actionable_card_refusal(harness, runner, local):
+    """Mutation: charge only the values, exempt designer evidence copies or give batch-only advice."""
+    params = {f"p{i}": " " * 3998 for i in range(4)}
+    local.store.solidify("add_notes", "return 1;", description="Add notes",
+                         parameters=[{"name": name, "type": "string", "default": ""} for name in params])
+    service = Service(harness(), "person")
+    refused = runner.run(completed(service.call("add_notes", params, dry_run=True)))
+    assert refused["code"] == "invalid_args" and "card as JSON" in refused["text"]
+    assert "60000" in refused["text"] and "shorter values or fewer values per call" in refused["text"]
+    assert not service.has_pending_card(refused["session_id"])
+    accepted = runner.run(completed(service.call("add_notes", params, derived=list(params), dry_run=True)))
+    assert {p["name"]: p["value"] for p in accepted["card"]["spec"]["parameters"]} == params
+
+
+@pytest.mark.parametrize("escaped", [r'\"', r'\\\"', r"\u0001", r"\s{3998}"])
 @pytest.mark.parametrize("boundary", [400, 794])
 def test_wrapping_preserves_whole_escapes_at_each_boundary(escaped, boundary):
-    """Mutation: split a quote from its odd backslash or cut through a four-digit Unicode escape."""
+    """Mutation: split an escaped quote, a Unicode escape or a counted run of spaces."""
     for cut in range(1, len(escaped)):
         field = "a" * (boundary - cut) + escaped + "tail"
         lines = list(cards.wrapped_field(field))
@@ -46,7 +146,7 @@ def test_wrapping_preserves_whole_escapes_at_each_boundary(escaped, boundary):
         assert "".join(parts) == field and all(len(line) <= 400 for line in lines)
         for part in parts[:-1]:
             assert (len(part) - len(part.rstrip("\\"))) % 2 == 0
-        if escaped.startswith(r"\u"):
+        if escaped.startswith((r"\u", r"\s")):
             assert any(escaped in part for part in parts)
 
 

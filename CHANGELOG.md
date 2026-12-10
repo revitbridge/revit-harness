@@ -316,8 +316,13 @@
   the first run. The sandbox also checks the saved pack's inline defaults.
   A long value in a constant context is refused with its parameter name.
   Single cards and batches share a 30,000-character displayed prompt limit
-  and a 60,000-character JSON card limit. Code cards show the code digest
-  and whole body before the values. Continuation lines keep escapes together.
+  and a 60,000-character JSON card limit. The card measurement includes source
+  evidence and excludes volatile confirmation metadata and ID copies from the
+  current Revit selection. Selection cards cover up to 5,000 elements, including
+  single reviewed calls to built-in ID-list pickers. Code cards show the digest
+  and numbered body before the values. Wrapped code continues with `    | `.
+  Continuation lines keep escapes and counted space runs together. When a
+  constant pattern needs a shorter value, the refusal names the parameter.
   Tool descriptions publish the data and code limits. Long literal lines
   suggest moving data into parameters or wrapping the line.
 

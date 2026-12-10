@@ -507,11 +507,12 @@ def test_bound_move_rechecks_selection(harness, runner, model, selection):
 
 
 def test_large_selection_card_and_execution(harness, runner, model, revit, selection):
+    """Mutation: measure the two full ID copies or hash, ticket and dispatch only the 20 shown IDs."""
     h = harness()
     session = h.session()
     tool = "zoom_to_elements"
-    ids = [*range(1, 22), *range(23, 5002)]
-    preview = ", ".join(map(str, range(1, 21))) + " (+4,980 more; 5,000 from the current selection)"
+    ids = [*range(1000001, 1000022), *range(1000023, 1005002)]
+    preview = ", ".join(map(str, ids[:20])) + " (+4,980 more; 5,000 from the current selection)"
 
     def propose():
         selection.update(ids=list(map(str, ids)), count=len(ids))
@@ -520,7 +521,7 @@ def test_large_selection_card_and_execution(harness, runner, model, revit, selec
         return next(e.data for e in events if e.name == "spec")
 
     first = propose()
-    ids[20] = 22
+    ids[20] = 1000022
     card = propose()
     assert preview in card["card"] and len(card["card"].encode("utf-8")) < 2048
     assert first["card"] == card["card"] and first["card_id"] != card["card_id"]
@@ -550,6 +551,51 @@ def test_large_selection_card_and_execution(harness, runner, model, revit, selec
     id_literal, = [line.strip().removeprefix(prefix).removesuffix(";") for r in revit.requests
                    for line in r.get("params", {}).get("code", "").splitlines() if line.strip().startswith(prefix)]
     assert json.loads(id_literal) == params["element_ids"]
+
+
+ID_LIST_PICKERS = [
+    ("change_type", {"category": "OST_Walls", "type_id": 42}),
+    ("change_type_by_name", {"category": "OST_Walls", "type_name": "OST_Walls-TypeA"}),
+    ("copy_elements", {"x": 10, "y": 0, "z": 0}),
+    ("mirror_elements", {"axis_start_x": 0, "axis_start_y": 0, "axis_end_x": 100, "axis_end_y": 0}),
+    ("move_elements", {"x": 10, "y": 0, "z": 0}),
+    ("rotate_elements", {"angle": 90}),
+    ("set_parameter", {"parameter_name": "Comments", "value": "Checked"}),
+    ("zoom_to_elements", {}),
+]
+
+
+@pytest.mark.parametrize("tool,params", ID_LIST_PICKERS)
+def test_reviewed_direct_call_keeps_5000_live_ids(harness, runner, selection, tool, params):
+    """Mutation: count the ID record or its bound parameter against the card at proposal or status."""
+    ids = list(range(1000000, 1005000))
+    selection.update(ids=list(map(str, ids)), count=len(ids))
+    service = Service(harness(), "person")
+    result = runner.run(completed(service.call(tool, params, dry_run=True)))
+    card = result["card"]
+    assert card["selection_count"] == 5000 and card["spec"]["selection"]["element_ids"] == ids
+    binding, = [p for p in card["spec"]["parameters"] if p["name"] == "element_ids"]
+    assert binding["evidence"] == "tool:current_selection" and binding["value"] == ",".join(map(str, ids))
+    assert "4,980 more; 5,000 from the current selection" in card["card"]
+    assert card["card_id"] == projection_hash(card["spec"])
+    assert runner.run(service.thread_status(result["session_id"]))["card"] == card
+    h = service.harness
+    with pytest.raises(ApiError) as refused:
+        runner.run(h.collect(h.confirm, h.find_session(result["session_id"]), unattended=True))
+    assert refused.value.payload["error"] == "lean_needs_person" and not h.ports.revit.gate._tokens
+
+
+@pytest.mark.parametrize("tool,params", [
+    *ID_LIST_PICKERS, ("select_elements", {}), ("delete_elements", {}), ("select_in_box", {}), ("set_section_box", {}),
+])
+def test_all_id_list_tools_charge_typed_ids(harness, runner, revit, tool, params):
+    """Mutation: exempt caller-supplied values based on the parameter name or ID-list spelling."""
+    service = Service(harness(), "person")
+    ids = ",".join(map(str, range(1000000, 1005000)))
+    for derived in ([], ["element_ids"]):
+        result = runner.run(completed(service.call(tool, params | {"element_ids": ids}, derived=derived, dry_run=True)))
+        assert result["code"] == "invalid_args" and "element_ids has 40001 characters" in result["text"]
+        assert not service.has_pending_card(result["session_id"]) and not revit.requests
 
 
 @pytest.fixture

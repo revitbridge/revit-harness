@@ -429,7 +429,8 @@ class Harness:
                 async for event in stream:
                     yield event
 
-    async def prepare_call(self, session, tool, params, task=None, *, derived=(), read_only=False, unattended=None):
+    async def prepare_call(self, session, tool, params, task=None, *, derived=(), read_only=False, unattended=None,
+                           allow_selection=True):
         """Prepare a structured call on its own session, without resolving a model."""
         with self._turn(session):
             if session.turns and not read_only:
@@ -441,7 +442,7 @@ class Harness:
             session.language = "zh" if session.chinese else "en"
             try:
                 result = await lean_spec.run_pack(tool, params, tool if task is None else task, session, direct=True,
-                                                  derived=derived, read_only=read_only,
+                                                  derived=derived, read_only=read_only, allow_selection=allow_selection,
                                                   unattended=self._options(unattended).unattended)
             except ValueError as exc:
                 raise ApiError(422, "invalid_args", str(exc)) from None

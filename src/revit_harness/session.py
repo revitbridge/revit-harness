@@ -77,8 +77,11 @@ class Session:
     def needs_card_review(self) -> bool:
         if self.ready_card and self.ready_card[1].get("kind") == "batch":
             return any(entry["derived"] for entry in self.ready_card[1]["entries"])
-        return self.model_card or (self.ready_card is not None and any(
-            p.get("source") == "agent" for p in self.ready_card[1].get("parameters", [])))
+        if self.ready_card:
+            spec = self.ready_card[1]
+            if "selection" in spec or any(p.get("source") == "agent" for p in spec.get("parameters", [])):
+                return True
+        return self.model_card
 
     def is_expired(self) -> bool:
         return not self.active() and (time.time() - self.last_active) > TTL_SECONDS

@@ -7,6 +7,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator
 from revit_bridge.capabilities.template import CODE, Lexer
+from revit_bridge.snapshot.selection import MAX_SELECTION
 from revit_bridge.spec.models import ParamBinding, Source, TaskSpec
 from revit_bridge.spec.rules import validate_spec
 
@@ -142,11 +143,27 @@ def line_json(value, **options):
 def _check_display_size(label, size, limit):
     if size > limit:
         raise ApiError(422, "invalid_args", f"The displayed {label} has {size} characters; the limit is {limit}. "
-                       "Shorten the data or split it across calls (send fewer writes per batch).")
+                       "Use shorter values or fewer values per call. For a batch, split it across calls "
+                       "(send fewer writes per batch).")
 
 
-def bound_card(card):
-    _check_display_size("card as JSON", len(line_json(card)), CARD_CHARS)
+def bound_card(card, *, clean=None):
+    # Measure stable proposal data. Confirmation availability belongs to the current host/status.
+    measured = {key: value for key, value in card.items() if key != "confirm"}
+    spec = measured.get("spec", {})
+    if selection := spec.get("selection"):
+        # bind_card records provenance when it copies Revit's selection into a picker.
+        # Keep all other fields, including the preview, evidence and any caller-supplied IDs.
+        parameters = []
+        for binding in spec["parameters"]:
+            if (binding["name"] in ("element_id", "element_ids") and binding["source"] == "tool"
+                    and binding["evidence"] == "tool:current_selection"):
+                binding = {**binding, "value": ""}
+            parameters.append(binding)
+        measured["spec"] = {**spec, "selection": {**selection, "element_ids": []}, "parameters": parameters}
+    if clean:
+        measured = clean(measured)
+    _check_display_size("card as JSON", len(line_json(measured)), CARD_CHARS)
     return card
 
 
@@ -177,8 +194,8 @@ def wrapped_field(field):
         yield field
         return
     prefix, start = "", 0
-    # A backslash and its escaped character (or four hex digits after u) travel together.
-    for token in re.finditer(r"\\(?:u[0-9a-fA-F]{4}|.)|.", field, re.DOTALL):
+    # A real space count fits in a string length. Arbitrarily long digit strings are ordinary text.
+    for token in re.finditer(r"\\(?:u[0-9a-fA-F]{4}|s\{[0-9]{1,19}\}|.)|.", field, re.DOTALL):
         if len(prefix) + token.end() - start > width:
             yield prefix + field[start:token.start()]
             prefix, start = continued, token.start()
@@ -443,12 +460,16 @@ class CodeSpec(CardSpec):
         """The whole code as card lines. Nothing is cut: longer code gets no card (code_too_long)."""
         code = self.action.code
         shown = clean(code) if clean else code
-        # Indentation stays as typed: only characters that are not printable are escaped.
-        return ["  " + "".join(ch if ch.isprintable() else json.dumps(ch)[1:-1] for ch in line.expandtabs(4))
-                for line in shown.splitlines()]
+        lines = shown.splitlines()
+        width = len(str(len(lines)))
+        numbered = []
+        for number, line in enumerate(lines, 1):
+            body = "".join(ch if ch.isprintable() else json.dumps(ch)[1:-1] for ch in line.expandtabs(4))
+            numbered.append(f"  {number:>{width}}: {body}")
+        return numbered
 
     def card_fields(self, clean=None, *, wrap=False):
-        """Keep wire fields whole. For a form, redact them before adding continuation lines."""
+        """Number and wrap code on both surfaces. In a form, redact fields first and wrap values too."""
         tidy = clean or (lambda text: text)
         fields = [f"Task: {escape_controls(tidy(self.task))}", WRITTEN_BY_MODEL]
         if self.deletes():
@@ -463,7 +484,8 @@ class CodeSpec(CardSpec):
         digest = hashlib.sha256(code.encode("utf-8", errors="surrogatepass")).hexdigest()[:16]
         fields.append(f"Code sha256: {digest}")
         fields.append(f"Code ({len(code.splitlines())} lines):")
-        fields.extend(self.code_lines(clean))
+        for line in self.code_lines(clean):
+            fields.extend(wrapped_field(line))
         if self.save.parameters:
             items = [f"{escape_controls(tidy(str(p.get('name'))))}="
                      + escaped_prefix(tidy(json.dumps(p.get("default"), ensure_ascii=False)), json_spaces=True)[0]
@@ -480,7 +502,7 @@ class CodeSpec(CardSpec):
 
 class Selection(BaseModel):
     document_id: str
-    element_ids: list[int]
+    element_ids: list[int] = Field(max_length=MAX_SELECTION)
 
 
 class SelectionSetter(BaseModel):
