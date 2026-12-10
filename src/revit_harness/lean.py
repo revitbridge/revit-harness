@@ -7,7 +7,9 @@ from dataclasses import replace
 
 from revit_bridge.validators.base import extract_ids
 
-from revit_harness.cards import OpenViewAction, OpenViewByIdAction, OpenViewSpec, card_json, escape_controls, view_preview
+from revit_harness.cards import (
+    CODE_LIMITS, VALUE_LIMITS, OpenViewAction, OpenViewByIdAction, OpenViewSpec, card_json, escape_controls, view_preview,
+)
 from revit_harness.context import image_message, image_metadata
 from revit_harness.driver import repeat_advice
 from revit_harness.errors import ApiError
@@ -299,7 +301,7 @@ def functions(shortened, *, can_look=False, can_open_view=False, can_list_views=
                        "get_element_parameters for views. If truncated, narrow the matched list with a filter. "
                        + (SHARED_VIEW_ID_GUIDANCE if can_open_by_id else SHARED_VIEW_GUIDANCE))
     tools = [
-        _function("run", "Read or propose one installed tool.",
+        _function("run", "Read or propose one installed tool. " + VALUE_LIMITS,
                   {"tool": string, "params": obj, "task": string, "repeat": {"type": "boolean"}},
                   required=["tool", "params", "task"]),
         _function("query", query_help, {"kind": {"enum": kinds, "type": "string"}, "args": obj}),
@@ -323,7 +325,7 @@ def functions(shortened, *, can_look=False, can_open_view=False, can_list_views=
                                required=[]))
     if can_write_code:
         tools.append(_function(
-            "write_code", "Propose C# when no installed tool fits. The harness checks it and shows a code card.",
+            "write_code", "Propose C# when no installed tool fits. " + VALUE_LIMITS + " " + CODE_LIMITS,
             {"task": string, "code": string, "name": string, "description": string,
              "parameters": {"type": "array", "items": obj}, "considered": {"type": "array", "items": string}},
             required=list(written_code.REQUIRED)))

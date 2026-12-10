@@ -310,7 +310,7 @@ def test_approval_prompt_structure_for_30_parameters(task):
     lines = mcp_server.approval_prompt(spec, pack, Redactor()).splitlines()
     assert len(lines) == 1 + 30 + bool(task)
     assert lines[:5] == ["Tool: tool\\rname", r'  level_name = "L1\nL2\u2028L3\u0085L4\u202eL5"',
-                         r'  note\nend_x \= 1 = "' + "a" * 200 + '" ... (201 characters, sha256 a92efd82) (not declared by the tool)',
+                         r'  note\nend_x \= 1 = "' + "a" * 201 + '" (not declared by the tool)',
                          r'  items = {"name": "x\u2029y\u2066z"}', r"  length = 5 m\nm"]
     assert lines[5:31] == [f"  p{i} = {i} (not declared by the tool)" for i in range(26)]
     if task:
@@ -352,38 +352,33 @@ def test_prompt_strings_and_name_delimiter(value, shown):
     assert line.split(" = ", 1) == [r"  dim \= size \=", shown + " mm"]
 
 
-def test_approval_prompt_caps_names_and_values_with_full_digest():
+def test_approval_prompt_preserves_names_and_values_with_matching_prefixes():
+    """Mutation: replace distinct tails with a common truncated prefix."""
     prefix = "a" * 200
     first, second = prefix + "\u00e9", prefix + "\u00e8"
     spec = TaskSpec.model_validate(spec_for("tool", **{first: second, second: first, prefix: prefix}))
     pack = SimpleNamespace(parameters=[{"name": p.name} for p in spec.parameters])
-    lines = mcp_server.approval_prompt(spec, pack, Redactor()).splitlines()
-    first_suffix = " ... (201 characters, sha256 d474f9a4)"
-    second_suffix = " ... (201 characters, sha256 42a43a32)"
-    assert lines[1:-1] == [f'  {prefix}{first_suffix} = "{prefix}"{second_suffix}',
-                           f'  {prefix}{second_suffix} = "{prefix}"{first_suffix}', f'  {prefix} = "{prefix}"']
+    lines = mcp_server.approval_prompt(spec, pack, Redactor()).replace("\n    | ", "").splitlines()
+    assert lines[1:-1] == [f'  {first} = "{second}"', f'  {second} = "{first}"', f'  {prefix} = "{prefix}"']
 
 
-def test_prompt_truncates_escaped_text_and_hashes_redacted_text():
-    # The 200th display character would split the escape for the double quote.
+def test_prompt_preserves_escaped_text_after_redaction():
+    """Mutation: cut the escape for the quote after redacting the full key."""
     prefix = "a" * 189 + "[redacted]"
     tail = '"tail'
     redacted = prefix + tail
-    digest = hashlib.sha256(redacted.encode()).hexdigest()[:8]
-    expected = f'"{prefix}" ... ({len(redacted)} characters, sha256 {digest})'
+    expected = json.dumps(redacted)
     for key in (FAKE_KEY, "a-different-fake-credential"):
         assert mcp_server._prompt_field("a" * 189 + key + tail, Redactor(key)) == expected
-    assert mcp_server._prompt_field('"' * 101, Redactor()).startswith('"' + r'\"' * 100 + '" ... (101 characters, ')
+    assert mcp_server._prompt_field('"' * 101, Redactor()) == json.dumps('"' * 101)
 
 
-def test_truncated_object_keeps_json_delimiters_and_uses_redacted_digest():
+def test_long_object_preserves_all_json_values_after_redaction():
+    """Mutation: drop the last item or emit the original key."""
     value = {FAKE_KEY: ['"' * 100, None]}
     redacted = json.dumps({"[redacted]": value[FAKE_KEY]})
-    digest = hashlib.sha256(redacted.encode()).hexdigest()[:8]
     shown = mcp_server._prompt_field(value, Redactor(FAKE_KEY))
-    preview, suffix = shown.split(" ... ")
-    assert json.loads(preview) == {"[redacted]": ['"' * 90]}
-    assert suffix == f"({len(redacted)} characters, sha256 {digest})"
+    assert shown == redacted
 
 
 def test_prompt_text_escapes_line_breaks_and_other_controls():

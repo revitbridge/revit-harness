@@ -566,15 +566,15 @@ The harness validates the entries before releasing one `state: "card"`.
 Its `card.kind` is `batch`. The ordered `entries` have a one-based `index`,
 `tool`, supplied `params`, `derived` names and display `lines`. The card
 includes the project identity and the document stamp when available. Its
-`card_id` binds every entry in order. Display lines share a 60,000-character
-card limit. If the complete parameters and marks cannot fit, send fewer writes.
+`card_id` binds every entry in order. The complete card, including all
+parameter values, display lines and derived marks, must fit in 60,000 JSON characters.
 Careful tools, tools targeting the current selection, written code, unkept
 user tools, and dry runs require separate calls.
 
 Call `harness_confirm` once. With per-card approval or a per-tool grant, the
 designer sees one prompt with the write count, every tool and its derived
-marks. Long field values are shortened to fit 30,000 characters. If the
-prompt still exceeds that limit, the harness asks for fewer writes before
+marks. Long values wrap across indented continuation lines. If the complete
+prompt exceeds 30,000 characters, the harness asks for fewer writes before
 issuing a card.
 
 A conversation or project grant covers stated values. A derived value
@@ -750,6 +750,14 @@ whose current template matches its recorded SHA-256, and
 knows the tool uses `harness_tools` and `harness_call` and never waits on the
 planner.
 
+Each supplied parameter or default can use up to 4000 characters as JSON.
+Each call, including one entry in a batch, can use up to 16000 across its
+effective values. Count the JSON spelling of each value, including string
+quotes and escapes. An override replaces its default in the count. For
+geometry, declare a string parameter such as `outline`, put the serialized
+coordinates in its default for the first run, and read it with
+`var points = "{outline}";`. Later calls can supply a different outline.
+
 The code is a C# method body, already inside a transaction, with only
 `document` and `parameters` in scope, ending with `return <object>;`.
 `{name}` is a placeholder only when `name` is a declared parameter: inside an
@@ -760,8 +768,8 @@ bridge's pack format reads every `{identifier}` as a placeholder, so in the
 template it saves the harness respells such braces without changing what the
 code means: `{x}` becomes `{ x }` in code and comments, the opening brace
 becomes its unicode escape (`\u007b`) in an ordinary string literal, and `{{x}}` in an interpolated
-string gets an empty hole after the doubled brace. The first run uses the code
-as submitted. Such text inside a verbatim, raw or character literal cannot be
+string gets an empty hole after the doubled brace. The first run preserves the
+submitted spelling of those braces. Such text inside a verbatim, raw or character literal cannot be
 kept in a saved tool and is refused with its name (`invalid_tool`).
 
 Problems with the arguments (a missing default, a bad name, a short reason,
@@ -773,18 +781,23 @@ Before any card the harness checks, in this order:
 1. Keys and size. A request that contains a configured key value, typed
    plainly or spelled with character escapes, is refused
    (`secret_in_code`). Code of more than 120 lines or 8,000 characters, or
-   with a line over 400 characters, is refused (`code_too_long`): split the
-   work into smaller tools. The same limits apply to the code after the
-   defaults are filled in.
+   with a line over 400 characters, is refused (`code_too_long`). Wrap long
+   lines or move literal data into parameters. Split work into smaller tools
+   when it exceeds the line count or total code size.
 2. The duplicate guard. A name that exists is refused. Code that an installed
    tool already has, compared with whitespace collapsed, is refused whatever
    name it is given. Tools that may already
    do the task are looked up with the bridge's `match_tool` and `search` and
    by shared words; any that is not listed in `considered` sends the call back
    with the candidates' names and descriptions.
-3. The tool is validated as a bridge pack and its code is rendered with the
-   declared defaults. Every parameter needs a default: the first run uses
-   them.
+3. The harness validates the bridge pack and renders its first run with the
+   declared defaults. If filling string placeholders would exceed the code
+   limits, the first-run body can read strings from the add-in's argument
+   array. The card shows each index, name and full value in declaration order
+   alongside the actual C# body. Read these inputs into ordinary variables.
+   A `const` initializer requires a compile-time value. The same body and
+   arguments go to the compiler check and execution.
+   The saved pack uses the declared placeholders for later calls.
 4. The bridge's sandbox review.
 5. A compile check in Revit that runs nothing. An add-in that cannot compile
    without running gets no `write_code`, and `harness_code` is refused.
@@ -1035,6 +1048,10 @@ The ledger records the execution route in `confirmed_by`.
 | `designer:mcp-call-client` | Structured MCP call approved through the owner's client. |
 | `host:read-only` | Direct read-only pack execution. |
 | `designer` | Default for the Python `Harness.confirm` API. An embedding application can supply its own identity. |
+
+The optional Windows approval window accepts up to 6000 characters for the
+entire prompt and its question. A valid geometry card can exceed that limit.
+The harness returns `prompt_too_long` and keeps the card pending.
 
 The level request below omits the floor plan option, so the prompt shows its default. Sending `null` for that option would show `false (default; the request sent null)`.
 

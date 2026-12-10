@@ -7,21 +7,19 @@ from __future__ import annotations
 
 import asyncio
 import bisect
-import json
 import re
 import secrets
 import tempfile
 from copy import deepcopy
 from pathlib import Path
 
-from revit_bridge.capabilities import ToolStore
+from revit_bridge.capabilities import ToolStore, escape_param_value
 from revit_bridge.capabilities.template import CODE, PLACEHOLDER_RE, STRING, Lexer
 from revit_bridge.revit import sandbox
 from revit_bridge.spec.rules import validate_spec
 
 from revit_harness.cards import (
-    CODE_CARD_CHARS, CODE_CARD_LINES, CODE_LINE_CHARS, DEFAULT_CHARS, DESCRIPTION_LIMIT, TASK_LIMIT, CodeSpec,
-    code_too_long, one_line,
+    CODE_CARD_CHARS, DESCRIPTION_LIMIT, TASK_LIMIT, CodeSpec, code_too_long, one_line, value_size_problems,
 )
 from revit_harness.lean_spec import ToolOutcome
 from revit_harness.packs import STOP_WORDS, ranked_tools, tool_row
@@ -78,6 +76,7 @@ def arguments(args) -> dict:
             or not all(isinstance(item, dict) for item in parameters)):
         problems.append(f"parameters must be a list of at most {MAX_PARAMETERS} parameter objects")
     else:
+        defaults = []
         for number, item in enumerate(parameters, 1):
             # A name is echoed only when it is a plain identifier; anything else is named by position.
             label = item.get("name") if isinstance(item.get("name"), str) and _IDENTIFIER.fullmatch(item["name"]) else None
@@ -85,13 +84,8 @@ def arguments(args) -> dict:
             if "default" not in item or item["default"] is None:
                 problems.append(f"{label} needs a default: the first run uses the defaults")
                 continue
-            try:
-                shown = json.dumps(item["default"], ensure_ascii=False)
-            except (TypeError, ValueError):
-                problems.append(f"the default of {label} must be a JSON value")
-                continue
-            if len(shown) > DEFAULT_CHARS:
-                problems.append(f"the default of {label} must be at most {DEFAULT_CHARS} characters as JSON")
+            defaults.append((f"the default of {label}", item["default"]))
+        problems.extend(value_size_problems(defaults))
     considered = args.get("considered")
     if "considered" in args:
         if (not isinstance(considered, list) or len(considered) > MAX_CONSIDERED
@@ -106,7 +100,7 @@ def arguments(args) -> dict:
                                 f"not fit', with a reason of at least {MIN_REASON_CHARS} characters")
     if problems and isinstance(code, str) and (long := code_too_long(code)):
         # Alone, code that is too long is refused as code_too_long; with other problems it is listed here.
-        problems.append(f"code cannot be shown whole on a card: {long}. Split the work into smaller tools")
+        problems.append(f"code cannot be shown whole on a card: {long}")
     if problems:
         if len(problems) == 1:
             raise ValueError(problems[0] + ".")
@@ -266,10 +260,7 @@ def _too_long(code: str) -> ToolOutcome | None:
     problem = code_too_long(code)
     if problem is None:
         return None
-    return refused("code_too_long",
-                   f"A code card shows the whole code, and this cannot be shown whole: {problem}. Split the work "
-                   f"into smaller tools, each at most {CODE_CARD_LINES} lines and {CODE_CARD_CHARS} characters "
-                   f"with no line over {CODE_LINE_CHARS} characters, and propose them one at a time.")
+    return refused("code_too_long", f"A code card shows the whole code: {problem}.")
 
 
 def _guard(store: ToolStore, request: dict) -> ToolOutcome | None:
@@ -297,9 +288,37 @@ def _guard(store: ToolStore, request: dict) -> ToolOutcome | None:
     return None
 
 
+def _bind_strings(template, parameters):
+    """Use the add-in's argument array for string slots in a validated first-run template."""
+    references = {}
+    for index, param in enumerate(parameters):
+        value = param["default"]
+        reference = f"(string)parameters[{index}]"
+        if isinstance(value, str) and len(escape_param_value(value)) > len(reference):
+            references[param["name"]] = reference
+    parts = []
+    for token in Lexer(template).tokens():
+        text = template[token.start:token.end]
+        if token.context == STRING:
+            terms = []
+            start = 1
+            for slot in PLACEHOLDER_RE.finditer(text):
+                if slot[1] in references:
+                    if start < slot.start():
+                        terms.append('"' + text[start:slot.start()] + '"')
+                    terms.append(references[slot[1]])
+                    start = slot.end()
+            if terms:
+                if start < len(text) - 1:
+                    terms.append('"' + text[start:-1] + '"')
+                text = "(" + " + ".join(terms) + ")"
+        parts.append(text)
+    return "".join(parts)
+
+
 def _render(request: dict):
     """Validate the tool as a bridge pack and render its first run with the declared defaults, in
-    scratch stores that are deleted afterwards. Returns (code, normalized parameters, problems).
+    scratch stores that are deleted afterwards. Returns code, declarations, runtime arguments and problems.
     The saved template is ``request["template"]``, where braces that are plain C# are shielded
     from the bridge. The first run is rendered from the code as submitted: those braces are held
     behind markers while the bridge fills the declared parameters, and put back unchanged."""
@@ -316,15 +335,26 @@ def _render(request: dict):
             code, problems = scratch.render(request["name"], {})
             return code, tool.parameters, problems
 
+        def restore(body):
+            if body is not None:
+                for marker, text in markers.items():
+                    body = body.replace(marker, text)
+            return body
+
         code, parameters, problems = rendered("saved", request["template"])
-        if problems or code is None or not markers:
-            return code, parameters, problems
-        code, _, problems = rendered("first", marked)
-        if problems or code is None:
-            return None, parameters, problems
-        for marker, text in markers.items():
-            code = code.replace(marker, text)
-        return code, parameters, problems
+        if code is not None and not problems and markers:
+            code, _, problems = rendered("first", marked)
+            code = restore(code)
+        values = []
+        if code is not None and not problems and code_too_long(code):
+            # Only the data expansion exceeded the submitted code budget. Keep the saved
+            # pack's normal substitutions, but check, show and run a compact first-run body.
+            bound = _bind_strings(marked, parameters)
+            if bound != marked:
+                code, _, problems = rendered("bound", bound)
+                code = restore(code)
+                values = [p["default"] for p in parameters]
+        return code, parameters, values, problems
 
 
 def _diagnostics(check: dict) -> list[str]:
@@ -354,7 +384,7 @@ async def propose(args, session, *, fingerprint=None, document_id=None, stamp=No
         return refused("unsupported_addin", CANNOT_COMPILE)
     if duplicate := await asyncio.to_thread(_guard, revit.store, request):
         return duplicate
-    code, parameters, problems = await asyncio.to_thread(_render, request)
+    code, parameters, values, problems = await asyncio.to_thread(_render, request)
     if problems or code is None:
         return refused("invalid_tool", one_line("; ".join(problems) or "the code could not be rendered", 1200)
                        + " Every parameter needs a default: the first run uses the defaults. {name} is a "
@@ -365,7 +395,7 @@ async def propose(args, session, *, fingerprint=None, document_id=None, stamp=No
     safe, warnings = sandbox.review(code)
     if not safe:
         return refused("blocked_code", "The sandbox review refused this code: " + one_line("; ".join(warnings), 600))
-    check = await code_checker(revit)(code, [])
+    check = await code_checker(revit)(code, values)
     if not isinstance(check, dict) or check.get("checked") is not True:
         reason = one_line((check.get("reason") if isinstance(check, dict) else None) or "no reason given", 300)
         return refused("not_compiled", f"The add-in did not compile-check this code ({reason}). " + CANNOT_COMPILE)
@@ -383,7 +413,7 @@ async def propose(args, session, *, fingerprint=None, document_id=None, stamp=No
     if not fingerprint or not document_id:
         return refused("revit_unreachable", "Could not identify the project for the code card.")
     spec = CodeSpec(task=request["task"], parameters=[], card_hint=session.entry.card_hint,
-                    action={"kind": "execute_code", "code": code, "code_parameters": []},
+                    action={"kind": "execute_code", "code": code, "code_parameters": values},
                     save={"name": request["name"], "description": request["description"],
                           "code_template": request["template"], "parameters": parameters},
                     snapshot_fingerprint=fingerprint, snapshot_document_id=document_id, snapshot_document_state=stamp,

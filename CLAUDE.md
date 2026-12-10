@@ -17,7 +17,7 @@ uv run revit-harness check --models models.example.yml --harness harness.example
 - `models.py` resolves the planner and named model entries. `profiles.py` loads lean variants and budgets. `llm.py` implements the model transport. `trace.py` records usage and optional redacted request bodies.
 - `ports.py` binds dependencies to the consuming task. `local.py` implements the Revit port, `packs.py` adapts bridge pack data and `direct_reads.py` executes built-in read-only packs. Tests use a private TCP fake in `tests/fake_revit.py`.
 - `session.py` holds bounded conversation state. `questions.py` verifies form answers. `entry.py` supplies client approval hints. `events.py` serializes events and `driver.py` composes form replies and turn outcomes.
-- `service.py` owns threads, streaming, approval decisions and cancellation. `write_batch.py` binds ordered write cards and bounds their displayed lines. `batch_results.py` bounds batch receipts and saves their full evidence on a cut. `auto.py` holds structured-call exclusions and the execution budget. `app_server.py` exposes the protocol as JSON-RPC over stdio.
+- `service.py` owns threads, streaming, approval decisions and cancellation. `write_batch.py` binds ordered writes and limits the size of the complete card. `batch_results.py` bounds batch receipts and saves their full evidence on a cut. `auto.py` holds structured-call exclusions and the execution budget. `app_server.py` exposes the protocol as JSON-RPC over stdio.
 - The terminal (`cli.py`, `console.py`), MCP (`mcp_server.py`) and `bench/` are service clients. The bench measures tasks in fresh sessions and compares saved results.
 
 ## Hard constraints
@@ -83,15 +83,15 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   one ordered, hashed card. Validate every entry before releasing the card.
   Refuse mixed reads and writes, careful tools, selection targets, unkept user
   tools, code and dry runs. Keep complete supplied params and derived marks
-  on a card of at most 60,000 JSON characters. Cut only display lines.
+  and complete display lines on a card of at most 60,000 JSON characters.
   Apply the strictest entry's single-call approval rule once, with no per-tool
   grant option. Check the current project grant when preparing a batch. Its
   card prompt is the only designer decision for the set. A marked entry under
   a wide grant requires agent review of the entire card when the grant can
   cover every entry. Otherwise prompt the designer. Show the entry count in
-  the form title. Fit the prompt within 30,000 characters by shortening
-  field values. Preserve every entry, tool and derived mark. If the prompt
-  cannot fit, refuse the card and ask for fewer writes.
+  the form title. Show every value, entry, tool and derived mark in the
+  approval prompt. If the complete card or its 30,000-character prompt
+  cannot fit, refuse the batch and ask for fewer writes.
   Reserve the entire batch before execution in auto mode or when a grant
   or agent review approved it. Charge only spent tokens. A designer's
   once or all answer consumes no grant capacity for that batch. Refuse an
@@ -120,8 +120,14 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   lacks it. A code card uses the bridge's `execute_code` action, is a model card, is never
   `traceable` and never runs in the auto, client or never modes or with `run --yes`; under the
   designer's grant for every change, code that passes every check runs and is reported. A code
-  card shows the whole code: code past the card's limits gets no card, and nothing cuts it in
-  the prompt. Refuse a request that contains a key `Ports.known_secrets()` returns, typed plainly
+  card shows the whole executed body, up to 120 lines, 8000 characters and 400
+  characters per code line. Parameter defaults and supplied values take up to
+  4000 JSON characters each and 16000 in total per call, including each batch entry.
+  Show the full values on the card and in the approval form. When placeholder
+  expansion would exceed the code limits, bind strings through the existing
+  code argument array. Show its indices and values and compile-check the body
+  with the same arguments that execution receives.
+  Refuse a request that contains a key `Ports.known_secrets()` returns, typed plainly
   or spelled with character escapes; an embedding host with other keys sets `Ports.secrets`. Save code as a tool only after a
   successful run, and record it for the designer's review. The profile flag `write_code` says
   whether written code may run at all; `Entry.planner_code` says whether the planner writes it

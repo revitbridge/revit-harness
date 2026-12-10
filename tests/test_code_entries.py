@@ -204,7 +204,7 @@ def test_every_argument_problem_comes_in_one_refusal():
     bad = {"task": " ", "code": "x = 1;\n" * 130, "name": "Bad-Name", "description": "d" * 501,
            "considered": ["count_by_level: short", "no colon"], "snippet": "private words",
            "parameters": [{"name": "depth", "type": "number"}, {"name": "private words", "type": "string"},
-                          {"name": "wide", "default": "w" * 400}]}
+                          {"name": "wide", "default": "w" * 3999}]}
     with pytest.raises(ValueError) as caught:
         written_code.arguments(bad)
     text = str(caught.value)
@@ -223,7 +223,13 @@ async def test_harness_code_states_its_rules_and_reports_all_problems_at_once(se
     """Mutations: drop a rule from the tool description or a field description, or report one
     problem per call on the MCP route."""
     async with connect(server("ask")) as client:
-        tool = {tool.name: tool for tool in (await client.list_tools()).tools}["harness_code"]
+        tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+        tool = tools["harness_code"]
+        catalog = await call(client, "tools", limit=1)
+        for shown in (catalog["text"], tool.description, tools["harness_tools"].description):
+            for rule in ("4000 JSON characters each", "16000 in total per call", "120 lines",
+                         "8000 characters", "400 characters per line"):
+                assert rule in shown
         fields = tool.input_schema["properties"]
         for rule in ("only document and parameters", "120 lines, 8000 characters and 400 characters per line",
                      "placeholder only when name is a declared parameter", "all other braces are plain C#",

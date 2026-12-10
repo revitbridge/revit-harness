@@ -8,7 +8,9 @@ from revit_bridge.capabilities.schema import optional_element_pick
 from revit_bridge.spec.models import ParamBinding, Source
 from revit_bridge.spec.rules import reconcile
 
-from revit_harness.cards import TASK_LIMIT, AgentBinding, CardSpec, SelectionSpec, one_line, stored_spec, validate_pack_spec
+from revit_harness.cards import (
+    TASK_LIMIT, AgentBinding, CardSpec, SelectionSpec, one_line, stored_spec, validate_pack_spec, value_size_problems,
+)
 from revit_harness.call_timing import timed
 from revit_harness.direct_reads import try_read
 from revit_harness.driver import binding_label, selection_preview
@@ -87,6 +89,10 @@ def omitted_defaults(pack, bindings):
 
 def check_params(pack, params):
     declared = {p["name"]: p for p in pack.parameters}
+    effective = {name: p["default"] for name, p in declared.items() if "default" in p}
+    effective.update(params)
+    if sizes := value_size_problems((f"parameter {name}", value) for name, value in effective.items()):
+        raise ValueError(". ".join(sizes) + ".")
     problems = [f"undeclared parameter {name}" for name in params if name not in declared]
     for name, p in declared.items():
         value, kind = params.get(name), p["type"]

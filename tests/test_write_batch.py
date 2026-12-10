@@ -10,7 +10,7 @@ from mcp import types
 from revit_bridge.evidence.ledger import Ledger
 from revit_bridge.mention_cache import DOCUMENT_STAMP
 
-from revit_harness import mcp_server
+from revit_harness import batch_results, mcp_server
 from revit_harness.errors import ApiError, ProjectCheckError
 from revit_harness.service import Approved, GRANT_IDENTITY
 from revit_harness.project_grants import project_from_roots
@@ -706,10 +706,10 @@ async def test_card_ticket_decides_before_a_new_or_renewed_grant(server, revit, 
             assert not revit.requests and not Ledger().recent()
 
 
-async def test_card_cuts_only_lines_and_refuses_unrepresentable_parameters(server, revit):
-    """Mutation: cut escaped params, hide derived marks, or publish a card larger than 60,000 characters."""
+async def test_card_keeps_complete_display_lines_and_refuses_an_oversized_card(server, revit):
+    """Mutation: cut escaped params or display lines, hide derived marks, or publish a card over 60,000 characters."""
     host = server()
-    values = ['A"\\' * 2800, 'B"\\' * 2800]
+    values = ['A"\\' * 790, 'B"\\' * 790]
     calls = [{"tool": "create_level", "params": {"name": text, "elevation": i}, "derived": ["name"]}
              for i, text in enumerate(values)]
     async with connect(host, accepting([])) as client:
@@ -717,34 +717,77 @@ async def test_card_cuts_only_lines_and_refuses_unrepresentable_parameters(serve
         assert len(json.dumps(card, ensure_ascii=False)) <= 60_000
         for entry, supplied in zip(card["entries"], calls):
             assert entry["params"] == supplied["params"] and entry["derived"] == ["name"]
-            assert "cut by the host:" in "\n".join(entry["lines"])
-        refused = await call(client, "call", calls=calls * 3)
-        assert refused["code"] == "invalid_args" and "card" not in refused and not Ledger().recent()
+            assert json.dumps(supplied["params"]["name"]) in "\n".join(entry["lines"])
+        refused = await call(client, "call", calls=calls * 5)
+        assert refused["code"] == "invalid_args" and "60000" in refused["text"]
+        assert "card" not in refused and not Ledger().recent()
 
 
-async def test_long_prompt_cuts_values_but_keeps_every_numbered_tool_and_derived_field(server, revit):
-    """Mutation: omit cut level zero, hash a short value, or cut off a later entry or its derived mark."""
+async def test_batch_form_shows_whole_defaults_or_requests_fewer_writes(server, revit):
+    """Mutation: shorten a default to fit the form, or omit a later entry or its derived mark."""
     host, prompts = server(), []
     port = host.h.ports.revit
     name = "annotate_floor"
-    params = [{"name": f"field_{i}", "type": "string", "default": "abcdef" * 30} for i in range(9)]
+    params = [{"name": f"field_{i}", "type": "string", "default": "abcdef" * 50} for i in range(3)]
     params.extend([{"name": "note", "type": "string", "default": "ok"}, {"name": "tag", "type": "string"}])
     port.store.solidify(name=name, code="return 1;", description="Annotate a floor", parameters=params)
     port.new_tools.trust(port.store, name)
     calls = [{"tool": name, "params": {"tag": str(i)}, "derived": ["tag"]} for i in range(20)]
     async with connect(host, accepting(prompts, {"decision": "decline"})) as client:
-        card = await call(client, "call", calls=calls)
+        oversize = await call(client, "call", calls=calls)
+        assert oversize["code"] == "invalid_args" and "30000" in oversize["text"] and not prompts
+        card = await call(client, "call", calls=calls[:5])
         refused = await call(client, "confirm", **card_ids(card))
     assert refused["confirm"]["reason"] == "declined" and not Ledger().recent()
     prompt, = prompts
-    assert "20 writes" in prompt.requested_schema["title"]
-    assert "20 writes" in prompt.requested_schema["properties"]["decision"]["title"]
-    assert len(prompt.message) <= 30_000 and 'field_0 = "" ... (180 characters, sha256 ' in prompt.message
-    assert prompt.message.count('  note = "ok" (default, not set by the request)') == 20
+    assert "5 writes" in prompt.requested_schema["title"]
+    assert "5 writes" in prompt.requested_schema["properties"]["decision"]["title"]
+    assert len(prompt.message) <= 30_000 and prompt.message.count('field_0 = "' + "abcdef" * 50 + '"') == 5
+    assert prompt.message.count('  note = "ok" (default, not set by the request)') == 5
     headers = [line for line in prompt.message.splitlines() if ". Tool: " in line]
-    assert headers == [f"{i}. Tool: {name}" for i in range(1, 21)]
+    assert headers == [f"{i}. Tool: {name}" for i in range(1, 6)]
     marked = [line for line in prompt.message.splitlines() if "agent:derived" in line]
-    assert marked == [f'  tag = "{i}" (source: agent, agent:derived)' for i in range(20)]
+    assert marked == [f'  tag = "{i}" (source: agent, agent:derived)' for i in range(5)]
+
+
+@pytest.mark.parametrize("batch", [False, True])
+async def test_kept_tool_counts_supplied_values_and_remaining_defaults_once(batch, server, revit):
+    """Mutation: skip a kept tool or batch entry, omit defaults, or count both a default and its override."""
+    host, prompts = server(), []
+    port = host.h.ports.revit
+    name = "outline_floor"
+    parameters = [{"name": f"loop{i}", "type": "string", "default": str(i) * 3998} for i in range(4)]
+    parameters.append({"name": "end", "type": "int"})
+    port.store.solidify(name=name, code='return "{loop0}";', parameters=parameters, description="Use the floor loops")
+    port.new_tools.trust(port.store, name)
+    async with connect(host, accepting(prompts, {"decision": "decline"})) as client:
+        async def invoke(value):
+            entry = {"tool": name, "params": {"loop0": value, "end": 1}, "derived": ["loop0"]}
+            return await call(client, "call", **({"calls": [entry]} if batch else entry))
+
+        for value, message in (("x" * 3999, "4001 characters as JSON; the limit is 4000"),
+                               ("x" * 3998, "16001 characters as JSON; the limit is 16000")):
+            refused = await invoke(value)
+            assert refused["code"] == "invalid_args" and message in refused["text"]
+            assert "several calls" in refused["text"] and "card" not in refused
+        assert not revit.requests and not prompts
+        # A batch form also includes its omitted defaults in a separate summary.
+        value = "x" * 3997
+        result = await invoke(value)
+        if batch:
+            result = await call(client, "confirm", **card_ids(result))
+        assert result["confirm"]["reason"] == "declined"
+        prompt = prompts[0].message.replace("\n    | ", "")
+        assert json.dumps(value) in prompt and json.dumps(parameters[-2]["default"]) in prompt
+
+
+async def test_read_batch_refuses_oversize_parameter_before_reading_any_entry(server, revit):
+    """Mutation: validate sizes only on write paths or after dispatching the earlier read."""
+    async with connect(server()) as client:
+        result = await call(client, "call", calls=[{"tool": "query_levels", "params": {}},
+                            {"tool": "count_by_level", "params": {"category": "x" * 3999}}])
+        assert result["code"] == "invalid_args" and "4001 characters as JSON; the limit is 4000" in result["text"]
+        assert not revit.requests and not Ledger().recent()
 
 
 async def test_oversize_prompt_fields_refuse_card_and_request_fewer_writes(server, revit):
@@ -756,7 +799,7 @@ async def test_oversize_prompt_fields_refuse_card_and_request_fewer_writes(serve
     port.store.solidify(name=name, code="return 1;", description="Tag a floor", parameters=params)
     port.new_tools.trust(port.store, name)
     async with connect(host, accepting(prompts)) as client:
-        refused = await call(client, "call", calls=[{"tool": name, "params": {}}] * 20)
+        refused = await call(client, "call", calls=[{"tool": name, "params": {}}] * 10)
         assert refused["code"] == "invalid_args" and "prompt" in refused["text"] and "fewer writes" in refused["text"]
         assert "card" not in refused and not host.service.has_pending_card(refused["session_id"])
     assert not prompts and not Ledger().recent()
@@ -785,10 +828,11 @@ async def test_shortened_write_receipts_retain_each_complete_redacted_copy(serve
             assert full["index"] == index and full["execution"]["result"]["Message"] == text
 
 
-async def test_failed_write_preserves_large_unsent_entry_without_a_ledger_run(server, revit):
+async def test_failed_write_preserves_large_unsent_entry_without_a_ledger_run(server, revit, monkeypatch):
     """Mutation: index a nonexistent receipt while cutting a not_run row, or manufacture a token for it."""
     host = server("client")
-    calls = [*entries(1), {"tool": "create_level", "params": {"name": "Z" * 24_000, "elevation": 5000}}]
+    monkeypatch.setattr(batch_results, "BATCH_ENTRY_CHARS", 2000)
+    calls = [*entries(1), {"tool": "create_level", "params": {"name": "Z" * 3000, "elevation": 5000}}]
     floors(revit)
     original = revit.handler
 
@@ -802,7 +846,7 @@ async def test_failed_write_preserves_large_unsent_entry_without_a_ledger_run(se
         done = await call(client, "confirm", **card_ids(await call(client, "call", calls=calls)))
         assert done["state"] == "partial" and len(Ledger().recent()) == 1
         row = done["results"][1]
-        assert row["cut"] and row["status"] == "not_run" and len(json.dumps(row)) <= 20_000
+        assert row["cut"] and row["status"] == "not_run" and len(json.dumps(row)) <= 2000
         full = Ledger().directory / f"batch-{row['evidence_id']}.json"
         assert json.loads(full.read_text(encoding="utf-8"))["params"] == calls[1]["params"]
 

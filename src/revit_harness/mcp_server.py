@@ -24,8 +24,8 @@ from revit_harness.context import RawContext, context_error
 from revit_harness.document_changes import read_status
 from revit_harness.driver import binding_label, raise_for_status, repeat_advice, selection_preview
 from revit_harness.cards import (
-    TASK_LIMIT, CodeSpec, OpenViewSpec, checked_lines, code_deletes, code_lingers, code_opaque, defaults_line,
-    escape_controls, escaped_prefix, line_json,
+    CODE_LIMITS, TASK_LIMIT, VALUE_LIMITS, CodeSpec, OpenViewSpec, checked_lines, code_deletes, code_lingers,
+    code_opaque, defaults_line, escape_controls, escaped_prefix, line_json, wrapped_field,
 )
 from revit_harness.errors import ApiError
 from revit_harness.llm import LLMError
@@ -340,16 +340,14 @@ class Code(Arguments):
     the designer's grant for every change, code that passes every check runs without a prompt and is
     reported. A successful run is saved as the named tool and listed for the designer's review.
     Rules: the code is a C# method body, already inside a transaction, with only document and parameters
-    in scope, ending with return <object>;. At most 120 lines, 8000 characters and 400 characters per
-    line: split larger work into several tools. {name} is a placeholder only when name is a declared
+    in scope, ending with return <object>;. {name} is a placeholder only when name is a declared
     parameter; all other braces are plain C#. Every parameter needs a default. Code an installed tool
     already has is refused. A refusal lists every problem it found."""
 
     task: str = Field(description="One sentence: what the code does.")
     code: str = Field(description="A C# method body: only document and parameters are in scope, a transaction is "
-                                  "open, end with return <object>;. At most 120 lines, 8000 characters, 400 per "
-                                  "line. Write {name} for a declared parameter: inside an ordinary string literal, "
-                                  "or bare for a number or boolean.")
+                                  "open, end with return <object>;. Write {name} for a declared parameter: "
+                                  "inside an ordinary string literal, or bare for a number or boolean. " + CODE_LIMITS)
     name: str = Field(description="snake_case name the tool is saved under: a lowercase letter, then 2 to 63 "
                                   "lowercase letters, digits or _. A name that exists is refused.")
     description: str = Field(description="What the tool does, its inputs and what it returns, in at most 500 characters.")
@@ -358,7 +356,7 @@ class Code(Arguments):
                                               "is not listed is refused with its name.")
     parameters: list[dict] = Field(default_factory=list, description="Optional parameter objects {name, type, "
                                    "description, default, unit}. Every parameter needs a default: the first run "
-                                   "uses the defaults, so set them to this request's values.")
+                                   "uses the defaults, so set them to this request's values. " + VALUE_LIMITS)
     session_id: str | None = Field(None, description=SESSION_ID + " Omit to use a new session.")
 
 
@@ -577,72 +575,19 @@ def _prompt_redact(value, redactor):
     return value
 
 
-def _prompt_literal(value, limit, *, label=False, nested=False):
-    """Return a bounded preview and whether it contains the entire value."""
-    if isinstance(value, str):
-        quote = "" if label else '"'
-        room = limit - 2 * len(quote)
-        if room < 0:
-            return "", False
-        shown, complete = escaped_prefix(value, room, escape="=" if label else '"', json_spaces=nested)
-        return quote + shown + quote, complete
-    if not isinstance(value, (list, dict)):
-        shown = json.dumps(value)
-        if len(shown) > limit:
-            return "" if nested else shown[:limit], False
-        return shown, True
-
-    # Reserve the closing delimiter so the server's suffix always follows the JSON preview.
-    if limit < 2:
-        return "", False
-    is_object = isinstance(value, dict)
-    start, end = ("{", "}") if is_object else ("[", "]")
-    room = limit - 2
-    parts = []
-    for key, item in value.items() if is_object else enumerate(value):
-        prefix = ", " if parts else ""
-        if is_object:
-            key_text, complete = _prompt_literal(key, room - len(prefix), nested=True)
-            if not complete:
-                break
-            prefix += key_text + ": "
-        if len(prefix) >= room:
-            break
-        shown, complete = _prompt_literal(item, room - len(prefix), nested=True)
-        if shown:
-            parts.append(prefix + shown)
-            room -= len(parts[-1])
-        if not complete:
-            break
-    else:
-        return start + "".join(parts) + end, True
-    return start + "".join(parts) + end, False
-
-
-def _prompt_field(value, redactor, *, label=False, chars=200):
+def _prompt_field(value, redactor, *, label=False):
     value = _prompt_redact(value, redactor)
-    quoted = isinstance(value, str) and not label
-    limit = chars + (2 if quoted else 0)
-    shown, complete = _prompt_literal(value, limit, label=label)
-    if not complete:
-        text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
-        digest = hashlib.sha256(text.encode("utf-8", errors="surrogatepass")).hexdigest()[:8]
-        suffix = f" ... ({len(text)} characters, sha256 {digest})"
-        if chars < 200:
-            # A short value can take less space than the truncation notice itself.
-            full, fits = _prompt_literal(value, len(shown) + len(suffix), label=label)
-            if fits:
-                return full
-        shown += suffix
-    return shown
+    if isinstance(value, str):
+        text, _ = escaped_prefix(value, escape="=" if label else '"')
+        return text if label else '"' + text + '"'
+    return escaped_prefix(json.dumps(value, ensure_ascii=False), json_spaces=True)[0]
 
 
-def approval_prompt(spec, pack, redactor, *, structured=False, value_chars=200):
+def approval_prompt(spec, pack, redactor, *, structured=False):
     if isinstance(spec, CodeSpec):
-        # Redact before the card cuts the code, so a cut never leaves part of a key.
-        hint = escape_controls(spec.card_hint) if spec.card_hint else None
-        fields = spec.card_fields(clean=lambda text: _prompt_redact(text, redactor))
-        return checked_lines([line for line in fields if line != hint])
+        # Redact full fields before inserting any display line breaks.
+        fields = spec.card_fields(clean=lambda text: _prompt_redact(text, redactor), wrap=True)
+        return checked_lines(fields[:-1] if spec.card_hint else fields)
     if isinstance(spec, OpenViewSpec):
         # The hint is for the calling agent, not for the designer reading the prompt.
         hint = escape_controls(spec.card_hint) if spec.card_hint else None
@@ -677,7 +622,7 @@ def approval_prompt(spec, pack, redactor, *, structured=False, value_chars=200):
             shown = "(not set; the request sent null; the tool decides)" if sent_null else "(not set; the tool decides)"
         else:
             value = parameter["default"] if unset else params[name]
-            shown = _prompt_field(value, redactor, chars=value_chars)
+            shown = _prompt_field(value, redactor)
             if unset or (binding and binding.source == "default"):
                 defaults.append(f"{name_label}={shown}")
             if unit := parameter.get("unit"):
@@ -705,7 +650,7 @@ def approval_prompt(spec, pack, redactor, *, structured=False, value_chars=200):
         raise ApiError(422, "invalid_spec", "Invalid approval prompt fields.")
     if selection:
         lines.extend(_prompt_redact(line, redactor) for line in spec.selection_lines())
-    return checked_lines(lines)
+    return checked_lines([part for line in lines for part in wrapped_field(line)])
 
 
 class MCPHost:
@@ -772,6 +717,9 @@ class MCPHost:
             # dropped every field outside an allOf, so their model never saw "message".
             schema = model.model_json_schema()
             description = " ".join(schema.pop("description").split()) + " " + RULE
+            if model in (Tools, Code, Call):
+                limits = VALUE_LIMITS if model is Call else VALUE_LIMITS + " " + CODE_LIMITS
+                description = limits + " " + description
             output = STATUS_RESULT if model is Status else TOOLS_RESULT if model is Tools else TURN_RESULT
             tools.append(types.Tool(name=name, description=description, input_schema=schema,
                                     output_schema=output,
@@ -1221,8 +1169,8 @@ class MCPHost:
                 row["pending_review"] = True
             rows.append(row)
         shown = f"{len(rows)} of {len(matched)} matching tools" if query else f"{len(rows)} of {len(installed)} installed tools"
-        text = (f"{shown}. Call one with harness_call and its declared parameters. If none fits, write the code and "
-                "submit it with harness_code.")
+        text = (f"{shown}. {VALUE_LIMITS} {CODE_LIMITS} Call one with harness_call and its declared parameters. "
+                "If none fits, write the code and submit it with harness_code.")
         return {"tools": rows, "total": len(installed), "matched": len(matched), "text": text}
 
     def next_step(self, result):
@@ -1311,18 +1259,18 @@ class MCPHost:
         header = f"Batch {batch.spec_hash()} ({len(batch.entries)} writes)"
         if batch.task:
             header += "\nTask: " + _prompt_field(batch.task, self.redactor, label=True)
-        packs = [self.h.ports.revit.pack_for(e.spec) for e in batch.entries]
-        for value_chars in (200, 64, 16, 0):
-            messages = [header]
-            for i, (entry, pack) in enumerate(zip(batch.entries, packs), 1):
-                part = approval_prompt(entry.spec, pack, self.redactor, structured=True, value_chars=value_chars)
-                if part is None:
-                    raise ApiError(422, "prompt_unsafe", f"Cannot display the fields for entry {i}.")
-                messages.append(f"{i}. {part}")
-            prompt = "\n".join(messages)
-            if len(prompt) <= BATCH_PROMPT_CHARS:
-                return prompt
-        raise ApiError(422, "invalid_args", "The batch approval prompt exceeds its limit. Send fewer writes.")
+        messages = [header]
+        for i, entry in enumerate(batch.entries, 1):
+            pack = self.h.ports.revit.pack_for(entry.spec)
+            part = approval_prompt(entry.spec, pack, self.redactor, structured=True)
+            if part is None:
+                raise ApiError(422, "prompt_unsafe", f"Cannot display the fields for entry {i}.")
+            messages.append(f"{i}. {part}")
+        prompt = "\n".join(messages)
+        if len(prompt) > BATCH_PROMPT_CHARS:
+            raise ApiError(422, "invalid_args", f"The complete batch approval prompt has {len(prompt)} characters; "
+                           f"the limit is {BATCH_PROMPT_CHARS}. Send fewer writes.")
+        return prompt
 
     @timed("approval")
     async def prompt(self, spec, pack, structured):

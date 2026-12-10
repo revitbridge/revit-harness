@@ -10,7 +10,7 @@ from revit_harness import lean_spec
 from revit_harness.call_timing import entry_timing
 from revit_harness.cards import TASK_LIMIT, CardSpec, line_json, one_line
 from revit_harness.errors import ApiError
-from revit_harness.lean_context import Reads, bounded_result, choice_source
+from revit_harness.lean_context import Reads, choice_source
 from revit_harness.snapshots import project_snapshot
 
 
@@ -70,33 +70,11 @@ class BatchSpec(BaseModel):
 
 
 def bound_card(card):
-    """Share the available JSON characters across displays. Never cut a binding or a mark."""
-    if len(line_json(card)) <= CARD_CHARS:
-        return card
-    entries = card["entries"]
-    displays = [e["lines"] for e in entries]
-    for entry in entries:
-        entry["lines"] = []
-    remaining = CARD_CHARS - len(line_json(card))
-    sizes = sorted((len(line_json(lines)) - 2, i) for i, lines in enumerate(displays))
-    for n, (size, i) in enumerate(sizes):
-        room = remaining // (len(entries) - n)
-        lines = displays[i]
-        if size > room:
-            original = "\n".join(lines)
-            low, high = 0, min(room, len(original) - 1)
-            while low < high:
-                mid = (low + high + 1) // 2
-                if len(line_json(bounded_result(original, mid).splitlines())) - 2 <= room:
-                    low = mid
-                else:
-                    high = mid - 1
-            lines = bounded_result(original, low).splitlines()
-            size = len(line_json(lines)) - 2
-            if size > room:
-                raise ApiError(422, "invalid_args", "The complete batch parameters exceed the card limit. Send fewer writes.")
-        entries[i]["lines"] = lines
-        remaining -= size
+    """Publish complete bindings and display lines together or refuse the batch."""
+    size = len(line_json(card))
+    if size > CARD_CHARS:
+        raise ApiError(422, "invalid_args", f"The complete batch card has {size} characters as JSON; "
+                       f"the limit is {CARD_CHARS}. Send fewer writes.")
     return card
 
 

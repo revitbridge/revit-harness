@@ -218,6 +218,7 @@ async def test_mcp_auto_excludes_before_revit(tool, params, server, monkeypatch,
 @pytest.mark.anyio
 @pytest.mark.parametrize("count", [60, 61])
 async def test_mcp_call_ask_prompt_limits(count, server):
+    """Mutation: shorten a value in an otherwise displayable form or drop the limit on named fields."""
     host = server()
     store = host.h.ports.revit.store
     path = store.path_of("create_level")
@@ -238,10 +239,9 @@ async def test_mcp_call_ask_prompt_limits(count, server):
         result = await call(client, "call", tool="create_level", params={"name": name, "elevation": 6000})
     if count == 60:
         lines, = prompts
-        digest = hashlib.sha256(name.encode()).hexdigest()[:8]
-        assert f'  name = "{name[:200]}" ... (201 characters, sha256 {digest})' in lines
+        assert f'  name = "{name}"' in lines
         assert "  create_plan_view = false (default, not set by the request)" in lines
-        assert sum(line.startswith("  ") for line in lines) == count
+        assert sum(line.startswith("  ") and not line.startswith("    | ") for line in lines) == count
         assert result["confirm"]["reason"] == "declined"
     else:
         assert not prompts and result["confirm"]["reason"] == "prompt_unsafe"

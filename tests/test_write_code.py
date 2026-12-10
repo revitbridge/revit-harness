@@ -5,6 +5,7 @@ import time
 
 import pytest
 from mcp import types
+from revit_bridge.capabilities import escape_param_value
 from revit_bridge.evidence.ledger import Ledger
 
 from revit_harness import cards, mcp_server, written_code
@@ -16,7 +17,7 @@ from revit_harness.trace import Redactor
 from tests.fake_model import FAKE_KEY, text_turn, tool_turn
 from tests.fake_revit import FakeRevit, with_check_code
 from tests.test_engine import data, harness
-from tests.test_mcp_server import approval_options, anyio_backend, connect, server
+from tests.test_mcp_server import YES, _confirm, approval_options, anyio_backend, ask_each_then, connect, server
 
 MARK = "LabelMarker"
 CODE = ("// " + MARK + "\n"
@@ -151,6 +152,102 @@ def test_the_harness_refuses_a_duplicate_tool(harness, runner, model, revit, loc
     assert len(data(events, "spec")) == 1 and len(checked(revit)) == 1
 
 
+@pytest.mark.anyio
+async def test_geometry_default_is_checked_shown_and_dispatched_whole(server, revit):
+    """Mutations: count coordinates as code, truncate a prompt, or save the first run's positional code as a pack."""
+    outline = ("1.25,2.75;" * 56)[:-2]
+    assert len(json.dumps(outline)) == 560
+    args = {**ARGS, "code": '// ' + MARK + '\nreturn "wall:{prefix}/{prefix}";',
+            "parameters": [{**ARGS["parameters"][0], "default": outline}]}
+    host, prompts = server("ask"), []
+    async with connect(host, accepting(prompts)) as client:
+        result = await call(client, "code", **args)
+        assert result["execution"]["saved_tool"]["saved"]
+        action = result["card"]["spec"]["action"]
+        code = action["code"]
+        assert code.endswith('return ("wall:" + (string)parameters[0] + "/" + (string)parameters[0]);')
+        assert action["code_parameters"] == [outline] and cards.code_too_long(code) is None
+        assert checked(revit)[-1]["params"] == {"code": code, "parameters": [outline]}
+        assert ran(revit)[-1]["params"]["code"] == callback(code, expected="doc-1")
+        assert ran(revit)[-1]["params"]["parameters"] == [outline]
+        field = 'parameters[0] = prefix=' + json.dumps(outline)
+        assert field in result["card"]["card"] and "\n    | " in prompts[0].message
+        assert field in prompts[0].message.replace("\n    | ", "") and code.splitlines()[-1] in prompts[0].message
+        pack = host.h.ports.revit.store.load(ARGS["name"])
+        assert pack.code_template == args["code"] and pack.parameters[0]["default"] == outline
+        host.h.ports.revit.new_tools.trust(host.h.ports.revit.store, pack.name)
+        replacement = "3,5;" * 750
+        later = await call(client, "call", tool=pack.name, params={"prefix": replacement}, derived=["prefix"])
+        assert later["execution"]["success"] and len(ran(revit)) == 2
+        assert json.dumps(replacement) in prompts[-1].message.replace("\n    | ", "")
+        rendered = args["code"].replace("{prefix}", escape_param_value(replacement))
+        assert ran(revit)[-1]["params"]["code"] == callback(rendered, expected="doc-1")
+
+
+def test_defaults_count_json_quotes_escapes_and_the_exact_total(harness, runner, model, revit):
+    """Mutation: count raw text, include parameter names in the total, or charge repeated slots twice."""
+    values = ['"' * 1999, "b" * 3998, "c" * 3998, "d" * 3998]
+    parameters = [{"name": f"wall_{i}", "type": "string", "default": value} for i, value in enumerate(values)]
+    code = '\n'.join([f'var wall{i} = "{{wall_{i}}}";' for i in range(4)] + ['return wall0 + "{wall_0}";'])
+    args = {**ARGS, "parameters": parameters, "code": code}
+    _, events = propose(harness(), runner, model, args)
+    card, = data(events, "spec")
+    assert checked(revit)[-1]["params"]["parameters"] == values
+    assert card["spec"]["action"]["code_parameters"] == values
+    for value in values:
+        assert json.dumps(value) in card["card"]
+    with pytest.raises(ValueError, match="4001 characters as JSON; the limit is 4000") as over:
+        written_code.arguments({**args, "parameters": [{**parameters[0], "default": values[0] + "x"}]})
+    assert "several parameters or several calls" in str(over.value)
+    with pytest.raises(ValueError, match="16001 characters as JSON; the limit is 16000") as total:
+        written_code.arguments({**args, "parameters": [*parameters, {"name": "extra", "type": "int", "default": 1}]})
+    assert "several calls" in str(total.value)
+
+
+@pytest.mark.parametrize("line,literal", [
+    ('return "' + 'x' * 410 + '";', True),
+    ("double[] xy = {" + ", ".join(["-0.25", "3e+2"] * 40) + "};", True),
+    ("return " + "value123 + " * 40 + "end;", False),
+    ("// coordinates: " + "1,2,3 " * 75, False),
+])
+def test_long_lines_get_advice_for_their_tokens_even_alongside_argument_errors(line, literal):
+    """Mutation: classify comments or identifier digits as data, or recommend splitting tools for a long line."""
+    message = written_code._too_long(line).result["message"]
+    with pytest.raises(ValueError) as combined:
+        written_code.arguments({**ARGS, "code": line, "name": "BAD"})
+    for text in (message, str(combined.value)):
+        assert "wrap the line" in text and "smaller tools" not in text
+        assert ("move the data into a parameter (up to 4000 characters each)" in text) == literal
+
+
+@pytest.mark.anyio
+async def test_changing_last_coordinate_invalidates_code_card_hash_and_approval_ticket(server, revit, model):
+    """Mutation: bind the ticket or card ID only to the compact C# or the displayed value prefix."""
+    from mcp.client import Client
+
+    host = server("ask", planner_code=True)
+    async with Client(host.server, mode="2026-07-28", elicitation_callback=ask_each_then(None)) as client:
+        async def propose_value(value, **session):
+            args = {**ARGS, "parameters": [{**ARGS["parameters"][0], "default": value}, ARGS["parameters"][1]]}
+            model.script("planner", tool_turn(("write_code", args)))
+            return await call(client, "request", message=ARGS["task"], **session)
+
+        value = "1," * 1499 + "23"
+        first = await propose_value(value)
+        sid = first["session_id"]
+        ticket = await _confirm(client, sid)
+        changed = value[:-1] + "4"
+        second = await propose_value(changed, session_id=sid)
+        assert first["card"]["spec"]["action"]["code"] == second["card"]["spec"]["action"]["code"]
+        assert first["card"]["card_id"] != second["card"]["card_id"]
+        fresh = await _confirm(client, sid, ticket.request_state, YES["accept-yes"])
+        assert isinstance(fresh, types.InputRequiredResult) and fresh.request_state != ticket.request_state
+        for form, data_value in ((ticket, value), (fresh, changed)):
+            message = form.input_requests[mcp_server.APPROVAL_KEY].params.message.replace("\n    | ", "")
+            assert json.dumps(data_value) in message
+        assert not ran(revit) and not Ledger().recent()
+
+
 def test_code_an_installed_tool_already_has_is_refused_under_any_name(harness, runner, model, revit, local):
     """Mutations: compare the code as typed so that spacing hides a copy, or let considered or a
     new name and task excuse identical code."""
@@ -192,13 +289,11 @@ def test_similar_tools_come_from_the_bridge_match_and_the_word_overlap(local):
     ({"name": "Bad-Name"}, "invalid_args", 0),
     ({"considered": ["count_by_level"]}, "invalid_args", 0),
     ({"considered": ["count_by_level: does not fit"]}, "invalid_args", 0),  # a reason of under 20 characters
-    ({"parameters": [{"name": "prefix", "type": "string", "description": "label", "default": "L" * 399},
+    ({"parameters": [{"name": "prefix", "type": "string", "description": "label", "default": "L" * 3999},
                      ARGS["parameters"][1]]}, "invalid_args", 0),  # the card shows every default whole
     ({"code": "\n".join(["var a = 1;"] * 120 + ["return a;"])}, "code_too_long", 0),
     ({"code": "\n".join(["// " + "y" * 396] * 20 + ["return 1;"])}, "code_too_long", 0),  # 8009 characters
     ({"code": "var a = " + "1 + " * 99 + "1;\nreturn a;"}, "code_too_long", 0),
-    ({"code": "return \"{prefix}\";", "parameters": [
-        {"name": "prefix", "type": "string", "description": "label", "default": "p" * 395}]}, "code_too_long", 0),
     ({"description": "x" * 501}, "invalid_args", 0),
 ])
 def test_refused_code_goes_back_to_the_model_and_never_reaches_revit(change, error, sent, harness, runner, model, revit):
@@ -213,7 +308,8 @@ def test_refused_code_goes_back_to_the_model_and_never_reaches_revit(change, err
     if error == "blocked_code":
         assert "System.IO" in refusal["message"]
     if error == "code_too_long":
-        assert "Split the work into smaller tools" in refusal["message"] and "120 lines" in refusal["message"]
+        advice = "wrap the line" if "line 1 has" in refusal["message"] else "Split the work into smaller tools"
+        assert advice in refusal["message"]
     if error == "compile_failed":
         assert refusal["diagnostics"] == ["line 1, column 8: CS0103 The name 'undefined_name' does not exist "
                                           "in the current context"]

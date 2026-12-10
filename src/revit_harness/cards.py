@@ -5,7 +5,8 @@ import re
 import unicodedata
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator
+from revit_bridge.capabilities.template import CODE, Lexer
 from revit_bridge.spec.models import ParamBinding, Source, TaskSpec
 from revit_bridge.spec.rules import validate_spec
 
@@ -21,7 +22,12 @@ DESCRIPTION_LIMIT = 500      # characters of a written tool's description
 CODE_CARD_LINES = 120
 CODE_CARD_CHARS = 8000
 CODE_LINE_CHARS = 400
-DEFAULT_CHARS = 400          # a written tool's parameter default, as JSON
+VALUE_CHARS = 4000
+CALL_VALUE_CHARS = 16000
+VALUE_LIMITS = (f"Parameter defaults and supplied values take up to {VALUE_CHARS} JSON characters each "
+                f"and {CALL_VALUE_CHARS} in total per call.")
+CODE_LIMITS = (f"Written C# allows up to {CODE_CARD_LINES} lines, {CODE_CARD_CHARS} characters "
+               f"and {CODE_LINE_CHARS} characters per line.")
 WRITTEN_BY_MODEL = "Written by the model"
 CODE_DELETES = "This code deletes"
 CODE_OPAQUE = "This code calls by name at run time: the harness cannot read through it"
@@ -62,6 +68,26 @@ _COMMENTS_AND_DIRECTIVES = re.compile(r"/\*.*?\*/|//[^\r\n]*|^[^\S\r\n]*\#[^\r\n
 
 def compact(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def value_size_problems(items):
+    """Count each effective value's JSON spelling once, including string quotes and escapes."""
+    problems = []
+    total = 0
+    advice = "Split the data across several parameters or several calls"
+    for label, value in items:
+        try:
+            size = len(json.dumps(value, ensure_ascii=False, allow_nan=False))
+        except (TypeError, ValueError, RecursionError):
+            problems.append(f"{label} must be a JSON value")
+            continue
+        total += size
+        if size > VALUE_CHARS:
+            problems.append(f"{label} has {size} characters as JSON; the limit is {VALUE_CHARS}. {advice}")
+    if total > CALL_VALUE_CHARS:
+        problems.append(f"the parameter values total {total} characters as JSON; the limit is {CALL_VALUE_CHARS}. "
+                        "Split the data across several calls")
+    return problems
 
 
 def one_line(value, limit):
@@ -118,6 +144,15 @@ def checked_lines(fields):
     if rendered != fields or any(not line.isprintable() for line in rendered):
         raise ApiError(422, "invalid_spec", "An approval field contains a line break or control character.")
     return text
+
+
+def wrapped_field(field):
+    """Wrap one escaped approval field. Only the renderer can start a continuation line."""
+    width = 400
+    continued = "    | "
+    yield field[:width]
+    for start in range(width, len(field), width - len(continued)):
+        yield continued + field[start:start + width - len(continued)]
 
 
 def defaults_line(items, chinese):
@@ -299,16 +334,35 @@ def code_lingers(code):
     return False
 
 
+_NUMBER = r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?[fFdDmMuUlL]*"
+_NUMBER_LIST = re.compile(rf"(?<![\w.]){_NUMBER}(?:\s*,\s*{_NUMBER})+(?!\w)")
+
+
+def _mostly_literal(line):
+    literal = 0
+    try:
+        for token in Lexer(line).tokens():
+            if token.context.endswith("string literal"):
+                literal += token.end - token.start
+            elif token.context == CODE:
+                literal += sum(m.end() - m.start() for m in _NUMBER_LIST.finditer(line, token.start, token.end))
+    except ValueError:
+        return False
+    return literal * 2 > len(line.strip())
+
+
 def code_too_long(code):
     """Why this code cannot be shown whole on a card, or None."""
     lines = code.splitlines()
     if len(lines) > CODE_CARD_LINES:
-        return f"it has {len(lines)} lines; the limit is {CODE_CARD_LINES}"
+        return f"it has {len(lines)} lines; the limit is {CODE_CARD_LINES}. Split the work into smaller tools"
     if len(code) > CODE_CARD_CHARS:
-        return f"it has {len(code)} characters; the limit is {CODE_CARD_CHARS}"
+        return f"it has {len(code)} characters; the limit is {CODE_CARD_CHARS}. Split the work into smaller tools"
     for number, line in enumerate(lines, 1):
         if len(line) > CODE_LINE_CHARS:
-            return f"line {number} has {len(line)} characters; the limit is {CODE_LINE_CHARS}"
+            advice = (f"move the data into a parameter (up to {VALUE_CHARS} characters each) or wrap the line"
+                      if _mostly_literal(line) else "wrap the line")
+            return f"line {number} has {len(line)} characters; the limit is {CODE_LINE_CHARS}; {advice}"
     return None
 
 
@@ -325,6 +379,17 @@ class CodeSpec(CardSpec):
     """A card for code the model wrote: the bridge's ``execute_code`` action plus the tool it is
     saved as. The action's code is the template rendered with the declared defaults."""
     save: SavedTool
+
+    @model_validator(mode="after")
+    def check_defaults(self):
+        defaults = [p.get("default") for p in self.save.parameters]
+        problems = value_size_problems((f"the default of parameter {p.get('name')}", p.get("default"))
+                                       for p in self.save.parameters)
+        if problems:
+            raise ValueError(". ".join(problems))
+        if self.action.code_parameters and compact(self.action.code_parameters) != compact(defaults):
+            raise ValueError("The code arguments must match the displayed defaults in declaration order.")
+        return self
 
     @field_validator("action")
     @classmethod
@@ -352,9 +417,8 @@ class CodeSpec(CardSpec):
         return ["  " + "".join(ch if ch.isprintable() else json.dumps(ch)[1:-1] for ch in line.expandtabs(4))
                 for line in shown.splitlines()]
 
-    def card_fields(self, clean=None):
-        """Every field is shown whole, so redacting the finished text hides a secret as well as
-        ``clean`` does here, field by field."""
+    def card_fields(self, clean=None, *, wrap=False):
+        """Keep wire fields whole. For a form, redact them before adding continuation lines."""
         tidy = clean or (lambda text: text)
         fields = [f"Task: {escape_controls(tidy(self.task))}", WRITTEN_BY_MODEL]
         if self.deletes():
@@ -367,10 +431,13 @@ class CodeSpec(CardSpec):
         fields.append(f"Description: {escape_controls(tidy(self.save.description))}")
         if self.save.parameters:
             items = [f"{escape_controls(tidy(str(p.get('name'))))}="
-                     + escape_controls(tidy(json.dumps(p.get("default"), ensure_ascii=False)))
+                     + escaped_prefix(tidy(json.dumps(p.get("default"), ensure_ascii=False)), json_spaces=True)[0]
                      + (" " + escape_controls(tidy(str(p["unit"]))) if p.get("unit") else "")
                      for p in self.save.parameters]
-            fields.append("Parameters (this run uses the defaults): " + ", ".join(items))
+            values = ([f"  parameters[{i}] = {item}" for i, item in enumerate(items)] if self.action.code_parameters
+                      else ["Parameters (this run uses the defaults): " + ", ".join(items)])
+            for value in values:
+                fields.extend(wrapped_field(value) if wrap else [value])
         code = self.action.code
         digest = hashlib.sha256(code.encode("utf-8", errors="surrogatepass")).hexdigest()[:16]
         fields.append(f"Code sha256: {digest}")
