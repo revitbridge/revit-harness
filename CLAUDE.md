@@ -213,8 +213,14 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   valid unexpired rows and match revocations only against those rows. Conversation and project grants for everything use the existing
   careful-card checks and session run limit. Without client forms keep the previous approval
   behavior. Bound client form waits and open form tickets to `FORM_WAIT_SECONDS` (120 by default,
-  owner flag `mcp --form-wait`, 0 disables). A timeout leaves the decision pending and
-  tells the caller to inform the designer and send the same call again to show the form. Before
+  owner flag `mcp --form-wait`, 0 disables). A timeout leaves the decision pending.
+  On legacy clients keep listening for up to `FORM_LATE_SECONDS` (1800). Tell the
+  caller the form is open and to repeat the call later. Reuse the original request.
+  Match the displayed pending rows, the undecided mode's roots and project, or the
+  session and question ID. Apply a write decision only on foreground confirmation
+  of the same session, card ID and exact prompt. A grant cannot supersede an
+  outstanding decision. Record late declines. Stop listeners at connection shutdown.
+  On ticket clients an expired ticket requires an explicit retry for a new form. Before
   the mode choice it releases the conversation lock without planning. A ticket-based reply
   requires a one-time ticket this server issued for that session. Approval requires the
   same card, exact prompt text and offered decision schema. On an unexpired ticket,
@@ -226,6 +232,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   approves. A card too long for the window is refused as `prompt_too_long`, never as declined. Tests never open a real window.
 - Once a write starts, let it finish. Retry cancellation of interruptible work
   until the producer exits, including when a stream closes.
+- With `--trace`, append one content-free phase timing row per MCP `harness_call`
+  invocation. Keep these rows out of model usage accounting.
 - App-server approval mode comes only from the owner's command line and defaults
   to `none`. There is no unattended mode. In `person` mode the server trusts the
   client program to approve a card only after a person acts on it. A write sent

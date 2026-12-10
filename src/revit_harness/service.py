@@ -14,6 +14,7 @@ from anyio import CancelScope
 from revit_bridge.validators.base import extract_ids
 
 from revit_harness import auto, write_batch
+from revit_harness.call_timing import entry_timing, phase, timed
 from revit_harness.write_batch import BatchSpec, execution_ok
 from revit_harness.batch_results import batch_data, batch_response
 from revit_harness.cards import OpenViewSpec
@@ -531,6 +532,7 @@ class Service:
             async for frame in stream:
                 yield frame
 
+    @timed("prepare")
     async def _write_batch(self, thread, session, emit, calls, task, validate_prompt):
         if not self.batch_eligibility:
             raise ApiError(422, "invalid_args", "This host does not support write batches.")
@@ -638,7 +640,8 @@ class Service:
         problems = []
         for i, entry in enumerate(calls, 1):
             try:
-                check_batch_entry(entry.tool, entry.params, entry.derived)
+                with entry_timing(i):
+                    check_batch_entry(entry.tool, entry.params, entry.derived)
                 if self.unattended and entry.tool.casefold() in self.policy.excluded:
                     raise ValueError("excluded from unattended execution")
             except (ApiError, ValueError, OSError) as exc:
@@ -653,10 +656,11 @@ class Service:
         results = []
         revit = thread.harness.ports.revit
         redactor = Redactor(*thread.harness.ports.known_secrets())
-        for entry in calls:
+        for index, entry in enumerate(calls, 1):
             try:
                 stream = thread.harness.prepare_call(session, entry.tool, entry.params, derived=entry.derived, read_only=True)
-                result = await self._drive(thread, session, emit, stream, structured=True)
+                with entry_timing(index):
+                    result = await self._drive(thread, session, emit, stream, structured=True)
                 receipt = result["execution"]
             except ApiError as exc:
                 receipt = exc.payload.copy()
@@ -668,7 +672,8 @@ class Service:
                 record = {"action": "run_tool", "tool": entry.tool, "params": entry.params, "success": False,
                           "host": revit.host, "scope": revit.scope, "channel": revit.channel, "error": receipt.get("error")}
                 try:
-                    receipt["evidence_id"] = await asyncio.to_thread(revit.ledger.append, redactor.clean(batch_data(record)))
+                    with phase("ledger"):
+                        receipt["evidence_id"] = await asyncio.to_thread(revit.ledger.append, redactor.clean(batch_data(record)))
                 except OSError:
                     receipt.setdefault("warnings", []).append("Evidence could not be recorded.")
             results.append(redactor.clean(batch_data({"tool": entry.tool, "params": entry.params, key: receipt})))
@@ -688,10 +693,12 @@ class Service:
         # MCP client mode delegates its permission UI to the client. It supplies no card review.
         unattended = self.unattended or (self.approvals.mode == "person" and not self.approvals.person_present)
         stream = thread.harness.prepare_call(session, tool, params, task, derived=derived, unattended=unattended)
-        result = await self._drive(thread, session, emit, stream, structured=True)
+        with entry_timing(1):
+            result = await self._drive(thread, session, emit, stream, structured=True)
         if "card" in result and not dry_run:
             prepared = result["card"]
-            result = await self._approve(thread, session, emit)
+            with entry_timing(1):
+                result = await self._approve(thread, session, emit)
             result.setdefault("card", prepared)
         elif "execution" in result:
             result["text"] = json.dumps(result["execution"], ensure_ascii=False)

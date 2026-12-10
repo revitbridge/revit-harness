@@ -20,6 +20,7 @@ from revit_harness.cards import CodeSpec, OpenViewSpec, validate_pack_spec
 from revit_harness.context import parse_context
 from revit_harness.direct_reads import BuiltinStore, retire_token
 from revit_harness.document_changes import UNSUPPORTED, append_batch_record, document_state, state_evidence
+from revit_harness.call_timing import timed
 from revit_harness.errors import ApiError, ProjectCheckError, revit_unreachable, turn_in_progress
 from revit_harness.events import Event
 from revit_harness.lean_context import current_selection, remember_execution, remember_selection
@@ -69,6 +70,7 @@ def _validate_card(session, given):
     return spec, pack
 
 
+@timed("gate")
 async def _gate_call(fn, *args, **kwargs):
     """Finish gate file I/O before delivering cancellation to the token owner."""
     task = asyncio.create_task(asyncio.to_thread(fn, *args, **kwargs))

@@ -885,7 +885,7 @@ async def test_unanswered_question_stays_open_for_harness_answer(server, model):
     async with connect(server(form_wait=.08), unanswered) as client:
         pending = await asyncio.wait_for(call(client, "request", message="Build a wall"), 3)
         assert pending["state"] == "form" and len(model.requests) == 1
-        assert pending["next"] == TIMEOUT_NEXT
+        assert pending["next"] == mcp_server.FORM_OPEN
         done = await call(client, "answer", session_id=pending["session_id"], answers=["2"])
         assert done["state"] == "card"
 

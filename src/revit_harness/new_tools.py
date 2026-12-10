@@ -28,6 +28,10 @@ def code_digest(code: str) -> str:
 NOT_DELETED = "changed since it was saved; not deleted"
 
 
+class ReviewChanged(Exception):
+    """The displayed set changed before a late choice could be applied."""
+
+
 def discard(store, row: dict) -> str | None:
     """Delete the pack a pending row names, only when it is still the tool that was saved: a user
     pack whose code has the recorded digest. Returns None when it was deleted, else why not.
@@ -108,23 +112,52 @@ class NewTools:
             self.kept_file.write(rows)
             return True
 
-    def trust(self, store, name, *, pending=None):
+    def _template_digest(self, store, name):
         if problem := tool_name_problem(name):
             raise ValueError(problem)
         origin, path = pack_origin(store, name)
         tool = store.load(name) if origin == "user" and path is not None else None
         if not tool or not isinstance(tool.code_template, str) or not tool.code_template.strip():
             raise ValueError("Trust requires an installed user tool with a readable template.")
-        digest = code_digest(tool.code_template)
+        return code_digest(tool.code_template)
+
+    def trust(self, store, name, *, pending=None):
         if pending is None:
-            self._update_kept(name, digest)
+            self._update_kept(name, self._template_digest(store, name))
             return
+        if pending.get("name") != name:
+            raise ValueError("Review row changed since the tool was saved.")
+        _, refused = self.review_selection(store, [pending], [name], late=False, limit=1)
+        if refused:
+            raise ValueError(refused[name])
+
+    def review_selection(self, store, shown, keep, *, late, limit):
+        not_deleted, not_kept = {}, {}
         with self.file.locked(required=True):
             rows = self.pending(strict=True)
-            if pending not in rows or pending.get("code_sha256") != digest:
-                raise ValueError("Template or review row changed since the tool was saved.")
-            self._update_kept(name, digest)
-            self.file.write({"tools": [row for row in rows if row != pending]})
+            if late and rows[:limit] != shown:
+                raise ReviewChanged
+            for row in shown:
+                name = row["name"]
+                if row not in rows:
+                    (not_kept if name in keep else not_deleted)[name] = "Review row changed since the tool was saved."
+                    continue
+                if name in keep:
+                    try:
+                        digest = self._template_digest(store, name)
+                        if digest != row.get("code_sha256"):
+                            raise ValueError("Template changed since the tool was saved.")
+                        self._update_kept(name, digest)
+                    except ValueError as exc:
+                        not_kept[name] = str(exc)
+                        continue
+                else:
+                    self.untrust(name)
+                    if why := discard(store, row):
+                        not_deleted[name] = why
+                rows.remove(row)
+            self.file.write({"tools": rows})
+        return not_deleted, not_kept
 
     def untrust(self, name):
         if problem := tool_name_problem(name):

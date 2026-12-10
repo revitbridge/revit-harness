@@ -6,6 +6,7 @@ from revit_bridge.jsonfile import LockedJsonFile
 from revit_bridge.evidence.ledger import new_id
 
 from revit_harness.cards import line_json
+from revit_harness.call_timing import timed
 from revit_harness.context import image_metadata
 from revit_harness.lean_context import bounded_result
 
@@ -112,6 +113,7 @@ def _cut_batch_entry(row, limit):
     return cut
 
 
+@timed("response_build")
 def batch_response(session_id, rows, ledger, *, summary=None):
     response = {"session_id": session_id, "state": "answered", "text": f"Processed {len(rows)} reads.", "results": []}
     if summary:

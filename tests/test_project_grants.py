@@ -94,21 +94,23 @@ async def test_unanswered_mode_releases_conversation_before_any_model_call(serve
     """Mutations: hold the lock forever, mark asked on timeout, or plan under a default mode."""
     host = server(form_wait=.08)
     attempts = []
+    release = asyncio.Event()
 
     async def answer(ctx, params):
         attempts.append(params)
         if len(attempts) == 1:
-            await asyncio.Future()
+            await release.wait()
         return types.ElicitResult(action="decline")
 
     async with designer(host, answer) as client:
         held = await asyncio.wait_for(call(client, "request", message="Hello"), 3)
         assert held["state"] == "error" and held["code"] == "approval_mode_unanswered"
-        assert held["next"] == TIMEOUT_NEXT
+        assert held["next"] == mcp_server.FORM_OPEN
         assert not model.requests
         model.script("planner", text_turn("Ready."))
+        release.set()
         done = await asyncio.wait_for(call(client, "request", message="Hello"), 3)
-        assert done["state"] == "answered" and len(attempts) == 2 and len(model.requests) == 1
+        assert done["state"] == "answered" and len(attempts) == 1 and len(model.requests) == 1
 
 
 async def test_open_mode_ticket_expires_without_planning(server, model):

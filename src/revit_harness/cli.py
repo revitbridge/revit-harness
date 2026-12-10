@@ -140,7 +140,7 @@ def _common_options(cmd):
     cmd.add_argument("--harness", type=Path, metavar="FILE", help="profile definitions (default: harness.yml)")
     cmd.add_argument("--lang", choices=("en", "zh"), help="override language detected from the message")
     cmd.add_argument("--allow-http", action="store_true", help="allow non-loopback HTTP model endpoints")
-    cmd.add_argument("--trace", type=Path, metavar="FILE", help="append a usage row per model call")
+    cmd.add_argument("--trace", type=Path, metavar="FILE", help="append model usage and MCP harness_call phase timings")
     cmd.add_argument("--trace-requests", type=Path, metavar="DIR", help="save numbered requests and replies")
     cmd.add_argument("--host", help="override the Revit add-in host")
     cmd.add_argument("--port", type=int, help="override the Revit add-in port")

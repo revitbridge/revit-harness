@@ -9,6 +9,7 @@ from revit_bridge.spec.models import ParamBinding, Source
 from revit_bridge.spec.rules import reconcile
 
 from revit_harness.cards import TASK_LIMIT, AgentBinding, CardSpec, SelectionSpec, one_line, stored_spec, validate_pack_spec
+from revit_harness.call_timing import timed
 from revit_harness.direct_reads import try_read
 from revit_harness.driver import binding_label, selection_preview
 from revit_harness.errors import ApiError
@@ -182,6 +183,7 @@ def direct_reader(pack, builtin, target):
     return builtin and pack.read_only and pack.name != "delete_selected" and target is None
 
 
+@timed("prepare")
 def check_batch_entry(tool, params, derived):
     revit = current().revit
     pack = load_pack(tool)
@@ -325,6 +327,7 @@ async def read_prepared(outcome, session, reads):
     return ToolOutcome(result, read_tool=name)
 
 
+@timed("prepare")
 async def run_pack(tool, params, task, session, *, reads=None, direct=False, derived=(), read_only=False,
                    unattended=False):
     outcome = await prepare_pack(tool, params, task, session, reads=reads, direct=direct, derived=derived,

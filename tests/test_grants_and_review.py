@@ -261,6 +261,7 @@ async def test_unanswered_card_refunds_a_reservation_and_can_be_confirmed(server
     host = server(form_wait=.08)
     elicit = host.elicit
     prompts = []
+    release = asyncio.Event()
 
     async def reserving(ctx, message, schema):
         if "decision" in schema["properties"] and not prompts:
@@ -271,7 +272,7 @@ async def test_unanswered_card_refunds_a_reservation_and_can_be_confirmed(server
     async def answer(ctx, params):
         prompts.append(params)
         if len(prompts) == 1:
-            await asyncio.Future()
+            await release.wait()
         return types.ElicitResult(action="accept", content={"decision": "once"})
 
     monkeypatch.setattr(host, "elicit", reserving)
@@ -281,13 +282,15 @@ async def test_unanswered_card_refunds_a_reservation_and_can_be_confirmed(server
         held = await asyncio.wait_for(call(client, "confirm", session_id=sid), 3)
         assert held["confirm"]["reason"] == held["code"] == "approval_unanswered"
         assert held["state"] == "card" and held["card"]["card_id"] == card["card"]["card_id"]
-        assert held["next"] == TIMEOUT_NEXT
+        assert held["next"] == mcp_server.FORM_OPEN
         assert not identities() and host.granted_runs == 0
+        release.set()
         assert (await call(client, "confirm", session_id=sid))["execution"]["success"]
+        assert len(prompts) == 1
 
 
 async def test_unanswered_review_keeps_even_relayed_choices_pending(server):
-    """Mutations: apply relayed choices after timeout or omit the instruction to show the form again."""
+    """Mutations: apply relayed choices after timeout or tell the agent to open a second form."""
     host = server(form_wait=.08)
     seed(host, "tool_a", "tool_b")
     async def unanswered(ctx, params):
@@ -295,7 +298,7 @@ async def test_unanswered_review_keeps_even_relayed_choices_pending(server):
     async with connect(host, unanswered) as client:
         result = await asyncio.wait_for(call(client, "review_tools", keep=["tool_a"], discard=["tool_b"]), 3)
         assert result["still_pending"] == ["tool_a", "tool_b"] and result["kept"] == result["discarded"] == []
-        assert result["next"] == TIMEOUT_NEXT
+        assert result["next"] == mcp_server.FORM_OPEN
         assert len(await host.pending_tools()) == 2
 
 

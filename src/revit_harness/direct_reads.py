@@ -2,13 +2,14 @@
 import asyncio
 from dataclasses import replace
 
-from revit_bridge.capabilities import ToolStore
 from revit_bridge.spec.gate import GateError
 from revit_bridge.spec.rules import reconcile
 
 from revit_harness import ports
+from revit_harness.call_timing import phase
 from revit_harness.cards import validate_pack_spec
 from revit_harness.errors import ApiError
+from revit_harness.packs import LocalToolStore
 from revit_harness.document_changes import state_evidence
 from revit_harness.read_client import (
     INLINE_COUNT, DirectReadClient, StampedClient, element_guard, inline_reader, register_inline_validator,
@@ -31,7 +32,7 @@ def reserve_direct_run(session):
     session.direct_reads += 1
 
 
-class BuiltinStore(ToolStore):
+class BuiltinStore(LocalToolStore):
     """Keep every package lookup on the selected built-in, including render after validation."""
 
     def path_of(self, name):
@@ -84,8 +85,9 @@ async def try_read(spec, session, prepared=None):
         return refusal
     gate = revit.gate
     confirmer = "host:read-only"
-    confirmation = await asyncio.to_thread(gate.issue, spec, confirmed_by=confirmer,
-                                          channel=revit.channel, scope=scope)
+    with phase("gate"):
+        confirmation = await asyncio.to_thread(gate.issue, spec, confirmed_by=confirmer,
+                                              channel=revit.channel, scope=scope)
     projection = spec.execution_projection()
     try:
         client = await revit.client()
@@ -127,4 +129,5 @@ async def try_read(spec, session, prepared=None):
         ports.current().writes.forget_snapshot()
         raise
     finally:
-        await asyncio.to_thread(retire_token, gate, confirmation.token, projection, scope)
+        with phase("gate"):
+            await asyncio.to_thread(retire_token, gate, confirmation.token, projection, scope)

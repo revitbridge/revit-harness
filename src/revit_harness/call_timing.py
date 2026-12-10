@@ -1,0 +1,145 @@
+"""Exclusive wall times for one MCP structured call, shared with its service worker."""
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from functools import wraps
+from inspect import iscoroutinefunction
+
+
+PHASES = ("connect", "discover", "state", "snapshot", "prepare", "gate", "dispatch",
+          "validate", "usage", "ledger", "response_build", "approval")
+ENTRY_PHASES = ("prepare", "gate", "dispatch", "validate")
+_active = ContextVar("call_timing", default=None)
+_parent = ContextVar("timing_parent", default=(None, None))
+_entry = ContextVar("timing_entry", default=None)
+
+
+@dataclass
+class CallPhases:
+    totals: dict = field(default_factory=lambda: dict.fromkeys(PHASES, 0.))
+    entries: dict = field(default_factory=dict)
+
+    def row(self):
+        def ms(times):
+            return {name: round(seconds * 1000, 3) for name, seconds in times.items()}
+        return {"event": "harness_call", "ms": ms(self.totals),
+                "entries": [{"index": i, **ms(times)} for i, times in sorted(self.entries.items())]}
+
+
+@contextmanager
+def call_times(clock):
+    # On Windows the default port's performance counter resolves sub-millisecond file/RPC phases.
+    now = getattr(clock, "perf_counter", clock.monotonic)
+    report = CallPhases()
+    token = _active.set((report, now))
+    start = now()
+    try:
+        yield report
+    finally:
+        report.totals["total"] = now() - start
+        _active.reset(token)
+
+
+def phase(name):
+    active = _active.get()
+    return _measure(*active, name) if active is not None else nullcontext()
+
+
+@contextmanager
+def _measure(report, now, name):
+    parent, parent_row = _parent.get()
+    row = _entry.get()
+    token = _parent.set((name, row))
+    start = now()
+    try:
+        yield
+    finally:
+        elapsed = now() - start
+        report.totals[name] += elapsed
+        if row is not None and name in row:
+            row[name] += elapsed
+        if parent:
+            report.totals[parent] -= elapsed
+            if parent_row is not None and parent in parent_row:
+                parent_row[parent] -= elapsed
+        _parent.reset(token)
+
+
+@contextmanager
+def entry_timing(index):
+    active = _active.get()
+    if active is None:
+        yield
+        return
+    report, _ = active
+    row = report.entries.setdefault(index, dict.fromkeys(ENTRY_PHASES, 0.))
+    token = _entry.set(row)
+    try:
+        with phase("prepare"):
+            yield
+    finally:
+        _entry.reset(token)
+
+
+def timed(name):
+    def decorate(fn):
+        if iscoroutinefunction(fn):
+            @wraps(fn)
+            async def measured(*args, **kwargs):
+                with phase(name):
+                    return await fn(*args, **kwargs)
+        else:
+            @wraps(fn)
+            def measured(*args, **kwargs):
+                with phase(name):
+                    return fn(*args, **kwargs)
+        return measured
+    return decorate
+
+
+class ExecutionTiming:
+    """The bridge consumes the gate immediately before its one execution RPC.
+
+    Other RPCs during run_pack are validation and precondition probes.
+    """
+    current = ContextVar("execution_timing", default=None)
+
+    def __init__(self, gate):
+        self.gate = gate
+        self.dispatching = False
+
+    @timed("gate")
+    def consume(self, *args, **kwargs):
+        result = self.gate.consume(*args, **kwargs)
+        self.dispatching = True
+        return result
+
+    @timed("gate")
+    def verify(self, *args, **kwargs):
+        return self.gate.verify(*args, **kwargs)
+
+    @timed("gate")
+    def peek(self, *args, **kwargs):
+        return self.gate.peek(*args, **kwargs)
+
+    @classmethod
+    @contextmanager
+    def for_gate(cls, gate):
+        if _active.get() is None:
+            yield gate
+            return
+        observed = cls(gate)
+        token = cls.current.set(observed)
+        try:
+            yield observed
+        finally:
+            cls.current.reset(token)
+
+    @classmethod
+    def rpc(cls):
+        observed = cls.current.get()
+        if observed is None:
+            return nullcontext()
+        name = "dispatch" if observed.dispatching else "validate"
+        observed.dispatching = False
+        return phase(name)

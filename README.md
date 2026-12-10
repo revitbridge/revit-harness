@@ -225,7 +225,7 @@ from stdin. Both `run` and `chat` accept the following options.
 | `--host HOST`, `--port PORT` | Override the bridge's Revit endpoint for this process. |
 | `--allow-http` | Allow a plain HTTP model endpoint outside loopback. |
 | `--json` | Exchange UTF-8 JSON lines. Diagnostics go to stderr. |
-| `--label TEXT`, `--trace FILE` | Attach a run label and append one usage row per model call. |
+| `--label TEXT`, `--trace FILE` | Label model usage rows and append them to the trace. MCP also records structured-call timings. |
 | `--trace-requests DIR` | Save the conversation sent to each model and the reply. |
 | `--debug` | Include redacted tracebacks in exception diagnostics. |
 | `--image FILE`, `--elements 1,2,3`, `--context-json FILE\|-` | Attach image files (repeatable), IDs, and/or a JSON list. In chat, flags apply to the first message. For `--context-json -`, chat reads one JSON line before the first command and run reads stdin through EOF. |
@@ -300,7 +300,7 @@ milliseconds and input, output, cache-read and cache-write tokens. Unknown
 counts are JSON null. Failed or interrupted calls carry `"failed": true` in
 the trace and can have a row without an engine usage event.
 
-Each row also says how much of the reply was thinking. `reasoning` is the
+Each model row also says how much of the reply was thinking. `reasoning` is the
 provider's own count of reasoning tokens
 (`completion_tokens_details.reasoning_tokens`, or
 `output_tokens_details.reasoning_tokens` on the responses api), null when the
@@ -313,6 +313,19 @@ incomplete), and `"cut": true` marks a reply that ended at its output limit.
 The engine's `usage` event and the per-role usage totals of a turn result
 carry `reasoning` too; a total sums the calls that reported a number and is
 null when none did.
+
+Each MCP `harness_call` invocation, including a batch or a refusal, appends
+one `event: harness_call` row. Its `ms` object reports elapsed milliseconds
+for `connect`, `discover`, `state`, `snapshot`, `prepare`, `gate`, `dispatch`,
+`validate`, `usage`, `ledger`, `response_build`, `approval` and `total`.
+Phase times exclude nested phases and sum across batch entries. The ordered
+`entries` array gives each entry's index, starting at one, and its individual
+prepare, gate, dispatch and validate times. Preparation
+includes pack loading, rendering and sandbox review. Dispatch includes inline
+validation samples collected in the same Revit callback. Usage times the
+bridge's durable update of the pack's usage counters. Total covers the MCP
+handler through response construction, including unclassified overhead.
+The timing row contains only the event name, phase names and numbers.
 
 `--trace-requests requests` also writes numbered JSON files with the outgoing
 request body, reply text and any returned tool calls. The directory can be
@@ -1090,8 +1103,18 @@ is 120 seconds and 0 disables the deadline. An unanswered approval-mode form
 returns `approval_mode_unanswered` before planning. On an `input_required`
 client the next call gets a fresh form after the ticket expires. An unanswered
 card prompt returns a pending card with reason `approval_unanswered`. Questions
-and tool reviews also stay pending. A timeout result tells the caller to inform
-the designer and send the same call again to show the form again.
+and tool reviews also stay pending.
+
+On legacy MCP clients the form stays open for up to 1,800 more seconds.
+Call the same tool later with the same arguments. It waits on the existing
+form or collects the designer's answer. A question resumes its original
+session. An approval-mode choice requires the same roots and project and
+an undecided mode. A late write approval, including a batch approval, needs
+a foreground confirmation of the same session, card ID and prompt. The
+original structured call can resume that confirmation. A late decline is
+recorded. The 1,800-second deadline bounds the wait for an incoming reply.
+An answer received within it stays available for the matching foreground
+call on that connection.
 
 The project comes from the client's MCP `roots/list`. The approval form shows
 each full folder path. A home directory, a filesystem or drive root, a directory
@@ -1183,9 +1206,11 @@ done, lists every change it approved with its reason, and calls
 `harness_review_tools`. A client that can show a form asks the designer there,
 in one **Keep these tools** list of up to 20 tools, all selected by default,
 whatever the call passed. Unselecting a displayed tool discards it. The form
-says how many tools remain outside this review. A late answer leaves the tools
-pending and returns retry guidance. A new call opens the next form.
-Otherwise the list comes back
+says how many tools remain outside this review. A legacy retry applies a
+late selection only while the displayed pending rows still match, including
+their names and template digests. Changed rows require a fresh form. An
+expired `input_required` ticket leaves the rows pending for a new review.
+On clients without forms the list comes back
 and a second call passes `keep` and `discard` as the designer said in chat.
 When the client offers a form and then fails to show it, only `keep` from
 that call is applied; the relayed discards are not applied and stay pending,

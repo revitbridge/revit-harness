@@ -251,6 +251,14 @@ class CallTrace(ports.MemoryCallLog):
             except Exception:
                 pass
 
+    def record_phases(self, report):
+        with self._record_lock:
+            try:
+                with self.path.open("a", encoding="utf-8") as out:
+                    out.write(json.dumps(report.row()) + "\n")
+            except OSError as exc:
+                self._unwritten(exc)
+
     def dump(self, request, reply, calls, details=None):
         try:
             while True:

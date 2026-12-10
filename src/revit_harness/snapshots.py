@@ -7,6 +7,7 @@ from revit_bridge.snapshot.project import ActiveView, ProjectSnapshot, SelectedE
 from revit_bridge.snapshot.query import LEVELS_CODE
 
 from revit_harness.ports import current
+from revit_harness.call_timing import timed
 from revit_harness.document_changes import UNSUPPORTED, DocumentHeader, DocumentStamp, document_changes, document_state
 from revit_harness.read_client import StampedClient
 
@@ -109,6 +110,7 @@ async def _apply_level_changes(client, entry, report):
     return replace(entry, value=value, stamp=entry.stamp.model_copy(update={"change_seq": report.change_seq}))
 
 
+@timed("snapshot")
 async def project_snapshot(categories=(), *, fresh=False, level_names=(), client=None, checked=None,
                            selection=False, view=False):
     ports = current()

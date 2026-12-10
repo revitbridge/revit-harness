@@ -11,6 +11,7 @@ from revit_bridge.spec.gate import Gate
 from revit_bridge.spec.models import TaskSpec
 
 from revit_harness import packs, views
+from revit_harness.call_timing import ExecutionTiming, timed
 from revit_harness.errors import ApiError, revit_unreachable
 from revit_harness.document_changes import execution_ledger
 from revit_harness.new_tools import NewTools
@@ -29,11 +30,12 @@ class LocalRevit:
                  gate: Gate | None = None, ledger: Ledger | None = None, new_tools: NewTools | None = None):
         self._client = client
         self._observed = None
-        self.store = store if store is not None else ToolStore()
+        self.store = store if store is not None else packs.LocalToolStore()
         self.gate = gate if gate is not None else Gate()
         self.ledger = ledger if ledger is not None else Ledger()
         self.new_tools = new_tools if new_tools is not None else NewTools()
 
+    @timed("connect")
     async def client(self) -> RevitClient:
         try:
             if self._client is None:
@@ -100,8 +102,9 @@ class LocalRevit:
     def pack_origin(self, name: str):
         return packs.pack_origin(self.store, name)
 
+    @timed("prepare")
     async def run_pack(self, *, store: ToolStore, client: RevitClient, name: str, params: dict, token: str):
         self.require_tool_name(name)
-        options = dict(store=store, client=client, gate=self.gate, ledger=execution_ledger(self.ledger),
-                       name=name, params=params, token=token, host=self.host, scope=self.scope)
-        return await run_pack(**options)
+        with ExecutionTiming.for_gate(self.gate) as gate:
+            return await run_pack(store=store, client=client, gate=gate, ledger=execution_ledger(self.ledger),
+                                  name=name, params=params, token=token, host=self.host, scope=self.scope)

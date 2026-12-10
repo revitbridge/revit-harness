@@ -7,6 +7,7 @@ from revit_bridge.capabilities import ToolStore
 from revit_bridge.spec.models import projection_hash
 
 from revit_harness import lean_spec
+from revit_harness.call_timing import entry_timing
 from revit_harness.cards import TASK_LIMIT, CardSpec, line_json, one_line
 from revit_harness.errors import ApiError
 from revit_harness.lean_context import Reads, bounded_result, choice_source
@@ -117,7 +118,8 @@ async def prepare(calls, task, session, eligibility, unattended):
     problems, levels, hashes = [], [], []
     for index, call in enumerate(calls, 1):
         try:
-            pack = check_writer(call.tool, call.params, call.derived, eligibility)
+            with entry_timing(index):
+                pack = check_writer(call.tool, call.params, call.derived, eligibility)
             levels.extend(call.params[p["name"]] for p in pack.parameters if p["name"] in call.params
                           and choice_source(p) == "levels")
             hashes.append(pack_hash(pack))
@@ -129,8 +131,9 @@ async def prepare(calls, task, session, eligibility, unattended):
     entries = []
     for index, (call, digest) in enumerate(zip(calls, hashes), 1):
         try:
-            prepared = await lean_spec.prepare_pack(call.tool, call.params, call.tool, session, reads=reads,
-                                                    direct=True, derived=call.derived, unattended=unattended)
+            with entry_timing(index):
+                prepared = await lean_spec.prepare_pack(call.tool, call.params, call.tool, session, reads=reads,
+                                                        direct=True, derived=call.derived, unattended=unattended)
             if not prepared.spec_event or prepared.read_tool:
                 raise ValueError(json.dumps(prepared.result, ensure_ascii=False))
             spec = CardSpec.model_validate(prepared.spec_event["spec"])

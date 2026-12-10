@@ -10,6 +10,7 @@ from revit_bridge.snapshot.query import CATEGORY_RE, LEVELS_CODE, element_id_or_
 from revit_bridge.validators import BUILTIN_VALIDATORS, ValidatorError, get_validator
 
 from revit_harness.ports import bound_writes
+from revit_harness.call_timing import ExecutionTiming, timed
 
 
 def observe(document_id):
@@ -35,7 +36,8 @@ class ObservedClient(ClientAdapter):
     async def _request(self, method, *args, **kwargs):
         writes = bound_writes()
         try:
-            reply = await method(*args, **kwargs)
+            with ExecutionTiming.rpc():
+                reply = await method(*args, **kwargs)
         except BaseException:
             if writes:
                 writes.forget_snapshot()
@@ -153,6 +155,7 @@ class InlineCountDelta:
     """Use the public count_delta validator's own query, config checks and verdict."""
     kind = "harness_inline_count_delta"
 
+    @timed("validate")
     async def before(self, client, spec, cfg):
         if not isinstance(client, DirectReadClient):
             raise ValidatorError("Inline counts require the built-in direct reader.")
@@ -163,6 +166,7 @@ class InlineCountDelta:
             return {}
         raise ValidatorError("Missing count_delta query.")
 
+    @timed("validate")
     async def after(self, client, spec, cfg, before, result):
         validator = get_validator("count_delta")
         baseline = await validator.before(_CountSample(client.count_query, client.before), spec, cfg)

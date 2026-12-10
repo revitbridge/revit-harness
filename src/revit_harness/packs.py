@@ -1,13 +1,18 @@
 """Pack lookups, snapshot validation and execution results shared by Revit ports."""
 import re
+from copy import deepcopy
+from functools import lru_cache
 from pathlib import Path
 
+import yaml
 from revit_bridge.capabilities import ToolStore
+from revit_bridge.capabilities.store import normalize_pack
 from revit_bridge.execution import ExecutionResult
 from revit_bridge.snapshot.project import ProjectSnapshot, take_snapshot
 from revit_bridge.spec.models import TaskSpec
 
 from revit_harness.errors import ApiError, revit_unreachable
+from revit_harness.call_timing import timed
 from revit_harness.read_client import StampedClient
 
 
@@ -18,6 +23,30 @@ _TOOL_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # CON, PRN, AUX, NUL, COM0-9 and LPT0-9, in any case (no extension can occur: no dot).
 _DEVICE_NAMES = frozenset({"con", "prn", "aux", "nul"} | {
     f"{port}{digit}" for port in ("com", "lpt") for digit in "0123456789"})
+
+
+@lru_cache(maxsize=64)
+def _parsed_builtin(name, text):
+    data = yaml.safe_load(text) or {}
+    if not isinstance(data, dict):
+        raise ValueError("Invalid pack")
+    return normalize_pack(data, fallback_name=name)
+
+
+class LocalToolStore(ToolStore):
+    """Reuse only parsing. Visibility, file contents, defaults and usage are live on every load."""
+
+    @timed("usage")
+    def record_usage(self, name, success=True):
+        return super().record_usage(name, success=success)
+
+    def _read_pack(self, path):
+        if path.parent == self.builtin_dir:
+            try:
+                return deepcopy(_parsed_builtin(path.stem, path.read_text(encoding="utf-8")))
+            except Exception:
+                pass  # Let the bridge handle a malformed or disappearing installation.
+        return super()._read_pack(path)
 
 
 def tool_name_problem(name: object) -> str | None:

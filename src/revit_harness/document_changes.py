@@ -10,6 +10,7 @@ from threading import Lock
 from pydantic import BaseModel, ConfigDict, Field
 from revit_bridge.evidence.ledger import Ledger, RECORD_FIELDS, new_id
 from revit_bridge.revit.capabilities import discover
+from revit_harness.call_timing import phase, timed
 
 
 class DocumentStamp(BaseModel):
@@ -136,7 +137,8 @@ async def supported(client):
     flag = getattr(client, "document_feature", None)
     if flag and flag[0] == generation:
         return flag[1]
-    caps = await discover(client)
+    with phase("discover"):
+        caps = await discover(client)
     if caps.state == "unknown":
         # The published parser also expects a protocol or methods list. The
         # document watcher is advertised by its boolean feature alone.
@@ -161,6 +163,7 @@ async def _command(client, method, params, model):
         return None
 
 
+@timed("state")
 async def document_state(client, writes):
     feature = await supported(client)
     if feature is False:
@@ -176,6 +179,7 @@ async def document_state(client, writes):
     return state
 
 
+@timed("state")
 async def document_changes(client, since, state, writes):
     report = await _command(client, "get_document_changes", {"since_seq": since}, ChangeSet)
     if (report is None or not report.same_document(state) or report.change_seq < state.change_seq
@@ -220,6 +224,7 @@ def state_evidence(state, basis, *, snapshot_age=None, batch=None):
         _evidence.reset(token)
 
 
+@timed("ledger")
 def append_batch_record(ledger, record, batch):
     # Bridge 0.15 filters top-level fields in Ledger.append. Keep its JSONL
     # layout and evidence IDs and append the extended row in a single write.
@@ -246,8 +251,10 @@ class _DocumentLedger:
         self.meta = meta
         self.batch = batch
 
+    @timed("ledger")
     def append(self, record):
-        record = {**record, "document": {**(record.get("document") or {}), **self.meta}}
+        if self.meta:
+            record = {**record, "document": {**(record.get("document") or {}), **self.meta}}
         if self.batch:
             return append_batch_record(self.ledger, record, self.batch)
         return self.ledger.append(record)
@@ -255,4 +262,4 @@ class _DocumentLedger:
 
 def execution_ledger(ledger):
     meta = _evidence.get()
-    return _DocumentLedger(ledger, *meta) if meta and any(meta) else ledger
+    return _DocumentLedger(ledger, *meta) if meta else ledger

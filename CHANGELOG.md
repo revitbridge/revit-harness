@@ -6,6 +6,13 @@
 
 ### Added
 
+- Legacy MCP form waits retain the client request for up to 30 more minutes.
+  A retry collects the answer to the same review, approval-mode choice,
+  clarification or write card. Only a foreground confirmation can execute
+  a late-approved write. Ticket clients retain the existing one-time expiry.
+- `--trace` records phase milliseconds for each MCP structured call, including
+  batches. Built-in pack loads reuse parsing of identical file contents while
+  checking current visibility, defaults and usage on each load.
 - MCP `harness_call` accepts 1-20 eligible structured writes on one ordered
   card. One confirmation covers the set. Each dispatched write gets its own
   gate token. Each attempted entry has a ledger row. A failure returns a
@@ -54,7 +61,7 @@
 
 - `harness_review_tools` shows one titled multi-select, up to 20 tools with
   every displayed tool selected. The designer can discard any subset, including
-  all of them. An expired review or approval-mode answer returns retry guidance
+  all of them. An expired review or approval-mode ticket returns retry guidance
   instead of automatically opening another form. The write approval form also collects a
   single decision, including any eligible standing grant.
 - `harness_call` accepts ordered batches of 1-50 direct built-in reads.
@@ -124,8 +131,8 @@
 - Client forms have a 120-second deadline, configurable with the owner's
   `mcp --form-wait SECONDS` (0 disables it). Unanswered approval forms leave
   setup or the card pending. Expired mode tickets can be replaced on the next call.
-  Timeout results for mode, card, question and review forms tell the caller to
-  inform the designer and repeat the call to show the form again.
+  Timeout results for mode, card, question and review forms describe how to
+  retry on the negotiated protocol.
 - The project form displays full paths and excludes home directories, shallow
   roots and share roots. It offers project approval only with a writable store.
   Project grants expire after 30 days. The grant listing includes client and

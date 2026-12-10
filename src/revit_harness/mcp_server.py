@@ -17,6 +17,7 @@ from mcp.shared.exceptions import NoBackChannelError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from revit_harness import __version__, cli, new_tools, window
+from revit_harness.call_timing import call_times, entry_timing, phase, timed
 from revit_harness.config_file import ConfigError
 from revit_harness.console import Output
 from revit_harness.context import RawContext, context_error
@@ -108,6 +109,9 @@ FORM_MESSAGE = "revit-harness needs a choice before it can continue."
 MAX_OPEN_PROMPTS = 64
 MAX_PROMPTS_PER_CALL = 4
 FORM_WAIT_SECONDS = 120
+FORM_LATE_SECONDS = 1800
+FORM_OPEN = ("The form is still open in the designer's client. Call the same tool again later "
+             "with the same arguments to collect the answer.")
 FORM_UNANSWERED = ("The designer did not answer in time. Tell the designer, "
                    "then send the same call again to show the form again.")
 MODE_UNANSWERED = CARD_UNANSWERED = FORM_UNANSWERED
@@ -127,12 +131,33 @@ MODE_MESSAGE = ("How should revit-harness approve changes? Allowing everything i
 @dataclass(eq=False)
 class ApprovalConversation:
     project: Project | None = None
+    roots_digest: str | None = None
     roots_known: bool = False
     generation: int = 0
     asked: bool = False
     allow_all: bool = False
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     pending: types.InputRequiredResult | None = None
+    forms: dict = field(default_factory=dict)
+    review_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+    def drop(self, slot):
+        if form := self.forms.pop(slot, None):
+            if form.expiry:
+                form.expiry.cancel()
+            form.task.cancel()
+
+
+@dataclass
+class LegacyForm:
+    binding: dict
+    invocation: str
+    task: asyncio.Task
+    expiry: asyncio.TimerHandle | None = None
+
+
+class FormStillOpen(TimeoutError):
+    pass
 
 
 @dataclass
@@ -148,7 +173,14 @@ class FormTicket:
 
 @asynccontextmanager
 async def approval_conversation(server):
-    yield ApprovalConversation()
+    state = ApprovalConversation()
+    try:
+        yield state
+    finally:
+        tasks = [form.task for form in state.forms.values()]
+        for slot in list(state.forms):
+            state.drop(slot)
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def roots_changed(ctx, params):
@@ -156,6 +188,7 @@ async def roots_changed(ctx, params):
     state.generation += 1
     state.roots_known = False
     state.project = state.pending = None
+    state.drop((MODE_KEY, None))
 
 
 def traceable(spec, structured=False):
@@ -226,6 +259,11 @@ def form_replies(reply, choices):
 
 def prompt_hash(prompt):
     return hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+
+
+def invocation_key(args):
+    # JSON object field order can change when the client retries the very same call.
+    return prompt_hash(json.dumps([type(args).__name__, args.model_dump(mode="json")], sort_keys=True))
 
 
 WINDOW_TITLE = "revit-harness - approve a change in Revit"
@@ -712,8 +750,9 @@ class MCPHost:
         why = self.careful(None, tool, status) if self.exclusions() is not None else "unreadable exclusion list"
         return status == (None, False), why
 
+    @timed("prepare")
     def batch_kind(self, calls):
-        reads = [self.service.read_only_pack(e.tool) for e in calls]
+        reads = [self.service.read_only_pack(tool) for tool in dict.fromkeys(e.tool for e in calls)]
         if any(reads) and not all(reads):
             names = ", ".join(f"{i} ({e.tool})" for i, e in enumerate(calls, 1))
             raise ApiError(422, "invalid_args", f"Mixed batch: {names}. Send the reads first.")
@@ -734,13 +773,23 @@ class MCPHost:
         return types.ListToolsResult(tools=tools)
 
     async def call_tool(self, ctx, params):
+        if params.name != "harness_call" or not self.trace.path:
+            return await self._call_tool(ctx, params)
+        try:
+            with call_times(self.h.ports.clock) as times:
+                return await self._call_tool(ctx, params)
+        finally:
+            await asyncio.to_thread(self.trace.record_phases, times)
+
+    async def _call_tool(self, ctx, params):
         session_id = None
         try:
             model = INPUTS.get(params.name)
             if model is None:
                 raise ApiError(404, "unknown_tool")
             try:
-                args = model.model_validate(params.arguments or {})
+                with phase("prepare"):
+                    args = model.model_validate(params.arguments or {})
             except ValidationError as exc:
                 detail = argument_error(exc, model)
                 if model is Call and "calls" in (params.arguments or {}):
@@ -769,6 +818,7 @@ class MCPHost:
             try:
                 if pending := await self.prepare_approval(ctx, args, batch_kind):
                     return pending
+                self.resume_legacy(ctx, args)
                 result = await self.dispatch(ctx, args, batch_kind)
                 if (ask := self.asking.get().get("result")) is not None:
                     if isinstance(args, (Call, Code)) and APPROVAL_KEY in ask.input_requests:
@@ -799,11 +849,12 @@ class MCPHost:
                     result["agent_reviewed"] = list(self.agent_reviewed)
         except Exception as exc:
             result = error_result(session_id, exc, self.output)
-            if result["code"] in ("invalid_approval_reply", "approval_mode_pending", "approval_mode_unanswered"):
+            if result["code"] in ("invalid_approval_reply", "approval_mode_pending", "approval_mode_unanswered", "form_limit"):
                 result["next"] = result["text"]
-        result = self.redactor.clean(result)
-        return types.CallToolResult(structured_content=result, is_error=result.get("state") == "error",
-                                    content=[types.TextContent(text=line_json(result))])
+        with phase("response_build"):
+            result = self.redactor.clean(result)
+            return types.CallToolResult(structured_content=result, is_error=result.get("state") == "error",
+                                        content=[types.TextContent(text=line_json(result))])
 
     def scope_ticket(self, ctx, args, key):
         # Bind a continuation to the connection, root generation and exact invocation. Only a
@@ -814,14 +865,17 @@ class MCPHost:
                 "origin": type(args).__name__, "hash": prompt_hash(args.model_dump_json())}
 
     def set_project(self, state, reply):
-        project = (project_from_roots((str(root.uri) for root in reply.roots), self.redactor.clean_text)
-                   if isinstance(reply, types.ListRootsResult) else None)
+        roots = [str(root.uri) for root in reply.roots] if isinstance(reply, types.ListRootsResult) else None
+        project = project_from_roots(roots, self.redactor.clean_text) if roots else None
+        state.roots_digest = prompt_hash(line_json(sorted(roots))) if roots is not None else None
         if state.roots_known and project != state.project:
             state.generation += 1
             state.pending = None
+            state.drop((MODE_KEY, None))
         state.project = project
         state.roots_known = True
 
+    @timed("approval")
     async def prepare_approval(self, ctx, args, batch_kind):
         """Return input_required before any service or planner work, or let the invocation proceed."""
         state = ctx.lifespan_context
@@ -858,7 +912,8 @@ class MCPHost:
             self.set_project(state, None)
         elif key == ROOTS_KEY:
             self.set_project(state, reply)
-        elif not state.roots_known or (not waiting and ctx.protocol_version >= "2026-07-28"):
+        elif (not state.roots_known or (not waiting and ctx.protocol_version >= "2026-07-28")
+              or (MODE_KEY, None) in state.forms):
             # Modern clients have no roots-changed notification. Recheck on each new call;
             # its input_required continuations still belong to that call's project.
             entry = self.scope_ticket(ctx, args, ROOTS_KEY)
@@ -871,13 +926,18 @@ class MCPHost:
                 roots = None
             if entry["generation"] != state.generation:
                 raise ApiError(409, "invalid_approval_reply", "The client changed projects. Retry the original call.")
+            if roots is None:
+                state.drop((MODE_KEY, None))
             self.set_project(state, roots)
         if not asks or batch_kind or not isinstance(args, (Request, Call, Code)):
             return None
         async with state.lock:
             if state.pending is not None or key == MODE_KEY:
                 return await self.choose_mode(ctx, args, reply if key == MODE_KEY else None)
-            if state.asked or self.grants or await self.project_allowed(ctx):
+            if state.asked:
+                state.drop((MODE_KEY, None))
+                return None
+            if (MODE_KEY, None) not in state.forms and (self.grants or await self.project_allowed(ctx)):
                 state.asked = True
                 return None
             return await self.choose_mode(ctx, args, None)
@@ -900,6 +960,7 @@ class MCPHost:
     async def choose_mode(self, ctx, args, reply):
         state = ctx.lifespan_context
         project = state.project
+        roots = state.roots_digest
         entry = self.scope_ticket(ctx, args, MODE_KEY)
         pending = state.pending
         if reply is None:
@@ -910,15 +971,25 @@ class MCPHost:
                                        "Tell the designer to answer the approval form in the client, then retry.")
                     return pending
                 del self.issued[pending.request_state]
-            choices = [ASK_EACH, ALLOW_CONVERSATION]
-            if project and await asyncio.to_thread(self.project_grants.writable):
-                choices.append(f"Allow everything in this project ({', '.join(project.folders)}, remembered)")
+            scope = (entry["generation"], project, roots)
+            previous = state.forms.get((MODE_KEY, None))
+            if previous and previous.binding["scope"] == scope:
+                choices = previous.binding["choices"]
+            else:
+                choices = [ASK_EACH, ALLOW_CONVERSATION]
+                if project and await asyncio.to_thread(self.project_grants.writable):
+                    choices.append(f"Allow everything in this project ({', '.join(project.folders)}, remembered)")
             schema = {"type": "object", "required": [MODE_KEY], "properties": {
                 MODE_KEY: {"type": "string", "title": "Approval mode", "enum": choices, "default": ASK_EACH}}}
             try:
-                reply = await self.elicit(ctx, MODE_MESSAGE, schema)
+                reply = await self.wait_form(ctx, (MODE_KEY, None), {"scope": scope, "choices": choices},
+                                             MODE_MESSAGE, schema)
+            except FormStillOpen:
+                raise ApiError(408, "approval_mode_unanswered", FORM_OPEN) from None
             except TimeoutError:
                 raise ApiError(408, "approval_mode_unanswered", MODE_UNANSWERED) from None
+            except ApiError:
+                raise
             except NoBackChannelError:
                 request = types.ElicitRequest(params=types.ElicitRequestFormParams(message=MODE_MESSAGE, requested_schema=schema))
                 state.pending = self.issue(entry, request, MODE_KEY)
@@ -931,6 +1002,9 @@ class MCPHost:
             # Writability may have changed. Use only the options actually offered on this ticket.
             schema = pending.input_requests[MODE_KEY].params.requested_schema
             choices = schema["properties"][MODE_KEY]["enum"]
+        if ctx.protocol_version < "2026-07-28" and (state.asked or state.generation != entry["generation"]
+                                                    or state.project != project or state.roots_digest != roots):
+            raise ApiError(409, "invalid_approval_reply", "Approval setup changed. Retry the original call.")
         state.pending = None
         state.asked = True
         answer = form_replies(reply, {MODE_KEY: choices})
@@ -972,7 +1046,11 @@ class MCPHost:
         if isinstance(args, Tools):
             return await asyncio.to_thread(self.tools, args)
         if isinstance(args, ReviewTools):
-            return await self.review_tools(ctx, args)
+            async with ctx.lifespan_context.review_lock:
+                try:
+                    return await self.review_tools(ctx, args)
+                except new_tools.ReviewChanged:
+                    return await self.review_tools(ctx, ReviewTools())
         sid = getattr(args, "session_id", None)
         before = self.service.turn_count(sid) if sid else 0
         try:
@@ -980,12 +1058,19 @@ class MCPHost:
                 result = await self.service.thread_status(sid)
             elif isinstance(args, Decline):
                 result = await self.service.dismiss(sid)
+            elif binding := self.asking.get().get("resume_question"):
+                sid = binding["sid"]
+                result = await self.service.thread_status(sid)
+                if (result.get("form") or {}).get("ask_id") != binding["ask_id"]:
+                    ctx.lifespan_context.drop((FORM_KEY, sid))
+                result = await self.follow(ctx, result)
             elif binding := self.asking.get().get("resume_card"):
                 # The direct call already prepared this card. Resume its confirmation so even a
                 # decline on a watched project requires no further Revit reads.
                 sid = binding["sid"]
                 prepared = (await self.service.thread_status(sid)).get("card")
-                result = await self.approve(ctx, sid, binding["card_id"])
+                with entry_timing(1):
+                    result = await self.approve(ctx, sid, binding["card_id"])
                 if prepared:
                     result.setdefault("card", prepared)
                 if isinstance(args, Call) and result.get("code") == "execution_failed":
@@ -1059,6 +1144,8 @@ class MCPHost:
                 self.refund()  # refused before anything was sent to Revit
             sid = getattr(exc, "thread_id", sid)
             result = error_result(sid, exc, self.output)
+            if result["code"] in ("invalid_approval_reply", "form_limit"):
+                result["next"] = result["text"]
             if result["code"] in ("excluded_tool", "lean_needs_person"):
                 result["confirm"] = {"allowed": False, "reason": result["code"]}
             if isinstance(args, Call) and result["code"] == "lean_needs_person":
@@ -1111,7 +1198,7 @@ class MCPHost:
         steps = []
         confirm = (result.get("card") or {}).get("confirm") or {}
         if confirm.get("reason") == "approval_unanswered":
-            steps.append(CARD_UNANSWERED)
+            steps.append(FORM_OPEN if self.asking.get().get("form_open") else CARD_UNANSWERED)
         elif confirm.get("reason") == AGENT_REVIEW:
             steps.append(NEXT_REVIEW)
         elif result.get("state") == "card" and confirm.get("allowed"):
@@ -1204,6 +1291,7 @@ class MCPHost:
                 return prompt
         raise ApiError(422, "invalid_args", "The batch approval prompt exceeds its limit. Send fewer writes.")
 
+    @timed("approval")
     async def prompt(self, spec, pack, structured):
         ctx = self.context.get()
         batch = isinstance(spec, BatchSpec)
@@ -1266,6 +1354,22 @@ class MCPHost:
             stale = answer is STALE_ANSWER
             if answer is not None and not stale:
                 return decided(answer)
+            sid = self.session_argument() or self.asking.get().get("card_session")
+            slot = (APPROVAL_KEY, sid)
+            binding = {"sid": sid, "card_id": card_id, "text": prompt_hash(prompt), "hash": prompt_hash(ticket_text)}
+            if earlier := ctx.lifespan_context.forms.get(slot):
+                stale = True  # A new grant must never bypass an outstanding designer decision.
+                if earlier.binding["card_id"] == card_id and earlier.binding["text"] == binding["text"]:
+                    try:
+                        reply = await self.wait_form(ctx, slot, earlier.binding, prompt, schema)
+                    except TimeoutError:
+                        return "approval_unanswered"
+                    if reply.action != "accept" or (reply.content or {}).get("decision") in (None, "decline"):
+                        return "declined"
+                    if earlier.binding == binding:
+                        return decided(reply.content)
+                else:
+                    ctx.lifespan_context.drop(slot)
 
         wide = await self.wide_scope(ctx, count)
         project_grant = wide == "project"
@@ -1301,9 +1405,11 @@ class MCPHost:
             # 2026-07-28 clients take no request in the middle of a call: the call returns
             # "input required" with the prompt and the client calls again with the answer.
             try:
-                reply = await self.elicit(ctx, prompt, schema)
+                reply = await self.wait_form(ctx, slot, binding, prompt, schema)
             except TimeoutError:
                 return "approval_unanswered"
+            except ApiError:
+                raise
             except NoBackChannelError:
                 # A one-time ticket: an answer counts only for a prompt this server issued, once.
                 self.issue({"kind": "approve", "sid": self.session_argument(), "hash": prompt_hash(ticket_text),
@@ -1356,9 +1462,69 @@ class MCPHost:
             return await self.service.thread_status(sid)
 
     async def elicit(self, ctx, message, schema):
-        async with asyncio.timeout(self.form_wait or None):
-            return await ctx.session.elicit_form(message, schema, related_request_id=ctx.request_id)
+        return await ctx.session.elicit_form(message, schema, related_request_id=ctx.request_id)
 
+    def resume_legacy(self, ctx, args):
+        forms = ctx.lifespan_context.forms
+        if not forms or not isinstance(args, (Call, Code, Request, Answer)):
+            return
+        invocation = invocation_key(args)
+        for (kind, _), form in forms.items():
+            if form.invocation == invocation and kind in (APPROVAL_KEY, FORM_KEY):
+                key = "resume_card" if kind == APPROVAL_KEY else "resume_question"
+                self.asking.get()[key] = form.binding
+                return
+
+    async def wait_form(self, ctx, slot, binding, message, schema):
+        """Only the RPC outlives a legacy call. The consuming tool owns every decision."""
+        if ctx.protocol_version >= "2026-07-28":
+            async with asyncio.timeout(self.form_wait or None):
+                return await self.elicit(ctx, message, schema)
+        state = ctx.lifespan_context
+        form = state.forms.get(slot)
+        if form is None or form.binding != binding:
+            state.drop(slot)
+            if len(state.forms) >= MAX_OPEN_PROMPTS:
+                for old_slot, old in list(state.forms.items()):
+                    if old_slot[1] and old.task.done() and not self.service.awaiting_designer(old_slot[1]):
+                        state.drop(old_slot)
+            if len(state.forms) >= MAX_OPEN_PROMPTS:
+                raise ApiError(409, "form_limit", "Collect an existing form with its original call, then retry.")
+            task = asyncio.create_task(self.elicit(ctx, message, schema))
+            form = LegacyForm(binding, invocation_key(self.origin.get()), task)
+            state.forms[slot] = form
+
+            def received(task):
+                if task.cancelled() or task.exception() is not None:
+                    return
+                if not form.expiry:
+                    return
+                # The deadline bounds listening. An answer already received remains available
+                # for its foreground consumer while this connection and its binding survive.
+                form.expiry.cancel()
+                if slot[0] == APPROVAL_KEY:
+                    reply = task.result()
+                    if reply.action != "accept" or (reply.content or {}).get("decision") in (None, "decline"):
+                        self.output.diagnostic(f"Late decline for card {binding['card_id']}.")
+
+            task.add_done_callback(received)
+        try:
+            done, _ = await asyncio.wait([form.task], timeout=self.form_wait or None)
+            if state.forms.get(slot) is not form:
+                raise ApiError(409, "invalid_approval_reply", "The form changed or expired. Retry the original call.")
+            if not done:
+                if not form.expiry:
+                    form.expiry = asyncio.get_running_loop().call_later(FORM_LATE_SECONDS, state.drop, slot)
+                self.asking.get()["form_open"] = True
+                raise FormStillOpen
+            if form.expiry:
+                self.asking.get()["late_answer"] = True
+            return form.task.result()
+        finally:
+            if state.forms.get(slot) is form and (form.task.done() or not form.expiry):
+                state.drop(slot)
+
+    @timed("response_build")
     def issue(self, entry, request, key):
         """Hand the client a prompt with a one-time ticket; the call returns input_required."""
         ticket = secrets.token_urlsafe(16)
@@ -1388,7 +1554,13 @@ class MCPHost:
         choices = {name: field["enum"] for name, field in schema["properties"].items()}
         message = self.redactor.clean(FORM_MESSAGE)
         try:
-            reply = await self.elicit(ctx, message, schema)
+            reply = await self.wait_form(ctx, (FORM_KEY, sid), {"sid": sid, "ask_id": form["ask_id"],
+                                                               "schema": prompt_hash(line_json(schema))}, message, schema)
+        except FormStillOpen:
+            result["next"] = FORM_OPEN
+            return None
+        except ApiError:
+            raise
         except TimeoutError:
             result["next"] = FORM_UNANSWERED
             return None
@@ -1589,6 +1761,9 @@ class MCPHost:
                     "discarded": list(discarded), "still_pending": left, **extra, "usage": []}
 
         keep, discard = (list(dict.fromkeys(given or [])) for given in (args.keep, args.discard))
+        earlier = ctx.lifespan_context.forms.get((REVIEW_KEY, None))
+        if earlier and earlier.invocation == invocation_key(args) and earlier.binding["rows"] != pending[:MAX_REVIEW_TOOLS]:
+            keep, discard = [], []  # The original call's relayed names belong to the previous review.
         relayed = bool(keep or discard)
         asks = can_ask(ctx)
         if relayed:
@@ -1601,6 +1776,7 @@ class MCPHost:
             if not asks:
                 return await self.apply_review(pending, keep, discard, result)
         if not pending:
+            ctx.lifespan_context.drop((REVIEW_KEY, None))
             return result("There are no new tools to review.")
         waiting = (f"{len(names)} new tool(s) await the designer's review. Ask the designer which to keep, then call "
                    "harness_review_tools with keep and discard.")
@@ -1626,7 +1802,11 @@ class MCPHost:
             return result("The tools are still pending review.", tools_to_review=listed, next=FORM_UNANSWERED)
         if reply is None:
             try:
-                reply = await self.elicit(ctx, message, schema)
+                reply = await self.wait_form(ctx, (REVIEW_KEY, None), {"rows": shown}, message, schema)
+            except FormStillOpen:
+                return result("The tools are still pending review.", tools_to_review=listed, next=FORM_OPEN)
+            except ApiError:
+                raise
             except TimeoutError:
                 return result("The tools are still pending review.", tools_to_review=listed, next=FORM_UNANSWERED)
             except NoBackChannelError:
@@ -1655,6 +1835,7 @@ class MCPHost:
         content = getattr(reply, "content", None)
         selected = content.get("keep") if isinstance(content, dict) else None
         if (getattr(reply, "action", None) != "accept" or not isinstance(selected, list)
+                or (ctx.protocol_version < "2026-07-28" and content.keys() != {"keep"})
                 or any(not isinstance(key, str) or key not in keys for key in selected)):
             return result("The designer did not choose. Nothing changed.", tools_to_review=listed)
         note = "The designer chose in the form; keep and discard from the call were not used." if relayed else None
@@ -1669,23 +1850,20 @@ class MCPHost:
         rows = {row["name"]: row for row in pending}
 
         def work():
+            if designer_form:
+                return revit.new_tools.review_selection(revit.store, pending[:MAX_REVIEW_TOOLS], keep,
+                                                       late=late, limit=MAX_REVIEW_TOOLS)
             left = {}
-            not_kept = {}
             for name in keep:
-                if designer_form:
-                    try:
-                        revit.new_tools.trust(revit.store, name, pending=rows[name])
-                    except ValueError as exc:
-                        not_kept[name] = str(exc)
-                else:
-                    revit.new_tools.untrust(name)
+                revit.new_tools.untrust(name)
             for name in discard:
                 revit.new_tools.untrust(name)
                 if (why := new_tools.discard(revit.store, rows[name])) is not None:
                     left[name] = why
-            revit.new_tools.remove(discard if designer_form else [*keep, *discard])
-            return left, not_kept
+            revit.new_tools.remove([*keep, *discard])
+            return left, {}
 
+        late = self.asking.get().pop("late_answer", False)
         left, not_kept = await asyncio.to_thread(work)
         if not_kept:
             extra["not_kept"] = not_kept
@@ -1702,6 +1880,8 @@ class MCPHost:
         async with aclosing(stream):
             async for frame in stream:
                 event, data = frame["event"], frame["data"]
+                if event == "spec":
+                    self.asking.get()["card_session"] = frame["thread_id"]
                 if event == "turn_completed":
                     raise_for_status(data)
                     return data
