@@ -11,7 +11,7 @@ from pathlib import Path
 
 from revit_harness import __version__
 from revit_harness.config_file import ConfigError, entry_label
-from revit_harness.models import ENV_ENTRY, ModelsFile, load_models, resolve, resolve_entry
+from revit_harness.models import CODER, LOOKER, ENV_ENTRY, ModelsFile, load_models, resolve, resolve_entry
 from revit_harness.profiles import BUILTINS, Harness, load_harness
 
 
@@ -71,10 +71,11 @@ def routing(models, allow_http, model=None):
         raise ConfigError("The profile's model entry is not configured.")
     entry = models.entries[target.entry].label if models else target.entry
     rows = {"planner": {"entry": entry, "model": target.model, "key": "set" if target.api_key else "missing"}}
-    if models and "looker" in models.roles:
-        looker = resolve("looker", models, allow_http=allow_http)
-        rows["looker"] = {"entry": models.entry("looker").label, "model": looker.model,
-                          "key": "set" if looker.api_key else "missing"}
+    for role in (LOOKER, CODER):
+        if models and role in models.roles:
+            target = resolve(role, models, allow_http=allow_http)
+            rows[role] = {"entry": models.entry(role).label, "model": target.model,
+                          "key": "set" if target.api_key else "missing"}
     return rows
 
 

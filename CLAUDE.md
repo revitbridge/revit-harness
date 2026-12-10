@@ -127,8 +127,10 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   4000 JSON characters each and 16000 in total per call, including each batch entry.
   Show the full values on the card and in the approval form. When placeholder
   expansion would exceed the code limits, bind strings through the existing
-  code argument array. Refuse a long value in a constant context with its parameter
-  name. Sandbox-review the inline default rendering as well as the executed body.
+  code argument array. Refuse a long value in a constant context or a static
+  function that cannot capture the array, naming its parameter. Use C# line
+  terminators for code numbering, limits and agent review excerpts.
+  Sandbox-review the inline default rendering as well as the executed body.
   Compile-check the body with the same arguments that execution receives.
   In the card and approval form, show the summary, code digest and whole body
   before parameter values, with indices for bound arguments. Prefix each displayed
@@ -147,14 +149,19 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Refuse a request that contains a key `Ports.known_secrets()` returns, typed plainly
   or spelled with character escapes; an embedding host with other keys sets `Ports.secrets`. Save code as a tool only after a
   successful run, and record it for the designer's review. The profile flag `write_code` says
-  whether written code may run at all; `Entry.planner_code` says whether the planner writes it
+  whether written code may run at all; `Entry.planner_code` enables a harness model to write it
   (off by default under MCP direct and `app-server`, on under MCP delegate;
   `--planner-code` enables it and MCP accepts `--no-planner-code`). When planner code
-  is off, the planner can call `no_tool_fits` and the caller submits code. Braces in written code that name
+  is off, the planner can call `no_tool_fits` and the caller submits code. With planner code on
+  and `roles.coder` configured, that function hands the designer's request, planner brief and
+  bounded host facts to the coder. Only the coder receives `write_code` and its repair
+  diagnostics. Keep the planner's requests byte-identical when the coder role is absent.
+  An embedding model port can opt in with `coder_configured` and `resolve("coder")`.
+  Braces in written code that name
   no declared parameter are the author's C#: never refuse them, and render the first run from
   the code as submitted (`written_code.shielded` respells them only in the saved template).
-  A planner reply cut at its output limit ends the turn as `planner_output_cut`; never run or
-  resend it. `TurnOptions.planner_budget` bounds the planner's model calls of one turn (60 s under
+  A planner or coder reply cut at its output limit ends the turn as `planner_output_cut`; never run or
+  resend it. `TurnOptions.planner_budget` bounds their combined model-call time per turn (60 s under
   MCP direct and `app-server`, 300 s under MCP delegate, owner flag `--planner-budget`, never a client argument): at the budget
   the call is cancelled, its stream closed, and the turn ends as a `planner_stopped` event, not an
   error. Never put a `yield` inside the deadline in `Turn.completion`. `harness_tools` reads pack

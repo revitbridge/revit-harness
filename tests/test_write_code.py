@@ -173,7 +173,7 @@ async def test_geometry_default_is_checked_shown_and_dispatched_whole(server, re
         field = 'parameters[0] = prefix=' + json.dumps(outline)
         assert "\n    | " in prompts[0].message
         for display in (result["card"]["card"], prompts[0].message.replace("\n    | ", "")):
-            assert display.index("Code sha256") < display.index(code.splitlines()[-1]) < display.index(field)
+            assert display.index("Code sha256") < display.index(cards.csharp_lines(code)[-1]) < display.index(field)
         pack = host.h.ports.revit.store.load(ARGS["name"])
         assert pack.code_template == args["code"] and pack.parameters[0]["default"] == outline
         host.h.ports.revit.new_tools.trust(host.h.ports.revit.store, pack.name)
@@ -235,6 +235,11 @@ def test_code_proposal_with_short_enough_prompt_refuses_oversize_wire_card(harne
     'string F(int n, string s = ("{prefix}")) => s; return F(1);',
     'string F(string? s = true ? "{prefix}" : "") => s; return F();',
     'return "{prefix}"u8.Length;',
+    'static string F() { return "{prefix}"; } return F();',
+    'static string F<T>() => "{prefix}"; return F<int>();',
+    'Func<string> f = static () => "{prefix}"; return f();',
+    'Func<int, string> f = static n => { return "{prefix}"; }; return f(1);',
+    'Func<string> f = static () => Convert<int,string>("{prefix}"); return f();',
 ])
 def test_long_constant_slot_names_parameter_before_compile(code, harness, runner, model, revit):
     """Mutation: substitute an argument array lookup where C# requires a compile-time literal."""
@@ -256,6 +261,9 @@ def test_long_constant_slot_names_parameter_before_compile(code, harness, runner
     pytest.param('return 1 switch { 1 when string.IsNullOrEmpty("{prefix}") => "", _ => "{prefix}" };',
                  id="guard-and-arm-result"),
     pytest.param('return document.Title is string s && s.Equals("{prefix}");', id="runtime-after-is"),
+    pytest.param('if (o is string s) return "{prefix}"; return "";', id="after-is-statement"),
+    pytest.param('static string F() { return "ok"; } return "{prefix}";', id="after-static-block"),
+    pytest.param('return Apply(static n => n + 1, "{prefix}");', id="after-static-lambda"),
     pytest.param('string F<T,U>(string s) => s; return 1 switch { 1 => F<int,int>("{prefix}"), _ => "" };',
                  id="generic-call-in-arm-result"),
 ])
@@ -533,6 +541,41 @@ def code_spec(code, **save):
                     save={"name": "many_lines", "description": "Does\nmuch.", "code_template": code, **save})
 
 
+@pytest.mark.parametrize("control", ["\f", "\v", "\x1c", "\x1d", "\x1e"])
+def test_nonterminating_controls_stay_escaped_on_the_comment_line(control):
+    """Mutation: split a C# comment at a Python line boundary and reset the per-line limit."""
+    code = '// guard' + control + 'if (n > 0) return "stopped";\nreturn n;'
+    spec = code_spec(code)
+    lines = ['  1: // guard' + json.dumps(control)[1:-1] + 'if (n > 0) return "stopped";', '  2: return n;']
+    assert spec.code_lines() == lines
+    for display in (spec.card(), mcp_server.approval_prompt(spec, None, Redactor())):
+        assert "Code (2 lines):\n" + "\n".join(lines) in display
+    assert cards.code_too_long("//" + "x" * 197 + control + "y" * 201).startswith("line 1 has 401 characters")
+
+
+@pytest.mark.parametrize("end", ["\r\n", "\r", "\n", "\x85", "\u2028", "\u2029"])
+def test_all_csharp_terminators_advance_one_source_line(end):
+    """Mutation: lose a C# newline, double count CRLF, or charge an extra line for a final newline."""
+    code = end.join(["// guard", "", "return 1;", ""])
+    assert code_spec(code).code_lines() == ["  1: // guard", "  2: ", "  3: return 1;"]
+    assert cards.code_too_long(("//" + end) * 120) is None
+    assert cards.code_too_long(("//" + end) * 121).startswith("it has 121 lines")
+    assert cards.code_too_long(code + "x" * 401).startswith("line 4 has 401 characters")
+
+
+def test_review_excerpt_wraps_the_flagged_physical_line():
+    """Mutation: split the excerpt at FF, flag the wrong line or omit the continuation prefix."""
+    host = object.__new__(mcp_server.MCPHost)
+    host.redactor = Redactor()
+    flagged = "//" + "x" * 389 + "\fDelete"
+    spec = code_spec("// guard\u2028" + flagged + "\r\nreturn 1;")
+    review = host.review_facts(spec, "many_lines", "code that deletes")
+    assert review["lines_total"] == 1
+    first, second = review["lines"][0].split("\n")
+    assert len(first) == 400 and second.startswith("    | ")
+    assert first + second[6:] == "  2: " + flagged.replace("\f", "\\f")
+
+
 def test_code_cannot_supply_a_continuation_or_line_number():
     """Mutation: render raw code indentation, trust a typed number or number a soft wrap as new code."""
     source = ["//" + "x" * 398, "", "bool done = false // keep the flag off;", "  | (n > 0);",
@@ -568,7 +611,7 @@ def test_a_code_card_shows_the_whole_code_and_keeps_its_lines_apart():
     digest = hashlib.sha256(code.encode()).hexdigest()[:16]
     assert lines[4] == "Code sha256: " + digest and lines[5] == f"Code ({cards.CODE_CARD_LINES} lines):"
     assert lines[6:-1] == [f"  {n:3}: " + line.expandtabs(4).replace("\x1b", "\\u001b")
-                           for n, line in enumerate(code.splitlines(), 1)]
+                           for n, line in enumerate(cards.csharp_lines(code), 1)]
     assert lines[-2] == "  120: return 4242;" and "\x1b" not in text and "\t" not in text and "..." not in text
     for too_long in ("\n".join(["var a = 1;"] * cards.CODE_CARD_LINES + ["return 0;"]),
                      "x" * (cards.CODE_LINE_CHARS + 1) + "\nreturn 0;",
@@ -891,7 +934,7 @@ async def test_the_prompt_shows_code_of_the_largest_size_to_its_last_line(server
     that were never shown."""
     body = [f"var v{i:03} = {i}; // " + "pad " * 11 for i in range(cards.CODE_CARD_LINES - 2)]
     code = "\n".join(["// " + MARK, *body, "return 4242; // the last line"])
-    assert len(code.splitlines()) == cards.CODE_CARD_LINES and cards.code_too_long(code) is None
+    assert len(cards.csharp_lines(code)) == cards.CODE_CARD_LINES and cards.code_too_long(code) is None
     prompts = []
     async with connect(server("ask"), accepting(prompts)) as client:
         done = await call(client, "code", **{**ARGS, "code": code, "parameters": [], "name": "many_lines"})
@@ -899,7 +942,7 @@ async def test_the_prompt_shows_code_of_the_largest_size_to_its_last_line(server
         over = await call(client, "code", **{**ARGS, "code": code + "\nreturn 1;", "parameters": [], "name": "more_lines"})
         assert over["code"] == "code_too_long" and len(prompts) == 1
     shown = prompts[0].message.splitlines()
-    assert shown[-cards.CODE_CARD_LINES:] == [f"  {n:3}: {line}" for n, line in enumerate(code.splitlines(), 1)]
+    assert shown[-cards.CODE_CARD_LINES:] == [f"  {n:3}: {line}" for n, line in enumerate(cards.csharp_lines(code), 1)]
     assert shown[-1] == "  120: return 4242; // the last line"
     assert ran(revit)[0]["params"]["code"] == callback(code, expected="doc-1")
 

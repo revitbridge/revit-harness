@@ -86,10 +86,14 @@ def test_oversize_redacted_publication_clears_ready_card(harness, runner, monkey
     assert runner.run(completed(service.approval_respond(sid, "approve")))["code"] == "not_ready"
 
 
-def test_planner_measures_prompt_with_source_labels(harness, runner, model, monkeypatch):
+@pytest.mark.parametrize("selection_card", [False, True])
+def test_planner_measures_prompt_with_source_labels(harness, runner, model, selection, monkeypatch, selection_card):
     """Mutation: measure a planner proposal as structured, leaving its source labels out of the prompt."""
     h = harness()
     proposal = ("run", {"tool": "create_level", "params": {"name": "L3", "elevation": 30}, "task": "Add L3"})
+    if selection_card:
+        selection["ids"] = ["1000000042", "1000000043"]
+        proposal = ("run", {"tool": "move_elements", "params": {"x": 30, "y": 0, "z": 0}, "task": "Move selection"})
 
     def propose():
         session = h.session()
@@ -100,13 +104,22 @@ def test_planner_measures_prompt_with_source_labels(harness, runner, model, monk
     spec = cards.stored_spec(data(events, "spec")[0]["spec"])
     pack = h.ports.revit.pack_for(spec)
     prompt = mcp_server.approval_prompt(spec, pack, Redactor())
-    assert " (from your request)" in prompt and " (chosen by the model)" in prompt
-    without_labels = prompt.replace(" (from your request)", "").replace(" (chosen by the model)", "")
-    monkeypatch.setattr(cards, "PROMPT_CHARS", len(without_labels))
+    label = " (from the current selection)" if selection_card else " (from your request)"
+    assert label in prompt and " (chosen by the model)" in prompt
+    monkeypatch.setattr(cards, "PROMPT_CHARS", len(prompt) - 1)
     model.turns.clear()
     events, session = propose()
     assert not data(events, "spec") and h.pending(session) is None
-    assert f"approval prompt has {len(prompt)} characters" in model.requests[-1]["messages"][-1]["content"]
+    refusal = data(events, "error") if selection_card else model.requests[-1]["messages"][-1]["content"]
+    assert f"approval prompt has {len(prompt)} characters" in str(refusal)
+
+
+def test_selection_record_caps_live_membership():
+    """Mutation: remove the selection ID cap from the size-exempt part of a card."""
+    ids = list(range(1, cards.MAX_SELECTION + 1))
+    assert cards.Selection(document_id="doc", element_ids=ids).element_ids == ids
+    with pytest.raises(ValueError, match="element_ids"):
+        cards.Selection(document_id="doc", element_ids=ids + [len(ids) + 1])
 
 
 @pytest.mark.parametrize("limit,label", [("CARD_CHARS", "card as JSON"), ("PROMPT_CHARS", "approval prompt")])

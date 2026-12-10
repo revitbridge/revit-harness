@@ -23,6 +23,8 @@ from revit_harness.llm import (
 
 PLANNER = "planner"
 LOOKER = "looker"
+CODER = "coder"
+ROLES = (PLANNER, LOOKER, CODER)
 _UNUSED_ROLES = {"supervisor", "analyst", "reviewer", "scout", "optimizer"}
 
 ENV_ENTRY = "environment"
@@ -241,7 +243,7 @@ def parse_models(data, path: Path, *, allow_http: bool = False) -> ModelsFile:
         if "roles" not in data:
             problems.append("roles: missing (roles.planner is required)")
         elif not isinstance(named, dict):
-            problems.append("roles: must be a mapping of roles (planner, looker) to entry names")
+            problems.append(f"roles: must be a mapping of roles ({', '.join(ROLES)}) to entry names")
         else:
             unused = _UNUSED_ROLES.intersection(named)
             if unused:
@@ -249,8 +251,8 @@ def parse_models(data, path: Path, *, allow_http: bool = False) -> ModelsFile:
             for role, target in named.items():
                 if role in unused:
                     continue
-                if role not in (PLANNER, LOOKER):
-                    problems.append(f"roles: {shown_field(role)} is not a role (planner, looker)")
+                if role not in ROLES:
+                    problems.append(f"roles: {shown_field(role)} is not a role ({', '.join(ROLES)})")
                 elif not isinstance(target, str) or not isinstance(models, dict) or target not in models:
                     problems.append(f"roles.{role}: must name an entry under models")
                 else:
@@ -291,7 +293,7 @@ def _target(entry: ModelEntry, models: ModelsFile | None) -> ModelTarget:
 
 def resolve(role: str, models: ModelsFile | None = None, *, allow_http: bool = False) -> ModelTarget:
     """Read the role's current key. An absent models file uses the shared environment entry."""
-    if role not in (PLANNER, LOOKER) or role == LOOKER and models is None:
+    if role not in ROLES or role != PLANNER and models is None:
         raise ValueError(f"unknown role {role!r}")
     return _target(models.entry(role) if models else _environment_entry(allow_http), models)
 

@@ -6,6 +6,14 @@
 
 ### Added
 
+- Optional `roles.coder` sends code writing and repairs to a separate model
+  when harness-written code is enabled. Planner and coder share the turn
+  budget, validation and approval path. Status, usage and trace rows identify
+  the configured coder and its calls.
+- Code cards, approval prompts and review excerpts use C# physical line numbers.
+  String binding reports the parameter name when a static local function or
+  static lambda cannot capture the argument array. Structured selection binding
+  requires explicit opt-in at the engine entry point.
 - `mcp --route delegate` sends the designer's request to the harness planner
   first. Planner code defaults on and the planner budget defaults to 300
   seconds. `--no-planner-code` and `--planner-budget` override these choices.

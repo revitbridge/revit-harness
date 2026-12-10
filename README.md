@@ -683,15 +683,15 @@ preconditions directly from the receipt.
 ### Writing code when no tool fits
 
 When no installed tool can do a request, the harness can run C# written for it.
-The planner calls its `write_code`
-function, or an MCP client calls `harness_code` with code its own agent wrote.
+The planner or its configured coder calls the internal `write_code`
+function. An MCP client can call `harness_code` with code its own agent wrote.
 Both give a task, the code, optional parameters, a snake_case name and a
 description for the tool the code is saved as, and `considered`: the installed
 tools the author looked at, each as `tool_name: why it does not fit` with a
 reason of at least 20 characters.
 
-In `run`, `chat`, `bench` and `mcp --route delegate`, the planner is offered
-`write_code` when the profile and add-in support it. With the default settings
+In `run`, `chat`, `bench` and `mcp --route delegate`, harness-written code is
+enabled when the profile and add-in support it. With the default settings
 for `mcp --route direct` and `app-server`, the calling program writes code.
 The planner can call `no_tool_fits` to end the turn, and the result carries
 `no_tool_fits: true`, `no_tool_reason` and `nearest_tools` (names and
@@ -701,7 +701,18 @@ those tools in `considered`. `harness_code` is accepted either way. To let the
 planner write code there as well, the owner starts the server with
 `revit-harness mcp --planner-code` or `revit-harness app-server --planner-code`.
 
-The planner's model calls share a per-turn budget of 60 seconds on
+With an optional `roles.coder` entry, the planner uses its internal
+`no_tool_fits` function to brief the coder. The coder receives the designer's
+original request, clarifications, the brief (up to 2,000 characters), nearby
+tools, the C# contract and sandbox restrictions. The planner can select up to
+four sources of project facts, attachments or read results. Each source is
+limited to 4,000 JSON characters with a truncation marker when needed. Omitting
+the source list sends the last four available sources. The coder receives
+the same `write_code` function and validation diagnostics. A refusal goes
+back to the coder while the turn has model calls and time left. When the
+calling program writes the code, status marks the configured coder as unused.
+
+The planner and coder share a per-turn model time budget of 60 seconds on
 `mcp --route direct` and `app-server`, or 300 seconds on `mcp --route delegate`.
 When the budget runs out, the running model call is cancelled and its request closed, and the turn
 ends as an ordinary result, not an error: `code: planner_budget`,
@@ -802,7 +813,9 @@ Before any card the harness checks, in this order:
    (`secret_in_code`). Code of more than 120 lines or 8,000 characters, or
    with a line over 400 characters, is refused (`code_too_long`). Wrap long
    lines or move literal data into parameters. Split work into smaller tools
-   when it exceeds the line count or total code size.
+   when it exceeds the line count or total code size. Line numbers and limits
+   follow C# newlines (CRLF, CR, LF, NEL, line separator and paragraph separator).
+   Form feed, vertical tab and U+001C through U+001E appear escaped on their source line.
 2. The duplicate guard. A name that exists is refused. Code that an installed
    tool already has, compared with whitespace collapsed, is refused whatever
    name it is given. Tools that may already
@@ -814,8 +827,8 @@ Before any card the harness checks, in this order:
    limits, the first-run body can read strings from the add-in's argument
    array. The card shows each index, name and full value in declaration order
    after the actual C# body. Read these inputs into ordinary variables.
-   A long string requiring an array lookup in a constant context is refused
-   with the parameter name before the compile check. The same body and
+   A long string requiring an array lookup in a constant context, static local
+   function or static lambda is refused with its parameter name. The same body and
    arguments go to the compiler check and execution.
    The saved pack uses the declared placeholders for later calls.
 4. The bridge's sandbox review of the saved pack rendered with its defaults
@@ -863,13 +876,13 @@ same line and has no review step of its own; the MCP tool
 Set `write_code: false` on a profile to turn both routes off for it: the
 planner then gets neither `write_code` nor `no_tool_fits`.
 
-A planner reply that ends at its output limit is not used and not sent again:
+A planner or coder reply that ends at its output limit is not used and not sent again:
 half a tool call cannot be run, and asking again costs the same time and ends
 the same way. The turn ends with the error `planner_output_cut` and the advice
 to narrow the request to one step or, on MCP, to submit code with
 `harness_code`. The limit itself is unchanged.
 
-The planner and optional looker share up to four model requests per designer turn. To lower that
+The planner, coder and looker share up to four model requests per designer turn. To lower that
 limit for `--profile lean`, set its budget in the harness file.
 
 ```yaml
@@ -973,6 +986,10 @@ roles: {planner: main}
 ```
 
 Set `roles.looker` to a vision entry for image description with a text-only planner. Older role mappings are accepted with one unused-roles notice.
+To use a separate code writer, add its entry under `models` and set
+`roles: {planner: main, coder: writer}`, where `writer` is the new entry's name.
+`check`, `doctor` and `harness_status` show the coder's entry, model and key
+availability. Usage and trace rows identify its calls with `role: "coder"`.
 With no file, set `LLM_BASE_URL`, `LLM_MODEL` and `LLM_API_KEY`.
 Both `base_url` and `LLM_BASE_URL` require HTTPS unless the host is loopback
 or you explicitly allow HTTP with `LLM_ALLOW_HTTP=1` or `check --allow-http`.
@@ -991,7 +1008,7 @@ profiles:
 
 Each profile uses `base: lean`. Its optional `model` selects an entry in
 `models.yml`. Set `budget.model_calls` (1-4) or `budget.seconds` (10-1800)
-to limit planner requests in a turn. Set top-level `default` to select a
+to limit model requests in a turn. Set top-level `default` to select a
 profile at startup. A profile can also customize the built-in `lean` budget.
 `write_code: false` turns off written code for the profile (default: on).
 

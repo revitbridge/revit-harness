@@ -430,7 +430,7 @@ class Harness:
                     yield event
 
     async def prepare_call(self, session, tool, params, task=None, *, derived=(), read_only=False, unattended=None,
-                           allow_selection=True):
+                           allow_selection=False):
         """Prepare a structured call on its own session, without resolving a model."""
         with self._turn(session):
             if session.turns and not read_only:

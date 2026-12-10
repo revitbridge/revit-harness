@@ -230,7 +230,7 @@ async def prepare_pack(tool, params, task, session, *, reads=None, direct=False,
         params = {k: v for k, v in params.items() if k != selection_param["name"]}
     check_params(pack, params)
     if direct and selection_target and (unattended or not allow_selection or not selection_param
-                                        or selection_param["name"] != "element_ids"):
+                                        or (selection_param["name"], selection_param["type"]) != ("element_ids", "string")):
         raise ApiError(422, "selection_target", "This call targets the current selection. Supply explicit element IDs.")
     live_params = [p for p in pack.parameters if p["name"] in params and choice_source(p)]
     if reads is None and (not direct or live_params):

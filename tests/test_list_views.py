@@ -7,6 +7,7 @@ from pydantic import ValidationError
 from revit_bridge import dry_run
 
 from revit_harness import embed, views
+from revit_harness.cards import csharp_lines
 from revit_harness.embed import RevitPort
 from revit_harness.lean import READ_CHARS
 from revit_harness.views import LIST_VIEWS_CODE
@@ -67,7 +68,7 @@ def test_embed_list_views_and_ledger(local, runner, revit):
     assert native_reads(revit) == [{"code": LIST_VIEWS_CODE, "parameters": []}]
     row, = local.ledger.recent()
     assert (row["action"], row["host"], row["scope"]) == ("dry_run", "host-a", "scope-b")
-    assert row["code_head"].splitlines()[0] == "// revit-harness: list views (read only)"
+    assert csharp_lines(row["code_head"])[0] == "// revit-harness: list views (read only)"
 
 
 def test_local_delegates_list_views(local, runner, monkeypatch):

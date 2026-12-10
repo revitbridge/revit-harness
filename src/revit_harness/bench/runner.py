@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from revit_harness.driver import message_language, raise_for_status
 from revit_harness.service import Approvals, Service
 from revit_harness.errors import ApiError
+from revit_harness.models import ROLES
 from .metrics import (
     accepted, evaluate, merge_tools, models_by_role, role_usage, run_totals, sum_usage, summarize,
 )
@@ -24,7 +25,7 @@ ERROR_TEXT = 500                 # characters of a failed request's reason kept 
 def validate_event(event: dict) -> None:
     kind = event["type"]
     if kind in ("stage", "usage", "tool"):
-        if event.get("role") not in ("planner", "looker"):
+        if event.get("role") not in ROLES:
             raise ValueError(f"Invalid role in {kind} event")
     if kind == "usage":
         for field in ("input", "output", "cache_read", "cache_write", "ms"):

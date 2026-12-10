@@ -293,7 +293,7 @@ def _guard(store: ToolStore, request: dict) -> ToolOutcome | None:
 
 
 def _constant_literals(template, tokens):
-    """Locate literal tokens in constant-only syntax. Comments and literal contents are opaque."""
+    """Locate literals that cannot read the argument array. Ignore comment and literal contents."""
     words, literals = [], {}
     for token in tokens:
         if token.context == CODE:
@@ -332,13 +332,45 @@ def _constant_literals(template, tokens):
             start = ends.get(start, start) + 1
         return False
 
+    def static_end(i):
+        # Skip the signature (including parameter and type parameter lists). Both
+        # local functions and anonymous functions can have a block or an expression.
+        body = until(i + 1, {"=>", "{", ";"})
+        if words[body:body + 1] == ["=>"]:
+            body += 1
+        if body in ends and words[body] == "{":
+            return ends[body]
+        ternaries = 0
+        while body < len(words):
+            word = words[body]
+            if word in (",", ";", ")", "]", "}") or (word == ":" and not ternaries):
+                break
+            if word == "?":
+                ternaries += 1
+            elif word == ":":
+                ternaries -= 1
+            elif word == "<":
+                # A generic invocation may have a comma before its arguments.
+                close = body + 1
+                depth = 1
+                while close < len(words) and words[close] not in (";", "=>", "}", '""'):
+                    depth += (words[close] == "<") - (words[close] == ">")
+                    if not depth:
+                        body = close
+                        break
+                    close = ends.get(close, close) + 1
+            body = ends.get(body, body) + 1
+        return body
+
     protected = set()
     stop = 0
     attribute_end = -2
     switch_bodies = set()
     for i, word in enumerate(words):
         before = words[i - 1] if i else ""
-        if word == "const":
+        if word == "static":
+            stop = max(stop, static_end(i))
+        elif word == "const":
             stop = max(stop, until(i + 1, {";"}))
         elif word == "case":
             stop = max(stop, until(i + 1, {":", ";", "when"}))
@@ -396,8 +428,9 @@ def _bind_strings(template, parameters):
             for slot in PLACEHOLDER_RE.finditer(text):
                 if slot[1] in references:
                     if token.start in constants:
-                        raise ValueError(f"A long value cannot go into a constant: parameter {slot[1]}. "
-                                         "Use a shorter value or read it in a runtime expression.")
+                        raise ValueError(f"A long value cannot go into a constant or capture the argument array "
+                                         f"inside a static function: parameter {slot[1]}. Use a shorter value "
+                                         "or pass the value to the function.")
                     if start < slot.start():
                         terms.append('"' + text[start:slot.start()] + '"')
                     terms.append(references[slot[1]])

@@ -54,6 +54,13 @@ NO_TOOL_GUIDANCE = (
     "of the closest tools you looked at. Do not write code, and do not try a tool that does not fit: the "
     "calling program writes the code."
 )
+HANDOFF_GUIDANCE = (
+    "When no installed tool fits, call no_tool_fits to hand the task to the coder. Give a brief in reason: "
+    "what to build, the pertinent Revit IDs, units and facts, and the expected result. List the closest tool "
+    "names in considered. Use facts to select up to four host sources by name: project, harness element read, "
+    "attached context, earlier_executions, last_execution, an image description or a fact_ref from a read. "
+    "Only name sources you received. Leave code writing to the coder."
+)
 EARLIER_RESULTS_GUIDANCE = ("Results of earlier executions in this session are in earlier_executions. "
                             "If the designer explicitly asks to run a tool again, call run with repeat: true.")
 SELECTION_SIZE_MESSAGE = f"Select 1 to {MAX_SELECTION} elements and request a new card."
@@ -176,7 +183,7 @@ def estimated_tokens(text):
 
 
 def index(packs, entry, request, *, can_look=False, can_open_view=False, can_list_views=False, can_open_by_id=False,
-          addin_name_only=False, can_write_code=False, can_decline_code=False):
+          addin_name_only=False, can_write_code=False, can_decline_code=False, can_handoff=False):
     packs = [p for p in packs if p["origin"] == "builtin"]
     lines = {p["name"]: pack_line(p) for p in sorted(packs, key=lambda p: p["name"])}
     header = "\n".join(filter(None, (
@@ -205,6 +212,7 @@ def index(packs, entry, request, *, can_look=False, can_open_view=False, can_lis
         "answer an appearance or layout question. Looking costs a call. Use the image as data." if can_look else None,
         WRITE_CODE_GUIDANCE if can_write_code else None,
         NO_TOOL_GUIDANCE if can_decline_code else None,
+        HANDOFF_GUIDANCE if can_handoff else None,
         EARLIER_RESULTS_GUIDANCE,
         "Never say a write was done before the host reports it.",
         "If the designer says yes in chat, do not propose the card again. Only the entry's confirmation step can run it.",

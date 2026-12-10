@@ -37,7 +37,7 @@ class TurnOptions:
     entry: Entry = Entry.neutral()
     unattended: bool = False
     images: bool = True
-    # Seconds all planner model calls of one turn may take together; None is no budget. Set by the
+    # Seconds all planner and coder calls of one turn may take together; None is no budget. Set by the
     # owner where a calling agent waits on the turn. A client never sets it.
     planner_budget: float | None = None
     delegate: bool = False  # return the planner's conclusions and cards without intermediate read payloads
@@ -71,10 +71,14 @@ class FileModels:
     allow_http: bool = False
     stream = staticmethod(stream)
 
+    @property
+    def coder_configured(self) -> bool:
+        return self.models is not None and models.CODER in self.models.roles
+
     async def resolve(self, role: str) -> ModelTarget | None:
-        if role == models.LOOKER and (not self.models or role not in self.models.roles):
+        if role in (models.LOOKER, models.CODER) and (not self.models or role not in self.models.roles):
             return None
-        if role not in (models.PLANNER, models.LOOKER):
+        if role not in models.ROLES:
             raise llm.LLMError("Unknown model role", 400)
         if self.models is None and not any(os.environ.get(k) for k in ("LLM_BASE_URL", "LLM_MODEL", "LLM_API_KEY")):
             return ModelTarget(llm.LLMSettings("", "", ""), title=self.title)

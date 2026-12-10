@@ -26,7 +26,7 @@ from revit_harness.document_changes import read_status
 from revit_harness.driver import raise_for_status, repeat_advice
 from revit_harness.cards import (
     CODE_LIMITS, VALUE_LIMITS, CodeSpec, OpenViewSpec, bound_card, bound_prompt, code_deletes, code_lingers,
-    code_opaque, escape_controls, line_json, wrapped_field,
+    code_opaque, csharp_lines, escape_controls, line_json, wrapped_field,
 )
 from revit_harness.errors import ApiError
 from revit_harness.llm import LLMError
@@ -959,6 +959,10 @@ class MCPHost:
                 status["model_error"] = f"{self.model_error} {MODEL_HELP}"
             elif rows["planner"]["key"] == "missing":
                 status["model_error"] = "The planner's API key is not set in this server's environment. " + MODEL_HELP
+            elif rows.get("coder", {}).get("key") == "missing":
+                status["model_error"] = "Set the coder entry's api_key_env in this server's environment to use the coder."
+            if "coder" in rows and not (self.h.options.entry.planner_code and self.h.profile.write_code):
+                rows["coder"]["status"] = "unused (planner code disabled)"
             return status
 
         if isinstance(args, Tools):
@@ -1640,7 +1644,7 @@ class MCPHost:
         facts = {"tool": clean(tool), "task": clean(spec.task), "why": why}
         if isinstance(spec, CodeSpec):
             numbered = spec.code_lines(lambda text: _prompt_redact(text, self.redactor))
-            lines = [shown for line, shown in zip(spec.action.code.splitlines(), numbered)
+            lines = [shown for line, shown in zip(csharp_lines(spec.action.code), numbered)
                      if code_deletes(line) or code_opaque(line) or code_lingers(line)]
             facts.update(tool="write_code", name=clean(tool), lines_total=len(lines),
                          lines=["\n".join(wrapped_field(line)) for line in lines[:10]])

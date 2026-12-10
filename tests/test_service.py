@@ -17,6 +17,7 @@ from revit_bridge.spec.gate import GateError
 from revit_bridge.spec.models import projection_hash
 
 from revit_harness import ports
+from revit_harness.cards import csharp_lines
 from revit_harness.errors import ApiError, TURN_ERROR_CODES
 from revit_harness.read_client import callback
 from revit_harness.service import CANCEL_RETRY_SECONDS, Approvals, Service
@@ -549,7 +550,7 @@ def test_large_selection_card_and_execution(harness, runner, model, revit, selec
     # The bridge escapes commas in the C# string literal as Unicode escapes.
     prefix = "string idText = "
     id_literal, = [line.strip().removeprefix(prefix).removesuffix(";") for r in revit.requests
-                   for line in r.get("params", {}).get("code", "").splitlines() if line.strip().startswith(prefix)]
+                   for line in csharp_lines(r.get("params", {}).get("code", "")) if line.strip().startswith(prefix)]
     assert json.loads(id_literal) == params["element_ids"]
 
 
@@ -563,6 +564,20 @@ ID_LIST_PICKERS = [
     ("set_parameter", {"parameter_name": "Comments", "value": "Checked"}),
     ("zoom_to_elements", {}),
 ]
+
+
+def test_structured_selection_requires_explicit_opt_in(harness, runner, revit):
+    """Mutation: let an embedding caller bind a selection without opting into card review."""
+    h = harness()
+    with pytest.raises(ApiError) as refusal:
+        runner.run(h.collect(h.prepare_call, h.session(), "zoom_to_elements", {}))
+    assert refusal.value.payload["error"] == "selection_target" and not revit.requests
+
+
+def test_reviewed_direct_call_refuses_scalar_picker(harness, runner, revit):
+    """Mutation: allow a structured call with an element_id picker to bind the selection."""
+    result = runner.run(completed(Service(harness(), "person").call("get_element_geometry", {}, dry_run=True)))
+    assert result["code"] == "selection_target" and not revit.requests
 
 
 @pytest.mark.parametrize("tool,params", ID_LIST_PICKERS)
@@ -651,6 +666,7 @@ def test_geometry_scalar_binds_only_a_single_id(harness, runner, model, selectio
 
 
 def test_integer_picker_cannot_bind_multiple_ids(harness, runner, model, selection, local, tmp_path):
+    """Mutation: treat a scalar integer picker named element_ids as a structured ID list."""
     h = harness()
     pack = local.store.solidify(
         "element_picker", 'return "{element_ids}" == "" ? new UIDocument(document).Selection.GetElementIds().Count : 1;',
@@ -659,6 +675,8 @@ def test_integer_picker_cannot_bind_multiple_ids(harness, runner, model, selecti
                      "choices_from": "elements", "required": False, "default": "",
                      "description": "Omit to use the current selection."}])
     local.store = ToolStore(user_dir=tmp_path / "user", builtin_dir=local.store.user_dir)
+    refusal = runner.run(completed(Service(h, "person").call(pack.name, {}, dry_run=True)))
+    assert refusal["code"] == "selection_target"
     model.script("planner", tool_turn(run({}, pack.name)))
     events = runner.run(h.collect(h.message, h.session(), "Use the current selection."))
     card, = [e.data for e in events if e.name == "spec"]

@@ -672,6 +672,13 @@ async def test_approval_ticket_covers_ids_beyond_selection_preview(server, model
         assert not Ledger().recent()
 
 
+async def test_client_permission_cannot_bind_the_current_selection(server, revit):
+    """Mutation: let client mode use live selection without a designer card prompt."""
+    async with connect(server("client")) as client:
+        refused = await call(client, "call", tool="zoom_to_elements", params={})
+    assert refused["code"] == "selection_target" and not revit.requests and not Ledger().recent()
+
+
 async def test_single_structured_call_approves_5000_selected_ids(server, selection):
     """Mutation: refuse the reviewed direct picker, measure its full list, or dispatch the preview."""
     shown = []

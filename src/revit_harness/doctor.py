@@ -39,6 +39,8 @@ def model_report(models_file, allow_http, harness_file=None):
               ("models.yml" if models else "environment"), "roles": roles}
     if not report["ok"]:
         report["error"] = "The planner's API key is not set in the environment."
+    elif roles.get("coder", {}).get("key") == "missing":
+        report.update(ok=False, error="The coder's API key is not set in the environment.")
     return report
 
 
@@ -79,7 +81,7 @@ async def revit_report(host=None, port=None):
 
 def next_steps(models, revit):
     steps = []
-    if not models["ok"]:
+    if not models["ok"] and models.get("roles", {}).get("planner", {}).get("key") != "set":
         if "roles" in models:
             steps.append("Set the planner's API key in the environment of the program that starts revit-harness "
                          "(variable name: LLM_API_KEY, or the api_key_env named in the models file). "
@@ -90,6 +92,8 @@ def next_steps(models, revit):
                          f"Reported problem: {models['error']}")
         steps.append("Until a model is configured, requests in words are unavailable; structured calls "
                      "(revit-harness call, MCP harness_call) still work.")
+    if models.get("roles", {}).get("coder", {}).get("key") == "missing":
+        steps.append("Set the environment variable named by the coder entry's api_key_env to enable code handoffs.")
     if revit.get("settings_error"):
         steps.append(f"Fix the Revit connection settings (REVIT_BRIDGE_HOST, REVIT_BRIDGE_PORT, "
                      f"REVIT_BRIDGE_TIMEOUT or --port): {revit['error']}")
@@ -116,7 +120,8 @@ async def report(models_file=None, harness_file=None, allow_http=False, host=Non
         "mcp_server": "available" if importlib.util.find_spec("mcp") else "install revit-harness[mcp]",
         "models": models,
         "revit": revit,
-        "ready": {"requests_in_words": models["ok"] and usable, "structured_calls": usable},
+        "ready": {"requests_in_words": models.get("roles", {}).get("planner", {}).get("key") == "set" and usable,
+                  "structured_calls": usable},
         "next": next_steps(models, revit),
         "how_to_verify": VERIFY,
     }
@@ -154,7 +159,7 @@ def command(args):
     data = asyncio.run(report(args.models, args.harness, args.allow_http, args.host, args.port))
     redactor = Redactor()
     redactor.add(os.environ.get("LLM_API_KEY", "").strip(), os.environ.get("REVIT_BRIDGE_TOKEN", "").strip())
-    code = 0 if data["ready"]["requests_in_words"] else 1
+    code = 0 if data["models"]["ok"] and data["ready"]["requests_in_words"] else 1
     data = _clean_values(data, redactor)
     print(json.dumps(data, ensure_ascii=False) if args.json else text(data))
     return code

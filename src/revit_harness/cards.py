@@ -269,7 +269,7 @@ class CardSpec(TaskSpec):
         if self.action.kind == "run_tool":
             fields.append(f"Tool: {escape_controls(self.action.tool or '')} (run_tool)")
         else:
-            fields.append(f"Code: execute_code ({len((self.action.code or '').splitlines())} lines)")
+            fields.append(f"Code: execute_code ({len(csharp_lines(self.action.code or ''))} lines)")
         fields.append("Parameters:" if self.parameters else "Parameters: none")
         names = [escape_controls(p.name) for p in self.parameters]
         width = max(map(len, names), default=0)
@@ -398,9 +398,17 @@ def _mostly_literal(line):
     return literal * 2 > len(line.strip())
 
 
+def csharp_lines(code: str) -> list[str]:
+    """Split physical C# lines. A final newline terminates the last displayed line."""
+    lines = re.split(r"\r\n|[\r\n\x85\u2028\u2029]", code)
+    if lines[-1] == "":
+        lines.pop()
+    return lines
+
+
 def code_too_long(code):
     """Why this code cannot be shown whole on a card, or None."""
-    lines = code.splitlines()
+    lines = csharp_lines(code)
     if len(lines) > CODE_CARD_LINES:
         return f"it has {len(lines)} lines; the limit is {CODE_CARD_LINES}. Split the work into smaller tools"
     if len(code) > CODE_CARD_CHARS:
@@ -460,7 +468,7 @@ class CodeSpec(CardSpec):
         """The whole code as card lines. Nothing is cut: longer code gets no card (code_too_long)."""
         code = self.action.code
         shown = clean(code) if clean else code
-        lines = shown.splitlines()
+        lines = csharp_lines(shown)
         width = len(str(len(lines)))
         numbered = []
         for number, line in enumerate(lines, 1):
@@ -483,8 +491,9 @@ class CodeSpec(CardSpec):
         code = self.action.code
         digest = hashlib.sha256(code.encode("utf-8", errors="surrogatepass")).hexdigest()[:16]
         fields.append(f"Code sha256: {digest}")
-        fields.append(f"Code ({len(code.splitlines())} lines):")
-        for line in self.code_lines(clean):
+        numbered = self.code_lines(clean)
+        fields.append(f"Code ({len(numbered)} lines):")
+        for line in numbered:
             fields.extend(wrapped_field(line))
         if self.save.parameters:
             items = [f"{escape_controls(tidy(str(p.get('name'))))}="
