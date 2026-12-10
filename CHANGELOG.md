@@ -7,9 +7,16 @@
 ### Added
 
 - MCP `harness_call` accepts 1-20 eligible structured writes on one ordered
-  card. One confirmation covers the set. Each attempted entry has individual
-  gate and ledger evidence, and a failure returns a partial result with the
-  remaining entries identified.
+  card. One confirmation covers the set. Each dispatched write gets its own
+  gate token. Each attempted entry has a ledger row. A failure returns a
+  partial result identifying the remaining entries. Each watched write after the first compares
+  its project revision with the preceding write's post-write observation.
+  Interrupted entries that never start release their reservations and have
+  no ledger rows. The approval form shows the write count and fits every
+  entry and derived mark within 30,000 characters or asks for fewer writes.
+  A grant with too few runs left sends the whole batch to the designer.
+  Designer-approved batches use no grant capacity, including the batch that
+  grants future runs.
 
 - Local pack and code writes verify the approved document in the write
   callback. Client-written code cards carry project identity on legacy add-ins.
@@ -35,7 +42,8 @@
   the execution's fresh precondition and ledger probes, even with a matching
   change number. The first write of a batch uses the same comparison. The ledger
   records the comparison as `reread`. Selection-bound cards read membership
-  live at binding and confirmation even when the selection counter matches.
+  live at binding and confirmation. The selection counter only refreshes
+  planner context and picker caches.
 
 - `harness_review_tools` shows one titled multi-select, up to 20 tools with
   every displayed tool selected. The designer can discard any subset, including

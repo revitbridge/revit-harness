@@ -525,14 +525,15 @@ class Harness:
             spec, pack = _validate_card(session, card[1])
             if expected is not None and spec.spec_hash() != expected:
                 raise ApiError(409, "card_changed", "A different card is pending.")
-            execution, read_version = await self._execute(session, spec, pack, card[0], confirmed_by, on_write_start)
+            execution, read_version, _ = await self._execute(session, spec, pack, card[0], confirmed_by, on_write_start)
             session.confirmed_spec = spec.model_dump(mode="json")
             stream = self._report_turn(session, execution, language or self.language or session.language, read_version)
             async with aclosing(stream):
                 async for event in stream:
                     yield event
 
-    async def _execute(self, session, spec, pack, scope, confirmed_by, on_write_start, *, batch=None, on_spent=None):
+    async def _execute(self, session, spec, pack, scope, confirmed_by, on_write_start, *,
+                       batch=None, on_spent=None, previous_after=None):
         """One gate token, document check, bridge execution and post-write observation."""
         revit = self.ports.revit
         projection = spec.execution_projection()
@@ -561,8 +562,9 @@ class Harness:
             if batch and batch["index"] > 1:
                 stamp = spec.snapshot_document_state
                 if stamp and (state is UNSUPPORTED or state is None or not stamp.same_document(state)
-                              or previous and not stamp.same_document(previous)):
-                    raise ApiError(409, "card_changed", "The document or watcher changed during the batch.")
+                              or previous and not stamp.same_document(previous)
+                              or not state.same_project(previous_after)):
+                    raise ApiError(409, "card_changed", "The project changed or could not be verified between writes.")
                 # Earlier writes may have changed the fingerprint. The executor still checks
                 # the approved document inside each request and runs its own preconditions.
                 basis = "batch"
@@ -580,10 +582,13 @@ class Harness:
                 else:
                     execution = await _run_confirmed_pack(revit, client, session, spec, pack, token, projection,
                                                           on_write_start, batch)
+            after = None
             if execution.get("success") and state is not UNSUPPORTED:
                 after = await document_state(client, self.ports.writes)
-                self.ports.writes.after_write(None if after is UNSUPPORTED else after)
-        return execution, read_version
+                if after is UNSUPPORTED:
+                    after = None
+                self.ports.writes.after_write(after)
+        return execution, read_version, after
 
     async def execute_batch(self, session, expected, confirmed_by, eligibility, on_write_start, on_spent, stop):
         with self._turn(session):
@@ -598,6 +603,7 @@ class Harness:
             session.next_turn()
             results = []
             failed = False
+            previous_after = None
             for index, entry in enumerate(batch.entries, 1):
                 name = entry.spec.action.tool
                 row = {"index": index, "tool": name, "params": entry.params, "status": "not_run"}
@@ -611,8 +617,9 @@ class Harness:
                     spec, pack = _validate_card(session, given)
                     if pack_hash(pack) != entry.pack_hash:
                         raise ApiError(409, "card_changed", f"The approved pack {name} changed.")
-                    receipt, version = await self._execute(session, spec, pack, self.ports.revit.scope, confirmed_by,
-                                                           on_write_start, batch=mark, on_spent=on_spent)
+                    receipt, version, previous_after = await self._execute(
+                        session, spec, pack, self.ports.revit.scope, confirmed_by, on_write_start,
+                        batch=mark, on_spent=on_spent, previous_after=previous_after)
                     session.confirmed_spec = given
                     remember_execution(session, receipt, version, spec=given)
                 except ApiError as exc:

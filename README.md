@@ -558,26 +558,37 @@ card limit. If the complete parameters and marks cannot fit, send fewer writes.
 Careful tools, tools targeting the current selection, written code, unkept
 user tools, and dry runs require separate calls.
 
-Call `harness_confirm` once. In ask mode the designer sees the entire set in
-one prompt, including under a per-tool grant. A conversation or project grant
-covers stated values. Any derived value under that grant requires one agent
-review of the whole card. Auto and client modes refuse derived writes before
-contacting Revit. The remaining run budget must cover the complete batch.
+Call `harness_confirm` once. With per-card approval or a per-tool grant, the
+designer sees one prompt with the write count, every tool and its derived
+marks. Long field values are shortened to fit 30,000 characters. If the
+prompt still exceeds that limit, the harness asks for fewer writes before
+issuing a card.
 
-Each entry gets its own gate token, validators and ledger row with
-`batch: {card_id, index, of}`. On success the state is `answered`. On the first
+A conversation or project grant covers stated values. A derived value
+requires agent review of the whole card when the grant covers every entry.
+If too few granted runs remain, the designer gets the batch prompt. Only
+entries run under a grant or agent review count toward the grant cap.
+Choosing **Execute once** or granting future runs in this prompt uses no
+granted runs for the current batch. Auto and client modes refuse derived
+writes before contacting Revit. In auto mode the remaining unattended
+budget must cover every entry before the harness issues a card.
+
+Each dispatched write uses its own gate token and validators. The harness
+records `batch: {card_id, index, of}` on each attempted entry's ledger
+row. On success the state is `answered`. On the first
 failure the state is `partial`. Inspect the error and reported element IDs
 before retrying. Ordered results have `status` of `done`, `failed` or
 `not_run`. Completed changes remain in Revit. The same receipt and evidence
 limits apply as for reads.
 An oversized `not_run` entry has its own `evidence_id` for the full copy.
-Only attempted writes have ledger rows.
+Only attempted writes have ledger rows. Interrupting between entries keeps
+the completed writes, marks the rest `not_run` and releases their reserved runs.
 
 The local harness shares one project snapshot across sessions. With the
 0.7.0 add-in's `document_changes` feature, each independent structured read checks
 `get_document_state`. An unchanged watcher, document and change number lets
 a warm `query_levels` run in two requests, regardless of snapshot age.
-A batch shares its state check across entries. Each reader still verifies
+A read batch shares its state check across entries. Each reader still verifies
 the document ID inside its own request before its body runs. A harness write,
 failed request, reconnect or observed document switch invalidates reuse.
 From a new connection, one batch of 28 `query_levels` reads on an unchanged
@@ -600,10 +611,11 @@ even when the change number matches. Local confirmation uses the bridge's
 own precondition and ledger probes for this comparison. A write batch compares
 its starting fingerprint before its first entry. A matching stamp lets
 `open_view` skip its extra snapshot. Selection-bound cards read the live
-element IDs and their document at binding and again at confirmation, including
-when the selection counter stays the same. Client-written code cards also
-bind the project fingerprint and document ID on older add-ins. A historical
-code card missing either requires a new proposal. Local pack and code writes check the
+element IDs and their document at binding and again at confirmation. The
+selection counter only refreshes planner context and picker caches.
+Client-written code cards also bind the project fingerprint and document ID
+on older add-ins. A historical code card missing either requires a new
+proposal. Local pack and code writes check the
 approved document ID inside the callback that runs the body. A switch before
 the write returns `card_changed`. The harness still checks pack defaults from disk, and the bridge
 runs its own preconditions and live validators. A successful write samples
@@ -611,13 +623,16 @@ the new state and keeps the applied cursor for the next increment. Ledger
 rows with a known stamp record `document.document_state.basis` as
 `unchanged`, `reread` or `batch`. A confirmed pack or code fingerprint
 comparison records `reread`, including the first write of a batch.
-On a read, `batch` records a reused state poll. On a subsequent write in an
-approved batch, it records a fresh
-watcher and document identity check. The change number may have advanced
-during earlier writes. A direct read that supplies the title, Revit
-version and fingerprint from a snapshot also records
+On a read, `batch` records a reused state poll. On a subsequent watched
+write, it records a fresh watcher, document and change-number check against
+the state sampled after the preceding write. An outside edit observed
+between those polls stops the batch. Without a watcher, batches still run
+and each entry checks the document ID. In that mode, same-document edits
+between entries are indistinguishable from the batch's own writes.
+A direct read that supplies the title, Revit version and fingerprint from
+a snapshot also records
 `document.document_basis` with `source: "snapshot"` and `age_seconds`,
-the elapsed time since collection at dispatch. An outside edit between batch
+the elapsed time since collection at dispatch. An outside edit between read batch
 entries can make a live result newer than those document fields and their revision.
 
 `harness_status.document` reports the current change and selection numbers,

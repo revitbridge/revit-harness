@@ -86,14 +86,23 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Apply the strictest entry's single-call approval rule once, with no per-tool
   grant option. Check the current project grant when preparing a batch. Its
   card prompt is the only designer decision for the set. A marked entry under
-  a wide grant requires agent review of the entire card. Reserve capacity for
-  every entry before executing and charge
-  each spent token. Refuse an unaffordable batch before issuing a card.
+  a wide grant requires agent review of the entire card when the grant can
+  cover every entry. Otherwise prompt the designer. Show the entry count in
+  the form title. Fit the prompt within 30,000 characters by shortening
+  field values. Preserve every entry, tool and derived mark. If the prompt
+  cannot fit, refuse the card and ask for fewer writes.
+  Reserve the entire batch before execution in auto mode or when a grant
+  or agent review approved it. Charge only spent tokens. A designer's
+  once or all answer consumes no grant capacity for that batch. Refuse an
+  unaffordable auto batch before issuing a card.
   Compare the card's starting fingerprint before the first write, even when
   the document change number matches. Keep
   each write's document guard, bridge token, preconditions, validators and
   ledger row. Stamp each attempted entry with one-based batch membership.
-  Stop on the first failure or document/watcher switch. Return ordered
+  For subsequent watched entries, compare the current project revision with
+  this batch's preceding post-write observation. On legacy add-ins only the
+  document identity can be verified between entries. Stop on the first
+  failure, document/watcher switch or interrupt between entries. Return ordered
   done/failed/not_run results, keep completed writes, and bound receipts as
   for read batches. A partial batch cannot be replayed.
   Keep the card pending if a prompt fails. Client mode requires the owner's
@@ -159,7 +168,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   change number on every independent use. A validated read batch may share
   its state poll while the local write count, connection and cached document
   remain valid. Check the document inside each reader's own request. Check
-  the selection counter and view ID when refreshing planner facts.
+  the view ID when refreshing planner facts. The selection counter only
+  refreshes planner context and picker caches.
   A null selection counter requires a fresh planner selection read. Read live
   selection membership and document identity together whenever a card binds
   or confirms a selection. Collect increments from

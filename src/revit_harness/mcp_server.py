@@ -112,6 +112,7 @@ FORM_UNANSWERED = ("The designer did not answer in time. Tell the designer, "
 MODE_UNANSWERED = CARD_UNANSWERED = FORM_UNANSWERED
 ALL_TOOLS = "*"  # the grant for every tool; no tool has this name
 MAX_GRANTED_RUNS = 20  # then the designer is asked again, and may renew the grant
+BATCH_PROMPT_CHARS = 30_000
 MODE_KEY = "approval_mode"
 ROOTS_KEY = "project_roots"
 ASK_EACH = "Ask each time"
@@ -572,19 +573,25 @@ def _prompt_literal(value, limit, *, label=False, nested=False):
     return start + "".join(parts) + end, False
 
 
-def _prompt_field(value, redactor, *, label=False):
+def _prompt_field(value, redactor, *, label=False, chars=200):
     value = _prompt_redact(value, redactor)
     quoted = isinstance(value, str) and not label
-    limit = 202 if quoted else 200
+    limit = chars + (2 if quoted else 0)
     shown, complete = _prompt_literal(value, limit, label=label)
     if not complete:
         text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
         digest = hashlib.sha256(text.encode("utf-8", errors="surrogatepass")).hexdigest()[:8]
-        shown += f" ... ({len(text)} characters, sha256 {digest})"
+        suffix = f" ... ({len(text)} characters, sha256 {digest})"
+        if chars < 200:
+            # A short value can take less space than the truncation notice itself.
+            full, fits = _prompt_literal(value, len(shown) + len(suffix), label=label)
+            if fits:
+                return full
+        shown += suffix
     return shown
 
 
-def approval_prompt(spec, pack, redactor, *, structured=False):
+def approval_prompt(spec, pack, redactor, *, structured=False, value_chars=200):
     if isinstance(spec, CodeSpec):
         # Redact before the card cuts the code, so a cut never leaves part of a key.
         hint = escape_controls(spec.card_hint) if spec.card_hint else None
@@ -624,7 +631,7 @@ def approval_prompt(spec, pack, redactor, *, structured=False):
             shown = "(not set; the request sent null; the tool decides)" if sent_null else "(not set; the tool decides)"
         else:
             value = parameter["default"] if unset else params[name]
-            shown = _prompt_field(value, redactor)
+            shown = _prompt_field(value, redactor, chars=value_chars)
             if unset or (binding and binding.source == "default"):
                 defaults.append(f"{name_label}={shown}")
             if unit := parameter.get("unit"):
@@ -872,7 +879,7 @@ class MCPHost:
         return ctx.lifespan_context.project == project and project.digest in rows
 
     async def grant_scope(self, ctx):
-        if self.mode == "ask" and self.granted_runs < MAX_GRANTED_RUNS and self.grantable(None, None):
+        if self.grantable(None, None) and self.service.grant_budget.covers(1):
             if await self.project_allowed(ctx):
                 return "project"
             if self.grants or ctx.lifespan_context.allow_all:
@@ -965,7 +972,7 @@ class MCPHost:
             elif isinstance(args, Call):
                 if batch_kind:
                     stream = (self.service.read_batch(args.calls) if batch_kind == "read" else
-                              self.service.write_batch(args.calls, args.task))
+                              self.service.write_batch(args.calls, args.task, validate_prompt=self.batch_prompt))
                 else:
                     stream = self.service.call(args.tool, args.params, args.task, derived=args.derived)
                 result = await self.consume(ctx, stream)
@@ -974,7 +981,7 @@ class MCPHost:
                     if args.task is not None:
                         result["task"] = card["task"]
                     if (card["confirm"]["allowed"] and any(e["derived"] for e in card["entries"])
-                            and await self.wide_scope(ctx)):
+                            and await self.wide_scope(ctx, len(card["entries"]))):
                         self.asking.get()["review"] = self.batch_review(card)
                         result.update(confirm={"allowed": False}, refusal=AGENT_REVIEW)
             elif isinstance(args, Code):
@@ -1143,10 +1150,13 @@ class MCPHost:
                     result.update(code=reason, text="The approval prompt was not answered. The card is still pending.")
         return result
 
-    async def wide_scope(self, ctx):
-        if not self.grantable(None, None) or self.granted_runs >= MAX_GRANTED_RUNS:
+    async def wide_scope(self, ctx, count):
+        if not self.grantable(None, None):
             return None
-        if await self.project_allowed(ctx):
+        project = await self.project_allowed(ctx)
+        if not self.service.grant_budget.covers(count):
+            return None
+        if project:
             return "project"
         if ctx.lifespan_context.allow_all or ALL_TOOLS in self.grants:
             return "conversation"
@@ -1156,24 +1166,32 @@ class MCPHost:
         return {"tool": "batch", "card_id": card["card_id"], "why": DERIVED_REASON,
                 "entries": [{"index": e["index"], "tool": e["tool"], "derived": e["derived"]} for e in card["entries"]]}
 
+    def batch_prompt(self, batch):
+        header = f"Batch {batch.spec_hash()} ({len(batch.entries)} writes)"
+        if batch.task:
+            header += "\nTask: " + _prompt_field(batch.task, self.redactor, label=True)
+        packs = [self.h.ports.revit.pack_for(e.spec) for e in batch.entries]
+        for value_chars in (200, 64, 16, 0):
+            messages = [header]
+            for i, (entry, pack) in enumerate(zip(batch.entries, packs), 1):
+                part = approval_prompt(entry.spec, pack, self.redactor, structured=True, value_chars=value_chars)
+                if part is None:
+                    raise ApiError(422, "prompt_unsafe", f"Cannot display the fields for entry {i}.")
+                messages.append(f"{i}. {part}")
+            prompt = "\n".join(messages)
+            if len(prompt) <= BATCH_PROMPT_CHARS:
+                return prompt
+        raise ApiError(422, "invalid_args", "The batch approval prompt exceeds its limit. Send fewer writes.")
+
     async def prompt(self, spec, pack, structured):
         ctx = self.context.get()
         batch = isinstance(spec, BatchSpec)
+        count = len(spec.entries) if batch else 1
         if batch:
             tool = "batch"
-            card = spec.card()
-            messages = [f"Batch {card['card_id']} ({len(spec.entries)} writes)"]
-            if spec.task:
-                messages.append("Task: " + _prompt_field(spec.task, self.redactor, label=True))
-            for i, entry in enumerate(spec.entries, 1):
-                name = entry.spec.action.tool
-                if self.batch_eligibility(name)[1]:
-                    return "card_changed"
-                part = approval_prompt(entry.spec, self.h.ports.revit.pack_for(entry.spec), self.redactor, structured=True)
-                if part is None:
-                    return "prompt_unsafe"
-                messages.append(f"{i}. {part}")
-            prompt = "\n".join(messages)
+            if any(self.batch_eligibility(e.spec.action.tool)[1] for e in spec.entries):
+                return "card_changed"
+            prompt = self.batch_prompt(spec)
             grantable = False
             careful = DERIVED_REASON if any(e.derived for e in spec.entries) else None
             grantable_all = not careful and self.grantable(None, None)
@@ -1193,15 +1211,15 @@ class MCPHost:
                 careful = DERIVED_REASON if not careful else f"{DERIVED_REASON}; {careful}"
             grantable = user_reason is None and self.grantable(spec, tool, structured)
             grantable_all = careful is None and self.grantable(None, tool)
-        wide = await self.wide_scope(ctx)
+        wide = await self.wide_scope(ctx, count)
         project_grant = wide == "project"
-        in_force = self.granted_runs < MAX_GRANTED_RUNS
+        in_force = self.service.grant_budget.covers(count)
         box = self.asking.get()
         if careful and in_force and wide and self.grantable(None, None):
             # Under the grant for every change a careful card is not shown to the designer: the
             # calling agent reviews it, and the run is recorded under the agent's own identity.
             reason = self.agent_review()
-            facts = self.batch_review(card) if batch else self.review_facts(spec, tool, careful)
+            facts = self.batch_review(spec.card()) if batch else self.review_facts(spec, tool, careful)
             if reason is None:
                 box["review"] = facts
                 return AGENT_REVIEW
@@ -1230,8 +1248,11 @@ class MCPHost:
         if grantable_all:
             options.append({"const": "all", "title": "Execute and grant every change, including planner choices and "
                             f"checked code (agent reviews careful changes and derived writes; up to {MAX_GRANTED_RUNS} runs)"})
+        title = f"Execute {count} writes?" if batch else "Execute this change?"
         schema = {"type": "object", "required": ["decision"], "properties": {"decision": {
-            "type": "string", "title": "Execute this change?", "oneOf": options, "default": "decline"}}}
+            "type": "string", "title": title, "oneOf": options, "default": "decline"}}}
+        if batch:
+            schema["title"] = title
 
         def decided(content):
             decision = content.get("decision")

@@ -523,16 +523,14 @@ class Service:
     def _batch_limit(self, count):
         if self.budget and not self.budget.covers(count):
             return "auto_budget"
-        if self.grant_budget and not self.grant_budget.covers(count):
-            return "grant_budget"
 
-    async def write_batch(self, calls, task):
+    async def write_batch(self, calls, task, *, validate_prompt=None):
         sid = (await self.thread_start(profile="lean"))["thread_id"]
-        async with aclosing(self._stream(sid, self._write_batch, calls, task)) as stream:
+        async with aclosing(self._stream(sid, self._write_batch, calls, task, validate_prompt)) as stream:
             async for frame in stream:
                 yield frame
 
-    async def _write_batch(self, thread, session, emit, calls, task):
+    async def _write_batch(self, thread, session, emit, calls, task, validate_prompt):
         if not self.batch_eligibility:
             raise ApiError(422, "invalid_args", "This host does not support write batches.")
         if not 1 <= len(calls) <= write_batch.MAX_WRITES:
@@ -558,6 +556,8 @@ class Service:
         capacity()  # Other sessions can spend the budget during live choice resolution.
         given = batch.model_dump(mode="json")
         write_batch.bound_card(batch.card())
+        if validate_prompt:
+            validate_prompt(batch)
         session.spec = given
         session.ready_card = (thread.harness.ports.revit.scope, deepcopy(given))
         thread.proposal = Proposal({"spec": given, "card_id": batch.spec_hash()}, session.language, True)
@@ -565,9 +565,11 @@ class Service:
 
     async def _execute_batch(self, thread, session, batch, who):
         count = len(batch.entries)
-        budget = self.budget or self.grant_budget
+        budget = self.budget
+        if budget is None and who in (CALL_GRANT_IDENTITY, CALL_PROJECT_GRANT_IDENTITY, AGENT_REVIEW_IDENTITY):
+            budget = self.grant_budget
         if budget and not budget.reserve_batch(count):
-            return self._refused(thread, session, self._batch_limit(count))
+            return self._refused(thread, session, "auto_budget" if budget is self.budget else "grant_budget")
         spent = 0
 
         def consumed():

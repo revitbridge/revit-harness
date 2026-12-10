@@ -393,8 +393,9 @@ async def test_no_forms_no_project_authority(server):
 
 
 async def test_careful_code_budget_and_tool_arguments(server, monkeypatch):
-    host, forms = server(), []
+    """Mutation: accept caller-supplied grant scope or run careful code past the owner's grant cap."""
     monkeypatch.setattr(mcp_server, "MAX_GRANTED_RUNS", 2)
+    host, forms = server(), []
     async with designer(host, choose(forms, 2), uris=[URI]) as client:
         for tool in (await client.list_tools()).tools:
             schema = tool.input_schema
