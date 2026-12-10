@@ -9,6 +9,7 @@ from revit_bridge.spec.rules import reconcile
 from revit_harness import ports
 from revit_harness.cards import validate_pack_spec
 from revit_harness.errors import ApiError
+from revit_harness.document_changes import state_evidence
 from revit_harness.read_client import INLINE_COUNT, DirectReadClient, element_guard, inline_reader, register_inline_validator
 from revit_harness.snapshots import project_snapshot
 
@@ -55,7 +56,7 @@ def retire_token(gate, token, projection, scope):
     return False
 
 
-async def try_read(spec, session):
+async def try_read(spec, session, prepared=None):
     revit = ports.current().revit
     store = revit.store
     name = revit.require_tool_name(spec.action.tool)
@@ -75,7 +76,8 @@ async def try_read(spec, session):
     bound = {p.name for p in spec.parameters}
     categories = [source.partition(":")[2] for p in pack.parameters if p["name"] in bound
                   and (source := p.get("choices_from", "")).startswith("family_types:")]
-    snapshot = await project_snapshot(categories)
+    entry = await project_snapshot(categories, checked=prepared)
+    snapshot = entry.value
     if refusal := _reconcile_read(spec, snapshot, pack):
         return refusal
     gate = revit.gate
@@ -86,9 +88,9 @@ async def try_read(spec, session):
     try:
         client = await revit.client()
         # Issuing the gate token yields. Another session can write or reconnect during file I/O.
-        at_dispatch = await project_snapshot(categories, client=client)
-        if at_dispatch is not snapshot:
-            snapshot = at_dispatch
+        at_dispatch = await project_snapshot(categories, client=client, checked=entry)
+        if at_dispatch.value is not snapshot:
+            snapshot = at_dispatch.value
             if refusal := _reconcile_read(spec, snapshot, pack):
                 return refusal
         inline = getattr(revit, "inline_reads", False) and inline_reader(snapshot, pack)
@@ -105,8 +107,9 @@ async def try_read(spec, session):
                 register_inline_validator()
                 readers.inline_count = True
             client = DirectReadClient(client, snapshot, guards)
-        result = await revit.run_pack(store=readers, client=client, name=name,
-                                      params=projection["params"], token=confirmation.token)
+        with state_evidence(at_dispatch.stamp, at_dispatch.basis):
+            result = await revit.run_pack(store=readers, client=client, name=name,
+                                          params=projection["params"], token=confirmation.token)
         if not result.success:
             ports.current().writes.forget_snapshot()
             if inline and client.invalid_choice:

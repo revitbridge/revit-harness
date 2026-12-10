@@ -25,6 +25,7 @@ from revit_bridge.spec.models import TaskSpec
 from revit_harness import llm, models
 from revit_harness.config_file import ConfigError
 from revit_harness.entry import Entry
+from revit_harness.document_changes import ChangeHistory
 from revit_harness.llm import CallStats, ModelTarget, ProviderMemory, ToolCall
 from revit_harness.models import ModelsFile
 
@@ -218,6 +219,7 @@ class WriteCounter:
         self._active = 0
         self._lock = threading.Lock()
         self.snapshot = None
+        self.history = ChangeHistory()
         self._epoch = 0
         self._connection = None
         self._document_id = None
@@ -251,6 +253,17 @@ class WriteCounter:
                     and (self.snapshot is None or self.snapshot.taken <= entry.taken)):
                 self.snapshot = entry
 
+    def after_write(self, state):
+        with self._lock:
+            entry = self.snapshot
+            if entry is None:
+                return
+            if state is None or not state.same_document(entry.stamp) or state.change_seq < entry.stamp.change_seq:
+                self._forget()
+            else:
+                # Keep the applied stamp as the cursor for get_document_changes.
+                self.snapshot = replace(entry, observed=state.stamp())
+
     def read_version(self):
         with self._lock:
             return self._count if not self._active else None
@@ -261,7 +274,10 @@ class WriteCounter:
             yield self.read_version()
             return
         with self._lock:
-            self._forget()
+            if self.snapshot is None or self.snapshot.stamp is None:
+                self._forget()
+            else:
+                self._epoch += 1
             self._count += 1
             self._active += 1
             version = self._count if self._active == 1 else None

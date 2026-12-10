@@ -135,14 +135,21 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   A reminder requires an unchanged count, no overlapping write and an age of at most
   `REPEAT_READ_SECONDS` (300 seconds) on the bound monotonic clock. Keep the timestamp, counter
   and call digest private.
-- Keep one project snapshot on the shared write counter. Reuse it for up to
-  five seconds, or through the end of a validated read batch. A write attempt,
-  failed request, reconnect or observed document switch invalidates it. Keep
-  planner context and selection membership live. Local direct readers verify
-  document identity in the same callback as the approved read. Preserve both
-  live count samples and the bridge validator's receipt and ledger verdict.
-  Verify a model card's recorded fingerprint and document identity on fresh
-  confirm-time probes before dispatch, and reread its pack defaults from disk.
+- Share one project snapshot across sessions. Discover `document_changes`
+  per connection. With the feature, check the add-in's watcher, document and
+  change number on every independent use, including each batch entry. Check
+  the selection counter for selection and the view ID for active-view facts.
+  A null selection counter requires live membership. Collect increments from
+  the last applied revision. Refresh the full snapshot on uncertainty. Keep
+  the applied revision when observing a successful write's new state.
+  Without the feature, reuse for five seconds or through the validated batch.
+  In that mode, write attempts, failed requests, reconnects and observed
+  document switches invalidate the snapshot. Local direct reads verify document
+  identity in their execution callback. On confirm, a matching card stamp can
+  satisfy the harness project check. Otherwise compare fresh observations.
+  Reread pack defaults from disk and preserve bridge preconditions, live
+  validators, and the receipt and ledger verdict. Store the document-state
+  basis beside the ledger fingerprint. Omit absent card stamps when serializing.
 - The MCP `INSTRUCTIONS` are the whole operating protocol for the calling agent and stay under
   2500 characters. A result that needs a next step says it in `next`; no rule may depend on a
   prompt the designer pastes.

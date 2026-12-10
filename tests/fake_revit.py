@@ -13,18 +13,28 @@ import asyncio
 import json
 import re
 import threading
-from collections import Counter
+from collections import Counter, deque
+from uuid import uuid4
 
 from revit_bridge.execution import DOCUMENT_PROBE
 from revit_bridge.mention_cache import DOCUMENT_STAMP
 from revit_harness.views import LIST_VIEWS_CODE
+from revit_harness.snapshots import SELECTION_CODE, VIEW_CODE
 
 
 class FakeRevit:
     """``handler(request: dict) -> dict`` answers each JSON-RPC request."""
 
-    def __init__(self, handler=None):
-        self.handler = handler or self.default_handler
+    def __init__(self, handler=None, *, document_changes=False):
+        self._model = handler or self.default_handler
+        self.handler = self._watch
+        self.document_changes = document_changes
+        self.watch_id = uuid4().hex
+        self.document_id = "doc-1"
+        self.change_seq = self.selection_seq = 0
+        self.active_view_id = 1
+        self.selected = []
+        self.events = deque(maxlen=500)
         self.requests: list[dict] = []
         self.port: int = 0
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -52,6 +62,76 @@ class FakeRevit:
     @property
     def request_counts(self):
         return Counter(r["method"] for r in self.requests)
+
+    def outside_edit(self, *, added=(), modified=(), deleted=(), transactions=("Outside edit",), truncated=False):
+        self.change_seq += 1
+        self.events.append(dict(seq=self.change_seq, added=list(added), modified=list(modified),
+                                deleted=list(deleted), transactions=list(transactions), truncated=truncated))
+
+    def change_selection(self, *ids):
+        self.selected = list(ids)
+        if self.selection_seq is not None:
+            self.selection_seq += 1
+
+    def switch_document(self):
+        self.document_id = uuid4().hex
+        self.events.clear()
+        self.change_seq = 0
+        self.change_selection()
+
+    def restart_bridge(self):
+        self.watch_id = uuid4().hex
+        self.events.clear()
+        self.change_seq = 0
+
+    def overflow(self):
+        for _ in range(501):
+            self.outside_edit(modified=[12])
+
+    def truncate_event(self):
+        self.outside_edit(added=range(1, 2001), truncated=True)
+
+    def _watch(self, request):
+        method, rid = request["method"], request["id"]
+        if not self.document_changes:
+            return self._model(request)
+        if method == "get_bridge_capabilities":
+            reply = self._model(request)
+            info = dict(reply.get("result") or {})
+            info["features"] = {**info.get("features", {}), "document_changes": True}
+            info["methods"] = [*info.get("methods", []), "get_document_state", "get_document_changes"]
+            return self.ok(rid, info)
+        if method in ("get_document_state", "get_document_changes"):
+            oldest = self.events[0]["seq"] if self.events else self.change_seq + 1
+            header = dict(watch_id=self.watch_id, document_id=self.document_id, title="Project1", path_hash="fake",
+                          change_seq=self.change_seq, selection_seq=self.selection_seq, active_view_id=self.active_view_id,
+                          is_modifiable=False, oldest_seq=oldest)
+            if method == "get_document_changes":
+                since = request["params"]["since_seq"]
+                header.update(complete=oldest <= since + 1, changes=[e for e in self.events if e["seq"] > since])
+            return self.ok(rid, header)
+        code = request.get("params", {}).get("code", "")
+        items = [{"id": n, "category": "Walls", "name": "Wall"} for n in self.selected[:20]]
+        if code == DOCUMENT_STAMP:
+            return self.code_result(rid, {"document": self.document_id, "version": "v1", "modified": False})
+        if code == SELECTION_CODE:
+            return self.code_result(rid, {"count": len(self.selected), "items": items})
+        if code == VIEW_CODE:
+            return self.code_result(rid, {"id": self.active_view_id, "name": f"Level {self.active_view_id}",
+                                          "view_type": "FloorPlan", "level": f"L{self.active_view_id}"})
+        if "count = ids.Count," in code and "document_id = document.GetHashCode()" in code:
+            return self.code_result(rid, {"document_id": self.document_id, "ids": self.selected, "count": len(self.selected)})
+        if "CategoryNames" in code:
+            return self.code_result(rid, {**SNAPSHOT_RESULT, "SelectionCount": len(self.selected),
+                                          "Selection": [{k.title(): v for k, v in row.items()} for row in items],
+                                          "ActiveView": {"Name": f"Level {self.active_view_id}", "ViewType": "FloorPlan",
+                                                         "Level": f"L{self.active_view_id}"}})
+        reply = self._model(request)
+        if method == "activate_view_in_revit" and "result" in reply:
+            self.active_view_id = reply["result"]["view_id"]
+        if ("Floor.Create(" in code or "Wall.Create(" in code) and reply.get("result", {}).get("success"):
+            self.outside_edit(added=[4242], transactions=["Create floor" if "Floor.Create(" in code else "Create wall"])
+        return reply
 
     def _answer(self, request):
         code = request.get("params", {}).get("code", "")

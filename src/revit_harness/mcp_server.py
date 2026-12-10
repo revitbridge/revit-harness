@@ -20,6 +20,7 @@ from revit_harness import __version__, cli, new_tools, window
 from revit_harness.config_file import ConfigError
 from revit_harness.console import Output
 from revit_harness.context import RawContext, context_error
+from revit_harness.document_changes import read_status
 from revit_harness.driver import binding_label, raise_for_status, repeat_advice, selection_preview
 from revit_harness.cards import (
     TASK_LIMIT, CodeSpec, OpenViewSpec, checked_lines, code_deletes, code_lingers, code_opaque, defaults_line,
@@ -356,7 +357,7 @@ class Decline(Existing):
 
 
 class Status(Arguments):
-    """Inspect the owner's model routing, key availability, Revit connection and confirmation mode.
+    """Inspect the owner's model routing, key availability, Revit connection, document changes and confirmation mode.
     Supply a session ID to see its pending card, questions and total usage."""
 
     session_id: str | None = Field(None, description=SESSION_ID + " Omit to inspect the server configuration.")
@@ -463,6 +464,13 @@ STATUS_RESULT = {
     "type": "object",
     "oneOf": [CONFIG_RESULT, TURN_RESULT],
     "properties": {
+        "document": {"type": "object", "description": "Document clock and observed changes on a capable add-in.",
+                     "required": ["change_seq", "selection_seq", "changes_since_start", "recent_changes"],
+                     "properties": {
+                         "change_seq": {"type": "integer"}, "selection_seq": {"type": ["integer", "null"]},
+                         "changes_since_start": {"type": "integer"},
+                         "recent_changes": {"type": "array", "maxItems": 100, "items": {"type": "object",
+                                            "required": ["seq", "counts", "transactions", "added", "modified", "deleted"]}}}},
         "auto": {"type": "object", "required": ["budget", "used"],
                  "properties": {"budget": {"type": "integer"}, "used": {"type": "integer"}}},
         "tools_to_review": TOOL_ROWS,
@@ -729,6 +737,13 @@ class MCPHost:
             if isinstance(args, Status) and self.budget is not None:
                 result["auto"] = {"budget": self.budget.limit, "used": self.budget.used}
             if isinstance(args, Status) and result.get("state") != "error":
+                async with self.h.bound():
+                    try:
+                        client = await self.h.ports.revit.client()
+                        if document := await read_status(client, self.h.ports.writes):
+                            result["document"] = document
+                    except ApiError:
+                        pass
                 result["grant_scope"] = await self.grant_scope(ctx)
                 project = ctx.lifespan_context.project
                 result["project_label"] = project.label if project else None

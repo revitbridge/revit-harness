@@ -28,10 +28,10 @@ def test_cold_read_takes_one_narrow_snapshot_and_warm_read_reexecutes_once(harne
     """Mutations: rebuild either reconcile snapshot, fetch default types, or return the previous receipt."""
     h = harness()
     first = levels(h, runner)
-    assert revit.request_counts == {"send_code_to_revit": 2}
-    assert "CategoryNames" in revit.requests[0]["params"]["code"]
+    assert revit.request_counts == {"get_bridge_capabilities": 1, "send_code_to_revit": 2}
+    assert "CategoryNames" in revit.requests[1]["params"]["code"]
     second = levels(h, runner)
-    assert revit.request_counts == {"send_code_to_revit": 3}
+    assert revit.request_counts == {"get_bridge_capabilities": 1, "send_code_to_revit": 3}
     assert first["evidence_id"] != second["evidence_id"]
     assert second["validation"]["after"]["delta"] == 0
     assert Ledger().recent()[0]["validation"] == second["validation"]
@@ -53,9 +53,9 @@ def test_slow_batch_keeps_one_snapshot_and_never_shares_receipts(size, harness, 
     entries = [SimpleNamespace(tool="query_levels", params={}, derived=[]) for _ in range(size)]
     result = runner.run(completed(Service(h).read_batch(entries)))
     assert len({r["execution"]["evidence_id"] for r in result["results"]}) == size
-    assert revit.request_counts == {"send_code_to_revit": size + 1}
+    assert revit.request_counts == {"get_bridge_capabilities": 1, "send_code_to_revit": size + 1}
     levels(h, runner)
-    assert revit.request_counts == {"send_code_to_revit": size + 3}
+    assert revit.request_counts == {"get_bridge_capabilities": 1, "send_code_to_revit": size + 3}
 
 
 def test_age_limit_includes_five_seconds_but_not_the_next_tick(harness, runner, revit):
@@ -65,10 +65,10 @@ def test_age_limit_includes_five_seconds_but_not_the_next_tick(harness, runner, 
     levels(h, runner)
     now[0] += 5
     levels(h, runner)
-    assert len(revit.requests) == 3
+    assert len(revit.requests) == 4
     now[0] += 0.001
     levels(h, runner)
-    assert len(revit.requests) == 5
+    assert len(revit.requests) == 6
 
 
 def test_card_reuses_facts_but_preconditions_and_counts_run_live_and_invalidate_other_sessions(harness, runner, revit):
@@ -112,7 +112,7 @@ def test_failure_or_changed_connection_discards_the_snapshot(mutation, harness, 
         revit.handler = original
     before = len(revit.requests)
     levels(h, runner)
-    assert len(revit.requests) == before + 2
+    assert len(revit.requests) == before + 2 + (mutation == "reconnect")
 
 
 @pytest.mark.parametrize("change", ["same_title_new_document", "levels_changed"])
@@ -162,7 +162,7 @@ def test_failed_live_count_delta_is_in_the_receipt_and_ledger(harness, runner, r
     assert receipt["error"] == "validation_failed"
     assert receipt["validation"]["before"]["count"] == 7 and receipt["validation"]["after"]["count"] == 9
     assert Ledger().recent()[0]["validation"] == receipt["validation"]
-    assert len(revit.requests) == 2
+    assert revit.request_counts == {"get_bridge_capabilities": 1, "send_code_to_revit": 2}
 
 
 def test_selection_membership_is_read_on_every_observation(harness, runner, revit, selection):
@@ -177,7 +177,7 @@ def test_selection_membership_is_read_on_every_observation(harness, runner, revi
 
     assert runner.run(selected()) == [42, 43]
     selection.update(ids=["51"], count=1)
-    assert runner.run(selected()) == [51] and len(revit.requests) == 4
+    assert runner.run(selected()) == [51] and len(revit.requests) == 5
 
 
 def test_selection_reader_card_and_confirm_read_membership_again(harness, runner, model, revit, selection):
@@ -217,7 +217,7 @@ def test_timeout_of_an_unrelated_rpc_expires_the_shared_snapshot(harness, runner
     runner.run(timeout())
     before = len(revit.requests)
     levels(h, runner)
-    assert len(revit.requests) == before + 2
+    assert len(revit.requests) == before + 3  # The timeout closed the connection.
 
 
 def test_failed_native_command_inside_successful_rpc_expires_snapshot(harness, runner, revit):
@@ -285,7 +285,7 @@ def test_floor_card_and_confirm_collect_preconditions_only_once(warm, harness, r
     session = h.session()
     runner.run(h.collect(h.prepare_call, session, "create_floor", {
         "type_name": "Generic slab", "level_name": "L1", "x": 0, "y": 0, "width": 1000, "length": 2000}))
-    assert revit.request_counts == {"send_code_to_revit": 1 if warm else 2}
+    assert revit.request_counts == ({"send_code_to_revit": 1} if warm else {"get_bridge_capabilities": 1, "send_code_to_revit": 2})
     revit.requests.clear()
     receipt, = data(runner.run(h.collect(h.confirm, session)), "execution")
     assert receipt["success"] and receipt["validation"]["passed"]
@@ -360,8 +360,9 @@ def test_snapshot_in_flight_cannot_repopulate_cache_after_an_overlapping_write(h
 def test_failed_written_code_in_another_session_invalidates_a_direct_read(harness, runner, revit):
     """Mutation: count only structured pack writes or wait for a successful receipt to drop the snapshot."""
     h = harness()
+    revit.handler = with_check_code(revit.handler)
     levels(h, runner)
-    original = with_check_code(revit.handler)
+    original = revit.handler
 
     def refuse(request):
         if request["method"] == "send_code_to_revit" and MARK in request["params"]["code"]:
@@ -388,4 +389,4 @@ async def test_batch_task_is_descriptive_and_single_call_fields_still_refuse(ser
             assert mixed["code"] == "invalid_args" and not revit.requests
         result = await call(client, "call", calls=entries, task="Everything above L2")
         assert result["results"][0]["execution"]["success"]
-        assert revit.request_counts == {"send_code_to_revit": 2}
+        assert revit.request_counts == {"get_bridge_capabilities": 1, "send_code_to_revit": 2}

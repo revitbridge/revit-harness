@@ -24,8 +24,10 @@ from revit_harness.cards import (
     code_too_long, one_line,
 )
 from revit_harness.lean_spec import ToolOutcome
+from revit_harness.document_changes import supported
 from revit_harness.packs import STOP_WORDS, ranked_tools, tool_row
 from revit_harness.ports import code_checker, current, writes_code
+from revit_harness.snapshots import project_snapshot
 from revit_harness.trace import readings
 
 
@@ -334,7 +336,7 @@ def _diagnostics(check: dict) -> list[str]:
             for d in rows[:MAX_DIAGNOSTICS]]
 
 
-async def propose(args, session, *, fingerprint=None, document_id=None) -> ToolOutcome:
+async def propose(args, session, *, fingerprint=None, document_id=None, stamp=None) -> ToolOutcome:
     """Run the guard and the checks. A refusal is a tool result; success carries the card's event."""
     request = arguments(args)
     if secret_in(args, current().known_secrets()):
@@ -375,11 +377,15 @@ async def propose(args, session, *, fingerprint=None, document_id=None) -> ToolO
         hints = [one_line(h.get("text"), 300) for h in (check.get("hints") or [])[:3] if isinstance(h, dict)]
         return refused("compile_failed", "The code does not compile. Fix it and call write_code again.",
                        diagnostics=_diagnostics(check), hints=hints)
+    if fingerprint is None and await supported(await revit.client()):
+        entry = await project_snapshot()
+        fingerprint, document_id = entry.value.fingerprint, entry.value.document.get("document_id")
+        stamp = entry.observed
     spec = CodeSpec(task=request["task"], parameters=[], card_hint=session.entry.card_hint,
                     action={"kind": "execute_code", "code": code, "code_parameters": []},
                     save={"name": request["name"], "description": request["description"],
                           "code_template": request["template"], "parameters": parameters},
-                    snapshot_fingerprint=fingerprint, snapshot_document_id=document_id,
+                    snapshot_fingerprint=fingerprint, snapshot_document_id=document_id, snapshot_document_state=stamp,
                     language=session.language or "en")
     errors = validate_spec(spec, None)
     if errors:

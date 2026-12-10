@@ -1,9 +1,11 @@
 """Collect the bridge's direct-read probes in the same add-in callback as the reader."""
+import asyncio
 import json
 from dataclasses import replace
 
 from revit_bridge.execution import DOCUMENT_PROBE
 from revit_bridge.revit import RevitResponse
+from revit_bridge.revit.capabilities import CAPABILITIES_METHOD
 from revit_bridge.snapshot.query import CATEGORY_RE, LEVELS_CODE, element_id_or_none
 from revit_bridge.validators import BUILTIN_VALIDATORS, ValidatorError, get_validator
 
@@ -25,6 +27,11 @@ class ClientAdapter:
 
 class ObservedClient(ClientAdapter):
     """Notice failed RPCs even if a bridge helper converts the failure to a warning."""
+    def __init__(self, client):
+        super().__init__(client)
+        self.snapshot_lock = asyncio.Lock()
+        self.document_feature = None
+
     async def _request(self, method, *args, **kwargs):
         writes = bound_writes()
         try:
@@ -42,6 +49,10 @@ class ObservedClient(ClientAdapter):
 
     async def send_command(self, *args, **kwargs):
         reply = await self._request(self.client.send_command, *args, **kwargs)
+        if (args[0] if args else kwargs.get("method")) == CAPABILITIES_METHOD and reply.success:
+            features = reply.result.get("features") if isinstance(reply.result, dict) else None
+            if isinstance(features, dict) and type(features.get("document_changes")) is bool:
+                self.document_feature = self.connection_generation, features["document_changes"]
         if isinstance(reply.result, dict) and reply.result.get("success") is False:
             if writes := bound_writes():
                 writes.forget_snapshot()

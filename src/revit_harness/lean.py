@@ -425,6 +425,8 @@ async def _propose_view(args, session, reads):
         views = await reads.view_list()
     except ApiError:
         views = None
+    if reads.stamp and views and views.document_id and views.document_id != reads.stamp.document_id:
+        raise ValueError("The active document changed; query views again.")
     result = {"accepted": True}
     if by_id:
         if views is not None and views.document_id and views.document_id != approved_doc:
@@ -437,7 +439,9 @@ async def _propose_view(args, session, reads):
     elif views is None or not views.validate_name(action.name):
         result["note"] = "The name could not be checked against the view list."
     spec = OpenViewSpec(task="Activate view", action=action, parameters=[], card_hint=session.entry.card_hint,
-                        language=session.language or "en", snapshot_fingerprint=reads.snapshot.fingerprint)
+                        language=session.language or "en", snapshot_fingerprint=reads.snapshot.fingerprint,
+                        snapshot_document_id=reads.stamp.document_id if reads.stamp else None,
+                        snapshot_document_state=reads.stamp)
     event = {"spec": spec.model_dump(mode="json"), "errors": [], "reconcile": {"ready": True}}
     return ToolOutcome(result, spec_event=event)
 
@@ -467,7 +471,7 @@ async def _dispatch(name, args, run, reads, lines, shortened, can_write_code=Fal
         return await _propose_view(args, session, reads)
     if name == "write_code" and can_write_code:
         return await written_code.propose(args, session, fingerprint=reads.snapshot.fingerprint,
-                                          document_id=reads.snapshot.document.get("document_id"))
+                                          document_id=reads.snapshot.document.get("document_id"), stamp=reads.stamp)
     if name == "no_tool_fits" and can_decline_code:
         return await _no_tool_fits(args, session)
     if name == "query":
@@ -482,7 +486,7 @@ async def _dispatch(name, args, run, reads, lines, shortened, can_write_code=Fal
         card = outcome.spec_event
         if card:
             if card.get("selection_target") and session.executions:
-                await bind_card(card, session)
+                await bind_card(card, session, outcome.observation)
             key = call_digest(card["spec"])
             repeat = repeat or key in run.run_calls
             run.run_calls.add(key)
@@ -553,7 +557,7 @@ async def capture_active(args):
 async def planner(run, target, text, attachments):
     session = run.session
     revit = current().revit
-    snapshot = await project_snapshot(fresh=True)
+    snapshot = await project_snapshot(fresh=True, selection=True, view=True)
     can_list = view_lister(revit) is not None
     can_open_by_id = can_list and current().accepts_view_id
     addin_name_only = False
@@ -573,6 +577,9 @@ async def planner(run, target, text, attachments):
         session.views_document_id = None
     reads = Reads(snapshot, session if can_open_by_id else None)
     context = await reads.context()
+    if reads.stamp:
+        session.document_change_cursor, context["changed_since_last_turn"] = current().writes.history.since(
+            session.document_change_cursor)
     reads.values.update(_options(context["levels_mm"]))
     reads.values.update(_options([n for n in context["counts"].values() if type(n) is int and n >= 0]))
     packs = revit.list_packs(catalog=True)
@@ -666,6 +673,8 @@ async def planner(run, target, text, attachments):
                             async for event in stream:
                                 yield event
                 else:
+                    if call.name in ("open_view", "write_code", "run", "query"):
+                        reads = await reads.refreshed()
                     outcome = await _dispatch(call.name, args, run, reads, lines, shortened,
                                               capabilities["can_write_code"], capabilities["can_decline_code"])
             except (ValueError, ApiError, OSError) as exc:
@@ -726,7 +735,7 @@ async def planner(run, target, text, attachments):
                 yield Event("token", notice)
             elif card := terminal.spec_event:
                 if "card_id" not in card:
-                    await bind_card(card, session)
+                    await bind_card(card, session, terminal.observation)
                 card.update(run="confirm", run_reason="lean_needs_person")
                 yield Event("spec", card)
             else:

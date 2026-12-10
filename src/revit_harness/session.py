@@ -45,6 +45,7 @@ class Session:
     # The last few executions of this session with their results, for the planner's next turns.
     executions: list = field(default_factory=list)
     turns: int = 0
+    document_change_cursor: int = 0
     pending_form: dict | None = None
     confirmed_spec: dict | None = None
     request_text: str = ""

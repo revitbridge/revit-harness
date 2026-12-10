@@ -6,6 +6,12 @@
 
 ### Added
 
+- Add-ins advertising `document_changes` can validate cached project facts
+  and cards with a document change number. The harness tracks incremental
+  changes, updates known levels selectively, and reports the observed changes
+  in MCP status and planner context. Ledger document metadata records the
+  verification basis. Capability discovery repeats on reconnect.
+
 - Local direct reads share a five-second project snapshot across sessions and
   collect their live validation samples in the reader's add-in request.
   Read batches accept a descriptive top-level `task` and retain one snapshot

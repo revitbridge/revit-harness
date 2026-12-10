@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serial
 from revit_bridge.spec.models import ParamBinding, Source, TaskSpec
 from revit_bridge.spec.rules import validate_spec
 
+from revit_harness.document_changes import DocumentStamp
 from revit_harness.errors import ApiError
 from revit_harness.questions import MAX_OPTION_INTEGER
 
@@ -144,6 +145,7 @@ def validate_pack_spec(spec, pack):
 
 class CardSpec(TaskSpec):
     snapshot_document_id: str | None = None
+    snapshot_document_state: DocumentStamp | None = None
     parameters: list[ParamBinding | AgentBinding]
     # Defaults absent from the execution projection still belong to the approved card.
     omitted_defaults: dict[str, Any] = Field(default_factory=dict)
@@ -154,6 +156,8 @@ class CardSpec(TaskSpec):
         fields = handler(self)
         if self.snapshot_document_id is None:
             fields.pop("snapshot_document_id", None)  # Preserve historical card hashes.
+        if self.snapshot_document_state is None:
+            fields.pop("snapshot_document_state", None)
         return fields
 
     @field_validator("task")

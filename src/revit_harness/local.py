@@ -12,6 +12,7 @@ from revit_bridge.spec.models import TaskSpec
 
 from revit_harness import packs, views
 from revit_harness.errors import ApiError, revit_unreachable
+from revit_harness.document_changes import execution_ledger
 from revit_harness.new_tools import NewTools
 from revit_harness.ports import bound_writes
 from revit_harness.read_client import ObservedClient
@@ -54,7 +55,7 @@ class LocalRevit:
                                                       host=self.host, scope=self.scope)
 
     async def open_view(self, name: str | None = None, *, view_id: int | None = None) -> dict:
-        return await view_commands.open_view(await self.client(), name, view_id=view_id, ledger=self.ledger,
+        return await view_commands.open_view(await self.client(), name, view_id=view_id, ledger=execution_ledger(self.ledger),
                                              host=self.host, scope=self.scope)
 
     async def list_views(self) -> dict:
@@ -78,7 +79,7 @@ class LocalRevit:
         return await checking.check_code(await self.client(), code, parameters)
 
     async def run_code(self, *, client: RevitClient, code: str, parameters: list, token: str):
-        return await run_code(gate=self.gate, ledger=self.ledger, client=client, code=code, parameters=parameters,
+        return await run_code(gate=self.gate, ledger=execution_ledger(self.ledger), client=client, code=code, parameters=parameters,
                               token=token, host=self.host, scope=self.scope)
 
     async def disconnect(self):
@@ -101,6 +102,6 @@ class LocalRevit:
 
     async def run_pack(self, *, store: ToolStore, client: RevitClient, name: str, params: dict, token: str):
         self.require_tool_name(name)
-        options = dict(store=store, client=client, gate=self.gate, ledger=self.ledger,
+        options = dict(store=store, client=client, gate=self.gate, ledger=execution_ledger(self.ledger),
                        name=name, params=params, token=token, host=self.host, scope=self.scope)
         return await run_pack(**options)

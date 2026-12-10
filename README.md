@@ -535,22 +535,46 @@ Look up the full redacted entry in `batch-<evidence_id>.json` in the ledger
 directory. The bridge ledger row retains its result summary. An
 `evidence_warning` on the entry reports a failure to save the full copy.
 
-The local harness shares a project snapshot across its sessions for five
-seconds. A cold `query_levels` sends two add-in requests. The first reads the
-project facts, and the second runs the reader with its live validation probes.
-A warm read sends one request. A batch keeps its starting snapshot through its
-last entry, even across the five-second boundary. A write attempt, failed Revit
-request, reconnect or observed document switch invalidates it. Separate CLI
-invocations start separate processes.
+The local harness shares one project snapshot across sessions. With the
+0.7.0 add-in's `document_changes` feature, each structured read checks
+`get_document_state`. An unchanged watcher, document and change number lets
+a warm `query_levels` run in two requests, regardless of snapshot age.
+Each batch entry checks separately so it sees intervening edits. From a new
+connection, 28 unchanged reads cost 58 requests including capability discovery
+and the initial snapshot. Separate CLI invocations start separate processes.
 
-The one-request path checks the active document in its execution callback.
-An explicit element picker checks the ID there too. For a pack with a
-`count_delta` validator, the callback samples its category before and after the
-reader. The bridge evaluates both samples and records the verdict. Selection
-cards always read live document and membership IDs. Confirming a model card
-checks its recorded project fingerprint against fresh Revit facts and verifies
-the pack defaults from disk. The bridge uses the same fresh observations for
-the execution's preconditions and ledger.
+When the number advances, the harness asks for events since the applied
+snapshot. A complete increment containing only modifications to known levels
+can refresh the levels and fingerprint with one level query if their names
+still match. Unclassified IDs, renamed levels, gaps and truncated events
+require a full snapshot. The planner refreshes the active view and selection
+independently on UI changes. Older Revit versions report a null selection
+counter and require live selection observations. If a document's counter goes
+backwards, numbers through its previous maximum require fresh comparisons
+because pending cards may already carry those numbers.
+
+Watched cards include `snapshot_document_state`. An unchanged project and,
+for a selection-bound card, unchanged selection prove the recorded facts at
+confirm time. A mismatch uses the fresh fingerprint, document and membership
+comparison. The harness still checks pack defaults from disk, and the bridge
+runs its own preconditions and live validators. A successful write samples
+the new state and keeps the applied cursor for the next increment. Ledger
+rows with a known stamp record `document.document_state.basis` as
+`unchanged` or `reread`.
+
+`harness_status.document` reports the current change and selection numbers,
+the number of observed changes since the process first saw each active
+document lifetime, and the last 100 recorded events. Events include counts,
+transaction names and up to 50 IDs per kind. Planner project facts include
+`changed_since_last_turn` with counts, transaction names and the number of
+events whose details are unavailable.
+
+Without the feature, reuse lasts five seconds or through a validated batch.
+Writes, failed requests, reconnects and observed document switches invalidate
+the legacy snapshot. After capability discovery a cold legacy read costs two
+requests and a warm read costs one. In both modes the reader checks the
+document and any explicit element picker in its execution callback.
+`count_delta` samples the category before and after the reader in that callback.
 Partial snapshots, ports without a document identity and packs with other
 validators use the bridge's ordinary execution probes.
 

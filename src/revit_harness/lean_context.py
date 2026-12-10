@@ -20,6 +20,7 @@ from revit_harness.errors import ApiError
 from revit_harness.ports import VIEW_ID_HINT, VIEW_SWITCH_HINT, current, view_lister
 from revit_harness.questions import MAX_OPTION_INTEGER
 from revit_harness.session import RememberedSelection
+from revit_harness.snapshots import SnapshotEntry, project_snapshot
 from revit_harness.trace import Redactor
 from revit_harness.views import ViewList
 
@@ -237,8 +238,16 @@ def _selection_digest(selection):
     return hashlib.sha256(payload.encode("ascii")).digest()
 
 
-async def current_selection(session, *, allow_empty=False):
+async def current_selection(session, *, allow_empty=False, observation=None):
     """Read membership and document identity in one bounded, read-only callback."""
+    if observation and observation.stamp and observation.stamp.selection_seq is not None:
+        snap = observation.value
+        if observation.stamp.selection_seq == observation.observed.selection_seq and len(snap.selection) == snap.selection_count:
+            return _selection_result(session, snap.document["document_id"], snap.selection_count,
+                                     [item.id for item in snap.selection], allow_empty)
+        saved = observation.facts.get("selection")
+        if saved and saved[0] == observation.observed.selection_seq:
+            return _selection_result(session, observation.observed.document_id, len(saved[1]), saved[1], allow_empty)
     try:
         client = await current().revit.client()
         reply = await client.send_code(f"""
@@ -251,21 +260,30 @@ return new {{ document_id = document.GetHashCode().ToString(), count = ids.Count
         current().writes.forget_snapshot()
         raise ApiError(503, "revit_unreachable", "Could not read the current Revit selection.") from exc
     if isinstance(data, dict):
-        doc, count, raw = data.get("document_id"), data.get("count"), data.get("ids")
-        if isinstance(doc, str) and doc and type(count) is int:
-            current().writes.observe_document(doc)
-            if count > MAX_SELECTION:
-                session.assistant_selection = None
-                raise ApiError(409, "selection_changed", SELECTION_SIZE_MESSAGE)
-            if isinstance(raw, list) and count == len(raw):
-                ids = {element_id_or_none(n) for n in raw}
-                if len(ids) == count and None not in ids:
-                    observed = {"document_id": doc, "element_ids": sorted(ids)}
-                    if session.assistant_selection and session.assistant_selection.digest != _selection_digest(observed):
-                        session.assistant_selection = None
-                    if not ids and not allow_empty:
-                        raise ApiError(409, "selection_changed", SELECTION_SIZE_MESSAGE)
-                    return observed
+        selected = _selection_result(session, data.get("document_id"), data.get("count"), data.get("ids"), allow_empty)
+        if (observation and observation.observed and observation.observed.selection_seq is not None
+                and observation.observed.document_id == selected["document_id"]):
+            observation.facts["selection"] = observation.observed.selection_seq, selected["element_ids"]
+        return selected
+    current().writes.forget_snapshot()
+    raise ApiError(503, "revit_unreachable", "Could not read the current Revit selection.")
+
+
+def _selection_result(session, doc, count, raw, allow_empty):
+    if isinstance(doc, str) and doc and type(count) is int:
+        current().writes.observe_document(doc)
+        if count > MAX_SELECTION:
+            session.assistant_selection = None
+            raise ApiError(409, "selection_changed", SELECTION_SIZE_MESSAGE)
+        if isinstance(raw, list) and count == len(raw):
+            ids = {element_id_or_none(n) for n in raw}
+            if len(ids) == count and None not in ids:
+                observed = {"document_id": doc, "element_ids": sorted(ids)}
+                if session.assistant_selection and session.assistant_selection.digest != _selection_digest(observed):
+                    session.assistant_selection = None
+                if not ids and not allow_empty:
+                    raise ApiError(409, "selection_changed", SELECTION_SIZE_MESSAGE)
+                return observed
     current().writes.forget_snapshot()
     raise ApiError(503, "revit_unreachable", "Could not read the current Revit selection.")
 
@@ -282,6 +300,9 @@ async def remember_selection(session, tool):
 
 class Reads:
     def __init__(self, snapshot, session=None):
+        self.entry = snapshot if isinstance(snapshot, SnapshotEntry) else None
+        if self.entry:
+            snapshot = self.entry.value
         self.snapshot = snapshot
         self.session = session
         self._exposed_views = {} if session is not None else None
@@ -293,6 +314,32 @@ class Reads:
         self.sketch_points = set()
         self.choices_cache = {}
         self.levels = read_id(), {"kind": "levels", "items": [lv.model_dump() for lv in snapshot.levels]}
+
+    @property
+    def stamp(self):
+        return self.entry.observed if self.entry else None
+
+    async def refreshed(self):
+        """A model call can take minutes. Recheck before using turn-local Revit facts."""
+        if self.entry is None or not self.entry.watched:
+            return self
+        entry = await project_snapshot()
+        if entry.value is self.entry.value:
+            if entry.observed and self.stamp:
+                if entry.observed.selection_seq is None or entry.observed.selection_seq != self.stamp.selection_seq:
+                    # The bridge's unqualified elements picker reads the current selection.
+                    self.choices_cache = {k: v for k, v in self.choices_cache.items() if k[0] != "elements"}
+                if self._views and entry.observed.active_view_id != self.stamp.active_view_id:
+                    self._views = self._views.model_copy(update={"active_view_id": entry.observed.active_view_id})
+            self.entry = entry
+            return self
+        reads = Reads(entry, self.session)
+        reads.sketch_points = self.sketch_points
+        if self.selection:
+            if reads.snapshot.document.get("document_id") != self.snapshot.document.get("document_id"):
+                raise ApiError(409, "document_changed", "The project containing the attached elements changed.")
+            await reads.read_selection(list(self.selection))
+        return reads
 
     def record_reader(self, name, receipt):
         ident, data = receipt["evidence_id"], receipt["result"]
@@ -381,11 +428,15 @@ class Reads:
 
     async def context(self):
         snap = self.snapshot
-        try:
-            _, result = await self.query("counts", {"categories": list(DEFAULT_CATEGORIES)})
-            counts = {r["category"]: r.get("error") or r["count"] for r in result["items"]}
-        except ValueError as exc:
-            counts = {"error": str(exc)}
+        counts = self.entry.facts.get("counts") if self.stamp else None
+        if counts is None:
+            try:
+                _, result = await self.query("counts", {"categories": list(DEFAULT_CATEGORIES)})
+                counts = {r["category"]: r.get("error") or r["count"] for r in result["items"]}
+                if self.stamp and not any(r.get("error") for r in result["items"]):
+                    self.entry.facts["counts"] = counts
+            except ValueError as exc:
+                counts = {"error": str(exc)}
         return {"title": snap.document.get("title"), "active_view": snap.active_view and snap.active_view.model_dump(),
                 "levels_mm": [[lv.name, lv.elevation_mm] for lv in snap.levels[:60]],
                 "level_count": len(snap.levels), "counts": counts, "selection_count": snap.selection_count,
@@ -473,7 +524,12 @@ class Reads:
             field = "name"
         elif source.startswith("family_types:"):
             category = source.split(":")[1]
-            ident, data = await self.query("family_types", {"categories": [category]})
+            saved = self.entry.facts.get(source) if self.stamp else None
+            if saved is None:
+                saved = await self.query("family_types", {"categories": [category]})
+                if self.stamp:
+                    self.entry.facts[source] = saved
+            ident, data = saved
             field = "name"
             # Reconcile can now check even a name beyond the snapshot's 50-name sample.
             names = [row[field] for row in data["items"]]
@@ -481,13 +537,18 @@ class Reads:
             self.snapshot = self.snapshot.model_copy(update={
                 "family_types": [*summaries, TypeSummary(category=category, names=names, count=len(names))]})
         else:
-            executor = RevitQueryExecutor(await current().revit.client())
-            options = await executor.get_tool_choices([{**p, "choices_from": source}])
-            self.values.update((compact(row["value"]), row["label"]) for row in options[p["name"]])
+            rows = self.entry.facts.get("floor_types") if self.stamp and source == "floor_types" else None
+            if rows is None:
+                executor = RevitQueryExecutor(await current().revit.client())
+                options = await executor.get_tool_choices([{**p, "choices_from": source}])
+                rows = options[p["name"]]
+                if self.stamp and source == "floor_types" and rows:
+                    self.entry.facts["floor_types"] = rows
+            self.values.update((compact(row["value"]), row["label"]) for row in rows)
             if source.partition(":")[0] == "elements":
-                self.element_choices(source, [row["value"] for row in options[p["name"]]])
+                self.element_choices(source, [row["value"] for row in rows])
                 return self.choices_cache.get(key, [])
-            ident, data = read_id(), {"items": options[p["name"]]}
+            ident, data = read_id(), {"items": rows}
             field = "value"
         options = [(row[field], f"result:{ident}#items.{i}.{field}") for i, row in enumerate(data["items"])]
         self.values.update((compact(v), v if isinstance(v, str) else compact(v)) for v, _ in options)

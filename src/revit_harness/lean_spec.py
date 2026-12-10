@@ -14,7 +14,7 @@ from revit_harness.driver import binding_label, selection_preview
 from revit_harness.errors import ApiError
 from revit_harness.lean_context import Reads, choice_source, compact, current_selection, remember_execution
 from revit_harness.ports import current
-from revit_harness.snapshots import project_snapshot
+from revit_harness.snapshots import SnapshotEntry, project_snapshot
 from revit_harness.read_client import element_guard, inline_reader
 
 
@@ -26,12 +26,15 @@ class ToolOutcome:
     read_tool: str | None = None
     no_tool_event: dict | None = None  # the planner found no tool that fits: ends the turn
     repeat: dict | None = None  # the earlier execution this call repeats; no card was issued
+    observation: SnapshotEntry | None = None
 
 
-async def bind_card(data, session):
+async def bind_card(data, session, observation=None):
     given = data["spec"]
     if data.get("selection_target"):
-        selection = await current_selection(session)
+        selection = await current_selection(session, observation=observation)
+        if given.get("snapshot_document_state") and selection["document_id"] != given["snapshot_document_id"]:
+            raise ApiError(409, "card_changed", "The active project changed. Request a new card.")
         if remembered := session.assistant_selection:
             selection["set_by"] = {"tool": remembered.tool, "count": remembered.count}
         given["selection"] = selection
@@ -221,7 +224,7 @@ async def prepare_pack(tool, params, task, session, *, reads=None, direct=False,
         # Check a card's exact spelling live before resolving a cache miss as a fuzzy match.
         levels = [params[p["name"]] for p in pack.parameters if not reader and p["name"] in params
                   and choice_source(p) == "levels"]
-        reads = Reads(await project_snapshot(level_names=levels))
+        reads = Reads(await project_snapshot(level_names=levels, selection=selection_target))
     texts = [session.request_text]
     if not direct:
         for entry in session.request_answers:
@@ -288,6 +291,7 @@ async def prepare_pack(tool, params, task, session, *, reads=None, direct=False,
                     omitted_defaults=omitted_defaults(pack, bindings), card_hint="" if direct else session.entry.card_hint,
                     snapshot_fingerprint=reads.snapshot.fingerprint,
                     snapshot_document_id=reads.snapshot.document.get("document_id"),
+                    snapshot_document_state=reads.stamp,
                     language=session.language or "en")
     valid, problems, _ = revit.store.validate_params(name, spec.execution_projection()["params"])
     if not valid:
@@ -304,14 +308,14 @@ async def prepare_pack(tool, params, task, session, *, reads=None, direct=False,
     if selection_target:
         event["selection_target"] = True
         event["selection_param"] = selection_param
-    return ToolOutcome({"accepted": report.ready}, spec_event=event, read_tool=reader)
+    return ToolOutcome({"accepted": report.ready}, spec_event=event, read_tool=reader, observation=reads.entry)
 
 
 async def read_prepared(outcome, session, reads):
     name = outcome.read_tool
     spec = outcome.spec_event["spec"]
     version = current().writes.read_version()
-    result = await try_read(stored_spec(spec), session)
+    result = await try_read(stored_spec(spec), session, outcome.observation)
     if result is None:
         raise ValueError(f"{name} is unavailable for direct read on this device")
     if result.get("success"):
