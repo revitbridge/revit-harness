@@ -672,9 +672,10 @@ async def test_approval_ticket_covers_ids_beyond_selection_preview(server, model
         assert not Ledger().recent()
 
 
-async def test_client_permission_cannot_bind_the_current_selection(server, revit):
-    """Mutation: let client mode use live selection without a designer card prompt."""
-    async with connect(server("client")) as client:
+@pytest.mark.parametrize("mode", ["client", "never"])
+async def test_direct_call_cannot_bind_selection_without_designer_prompt(server, revit, mode):
+    """Mutation: read or bind the live selection in client or never mode before the selection_target refusal."""
+    async with connect(server(mode)) as client:
         refused = await call(client, "call", tool="zoom_to_elements", params={})
     assert refused["code"] == "selection_target" and not revit.requests and not Ledger().recent()
 

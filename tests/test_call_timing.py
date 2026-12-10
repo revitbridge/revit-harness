@@ -6,10 +6,19 @@ import os
 import pytest
 
 from revit_harness import packs
-from revit_harness.call_timing import ENTRY_PHASES, PHASES
+from revit_harness.call_timing import ENTRY_PHASES, PHASES, CallPhases
+from revit_harness.trace import CallTrace, Redactor
 from tests.fake_model import FAKE_KEY
 from tests.test_mcp_server import anyio_backend, connect, server
 from tests.test_write_code import call
+
+
+def test_non_mcp_timing_omits_route(tmp_path):
+    """Mutation: serialize an absent route as null in a non-MCP timing row."""
+    path = tmp_path / "timing.jsonl"
+    report = CallPhases()
+    CallTrace(path, None, Redactor()).record_phases(report)
+    assert json.loads(path.read_text(encoding="utf-8")) == report.row()
 
 
 @pytest.mark.anyio

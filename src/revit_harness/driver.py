@@ -78,6 +78,8 @@ def outcome(harness, session, turn_events, *, redactor) -> dict:
         elif event.name == "no_tool_fits":
             result.update(no_tool_fits=True, nearest_tools=event.data["nearest_tools"],
                           no_tool_reason=event.data["reason"])
+            if harness.options.delegate:
+                result["code"] = "no_tool_fits"
         elif event.name == "repeated_run":
             # The planner only asked again for something that already ran: say so, with that result.
             result.update(repeated_run=True, earlier_result=event.data["earlier"])
@@ -90,6 +92,8 @@ def outcome(harness, session, turn_events, *, redactor) -> dict:
                 result["ran_tools"] = event.data["ran_tools"]
             if event.data["reason"] == "planner_budget":
                 result.update(code="planner_budget", planner_budget=True, budget_s=event.data["budget_s"])
+            elif harness.options.delegate:
+                result["code"] = event.data["reason"]
         elif event.name == "error":
             errors.append(event.data)
             if "nearest_tools" in event.data:

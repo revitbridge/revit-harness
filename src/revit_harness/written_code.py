@@ -353,7 +353,9 @@ def _constant_literals(template, tokens):
                 # A generic invocation may have a comma before its arguments.
                 close = body + 1
                 depth = 1
-                while close < len(words) and words[close] not in (";", "=>", "}", '""'):
+                while close < len(words) and words[close] not in (";", "=>", "}", ":", '""'):
+                    if words[close] == "?" and words[close + 1:close + 2] not in ([","], [">"], ["["]):
+                        break  # a conditional expression, not a nullable type argument
                     depth += (words[close] == "<") - (words[close] == ">")
                     if not depth:
                         body = close

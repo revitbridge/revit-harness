@@ -237,6 +237,8 @@ def test_code_proposal_with_short_enough_prompt_refuses_oversize_wire_card(harne
     'return "{prefix}"u8.Length;',
     'static string F() { return "{prefix}"; } return F();',
     'static string F<T>() => "{prefix}"; return F<int>();',
+    pytest.param('static string K(int a) => a < 2 ? a > 1 ? "x" : "y" : "{prefix}"; return K(1);',
+                 id="comparison-before-nested-conditional"),
     'Func<string> f = static () => "{prefix}"; return f();',
     'Func<int, string> f = static n => { return "{prefix}"; }; return f(1);',
     'Func<string> f = static () => Convert<int,string>("{prefix}"); return f();',

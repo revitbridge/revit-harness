@@ -12,6 +12,8 @@ TURN_ERROR_CODES = frozenset({
     "selection_changed", "selection_target", "sessions_full", "snapshot_failed", "turn_error",
     "turn_in_progress", "turn_interrupted", "unknown_element", "unknown_profile", "unknown_session",
     "unknown_tool",
+    # Delegate planning failures also carry the caller's next step in the MCP result.
+    "coder_not_configured", "empty_reply", "model_calls", "model_not_configured", "provider_error", "turn_budget",
     # Written code: refusals of the duplicate guard and the checks before a code card.
     "blocked_code", "code_too_long", "compile_failed", "duplicate_code", "invalid_tool", "name_taken",
     "not_compiled", "secret_in_code", "similar_tools", "unsupported_addin", "write_code_off",

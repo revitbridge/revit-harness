@@ -71,22 +71,29 @@ INSTRUCTIONS = (
     "6. Results. Report element ids and what the harness returned; do not invent values. Give values in each "
     "tool's declared units. Every result that needs a next step says so in its next field."
 )
-DELEGATE_FALLBACK = ("only after planner_budget, no_tool_fits or planner_output_cut, or for a single "
-                     "follow-up check the designer requested")
+DELEGATE_STOPS = ("planner_budget", "no_tool_fits", "planner_output_cut", "model_calls", "coder_not_configured",
+                  "invalid_args", "model_not_configured", "provider_error", "empty_reply", "lean_unsupported",
+                  "turn_budget", "no_vision_model", "request_failed")
+DELEGATE_FALLBACK = ("when stop_code is one of " + ", ".join(DELEGATE_STOPS)
+                     + ", or for a single follow-up check the designer requested")
+DELEGATE_REPORT = ("A harness_request answer by itself never changes Revit. Report a change only from a "
+                   "harness_confirm or harness_call result that carries an execution.")
+DELEGATE_CODE_REVIEW = "For a code card, read the code and confirm it does only what the designer asked."
 DELEGATE_INSTRUCTIONS = (
     "Send the designer's message in their own words to harness_request first, with any context items. "
     "The harness planner reads Revit, chooses tools and writes code when enabled. Do not read Revit yourself "
-    "or re-derive its results. Use harness_call or harness_code " + DELEGATE_FALLBACK + ". "
+    "or re-derive its results. Use harness_call or harness_code yourself " + DELEGATE_FALLBACK + ". "
     "Never resend a stopped request. In harness_call, name every derived parameter in derived. Never present "
     "a derived value as stated. Use harness_status for connection checks.\n"
     "Relay forms and cards. For a returned question, use harness_answer with what the designer already said, "
     "or ask the designer. Never choose for them. Check each card's tool, values and elements against the "
-    "designer's request. If it matches, call harness_confirm at once. Only the designer approves writes, "
-    "in the client prompt or through a grant. Never ask for confirmation in chat.\n"
+    "designer's request. " + DELEGATE_CODE_REVIEW + " If it matches, call harness_confirm at once. "
+    "Only the designer approves writes, in the client prompt or through a grant. Never ask for confirmation in chat.\n"
     "For agent_review_required, call harness_confirm with session_id, card_id, review \"approve\" and a "
     "review_reason only for an exact match. Otherwise call harness_decline and say why. If any result has "
-    "new_tools, call harness_review_tools once before the final summary. Report the result, element IDs "
-    "and values in the tool's declared units. List each change you approved by review and why."
+    "new_tools, call harness_review_tools once before the final summary. " + DELEGATE_REPORT
+    + " Report the result, element IDs and values in the tool's declared units. List each change you approved "
+    "by review and why."
 )
 
 
@@ -437,8 +444,8 @@ INPUTS = {"harness_call": Call, "harness_request": Request, "harness_answer": An
           "harness_review_tools": ReviewTools, "harness_tools": Tools}
 DELEGATE_DESCRIPTIONS = {
     Request: "First send the designer's message in their own words with any context items. The harness planner "
-             "reads Revit, chooses tools and writes code when enabled. Relay its answer, form or card. Use "
-             "harness_call or harness_code " + DELEGATE_FALLBACK + ".",
+             "reads Revit, chooses tools and writes code when enabled. " + DELEGATE_REPORT + " "
+             + DELEGATE_CODE_REVIEW + " Use harness_call or harness_code yourself " + DELEGATE_FALLBACK + ".",
     Call: "Call an installed tool " + DELEGATE_FALLBACK + ". Send the designer's message to harness_request first.",
     Code: "Submit a C# card when no installed tool fits, " + DELEGATE_FALLBACK + ". Use harness_request first. "
           "The harness reviews and compiles the code. A successful run saves the tool for designer review.",
@@ -487,6 +494,9 @@ TURN_RESULT = {
         "card": {"type": "object", "description": "Engine spec, displayed card, reconciliation and confirmation policy."},
         "form": {"type": "object", "description": "Open questions, option labels and IDs."},
         "execution": {"type": "object", "description": "Revit execution receipt."},
+        "wrote": {"type": "boolean", "description": "Whether a delegate request or answer executed a successful write."},
+        "last_tool_error": {"type": "string", "description": "Bounded error from the last tool run if it failed."},
+        "stop_code": {"enum": list(DELEGATE_STOPS), "description": "Delegate planning stopped. Follow next."},
         "results": {"type": "array", "description": "Ordered batch receipts or errors. Writes stop at the first failure.",
                     "items": {"type": "object", "required": ["tool"],
                               "anyOf": [{"required": ["params"]}, {"required": ["cut", "preview"]}], "properties": {
@@ -685,6 +695,9 @@ class MCPHost:
 
     async def _call_tool(self, ctx, params):
         session_id = None
+        delegate = None
+        if self.route == "delegate" and params.name in ("harness_request", "harness_answer"):
+            delegate = {"wrote": False}
         try:
             model = INPUTS.get(params.name)
             if model is None:
@@ -719,7 +732,7 @@ class MCPHost:
                     call_kind = "read"
             session_id = getattr(args, "session_id", None)
             token = self.context.set(ctx)
-            retry, asking = self.retry.set(params), self.asking.set({})  # a box the worker task can fill
+            retry, asking = self.retry.set(params), self.asking.set({"delegate_request": delegate})
             origin = self.origin.set(args)
             try:
                 if pending := await self.prepare_approval(ctx, args, call_kind):
@@ -759,6 +772,16 @@ class MCPHost:
             if result["code"] in ("invalid_approval_reply", "approval_mode_pending", "approval_mode_unanswered", "form_limit"):
                 result["next"] = result["text"]
         with phase("response_build"):
+            if delegate is not None:
+                result.update(delegate)
+                code = result.get("code")
+                if "card" not in result and "form" not in result:
+                    if code in DELEGATE_STOPS:
+                        step = repeat_advice(attached=False) + " " if result.get("repeated_run") else ""
+                        result.update(stop_code=code, next=step + NEXT_NO_PLANNER)
+                    elif result.get("state") == "error" and "next" not in result:
+                        # Port/service failures retain their own code. Pending forms keep their retry instruction.
+                        result.update(stop_code="request_failed", next=NEXT_NO_PLANNER)
             result = self.redactor.clean(result)
             return types.CallToolResult(structured_content=result, is_error=result.get("state") == "error",
                                         content=[types.TextContent(text=line_json(result))])
@@ -1810,9 +1833,18 @@ class MCPHost:
     async def consume(self, ctx, stream):
         progress = 0
         known = {"query", "run", "describe", "ask", "open_view", "write_code"}
+        delegate = (self.asking.get() or {}).get("delegate_request")
         async with aclosing(stream):
             async for frame in stream:
                 event, data = frame["event"], frame["data"]
+                if delegate is not None:
+                    # In a request, built-in reads emit tool events. Only a card run emits execution.
+                    if event == "execution" and data.get("success") is True:
+                        delegate["wrote"] = True
+                    elif event == "tool" and data["status"] == "error":
+                        delegate["last_tool_error"] = data["error"]
+                    elif event == "tool" and data["status"] == "ok":
+                        delegate.pop("last_tool_error", None)
                 if event == "spec":
                     self.asking.get()["card_session"] = frame["thread_id"]
                 if event == "turn_completed":

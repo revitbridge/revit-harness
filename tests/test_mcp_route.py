@@ -58,8 +58,12 @@ async def test_delegate_protocol_routes_first_and_preserves_schemas_and_rule(ser
         assert tool.description.endswith(mcp_server.RULE) and "which is slow" not in tool.description
         if name == "harness_request":
             assert "First send the designer's message" in tool.description and "If you already know" not in tool.description
+            for phrase in ("A harness_request answer by itself never changes Revit",
+                           "Report a change only from a harness_confirm or harness_call result that carries an execution",
+                           "read the code and confirm it does only what the designer asked"):
+                assert phrase in instructions and phrase in tool.description
         elif name in ("harness_call", "harness_code"):
-            for phrase in ("only after planner_budget, no_tool_fits or planner_output_cut",
+            for phrase in (*mcp_server.DELEGATE_STOPS,
                            "single follow-up check the designer requested"):
                 assert phrase in instructions and phrase in tool.description
         else:
@@ -128,6 +132,24 @@ def measured_result(reply, ceiling):
     print(f"UTF-8 bytes (result, MCP result envelope): {sizes}")
     assert sizes[0] < ceiling and sizes[1] < 3 * ceiling
     return reply.structured_content
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("read_after_failure", [False, True])
+async def test_delegate_answer_cannot_claim_a_write_or_hide_last_failed_run(server, model, revit, read_after_failure):
+    """Mutation: trust the model's completion claim, lose the tool failure or report a stale failure after a read."""
+    claim = "Done: 12 doors renumbered."
+    bad = tool_turn(("run", {"tool": "nonexistent_tool", "params": {}, "task": "Renumber the doors"}))
+    model.turns.extend([bad, *([READ] if read_after_failure else []), text_turn(claim)])
+    async with connect(server(route="delegate")) as client:
+        result = await call(client, "request", message="Renumber 12 doors.")
+    assert result["state"] == "answered" and result["text"] == claim
+    assert result["wrote"] is False and "execution" not in result and not writes(revit)
+    assert "stop_code" not in result
+    if read_after_failure:
+        assert "last_tool_error" not in result
+    else:
+        assert "unknown tool nonexistent_tool" in result["last_tool_error"]
 
 
 @pytest.mark.anyio

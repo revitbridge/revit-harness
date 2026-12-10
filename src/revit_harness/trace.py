@@ -256,9 +256,12 @@ class CallTrace(ports.MemoryCallLog):
 
     def record_phases(self, report):
         with self._record_lock:
+            row = report.row()
+            if self.route is not None:
+                row["route"] = self.route
             try:
                 with self.path.open("a", encoding="utf-8") as out:
-                    out.write(json.dumps({**report.row(), "route": self.route}) + "\n")
+                    out.write(json.dumps(row) + "\n")
             except OSError as exc:
                 self._unwritten(exc)
 

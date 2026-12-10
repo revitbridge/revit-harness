@@ -155,7 +155,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   is off, the planner can call `no_tool_fits` and the caller submits code. With planner code on
   and `roles.coder` configured, that function hands the designer's request, planner brief and
   bounded host facts to the coder. Only the coder receives `write_code` and its repair
-  diagnostics. Keep the planner's requests byte-identical when the coder role is absent.
+  diagnostics. Redact known keys in message text at the shared planner, coder and looker
+  request boundary. Without a coder role, preserve the planner's request bytes except for redaction.
   An embedding model port can opt in with `coder_configured` and `resolve("coder")`.
   Braces in written code that name
   no declared parameter are the author's C#: never refuse them, and render the first run from
@@ -224,7 +225,10 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
 - Each route's MCP instructions are the whole operating protocol for the calling agent and stay under
   2500 characters. Preserve the direct instructions and tool descriptions byte for byte. Delegate
   returns final text and complete forms and cards. Keep intermediate read results with the planner,
-  including on exhaustion and repeats. A result that needs a next step says it in `next`; no rule may depend on a
+  including on exhaustion and repeats. Delegate reports write execution and the last failed tool run
+  independently of model text. Every delegate planning stop names its `stop_code` and hands the
+  task back through `next`. A last-call handoff keeps its bounded reason and nearest tools.
+  Read code cards against the requested change before confirming. A result that needs a next step says it in `next`; no rule may depend on a
   prompt the designer pastes.
 - Ask for approval in the MCP client: a request during the call for clients before
   protocol 2026-07-28, an `input_required` result for later ones. A single-choice

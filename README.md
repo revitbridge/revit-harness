@@ -712,6 +712,11 @@ the same `write_code` function and validation diagnostics. A refusal goes
 back to the coder while the turn has model calls and time left. When the
 calling program writes the code, status marks the configured coder as unused.
 
+Before each planner, coder or looker request, the harness redacts known keys
+from message text, including tool results, facts, briefs and attached notes.
+A model sees `[redacted]` wherever a key occurred in an element or view name.
+It may therefore need a verified element or view ID for an exact match.
+
 The planner and coder share a per-turn model time budget of 60 seconds on
 `mcp --route direct` and `app-server`, or 300 seconds on `mcp --route delegate`.
 When the budget runs out, the running model call is cancelled and its request closed, and the turn
@@ -727,7 +732,9 @@ command; `0` means no budget. A client cannot change it. `run`, `chat` and
 `failed: true` and its milliseconds. A reply cut at the output limit and a
 turn that reaches the limit of model requests carry `nearest_tools` and the
 same advice on the direct route. Delegate also returns fallback tools after a
-cut reply. At the model-call limit it reports that the limit was reached.
+cut reply. A delegate turn at the model-call limit reports the final tool
+error if the last run failed. A handoff on the last call returns
+`no_tool_fits` with the planner's one-line reason and nearby tools.
 
 A session remembers up to three card runs and three direct reads. Running a
 call with the same execution key refreshes its result and moves it to the most
@@ -1022,17 +1029,23 @@ server process and its pipes. The planner uses the owner's configured model.
 `--route direct` is the default. To have the configured planner do the work,
 register `revit-harness mcp --route delegate`. The calling agent sends the
 designer's words and context to `harness_request` first. The planner reads
-Revit, chooses tools and can write code. The caller relays questions and
-cards, checks them against the request and reports the result. It may use
-`harness_call` or `harness_code` after `planner_budget`, `no_tool_fits` or
-`planner_output_cut`, or for a single follow-up check the designer requested.
+Revit, chooses tools and can write code. For a code card the caller reads
+the code and checks that it does only what the designer asked. A request
+answer by itself never changes Revit. Report a change only from a
+`harness_confirm` or `harness_call` result carrying an execution.
+When delegate planning stops, `stop_code` names the ending and `next`
+directs the caller to use `harness_call` or `harness_code` itself. The
+caller may also use them for a single follow-up check the designer requested.
 Designer approval, grants and careful-card review apply on either route.
 
 `harness_status` reports `route` and the owner's `planner_code` setting.
 Use `--no-planner-code` to turn planner code off explicitly. Override either
 route's time budget with `--planner-budget SECONDS` (`0` for unlimited).
 Delegate returns final text, forms, complete review cards, errors and usage.
-Intermediate read payloads stay with the planner.
+Its request and answer results include `wrote` from successful write executions
+in that invocation and `last_tool_error` when the last tool run failed.
+Intermediate read payloads stay with the planner. For a host or service
+failure, `stop_code: request_failed` preserves the underlying reason in `code`.
 
 For Claude Code, place the following entry in the project's `.mcp.json`.
 Set the named variables in the environment that launches the client.

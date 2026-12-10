@@ -9,7 +9,8 @@
 - Optional `roles.coder` sends code writing and repairs to a separate model
   when harness-written code is enabled. Planner and coder share the turn
   budget, validation and approval path. Status, usage and trace rows identify
-  the configured coder and its calls.
+  the configured coder and its calls. Planner, coder and looker requests
+  redact configured keys in tool results, facts, briefs and context text.
 - Code cards, approval prompts and review excerpts use C# physical line numbers.
   String binding reports the parameter name when a static local function or
   static lambda cannot capture the argument array. Structured selection binding
@@ -20,7 +21,11 @@
   The caller receives the planner's answer or full review card without
   intermediate read payloads. Both routes use the same approval rules.
   `harness_status` reports `route` and `planner_code`. MCP trace rows identify
-  the route. `direct` remains the default.
+  the route. `direct` remains the default. Delegate reports `wrote` from
+  execution events and includes the error when the last tool failed. Planning
+  stops carry `stop_code` and `next`. A handoff on the final model call keeps
+  its reason and nearby tools. Code cards require the caller to read the code
+  and check its scope against the designer's request.
 - Legacy MCP form waits retain the client request for up to 30 more minutes.
   A retry collects the answer to the same review, approval-mode choice,
   clarification or write card within that deadline. Dismissed cards and

@@ -29,6 +29,7 @@ from revit_harness.profiles import LEAN_MAX_CALLS
 from revit_harness.questions import MAX_OPTION_INTEGER, DesignerForm
 from revit_harness.views import view_error_text
 from revit_harness.snapshots import project_snapshot
+from revit_harness.trace import Redactor
 
 
 TOOL_PREVIEW = 2000          # characters of a tool result in its closing ``tool`` event
@@ -77,6 +78,25 @@ def parse_arguments(raw: str) -> dict | None:
     if not isinstance(value, dict):
         return None
     return clean_surrogates(value) if r"\u" in raw else value
+
+
+def provider_messages(messages, target):
+    """Clean text at the shared model-port boundary. Image URLs carry encoded pixels."""
+    keys = current().known_secrets() | {target.api_key}
+    # Facts and tool arguments can already be JSON text inside a message.
+    redactor = Redactor(*keys, *(json.dumps(k, ensure_ascii=False)[1:-1] for k in keys if k))
+
+    def clean(value):
+        if isinstance(value, list):
+            return [clean(item) for item in value]
+        if isinstance(value, dict):
+            if isinstance(value.get("content"), dict):
+                return {**value, "content": coder_payload(value["content"], redactor)}
+            # Preserve the provider protocol even when a key looks like a field or role name.
+            return {k: v if k in ("role", "type", "image_url") else clean(v) for k, v in value.items()}
+        return redactor.clean(value)
+
+    return clean(messages)
 
 
 class PlannerStopped(Exception):
@@ -137,6 +157,8 @@ class Turn:
         if seconds is not None and current().clock.monotonic() - self.started >= seconds:
             notice = (f"本轮已达到预算上限（seconds = {seconds}）。本轮未生成任务卡。" if self.session.chinese else
                       f"Turn budget reached (seconds = {seconds}). No spec card was proposed in this turn.")
+            if self.options.delegate:
+                raise ApiError(422, "turn_budget", notice)
             raise LLMError(notice)
         budgeted_role = role in (PLANNER, CODER)
         zh_role = "代码模型" if role == CODER else "规划员"
@@ -151,7 +173,8 @@ class Turn:
             try:
                 # No yield inside: the deadline must only ever cancel the model call itself.
                 async with asyncio.timeout(remaining) as deadline:
-                    source = current().models.stream(target, context, tools=tools, stats=stats, memory=memory)
+                    source = current().models.stream(target, provider_messages(context, target),
+                                                     tools=tools, stats=stats, memory=memory)
                     async with AsyncExitStack() as resources:
                         if close := getattr(source, "aclose", None):
                             resources.push_async_callback(close)  # closes the streamed request, also when cancelled
@@ -488,7 +511,7 @@ async def _no_tool_fits(args, session, fact_sources=None):
                                       reason, considered[:written_code.MAX_CONSIDERED])
     found = {"reason": reason, "nearest_tools": nearest}
     if fact_sources is not None:
-        found["facts"] = {ref: _project({"data": fact_sources[ref]}) for ref in refs}
+        found["facts"] = {ref: fact_sources[ref] for ref in refs}
     return ToolOutcome({"accepted": True}, no_tool_event=found)
 
 
@@ -567,10 +590,21 @@ CODER_INSTRUCTION = (
 
 def coder_messages(session, handoff):
     task = {"designer_request": session.request_text, "brief": handoff["reason"], "facts": handoff["facts"],
-            "nearest_tools": _project({"items": handoff["nearest_tools"]})}
+            "nearest_tools": handoff["nearest_tools"]}
     if session.request_answers:
-        task["designer_answers"] = _project({"items": session.request_answers})
-    return [{"role": "system", "content": CODER_INSTRUCTION}, {"role": "user", "content": compact(task)}]
+        task["designer_answers"] = session.request_answers
+    return [{"role": "system", "content": CODER_INSTRUCTION}, {"role": "user", "content": task}]
+
+
+def coder_payload(task, redactor):
+    """Render the structured user message after redaction, which can expand a short key."""
+    data = {k: redactor.clean(v) for k, v in task.items()}
+    data["brief"] = data["brief"][:CODER_BRIEF_CHARS]
+    data["facts"] = {ref: _project({"data": fact}) for ref, fact in data["facts"].items()}
+    for key in ("nearest_tools", "designer_answers"):
+        if key in data:
+            data[key] = _project({"items": data[key]})
+    return compact(data)
 
 
 LOOKER_INSTRUCTION = ("Describe what is visible that matters for the designer's request: element kinds, counts, "
@@ -583,7 +617,8 @@ async def describe_images(run, looker, text, images, result):
     if not looker:
         raise ApiError(422, "no_vision_model", "Set vision: true on the planner or configure a vision looker.")
     if run.round + 1 >= run.limit:
-        raise ApiError(422, "model_call_budget", "The turn budget needs a looker call and a planner call.")
+        raise ApiError(422, "model_calls" if run.options.delegate else "model_call_budget",
+                       "The turn budget needs a looker call and a planner call.")
     parts = []
     looker = replace(looker, max_tokens=min(800, looker.max_tokens or 800))
     prompt = [{"role": "system", "content": LOOKER_INSTRUCTION}, image_message(text, images)]
@@ -722,6 +757,8 @@ async def planner(run, target, text, attachments):
             if not calls:
                 raise ApiError(422, "invalid_args", "The coder returned no write_code proposal.")
         reply = "".join(parts)
+        if run.options.delegate and not calls and not reply.strip() and not (run.repeated and not run.fresh):
+            raise ApiError(502, "empty_reply", "The planner returned no answer or tool call.")
         messages.append(assistant_message(reply, calls))
         terminal = None
         look_message = None
@@ -771,6 +808,8 @@ async def planner(run, target, text, attachments):
             payload = outcome.result if isinstance(outcome.result, str) else compact(outcome.result)
             result = tool_message(call, payload)
             last_tool_error = tool_error_text(outcome.result)
+            if last_tool_error and run.options.delegate:
+                last_tool_error = one_line(last_tool_error, TOOL_ERROR_TEXT)
             if (fact_sources is not None and (outcome.read_tool or call.name in ("query", "look"))
                     and not last_tool_error):
                 fact_sources[ident] = {"tool": outcome.read_tool or call.name, "result": outcome.result}
@@ -810,19 +849,23 @@ async def planner(run, target, text, attachments):
             return
         if terminal:
             if found := terminal.no_tool_event:
-                if can_handoff:
-                    if run.round >= run.limit:
-                        break
+                if can_handoff and run.round < run.limit:
                     coder = await current().models.resolve(CODER)
                     if coder is None or not coder.llm.configured:
-                        raise LLMError("The coder's API key is missing. Set the environment variable named by "
-                                       "the coder entry's api_key_env.", 400)
+                        notice = ("The coder's API key is missing. Set the environment variable named by "
+                                  "the coder entry's api_key_env.")
+                        if run.options.delegate:
+                            raise ApiError(400, "coder_not_configured", notice)
+                        raise LLMError(notice, 400)
                     role = CODER
                     target = coder if coder.max_tokens is not None else replace(coder, max_tokens=run.options.llm_max_tokens)
                     messages = coder_messages(session, found)
                     tools = [write_code_function()]
                     fact_sources = None
                     continue
+                if can_handoff and not run.options.delegate:
+                    break
+                found = {"reason": one_line(found["reason"], 300), "nearest_tools": found["nearest_tools"]}
                 names = ", ".join(tool["name"] for tool in found["nearest_tools"])
                 if session.chinese:
                     notice = f"没有已安装的工具能完成此请求：{found['reason']}" + (f" 最接近的工具：{names}。" if names else "")
@@ -846,8 +889,9 @@ async def planner(run, target, text, attachments):
         yield await run.only_repeated()
     if run.options.delegate:
         yield Event("planner_stopped", {"reason": "model_calls"})
-        yield Event("token", f"本轮已达到 {limit} 次模型调用上限\u3002" if session.chinese else
-                    f"Turn ended at the limit of {limit} model requests.")
+        notice = (f"本轮已达到 {limit} 次模型调用上限\u3002" if session.chinese else
+                  f"Turn ended at the limit of {limit} model requests.")
+        yield Event("token", notice + (" " + last_tool_error if last_tool_error else ""))
         return
     if run.agent:
         yield Event("planner_stopped", {"reason": "model_calls", "ran_tools": run.ran[-RAN_TOOLS:], **await run.nearest()})
@@ -870,7 +914,10 @@ async def frames(run, target, text, attachments):
         yield Event("token", str(exc))
     except (LLMError, ApiError) as exc:
         yield run.stage(PLANNER, target.model, "end")
-        yield Event("error", {"detail": str(exc), **(exc.payload if isinstance(exc, ApiError) else {})})
+        details = exc.payload if isinstance(exc, ApiError) else {}
+        if run.options.delegate and isinstance(exc, LLMError):
+            details = {"code": "provider_error"}
+        yield Event("error", {"detail": str(exc), **details})
         return
     yield run.stage(PLANNER, target.model, "end")
     yield Event("done", None)

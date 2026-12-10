@@ -296,7 +296,8 @@ async def _drive(profile, options, session, message, attachments, *, answers=Non
         if not target or not target.llm.configured:
             raise LLMError("No model configured for the planner.", 400)
     except LLMError as exc:
-        yield Event("error", {"detail": str(exc)})
+        details = {"code": "model_not_configured"} if options.delegate else {}
+        yield Event("error", {"detail": str(exc), **details})
         return
     language = language or (session.language if answers is not None else None)
     session.chinese = _prefers_chinese(language) if language else bool(re.search(r"[\u3400-\u9fff]", message))
