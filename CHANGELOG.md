@@ -8,8 +8,12 @@
 
 - Legacy MCP form waits retain the client request for up to 30 more minutes.
   A retry collects the answer to the same review, approval-mode choice,
-  clarification or write card. Only a foreground confirmation can execute
-  a late-approved write. Ticket clients retain the existing one-time expiry.
+  clarification or write card within that deadline. Dismissed cards and
+  expired sessions release the original call to prepare a fresh card.
+  Only a foreground confirmation can execute a late-approved write.
+  Project grant changes invalidate held mode choices for that project.
+  Single direct built-in reads and read batches skip the mode form.
+  Ticket clients retain the existing one-time expiry.
 - `--trace` records phase milliseconds for each MCP structured call, including
   batches. Built-in pack loads reuse parsing of identical file contents while
   checking current visibility, defaults and usage on each load.

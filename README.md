@@ -1082,9 +1082,10 @@ second for the queue to drain at exit. Stdout carries JSON-RPC.
 
 ### Automatic execution
 
-In `--confirm ask` mode, the first `harness_request`, single `harness_call` or
-`harness_code` in a conversation asks how to approve changes before the planner
-runs. The client's form offers **Ask each time**, **Allow everything in this
+In `--confirm ask` mode, the first planner request, single structured write or
+written-code request in a conversation asks how to approve changes before the
+work begins. Direct built-in reads, singly or in a batch, skip this form even
+while it is open. The client's form offers **Ask each time**, **Allow everything in this
 conversation**, and **Allow everything in this project** when the client supplies
 project folders. Closing or declining selects **Ask each time** and continues the
 request. The conversation remembers that answer. A stored project grant skips
@@ -1105,16 +1106,16 @@ client the next call gets a fresh form after the ticket expires. An unanswered
 card prompt returns a pending card with reason `approval_unanswered`. Questions
 and tool reviews also stay pending.
 
-On legacy MCP clients the form stays open for up to 1,800 more seconds.
-Call the same tool later with the same arguments. It waits on the existing
-form or collects the designer's answer. A question resumes its original
-session. An approval-mode choice requires the same roots and project and
-an undecided mode. A late write approval, including a batch approval, needs
-a foreground confirmation of the same session, card ID and prompt. The
-original structured call can resume that confirmation. A late decline is
-recorded. The 1,800-second deadline bounds the wait for an incoming reply.
-An answer received within it stays available for the matching foreground
-call on that connection.
+On legacy MCP clients, repeat the same call within 1,800 seconds of the
+original wait ending to collect the designer's answer. After that deadline
+the answer expires, even if the designer replied in time. A clarification
+resumes its original pending question. A late write approval, including a
+batch approval, requires foreground confirmation of the same live session,
+card ID and prompt. Dismissing or replacing the card, or losing its session,
+releases the original structured call to prepare a fresh card. The server
+records late declines. A late approval-mode choice requires an undecided mode,
+the same roots and the same project grant state. Revoking all grants also
+invalidates a held project choice when the store was empty.
 
 The project comes from the client's MCP `roots/list`. The approval form shows
 each full folder path. A home directory, a filesystem or drive root, a directory
@@ -1140,6 +1141,9 @@ takes effect on subsequent approvals in running servers, too. The per-user
 file `<bridge data root>/harness/project_grants.json` stores a JSON object
 keyed by the SHA-256 digest of normalized roots. Each value contains `created`
 (UTC), `client` and `label`. The label contains the final folder names.
+The sibling `project_grant_revisions.json` records revision tokens for changed
+project digests and for revocations of all grants. These tokens let a running
+server detect changes made by another process while a form was open.
 Only the designer's answer in the client's form can create a project grant.
 A creation time more than one day in the future makes a row invalid. A malformed
 store grants nothing. The next update saves a `.bad` copy and retains valid,

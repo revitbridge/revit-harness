@@ -557,9 +557,10 @@ async def test_home_root_only_offers_a_conversation(server, monkeypatch, tmp_pat
     assert forms[0][MODE]["enum"] == [mcp_server.ASK_EACH, mcp_server.ALLOW_CONVERSATION]
 
 
-async def test_project_choice_requires_a_writable_file(server):
-    """Mutation: offer a project grant when the file cannot be replaced."""
-    ProjectGrants().file.path.mkdir(parents=True)
+@pytest.mark.parametrize("blocked", ["file", "revisions"])
+async def test_project_choice_requires_a_writable_file(server, blocked):
+    """Mutation: offer a project grant when its rows or form revisions cannot be written."""
+    getattr(ProjectGrants(), blocked).path.mkdir(parents=True)
     forms = []
     async with designer(server(), choose(forms, 0), uris=[URI]) as client:
         await call(client, "call", **LEVEL)

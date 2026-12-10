@@ -30,7 +30,7 @@ from revit_harness.cards import (
 from revit_harness.errors import ApiError
 from revit_harness.llm import LLMError
 from revit_harness.packs import ranked_tools, tool_row
-from revit_harness.project_grants import Project, ProjectGrants, project_from_roots
+from revit_harness.project_grants import GrantChanged, Project, ProjectGrants, project_from_roots
 from revit_harness.service import (
     AGENT_REVIEW_IDENTITY, CALL_GRANT_IDENTITY, CALL_PROJECT_GRANT_IDENTITY, GRANT_IDENTITY,
     PROJECT_GRANT_IDENTITY, Approvals, Approved, Service,
@@ -146,6 +146,13 @@ class ApprovalConversation:
             if form.expiry:
                 form.expiry.cancel()
             form.task.cancel()
+
+    def live_form(self, slot):
+        form = self.forms.get(slot)
+        if form and form.expiry and asyncio.get_running_loop().time() >= form.expiry.when():
+            self.drop(slot)
+            return None
+        return form
 
 
 @dataclass
@@ -808,18 +815,22 @@ class MCPHost:
                         issues.append(f"{label}: {issue['msg']}")
                     raise ApiError(422, "invalid_args", "; ".join(issues)) from None
                 raise ApiError(422, "invalid_arguments", context_error(exc, detail) if model is Request else detail) from None
+            call_kind = None
             if isinstance(args, Call):
                 args.check_shape()
-            batch_kind = self.batch_kind(args.calls) if isinstance(args, Call) and args.calls else None
+                if args.calls:
+                    call_kind = self.batch_kind(args.calls)
+                elif self.mode == "ask" and can_ask(ctx) and self.service.read_only_pack(args.tool, args.params):
+                    call_kind = "read"
             session_id = getattr(args, "session_id", None)
             token = self.context.set(ctx)
             retry, asking = self.retry.set(params), self.asking.set({})  # a box the worker task can fill
             origin = self.origin.set(args)
             try:
-                if pending := await self.prepare_approval(ctx, args, batch_kind):
+                if pending := await self.prepare_approval(ctx, args, call_kind):
                     return pending
                 self.resume_legacy(ctx, args)
-                result = await self.dispatch(ctx, args, batch_kind)
+                result = await self.dispatch(ctx, args, call_kind)
                 if (ask := self.asking.get().get("result")) is not None:
                     if isinstance(args, (Call, Code)) and APPROVAL_KEY in ask.input_requests:
                         self.issued[ask.request_state].binding.update(
@@ -876,7 +887,7 @@ class MCPHost:
         state.roots_known = True
 
     @timed("approval")
-    async def prepare_approval(self, ctx, args, batch_kind):
+    async def prepare_approval(self, ctx, args, call_kind):
         """Return input_required before any service or planner work, or let the invocation proceed."""
         state = ctx.lifespan_context
         params = self.retry.get()
@@ -902,7 +913,7 @@ class MCPHost:
             if key == MODE_KEY and (issued.expired() or key not in responses):
                 raise ApiError(408, "approval_mode_unanswered", MODE_UNANSWERED)
             reply = responses.get(key)
-        if isinstance(args, (Tools, ReviewTools, Decline)) or batch_kind == "read":
+        if isinstance(args, (Tools, ReviewTools, Decline)) or call_kind == "read":
             return None
         asks = self.mode == "ask" and can_ask(ctx)
         if not asks and not isinstance(args, Status):
@@ -929,18 +940,22 @@ class MCPHost:
             if roots is None:
                 state.drop((MODE_KEY, None))
             self.set_project(state, roots)
-        if not asks or batch_kind or not isinstance(args, (Request, Call, Code)):
+        if not asks or call_kind or not isinstance(args, (Request, Call, Code)):
             return None
         async with state.lock:
-            if state.pending is not None or key == MODE_KEY:
-                return await self.choose_mode(ctx, args, reply if key == MODE_KEY else None)
-            if state.asked:
-                state.drop((MODE_KEY, None))
-                return None
-            if (MODE_KEY, None) not in state.forms and (self.grants or await self.project_allowed(ctx)):
-                state.asked = True
-                return None
-            return await self.choose_mode(ctx, args, None)
+            if state.pending is None and key != MODE_KEY:
+                if state.asked:
+                    state.drop((MODE_KEY, None))
+                    return None
+                if (MODE_KEY, None) not in state.forms and (self.grants or await self.project_allowed(ctx)):
+                    state.asked = True
+                    return None
+            while True:
+                try:
+                    return await self.choose_mode(ctx, args, reply if key == MODE_KEY else None)
+                except GrantChanged:
+                    # The late answer was collected but its grant changed during the wait.
+                    continue
 
     async def project_allowed(self, ctx):
         project = ctx.lifespan_context.project
@@ -963,6 +978,7 @@ class MCPHost:
         roots = state.roots_digest
         entry = self.scope_ticket(ctx, args, MODE_KEY)
         pending = state.pending
+        grant_state = None
         if reply is None:
             if pending and (ticket := self.issued.get(pending.request_state)):
                 if not ticket.expired():
@@ -971,8 +987,10 @@ class MCPHost:
                                        "Tell the designer to answer the approval form in the client, then retry.")
                     return pending
                 del self.issued[pending.request_state]
-            scope = (entry["generation"], project, roots)
-            previous = state.forms.get((MODE_KEY, None))
+            if project and ctx.protocol_version < "2026-07-28":
+                grant_state = await asyncio.to_thread(self.project_grants.state, project)
+            scope = (entry["generation"], project, roots, grant_state)
+            previous = state.live_form((MODE_KEY, None))
             if previous and previous.binding["scope"] == scope:
                 choices = previous.binding["choices"]
             else:
@@ -1002,11 +1020,13 @@ class MCPHost:
             # Writability may have changed. Use only the options actually offered on this ticket.
             schema = pending.input_requests[MODE_KEY].params.requested_schema
             choices = schema["properties"][MODE_KEY]["enum"]
+        late = self.asking.get().pop("late_answer", False)
+        if late and project:
+            if grant_state is None or grant_state != await asyncio.to_thread(self.project_grants.state, project):
+                raise GrantChanged
         if ctx.protocol_version < "2026-07-28" and (state.asked or state.generation != entry["generation"]
                                                     or state.project != project or state.roots_digest != roots):
             raise ApiError(409, "invalid_approval_reply", "Approval setup changed. Retry the original call.")
-        state.pending = None
-        state.asked = True
         answer = form_replies(reply, {MODE_KEY: choices})
         if answer == ["2"]:
             state.allow_all = True
@@ -1016,12 +1036,14 @@ class MCPHost:
             if not client.isprintable() or not client or "/" in client or "\\" in client:
                 client = "unknown"
             try:
-                await asyncio.to_thread(self.project_grants.allow, project, client)
+                await asyncio.to_thread(self.project_grants.allow, project, client, expected=grant_state if late else None)
             except (OSError, ValueError, RuntimeError):
                 self.output.diagnostic("Could not save the project grant. Asking for each change.")
+        state.pending = None
+        state.asked = True
         return None
 
-    async def dispatch(self, ctx, args, batch_kind):
+    async def dispatch(self, ctx, args, call_kind):
         if self.model_error and isinstance(args, (Request, Answer)):
             raise ApiError(503, "model_not_configured", "No model is configured for requests in words: "
                            f"{self.model_error} {MODEL_HELP}")
@@ -1054,33 +1076,44 @@ class MCPHost:
         sid = getattr(args, "session_id", None)
         before = self.service.turn_count(sid) if sid else 0
         try:
+            resume_card = self.asking.get().get("resume_card")
+            if resume_card:
+                prepared = (await self.service.thread_status(resume_card["sid"])).get("card")
+                if ctx.protocol_version < "2026-07-28" and (prepared or {}).get("card_id") != resume_card["card_id"]:
+                    ctx.lifespan_context.drop((APPROVAL_KEY, resume_card["sid"]))
+                    resume_card = None
+            question = self.asking.get().get("resume_question")
+            if question:
+                status = await self.service.thread_status(question["sid"])
+                if (status.get("form") or {}).get("ask_id") != question["ask_id"]:
+                    ctx.lifespan_context.drop((FORM_KEY, question["sid"]))
+                    question = None
             if isinstance(args, Status):
                 result = await self.service.thread_status(sid)
             elif isinstance(args, Decline):
                 result = await self.service.dismiss(sid)
-            elif binding := self.asking.get().get("resume_question"):
-                sid = binding["sid"]
-                result = await self.service.thread_status(sid)
-                if (result.get("form") or {}).get("ask_id") != binding["ask_id"]:
-                    ctx.lifespan_context.drop((FORM_KEY, sid))
-                result = await self.follow(ctx, result)
-            elif binding := self.asking.get().get("resume_card"):
+                ctx.lifespan_context.drop((APPROVAL_KEY, sid))
+                ctx.lifespan_context.drop((FORM_KEY, sid))
+            elif question:
+                sid = question["sid"]
+                result = await self.follow(ctx, status)
+            elif resume_card:
                 # The direct call already prepared this card. Resume its confirmation so even a
                 # decline on a watched project requires no further Revit reads.
-                sid = binding["sid"]
-                prepared = (await self.service.thread_status(sid)).get("card")
+                sid = resume_card["sid"]
                 with entry_timing(1):
-                    result = await self.approve(ctx, sid, binding["card_id"])
+                    result = await self.approve(ctx, sid, resume_card["card_id"])
                 if prepared:
                     result.setdefault("card", prepared)
                 if isinstance(args, Call) and result.get("code") == "execution_failed":
                     result["state"] = "error"
             elif isinstance(args, Call):
-                if batch_kind:
-                    stream = (self.service.read_batch(args.calls) if batch_kind == "read" else
+                if args.calls:
+                    stream = (self.service.read_batch(args.calls) if call_kind == "read" else
                               self.service.write_batch(args.calls, args.task, validate_prompt=self.batch_prompt))
                 else:
-                    stream = self.service.call(args.tool, args.params, args.task, derived=args.derived)
+                    stream = self.service.call(args.tool, args.params, args.task, derived=args.derived,
+                                               read_only=call_kind == "read")
                 result = await self.consume(ctx, stream)
                 card = result.get("card") or {}
                 if card.get("kind") == "batch":
@@ -1122,7 +1155,7 @@ class MCPHost:
                 try:
                     result["card"] = bound_card(self.redactor.clean(card))
                 except ApiError:
-                    if batch_kind == "write":
+                    if call_kind == "write":
                         await self.service.dismiss(sid)
                     raise
             if result.get("no_tool_fits"):
@@ -1357,7 +1390,7 @@ class MCPHost:
             sid = self.session_argument() or self.asking.get().get("card_session")
             slot = (APPROVAL_KEY, sid)
             binding = {"sid": sid, "card_id": card_id, "text": prompt_hash(prompt), "hash": prompt_hash(ticket_text)}
-            if earlier := ctx.lifespan_context.forms.get(slot):
+            if earlier := ctx.lifespan_context.live_form(slot):
                 stale = True  # A new grant must never bypass an outstanding designer decision.
                 if earlier.binding["card_id"] == card_id and earlier.binding["text"] == binding["text"]:
                     try:
@@ -1469,8 +1502,13 @@ class MCPHost:
         if not forms or not isinstance(args, (Call, Code, Request, Answer)):
             return
         invocation = invocation_key(args)
-        for (kind, _), form in forms.items():
+        for (kind, sid), form in forms.items():
             if form.invocation == invocation and kind in (APPROVAL_KEY, FORM_KEY):
+                if not self.service.awaiting_designer(sid):
+                    ctx.lifespan_context.drop((kind, sid))
+                    return
+                if not ctx.lifespan_context.live_form((kind, sid)):
+                    return
                 key = "resume_card" if kind == APPROVAL_KEY else "resume_question"
                 self.asking.get()[key] = form.binding
                 return
@@ -1481,7 +1519,7 @@ class MCPHost:
             async with asyncio.timeout(self.form_wait or None):
                 return await self.elicit(ctx, message, schema)
         state = ctx.lifespan_context
-        form = state.forms.get(slot)
+        form = state.live_form(slot)
         if form is None or form.binding != binding:
             state.drop(slot)
             if len(state.forms) >= MAX_OPEN_PROMPTS:
@@ -1499,9 +1537,6 @@ class MCPHost:
                     return
                 if not form.expiry:
                     return
-                # The deadline bounds listening. An answer already received remains available
-                # for its foreground consumer while this connection and its binding survive.
-                form.expiry.cancel()
                 if slot[0] == APPROVAL_KEY:
                     reply = task.result()
                     if reply.action != "accept" or (reply.content or {}).get("decision") in (None, "decline"):
@@ -1510,7 +1545,7 @@ class MCPHost:
             task.add_done_callback(received)
         try:
             done, _ = await asyncio.wait([form.task], timeout=self.form_wait or None)
-            if state.forms.get(slot) is not form:
+            if state.live_form(slot) is not form:
                 raise ApiError(409, "invalid_approval_reply", "The form changed or expired. Retry the original call.")
             if not done:
                 if not form.expiry:

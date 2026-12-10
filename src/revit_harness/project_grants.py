@@ -4,6 +4,7 @@ import json
 import ntpath
 import posixpath
 import re
+import secrets
 import socket
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -109,28 +110,33 @@ def expires_at(row):
     return datetime.fromisoformat(row["created"]) + timedelta(days=PROJECT_GRANT_DAYS)
 
 
+class GrantChanged(Exception):
+    """The owner changed the project grant while a mode form was open."""
+
+
 class ProjectGrants:
     def __init__(self):
         self.file = LockedJsonFile(data_root() / "harness" / "project_grants.json")
+        self.revisions = LockedJsonFile(self.file.path.with_name("project_grant_revisions.json"))
 
     def _user_file(self):
         # A replace writes in the parent directory, even when the old file is a symlink.
         file = self.file.path
         parent = file.parent.resolve()
-        directories = {parent, *parent.parents, *file.resolve().parents}
+        directories = {parent, *parent.parents, *file.resolve().parents, *self.revisions.path.resolve().parents}
         return not any((directory / ".git").exists() for directory in directories)
 
     def writable(self):
         try:
             self._check_location()
-            path = self.file.path
             # Taking the real writer lock probes creation and deletion in the store directory.
             with self.file.locked(required=True):
-                if path.exists():
-                    if not path.is_file():
-                        return False
-                    with path.open("r+b"):
-                        pass
+                for path in (self.file.path, self.revisions.path):
+                    if path.exists():
+                        if not path.is_file():
+                            return False
+                        with path.open("r+b"):
+                            pass
                 return True
         except (OSError, RuntimeError, ValueError):
             return False
@@ -164,26 +170,52 @@ class ProjectGrants:
         if not self._user_file():
             raise ValueError("Project grants need a user data directory outside a Git checkout.")
 
+    def state(self, project):
+        """Include revocations even when the project had no row at display or retry."""
+        try:
+            self._check_location()
+            try:
+                revisions = json.loads(self.revisions.path.read_text(encoding="utf-8-sig"))
+            except FileNotFoundError:
+                revisions = {}
+            if isinstance(revisions, dict):
+                return (revisions.get("all"), revisions.get(project.digest), self.entries().get(project.digest))
+        except (OSError, ValueError, RuntimeError):
+            pass
+        return None
+
+    def _write(self, rows, changed):
+        # Both files share the grant writer lock. Invalidate open choices first so
+        # even a failed grant write cannot make an earlier answer current again.
+        revision = secrets.token_hex(16)
+        revisions = {} if "all" in changed else self.revisions.read_for_update()
+        revisions.update(dict.fromkeys(changed, revision))
+        self.revisions.write(revisions)
+        self.file.write(rows)
+
     def _rows_for_update(self):
         rows = self.file.read_for_update()
         now = datetime.now(timezone.utc)
         valid = {key: row for key, row in rows.items() if self._valid(key, row, now)}
         if len(valid) != len(rows):
             self.file._keep_bad(self.file.path.read_bytes())
-        return {key: row for key, row in valid.items() if expires_at(row) > now}
+        active = {key: row for key, row in valid.items() if expires_at(row) > now}
+        return active, valid.keys() - active.keys()
 
-    def allow(self, project, client):
+    def allow(self, project, client, *, expected=None):
         self._check_location()
         row = {"created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                "client": client, "label": project.label}
         with self.file.locked(required=True):
-            rows = self._rows_for_update()
-            self.file.write({**rows, project.digest: row})
+            if expected is not None and self.state(project) != expected:
+                raise GrantChanged
+            rows, pruned = self._rows_for_update()
+            self._write({**rows, project.digest: row}, pruned | {project.digest})
 
     def revoke(self, prefix):
         self._check_location()
         with self.file.locked(required=True):
-            rows = self._rows_for_update()
+            rows, pruned = self._rows_for_update()
             if prefix == "all":
                 matches = list(rows)
             else:
@@ -192,5 +224,5 @@ class ProjectGrants:
                     raise ValueError("Supply a hash prefix matching exactly one stored project grant.")
             for key in matches:
                 del rows[key]
-            self.file.write(rows)
+            self._write(rows, {"all"} if prefix == "all" else pruned.union(matches))
         return len(matches)

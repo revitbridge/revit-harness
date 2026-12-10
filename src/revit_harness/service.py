@@ -23,7 +23,9 @@ from revit_harness.engine import Harness
 from revit_harness.entry import Entry
 from revit_harness.errors import ApiError, turn_in_progress
 from revit_harness.events import Event
-from revit_harness.lean_spec import check_batch_entry, load_pack, require_stated_write, stored_spec
+from revit_harness.lean_spec import (
+    check_batch_entry, load_pack, require_stated_write, stored_spec, targets_current_selection,
+)
 from revit_harness.profiles import HarnessProfile
 from revit_harness.trace import Redactor
 from revit_harness.snapshots import batch_snapshots
@@ -679,20 +681,21 @@ class Service:
             results.append(redactor.clean(batch_data({"tool": entry.tool, "params": entry.params, key: receipt})))
         return await asyncio.to_thread(batch_response, session.session_id, results, revit.ledger)
 
-    async def call(self, tool, params, task=None, dry_run=False, *, derived=()):
+    async def call(self, tool, params, task=None, dry_run=False, *, derived=(), read_only=False):
         sid = (await self.thread_start(profile="lean"))["thread_id"]
-        async with aclosing(self._stream(sid, self._call, tool, params, task, dry_run, derived)) as stream:
+        async with aclosing(self._stream(sid, self._call, tool, params, task, dry_run, derived, read_only)) as stream:
             async for frame in stream:
                 yield frame
 
-    async def _call(self, thread, session, emit, tool, params, task, dry_run, derived):
+    async def _call(self, thread, session, emit, tool, params, task, dry_run, derived, read_only):
         if self.approvals.mode == "unattended" and tool.casefold() in self.policy.excluded:
             if derived:
                 require_stated_write(derived, builtin_read=self.read_only_pack(tool))
             raise ApiError(403, "excluded_tool", f"{tool} is excluded from unattended execution.")
         # MCP client mode delegates its permission UI to the client. It supplies no card review.
         unattended = self.unattended or (self.approvals.mode == "person" and not self.approvals.person_present)
-        stream = thread.harness.prepare_call(session, tool, params, task, derived=derived, unattended=unattended)
+        stream = thread.harness.prepare_call(session, tool, params, task, derived=derived, unattended=unattended,
+                                             read_only=read_only)
         with entry_timing(1):
             result = await self._drive(thread, session, emit, stream, structured=True)
         if "card" in result and not dry_run:
@@ -723,14 +726,15 @@ class Service:
             result.setdefault("card", prepared)
         return result
 
-    def read_only_pack(self, tool):
+    def read_only_pack(self, tool, params=None):
         revit = self.harness.ports.revit
         try:
             revit.require_tool_name(tool)
         except ApiError:
             return False
         pack = revit.store.load(tool)
-        return bool(pack and pack.name == tool and revit.pack_origin(tool)[0] == "builtin" and pack.read_only)
+        return bool(pack and pack.name == tool and revit.pack_origin(tool)[0] == "builtin" and pack.read_only
+                    and (params is None or not targets_current_selection(tool, pack.parameters, params)))
 
     async def parameter_types(self, tool):
         async with self.harness.bound():
