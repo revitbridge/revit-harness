@@ -3,7 +3,7 @@ from collections import deque
 
 from revit_bridge.execution import document_info, preconditions
 
-from revit_harness.errors import ApiError
+from revit_harness.errors import ApiError, ProjectCheckFailure
 from revit_harness.ports import current
 from revit_harness.read_client import StampedClient
 
@@ -82,8 +82,8 @@ class ConfirmReads(StampedClient):
             _, document = await preconditions(self, self.pack, warnings)
         if (not document.get("fingerprint") or None in self.documents or not self.documents
                 or any(w.startswith("preconditions skipped:") for w in warnings)):
-            raise ApiError(503, "revit_unreachable", "Could not verify the project's fingerprint.")
+            raise ApiError(503, "revit_unreachable", ProjectCheckFailure.FINGERPRINT)
         if (document["fingerprint"] != self.spec.snapshot_fingerprint or len(self.documents) != 1
                 or self.spec.snapshot_document_id and self.spec.snapshot_document_id not in self.documents):
-            raise ApiError(409, "card_changed", "The active project changed. Request a new card.")
+            raise ApiError(409, "card_changed", ProjectCheckFailure.PROJECT_CHANGED)
         self.expected, = self.documents

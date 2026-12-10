@@ -329,7 +329,7 @@ async def test_batch_checks_document_on_each_addin_and_revision_when_watched(ser
 
 @pytest.mark.parametrize("edit,poll", [(True, False), (True, True), (False, True)])
 async def test_batch_compares_its_own_post_write_observation(server, revit, monkeypatch, edit, poll):
-    """H3: ignore an edit, let another session's poll bless it, or reject a UI-only change."""
+    """H3: ignore an edit, accept another session's poll, reject a UI-only change, or lose the stop reason."""
     floors(revit)
     revit.document_changes = True
     host = server("client")
@@ -355,7 +355,7 @@ async def test_batch_compares_its_own_post_write_observation(server, revit, monk
     assert [r["status"] for r in rows] == (["done", "failed", "not_run"] if edit else ["done"] * 3)
     if edit:
         assert rows[1]["error"]["error"] == "card_changed"
-        assert done["next"] == ("Entry 2 did not run: the project changed or could not be checked after entry 1. "
+        assert done["next"] == ("Entry 2 did not run. The project changed or could not be verified between writes. "
                                 "Entry 1 was kept. Entries 2-3 were not run. "
                                 "Check the model, then send only the unrun entries as a new call.")
     assert sum("Floor.Create(" in r["params"].get("code", "") for r in revit.requests) == (1 if edit else 3)
@@ -364,7 +364,7 @@ async def test_batch_compares_its_own_post_write_observation(server, revit, monk
 @pytest.mark.parametrize("failures", [1, 2])
 @pytest.mark.parametrize("bad_reply", ["error", "malformed"])
 async def test_post_write_state_poll_retries_once_before_stopping(server, revit, failures, bad_reply):
-    """H3-b: skip the post-write retry, retry twice, or let the next pre-write poll supply the missing baseline."""
+    """H3-b: skip or repeat the retry, accept a missing baseline, or list the refused last entry twice."""
     floors(revit)
     revit.document_changes = True
     host = server("auto", auto_budget=3)
@@ -393,8 +393,8 @@ async def test_post_write_state_poll_retries_once_before_stopping(server, revit,
         assert done["state"] == "answered" and host.budget.used == 3
     else:
         assert host.budget.used == 2 and done["results"][-1]["error"]["error"] == "card_changed"
-        assert done["next"] == ("Entry 3 did not run: the project changed or could not be checked after entry 2. "
-                                "Entries 1-2 were kept. Entry 3 was not run. "
+        assert done["next"] == ("Entry 3 did not run. The project changed or could not be verified between writes. "
+                                "Entries 1-2 were kept. "
                                 "Check the model, then send only the unrun entries as a new call.")
 
 
@@ -461,7 +461,7 @@ async def test_outside_edit_before_confirmation_compares_fresh_project(server, r
 @pytest.mark.parametrize("field", ["title", "elevation"])
 @pytest.mark.parametrize("checked_client", [True, False])
 async def test_matching_clock_checks_batch_starting_fingerprint(server, revit, monkeypatch, field, checked_client):
-    """H1: trust the clock before entry one, including on a port without a checked client."""
+    """H1: trust the clock before entry one or misclassify a failed starting fingerprint check."""
     floors(revit)
     revit.document_changes = True
     host = server("client")
@@ -473,6 +473,8 @@ async def test_matching_clock_checks_batch_starting_fingerprint(server, revit, m
         done = await call(client, "confirm", **ids)
     first, second = done["results"]
     assert (first["status"], first["error"]["error"], second["status"]) == ("failed", "card_changed", "not_run")
+    assert first["error"]["message"] in done["next"]
+    assert done["next"].endswith("Check the model, then send only the unrun entries as a new call.")
     assert not any("Floor.Create(" in r["params"].get("code", "") for r in revit.requests)
     row, = Ledger().recent()
     assert row["batch"]["index"] == 1 and row["success"] is False
@@ -590,10 +592,12 @@ async def test_decline_expired_form_and_once_leave_future_batches_unapproved(ser
 
 
 @pytest.mark.parametrize("batch", [False, True], ids=["single", "batch"])
-@pytest.mark.parametrize("derived", [False, True], ids=["stated", "derived"])
-@pytest.mark.parametrize("decision", ["decline", "once", "expired"])
-async def test_card_ticket_decides_before_a_new_or_renewed_grant(server, revit, batch, derived, decision):
-    """P13: skip a ticket's answer or expiry under a later grant, charge once, or reprepare a declined call."""
+@pytest.mark.parametrize("derived,changed_options", [(False, False), (True, False), (False, True)],
+                         ids=["stated", "derived", "changed-options"])
+@pytest.mark.parametrize("decision", ["decline", "once", "expired", "missing"])
+async def test_card_ticket_decides_before_a_new_or_renewed_grant(server, revit, monkeypatch, batch, derived,
+                                                                 changed_options, decision):
+    """P13/P23: let a renewed grant override a refusal, expiry or stale once, or drop the resumed call's card."""
     host = server()
     revit.document_changes = True
     floors(revit)
@@ -602,8 +606,9 @@ async def test_card_ticket_decides_before_a_new_or_renewed_grant(server, revit, 
         calls[-1]["derived"] = ["x"]
     async with designer(host, accepting([]), protocol="2026-07-28") as client:
         if batch:
-            host.grants.add("*")
-            host.granted_runs = 18
+            if not changed_options:
+                host.grants.add("*")
+                host.granted_runs = 18
             args = card_ids(await call(client, "call", calls=calls))
             tool = "harness_confirm"
         else:
@@ -615,26 +620,45 @@ async def test_card_ticket_decides_before_a_new_or_renewed_grant(server, revit, 
                                                   request_state=ticket.request_state if ticket else None,
                                                   input_responses=answer or None)
 
-        ticket = await invoke()
-        if not batch:
-            assert mcp_server.MODE_KEY in ticket.input_requests
-            ticket = await invoke(ticket, approval_mode=types.ElicitResult(
-                action="accept", content={mcp_server.MODE_KEY: mcp_server.ASK_EACH}))
-        assert "approve" in ticket.input_requests
+        with monkeypatch.context() as restricted:
+            if changed_options:
+                restricted.setattr(host, "grantable", lambda *args: False)
+            ticket = await invoke()
+            if not batch:
+                assert mcp_server.MODE_KEY in ticket.input_requests
+                ticket = await invoke(ticket, approval_mode=types.ElicitResult(
+                    action="accept", content={mcp_server.MODE_KEY: mcp_server.ASK_EACH}))
+        prompt = ticket.input_requests["approve"].params
+        if changed_options:
+            assert not host.grants and approval_options(prompt) == {"decline", "once"}
+        card_id = args["card_id"] if batch else host.issued[ticket.request_state].binding["card_id"]
         host.grants.add("*")
         host.service.grant_budget.renew()
         if decision == "expired":
             host.issued[ticket.request_state].expires = asyncio.get_running_loop().time() - 1
         revit.requests.clear()
-        reply = types.ElicitResult(action="accept", content={"decision": "once" if decision == "expired" else decision})
-        done = (await invoke(ticket, approve=reply)).structured_content
-        assert ticket.request_state not in host.issued and host.granted_runs == 0
+        content = {} if decision == "missing" else {"decision": "once" if decision == "expired" else decision}
+        reply = types.ElicitResult(action="accept", content=content)
+        response = await invoke(ticket, approve=reply)
+        assert ticket.request_state not in host.issued
+        if changed_options and decision == "once":
+            fresh = response
+            assert isinstance(fresh, types.InputRequiredResult) and fresh.request_state != ticket.request_state
+            current = fresh.input_requests["approve"].params
+            assert current.message == prompt.message and approval_options(current) == {"decline", "once", "all"}
+            assert not revit.requests and not Ledger().recent() and host.granted_runs == 0
+            response = await invoke(fresh, approve=reply)
+        done = response.structured_content
+        assert host.grants == {"*"} and host.granted_runs == 0
         assert not done.get("granted") and not done.get("agent_reviewed")
         if decision == "once":
             assert done["state"] == "answered"
+            if not batch:
+                assert done["card"]["card_id"] == card_id
+            assert sum("Floor.Create(" in r["params"].get("code", "") for r in revit.requests) == len(calls)
             assert [row["confirmed_by"] for row in Ledger().recent()] == ["designer:mcp-call"] * len(calls)
         else:
-            assert done["confirm"]["reason"] == ("declined" if decision == "decline" else "approval_unanswered")
+            assert done["confirm"]["reason"] == ("approval_unanswered" if decision == "expired" else "declined")
             assert not revit.requests and not Ledger().recent()
 
 
@@ -740,13 +764,14 @@ async def test_failed_write_preserves_large_unsent_entry_without_a_ledger_run(se
 
 
 async def test_newer_confirm_spending_budget_cannot_leave_a_half_funded_batch(server, revit):
-    """Mutation: check capacity only at proposal or reserve each write after its predecessor ran."""
+    """Mutations: reserve each entry late or mark a spent auto budget as a designer grant."""
     floors(revit)
     host = server("auto", auto_budget=3)
     async with connect(host) as client:
         first = card_ids(await call(client, "call", calls=entries()))
         second = card_ids(await call(client, "call", calls=entries()))
-        assert (await call(client, "confirm", **second))["state"] == "answered"
+        done = await call(client, "confirm", **second)
+        assert done["state"] == "answered" and "granted" not in done
         refused = await call(client, "confirm", **first)
         assert refused["confirm"]["reason"] == "auto_budget" and host.budget.used == len(Ledger().recent()) == 2
 
@@ -792,7 +817,7 @@ async def test_kept_tools_can_share_a_card_and_cannot_change_before_dispatch(ser
 
 @pytest.mark.parametrize("mode", ["client", "ask"])
 async def test_keep_revoked_after_card_blocks_execution_and_prompt(server, revit, mode):
-    """W21/W15: skip execution-time check_writer or show an ask-mode form after a keep is revoked."""
+    """W21/W15: skip the keep check, show an ask-mode form, or report a revoked keep as a project change."""
     host, prompts = server(mode), []
     port = host.h.ports.revit
     name = "revoked_mark"
@@ -806,13 +831,16 @@ async def test_keep_revoked_after_card_blocks_execution_and_prompt(server, revit
         refused = await call(client, "confirm", **ids)
     if mode == "client":
         assert [r["status"] for r in refused["results"]] == ["failed", "not_run"]
+        reason = refused["results"][0]["error"]["message"]
+        assert refused["next"] == (f"Entry 1 did not run. {reason}. Entries 1-2 were not run. "
+                                   "Re-sending the same entry will be refused until the cause is resolved.")
     else:
         assert refused["confirm"]["reason"] == "card_changed" and not Ledger().recent()
     assert not prompts and not revit.requests
 
 
 async def test_kept_code_with_replaced_preconditions_fails_approved_pack_hash(server, revit):
-    """W4: rely on the kept code digest and execute a pack with different preconditions."""
+    """W4: execute a changed pack or recommend re-sending it as though the project check failed."""
     host = server("client")
     port = host.h.ports.revit
     pack = {"name": "kept_conditions", "code": "return 42;", "description": "Kept test pack"}
@@ -826,6 +854,8 @@ async def test_kept_code_with_replaced_preconditions_fails_approved_pack_hash(se
     row, = refused["results"]
     assert row["status"] == "failed" and row["error"]["error"] == "card_changed"
     assert row["error"]["message"] == "The approved pack kept_conditions changed." and not revit.requests
+    assert refused["next"] == ("Entry 1 did not run. The approved pack kept_conditions changed. "
+                               "Re-sending the same entry will be refused until the cause is resolved.")
 
 
 async def test_batch_all_choice_charges_only_later_granted_entries(server, revit):

@@ -675,6 +675,81 @@ async def test_changed_approval_options_require_a_fresh_ticket(batch, server, mo
         assert done["state"] == "answered" and len(writes(revit)) == 1
 
 
+async def test_stale_once_on_a_newly_careful_card_prompts_before_agent_review(server):
+    """P23: route a stale once to agent review under a grant acquired while the form was open."""
+    from mcp.client import Client
+
+    host = server("ask")
+    port = host.h.ports.revit
+    name = "kept_mark"
+    port.store.solidify(name=name, code="return 42;", description="Kept test pack")
+    port.new_tools.trust(port.store, name)
+    options = []
+
+    async def answer(ctx, params):
+        options.append(approval_options(params))
+        if len(options) == 1:
+            port.new_tools.untrust(name)
+            host.grants.add("*")
+            host.service.grant_budget.renew()
+        return types.ElicitResult(action="accept", content={"decision": "once"})
+
+    async with Client(host.server, mode="2026-07-28", elicitation_callback=ask_each_then(answer)) as client:
+        done = await call(client, "call", tool=name, params={})
+    assert options == [{"decline", "once", "all"}, {"decline", "once"}]
+    assert done["execution"]["success"] and host.granted_runs == 0
+    row, = Ledger().recent()
+    assert row["confirmed_by"] == "designer:mcp-call"
+
+
+async def test_resumed_failed_call_returns_its_card_and_error_state(server, revit):
+    """Mutations: omit the prepared card on resume or report a failed execution as answered."""
+    from mcp.client import Client
+
+    original = revit.handler
+
+    def fail_wall(request):
+        if "Wall.Create(document" in request["params"].get("code", ""):
+            return revit.code_result(request["id"], "Wall failed", success=False)
+        return original(request)
+
+    async def once(ctx, params):
+        return types.ElicitResult(action="accept", content={"decision": "once"})
+
+    revit.handler = fail_wall
+    host = server("ask")
+    async with Client(host.server, mode="2026-07-28", elicitation_callback=ask_each_then(once)) as client:
+        result = await call(client, "call", tool="create_wall", params=WALL)
+    assert result["state"] == "error" and result["code"] == "execution_failed"
+    assert result["execution"]["success"] is False and len(writes(revit)) == 1
+    assert result["card"]["spec"]["action"]["tool"] == "create_wall"
+
+
+async def test_resumed_refusal_preserves_the_replacement_card(server, model, revit, monkeypatch):
+    """Mutation: overwrite the service's newer card with the snapshot taken before confirmation."""
+    from mcp.client import Client
+
+    host = server("ask")
+    status = host.service.thread_status
+    model.script("planner", tool_turn(("run", {"tool": "create_wall", "params": WALL, "task": "Replacement wall"})))
+
+    async def replace_after_snapshot(sid):
+        snapshot = await status(sid)
+        async for frame in host.service.turn_start(sid, "Build the replacement wall."):
+            if frame["event"] == "turn_completed":
+                assert frame["data"]["card"]["card_id"] != snapshot["card"]["card_id"]
+        return snapshot
+
+    async def once(ctx, params):
+        return types.ElicitResult(action="accept", content={"decision": "once"})
+
+    monkeypatch.setattr(host.service, "thread_status", replace_after_snapshot)
+    async with Client(host.server, mode="2026-07-28", elicitation_callback=ask_each_then(once)) as client:
+        result = await call(client, "call", tool="create_wall", params=WALL)
+    assert result["confirm"]["reason"] == "card_changed" and not writes(revit) and not Ledger().recent()
+    assert result["card"]["spec"]["task"] == "Replacement wall"
+
+
 async def test_only_an_issued_ticket_approves_and_only_once(server, model, revit):
     """Mutations: accept an answer the server never asked for (a state the client computed from the
     card text, or any state on a first call), accept a ticket twice, or accept one session's ticket

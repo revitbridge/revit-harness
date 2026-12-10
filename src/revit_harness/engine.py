@@ -20,7 +20,7 @@ from revit_harness.cards import CodeSpec, OpenViewSpec, validate_pack_spec
 from revit_harness.context import parse_context
 from revit_harness.direct_reads import BuiltinStore, retire_token
 from revit_harness.document_changes import UNSUPPORTED, append_batch_record, document_state, state_evidence
-from revit_harness.errors import ApiError, revit_unreachable, turn_in_progress
+from revit_harness.errors import ApiError, ProjectCheckFailure, revit_unreachable, turn_in_progress
 from revit_harness.events import Event
 from revit_harness.lean_context import current_selection, remember_execution, remember_selection
 from revit_harness.llm import LLMError
@@ -187,7 +187,7 @@ async def _run_verified(revit, client, session, spec, pack, on_write_start, exec
                 snapshot = await revit.snapshot_now(client, [])
                 if batch_continuation:
                     if spec.snapshot_document_id != snapshot.document.get("document_id"):
-                        raise ApiError(409, "card_changed", "The active document changed during the batch.")
+                        raise ApiError(409, "card_changed", ProjectCheckFailure.DOCUMENT_CHANGED)
                 else:
                     _compare_project(spec, snapshot)
         if on_write_start is not None:
@@ -198,7 +198,7 @@ async def _run_verified(revit, client, session, spec, pack, on_write_start, exec
         # A post-write validator can also see a switch. Preserve its failed
         # validation and receipt: the approved write already ran in that case.
         if getattr(checked, "changed", False) and result.validation is None:
-            raise ApiError(409, "card_changed", "The active project changed. Request a new card.",
+            raise ApiError(409, "card_changed", ProjectCheckFailure.PROJECT_CHANGED,
                            evidence_id=result.evidence_id)
         return result
     except ApiError as exc:
@@ -211,10 +211,10 @@ async def _run_verified(revit, client, session, spec, pack, on_write_start, exec
 def _compare_project(spec, snapshot):
     fingerprint = snapshot_document(snapshot)["fingerprint"]
     if not fingerprint:
-        raise ApiError(503, "revit_unreachable", "Could not verify the project's fingerprint.")
+        raise ApiError(503, "revit_unreachable", ProjectCheckFailure.FINGERPRINT)
     if (fingerprint != spec.snapshot_fingerprint or spec.snapshot_document_id
             and spec.snapshot_document_id != snapshot.document.get("document_id")):
-        raise ApiError(409, "card_changed", "The active project changed. Request a new card.")
+        raise ApiError(409, "card_changed", ProjectCheckFailure.PROJECT_CHANGED)
 
 
 async def _run_confirmed_pack(revit, client, session, spec, pack, token, projection, on_write_start, batch):
@@ -564,7 +564,7 @@ class Harness:
                 if stamp and (state is UNSUPPORTED or state is None or not stamp.same_document(state)
                               or previous and not stamp.same_document(previous)
                               or not state.same_project(previous_after)):
-                    raise ApiError(409, "card_changed", "The project changed or could not be verified between writes.")
+                    raise ApiError(409, "card_changed", ProjectCheckFailure.BETWEEN_WRITES)
                 # Earlier writes may have changed the fingerprint. The executor still checks
                 # the approved document inside each request and runs its own preconditions.
                 basis = "batch"

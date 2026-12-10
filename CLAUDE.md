@@ -55,9 +55,10 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   origin, review files or code cannot be read, and code - written now or stored in a user tool -
   that may delete, that calls by name, id or parsed text at run time, or
   that keeps running after the run through an event subscription of any name, a registration,
-  an updater, a timer, a thread, asynchronous dispatch or a continuation) never runs unseen:
-  it returns `agent_review_required` and runs only through `harness_confirm` with the session
-  id, the card id, `review` and a reason. `harness_call` and `harness_code` take no review.
+  an updater, a timer, a thread, asynchronous dispatch or a continuation) never runs unseen.
+  To execute it under that grant, first return `agent_review_required`, then require
+  `harness_confirm` with the session id, the card id, `review` and a reason.
+  `harness_call` and `harness_code` take no review.
   A structured write with a derived value shows `source: agent` and `agent:derived`
   on the card and in the approval prompt. With a per-tool grant or no grant, the
   designer approves each structured write in ask mode. Conversation and project
@@ -214,9 +215,11 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   behavior. Bound client form waits and open form tickets to `FORM_WAIT_SECONDS` (120 by default,
   owner flag `mcp --form-wait`, 0 disables). A timeout leaves the decision pending and
   tells the caller to inform the designer and send the same call again to show the form. Before
-  the mode choice it releases the conversation lock without planning. Accept an answer only
-  for a one-time ticket this server issued for that session and that exact text.
-  Card approval tickets also bind the offered decision schema. The harness window
+  the mode choice it releases the conversation lock without planning. A ticket-based reply
+  requires a one-time ticket this server issued for that session. Approval requires the
+  exact prompt text and offered decision schema. If either changes, honor a decline or missing
+  decision on the unexpired card ticket. For any other decision, show the current prompt
+  again before applying a grant or routing to agent review. The harness window
   (`window.py`) is an owner opt-in (`REVIT_HARNESS_WINDOW=1`), ask mode only, used only
   when the client cannot ask, with Cancel as the default and no keyboard shortcut that
   approves. A card too long for the window is refused as `prompt_too_long`, never as declined. Tests never open a real window.

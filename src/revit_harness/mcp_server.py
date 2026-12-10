@@ -73,6 +73,7 @@ MODEL_HELP = ("Set LLM_BASE_URL, LLM_MODEL and LLM_API_KEY in the environment of
               "server, or add --models with the absolute path of a models file, then restart the server. List "
               "variable names in the client's configuration, never a key value. harness_call works without a model.")
 APPROVAL_KEY = "approve"
+STALE_ANSWER = object()
 PENDING_WHY = "pending review"
 NEXT_CONFIRM = "Call harness_confirm now with this session_id; the designer approves in the client's prompt."
 NEXT_REVIEW = ("Check this card against the designer's request, then call harness_confirm with this session_id, "
@@ -1255,20 +1256,22 @@ class MCPHost:
             return None
 
         asks = can_ask(ctx)
+        stale = False
         if asks:
             ticket_text = prompt + line_json(schema)
             try:
                 answer = self.answered(ticket_text)
             except TimeoutError:
                 return "approval_unanswered"
-            if answer is not None:
+            stale = answer is STALE_ANSWER
+            if answer is not None and not stale:
                 return decided(answer)
 
         wide = await self.wide_scope(ctx, count)
         project_grant = wide == "project"
         in_force = self.service.grant_budget.covers(count)
         box = self.asking.get()
-        if careful and in_force and wide and self.grantable(None, None):
+        if not stale and careful and in_force and wide and self.grantable(None, None):
             # Under the grant for every change a careful card is not shown to the designer: the
             # calling agent reviews it, and the run is recorded under the agent's own identity.
             reason = self.agent_review()
@@ -1284,7 +1287,7 @@ class MCPHost:
             self.output.diagnostic(f"Executed on the calling agent's review: {escape_controls(tool)}.")
             return Approved(AGENT_REVIEW_IDENTITY)
         granted = (grantable and tool.casefold() in self.grants) or (grantable_all and wide)
-        if granted and in_force:
+        if not stale and granted and in_force:
             if not batch:  # A batch reserves its whole budget atomically in the service.
                 self.granted_runs += 1
                 box["spent"] = True
@@ -1418,20 +1421,23 @@ class MCPHost:
         return self.confirming.get()
 
     def answered(self, prompt):
-        """The content of the designer's answer to exactly this prompt ({} for a refusal), else None."""
+        """Return the decision, {} for refusal, STALE_ANSWER to re-prompt, or None without a matching ticket."""
         params = self.retry.get()
         state = getattr(params, "request_state", None)
         # A ticket is spent by any use: right answer, wrong answer, other card, other session.
         issued = self.issued.pop(state, None) if isinstance(state, str) else None
         responses = getattr(params, "input_responses", None) or {}
         if (not issued or issued.binding["kind"] != "approve" or APPROVAL_KEY not in responses
-                or (issued.binding["hash"], issued.binding["sid"]) != (prompt_hash(prompt), self.session_argument())):
-            return None  # never asked by this server, already used, or the card changed: ask again
+                or issued.binding["sid"] != self.session_argument()):
+            return None
         if issued.expired():
             raise TimeoutError
         reply = responses[APPROVAL_KEY]
         content = getattr(reply, "content", None)
-        return content if getattr(reply, "action", None) == "accept" and isinstance(content, dict) else {}
+        answer = content if getattr(reply, "action", None) == "accept" and isinstance(content, dict) else {}
+        if issued.binding["hash"] != prompt_hash(prompt):
+            return {} if answer.get("decision") in (None, "decline") else STALE_ANSWER
+        return answer
 
     def exclusions(self):
         """The owner's exclusion list, the same one unattended calls honour; None when unreadable."""

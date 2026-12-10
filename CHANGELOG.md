@@ -17,10 +17,12 @@
   A grant with too few runs left sends the whole batch to the designer.
   Designer-approved batches use no grant capacity, including the batch that
   grants future runs.
-- A designer's answer to a single-write or batch approval ticket decides that
-  card even if a grant becomes available before the reply. A watched batch
-  retries a missing post-write state once. If the next entry cannot run, the
-  partial receipt identifies which entries to send in a new call.
+- A designer's decline on a single-write or batch approval ticket stands
+  even if the choices change and a grant becomes available before the reply.
+  Any other decision on a changed prompt requires a fresh ticket. A watched
+  batch retries a missing post-write state once. A pre-execution refusal
+  reports the entry's own reason. Only a project-check stop advises checking
+  the model and sending the unrun entries as a new call.
 
 - Local pack and code writes verify the approved document in the write
   callback. Client-written code cards carry project identity on legacy add-ins.
@@ -218,9 +220,8 @@
 - Approval works with MCP clients on protocol 2026-07-28. That version has no
   server request in the middle of a call, so `harness_confirm` returns
   `input_required` with the approval prompt and the client calls again with
-  the designer's answer. Each prompt carries a one-time ticket: an answer
-  counts only for a prompt this server issued, for the same session and the
-  exact text shown, and only once. Anything else is asked again. Before, the prompt
+  the designer's answer. Each prompt carries a one-time ticket. Approval
+  requires the same session, prompt text and decision schema. Before, the prompt
   could not be sent and every confirmation ended in `client_cannot_ask`.
   Clients on earlier versions are asked with a request during the call, as
   before.

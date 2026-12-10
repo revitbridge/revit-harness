@@ -1,4 +1,14 @@
 """Structured harness errors."""
+from enum import StrEnum
+
+
+class ProjectCheckFailure(StrEnum):
+    """Project verification failures on a card. Other refusals can share the same error codes."""
+    FINGERPRINT = "Could not verify the project's fingerprint."
+    PROJECT_CHANGED = "The active project changed. Request a new card."
+    DOCUMENT_CHANGED = "The active document changed during the batch."
+    BETWEEN_WRITES = "The project changed or could not be verified between writes."
+
 
 # Built-in service refusal and failure codes. An embedding port's ApiError or
 # an owner's approval prompt can supply an additional domain-specific code.

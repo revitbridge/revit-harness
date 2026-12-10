@@ -577,7 +577,10 @@ Each dispatched write uses its own gate token and validators. The harness
 records `batch: {card_id, index, of}` on each attempted entry's ledger
 row. On success the state is `answered`. On the first
 failure the state is `partial`. Inspect the error and reported element IDs
-before retrying. Ordered results have `status` of `done`, `failed` or
+before retrying. If a project check stopped an entry before execution,
+check the model and send only the unrun entries in a new call. For other
+refusals, resolve the reported cause before resending the entry.
+Ordered results have `status` of `done`, `failed` or
 `not_run`. Completed changes remain in Revit. The same receipt and evidence
 limits apply as for reads.
 An oversized `not_run` entry has its own `evidence_id` for the full copy.
@@ -1120,7 +1123,9 @@ unexpired rows.
 With **Ask each time**, the ordinary card prompt still offers two kinds of
 grant until the server restarts. One required `decision` offers `decline`
 (default), `once`, and eligible `tool` or `all` choices. The designer makes
-one selection to execute and grant.
+one selection to execute and grant. If the choices change while a card
+approval ticket is open, a decline still stands. Any other decision
+requires a fresh prompt with the current choices, even if a grant is now available.
 
 - **One tool.** This grant automatically executes only cards the harness can
   vouch for: switching the view, or a tool card whose every value is the tool's
@@ -1134,8 +1139,8 @@ one selection to execute and grant.
   review and the compile check. The harness checks types, units and Revit
   choices. Ordinary cards run immediately under the grant.
 
-Under the grant for every change nothing stops for the designer. Careful
-cards go to the calling agent instead: tools on the exclusion list,
+When the grant for every change applies, the calling agent reviews careful
+cards. These include tools on the exclusion list,
 `set_parameter`, `change_type`, `change_type_by_name`, `load_family`,
 `link_cad`, `link_revit_model`, a newly written tool the designer has not yet
 reviewed (`pending review`), and code that may delete, that the harness cannot
