@@ -521,7 +521,7 @@ The batch can include a top-level `task` description. Only the entries in
 `calls` determine what runs. Each entry takes `tool`, `params` and an optional `derived` list. Geometry
 accepts one explicit integer ID. The pack can also read a current selection
 of 1 to 50 elements through a selection-target card. `get_element_parameters`
-takes one explicit integer ID. Batches require explicit targets. A writer,
+takes one explicit integer ID. Read batches require explicit targets. A writer,
 user pack, selection target or invalid parameter list rejects the whole batch
 with `invalid_args` before the first read. Ordered `results` contain the original
 `tool` and `params` and either an `execution` receipt or an `error`. Each read
@@ -541,6 +541,37 @@ summary. The original cut response keeps its preview. Only the companion
 file expires. An `evidence_warning` reports a failure to save the full copy.
 If pruning fails, the read still returns and the next batch that saves a
 companion tries again.
+
+For several writes of the same kind, send any reads first, then put 1 to 20
+writes in one `calls` array. For example:
+
+```json
+{"task":"Create two levels","calls":[{"tool":"create_level","params":{"name":"L3","elevation":6000}},{"tool":"create_level","params":{"name":"L4","elevation":9000},"derived":["elevation"]}]}
+```
+
+The harness validates the entries before releasing one `state: "card"`.
+Its `card.kind` is `batch`. The ordered `entries` have a one-based `index`,
+`tool`, supplied `params`, `derived` names and display `lines`. The card
+includes the project identity and the document stamp when available. Its
+`card_id` binds every entry in order. Display lines share a 60,000-character
+card limit. If the complete parameters and marks cannot fit, send fewer writes.
+Careful tools, tools targeting the current selection, written code, unkept
+user tools, and dry runs require separate calls.
+
+Call `harness_confirm` once. In ask mode the designer sees the entire set in
+one prompt, including under a per-tool grant. A conversation or project grant
+covers stated values. Any derived value under that grant requires one agent
+review of the whole card. Auto and client modes refuse derived writes before
+contacting Revit. The remaining run budget must cover the complete batch.
+
+Each entry gets its own gate token, validators and ledger row with
+`batch: {card_id, index, of}`. On success the state is `answered`. On the first
+failure the state is `partial`. Inspect the error and reported element IDs
+before retrying. Ordered results have `status` of `done`, `failed` or
+`not_run`. Completed changes remain in Revit. The same receipt and evidence
+limits apply as for reads.
+An oversized `not_run` entry has its own `evidence_id` for the full copy.
+Only attempted writes have ledger rows.
 
 The local harness shares one project snapshot across sessions. With the
 0.7.0 add-in's `document_changes` feature, each independent structured read checks
@@ -574,8 +605,10 @@ the write returns `card_changed`. The harness still checks pack defaults from di
 runs its own preconditions and live validators. A successful write samples
 the new state and keeps the applied cursor for the next increment. Ledger
 rows with a known stamp record `document.document_state.basis` as
-`unchanged`, `reread` or `batch`. The last means that the entry reused a
-state poll from the batch. A direct read that supplies the title, Revit
+`unchanged`, `reread` or `batch`. On a read, `batch` records a reused
+state poll. On a subsequent write in an approved batch, it records a fresh
+watcher and document identity check. The change number may have advanced
+during earlier writes. A direct read that supplies the title, Revit
 version and fingerprint from a snapshot also records
 `document.document_basis` with `source: "snapshot"` and `age_seconds`,
 the elapsed time since collection at dispatch. An outside edit between batch

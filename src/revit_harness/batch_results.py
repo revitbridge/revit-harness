@@ -3,6 +3,7 @@ import re
 import stat
 
 from revit_bridge.jsonfile import LockedJsonFile
+from revit_bridge.evidence.ledger import new_id
 
 from revit_harness.cards import line_json
 from revit_harness.context import image_metadata
@@ -88,8 +89,8 @@ def _batch_preview(text, room):
 
 
 def _cut_batch_entry(row, limit):
-    key = "execution" if "execution" in row else "error"
-    receipt = row[key]
+    key = next((k for k in ("execution", "error") if k in row), None)
+    receipt = row[key] if key else {}
     if "result" in receipt:
         text = line_json(receipt["result"])
         cut = {**row, key: {**receipt, "result": ""}, "cut": True}
@@ -100,7 +101,9 @@ def _cut_batch_entry(row, limit):
     # Params, diagnostics or other receipt fields can themselves exceed the budget.
     text = line_json(row)
     summary = {k: receipt[k] for k in ("evidence_id", "success") if k in receipt}
-    cut = {**row, key: summary, "cut": True, "preview": ""}
+    cut = {**row, "cut": True, "preview": ""}
+    if key:
+        cut[key] = summary
     room = limit - len(line_json(cut))
     if room < len(bounded_result(text, 0)):
         del cut["params"]
@@ -109,8 +112,10 @@ def _cut_batch_entry(row, limit):
     return cut
 
 
-def batch_response(session_id, rows, ledger):
+def batch_response(session_id, rows, ledger, *, summary=None):
     response = {"session_id": session_id, "state": "answered", "text": f"Processed {len(rows)} reads.", "results": []}
+    if summary:
+        response.update(summary)
     # MCP adds an empty usage array to a structured batch. Count its envelope and the list separators.
     remaining = BATCH_RESULT_CHARS - len(line_json({**response, "usage": []})) - 2 * (len(rows) - 1)
     sizes = sorted((len(line_json(row)), i) for i, row in enumerate(rows))
@@ -120,8 +125,13 @@ def batch_response(session_id, rows, ledger):
         limit = min(BATCH_ENTRY_CHARS, remaining // (len(rows) - n))
         if size > limit:
             row = rows[i]
-            receipt = row["execution"] if "execution" in row else row["error"]
-            evidence_id = receipt.get("evidence_id")
+            if row.get("status") == "not_run":
+                # Large unsent parameters still get a full copy, without inventing a ledger run.
+                evidence_id = new_id()
+                row = {**row, "evidence_id": evidence_id}
+            else:
+                receipt = row["execution"] if "execution" in row else row["error"]
+                evidence_id = receipt.get("evidence_id")
             try:
                 if not isinstance(evidence_id, str) or not EVIDENCE_ID.fullmatch(evidence_id):
                     raise ValueError("No usable evidence ID")

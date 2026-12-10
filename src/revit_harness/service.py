@@ -11,8 +11,10 @@ from typing import Literal
 from weakref import WeakValueDictionary
 
 from anyio import CancelScope
+from revit_bridge.validators.base import extract_ids
 
-from revit_harness import auto
+from revit_harness import auto, write_batch
+from revit_harness.write_batch import BatchSpec, execution_ok
 from revit_harness.batch_results import batch_data, batch_response
 from revit_harness.cards import OpenViewSpec
 from revit_harness.driver import message_language, form_reply, outcome
@@ -33,12 +35,6 @@ PROJECT_GRANT_IDENTITY = "designer:mcp-project-grant"
 CALL_PROJECT_GRANT_IDENTITY = "designer:mcp-call-project-grant"
 AGENT_REVIEW_IDENTITY = "agent:mcp-review"       # a careful change the calling agent reviewed under that grant
 logger = logging.getLogger(__name__)
-
-
-def execution_ok(receipt):
-    validation = receipt.get("validation")
-    return receipt.get("success") is True and (validation is None or
-                                               isinstance(validation, dict) and validation.get("passed") is True)
 
 
 @dataclass(frozen=True)
@@ -108,6 +104,7 @@ class ActiveTurn:
     worker: asyncio.Task
     executing_write: bool = False
     interrupted: bool = False
+    stop_batch: asyncio.Event | None = None
 
     def emitted(self, event):
         if event.name == "execution":
@@ -117,6 +114,9 @@ class ActiveTurn:
         if self.worker.done():
             return False
         if self.executing_write:
+            if self.stop_batch:
+                self.stop_batch.set()
+                return True
             return False
         if not self.interrupted:
             self.interrupted = True
@@ -162,7 +162,8 @@ class Thread:
 
 
 class Service:
-    def __init__(self, harness, approvals=Approvals(), *, run_label=None, on_decision=None):
+    def __init__(self, harness, approvals=Approvals(), *, run_label=None, on_decision=None,
+                 batch_eligibility=None, grant_limit=None):
         if isinstance(approvals, str):
             approvals = Approvals(approvals)
         self.on_decision = on_decision
@@ -172,6 +173,8 @@ class Service:
         self.threads = WeakValueDictionary()
         self.policy = None
         self.budget = None
+        self.batch_eligibility = batch_eligibility
+        self.grant_budget = auto.ExecutionBudget(grant_limit) if grant_limit is not None else None
         self.unattended = approvals.mode == "unattended" or harness.options.unattended
         if approvals.mode == "unattended":
             self.policy = auto.Policy.from_env(store=harness.ports.revit.store)
@@ -347,6 +350,9 @@ class Service:
             return "lean_needs_person"
         if self.budget is not None and self.budget.exhausted:
             return "auto_budget"
+        if p and p.card["spec"].get("kind") == "batch":
+            if reason := self._batch_limit(len(p.card["spec"]["entries"])):
+                return reason
         if not p or p.card["spec"] != thread.harness.pending(session) or thread.harness.pending_form(session):
             return "not_ready"
         if self.approvals.prompt_available and not self.approvals.prompt_available():
@@ -359,7 +365,10 @@ class Service:
             confirm = {"allowed": not reason}
             if reason:
                 confirm["reason"] = reason
-            events = (*events, Event("spec", {**p.card, "confirm": confirm}))
+            card = p.card
+            if card["spec"].get("kind") == "batch":
+                card = BatchSpec.model_validate(card["spec"]).card()
+            events = (*events, Event("spec", {**card, "confirm": confirm}))
         return outcome(thread.harness, session, events, redactor=None)
 
     async def thread_status(self, thread_id):
@@ -476,9 +485,10 @@ class Service:
         if not p:
             raise ApiError(422, "not_ready", "There is no ready card.")
         reason = self._reason(thread, session)
+        batch = BatchSpec.model_validate(p.card["spec"]) if p.card["spec"].get("kind") == "batch" else None
         if not reason and self.approvals.prompt:
-            spec = stored_spec(p.card["spec"])
-            pack = None if isinstance(spec, OpenViewSpec) else h.ports.revit.pack_for(spec)
+            spec = batch or stored_spec(p.card["spec"])
+            pack = None if batch or isinstance(spec, OpenViewSpec) else h.ports.revit.pack_for(spec)
             reason = await self.approvals.prompt(spec, pack, p.structured)
         who = self.approvals.confirmed_by
         named = reason.confirmed_by if isinstance(reason, Approved) else None
@@ -492,6 +502,8 @@ class Service:
             who = self.approvals.call_confirmed_by or who or "designer"
         elif not reason and (not who or not who.strip()):
             raise ApiError(500, "approval_misconfigured", "Model card approval requires a person label.")
+        if batch and not reason:
+            return await self._execute_batch(thread, session, batch, who)
         if not reason and self.budget is not None and not self.budget.reserve():
             reason = "auto_budget"
         if reason:
@@ -507,6 +519,97 @@ class Service:
             # An unspent card may still be pending or have been invalidated before the gate.
             if self.budget is not None and (session.ready_card is not None or session.spec is None):
                 self.budget.used -= 1
+
+    def _batch_limit(self, count):
+        if self.budget and not self.budget.covers(count):
+            return "auto_budget"
+        if self.grant_budget and not self.grant_budget.covers(count):
+            return "grant_budget"
+
+    async def write_batch(self, calls, task):
+        sid = (await self.thread_start(profile="lean"))["thread_id"]
+        async with aclosing(self._stream(sid, self._write_batch, calls, task)) as stream:
+            async for frame in stream:
+                yield frame
+
+    async def _write_batch(self, thread, session, emit, calls, task):
+        if not self.batch_eligibility:
+            raise ApiError(422, "invalid_args", "This host does not support write batches.")
+        if not 1 <= len(calls) <= write_batch.MAX_WRITES:
+            raise ApiError(422, "invalid_args", f"A batch card takes at most {write_batch.MAX_WRITES} writes.")
+
+        def capacity():
+            if reason := self._batch_limit(len(calls)):
+                raise ApiError(422, reason, "The remaining run budget cannot cover every entry.")
+
+        unattended = self.unattended or (not self.approvals.person_present and self.approvals.mode == "person")
+        if unattended:
+            for i, entry in enumerate(calls, 1):
+                if entry.derived:
+                    raise ApiError(422, "lean_needs_person",
+                                   f"{i} ({entry.tool}): a write with agent-derived values requires review.")
+        if self.policy:
+            excluded = [f"{i} ({entry.tool})" for i, entry in enumerate(calls, 1)
+                        if entry.tool.casefold() in self.policy.excluded]
+            if excluded:
+                raise ApiError(403, "excluded_tool", "Excluded from unattended execution: " + ", ".join(excluded))
+        capacity()
+        batch = await thread.harness.prepare_batch(session, calls, task, self.batch_eligibility, unattended)
+        capacity()  # Other sessions can spend the budget during live choice resolution.
+        given = batch.model_dump(mode="json")
+        write_batch.bound_card(batch.card())
+        session.spec = given
+        session.ready_card = (thread.harness.ports.revit.scope, deepcopy(given))
+        thread.proposal = Proposal({"spec": given, "card_id": batch.spec_hash()}, session.language, True)
+        return self._snapshot(thread, session)
+
+    async def _execute_batch(self, thread, session, batch, who):
+        count = len(batch.entries)
+        budget = self.budget or self.grant_budget
+        if budget and not budget.reserve_batch(count):
+            return self._refused(thread, session, self._batch_limit(count))
+        spent = 0
+
+        def consumed():
+            nonlocal spent
+            spent += 1
+
+        card_id = thread.proposal.card["card_id"]
+        stop = thread.active.stop_batch = asyncio.Event()
+        try:
+            if self.on_decision:
+                self.on_decision("confirm", who)
+            rows = await thread.harness.execute_batch(session, card_id, who, self.batch_eligibility,
+                                                      thread.mark_write_started, consumed, stop)
+        finally:
+            if budget:
+                budget.settle_batch(count, spent)
+            if session.ready_card is None:
+                thread.proposal = None
+        revit = thread.harness.ports.revit
+        redactor = Redactor(*thread.harness.ports.known_secrets())
+        rows = redactor.clean(batch_data(rows))
+        failed = next((r["index"] for r in rows if r["status"] == "failed"), None)
+        completed = sum(r["status"] == "done" for r in rows)
+        summary = {"text": f"Completed {completed} of {count} writes."}
+        if spent and who == AGENT_REVIEW_IDENTITY:
+            summary["agent_reviewed"] = True
+        if spent and who in (CALL_GRANT_IDENTITY, CALL_PROJECT_GRANT_IDENTITY):
+            summary["granted"] = True
+        for row in rows:
+            receipt = row.get("execution") or row.get("error") or {}
+            ids = extract_ids(receipt.get("result"))
+            if ids:
+                label = "created" if row["tool"].startswith("create_") else "reported"
+                summary["text"] += f" Entry {row['index']} {label} element IDs {', '.join(map(str, ids[:50]))}."
+        if failed:
+            remaining = f" Entries {failed + 1}-{count} were not run." if failed < count else ""
+            summary.update(state="partial", next=f"Inspect the failure at entry {failed} before retrying.{remaining} "
+                           "Check the reported elements first. Completed writes were kept.")
+        elif completed < count:
+            summary.update(state="partial", next=f"Interrupted. Entries {completed + 1}-{count} were not run. "
+                           "Check the reported elements before continuing.")
+        return await asyncio.to_thread(batch_response, session.session_id, rows, revit.ledger, summary=summary)
 
     async def read_batch(self, calls):
         sid = (await self.thread_start(profile="lean"))["thread_id"]
@@ -598,7 +701,11 @@ class Service:
 
     def read_only_pack(self, tool):
         revit = self.harness.ports.revit
-        pack = revit.store.load(tool) if tool else None
+        try:
+            revit.require_tool_name(tool)
+        except ApiError:
+            return False
+        pack = revit.store.load(tool)
         return bool(pack and pack.name == tool and revit.pack_origin(tool)[0] == "builtin" and pack.read_only)
 
     async def parameter_types(self, tool):

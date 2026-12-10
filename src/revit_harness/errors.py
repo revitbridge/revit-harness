@@ -4,7 +4,7 @@
 # an owner's approval prompt can supply an additional domain-specific code.
 TURN_ERROR_CODES = frozenset({
     "approval_misconfigured", "approvals_off", "auto_budget", "card_changed", "client_cannot_ask",
-    "declined", "document_changed", "excluded_tool", "execution_failed", "images_disabled",
+    "declined", "document_changed", "excluded_tool", "execution_failed", "grant_budget", "images_disabled",
     "invalid_answers", "invalid_args", "invalid_choice", "invalid_message", "invalid_session",
     "invalid_spec", "invalid_tool_name", "lean_needs_person", "lean_unsupported", "model_call_budget",
     "no_open_form", "no_vision_model", "not_ready", "planner_output_cut", "prompt_too_long", "prompt_unsafe", "revit_unreachable",

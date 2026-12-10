@@ -17,7 +17,7 @@ uv run revit-harness check --models models.example.yml --harness harness.example
 - `models.py` resolves the planner and named model entries. `profiles.py` loads lean variants and budgets. `llm.py` implements the model transport. `trace.py` records usage and optional redacted request bodies.
 - `ports.py` binds dependencies to the consuming task. `local.py` implements the Revit port, `packs.py` adapts bridge pack data and `direct_reads.py` executes built-in read-only packs. Tests use a private TCP fake in `tests/fake_revit.py`.
 - `session.py` holds bounded conversation state. `questions.py` verifies form answers. `entry.py` supplies client approval hints. `events.py` serializes events and `driver.py` composes form replies and turn outcomes.
-- `service.py` owns threads, streaming, approval decisions and cancellation. `batch_results.py` bounds read receipts and saves their full evidence on a cut. `auto.py` holds structured-call exclusions and the execution budget. `app_server.py` exposes the protocol as JSON-RPC over stdio.
+- `service.py` owns threads, streaming, approval decisions and cancellation. `write_batch.py` binds ordered write cards and bounds their displayed lines. `batch_results.py` bounds batch receipts and saves their full evidence on a cut. `auto.py` holds structured-call exclusions and the execution budget. `app_server.py` exposes the protocol as JSON-RPC over stdio.
 - The terminal (`cli.py`, `console.py`), MCP (`mcp_server.py`) and `bench/` are service clients. The bench measures tasks in fresh sessions and compares saved results.
 
 ## Hard constraints
@@ -68,7 +68,7 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   does not count. Both grants end after `MAX_GRANTED_RUNS` runs until renewed
   in a prompt. Structured calls honour the unattended exclusions before contacting Revit
   and share the MCP server's process-wide unattended execution budget.
-  A `calls` batch takes 1-50 direct built-in reads. Validate all entries before
+  A read-only `calls` batch takes 1-50 direct built-in reads. Validate all entries before
   contacting Revit, reject selection targets, and recheck direct-read eligibility
   at execution. Return one ordered receipt or error per entry and continue after
   an individual read fails. Limit each returned entry to 20,000 JSON characters
@@ -78,7 +78,23 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Prune only matching companion files, oldest first, to 200 files and
   50,000,000 bytes. A pruning failure must preserve the read receipt.
   Report a companion write failure in `evidence_warning`.
-  A batch never creates an approval card.
+  A write-only MCP batch takes 1-20 installed, eligible structured writes on
+  one ordered, hashed card. Validate every entry before releasing the card.
+  Refuse mixed reads and writes, careful tools, selection targets, unkept user
+  tools, code and dry runs. Keep complete supplied params and derived marks
+  on a card of at most 60,000 JSON characters. Cut only display lines.
+  Apply the strictest entry's single-call approval rule once, with no per-tool
+  grant option. Check the current project grant when preparing a batch. Its
+  card prompt is the only designer decision for the set. A marked entry under
+  a wide grant requires agent review of the entire card. Reserve capacity for
+  every entry before executing and charge
+  each spent token. Refuse an unaffordable batch before issuing a card.
+  Compare the project as for a single confirm before the first write. Keep
+  each write's document guard, bridge token, preconditions, validators and
+  ledger row. Stamp each attempted entry with one-based batch membership.
+  Stop on the first failure or document/watcher switch. Return ordered
+  done/failed/not_run results, keep completed writes, and bound receipts as
+  for read batches. A partial batch cannot be replayed.
   Keep the card pending if a prompt fails. Client mode requires the owner's
   per-call permission prompt for structured calls. Never accept a caller-provided confirmer.
   The one exception is the MCP approval prompt in ask mode: it may return `service.Approved`

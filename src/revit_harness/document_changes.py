@@ -3,9 +3,12 @@ from collections import deque
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
+from datetime import datetime, timezone
+import json
 from threading import Lock
 
 from pydantic import BaseModel, ConfigDict, Field
+from revit_bridge.evidence.ledger import Ledger, RECORD_FIELDS, new_id
 from revit_bridge.revit.capabilities import discover
 
 
@@ -203,29 +206,53 @@ _evidence = ContextVar("document_state_evidence", default=None)
 
 
 @contextmanager
-def state_evidence(state, basis, *, snapshot_age=None):
+def state_evidence(state, basis, *, snapshot_age=None, batch=None):
     meta = {}
     if isinstance(state, DocumentStamp):
         meta["document_state"] = dict(watch_id=state.watch_id, document_id=state.document_id,
                                       change_seq=state.change_seq, basis=basis)
     if snapshot_age is not None:
         meta["document_basis"] = {"source": "snapshot", "age_seconds": snapshot_age}
-    token = _evidence.set(meta)
+    token = _evidence.set((meta, batch))
     try:
         yield
     finally:
         _evidence.reset(token)
 
 
+def append_batch_record(ledger, record, batch):
+    # Bridge 0.15 filters top-level fields in Ledger.append. Keep its JSONL
+    # layout and evidence IDs and append the extended row in a single write.
+    from revit_harness.batch_results import batch_data
+    from revit_harness.ports import current
+    from revit_harness.trace import Redactor
+
+    record = Redactor(*current().known_secrets()).clean(batch_data(record))
+    if not isinstance(ledger, Ledger) or type(ledger).append is not Ledger.append:
+        return ledger.append({**record, "batch": batch})
+    now = datetime.now(timezone.utc)
+    ident = new_id(now)
+    row = dict.fromkeys(RECORD_FIELDS)
+    row.update(record, batch=batch, id=ident, ts=now.isoformat(timespec="seconds").replace("+00:00", "Z"))
+    ledger.directory.mkdir(parents=True, exist_ok=True)
+    with (ledger.directory / f"{now:%Y-%m}.jsonl").open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+    return ident
+
+
 class _DocumentLedger:
-    def __init__(self, ledger, meta):
+    def __init__(self, ledger, meta, batch):
         self.ledger = ledger
         self.meta = meta
+        self.batch = batch
 
     def append(self, record):
-        return self.ledger.append({**record, "document": {**(record.get("document") or {}), **self.meta}})
+        record = {**record, "document": {**(record.get("document") or {}), **self.meta}}
+        if self.batch:
+            return append_batch_record(self.ledger, record, self.batch)
+        return self.ledger.append(record)
 
 
 def execution_ledger(ledger):
     meta = _evidence.get()
-    return _DocumentLedger(ledger, meta) if meta else ledger
+    return _DocumentLedger(ledger, *meta) if meta and any(meta) else ledger

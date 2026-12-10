@@ -75,6 +75,8 @@ class Session:
         return self.service_turn or self.bridge_turn.locked()
 
     def needs_card_review(self) -> bool:
+        if self.ready_card and self.ready_card[1].get("kind") == "batch":
+            return any(entry["derived"] for entry in self.ready_card[1]["entries"])
         return self.model_card or (self.ready_card is not None and any(
             p.get("source") == "agent" for p in self.ready_card[1].get("parameters", [])))
 

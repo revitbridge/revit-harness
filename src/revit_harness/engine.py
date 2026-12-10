@@ -15,11 +15,11 @@ from revit_bridge.execution import snapshot_document
 from revit_bridge.spec.gate import GateError, confirmation_invalid
 from revit_bridge.spec.rules import validate_spec
 
-from revit_harness import lean, lean_spec, ports, profiles, written_code
+from revit_harness import lean, lean_spec, ports, profiles, write_batch, written_code
 from revit_harness.cards import CodeSpec, OpenViewSpec, validate_pack_spec
 from revit_harness.context import parse_context
 from revit_harness.direct_reads import BuiltinStore, retire_token
-from revit_harness.document_changes import UNSUPPORTED, document_state, state_evidence
+from revit_harness.document_changes import UNSUPPORTED, append_batch_record, document_state, state_evidence
 from revit_harness.errors import ApiError, revit_unreachable, turn_in_progress
 from revit_harness.events import Event
 from revit_harness.lean_context import current_selection, remember_execution, remember_selection
@@ -28,6 +28,7 @@ from revit_harness.ports import VIEW_ID_HINT, VIEW_SWITCH_HINT, Ports, TurnOptio
 from revit_harness.profiles import HarnessProfile
 from revit_harness.questions import DesignerAnswers
 from revit_harness.session import MAX_MESSAGE_CHARS, Session, SessionStore
+from revit_harness.write_batch import ApprovedPackStore, BatchSpec, check_writer, execution_ok, pack_hash
 from revit_harness.views import active_document_id, matching_views, view_candidates, view_error_text
 
 MAX_EXECUTION_CHARS = 4_194_304
@@ -81,7 +82,7 @@ async def _gate_call(fn, *args, **kwargs):
 
 
 @asynccontextmanager
-async def _confirmation_token(revit, session, spec, projection, scope, confirmed_by):
+async def _confirmation_token(revit, session, spec, projection, scope, confirmed_by, on_spent=None):
     gate = revit.gate
     conf, cancelled = await _gate_call(gate.issue, spec, confirmed_by=confirmed_by.strip() or "designer",
                                        channel=revit.channel, scope=scope)
@@ -93,6 +94,8 @@ async def _confirmation_token(revit, session, spec, projection, scope, confirmed
         used, cancelled = await _gate_call(retire_token, gate, conf.token, projection, scope)
         if used:
             session.ready_card = None
+            if on_spent:
+                on_spent()
         if cancelled:
             raise cancelled
 
@@ -208,11 +211,12 @@ def _compare_project(spec, snapshot):
         raise ApiError(409, "card_changed", "The active project changed. Request a new card.")
 
 
-async def _run_confirmed_pack(revit, client, session, spec, pack, token, projection, on_write_start, unchanged):
-    store = revit.store
+async def _run_confirmed_pack(revit, client, session, spec, pack, token, projection, on_write_start, unchanged,
+                              *, batch=False):
+    store = ApprovedPackStore(revit.store, pack) if batch else revit.store
     selection_writer = (not pack.read_only and pack.name in SELECTION_WRITERS
                         and revit.pack_origin(pack.name)[0] == "builtin")
-    if selection_writer:
+    if selection_writer and not batch:
         store = BuiltinStore(user_dir=store.user_dir, builtin_dir=store.builtin_dir)
     result = await _run_verified(revit, client, session, spec, pack, unchanged, on_write_start,
                                  revit.run_pack, store=store, name=projection["tool"],
@@ -449,6 +453,13 @@ class Harness:
                 raise ApiError(422, "invalid_spec", json.dumps(result.result, ensure_ascii=False))
             yield Event("done", None)
 
+    async def prepare_batch(self, session, calls, task, eligibility, unattended):
+        with self._turn(session):
+            session.next_turn()
+            session.chinese = _prefers_chinese(self.language or "en")
+            session.language = "zh" if session.chinese else "en"
+            return await write_batch.prepare(calls, task, session, eligibility, unattended)
+
     async def prepare_code(self, session, request, *, profile: HarnessProfile | str | None = None):
         """Check code a client wrote and prepare its card, without resolving a model. The card is
         a model card: only a person, or the designer's grant for every tool, lets it run."""
@@ -512,47 +523,113 @@ class Harness:
                 raise ApiError(422, "not_ready", "There is no ready card for this device.")
             if self._options(unattended).unattended and session.needs_card_review():
                 raise ApiError(422, "lean_needs_person", "This card requires review before execution.")
-            revit = self.ports.revit
             spec, pack = _validate_card(session, card[1])
             if expected is not None and spec.spec_hash() != expected:
                 raise ApiError(409, "card_changed", "A different card is pending.")
-            projection = spec.execution_projection()
-            scope = card[0]
-            approval = _confirmation_token(revit, session, spec, projection, scope, confirmed_by)
-            async with AsyncExitStack() as stack:
-                token = None
-                native = isinstance(spec, OpenViewSpec)
-                legacy_selection = isinstance(spec, lean_spec.SelectionSpec) and spec.snapshot_document_state is None
-                if not native and not legacy_selection:
-                    # Gate file I/O yields to other sessions. Sample the watcher after it.
-                    read_version = stack.enter_context(self.ports.writes.attempt(False))
-                    token = await stack.enter_async_context(approval)
-                try:
-                    client = await revit.client()
-                except OSError as exc:
-                    raise revit_unreachable(exc) from None
-                state, unchanged = await _confirm_state(session, spec, client)
-                if token is None:
-                    read_version = stack.enter_context(self.ports.writes.attempt(False))
-                    if not native:
-                        token = await stack.enter_async_context(approval)
-                with state_evidence(state, "unchanged" if unchanged else "reread"):
-                    if native:
-                        watched_spec = spec if state is not UNSUPPORTED and spec.snapshot_document_state else None
-                        execution = await _open_confirmed_view(revit, session, approval, projection, scope,
-                                                               on_write_start, unchanged, watched_spec)
-                    elif isinstance(spec, CodeSpec):
-                        execution = await _run_confirmed_code(revit, client, session, spec, token, projection, on_write_start, unchanged)
-                    else:
-                        execution = await _run_confirmed_pack(revit, client, session, spec, pack, token, projection, on_write_start, unchanged)
-                if execution.get("success") and state is not UNSUPPORTED:
-                    after = await document_state(client, self.ports.writes)
-                    self.ports.writes.after_write(None if after is UNSUPPORTED else after)
+            execution, read_version = await self._execute(session, spec, pack, card[0], confirmed_by, on_write_start)
             session.confirmed_spec = spec.model_dump(mode="json")
             stream = self._report_turn(session, execution, language or self.language or session.language, read_version)
             async with aclosing(stream):
                 async for event in stream:
                     yield event
+
+    async def _execute(self, session, spec, pack, scope, confirmed_by, on_write_start, *, batch=None, on_spent=None):
+        """One gate token, document check, bridge execution and post-write observation."""
+        revit = self.ports.revit
+        projection = spec.execution_projection()
+        approval = _confirmation_token(revit, session, spec, projection, scope, confirmed_by, on_spent)
+        async with AsyncExitStack() as stack:
+            token = None
+            native = isinstance(spec, OpenViewSpec)
+            legacy_selection = isinstance(spec, lean_spec.SelectionSpec) and spec.snapshot_document_state is None
+            if not native and not legacy_selection:
+                # Gate file I/O yields to other sessions. Sample the watcher after it.
+                read_version = stack.enter_context(self.ports.writes.attempt(False))
+                token = await stack.enter_async_context(approval)
+            try:
+                client = await revit.client()
+            except OSError as exc:
+                raise revit_unreachable(exc) from None
+            previous = self.ports.writes.history.latest
+            state, unchanged = await _confirm_state(session, spec, client)
+            basis = "unchanged" if unchanged else "reread"
+            if batch and batch["index"] > 1:
+                stamp = spec.snapshot_document_state
+                if stamp and (state is UNSUPPORTED or state is None or not stamp.same_document(state)
+                              or previous and not stamp.same_document(previous)):
+                    raise ApiError(409, "card_changed", "The document or watcher changed during the batch.")
+                # Earlier writes may have changed the fingerprint. The executor still checks
+                # the approved document inside each request and runs its own preconditions.
+                unchanged, basis = True, "batch"
+            if token is None:
+                read_version = stack.enter_context(self.ports.writes.attempt(False))
+                if not native:
+                    token = await stack.enter_async_context(approval)
+            with state_evidence(state, basis, batch=batch):
+                if native:
+                    watched_spec = spec if state is not UNSUPPORTED and spec.snapshot_document_state else None
+                    execution = await _open_confirmed_view(revit, session, approval, projection, scope,
+                                                           on_write_start, unchanged, watched_spec)
+                elif isinstance(spec, CodeSpec):
+                    execution = await _run_confirmed_code(revit, client, session, spec, token, projection, on_write_start, unchanged)
+                else:
+                    execution = await _run_confirmed_pack(revit, client, session, spec, pack, token, projection,
+                                                          on_write_start, unchanged, batch=batch is not None)
+            if execution.get("success") and state is not UNSUPPORTED:
+                after = await document_state(client, self.ports.writes)
+                self.ports.writes.after_write(None if after is UNSUPPORTED else after)
+        return execution, read_version
+
+    async def execute_batch(self, session, expected, confirmed_by, eligibility, on_write_start, on_spent, stop):
+        with self._turn(session):
+            pending = self.pending(session)
+            if not pending or pending.get("kind") != "batch":
+                raise ApiError(422, "not_ready", "There is no ready batch card.")
+            batch = BatchSpec.model_validate(pending)
+            if batch.spec_hash() != expected:
+                raise ApiError(409, "card_changed", "A different batch card is pending.")
+            # The approval is spent on this sequence. A partial batch cannot be replayed.
+            session.ready_card = None
+            session.next_turn()
+            results = []
+            failed = False
+            for index, entry in enumerate(batch.entries, 1):
+                name = entry.spec.action.tool
+                row = {"index": index, "tool": name, "params": entry.params, "status": "not_run"}
+                results.append(row)
+                if failed or stop.is_set():
+                    continue
+                mark = {"card_id": expected, "index": index, "of": len(batch.entries)}
+                try:
+                    check_writer(name, entry.params, entry.derived, eligibility)
+                    given = entry.spec.model_dump(mode="json")
+                    spec, pack = _validate_card(session, given)
+                    if pack_hash(pack) != entry.pack_hash:
+                        raise ApiError(409, "card_changed", f"The approved pack {name} changed.")
+                    receipt, version = await self._execute(session, spec, pack, self.ports.revit.scope, confirmed_by,
+                                                           on_write_start, batch=mark, on_spent=on_spent)
+                    session.confirmed_spec = given
+                    remember_execution(session, receipt, version, spec=given)
+                except ApiError as exc:
+                    receipt = exc.payload.copy()
+                except (ValueError, OSError) as exc:
+                    receipt = {"error": "execution_failed", "message": str(exc)}
+                except Exception as exc:
+                    receipt = {"error": "execution_failed", "message": type(exc).__name__}
+                failed = not execution_ok(receipt)
+                if failed and not receipt.get("evidence_id"):
+                    # Some refusals occur before the bridge can append its receipt.
+                    revit = self.ports.revit
+                    record = dict(host=revit.host, scope=revit.scope, channel=revit.channel, action="run_tool",
+                                  tool=name, params=entry.params, confirmed_by=confirmed_by, success=False,
+                                  error=receipt.get("error"), warnings=[], preconditions_failed=[], duration_ms=0)
+                    try:
+                        receipt["evidence_id"] = await asyncio.to_thread(append_batch_record, revit.ledger, record, mark)
+                    except OSError:
+                        receipt.setdefault("warnings", []).append("Evidence could not be recorded.")
+                row.update(status="failed" if failed else "done")
+                row["error" if failed else "execution"] = receipt
+            return results
 
     async def decline(self, session: Session) -> None:
         """Dismiss the displayed proposal without issuing a token or starting a report."""

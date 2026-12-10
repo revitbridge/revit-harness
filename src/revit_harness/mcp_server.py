@@ -36,6 +36,7 @@ from revit_harness.service import (
 )
 from revit_harness.session import MAX_MESSAGE_CHARS
 from revit_harness.trace import Redactor
+from revit_harness.write_batch import BatchSpec, bound_card
 
 
 RULE = ("Only the designer approves a write. Call harness_call or harness_confirm only for a change the "
@@ -45,7 +46,7 @@ INSTRUCTIONS = (
     "protocol; the designer does not need to paste any rules.\n"
     "1. Routing. harness_tools lists tools and parameters. Use harness_call when you know the tool. Put the names "
     "of parameters you worked out in derived; never present a derived value as stated. Batch 1-50 built-in reads "
-    "with calls and explicit targets. "
+    "with calls and explicit targets. Send reads first. Put up to 20 writes of the same kind in one calls batch. "
     "When no tool fits, submit code with harness_code. Use harness_request "
     "only for a sentence you cannot map to a tool: it asks the harness's own planner, which is slow. Never send "
     "a request again after a result said not to (planner_budget, no_tool_fits, planner_output_cut). "
@@ -258,24 +259,24 @@ class Request(Arguments):
     language: Literal["en", "zh"] | None = Field(None, description="Optional reply language, English or Chinese.")
 
 
-class ReadCall(Arguments):
+class BatchCall(Arguments):
     tool: str
     params: dict
     derived: list[str] = Field(default_factory=list, description="Names of supplied values worked out by the agent.")
 
 
 class Call(Arguments):
-    """Call one installed tool with tool and params, or batch 1-50 direct built-in reads in calls.
-    Supply explicit targets for batched reads. Results follow input order. No model is asked.
+    """Call one installed tool or batch 1-50 direct built-in reads with explicit targets in calls.
+    Send reads first. Put several writes of the same kind (up to 20) in one calls batch for one approval.
     Give values in the tool's declared units. List every parameter you derived. A write follows
     the server confirmation mode. harness_tools lists each pack's declared parameters."""
 
     tool: str | None = Field(None, description="Installed pack name for a single call.")
     params: dict | None = Field(None, description="Named, typed values for a single call.")
-    task: str | None = Field(None, description="Optional description of the single call or read batch.")
+    task: str | None = Field(None, description="Optional description of the call or batch.")
     derived: list[str] = Field(default_factory=list, description="Names of supplied values worked out by the agent.")
-    calls: list[ReadCall] | None = Field(None, min_length=1, max_length=50,
-                                        description="Ordered direct reads. Use instead of single-call fields.")
+    calls: list[BatchCall] | None = Field(None, min_length=1, max_length=50,
+                                         description="Ordered reads or ordered writes. Send reads first.")
 
     def check_shape(self):
         if "calls" in self.model_fields_set:
@@ -405,15 +406,16 @@ TURN_RESULT = {
     "required": ["session_id", "state", "text", "usage"],
     "properties": {
         "session_id": {"type": ["string", "null"], "description": "Use this ID for follow-up calls."},
-        "state": {"enum": ["answered", "card", "form", "error"]},
+        "state": {"enum": ["answered", "card", "form", "error", "partial"]},
         "text": {"type": "string", "description": "Assistant reply, execution report or error detail."},
         "card": {"type": "object", "description": "Engine spec, displayed card, reconciliation and confirmation policy."},
         "form": {"type": "object", "description": "Open questions, option labels and IDs."},
         "execution": {"type": "object", "description": "Revit execution receipt."},
-        "results": {"type": "array", "description": "Ordered batch receipts or entry errors.",
+        "results": {"type": "array", "description": "Ordered batch receipts or errors. Writes stop at the first failure.",
                     "items": {"type": "object", "required": ["tool"],
                               "anyOf": [{"required": ["params"]}, {"required": ["cut", "preview"]}], "properties": {
                         "tool": {"type": "string"}, "params": {"type": "object"},
+                        "index": {"type": "integer"}, "status": {"enum": ["done", "failed", "not_run"]},
                         "cut": {"const": True}, "preview": {"type": "string", "description": "Bounded JSON of the full entry."},
                         "evidence_warning": {"type": "string"},
                         "execution": {"type": "object"}, "error": {"type": "object"}}}},
@@ -657,7 +659,6 @@ class MCPHost:
     def __init__(self, options, output):
         built = cli.BuildOptions.from_cli(options)
         self.grants = set()  # tools the designer told this server, in a prompt, to stop asking about
-        self.granted_runs = 0
         self.project_grants = ProjectGrants()
         self.agent_reviewed = []  # careful changes run on the calling agent's review, this process only
         self.excluded = None
@@ -683,10 +684,32 @@ class MCPHost:
         self.origin = ContextVar("mcp_origin", default=None)   # this call's validated arguments
         approvals = Approvals.mcp(self.mode, self.prompt, lambda: can_ask(self.context.get()) or window.available(),
                                   options.auto_budget)
-        self.service = Service(self.h, approvals, run_label=self.label)
+        self.service = Service(self.h, approvals, run_label=self.label, batch_eligibility=self.batch_eligibility,
+                               grant_limit=MAX_GRANTED_RUNS if self.mode == "ask" else None)
         self.budget = self.service.budget
         self.server = Server("revit-harness", version=__version__, instructions=INSTRUCTIONS, on_list_tools=self.list_tools,
                              on_call_tool=self.call_tool, lifespan=approval_conversation, on_roots_list_changed=roots_changed)
+
+    @property
+    def granted_runs(self):
+        return self.service.grant_budget.used if self.service.grant_budget else 0
+
+    @granted_runs.setter
+    def granted_runs(self, value):
+        if self.service.grant_budget:
+            self.service.grant_budget.used = value
+
+    def batch_eligibility(self, tool):
+        status = self.user_review(tool)
+        why = self.careful(None, tool, status) if self.exclusions() is not None else "unreadable exclusion list"
+        return status == (None, False), why
+
+    def batch_kind(self, calls):
+        reads = [self.service.read_only_pack(e.tool) for e in calls]
+        if any(reads) and not all(reads):
+            names = ", ".join(f"{i} ({e.tool})" for i, e in enumerate(calls, 1))
+            raise ApiError(422, "invalid_args", f"Mixed batch: {names}. Send the reads first.")
+        return "read" if all(reads) else "write"
 
     async def list_tools(self, ctx, params):
         tools = []
@@ -713,20 +736,32 @@ class MCPHost:
             except ValidationError as exc:
                 detail = argument_error(exc, model)
                 if model is Call and "calls" in (params.arguments or {}):
-                    issues = [f"{'.'.join(map(str, issue['loc']))}: {issue['msg']}"
-                              for issue in exc.errors(include_input=False, include_url=False)]
+                    issues = []
+                    for issue in exc.errors(include_input=False, include_url=False):
+                        loc = issue["loc"]
+                        label = ".".join(map(str, loc))
+                        if loc[:1] == ("calls",) and len(loc) > 1 and isinstance(loc[1], int):
+                            row = params.arguments["calls"][loc[1]]
+                            if isinstance(row, dict):
+                                label += f" (entry {loc[1] + 1}, {row.get('tool', 'unknown')})"
+                        elif loc == ("dry_run",):
+                            names = [str(row.get("tool", "unknown")) for row in params.arguments["calls"]
+                                     if isinstance(row, dict)] if isinstance(params.arguments["calls"], list) else []
+                            label += " (batch entries: " + ", ".join(names) + ")"
+                        issues.append(f"{label}: {issue['msg']}")
                     raise ApiError(422, "invalid_args", "; ".join(issues)) from None
                 raise ApiError(422, "invalid_arguments", context_error(exc, detail) if model is Request else detail) from None
             if isinstance(args, Call):
                 args.check_shape()
+            batch_kind = self.batch_kind(args.calls) if isinstance(args, Call) and args.calls else None
             session_id = getattr(args, "session_id", None)
             token = self.context.set(ctx)
             retry, asking = self.retry.set(params), self.asking.set({})  # a box the worker task can fill
             origin = self.origin.set(args)
             try:
-                if pending := await self.prepare_approval(ctx, args):
+                if pending := await self.prepare_approval(ctx, args, batch_kind):
                     return pending
-                result = await self.dispatch(ctx, args)
+                result = await self.dispatch(ctx, args, batch_kind)
                 if (ask := self.asking.get().get("result")) is not None:
                     return ask  # the card stays pending; the client shows the prompt and calls again
             finally:
@@ -776,7 +811,7 @@ class MCPHost:
         state.project = project
         state.roots_known = True
 
-    async def prepare_approval(self, ctx, args):
+    async def prepare_approval(self, ctx, args, batch_kind):
         """Return input_required before any service or planner work, or let the invocation proceed."""
         state = ctx.lifespan_context
         params = self.retry.get()
@@ -797,7 +832,7 @@ class MCPHost:
             if key == MODE_KEY and (issued.expired() or key not in responses):
                 raise ApiError(408, "approval_mode_unanswered", MODE_UNANSWERED)
             reply = responses.get(key)
-        if isinstance(args, (Tools, ReviewTools, Decline)) or (isinstance(args, Call) and args.calls is not None):
+        if isinstance(args, (Tools, ReviewTools, Decline)) or batch_kind == "read":
             return None
         asks = self.mode == "ask" and can_ask(ctx)
         if not asks and not isinstance(args, Status):
@@ -821,7 +856,7 @@ class MCPHost:
             if entry["generation"] != state.generation:
                 raise ApiError(409, "invalid_approval_reply", "The client changed projects. Retry the original call.")
             self.set_project(state, roots)
-        if not asks or not isinstance(args, (Request, Call, Code)):
+        if not asks or batch_kind or not isinstance(args, (Request, Call, Code)):
             return None
         async with state.lock:
             if state.asked or self.grants or await self.project_allowed(ctx):
@@ -894,7 +929,7 @@ class MCPHost:
                 self.output.diagnostic("Could not save the project grant. Asking for each change.")
         return None
 
-    async def dispatch(self, ctx, args):
+    async def dispatch(self, ctx, args, batch_kind):
         if self.model_error and isinstance(args, (Request, Answer)):
             raise ApiError(503, "model_not_configured", "No model is configured for requests in words: "
                            f"{self.model_error} {MODEL_HELP}")
@@ -928,11 +963,20 @@ class MCPHost:
             elif isinstance(args, Decline):
                 result = await self.service.dismiss(sid)
             elif isinstance(args, Call):
-                if args.calls is not None:
-                    stream = self.service.read_batch(args.calls)
+                if batch_kind:
+                    stream = (self.service.read_batch(args.calls) if batch_kind == "read" else
+                              self.service.write_batch(args.calls, args.task))
                 else:
                     stream = self.service.call(args.tool, args.params, args.task, derived=args.derived)
                 result = await self.consume(ctx, stream)
+                card = result.get("card") or {}
+                if card.get("kind") == "batch":
+                    if args.task is not None:
+                        result["task"] = card["task"]
+                    if (card["confirm"]["allowed"] and any(e["derived"] for e in card["entries"])
+                            and await self.wide_scope(ctx)):
+                        self.asking.get()["review"] = self.batch_review(card)
+                        result.update(confirm={"allowed": False}, refusal=AGENT_REVIEW)
             elif isinstance(args, Code):
                 request = args.model_dump(exclude={"session_id"})
                 token = self.confirming.set(sid)  # an approval ticket is bound to the session given, if any
@@ -961,17 +1005,26 @@ class MCPHost:
                     result = await self.follow(ctx, result)
             sid = result["session_id"]
             result = self.present(result)
+            if (card := result.get("card")) and card.get("kind") == "batch":
+                try:
+                    result["card"] = bound_card(self.redactor.clean(card))
+                except ApiError:
+                    if batch_kind == "write":
+                        await self.service.dismiss(sid)
+                    raise
             if result.get("no_tool_fits"):
                 result["text"] = (result.get("text") or "") + NO_TOOL_HOW
             if step := self.next_step(result):
                 result["next"] = step
-            if self.asking.get().get("granted") and "execution" in result:
+            ran = "execution" in result or result.get("agent_reviewed") or result.get("granted")
+            if self.asking.get().get("granted") and ran:
                 result["granted"] = True
-            if (entry := self.asking.get().get("reviewed")) and "execution" in result:
+            if (entry := self.asking.get().get("reviewed")) and ran:
                 result["agent_reviewed"] = True
                 self.agent_reviewed.append({**entry, "session_id": sid,
-                                            "success": result["execution"].get("success") is True})
-            if "execution" not in result:
+                                            "success": (result["execution"].get("success") is True if "execution" in result
+                                                        else result["state"] == "answered")})
+            if not ran:
                 self.refund()
         except Exception as exc:
             if isinstance(exc, ApiError) and exc.status in (403, 409, 422):
@@ -1033,8 +1086,13 @@ class MCPHost:
             steps.append(CARD_UNANSWERED)
         elif confirm.get("reason") == AGENT_REVIEW:
             steps.append(NEXT_REVIEW)
-        elif result.get("state") == "card" and confirm.get("allowed") and self.mode == "ask":
-            steps.append(NEXT_CONFIRM)
+        elif result.get("state") == "card" and confirm.get("allowed"):
+            if self.mode == "ask":
+                steps.append(NEXT_CONFIRM)
+            elif result["card"].get("kind") == "batch":
+                steps.append("Call harness_confirm with this session_id and card_id to execute the batch.")
+        if result.get("code") in ("grant_budget", "auto_budget") and "card" not in result:
+            steps.append("Send a smaller batch within the remaining run budget.")
         if result.get("repeated_run"):
             steps.append(repeat_advice())
         elif (result.get("no_tool_fits") or result.get("planner_budget")
@@ -1085,50 +1143,80 @@ class MCPHost:
                     result.update(code=reason, text="The approval prompt was not answered. The card is still pending.")
         return result
 
+    async def wide_scope(self, ctx):
+        if not self.grantable(None, None) or self.granted_runs >= MAX_GRANTED_RUNS:
+            return None
+        if await self.project_allowed(ctx):
+            return "project"
+        if ctx.lifespan_context.allow_all or ALL_TOOLS in self.grants:
+            return "conversation"
+
+    @staticmethod
+    def batch_review(card):
+        return {"tool": "batch", "card_id": card["card_id"], "why": DERIVED_REASON,
+                "entries": [{"index": e["index"], "tool": e["tool"], "derived": e["derived"]} for e in card["entries"]]}
+
     async def prompt(self, spec, pack, structured):
         ctx = self.context.get()
-        prompt = approval_prompt(spec, pack, self.redactor, structured=structured)
-        if prompt is None:
-            return "prompt_unsafe"
-        # A standing grant: the designer may tell this server, in the client's prompt, to stop asking
-        # for one tool. Only traceable cards run automatically under that grant.
-        code = isinstance(spec, CodeSpec)
-        tool = ("open_view" if isinstance(spec, OpenViewSpec) else spec.save.name if code
-                else str(spec.execution_projection()["tool"]))
-        status = (None, False) if code or isinstance(spec, OpenViewSpec) else self.user_review(tool)
-        careful = self.careful(spec, tool, status)
-        builtin_read = status == (None, False) and pack and pack.read_only
-        derived_write = structured and not builtin_read and any(p.source == "agent" for p in spec.parameters)
-        user_reason, _ = status
-        if derived_write:
-            careful = DERIVED_REASON if not careful else f"{DERIVED_REASON}; {careful}"
-        # The per-tool grant never auto-executes code or a structured call. The wider grant covers every
-        # tool, model-chosen values and newly written code included: a code card exists only after
-        # the sandbox review and the compile check passed. The harness still checks types, units and
-        # Revit choices; it cannot check intent. A careful card is never offered or covered by it.
-        grantable = user_reason is None and self.grantable(spec, tool, structured)
-        grantable_all = careful is None and self.grantable(None, tool)
-        project_grant = await self.project_allowed(ctx)
-        wide = project_grant or ctx.lifespan_context.allow_all or ALL_TOOLS in self.grants
+        batch = isinstance(spec, BatchSpec)
+        if batch:
+            tool = "batch"
+            card = spec.card()
+            messages = [f"Batch {card['card_id']} ({len(spec.entries)} writes)"]
+            if spec.task:
+                messages.append("Task: " + _prompt_field(spec.task, self.redactor, label=True))
+            for i, entry in enumerate(spec.entries, 1):
+                name = entry.spec.action.tool
+                if self.batch_eligibility(name)[1]:
+                    return "card_changed"
+                part = approval_prompt(entry.spec, self.h.ports.revit.pack_for(entry.spec), self.redactor, structured=True)
+                if part is None:
+                    return "prompt_unsafe"
+                messages.append(f"{i}. {part}")
+            prompt = "\n".join(messages)
+            grantable = False
+            careful = DERIVED_REASON if any(e.derived for e in spec.entries) else None
+            grantable_all = not careful and self.grantable(None, None)
+        else:
+            prompt = approval_prompt(spec, pack, self.redactor, structured=structured)
+            if prompt is None:
+                return "prompt_unsafe"
+            code = isinstance(spec, CodeSpec)
+            tool = ("open_view" if isinstance(spec, OpenViewSpec) else spec.save.name if code
+                    else str(spec.execution_projection()["tool"]))
+            status = (None, False) if code or isinstance(spec, OpenViewSpec) else self.user_review(tool)
+            careful = self.careful(spec, tool, status)
+            builtin_read = status == (None, False) and pack and pack.read_only
+            derived_write = structured and not builtin_read and any(p.source == "agent" for p in spec.parameters)
+            user_reason, _ = status
+            if derived_write:
+                careful = DERIVED_REASON if not careful else f"{DERIVED_REASON}; {careful}"
+            grantable = user_reason is None and self.grantable(spec, tool, structured)
+            grantable_all = careful is None and self.grantable(None, tool)
+        wide = await self.wide_scope(ctx)
+        project_grant = wide == "project"
         in_force = self.granted_runs < MAX_GRANTED_RUNS
         box = self.asking.get()
         if careful and in_force and wide and self.grantable(None, None):
             # Under the grant for every change a careful card is not shown to the designer: the
             # calling agent reviews it, and the run is recorded under the agent's own identity.
             reason = self.agent_review()
+            facts = self.batch_review(card) if batch else self.review_facts(spec, tool, careful)
             if reason is None:
-                box["review"] = self.review_facts(spec, tool, careful)
+                box["review"] = facts
                 return AGENT_REVIEW
-            self.granted_runs += 1
-            box["spent"] = True
-            box["reviewed"] = {**self.review_facts(spec, tool, careful), "reason": reason,
+            if not batch:  # A batch reserves its whole budget atomically in the service.
+                self.granted_runs += 1
+                box["spent"] = True
+            box["reviewed"] = {**facts, "reason": reason,
                                "time": datetime.now(timezone.utc).isoformat(timespec="seconds")}
             self.output.diagnostic(f"Executed on the calling agent's review: {escape_controls(tool)}.")
             return Approved(AGENT_REVIEW_IDENTITY)
         granted = (grantable and tool.casefold() in self.grants) or (grantable_all and wide)
         if granted and in_force:
-            self.granted_runs += 1
-            box["spent"] = True
+            if not batch:  # A batch reserves its whole budget atomically in the service.
+                self.granted_runs += 1
+                box["spent"] = True
             box["granted"] = True
             if project_grant:
                 self.output.diagnostic(f"Executed under the designer's project grant: {escape_controls(tool)}.")
@@ -1151,7 +1239,7 @@ class MCPHost:
                 return "declined"
             if decision in ("tool", "all"):
                 self.grants.add(tool.casefold() if decision == "tool" else ALL_TOOLS)
-                self.granted_runs = 0
+                self.service.grant_budget.renew()
             return None
 
         if can_ask(ctx):

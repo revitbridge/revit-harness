@@ -1,0 +1,451 @@
+"""Write batches over MCP and the private TCP fake."""
+import asyncio
+import json
+from collections import Counter
+from copy import deepcopy
+
+import pytest
+from mcp import types
+from revit_bridge.evidence.ledger import Ledger
+
+from revit_harness.project_grants import project_from_roots
+from revit_harness.write_batch import BatchSpec
+from tests.fake_revit import SNAPSHOT_RESULT
+from tests.test_document_changes import CAPS, CHANGES, CODE, FLOOR, STATE, floors
+from tests.test_grants_and_review import accepting
+from tests.test_mcp_server import anyio_backend, approval_options, call, connect, server
+from tests.test_project_grants import URI, designer
+
+
+pytestmark = pytest.mark.anyio
+REVIEW = {"review": "approve", "review_reason": "The designer requested the floor at each of these offsets."}
+
+
+def entries(count=2):
+    return [{"tool": "create_floor", "params": {**FLOOR, "x": i * 2000}} for i in range(count)]
+
+
+def card_ids(result):
+    assert result["state"] == "card", result
+    return {"session_id": result["session_id"], "card_id": result["card"]["card_id"]}
+
+
+async def test_five_entries_share_review_but_keep_gate_validator_ledger_and_wire_counts(server, revit, monkeypatch):
+    """Mutation: issue five cards or reuse one token, approval identity, or validation receipt."""
+    revit.document_changes = True
+    floors(revit)
+    calls = [{**row, "derived": ["x"]} for row in entries(5)]
+    counts = []
+    for grouped in (False, True):
+        host, prompts = server(), []
+        host.grants.add("*")
+        gate = host.h.ports.revit.gate
+        issued = []
+        issue = gate.issue
+
+        def tracked(*args, **kwargs):
+            confirmation = issue(*args, **kwargs)
+            issued.append(confirmation.token)
+            return confirmation
+
+        monkeypatch.setattr(gate, "issue", tracked)
+        revit.requests.clear()
+        async with connect(host, accepting(prompts)) as client:
+            for group in ([calls] if grouped else [[e] for e in calls]):
+                card = await call(client, "call", **({"calls": group, "task": "Five floors"} if grouped else group[0]))
+                assert card["confirm"]["reason"] == "agent_review_required"
+                done = await call(client, "confirm", **card_ids(card), **REVIEW)
+                assert done["agent_reviewed"] and done["state"] == "answered" and not done["usage"], done
+            counts.append(revit.request_counts)
+            assert not prompts and host.granted_runs == 5
+            rows = list(reversed(Ledger().recent(5)))
+            assert all(r["confirmed_by"] == "agent:mcp-review" and r["validation"]["passed"] for r in rows)
+            assert len(set(issued)) == 5 and [r["token_prefix"] for r in rows] == [t[:6] for t in issued]
+            if grouped:
+                shown = card["card"]
+                assert shown["kind"] == "batch" and card["task"] == "Five floors"
+                assert shown["snapshot_document_state"]["document_id"] == revit.document_id
+                for index, (entry, original, receipt, row) in enumerate(zip(shown["entries"], calls, done["results"], rows), 1):
+                    assert entry == {"index": index, **original, "lines": entry["lines"]}
+                    assert any("agent:derived" in line for line in entry["lines"])
+                    assert row["batch"] == {"card_id": shown["card_id"], "index": index, "of": 5}
+                    assert receipt["status"] == "done" and receipt["execution"]["evidence_id"] == row["id"]
+                    assert receipt["execution"]["validation"]["validator"] == "created_ids"
+                assert "4242" in done["text"] and len(host.agent_reviewed) == 1
+            else:
+                assert all("batch" not in row for row in rows) and len(host.agent_reviewed) == 5
+    assert counts == [Counter({CAPS: 1, STATE: 15, CHANGES: 4, CODE: 25, "get_available_family_types": 5}),
+                      Counter({CAPS: 1, STATE: 11, CODE: 17, "get_available_family_types": 5})]
+
+
+@pytest.mark.parametrize("scope", ["none", "tool", "conversation", "project"])
+@pytest.mark.parametrize("derived", [False, True])
+async def test_strictest_entry_controls_entire_batch_approval(server, revit, scope, derived):
+    """Mutation: accept a per-tool grant, ignore a later derived mark, or weaken its review identity."""
+    host, prompts = server(), []
+    floors(revit)
+    if scope == "project":
+        host.project_grants.allow(project_from_roots([URI], str), "Fake designer")
+    if scope in ("conversation", "tool"):
+        host.grants.add("*" if scope == "conversation" else "create_floor")
+    calls = entries()
+    if derived:
+        calls[1]["derived"] = ["width"]
+    async with designer(host, accepting(prompts), uris=[URI]) as client:
+        card = await call(client, "call", calls=calls)
+        ids = card_ids(card)
+        assert not Ledger().recent()
+        wide = scope in ("conversation", "project")
+        if derived and wide:
+            assert card["confirm"]["reason"] == "agent_review_required"
+            refused = await call(client, "confirm", **ids, review="approve")
+            assert refused["confirm"]["reason"] == "agent_review_required" and not Ledger().recent()
+        done = await call(client, "confirm", **ids, **REVIEW)
+        assert done["state"] == "answered", done
+        if not wide:
+            prompt, = prompts
+            assert approval_options(prompt) == ({"decline", "once"} if derived else {"decline", "once", "all"})
+            assert "1. Tool: create_floor" in prompt.message and "2. Tool: create_floor" in prompt.message
+            assert ("agent:derived" in prompt.message) == derived
+            who = "designer:mcp-call"
+        else:
+            assert not prompts
+            who = ("agent:mcp-review" if derived else "designer:mcp-call-project-grant" if scope == "project"
+                   else "designer:mcp-call-grant")
+            assert done["agent_reviewed" if derived else "granted"]
+        assert [r["confirmed_by"] for r in Ledger().recent()] == [who, who]
+
+
+@pytest.mark.parametrize("mode", ["auto", "client"])
+async def test_unattended_rejects_one_derived_entry_before_any_revit_contact(server, revit, mode):
+    """Mutation: approve the derived sibling, spend its reservation, or refuse the all-stated batch."""
+    host = server(mode)
+    floors(revit)
+    calls = entries()
+    async with connect(host) as client:
+        refused = await call(client, "call", calls=[calls[0], {**calls[1], "derived": ["width"]}])
+        assert refused["code"] == "lean_needs_person" and not revit.requests and not Ledger().recent()
+        card = await call(client, "call", calls=calls)
+        assert "harness_confirm" in card["next"] and not Ledger().recent()
+        done = await call(client, "confirm", **card_ids(card))
+        assert done["state"] == "answered"
+        assert [r["confirmed_by"] for r in Ledger().recent()] == ["designer:mcp-call-" + mode] * 2
+        assert host.budget is None or host.budget.used == 2
+
+
+@pytest.mark.parametrize("bad,detail", [
+    ({"tool": "query_levels", "params": {}}, "reads first"),
+    ({"tool": "delete_elements", "params": {"element_ids": "101"}}, "deletes"),
+    ({"tool": "move_elements", "params": {"x": 1, "y": 0, "z": 0}}, "selection"),
+    ({"tool": "execute_code", "params": {}}, "execute_code"),
+    ({"tool": "new_pack", "params": {}}, "new_pack"),
+    ({"tool": "create_floor", "params": FLOOR, "dry_run": True}, "dry_run"),
+    ({"tool": "create_floor", "params": FLOOR, "derived": ["missing"]}, "missing"),
+    ({"tool": "create_floor", "params": {**FLOOR, "width": "five"}}, "width"),
+])
+async def test_ineligible_entry_never_prepares_or_executes_a_sibling(server, revit, bad, detail):
+    """Mutation: prepare the first valid write before rejecting an ineligible or malformed sibling."""
+    host = server()
+    host.h.ports.revit.store.solidify(name="new_pack", code="return 1;", description="Pending pack")
+    async with connect(host) as client:
+        result = await call(client, "call", calls=[*entries(1), bad])
+        assert result["code"] == "invalid_args" and detail in result["text"] and bad["tool"] in result["text"]
+        assert "card" not in result and not revit.requests and not Ledger().recent()
+
+
+async def test_multiple_invalid_live_choices_are_reported_together(server, revit):
+    """Mutation: release a partial card or report only the first invalid Revit choice."""
+    floors(revit)
+    calls = entries(3)
+    calls[1]["params"]["type_name"] = "Missing slab"
+    calls[2]["params"]["level_name"] = "Missing level"
+    async with connect(server()) as client:
+        result = await call(client, "call", calls=calls)
+        assert result["code"] == "invalid_args" and "card" not in result
+        assert all(f"{i} (create_floor)" in result["text"] for i in (2, 3))
+        assert not Ledger().recent()
+
+
+@pytest.mark.parametrize("mode,count", [("ask", 21), ("ask", 3), ("auto", 3)])
+async def test_entire_batch_must_fit_write_and_remaining_run_limits(server, revit, mode, count):
+    """Mutation: count a batch as one run, truncate entry 21, or issue an unaffordable card."""
+    host = server(mode, auto_budget=2 if mode == "auto" else None)
+    host.granted_runs = 18
+    async with connect(host) as client:
+        refused = await call(client, "call", calls=entries(count))
+        assert refused["code"] == ("invalid_args" if count == 21 else "auto_budget" if mode == "auto" else "grant_budget")
+        assert "card" not in refused and not revit.requests and not Ledger().recent()
+
+
+@pytest.mark.parametrize("failure", ["execute", "validator"])
+async def test_third_failure_keeps_receipts_and_stops_remaining_writes(server, revit, failure):
+    """Mutation: proceed past a failed validator or retry a partially executed sequence."""
+    floors(revit)
+    host = server("auto", auto_budget=5)
+    original = revit.handler
+    count = 0
+
+    def fail_third(request):
+        nonlocal count
+        code = request["params"].get("code", "")
+        if "Floor.Create(" in code:
+            count += 1
+            if count == 3 and failure == "execute":
+                return revit.code_result(request["id"], "Floor failed", success=False)
+        if count == 3 and failure == "validator" and "Exists = exists" in code:
+            return revit.code_result(request["id"], [])
+        return original(request)
+
+    revit.handler = fail_third
+    async with connect(host) as client:
+        ids = card_ids(await call(client, "call", calls=entries(5)))
+        done = await call(client, "confirm", **ids)
+        assert done["state"] == "partial" and [r["status"] for r in done["results"]] == [
+            "done", "done", "failed", "not_run", "not_run"]
+        assert done["results"][2]["error"]["evidence_id"] and "4242" in done["text"] and "4-5" in done["next"]
+        assert len(Ledger().recent()) == count == host.budget.used == 3
+        assert (await call(client, "confirm", **ids))["code"] == "not_ready"
+
+
+@pytest.mark.parametrize("switch", ["document", "watcher"])
+async def test_switch_between_writes_blocks_later_bodies(server, revit, switch):
+    """Mutation: accept another watcher with the same document or execute the second body in another project."""
+    floors(revit)
+    revit.document_changes = True
+    original = revit.handler
+    bodies = []
+
+    def switched(request):
+        code = request["params"].get("code", "")
+        result = original(request)
+        if "Floor.Create(" in code:
+            bodies.append(revit.document_id)
+        if len(bodies) == 1 and "Exists = exists" in code:
+            (revit.switch_document if switch == "document" else revit.restart_bridge)()
+        return result
+
+    revit.handler = switched
+    async with connect(server("client")) as client:
+        done = await call(client, "confirm", **card_ids(await call(client, "call", calls=entries(3))))
+        assert bodies == ["doc-1"] and done["state"] == "partial"
+        assert [r["status"] for r in done["results"]] == ["done", "failed", "not_run"]
+        assert done["results"][1]["error"]["error"] == "card_changed"
+
+
+@pytest.mark.parametrize("changed", [False, True])
+async def test_outside_edit_before_confirmation_compares_fresh_project(server, revit, changed):
+    """Mutation: treat any outside edit as approved or refuse an unchanged fresh fingerprint."""
+    floors(revit)
+    revit.document_changes = True
+    async with connect(server("client")) as client:
+        ids = card_ids(await call(client, "call", calls=entries()))
+        revit.outside_edit(modified=[2])
+        original = revit.handler
+
+        def edited(request):
+            if changed and "CategoryNames" in request["params"].get("code", ""):
+                return revit.code_result(request["id"], {**SNAPSHOT_RESULT, "Levels": []})
+            return original(request)
+
+        revit.handler = edited
+        done = await call(client, "confirm", **ids)
+        assert done["state"] == ("partial" if changed else "answered")
+        assert sum("Floor.Create(" in r["params"].get("code", "") for r in revit.requests) == (0 if changed else 2)
+
+
+async def test_order_values_and_derived_marks_bind_confirmation_to_entire_card(server, revit):
+    """Mutation: hash only the first entry, ignore ordering or marks, or trust a modified stored proposal."""
+    host = server("client")
+    floors(revit)
+    async with connect(host) as client:
+        ids = card_ids(await call(client, "call", calls=entries()))
+        pending = host.h.find_session(ids["session_id"]).ready_card[1]
+        for mutation in ("order", "params", "derived"):
+            altered = deepcopy(pending)
+            if mutation == "order":
+                altered["entries"].reverse()
+            elif mutation == "params":
+                altered["entries"][1]["params"]["width"] += 1
+            else:
+                altered["entries"][1]["derived"] = ["x"]
+            assert BatchSpec.model_validate(altered).spec_hash() != ids["card_id"]
+        pending["entries"].reverse()
+        refused = await call(client, "confirm", **ids)
+        assert refused["confirm"]["reason"] == "card_changed" and not Ledger().recent()
+
+
+async def test_decline_expired_form_and_once_leave_future_batches_unapproved(server, revit):
+    """Mutation: consume a late form, change its card on retry, or turn once into a standing grant."""
+    host = server(form_wait=120)
+    floors(revit)
+    async with designer(host, accepting([]), protocol="2026-07-28") as client:
+        ids = card_ids(await call(client, "call", calls=entries()))
+
+        async def prompt(**retry):
+            return await client.session.call_tool("harness_confirm", ids, allow_input_required=True, **retry)
+
+        def reply(ticket, decision):
+            return {"request_state": ticket.request_state, "input_responses": {
+                "approve": types.ElicitResult(action="accept", content={"decision": decision})}}
+
+        ticket = await prompt()
+        host.issued[ticket.request_state].expires = asyncio.get_running_loop().time() - 1
+        late = (await prompt(**reply(ticket, "once"))).structured_content
+        assert late["code"] == "approval_unanswered" and late["card"]["card_id"] == ids["card_id"]
+        declined = (await prompt(**reply(await prompt(), "decline"))).structured_content
+        assert declined["confirm"]["reason"] == "declined" and not Ledger().recent()
+        assert (await prompt(**reply(await prompt(), "once"))).structured_content["state"] == "answered"
+        ids = card_ids(await call(client, "call", calls=entries()))
+        assert "approve" in (await prompt()).input_requests and len(Ledger().recent()) == 2
+        await call(client, "decline", session_id=ids["session_id"])
+        assert (await call(client, "confirm", **ids))["code"] == "not_ready" and not host.grants
+
+
+async def test_card_cuts_only_lines_and_refuses_unrepresentable_parameters(server, revit):
+    """Mutation: cut escaped params, hide derived marks, or publish a card larger than 60,000 characters."""
+    host = server()
+    values = ['A"\\' * 2800, 'B"\\' * 2800]
+    calls = [{"tool": "create_level", "params": {"name": text, "elevation": i}, "derived": ["name"]}
+             for i, text in enumerate(values)]
+    async with connect(host, accepting([])) as client:
+        card = (await call(client, "call", calls=calls))["card"]
+        assert len(json.dumps(card, ensure_ascii=False)) <= 60_000
+        for entry, supplied in zip(card["entries"], calls):
+            assert entry["params"] == supplied["params"] and entry["derived"] == ["name"]
+            assert "cut by the host:" in "\n".join(entry["lines"])
+        refused = await call(client, "call", calls=calls * 3)
+        assert refused["code"] == "invalid_args" and "card" not in refused and not Ledger().recent()
+
+
+async def test_shortened_write_receipts_retain_each_complete_redacted_copy(server, revit):
+    """Mutation: bound only reads, discard full write results, or charge the total limit before adding the envelope."""
+    host = server("client")
+    floors(revit)
+    original = revit.handler
+    text = 'some "floor"\\data' * 4000
+
+    def large(request):
+        if "Floor.Create(" in request["params"].get("code", ""):
+            return revit.code_result(request["id"], {"ElementId": 4242, "Message": text})
+        return original(request)
+
+    revit.handler = large
+    async with connect(host) as client:
+        done = await call(client, "confirm", **card_ids(await call(client, "call", calls=entries(12))))
+        assert done["state"] == "answered" and len(json.dumps(done, ensure_ascii=False)) <= 200_000
+        for index, row in enumerate(done["results"], 1):
+            assert row["cut"] and row["status"] == "done" and len(json.dumps(row, ensure_ascii=False)) <= 20_000
+            ident = row["execution"]["evidence_id"]
+            full = json.loads((Ledger().directory / f"batch-{ident}.json").read_text(encoding="utf-8"))
+            assert full["index"] == index and full["execution"]["result"]["Message"] == text
+
+
+async def test_failed_write_preserves_large_unsent_entry_without_a_ledger_run(server, revit):
+    """Mutation: index a nonexistent receipt while cutting a not_run row, or manufacture a token for it."""
+    host = server("client")
+    calls = [*entries(1), {"tool": "create_level", "params": {"name": "Z" * 24_000, "elevation": 5000}}]
+    floors(revit)
+    original = revit.handler
+
+    def fail_first(request):
+        if "Floor.Create(" in request["params"].get("code", ""):
+            return revit.code_result(request["id"], "failed", success=False)
+        return original(request)
+
+    revit.handler = fail_first
+    async with connect(host) as client:
+        done = await call(client, "confirm", **card_ids(await call(client, "call", calls=calls)))
+        assert done["state"] == "partial" and len(Ledger().recent()) == 1
+        row = done["results"][1]
+        assert row["cut"] and row["status"] == "not_run" and len(json.dumps(row)) <= 20_000
+        full = Ledger().directory / f"batch-{row['evidence_id']}.json"
+        assert json.loads(full.read_text(encoding="utf-8"))["params"] == calls[1]["params"]
+
+
+async def test_newer_confirm_spending_budget_cannot_leave_a_half_funded_batch(server, revit):
+    """Mutation: check capacity only at proposal or reserve each write after its predecessor ran."""
+    floors(revit)
+    host = server("auto", auto_budget=3)
+    async with connect(host) as client:
+        first = card_ids(await call(client, "call", calls=entries()))
+        second = card_ids(await call(client, "call", calls=entries()))
+        assert (await call(client, "confirm", **second))["state"] == "answered"
+        refused = await call(client, "confirm", **first)
+        assert refused["confirm"]["reason"] == "auto_budget" and host.budget.used == len(Ledger().recent()) == 2
+
+
+async def test_kept_tools_can_share_a_card_and_cannot_change_before_dispatch(server, revit):
+    """Mutation: ban a matching keep, run a replaced template, or skip independent entry eligibility."""
+    host = server("client")
+    port = host.h.ports.revit
+    floors(revit)
+    name = "kept_mark"
+    port.store.solidify(name=name, code="return 1;", description="Kept test pack")
+    port.new_tools.trust(port.store, name)
+    calls = [{"tool": name, "params": {}}, *entries(1)]
+    async with connect(host) as client:
+        done = await call(client, "confirm", **card_ids(await call(client, "call", calls=calls)))
+        assert [r["status"] for r in done["results"]] == ["done", "done"]
+        ids = card_ids(await call(client, "call", calls=calls))
+        port.store.solidify(name=name, code="return 2;", description="Replacement")
+        revit.requests.clear()
+        refused = await call(client, "confirm", **ids)
+        assert [r["status"] for r in refused["results"]] == ["failed", "not_run"] and not revit.requests
+
+
+async def test_batch_all_choice_grants_later_stated_writes_and_charges_each_entry(server, revit):
+    """Mutation: treat all as once, create per-tool grants, or give the granting batch a free run."""
+    host, prompts = server(), []
+    floors(revit)
+    async with connect(host, accepting(prompts, {"decision": "all"})) as client:
+        first = await call(client, "confirm", **card_ids(await call(client, "call", calls=entries())))
+        second = await call(client, "confirm", **card_ids(await call(client, "call", calls=entries())))
+        assert first["state"] == second["state"] == "answered" and second["granted"]
+        assert "granted" not in first and host.grants == {"*"} and len(prompts) == 1 and host.granted_runs == 4
+        assert [r["confirmed_by"] for r in Ledger().recent()] == ["designer:mcp-call-grant"] * 2 + ["designer:mcp-call"] * 2
+
+
+async def test_never_mode_cannot_confirm_a_batch_and_auto_honours_owner_exclusions(server, revit, monkeypatch):
+    """Mutation: let batch confirmation bypass never mode or dispatch an owner-excluded auto entry."""
+    floors(revit)
+    async with connect(server("never")) as client:
+        card = await call(client, "call", calls=entries())
+        assert card["card"]["confirm"]["reason"] == "never"
+        assert (await call(client, "confirm", **card_ids(card)))["confirm"]["reason"] == "never"
+    monkeypatch.setenv("AUTO_RUN_EXCLUDE", "create_floor")
+    revit.requests.clear()
+    async with connect(server("auto")) as client:
+        denied = await call(client, "call", calls=entries())
+        assert denied["code"] == "excluded_tool" and not revit.requests and not Ledger().recent()
+
+
+async def test_exhausted_auto_budget_cannot_hide_a_derived_write_refusal(server, revit):
+    """Mutation: test capacity before the single-call rule for an unattended derived write."""
+    async with connect(server("auto", auto_budget=0)) as client:
+        denied = await call(client, "call", calls=[{**entries(1)[0], "derived": ["x"]}])
+        assert denied["code"] == "lean_needs_person" and not revit.requests and not Ledger().recent()
+
+
+async def test_observed_document_switch_cannot_be_hidden_by_returning_to_original(server, revit):
+    """Mutation: forget a different document observed after the first write when the next poll sees the original."""
+    floors(revit)
+    revit.document_changes = True
+    host = server("client")
+    async with connect(host) as client:
+        ids = card_ids(await call(client, "call", calls=entries()))
+        original = revit.handler
+        polls = 0
+
+        def briefly_switched(request):
+            nonlocal polls
+            reply = original(request)
+            if request["method"] == STATE:
+                polls += 1
+                if polls == 2:
+                    reply["result"]["document_id"] = "other-document"
+            return reply
+
+        revit.handler = briefly_switched
+        done = await call(client, "confirm", **ids)
+        assert [row["status"] for row in done["results"]] == ["done", "failed"]
+        assert done["results"][1]["error"]["error"] == "card_changed"

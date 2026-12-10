@@ -84,7 +84,7 @@ def omitted_defaults(pack, bindings):
     return {p["name"]: p["default"] for p in pack.parameters if "default" in p and p["name"] not in bound}
 
 
-def _check_params(pack, params):
+def check_params(pack, params):
     declared = {p["name"]: p for p in pack.parameters}
     problems = [f"undeclared parameter {name}" for name in params if name not in declared]
     for name, p in declared.items():
@@ -189,7 +189,7 @@ def check_batch_entry(tool, params, derived):
     target = selection_parameter(pack.name, pack.parameters, params, builtin=builtin)
     if not direct_reader(pack, builtin, target):
         raise ValueError("requires a built-in read with explicit targets")
-    _check_params(pack, params)
+    check_params(pack, params)
     check_derived(params, derived)
     valid, problems, _ = revit.store.validate_params(pack.name, params)
     if not valid:
@@ -217,7 +217,7 @@ async def prepare_pack(tool, params, task, session, *, reads=None, direct=False,
     selection_param = target if builtin and target and optional_element_pick(target) else None
     if selection_param and params.get(selection_param["name"]) == "":
         params = {k: v for k, v in params.items() if k != selection_param["name"]}
-    _check_params(pack, params)
+    check_params(pack, params)
     if direct and selection_target:
         raise ApiError(422, "selection_target", "This call targets the current selection. Supply explicit element IDs.")
     if reads is None:

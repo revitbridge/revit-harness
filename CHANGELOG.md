@@ -6,6 +6,11 @@
 
 ### Added
 
+- MCP `harness_call` accepts 1-20 eligible structured writes on one ordered
+  card. One confirmation covers the set. Each attempted entry has individual
+  gate and ledger evidence, and a failure returns a partial result with the
+  remaining entries identified.
+
 - Local pack and code writes verify the approved document in the write
   callback. Client-written code cards carry project identity on legacy add-ins.
   Direct reads record the source and age of snapshot document metadata.
