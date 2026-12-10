@@ -108,8 +108,8 @@ class Proposal:
 class PendingDecision:
     kind: str
     ident: str
-    summary: str = ""
-    confirm_blocked: bool = False
+    task: str = ""
+    reason: str | None = None
 
 
 @dataclass
@@ -306,12 +306,8 @@ class Service:
                 # The engine can release a card before _drive publishes its proposal.
                 model = BatchSpec.model_validate(spec) if spec.get("kind") == "batch" else stored_spec(spec)
                 ident = model.spec_hash()
-            if spec.get("kind") == "batch":
-                label = f"{len(spec['entries'])} writes"
-            else:
-                label = spec["action"].get("tool") or spec["action"]["kind"]
-            summary = f"{label} ({spec['task']})" if spec.get("task") else label
-            return PendingDecision("card", ident, summary, self._approval_block(session) is not None)
+            reason = self._reason(self.threads[thread_id], session)
+            return PendingDecision("card", ident, spec.get("task") or "", None if reason == "not_ready" else reason)
         if session.pending_form is not None:
             return PendingDecision("form", session.pending_form["ask_id"])
 
@@ -324,7 +320,11 @@ class Service:
 
     def awaiting_designer(self, thread_id: str) -> bool:
         """Whether this live thread has a ready card or an open form, without touching its LRU."""
-        return self.pending_decision(thread_id) is not None
+        session = self._peek_session(thread_id)
+        if session is None:
+            return False
+        card = session.ready_card
+        return session.pending_form is not None or (card is not None and card[0] == self.harness.ports.revit.scope)
 
     def any_awaiting_designer(self) -> bool:
         return any(self.awaiting_designer(thread_id) for thread_id in self.threads)
@@ -534,11 +534,14 @@ class Service:
         return await self._approve(thread, session, emit)
 
     async def dismiss(self, thread_id):
-        """Discard a card without making an approval request (MCP harness_decline)."""
-        return await self._dismiss(*self._thread(thread_id))
+        """Dismiss the pending card, or the open form if there is no card."""
+        return await self._dismiss(*self._thread(thread_id), allow_form=True)
 
-    async def _dismiss(self, thread, session):
+    async def _dismiss(self, thread, session, *, allow_form=False):
         if not thread.harness.pending(session):
+            if allow_form and session.pending_form is not None:
+                await thread.harness.decline(session, form=True)
+                return self._snapshot(thread, session) | {"text": "Form declined."}
             raise ApiError(422, "invalid_spec", "There is no ready card.")
         if self.on_decision:
             self.on_decision("decline", None)

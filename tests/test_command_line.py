@@ -61,6 +61,16 @@ def test_chat_warns_before_config_and_accepts_short_key_in_grid_spacing(cli, mod
     assert result.err.count(note) == 1 and note not in result.out
 
 
+def test_call_warns_for_short_environment_key_without_loading_models(cli, model, monkeypatch, tmp_path):
+    """Mutation: skip the note on call, leak the key, or make structured calls depend on the models file."""
+    monkeypatch.setenv("LLM_API_KEY", "fake007")
+    (tmp_path / "models.yml").write_text("invalid: [")
+    result = cli("call", "query_levels", "--dry-run", "--json")
+    note = "LLM_API_KEY is too short to be treated as a secret and will not be hidden in output."
+    assert result.code == 0 and not model.requests
+    assert result.err.count(note) == 1 and note not in result.out and "fake007" not in result.out + result.err
+
+
 def test_stdin_and_environment_example(cli, model):
     model.script("planner", text_turn("There are two levels."))
     result = cli("run", "-", stdin="Which levels are in this model?\n")

@@ -1008,9 +1008,11 @@ Model keys and `REVIT_BRIDGE_TOKEN` can be any length. The harness sends each
 configured key to its endpoint. Only keys of eight or more characters are
 treated as secrets for redaction. Shorter placeholders can appear in output.
 Commands that load model configuration name each short key's variable on
-stderr at startup. `doctor` and `harness_status` also include the notes in
-their reports. A short key can occur in ordinary model replies. The harness
-still drops HTTP error bodies that echo a key of any length.
+stderr at startup. `revit-harness call` checks the two environment keys
+`LLM_API_KEY` and `REVIT_BRIDGE_TOKEN` without loading a models file.
+`doctor` and `harness_status` also include the notes in their reports.
+A short key can occur in ordinary model replies and Responses failure codes.
+The harness drops HTTP error bodies that echo a key of any length.
 The HTTP client's `stream_completion(..., title="my-app")` overrides the
 default `X-Title` of `revit-harness` for either API.
 
@@ -1041,9 +1043,9 @@ Revit, chooses tools and can write code. For a code card the caller reads
 the code and checks that it does only what the designer asked. A request
 answer by itself never changes Revit. Report a change only from a
 `harness_confirm`, `harness_call` or `harness_code` result carrying an execution.
-When delegate planning stops, `stop_code` names the ending and `next`
-directs the caller to use `harness_call` or `harness_code` itself. The
-caller may also use them for a single follow-up check the designer requested.
+When delegate planning stops, `stop_code` and `next` say who can proceed.
+On a planning handoff the caller uses `harness_call` or `harness_code` itself.
+It may also use them for a single follow-up check the designer requested.
 Designer approval, grants and careful-card review apply on either route.
 
 `harness_status` reports `route` and the owner's `planner_code` setting.
@@ -1054,18 +1056,26 @@ Its request and answer results include `wrote: false`, the harness's own
 statement that the turn changed nothing. If the last tool run failed,
 `last_tool_error` carries up to 500 characters. Intermediate read payloads
 stay with the planner. On a coded result, a pending card in the same session
-takes priority. Follow `next` to confirm or decline it. A server that cannot
-confirm planner cards directs the caller to decline. Caller errors give retry
-instructions and a busy session asks the caller to wait.
+takes priority. Follow `next` to confirm or decline it. A blocked card names
+the approval problem. For `needs_person`, `approvals_off` or `auto_budget`,
+decline the card if directed, report the reason to the designer and end the
+request. Do not resend it or run the same change through a structured call.
+In auto and never modes a declined model proposal carries the same terminal
+stop as its card. Caller errors give
+retry instructions and a busy session asks the caller to wait.
 
 A planning stop with an open question hands the request back. The form stays
-open and answering it needs the planner. A failed switch to an unknown profile
-or an unconfigured model preserves the form's previous profile. A recognized
-host failure such as `snapshot_failed` retains its reason in `code` and returns
+open and answering it needs the planner. Close it with `harness_decline` before
+making a call that replaces the request. A switch to an unknown profile
+or an unconfigured model preserves the form's previous profile. Once the
+new profile starts a numbered turn, the session keeps that profile even if
+the turn later fails. A recognized host failure such as `snapshot_failed`
+retains its reason in `code` and returns
 `stop_code: request_failed` when the session has no pending card.
-The handoff lists pending cards in other live sessions on this connection,
-with the session ID, card ID and a one-line summary for up to five cards and
-a count of any others. Decline a card with `harness_decline` if your own call replaces it.
+The handoff lists up to five cards from other live sessions on this connection
+in `pending_cards`. Each row carries `session_id`, `card_id` and the card's
+task text in `task`. `additional_pending_cards` counts omitted cards. Decline
+a card your own call replaces and follow any terminal stop on the decline.
 
 For Claude Code, place the following entry in the project's `.mcp.json`.
 Set the named variables in the environment that launches the client.
@@ -1181,7 +1191,8 @@ An example exchange with a model containing levels L1 and L2:
 the displayed ID refuses a stale card with `card_changed` before the prompt.
 
 Reuse the returned session ID for each follow-up. Sessions live in the
-server's memory. `harness_decline` dismisses a card. `harness_status` takes
+server's memory. `harness_decline` dismisses a card or closes an open question
+form when the session has no card. `harness_status` takes
 an ID for the pending work and session usage totals, or no arguments for
 model routing, key availability, Revit reachability and the confirmation
 mode. A busy session returns status 409 and code `turn_in_progress`.
@@ -1380,7 +1391,8 @@ The harness checks written code for keys of eight or more characters from
 port's models file. A match blocks the proposal. A host that holds other keys, or uses its own model
 port, passes them as `Ports(..., secrets=lambda: [...])`. The same eight-character
 threshold applies to these values. When the harness reads a shorter nonempty
-host key, it emits a Python warning naming `Ports.secrets`. The value can
+host key, it emits a Python warning naming `Ports.secrets` once per supplied
+key set. The value can
 appear in output.
 
 `await harness.collect(harness.message, session, text)` binds the ports and

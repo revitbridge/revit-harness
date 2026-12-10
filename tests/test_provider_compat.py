@@ -82,6 +82,23 @@ def test_responses_short_key_in_text_passes_and_echoed_error_body_is_dropped(pro
     assert str(error.value) == "Model endpoint returned HTTP 400"
 
 
+@pytest.mark.parametrize("key,code,detail", [
+    ("x", "context_length_exceeded", "Model endpoint reported the response failed (context_length_exceeded)"),
+    ("long-fake-key-for-tests", "bad_long-fake-key-for-tests", "Model endpoint included a credential in its reply"),
+])
+def test_failed_responses_code_uses_registered_key_length(provider, runner, key, code, detail):
+    """Mutation: hide an ordinary failure code for key x, or expose a registered key echoed in that code."""
+    provider.replies.append({"status": "failed", "error": {"code": code}})
+
+    async def read():
+        settings = LLMSettings("https://fake.example/v1", "fake-model", key)
+        return [part async for part in stream_completion(settings, [], api="responses")]
+
+    with pytest.raises(llm_module.LLMError) as error:
+        runner.run(read())
+    assert str(error.value) == detail
+
+
 def test_responses_usage_mapping():
     assert parse_responses_usage(USAGE) == Usage(input=9668, output=255, cache_read=9594, cache_write=71)
     # No cache fields: unknown, never 0; output_tokens already holds the reasoning.

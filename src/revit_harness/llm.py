@@ -1069,7 +1069,7 @@ async def stream_responses(
         if image_bodies:
             raise LLMError("Model endpoint reported the response failed", status=502)
         error = data.get("error") if isinstance(data.get("error"), dict) else {}
-        if _error_echoes_key(str(error.get("code") or ""), llm.api_key):
+        if is_secret_key(llm.api_key) and _error_echoes_key(str(error.get("code") or ""), llm.api_key):
             raise LLMError("Model endpoint included a credential in its reply")
         code = clean_surrogates(str(error.get("code") or "unknown")[:100])
         raise LLMError(f"Model endpoint reported the response failed ({code})", status=502)

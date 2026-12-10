@@ -38,10 +38,18 @@ def data(events, name):
 
 
 def test_embedded_short_secret_warns_without_registering_or_rejecting_its_echo(harness):
-    """Mutation: silently discard a short host key, register it, or exempt an eight-character key."""
-    h = harness(secrets=lambda: ["fake007", "fake-key"])
+    """Mutation: warn on every read or only once ever, retain a short key, or exempt an eight-character key."""
+    supplied = ["fake007", "fake-key"]
+    h = harness(secrets=lambda: supplied)
     with pytest.warns(UserWarning, match="Ports.secrets.*too short") as notes:
         known = h.ports.known_secrets()
+        supplied.reverse()
+        assert h.ports.known_secrets() == known
+        supplied.append("fake-rotated-key")
+        assert "fake-rotated-key" in h.ports.known_secrets()
+        supplied.pop()
+        assert h.ports.known_secrets() == known
+    assert len(notes) == 2
     assert all("fake007" not in str(note.message) for note in notes)
     assert "fake007" not in known and "fake-key" in known
     assert not llm.has_credential("view fake007", "fake007") and llm.has_credential("view fake-key", "fake-key")

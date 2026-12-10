@@ -187,10 +187,20 @@ class BuildOptions:
         return cls(**values)
 
 
-def startup_models(path, allow_http, *, redactor=None, diagnostic=None):
-    """Register credentials and report short placeholders before other configuration output."""
+def _startup_notes(keys, messages, redactor, diagnostic):
     from revit_harness.trace import Redactor
 
+    redactor = redactor or Redactor()
+    redactor.add(*keys.values())
+    for message in [*short_key_notes(keys), *messages]:
+        if diagnostic is None:
+            print(redactor.clean_text(message), file=sys.stderr, flush=True)
+        else:
+            diagnostic(message)
+
+
+def startup_models(path, allow_http, *, redactor=None, diagnostic=None):
+    """Register credentials and report short placeholders before other configuration output."""
     messages = []
     models = None
     try:
@@ -198,14 +208,7 @@ def startup_models(path, allow_http, *, redactor=None, diagnostic=None):
                              diagnostic=messages.append)
         return models
     finally:
-        keys = configured_keys(models)
-        redactor = redactor or Redactor()
-        redactor.add(*keys.values())
-        for message in [*short_key_notes(keys), *messages]:
-            if diagnostic is None:
-                print(redactor.clean_text(message), file=sys.stderr, flush=True)
-            else:
-                diagnostic(message)
+        _startup_notes(configured_keys(models), messages, redactor, diagnostic)
 
 
 def build(options: BuildOptions, *, output=None, redactor=None, without_model=False):
@@ -219,13 +222,17 @@ def build(options: BuildOptions, *, output=None, redactor=None, without_model=Fa
     redactor = output.redactor if output is not None else redactor or Redactor()
     allow_http = options.allow_http or os.environ.get("LLM_ALLOW_HTTP") == "1"
     command = getattr(options, "command", None)
+    diagnostic = output.diagnostic if output is not None else None
     if command == "call" or without_model:
-        redactor.add(*configured_keys().values())
+        keys = configured_keys()
+        if command == "call":
+            _startup_notes(keys, (), redactor, diagnostic)
+        else:
+            redactor.add(*keys.values())
         models, registry, rows = None, Harness(), {}
         profile = registry.profile("lean")
     else:
-        models = startup_models(options.models, allow_http, redactor=redactor,
-                                diagnostic=output.diagnostic if output is not None else None)
+        models = startup_models(options.models, allow_http, redactor=redactor, diagnostic=diagnostic)
         registry = load_harness(options.harness or Path("harness.yml"), explicit=options.harness is not None)
         _profiles(registry, models)
         try:

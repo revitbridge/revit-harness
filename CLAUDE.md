@@ -160,7 +160,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Only register keys of eight or more characters for redaction, including host-supplied keys.
   For shorter values, commands that load models name the variable on stderr at startup.
   Keep these notes in `doctor` and `harness_status`. Warn about short keys from
-  `Ports.secrets` without including their values. Keep readiness independent of key length.
+  `Ports.secrets` once per supplied set without including their values. Structured CLI
+  calls also report short environment keys. Keep readiness independent of key length.
   Accept short placeholders in successful model replies and suppress HTTP error bodies
   that echo any key.
   Without a coder role, preserve the planner's request bytes except for redaction.
@@ -233,14 +234,18 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   2500 characters. Preserve the direct instructions and tool descriptions byte for byte. Delegate
   returns final text and complete forms and cards. Keep intermediate read results with the planner,
   including on exhaustion and repeats. Delegate reports write execution and the last failed tool run
-  independently of model text. Every delegate planning stop names its `stop_code` and hands the
-  task back through `next`. Before issuing a stop, check the live session's
-  ready card and open question. A pending card takes priority. Direct the caller
-  to decline it when this server cannot confirm planner cards. A stop with an open
-  form hands off and identifies the form and session. Answering it needs the planner.
+  independently of model text. Every delegate stop names its `stop_code`. Its `next`
+  directs the caller to take over or report to the designer. Before issuing a stop, check the live session's
+  ready card and open question. Check a pending card's confirmation reason in the
+  current request context. A standing block directs the caller to decline and says
+  why. Auto and never end a model write with a report to the designer, on both the
+  card and its decline. A stop with an open form hands off and identifies the form
+  and session. Answering it needs the planner. Decline the form if the caller's
+  own call replaces the request.
   Keep the previous profile when a requested profile is unknown or its model is
   unconfigured. On handoff, identify up to five pending cards in the connection's
-  other live sessions, summarize each and count the rest. Tell the caller to decline
+  other live sessions in structured rows with their task text and count the rest.
+  Keep model-authored task text out of `next`. Tell the caller to decline
   a card if its own call replaces it. Only listed planning and host failures permit
   a handoff. Caller errors give retry instructions. A last-call handoff keeps its bounded reason and nearest tools.
   Read code cards against the requested change before confirming. A result that needs a next step says it in `next`; no rule may depend on a

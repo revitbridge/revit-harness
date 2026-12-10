@@ -653,13 +653,16 @@ class Harness:
                 row["error" if failed else "execution"] = receipt
             return results
 
-    async def decline(self, session: Session) -> None:
+    async def decline(self, session: Session, *, form=False) -> None:
         """Dismiss the displayed proposal without issuing a token or starting a report."""
         if not session.bridge_turn.acquire(blocking=False):
             raise turn_in_progress()
         try:
-            session.ready_card = None
-            session.model_card = False
+            if form:
+                session.pending_form = None
+            else:
+                session.ready_card = None
+                session.model_card = False
         finally:
             session.bridge_turn.release()
 

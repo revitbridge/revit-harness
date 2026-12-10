@@ -306,15 +306,22 @@ class Ports:
     secrets: Callable[[], Iterable[str]] = tuple
     limit_advice: Callable[[ModelTarget], str] = limit_advice
     writes: WriteCounter = field(default_factory=WriteCounter, repr=False, compare=False)
+    _warned_key_sets: set[int] = field(default_factory=set, init=False, repr=False, compare=False)
+    _warning_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
 
     def known_secrets(self) -> frozenset[str]:
         """Key values this harness knows: what the host listed, the two environment keys and the
         keys of the model port's models file, read now so a rotated key is seen."""
-        supplied = set(self.secrets())
+        supplied = frozenset(self.secrets())
         if any(isinstance(key, str) and key and not is_secret_key(key) for key in supplied):
-            warnings.warn("A key supplied by Ports.secrets is too short to be treated as a secret "
-                          "and will not be hidden in output.")
-        keys = supplied.union(models.configured_keys().values())
+            stamp = hash(supplied)  # Do not retain rotated credentials for warning suppression.
+            with self._warning_lock:
+                warn = stamp not in self._warned_key_sets
+                self._warned_key_sets.add(stamp)
+            if warn:
+                warnings.warn("A key supplied by Ports.secrets is too short to be treated as a secret "
+                              "and will not be hidden in output.")
+        keys = set(supplied).union(models.configured_keys().values())
         entries = getattr(getattr(self.models, "models", None), "entries", None) or {}
         for entry in entries.values():
             try:
