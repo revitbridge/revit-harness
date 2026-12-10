@@ -13,13 +13,14 @@ from weakref import WeakValueDictionary
 from anyio import CancelScope
 
 from revit_harness import auto
+from revit_harness.batch_results import batch_data, batch_response
 from revit_harness.cards import OpenViewSpec
 from revit_harness.driver import message_language, form_reply, outcome
 from revit_harness.engine import Harness
 from revit_harness.entry import Entry
 from revit_harness.errors import ApiError, turn_in_progress
 from revit_harness.events import Event
-from revit_harness.lean_spec import check_batch_entry, load_pack, stored_spec
+from revit_harness.lean_spec import check_batch_entry, load_pack, require_stated_write, stored_spec
 from revit_harness.profiles import HarnessProfile
 from revit_harness.trace import Redactor
 
@@ -341,7 +342,7 @@ class Service:
         p = thread.proposal
         if self.approvals.mode == "none":
             return "approvals_off"
-        if session.model_card and (self.unattended or not self.approvals.person_present):
+        if (self.unattended or not self.approvals.person_present) and session.needs_card_review():
             return "lean_needs_person"
         if self.budget is not None and self.budget.exhausted:
             return "auto_budget"
@@ -542,12 +543,11 @@ class Service:
                 record = {"action": "run_tool", "tool": entry.tool, "params": entry.params, "success": False,
                           "host": revit.host, "scope": revit.scope, "channel": revit.channel, "error": receipt.get("error")}
                 try:
-                    receipt["evidence_id"] = await asyncio.to_thread(revit.ledger.append, redactor.clean(record))
+                    receipt["evidence_id"] = await asyncio.to_thread(revit.ledger.append, redactor.clean(batch_data(record)))
                 except OSError:
                     receipt.setdefault("warnings", []).append("Evidence could not be recorded.")
-            results.append({"tool": entry.tool, "params": entry.params, key: receipt})
-        return {"session_id": session.session_id, "state": "answered", "text": f"Processed {len(results)} reads.",
-                "results": results}
+            results.append(redactor.clean(batch_data({"tool": entry.tool, "params": entry.params, key: receipt})))
+        return await asyncio.to_thread(batch_response, session.session_id, results, revit.ledger)
 
     async def call(self, tool, params, task=None, dry_run=False, *, derived=()):
         sid = (await self.thread_start(profile="lean"))["thread_id"]
@@ -557,8 +557,12 @@ class Service:
 
     async def _call(self, thread, session, emit, tool, params, task, dry_run, derived):
         if self.approvals.mode == "unattended" and tool.casefold() in self.policy.excluded:
+            if derived:
+                require_stated_write(derived, builtin_read=self.read_only_pack(tool))
             raise ApiError(403, "excluded_tool", f"{tool} is excluded from unattended execution.")
-        stream = thread.harness.prepare_call(session, tool, params, task, derived=derived)
+        # MCP client mode delegates its permission UI to the client. It supplies no card review.
+        unattended = self.unattended or (self.approvals.mode == "person" and not self.approvals.person_present)
+        stream = thread.harness.prepare_call(session, tool, params, task, derived=derived, unattended=unattended)
         result = await self._drive(thread, session, emit, stream, structured=True)
         if "card" in result and not dry_run:
             prepared = result["card"]
@@ -588,8 +592,9 @@ class Service:
         return result
 
     def read_only_pack(self, tool):
-        pack = self.harness.ports.revit.store.load(tool) if tool else None
-        return bool(pack and pack.name == tool and pack.read_only)
+        revit = self.harness.ports.revit
+        pack = revit.store.load(tool) if tool else None
+        return bool(pack and pack.name == tool and revit.pack_origin(tool)[0] == "builtin" and pack.read_only)
 
     async def parameter_types(self, tool):
         async with self.harness.bound():

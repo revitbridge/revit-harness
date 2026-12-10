@@ -91,7 +91,7 @@ MAX_REVIEW_TOOLS = 20  # new tools in one review form
 REVIEW_REASON_CHARS = (20, 500)
 AGENT_REVIEW = "agent_review_required"
 AGENT_REVIEW_HOW = (
-    "The designer granted this tool or a wider scope. Review this card before execution. Check "
+    "The designer granted every change. Review this card before execution. Check "
     "that the designer's request calls for exactly this. If it does, call harness_confirm with this session_id, this "
     "card's card_id, review \"approve\" and review_reason "
     f"({REVIEW_REASON_CHARS[0]} to {REVIEW_REASON_CHARS[1]} characters saying why the request calls for it). No other "
@@ -410,8 +410,11 @@ TURN_RESULT = {
         "form": {"type": "object", "description": "Open questions, option labels and IDs."},
         "execution": {"type": "object", "description": "Revit execution receipt."},
         "results": {"type": "array", "description": "Ordered batch receipts or entry errors.",
-                    "items": {"type": "object", "required": ["tool", "params"], "properties": {
+                    "items": {"type": "object", "required": ["tool"],
+                              "anyOf": [{"required": ["params"]}, {"required": ["cut", "preview"]}], "properties": {
                         "tool": {"type": "string"}, "params": {"type": "object"},
+                        "cut": {"const": True}, "preview": {"type": "string", "description": "Bounded JSON of the full entry."},
+                        "evidence_warning": {"type": "string"},
                         "execution": {"type": "object"}, "error": {"type": "object"}}}},
         "confirm": {"type": "object", "description": "On refusal, the decision and its reason code."},
         "new_tools": {**TOOL_ROWS, "description": "Tools written and saved in this turn, pending the designer's review."},
@@ -960,8 +963,10 @@ class MCPHost:
                 self.refund()  # refused before anything was sent to Revit
             sid = getattr(exc, "thread_id", sid)
             result = error_result(sid, exc, self.output)
-            if result["code"] == "excluded_tool":
+            if result["code"] in ("excluded_tool", "lean_needs_person"):
                 result["confirm"] = {"allowed": False, "reason": result["code"]}
+            if isinstance(args, Call) and result["code"] == "lean_needs_person":
+                result["next"] = "Use an ask-mode server so the marked card can be reviewed."
             if step := self.next_step(result):
                 result["next"] = step
             if isinstance(args, Call) and result["code"] in ("invalid_args", "unknown_tool", "invalid_tool_name"):
@@ -981,8 +986,9 @@ class MCPHost:
         for tool in matched[:args.limit]:
             status = self.user_review(tool.name, records)
             why = self.careful(None, tool.name, status)
-            row = {**tool_row(tool), "writes": not tool.read_only, "careful": why is not None}
-            if tool.name == "get_element_geometry" and status == (None, False):  # the built-in, per user_review
+            builtin = status == (None, False)  # Only built-ins need neither a keep nor additional review.
+            row = {**tool_row(tool), "writes": not (builtin and tool.read_only), "careful": why is not None}
+            if tool.name == "get_element_geometry" and builtin:
                 for param in row["parameters"]:
                     if param["name"] == "element_id":
                         param["description"] = ("harness_call takes one integer ID. On a selection-target card, omission "
@@ -1076,10 +1082,9 @@ class MCPHost:
                 else str(spec.execution_projection()["tool"]))
         status = (None, False) if code or isinstance(spec, OpenViewSpec) else self.user_review(tool)
         careful = self.careful(spec, tool, status)
-        derived_write = structured and pack and not pack.read_only and any(p.source == "agent" for p in spec.parameters)
+        builtin_read = status == (None, False) and pack and pack.read_only
+        derived_write = structured and not builtin_read and any(p.source == "agent" for p in spec.parameters)
         user_reason, _ = status
-        tool_review = (derived_write and tool.casefold() in self.grants and user_reason is None
-                       and self.grantable(None, tool))
         if derived_write:
             careful = DERIVED_REASON if not careful else f"{DERIVED_REASON}; {careful}"
         # The per-tool grant never auto-executes code or a structured call. The wider grant covers every
@@ -1092,7 +1097,7 @@ class MCPHost:
         wide = project_grant or ctx.lifespan_context.allow_all or ALL_TOOLS in self.grants
         in_force = self.granted_runs < MAX_GRANTED_RUNS
         box = self.asking.get()
-        if careful and in_force and (wide or tool_review) and self.grantable(None, None):
+        if careful and in_force and wide and self.grantable(None, None):
             # Under the grant for every change a careful card is not shown to the designer: the
             # calling agent reviews it, and the run is recorded under the agent's own identity.
             reason = self.agent_review()
@@ -1118,7 +1123,7 @@ class MCPHost:
         options = [{"const": "decline", "title": "Decline"}, {"const": "once", "title": "Execute once"}]
         if grantable:
             options.append({"const": "tool", "title": f"Execute and grant eligible calls to {escape_controls(tool)} "
-                            f"including agent review of derived writes (up to {MAX_GRANTED_RUNS} runs)"})
+                            f"(up to {MAX_GRANTED_RUNS} runs)"})
         if grantable_all:
             options.append({"const": "all", "title": "Execute and grant every change, including planner choices and "
                             f"checked code (agent reviews careful changes and derived writes; up to {MAX_GRANTED_RUNS} runs)"})

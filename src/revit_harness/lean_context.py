@@ -79,11 +79,10 @@ def call_digest(spec):
     return hashlib.sha256(json.dumps(fields, sort_keys=True, default=str).encode("ascii")).hexdigest()
 
 
-def _bounded(text):
-    if len(text) <= EXECUTION_RESULT_CHARS:
+def bounded_result(text, shown):
+    if len(text) <= shown:
         return text
-    return (text[:EXECUTION_RESULT_CHARS]
-            + f" ... [cut by the host: {len(text)} characters in total, the first {EXECUTION_RESULT_CHARS} shown]")
+    return text[:shown] + f" ... [cut by the host: {len(text)} characters in total, the first {shown} shown]"
 
 
 def remember_execution(session, receipt, read_version=None, *, spec=None, direct_read=False):
@@ -101,10 +100,11 @@ def remember_execution(session, receipt, read_version=None, *, spec=None, direct
     clean_params = redactor.clean(params)
     params_text = json.dumps(clean_params, ensure_ascii=False, default=str)
     record = {"tool": one_line(redactor.clean(tool or "?"), 160), "success": success,
-              "params": clean_params if len(params_text) <= EXECUTION_RESULT_CHARS else _bounded(params_text)}
+              "params": (clean_params if len(params_text) <= EXECUTION_RESULT_CHARS
+                         else bounded_result(params_text, EXECUTION_RESULT_CHARS))}
     if success:
         text = redactor.clean_text(json.dumps(receipt.get("result"), ensure_ascii=False, default=str))
-        record["result"] = _bounded(text)
+        record["result"] = bounded_result(text, EXECUTION_RESULT_CHARS)
     else:
         errors = [receipt.get("error"), receipt.get("message"), *(receipt.get("preconditions_failed") or [])]
         record["error"] = redactor.clean_text(one_line("; ".join(str(e) for e in errors if e) or "failed", 600))
@@ -162,7 +162,7 @@ def pack_line(pack):
         params.append(token)
     description = re.sub(r"^(Read only|View only)\.\s*", "", " ".join(pack["description"].split()))
     sentence = re.split(r"(?<!e\.g\.)(?<=[.!?\u3002])\s+|[;\uff1b]", description, maxsplit=1)[0]
-    marker = " [read-only]" if pack["read_only"] else " [UI]" if pack.get("ui_only") else ""
+    marker = " [read-only]" if builtin and pack["read_only"] else " [UI]" if pack.get("ui_only") else ""
     description = shorten(sentence, 100, placeholder="...") if builtin else one_line(sentence, 80)
     return f"{one_line(pack['name'], 80)}({', '.join(params)}){marker} {description}".rstrip()
 

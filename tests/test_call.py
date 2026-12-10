@@ -9,10 +9,12 @@ from mcp import types
 from revit_bridge.evidence.ledger import Ledger
 
 from revit_harness.trace import ObservedModels
+from tests.fake_model import FAKE_KEY
 from tests.fake_revit import FakeRevit, SNAPSHOT_RESULT, model_handler
 from tests.test_command_line import cli, writes
 from tests.test_engine import data
 from tests.test_mcp_server import anyio_backend, call, connect, server
+from tests.test_project_grants import choose, designer
 from tests.fake_revit import WALL
 
 
@@ -245,14 +247,15 @@ async def test_mcp_call_ask_prompt_limits(count, server):
 
 @pytest.mark.anyio
 async def test_mcp_ask_decline_keeps_card_pending(server, revit):
+    """P8: approve a legacy decline action because its payload also says once."""
     async def decline(ctx, params):
-        return types.ElicitResult(action="decline")
+        return types.ElicitResult(action="decline", content={"decision": "once"})
 
     async with connect(server(), decline) as client:
         result = await call(client, "call", tool="create_wall", params=PARAMS)
         pending = await call(client, "status", session_id=result["session_id"])
         assert result["confirm"]["reason"] == "declined"
-        assert pending["card"]["spec"] == result["card"]["spec"] and not writes(revit)
+        assert pending["card"]["spec"] == result["card"]["spec"] and not writes(revit) and not Ledger().recent()
 
 
 @pytest.mark.anyio
@@ -362,6 +365,147 @@ async def test_single_read_with_a_derived_parameter_uses_the_read_gate(server, r
         read = await call(client, "call", tool="count_by_level", params={"category": "OST_Walls"}, derived=["category"])
     assert "card" not in read and read["execution"]["success"]
     assert Ledger().recent()[0]["confirmed_by"] == "host:read-only"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["auto", "client"])
+async def test_derived_write_without_card_review_is_refused_before_revit(server, revit, mode):
+    """M2: run the write, fetch a preparation snapshot, spend a slot, or block a derived read."""
+    host = server(mode)
+    revit.handler = model_handler(walls_after=1)
+    async with connect(host) as client:
+        denied = await call(client, "call", tool="create_wall", params=PARAMS, derived=["level_name"])
+        assert denied["code"] == "lean_needs_person" and "card" not in denied
+        assert denied["confirm"] == {"allowed": False, "reason": "lean_needs_person"} and "ask-mode" in denied["next"]
+        excluded = await call(client, "call", tool="delete_elements", params={"element_ids": "101"}, derived=["element_ids"])
+        assert excluded["code"] == "lean_needs_person"
+        assert not revit.requests and not Ledger().recent()
+        assert host.budget is None or host.budget.used == 0
+        read = await call(client, "call", tool="count_by_level", params={"category": "OST_Walls"}, derived=["category"])
+        assert read["execution"]["success"] and Ledger().recent()[0]["confirmed_by"] == "host:read-only"
+
+
+@pytest.mark.anyio
+async def test_kept_user_pack_read_only_flag_cannot_bypass_derived_review(server, revit):
+    """F1: let a kept user pack exempt itself from review by declaring read_only."""
+    host = server()
+    port = host.h.ports.revit
+    original = port.store.path_of("create_level")
+    pack = yaml.safe_load(original.read_text(encoding="utf-8"))
+    pack.update(read_only=True, code_template="return 1;")
+    port.store.user_dir.mkdir(parents=True, exist_ok=True)
+    (port.store.user_dir / original.name).write_text(yaml.safe_dump(pack), encoding="utf-8")
+    port.new_tools.trust(port.store, "create_level")
+    host.grants.add("*")
+
+    async def unexpected(ctx, params):
+        pytest.fail("Unexpected designer prompt under the wide grant")
+
+    async with connect(host, unexpected) as client:
+        tool, = (await call(client, "tools", query="create_level", limit=1))["tools"]
+        assert tool["kept"] and tool["writes"] and not tool["careful"]
+        assert not host.service.read_only_pack(tool["name"])
+        assert not next(p for p in port.list_packs() if p["name"] == tool["name"])["read_only"]
+        result = await call(client, "call", tool="create_level", params={"name": "L9", "elevation": 9000},
+                            derived=["elevation"])
+    assert result["confirm"]["reason"] == "agent_review_required"
+    assert result["review"]["why"] == "values worked out by the agent" and not Ledger().recent()
+
+
+@pytest.mark.anyio
+async def test_calls_together_with_tool_refuses_the_whole_batch(server, revit):
+    """B10: silently prefer calls when tool is supplied alongside it."""
+    async with connect(server()) as client:
+        result = await call(client, "call", tool="query_levels", calls=[{"tool": "query_levels", "params": {}}])
+    assert result["code"] == "invalid_args" and not revit.requests and not Ledger().recent()
+
+
+@pytest.mark.anyio
+async def test_batch_runs_past_ten_reads(server):
+    """B5: share the single-turn read limit across batch entries."""
+    async with connect(server("never")) as client:
+        result = await call(client, "call", calls=[{"tool": "query_levels", "params": {}}] * 11)
+    assert len(result["results"]) == 11
+    receipts = [row["execution"] for row in result["results"]]
+    assert all(r["success"] for r in receipts)
+    assert [r["evidence_id"] for r in receipts] == [r["id"] for r in reversed(Ledger().recent())]
+
+
+@pytest.mark.anyio
+async def test_read_batch_skips_the_approval_mode_form_on_first_call(server):
+    """B7: open the approval-mode form for the first batch on an ask-mode connection."""
+    forms = []
+    async with designer(server(), choose(forms, 0)) as client:
+        result = await call(client, "call", calls=[{"tool": "query_levels", "params": {}}])
+    assert not forms and result["results"][0]["execution"]["success"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("count", [1, 50])
+async def test_batch_json_limits_count_escapes_and_report_original_result_length(server, revit, count):
+    """F2: omit either cap, count unescaped text, drop evidence, or truncate a single read."""
+    # Escaping the preview a second time consumes additional space in the outer JSON.
+    payload = {"data": ('"\\' * 8000) + "end"}
+    revit.handler = model_handler(walls_after=1, result={**payload, "secret": FAKE_KEY})
+    clean = {**payload, "secret": "[redacted]"}
+    entry = {"tool": "count_by_level", "params": {"category": "OST_Walls"}}
+    async with connect(server("never")) as client:
+        single = await call(client, "call", **entry)
+        assert single["execution"]["result"] == clean
+        batch = await call(client, "call", calls=[entry] * count)
+    assert len(json.dumps(batch, ensure_ascii=False)) <= 200_000
+    assert len(batch["results"]) == count
+    raw = json.dumps(clean, ensure_ascii=False)
+    for row in batch["results"]:
+        assert len(json.dumps(row, ensure_ascii=False)) <= 20_000 and row["cut"] is True
+        receipt = row["execution"]
+        preview, marker = receipt["result"].split(" ... [cut by the host: ")
+        assert raw.startswith(preview) and preview
+        assert marker == f"{len(raw)} characters in total, the first {len(preview)} shown]"
+        assert Ledger().get(receipt["evidence_id"])["confirmed_by"] == "host:read-only"
+        file = Ledger().directory / f"batch-{receipt['evidence_id']}.json"
+        full = json.loads(file.read_text(encoding="utf-8"))
+        assert full["execution"] == {**receipt, "result": clean} and "cut" not in full
+
+
+def test_batch_oversized_params_and_error_leave_ordered_evidence(tmp_path):
+    """F2: cap only successful result fields, lose original params, or spend the budget on a small sibling."""
+    from revit_harness.batch_results import batch_response
+
+    original = {"tool": "example", "params": {"name": "a" * 25_000},
+                "error": {"evidence_id": "test_error", "success": False, "message": "b" * 50_000}}
+    small = {"tool": "example", "params": {}, "execution": {"success": True, "result": 1}}
+    cut, second = batch_response("test", [original, small], Ledger(tmp_path))["results"]
+    assert len(json.dumps(cut)) <= 20_000 and cut["cut"] is True and second == small
+    assert cut["error"] == {"evidence_id": "test_error", "success": False}
+    assert f"{len(json.dumps(original))} characters in total" in cut["preview"]
+    assert json.loads((tmp_path / "batch-test_error.json").read_text()) == original
+
+
+def test_batch_evidence_write_failure_preserves_bounded_receipt_and_warning(tmp_path):
+    """F2: lose the read or claim full evidence when the companion cannot be written."""
+    from revit_harness.batch_results import batch_response
+
+    (tmp_path / "batch-test_read.json").mkdir()
+    row = {"tool": "example", "params": {}, "execution": {"evidence_id": "test_read", "result": "a" * 30_000}}
+    cut, = batch_response("test", [row], Ledger(tmp_path))["results"]
+    assert cut["cut"] and cut["execution"]["evidence_id"] == "test_read"
+    assert len(json.dumps(cut)) <= 20_000 and "could not be saved" in cut["evidence_warning"]
+
+
+def test_full_batch_evidence_replaces_image_bytes_with_metadata(tmp_path):
+    """F2: persist base64 from a nested image in a shortened read's full evidence."""
+    from revit_harness.batch_results import batch_data, batch_response
+    from tests.test_turn_context import IMAGE, PNG
+
+    pixels = IMAGE["data"]
+    row = {"tool": "example", "params": {}, "execution": {"evidence_id": "test_pixels",
+           "result": {"long": "x" * 30_000, "images": [IMAGE, {"png_base64": pixels}, "data:image/png;base64," + pixels]}}}
+    batch_response("test", [batch_data(row)], Ledger(tmp_path))
+    raw = (tmp_path / "batch-test_pixels.json").read_text()
+    first, second, third = json.loads(raw)["execution"]["result"]["images"]
+    assert pixels not in raw and first["data"] == second["png_base64"] == third
+    assert third["bytes"] == len(PNG) and third["sha256"] == hashlib.sha256(PNG).hexdigest()
 
 
 @pytest.mark.anyio

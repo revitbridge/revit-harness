@@ -17,7 +17,7 @@ uv run revit-harness check --models models.example.yml --harness harness.example
 - `models.py` resolves the planner and named model entries. `profiles.py` loads lean variants and budgets. `llm.py` implements the model transport. `trace.py` records usage and optional redacted request bodies.
 - `ports.py` binds dependencies to the consuming task. `local.py` implements the Revit port, `packs.py` adapts bridge pack data and `direct_reads.py` executes built-in read-only packs. Tests use a private TCP fake in `tests/fake_revit.py`.
 - `session.py` holds bounded conversation state. `questions.py` verifies form answers. `entry.py` supplies client approval hints. `events.py` serializes events and `driver.py` composes form replies and turn outcomes.
-- `service.py` owns threads, streaming, approval decisions and cancellation. `auto.py` holds structured-call exclusions and the execution budget. `app_server.py` exposes the protocol as JSON-RPC over stdio.
+- `service.py` owns threads, streaming, approval decisions and cancellation. `batch_results.py` bounds read receipts and saves their full evidence on a cut. `auto.py` holds structured-call exclusions and the execution budget. `app_server.py` exposes the protocol as JSON-RPC over stdio.
 - The terminal (`cli.py`, `console.py`), MCP (`mcp_server.py`) and `bench/` are service clients. The bench measures tasks in fresh sessions and compares saved results.
 
 ## Hard constraints
@@ -59,17 +59,24 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   it returns `agent_review_required` and runs only through `harness_confirm` with the session
   id, the card id, `review` and a reason. `harness_call` and `harness_code` take no review.
   A structured write with a derived value shows `source: agent` and `agent:derived`
-  on the card and in the approval prompt. It requires the same agent review under
-  any applicable tool, conversation or project grant. A per-tool grant never
-  automatically executes a structured call. Without an applicable grant, `review`
-  changes nothing. A reserved run that is refused before it is sent
+  on the card and in the approval prompt. With a per-tool grant or no grant, the
+  designer approves each structured write in ask mode. Conversation and project
+  grants require agent review for derived writes. Without a wide grant, `review`
+  changes nothing. Only built-in packs qualify for read-only handling. Auto and
+  client modes refuse a derived write with `lean_needs_person` before contacting
+  Revit or recording evidence. A reserved run that is refused before it is sent
   does not count. Both grants end after `MAX_GRANTED_RUNS` runs until renewed
   in a prompt. Structured calls honour the unattended exclusions before contacting Revit
   and share the MCP server's process-wide unattended execution budget.
   A `calls` batch takes 1-50 direct built-in reads. Validate all entries before
   contacting Revit, reject selection targets, and recheck direct-read eligibility
   at execution. Return one ordered receipt or error per entry and continue after
-  an individual read fails. A batch never creates an approval card.
+  an individual read fails. Limit each returned entry to 20,000 JSON characters
+  and the batch response to 200,000. Mark shortened entries with `cut: true`
+  and the session memory's original-length and shown-length marker. Keep the
+  complete redacted entry in `batch-<evidence_id>.json` beside its ledger.
+  Report a companion write failure in `evidence_warning`.
+  A batch never creates an approval card.
   Keep the card pending if a prompt fails. Client mode requires the owner's
   per-call permission prompt for structured calls. Never accept a caller-provided confirmer.
   The one exception is the MCP approval prompt in ask mode: it may return `service.Approved`
@@ -140,8 +147,10 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Only the designer's approval-mode form can create a project grant. Decline or close means
   ask each time. Resolve the complete project from client-declared file roots. Offer the project
   choice only for eligible roots and a writable store. Exclude the user's home, shallow
-  roots, UNC share roots and whole-volume mount roots. Resolve loopback drive shares
-  to their local drive paths first. Show the full folder paths in the form. Store the digest and
+  roots, UNC share roots and whole-volume mount roots. Normalize local-hostname
+  and numeric loopback aliases, including short IPv4 forms, without a network
+  lookup. Resolve their drive shares to local paths before checking the root.
+  Show the full folder paths in the form. Store the digest and
   redacted leaf labels, client and creation time outside repositories. Project grants expire
   after 30 days. A creation time more than a day ahead is invalid. An unreadable or
   corrupt grant store authorizes nothing. Back up malformed data on update, retain

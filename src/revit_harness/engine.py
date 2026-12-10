@@ -347,7 +347,7 @@ class Harness:
                 async for event in stream:
                     yield event
 
-    async def prepare_call(self, session, tool, params, task=None, *, derived=(), read_only=False):
+    async def prepare_call(self, session, tool, params, task=None, *, derived=(), read_only=False, unattended=None):
         """Prepare a structured call on its own session, without resolving a model."""
         with self._turn(session):
             if session.turns and not read_only:
@@ -359,7 +359,8 @@ class Harness:
             session.language = "zh" if session.chinese else "en"
             try:
                 result = await lean_spec.run_pack(tool, params, tool if task is None else task, session, direct=True,
-                                                  derived=derived, read_only=read_only)
+                                                  derived=derived, read_only=read_only,
+                                                  unattended=self._options(unattended).unattended)
             except ValueError as exc:
                 raise ApiError(422, "invalid_args", str(exc)) from None
             if result.spec_event:
@@ -433,8 +434,8 @@ class Harness:
             card = session.ready_card
             if not card or card[0] != self.ports.revit.scope:
                 raise ApiError(422, "not_ready", "There is no ready card for this device.")
-            if session.model_card and self._options(unattended).unattended:
-                raise ApiError(422, "lean_needs_person", "A person must confirm this lean proposal.")
+            if self._options(unattended).unattended and session.needs_card_review():
+                raise ApiError(422, "lean_needs_person", "This card requires review before execution.")
             revit = self.ports.revit
             spec, pack = _validate_card(session, card[1])
             if expected is not None and spec.spec_hash() != expected:

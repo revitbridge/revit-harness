@@ -73,6 +73,10 @@ class Session:
     def active(self) -> bool:
         return self.service_turn or self.bridge_turn.locked()
 
+    def needs_card_review(self) -> bool:
+        return self.model_card or (self.ready_card is not None and any(
+            p.get("source") == "agent" for p in self.ready_card[1].get("parameters", [])))
+
     def is_expired(self) -> bool:
         return not self.active() and (time.time() - self.last_active) > TTL_SECONDS
 

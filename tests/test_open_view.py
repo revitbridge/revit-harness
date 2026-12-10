@@ -472,7 +472,7 @@ def test_open_view_release_notes_and_tool_list():
 @pytest.mark.anyio
 async def test_mcp_the_designer_can_stop_being_asked_for_one_tool(server, model, revit):
     """The grant is the designer's answer in the client's prompt. Mutations: grant on a refusal,
-    grant another tool, keep no limit on runs, or hide the grant from status."""
+    grant every tool on a tool choice (P7), keep no limit on runs, or hide the grant from status."""
     from revit_harness import mcp_server
     from tests.fake_revit import WALL
 
@@ -492,6 +492,9 @@ async def test_mcp_the_designer_can_stop_being_asked_for_one_tool(server, model,
     async with connect(host, answer) as client:
         assert (await switch(client))["confirm"]["reason"] == "declined" and not host.grants
         assert (await switch(client))["execution"]["success"] and host.grants == {"open_view"}
+        assert (await call(client, "status"))["session_grants"] == ["open_view"]
+        tool_option = next(o for o in asked[-1].requested_schema["properties"]["decision"]["oneOf"] if o["const"] == "tool")
+        assert "derived" not in tool_option["title"]
         assert "tool" in approval_options(asked[0]) and len(asked) == 2
         for _ in range(mcp_server.MAX_GRANTED_RUNS):  # no prompt while the grant lasts
             assert (await switch(client))["execution"]["success"]

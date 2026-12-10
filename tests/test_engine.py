@@ -37,6 +37,22 @@ def data(events, name):
     return [event.data for event in events if event.name == name]
 
 
+def test_unattended_confirm_cannot_run_a_prepared_derived_write(harness, runner, revit):
+    """M2: bypass the unattended gate by confirming a derived card prepared in person mode."""
+    from revit_bridge.evidence.ledger import Ledger
+
+    h = harness()
+    session = h.session()
+    prepared = runner.run(h.collect(h.prepare_call, session, "create_level", {"name": "L3", "elevation": 3000},
+                                    derived=["elevation"]))
+    assert data(prepared, "spec")
+    before = len(revit.requests)
+    with pytest.raises(ApiError) as exc:
+        runner.run(h.collect(h.confirm, session, unattended=True))
+    assert exc.value.payload["error"] == "lean_needs_person"
+    assert len(revit.requests) == before and not Ledger().recent()
+
+
 def test_message_length_checked_before_turn_lock(harness, runner, model):
     h = harness()
     s = h.session()

@@ -101,7 +101,7 @@ def tool_listing(tool, store: ToolStore, *, catalog: bool = False) -> dict:
             for p in tool.parameters
         ],
         "origin": origin,
-        "read_only": tool.read_only,
+        "read_only": origin == "builtin" and tool.read_only,
     }
     if catalog:
         item.update(display_name=tool.display_name, applies_when=tool.applies_when)

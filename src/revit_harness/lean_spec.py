@@ -168,6 +168,11 @@ def check_derived(params, derived):
         raise ValueError("derived must name supplied parameters: " + ", ".join(unknown))
 
 
+def require_stated_write(derived, *, builtin_read):
+    if derived and not builtin_read:
+        raise ApiError(422, "lean_needs_person", "A structured write with agent-derived values requires review.")
+
+
 def direct_reader(pack, builtin, target):
     return builtin and pack.read_only and pack.name != "delete_selected" and target is None
 
@@ -186,7 +191,8 @@ def check_batch_entry(tool, params, derived):
         raise ValueError(", ".join(problems))
 
 
-async def prepare_pack(tool, params, task, session, *, reads=None, direct=False, derived=(), read_only=False):
+async def prepare_pack(tool, params, task, session, *, reads=None, direct=False, derived=(), read_only=False,
+                       unattended=False):
     """Build and validate the same pack spec for model proposals and structured calls."""
     revit = current().revit
     pack = load_pack(tool)
@@ -199,6 +205,8 @@ async def prepare_pack(tool, params, task, session, *, reads=None, direct=False,
     if read_only and reader is None:
         raise ValueError("no longer a direct built-in read")
     check_derived(params, derived)
+    if unattended:
+        require_stated_write(derived, builtin_read=builtin and pack.read_only)
     selection_target = name == "delete_selected" or target is not None
     # Keep the selection recheck for user packs, but let them interpret their own defaults.
     selection_param = target if builtin and target and optional_element_pick(target) else None
@@ -303,7 +311,8 @@ async def read_prepared(outcome, session, reads):
     return ToolOutcome(result, read_tool=name)
 
 
-async def run_pack(tool, params, task, session, *, reads=None, direct=False, derived=(), read_only=False):
+async def run_pack(tool, params, task, session, *, reads=None, direct=False, derived=(), read_only=False,
+                   unattended=False):
     outcome = await prepare_pack(tool, params, task, session, reads=reads, direct=direct, derived=derived,
-                                 read_only=read_only)
+                                 read_only=read_only, unattended=unattended)
     return await read_prepared(outcome, session, reads) if outcome.read_tool else outcome

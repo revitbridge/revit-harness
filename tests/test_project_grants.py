@@ -1,6 +1,7 @@
 """Project identity and approval scope over an in-memory MCP connection."""
 import asyncio
 import json
+import socket
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PureWindowsPath
@@ -43,26 +44,50 @@ def choose(forms, choice):
     return answer
 
 
-@pytest.mark.parametrize("scope", ["tool", "conversation", "project"])
-async def test_a_derived_write_requires_review_under_each_matching_grant(server, scope):
-    """Mutations: auto-execute a derived write, review a stated write, or record the grant as its reviewer."""
-    host, forms = server(), []
+@pytest.mark.parametrize("scope", ["none", "tool", "conversation", "project"])
+@pytest.mark.parametrize("derived", [False, True], ids=["stated", "derived"])
+@pytest.mark.parametrize("careful", [False, True], ids=["ordinary", "careful"])
+async def test_derived_write_never_weakens_the_stated_decision(server, scope, derived, careful):
+    """M1: substitute agent review for a designer prompt, skip review, or charge the wrong identity."""
+    host, prompts = server(), []
+    args = {"tool": "load_family", "params": {"path": "C:/example/Chair.rfa"}} if careful else LEVEL
+    name = "path" if careful else "elevation"
     if scope == "tool":
-        host.grants.add("create_level")
-    async with designer(host, choose(forms, 2 if scope == "project" else 1), uris=[URI]) as client:
-        held = await call(client, "call", **LEVEL, derived=["elevation"])
-        assert held["confirm"]["reason"] == "agent_review_required" and not identities()
-        assert held["review"]["why"] == "values worked out by the agent"
-        ids = {"session_id": held["session_id"], "card_id": held["card"]["card_id"]}
-        assert (await call(client, "confirm", **ids, review="approve"))["confirm"]["reason"] == "agent_review_required"
-        assert not identities()
-        done = await call(client, "confirm", **ids, review="approve", review_reason=REASON)
-        assert done["agent_reviewed"] and identities() == ["agent:mcp-review"]
-        stated = await call(client, "call", **LEVEL)
-        assert "execution" in stated and "agent_reviewed" not in stated
-        assert sum("decision" in fields for fields in forms) == (scope == "tool")
-        assert identities()[0] == {"tool": "designer:mcp-call", "conversation": "designer:mcp-call-grant",
-                                   "project": "designer:mcp-call-project-grant"}[scope]
+        host.grants.add(args["tool"])
+    choose_scope = choose([], {"none": 0, "tool": 0, "conversation": 1, "project": 2}[scope])
+
+    async def answer(ctx, params):
+        if "decision" in params.requested_schema["properties"]:
+            prompts.append(params.message)
+        return await choose_scope(ctx, params)
+
+    async with designer(host, answer, uris=[URI]) as client:
+        result = await call(client, "call", **args, **({"derived": [name]} if derived else {}))
+        if prompts:
+            decision = "designer"
+            prompt, = prompts
+            line = next(line for line in prompt.splitlines() if line.strip().startswith(name + " ="))
+            assert ("agent:derived" in line) == derived
+            assert identities() == ["designer:mcp-call"]
+        elif result.get("granted"):
+            decision = "runs"
+            assert identities() == [{"conversation": "designer:mcp-call-grant",
+                                     "project": "designer:mcp-call-project-grant"}[scope]]
+        else:
+            decision = "review"
+            assert result["confirm"]["reason"] == "agent_review_required" and not identities()
+            assert ("values worked out by the agent" in result["review"]["why"]) == derived
+            ids = {"session_id": result["session_id"], "card_id": result["card"]["card_id"]}
+            assert (await call(client, "confirm", **ids, review="approve"))["confirm"]["reason"] == "agent_review_required"
+            assert not identities()
+            result = await call(client, "confirm", **ids, review="approve", review_reason=REASON)
+            assert result["agent_reviewed"] and identities() == ["agent:mcp-review"]
+        assert "execution" in result
+    stated, marked = (("designer", "designer") if scope in ("none", "tool") else
+                      ("review", "review") if careful else ("runs", "review"))
+    assert decision == (marked if derived else stated)
+    strength = ["runs", "review", "designer"]
+    assert strength.index(decision) >= strength.index(stated)
 
 
 async def test_unanswered_mode_releases_conversation_before_any_model_call(server, model):
@@ -447,10 +472,13 @@ def test_windows_home_comparison_ignores_drive_and_folder_case(monkeypatch):
     assert project_from_roots(["file:///c:/users/designer/Studio"], str).label == "Studio"
 
 
-@pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "127.0.0.2", "[::1]"])
+@pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "127.0.0.2", "[::1]", "127.1", "0177.1",
+                                 "0x7f000001", "2130706433", "[::ffff:127.0.0.1]", "dEsIgN-PC."])
 def test_loopback_drive_share_uses_local_depth_home_and_identity(monkeypatch, host):
-    """Mutations: count the administrative share as a directory, or give a local project a second digest."""
+    """F3: allow home via a numeric alias or local hostname, resolve DNS, or give its child a second digest."""
     monkeypatch.setattr(Path, "home", lambda: PureWindowsPath("C:/Users/Designer"))
+    monkeypatch.setattr(socket, "gethostname", lambda: "Design-PC")
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *args: pytest.fail("Unexpected network lookup"))
     base = f"file://{host}/c$"
     for suffix in ("", "/Users", "/users/designer/", "/../Users/Designer"):
         assert project_from_roots([base + suffix], str) is None

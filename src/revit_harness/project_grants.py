@@ -4,6 +4,7 @@ import json
 import ntpath
 import posixpath
 import re
+import socket
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from ipaddress import ip_address
@@ -25,30 +26,38 @@ class Project:
 
 
 def _loopback(authority):
-    authority = authority.removesuffix(".")
-    if authority == "localhost":
+    if not authority:
+        return False
+    authority = authority.removesuffix(".").casefold()
+    if authority in ("localhost", socket.gethostname().removesuffix(".").casefold()):
         return True
     if authority.startswith("[") and authority.endswith("]"):
         authority = authority[1:-1]
     elif ":" in authority:
         return False
     try:
-        return ip_address(authority).is_loopback
+        address = ip_address(authority)
     except ValueError:
-        return False
+        # Numeric-only conversion also accepts short, octal and hexadecimal IPv4.
+        if not re.fullmatch(r"[0-9a-fx.]+", authority):
+            return False
+        try:
+            address = ip_address(socket.inet_aton(authority))
+        except OSError:
+            return False
+    return (getattr(address, "ipv4_mapped", None) or address).is_loopback
 
 
 def _normalized_root(authority, path):
+    local = _loopback(authority)
     normalized = posixpath.normpath(path)
     # Anchor parents at the drive even if the first component below it is "..".
     drive = DRIVE_PATH.fullmatch(path) or DRIVE_PATH.fullmatch(normalized)
     if drive:
         letter, marker, tail = drive.groups()
-        if marker == ":" or _loopback(authority):
+        if marker == ":" or local:
             normalized = "/" + letter + ":" + posixpath.normpath("/" + (tail or "").lstrip("/"))
-            if marker == "$":
-                authority = ""
-    return ("" if authority == "localhost" else authority), normalized
+    return ("" if local else authority), normalized
 
 
 def project_from_roots(uris, clean):

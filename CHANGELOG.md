@@ -14,12 +14,19 @@
 - `harness_call` accepts ordered batches of 1-50 direct built-in reads.
   Preflight rejects ineligible entries before execution. Each admitted read
   returns its own evidence and later entries run even if an earlier one fails.
+  Batch replies allow 20,000 JSON characters per entry and 200,000 overall.
+  Shortened entries carry `cut: true` and a preview with the original length.
+  Their full redacted receipts are saved alongside the bridge ledger under the same evidence ID.
   The geometry tool listing distinguishes one explicit ID from a multi-element
   Revit selection.
 - The calling agent may pass values it calculated to `harness_call` and must
   list their parameter names in `derived`. The card and approval prompt show
-  `agent:derived`. Under a matching tool, conversation or project grant, a
-  derived write requires agent review and records `agent:mcp-review`.
+  `agent:derived`. A per-tool grant prompts the designer for each structured
+  write. A conversation or project grant requires agent review for derived
+  writes and records `agent:mcp-review`. Auto and client modes refuse derived
+  writes before contacting Revit. Only built-in packs qualify for read-only handling.
+- Project roots recognize short numeric loopback addresses and the local
+  machine name in drive-share paths. Home and drive-depth checks use the local path.
 
 - `revit-harness doctor` reports in one read-only pass the version and path
   of the executable, the model routing and whether its key is present, whether
@@ -39,14 +46,13 @@
   can vouch for: switching the view, or a tool card where every value is the
   tool's declared default or the designer's own selection in Revit. A value
   that occurs in the request text does not qualify, nor does a selection the
-  assistant set, a structured call or written code. A structured write with
-  derived values goes to agent review under an applicable tool grant. Tools on the exclusion list are never
+  assistant set, a structured call or written code. Tools on the exclusion list are never
   granted. After 20 runs the designer is asked again. `harness_status` lists
   the grants as `session_grants`.
 - The same prompt offers a grant for every change until this server
   restarts. That grant also covers values the model chose, structured calls
-  and newly written code: the harness still checks types, units and Revit
-  choices, but nobody reads the card. Careful cards are not run unseen under
+  and newly written code. The harness checks types, units and Revit choices.
+  Ordinary cards run immediately. Careful cards are not run unseen under
   it: tools on the exclusion list, `set_parameter`, `change_type`,
   `change_type_by_name`, `load_family`, `link_cad`, `link_revit_model`, tools
   that are not built in and code that may delete, that calls by name at

@@ -525,6 +525,14 @@ user pack, selection target or invalid parameter list rejects the whole batch
 with `invalid_args` before the first read. Ordered `results` contain the original
 `tool` and `params` and either an `execution` receipt or an `error`. Each read
 has its own ledger evidence ID. An individual read failure leaves later reads running.
+Each returned entry fits in 20,000 JSON characters and the whole batch fits in
+200,000. A shortened entry carries `cut: true`. Its receipt's `result` becomes a
+JSON text prefix ending in ` ... [cut by the host: N characters in total, the first K shown]`.
+If receipt metadata or parameters alone exceed the budget, the entry's `preview`
+covers the full row and an oversized `params` object is omitted.
+Look up the full redacted entry in `batch-<evidence_id>.json` in the ledger
+directory. The bridge ledger row retains its result summary. An
+`evidence_warning` on the entry reports a failure to save the full copy.
 
 One card ends the turn. A second write or
 form in the same message prevents either from being released. After confirmation,
@@ -871,8 +879,8 @@ The owner sets the mode when registering the server.
 | `--confirm` | Approval for `harness_call` writes and `harness_confirm` proposals |
 | --- | --- |
 | `ask` (default) | The client shows the tool, an indented line per parameter and a labeled task when present. String values appear in double quotes, followed by any unit and server annotation. Choosing **Execute once** or an offered grant executes the change. When the client advertises a prompt and then fails it, the refusal carries the client's error in `confirm.detail`. For a client that cannot ask at all, the owner can set `REVIT_HARNESS_WINDOW=1` (Windows, off by default): the harness then asks in its own window on the designer's desktop: OK and Cancel, Cancel as the default, no keyboard shortcut approves, 120-second limit. A program that controls the desktop could still click it. A decline, cancellation, timeout or unavailable prompt leaves the card pending. |
-| `auto` | With `harness_call`, the calling agent is responsible for the values it passes. The harness checks types, Revit choices and the exclusion list. It cannot tell whether the designer meant those values. Eligible writes use the server budget. Model cards receive `lean_needs_person`. |
-| `client` | The owner configures the client to prompt the designer before every `harness_call` and `harness_confirm`. A lean model card requires `ask` and returns `lean_needs_person` in client mode. |
+| `auto` | Eligible structured writes with stated values use the server budget. The harness checks types, Revit choices and the exclusion list. Model cards and structured writes with derived values receive `lean_needs_person`. |
+| `client` | The owner configures the client to prompt the designer before every `harness_call` and `harness_confirm`. The harness receives no per-card review from that prompt. Model cards and structured writes with derived values receive `lean_needs_person`. |
 | `never` | The server displays cards and refuses their execution. Direct built-in reads are available. |
 
 The ledger records the execution route in `confirmed_by`.
@@ -906,8 +914,10 @@ Task (written by the model): Create Level 3 at 6000 mm.
 
 In MCP `auto` mode the permanent exclusions are `delete_elements`,
 `delete_selected` and `delete_elements_by_category`. `AUTO_RUN_EXCLUDE`
-adds comma-separated installed tool names. Excluded calls return `excluded_tool`
-before contacting Revit. `--auto-budget N` caps unattended structured writes
+adds comma-separated installed tool names. A derived write returns `lean_needs_person`
+in both `auto` and `client` before the first Revit query. Other excluded single
+calls in `auto` return `excluded_tool` before contacting Revit.
+`--auto-budget N` caps unattended structured writes
 across all sessions in the process. The default comes from `AUTO_RUN_MAX_STEPS`
 (1-20, default 8). Once confirmation starts, a cancellation or unexpected error
 keeps the reservation. When the budget is exhausted, structured writes receive
@@ -964,8 +974,9 @@ the designer and send the same call again to show the form again.
 The project comes from the client's MCP `roots/list`. The approval form shows
 each full folder path. A home directory, a filesystem or drive root, a directory
 only one segment below that root, or a UNC share root makes the project ineligible.
-Loopback administrative shares such as `//localhost/c$/` use the corresponding
-local drive path. Whole-volume mount roots at `/mnt/<volume>`, `/Volumes/<volume>`
+Administrative shares on localhost, a numeric loopback address such as `127.1`,
+or the local machine name use the corresponding local drive path. Hostname
+comparison ignores case and requires no network lookup. Whole-volume mount roots at `/mnt/<volume>`, `/Volumes/<volume>`
 and `/media/<user>/<volume>` are also ineligible.
 The project option requires a writable grant store outside Git checkouts.
 A grant applies to the complete set of roots, including in a
@@ -995,13 +1006,13 @@ one selection to execute and grant.
   vouch for: switching the view, or a tool card whose every value is the tool's
   declared default or the designer's own selection in Revit. A value found in
   the request text does not qualify, nor does a selection the assistant set, a
-  structured `harness_call`, or written code for automatic execution. A derived
-  structured write under a matching, eligible tool grant goes to agent review.
+  structured `harness_call`, or written code for automatic execution. The
+  designer approves each structured write, including its marked derived values.
   Tools on the exclusion list are never granted.
 - **Every change.** A conversation or project grant also covers values the
   model chose, structured calls and newly written code that passed the sandbox
-  review and the compile check. Nobody reads those cards; the harness still
-  checks types, units and Revit choices.
+  review and the compile check. The harness checks types, units and Revit
+  choices. Ordinary cards run immediately under the grant.
 
 Under the grant for every change nothing stops for the designer. Careful
 cards go to the calling agent instead: tools on the exclusion list,
@@ -1012,10 +1023,10 @@ read through or that keeps running after the run. User tools need a matching
 kept record for either grant. A missing record, an edited template or an
 unreadable review file keeps the tool careful. A matching template still passes
 through all three code guards, the careful-name list and owner exclusions.
-A structured write with any derived value is careful under an applicable tool,
-conversation or project grant. Its card and approval prompt mark those values
-with source `agent` and evidence `agent:derived`. Without a grant the designer
-approves the marked card in ask mode. Direct reads still run immediately.
+A structured write with any derived value is careful under a conversation or
+project grant. Its card and approval prompt mark those values with source
+`agent` and evidence `agent:derived`. With a per-tool grant or no grant, the
+designer approves the marked card in ask mode. Direct built-in reads still run immediately.
 A careful card under an applicable grant
 comes back from `harness_confirm`, `harness_call` or `harness_code` with
 `confirm.reason: agent_review_required` and a `review` object: the session

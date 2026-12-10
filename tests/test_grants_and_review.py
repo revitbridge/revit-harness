@@ -299,6 +299,18 @@ async def test_unanswered_review_keeps_even_relayed_choices_pending(server):
         assert len(await host.pending_tools()) == 2
 
 
+async def test_one_unknown_keep_key_invalidates_the_entire_selection(server):
+    """K1: keep the recognized key or discard an unchecked tool on a malformed form answer."""
+    host = server()
+    seed(host, "tool_a", "tool_b")
+    before = await host.pending_tools()
+    async with connect(host, accepting([], {"keep": ["t1", "t9"]})) as client:
+        result = await call(client, "review_tools")
+    assert result["kept"] == result["discarded"] == []
+    assert result["still_pending"] == ["tool_a", "tool_b"] and await host.pending_tools() == before
+    assert stored(host) == {"tool_a", "tool_b"} and not host.h.ports.revit.new_tools.kept()
+
+
 async def test_expired_review_ticket_cannot_keep_or_discard(server):
     """Mutation: accept an expired review ticket when the pending rows still match the form."""
     from mcp.client import Client
