@@ -11,6 +11,7 @@ from revit_bridge.evidence.ledger import Ledger
 from revit_bridge.mention_cache import DOCUMENT_STAMP
 
 from revit_harness import mcp_server
+from revit_harness.errors import ApiError, ProjectCheckError
 from revit_harness.service import Approved, GRANT_IDENTITY
 from revit_harness.project_grants import project_from_roots
 from revit_harness.write_batch import BatchSpec
@@ -297,11 +298,18 @@ async def test_interrupt_between_entries_refunds_unstarted_writes_and_skips_thei
     assert sum("Floor.Create(" in r["params"].get("code", "") for r in revit.requests) == 1
 
 
-@pytest.mark.parametrize("watch,switch", [(True, "document"), (True, "watcher"), (False, "document"), (False, "edit")])
-async def test_batch_checks_document_on_each_addin_and_revision_when_watched(server, revit, watch, switch):
-    """Mutation: accept a document/watcher switch or require a watcher for legacy same-document writes."""
+@pytest.mark.parametrize("watch,switch,checked_client", [
+    (True, "document", True), (True, "watcher", True), (False, "document", True), (False, "edit", True),
+    (False, "document", False),
+])
+async def test_batch_checks_document_on_each_addin_and_revision_when_watched(server, revit, monkeypatch,
+                                                                            watch, switch, checked_client):
+    """Accept a document/watcher switch, reject a legacy edit, or lose the snapshot-only document marker (Z12)."""
     floors(revit)
     revit.document_changes = watch
+    host = server("client")
+    if not checked_client:
+        monkeypatch.setattr(host.h.ports.revit, "checked_client", None)
     original = revit.handler
     bodies = []
 
@@ -317,7 +325,7 @@ async def test_batch_checks_document_on_each_addin_and_revision_when_watched(ser
         return result
 
     revit.handler = switched
-    async with connect(server("client")) as client:
+    async with connect(host) as client:
         done = await call(client, "confirm", **card_ids(await call(client, "call", calls=entries(3))))
         if switch == "edit":
             assert bodies == ["doc-1"] * 3 and [r["status"] for r in done["results"]] == ["done"] * 3
@@ -325,6 +333,9 @@ async def test_batch_checks_document_on_each_addin_and_revision_when_watched(ser
             assert bodies == ["doc-1"] and done["state"] == "partial"
             assert [r["status"] for r in done["results"]] == ["done", "failed", "not_run"]
             assert done["results"][1]["error"]["error"] == "card_changed"
+            if not checked_client:
+                assert done["results"][1]["error"]["message"] == "The active document changed during the batch."
+                assert done["next"].endswith("Check the model, then send only the unrun entries as a new call.")
 
 
 @pytest.mark.parametrize("edit,poll", [(True, False), (True, True), (False, True)])
@@ -355,7 +366,8 @@ async def test_batch_compares_its_own_post_write_observation(server, revit, monk
     assert [r["status"] for r in rows] == (["done", "failed", "not_run"] if edit else ["done"] * 3)
     if edit:
         assert rows[1]["error"]["error"] == "card_changed"
-        assert done["next"] == ("Entry 2 did not run. The project changed or could not be verified between writes. "
+        assert rows[1]["error"]["message"] == "The project changed or could not be verified between writes."
+        assert done["next"] == ("Entry 2 did not run; see results[1].error (zero-based index). "
                                 "Entry 1 was kept. Entries 2-3 were not run. "
                                 "Check the model, then send only the unrun entries as a new call.")
     assert sum("Floor.Create(" in r["params"].get("code", "") for r in revit.requests) == (1 if edit else 3)
@@ -393,7 +405,7 @@ async def test_post_write_state_poll_retries_once_before_stopping(server, revit,
         assert done["state"] == "answered" and host.budget.used == 3
     else:
         assert host.budget.used == 2 and done["results"][-1]["error"]["error"] == "card_changed"
-        assert done["next"] == ("Entry 3 did not run. The project changed or could not be verified between writes. "
+        assert done["next"] == ("Entry 3 did not run; see results[2].error (zero-based index). "
                                 "Entries 1-2 were kept. "
                                 "Check the model, then send only the unrun entries as a new call.")
 
@@ -473,11 +485,43 @@ async def test_matching_clock_checks_batch_starting_fingerprint(server, revit, m
         done = await call(client, "confirm", **ids)
     first, second = done["results"]
     assert (first["status"], first["error"]["error"], second["status"]) == ("failed", "card_changed", "not_run")
-    assert first["error"]["message"] in done["next"]
+    assert first["error"]["message"] == "The active project changed. Request a new card."
+    assert "project_check" not in first and "project_check" not in first["error"]
     assert done["next"].endswith("Check the model, then send only the unrun entries as a new call.")
     assert not any("Floor.Create(" in r["params"].get("code", "") for r in revit.requests)
     row, = Ledger().recent()
     assert row["batch"]["index"] == 1 and row["success"] is False
+
+
+@pytest.mark.parametrize("exc,check_model", [
+    (ProjectCheckError(409, "card_changed", "Reworded project check"), True),
+    (ApiError(409, "card_changed", ProjectCheckError.PROJECT_CHANGED), False),
+    (ApiError(409, "document_changed", "Document detail from the port"), True),
+    (ApiError(500, "snapshot_failed", "Snapshot detail from the port"), True),
+    (OSError("I/O detail from the port"), False),
+], ids=["reworded-marker", "same-display-text", "document-code", "snapshot-code", "os-error"])
+async def test_batch_refusal_advice_uses_exception_type_or_code_and_references_the_error(server, revit, monkeypatch,
+                                                                                        exc, check_model):
+    """Classify by display text, drop either project code (Z14), leak the marker, or copy port text into next."""
+    floors(revit)
+    host = server("client")
+    port = host.h.ports.revit
+
+    async def fail_snapshot(*args):
+        raise exc
+
+    async with connect(host) as client:
+        ids = card_ids(await call(client, "call", calls=entries(1)))
+        monkeypatch.setattr(port, "checked_client", None)
+        monkeypatch.setattr(port, "snapshot_now", fail_snapshot)
+        refused = await call(client, "confirm", **ids)
+    row, = refused["results"]
+    assert row["status"] == "failed" and row["index"] == 1
+    assert row["error"]["message"] == str(exc)
+    assert "project_check" not in row and "project_check" not in row["error"]
+    advice = ("Check the model, then send only the unrun entries as a new call." if check_model else
+              "Re-sending the same entry will be refused until the cause is resolved.")
+    assert refused["next"] == f"Entry 1 did not run; see results[0].error (zero-based index). {advice}"
 
 
 @pytest.mark.parametrize("checked_client", [True, False])
@@ -831,8 +875,8 @@ async def test_keep_revoked_after_card_blocks_execution_and_prompt(server, revit
         refused = await call(client, "confirm", **ids)
     if mode == "client":
         assert [r["status"] for r in refused["results"]] == ["failed", "not_run"]
-        reason = refused["results"][0]["error"]["message"]
-        assert refused["next"] == (f"Entry 1 did not run. {reason}. Entries 1-2 were not run. "
+        assert refused["results"][0]["error"]["message"] == "tool not built in"
+        assert refused["next"] == ("Entry 1 did not run; see results[0].error (zero-based index). Entries 1-2 were not run. "
                                    "Re-sending the same entry will be refused until the cause is resolved.")
     else:
         assert refused["confirm"]["reason"] == "card_changed" and not Ledger().recent()
@@ -854,7 +898,7 @@ async def test_kept_code_with_replaced_preconditions_fails_approved_pack_hash(se
     row, = refused["results"]
     assert row["status"] == "failed" and row["error"]["error"] == "card_changed"
     assert row["error"]["message"] == "The approved pack kept_conditions changed." and not revit.requests
-    assert refused["next"] == ("Entry 1 did not run. The approved pack kept_conditions changed. "
+    assert refused["next"] == ("Entry 1 did not run; see results[0].error (zero-based index). "
                                "Re-sending the same entry will be refused until the cause is resolved.")
 
 

@@ -217,9 +217,10 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   tells the caller to inform the designer and send the same call again to show the form. Before
   the mode choice it releases the conversation lock without planning. A ticket-based reply
   requires a one-time ticket this server issued for that session. Approval requires the
-  exact prompt text and offered decision schema. If either changes, honor a decline or missing
-  decision on the unexpired card ticket. For any other decision, show the current prompt
-  again before applying a grant or routing to agent review. The harness window
+  same card, exact prompt text and offered decision schema. On an unexpired ticket,
+  a change to the card or its text requires a fresh prompt for any reply. If only the
+  choices change, honor a decline, cancellation or missing decision. Show the current
+  prompt for any other decision before applying a grant or routing to agent review. The harness window
   (`window.py`) is an owner opt-in (`REVIT_HARNESS_WINDOW=1`), ask mode only, used only
   when the client cannot ask, with Cancel as the default and no keyboard shortcut that
   approves. A card too long for the window is refused as `prompt_too_long`, never as declined. Tests never open a real window.

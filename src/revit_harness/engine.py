@@ -20,7 +20,7 @@ from revit_harness.cards import CodeSpec, OpenViewSpec, validate_pack_spec
 from revit_harness.context import parse_context
 from revit_harness.direct_reads import BuiltinStore, retire_token
 from revit_harness.document_changes import UNSUPPORTED, append_batch_record, document_state, state_evidence
-from revit_harness.errors import ApiError, ProjectCheckFailure, revit_unreachable, turn_in_progress
+from revit_harness.errors import ApiError, ProjectCheckError, revit_unreachable, turn_in_progress
 from revit_harness.events import Event
 from revit_harness.lean_context import current_selection, remember_execution, remember_selection
 from revit_harness.llm import LLMError
@@ -187,7 +187,7 @@ async def _run_verified(revit, client, session, spec, pack, on_write_start, exec
                 snapshot = await revit.snapshot_now(client, [])
                 if batch_continuation:
                     if spec.snapshot_document_id != snapshot.document.get("document_id"):
-                        raise ApiError(409, "card_changed", ProjectCheckFailure.DOCUMENT_CHANGED)
+                        raise ProjectCheckError(409, "card_changed", ProjectCheckError.DOCUMENT_CHANGED)
                 else:
                     _compare_project(spec, snapshot)
         if on_write_start is not None:
@@ -198,8 +198,8 @@ async def _run_verified(revit, client, session, spec, pack, on_write_start, exec
         # A post-write validator can also see a switch. Preserve its failed
         # validation and receipt: the approved write already ran in that case.
         if getattr(checked, "changed", False) and result.validation is None:
-            raise ApiError(409, "card_changed", ProjectCheckFailure.PROJECT_CHANGED,
-                           evidence_id=result.evidence_id)
+            raise ProjectCheckError(409, "card_changed", ProjectCheckError.PROJECT_CHANGED,
+                                    evidence_id=result.evidence_id)
         return result
     except ApiError as exc:
         if exc.payload["error"] == "card_changed":
@@ -211,10 +211,10 @@ async def _run_verified(revit, client, session, spec, pack, on_write_start, exec
 def _compare_project(spec, snapshot):
     fingerprint = snapshot_document(snapshot)["fingerprint"]
     if not fingerprint:
-        raise ApiError(503, "revit_unreachable", ProjectCheckFailure.FINGERPRINT)
+        raise ProjectCheckError(503, "revit_unreachable", ProjectCheckError.FINGERPRINT)
     if (fingerprint != spec.snapshot_fingerprint or spec.snapshot_document_id
             and spec.snapshot_document_id != snapshot.document.get("document_id")):
-        raise ApiError(409, "card_changed", ProjectCheckFailure.PROJECT_CHANGED)
+        raise ProjectCheckError(409, "card_changed", ProjectCheckError.PROJECT_CHANGED)
 
 
 async def _run_confirmed_pack(revit, client, session, spec, pack, token, projection, on_write_start, batch):
@@ -564,7 +564,7 @@ class Harness:
                 if stamp and (state is UNSUPPORTED or state is None or not stamp.same_document(state)
                               or previous and not stamp.same_document(previous)
                               or not state.same_project(previous_after)):
-                    raise ApiError(409, "card_changed", ProjectCheckFailure.BETWEEN_WRITES)
+                    raise ProjectCheckError(409, "card_changed", ProjectCheckError.BETWEEN_WRITES)
                 # Earlier writes may have changed the fingerprint. The executor still checks
                 # the approved document inside each request and runs its own preconditions.
                 basis = "batch"
@@ -626,6 +626,8 @@ class Harness:
                     remember_execution(session, receipt, version, spec=given)
                 except ApiError as exc:
                     receipt = exc.payload.copy()
+                    if isinstance(exc, ProjectCheckError):
+                        row["project_check"] = True
                 except (ValueError, OSError) as exc:
                     receipt = {"error": "execution_failed", "message": str(exc)}
                 except Exception as exc:

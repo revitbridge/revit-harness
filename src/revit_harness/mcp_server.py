@@ -773,8 +773,7 @@ class MCPHost:
                 if (ask := self.asking.get().get("result")) is not None:
                     if isinstance(args, (Call, Code)) and APPROVAL_KEY in ask.input_requests:
                         self.issued[ask.request_state].binding.update(
-                            sid=result["session_id"], card_id=result["card"]["card_id"],
-                            arguments=prompt_hash(args.model_dump_json()))
+                            sid=result["session_id"], arguments=prompt_hash(args.model_dump_json()))
                     return ask  # the card stays pending; the client shows the prompt and calls again
             finally:
                 self.context.reset(token)
@@ -1258,9 +1257,10 @@ class MCPHost:
         asks = can_ask(ctx)
         stale = False
         if asks:
+            card_id = spec.spec_hash()
             ticket_text = prompt + line_json(schema)
             try:
-                answer = self.answered(ticket_text)
+                answer = self.answered(card_id, prompt, ticket_text)
             except TimeoutError:
                 return "approval_unanswered"
             stale = answer is STALE_ANSWER
@@ -1307,7 +1307,7 @@ class MCPHost:
             except NoBackChannelError:
                 # A one-time ticket: an answer counts only for a prompt this server issued, once.
                 self.issue({"kind": "approve", "sid": self.session_argument(), "hash": prompt_hash(ticket_text),
-                            "origin": type(self.origin.get()).__name__},
+                            "card_id": card_id, "text": prompt_hash(prompt), "origin": type(self.origin.get()).__name__},
                            types.ElicitRequest(params=types.ElicitRequestFormParams(
                                message=prompt, requested_schema=schema)), APPROVAL_KEY)
                 return "client_cannot_ask"  # replaced by the input-required result in call_tool
@@ -1420,7 +1420,7 @@ class MCPHost:
     def session_argument(self):
         return self.confirming.get()
 
-    def answered(self, prompt):
+    def answered(self, card_id, prompt, ticket_text):
         """Return the decision, {} for refusal, STALE_ANSWER to re-prompt, or None without a matching ticket."""
         params = self.retry.get()
         state = getattr(params, "request_state", None)
@@ -1432,10 +1432,12 @@ class MCPHost:
             return None
         if issued.expired():
             raise TimeoutError
+        if issued.binding["card_id"] != card_id or issued.binding["text"] != prompt_hash(prompt):
+            return STALE_ANSWER
         reply = responses[APPROVAL_KEY]
         content = getattr(reply, "content", None)
         answer = content if getattr(reply, "action", None) == "accept" and isinstance(content, dict) else {}
-        if issued.binding["hash"] != prompt_hash(prompt):
+        if issued.binding["hash"] != prompt_hash(ticket_text):
             return {} if answer.get("decision") in (None, "decline") else STALE_ANSWER
         return answer
 

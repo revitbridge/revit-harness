@@ -577,7 +577,9 @@ Each dispatched write uses its own gate token and validators. The harness
 records `batch: {card_id, index, of}` on each attempted entry's ledger
 row. On success the state is `answered`. On the first
 failure the state is `partial`. Inspect the error and reported element IDs
-before retrying. If a project check stopped an entry before execution,
+before retrying. For a pre-execution refusal, `next` points to the failed
+entry's error. Entry numbers start at 1, so entry 2 has its error at
+`results[1].error`. If a project check stopped an entry before execution,
 check the model and send only the unrun entries in a new call. For other
 refusals, resolve the reported cause before resending the entry.
 Ordered results have `status` of `done`, `failed` or
@@ -1123,9 +1125,11 @@ unexpired rows.
 With **Ask each time**, the ordinary card prompt still offers two kinds of
 grant until the server restarts. One required `decision` offers `decline`
 (default), `once`, and eligible `tool` or `all` choices. The designer makes
-one selection to execute and grant. If the choices change while a card
-approval ticket is open, a decline still stands. Any other decision
-requires a fresh prompt with the current choices, even if a grant is now available.
+one selection to execute and grant. If the choices change for the same card
+while its approval ticket is open, a decline, cancellation or empty answer
+still stands. Other answers require a fresh prompt with the current choices.
+If the card or its displayed text changes, any reply to the old ticket shows
+the current prompt again, even if a grant is now available.
 
 - **One tool.** This grant automatically executes only cards the harness can
   vouch for: switching the view, or a tool card whose every value is the tool's

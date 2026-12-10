@@ -17,12 +17,13 @@
   A grant with too few runs left sends the whole batch to the designer.
   Designer-approved batches use no grant capacity, including the batch that
   grants future runs.
-- A designer's decline on a single-write or batch approval ticket stands
-  even if the choices change and a grant becomes available before the reply.
-  Any other decision on a changed prompt requires a fresh ticket. A watched
-  batch retries a missing post-write state once. A pre-execution refusal
-  reports the entry's own reason. Only a project-check stop advises checking
-  the model and sending the unrun entries as a new call.
+- If only the choices change on an open approval ticket, a decline,
+  cancellation or empty answer still stands. A replacement card or changed
+  prompt text requires a fresh ticket for every decision, even under a new grant.
+  A watched batch retries a missing post-write state once. For a pre-execution
+  refusal, `next` points to the failed entry's error in `results`. Only a
+  project-check stop advises checking the model and sending the unrun entries
+  as a new call.
 
 - Local pack and code writes verify the approved document in the write
   callback. Client-written code cards carry project identity on legacy add-ins.

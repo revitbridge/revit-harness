@@ -648,6 +648,54 @@ async def _confirm(client, sid, state=None, reply=None):
                                           request_state=state, input_responses=responses)
 
 
+@pytest.mark.parametrize("reply,same_text", [
+    (("accept", {}), False), (NOT_YES["cancel"], False), (NOT_YES["decline"], False),
+    (NOT_YES["decline-choice"], False), (YES["accept-yes"], False), (YES["accept-yes"], True),
+], ids=["empty-accept", "cancel", "decline", "decline-choice", "once", "same-text-new-revision"])
+async def test_replacement_wall_card_requires_its_own_ticket(server, model, revit, reply, same_text):
+    """Let a reply to the old card decline or execute its replacement, including under a newly available grant."""
+    from mcp.client import Client
+
+    host = server()
+    revit.document_changes = True
+    async with Client(host.server, mode="2026-07-28", elicitation_callback=ask_each_then(None)) as client:
+        sid = await _wall_card(client, model)
+        original = (await call(client, "status", session_id=sid))["card"]
+        ticket = await _confirm(client, sid)
+        old_prompt = ticket.input_requests[mcp_server.APPROVAL_KEY].params
+        revit.outside_edit(modified=[2])
+        task = "One wall" if same_text else "Replacement wall"
+        model.script("planner", tool_turn(("run", {"tool": "create_wall", "params": WALL, "task": task})))
+        replacement = await call(client, "request", session_id=sid, message=task)
+        new_id = replacement["card"]["card_id"]
+        assert new_id != original["card_id"]
+        host.grants.add("*")
+        fresh = await _confirm(client, sid, ticket.request_state, reply)
+        assert isinstance(fresh, types.InputRequiredResult) and fresh.request_state != ticket.request_state
+        new_prompt = fresh.input_requests[mcp_server.APPROVAL_KEY].params
+        assert task in new_prompt.message and (new_prompt.message == old_prompt.message) == same_text
+        assert new_prompt.requested_schema == old_prompt.requested_schema
+        assert ticket.request_state not in host.issued and host.issued[fresh.request_state].binding["card_id"] == new_id
+        assert (await call(client, "status", session_id=sid))["card"]["card_id"] == new_id
+        assert host.grants == {"*"} and host.granted_runs == 0 and not writes(revit) and not Ledger().recent()
+
+
+async def test_same_card_with_changed_prompt_text_reasks_after_decline(server, model, revit, monkeypatch):
+    """Accept a decline by card ID alone after the wording presented to the designer changed."""
+    from mcp.client import Client
+
+    host = server()
+    render = mcp_server.approval_prompt
+    async with Client(host.server, mode="2026-07-28", elicitation_callback=ask_each_then(None)) as client:
+        sid = await _wall_card(client, model)
+        ticket = await _confirm(client, sid)
+        monkeypatch.setattr(mcp_server, "approval_prompt", lambda *a, **kw: render(*a, **kw) + "\nRevised wording")
+        fresh = await _confirm(client, sid, ticket.request_state, NOT_YES["decline"])
+        assert isinstance(fresh, types.InputRequiredResult) and fresh.request_state != ticket.request_state
+        assert fresh.input_requests[mcp_server.APPROVAL_KEY].params.message.endswith("Revised wording")
+        assert not host.grants and not writes(revit) and not Ledger().recent()
+
+
 @pytest.mark.parametrize("batch", [False, True])
 async def test_changed_approval_options_require_a_fresh_ticket(batch, server, model, revit, monkeypatch):
     """P4: hash only the prompt text and execute a newly offered grant with the old ticket."""

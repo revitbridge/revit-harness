@@ -20,9 +20,8 @@ from revit_harness.cards import OpenViewSpec
 from revit_harness.driver import message_language, form_reply, outcome
 from revit_harness.engine import Harness
 from revit_harness.entry import Entry
-from revit_harness.errors import ApiError, ProjectCheckFailure, turn_in_progress
+from revit_harness.errors import ApiError, turn_in_progress
 from revit_harness.events import Event
-from revit_harness.lean_context import bounded_result
 from revit_harness.lean_spec import check_batch_entry, load_pack, require_stated_write, stored_spec
 from revit_harness.profiles import HarnessProfile
 from revit_harness.trace import Redactor
@@ -594,6 +593,7 @@ class Service:
         redactor = Redactor(*thread.harness.ports.known_secrets())
         failure = next((r for r in rows if r["status"] == "failed"), None)
         failed = failure["index"] if failure else None
+        project_check = bool(failure and failure.pop("project_check", False))
         rows = redactor.clean(batch_data(rows))
         completed = sum(r["status"] == "done" for r in rows)
         summary = {"text": f"Completed {completed} of {count} writes."}
@@ -612,18 +612,13 @@ class Service:
 
         if failed and spent == completed:
             # Every completed write spent a token. The refused entry did not.
-            error = failure["error"]
-            project_check = (isinstance(error.get("message"), ProjectCheckFailure)
-                             or error.get("error") in ("document_changed", "snapshot_failed"))
-            shown = rows[failed - 1]["error"]
-            reason = bounded_result(str(shown.get("message") or shown.get("error") or "Execution refused"), 1000)
-            if not reason.endswith((".", "!", "?")):
-                reason += "."
+            project_check = project_check or failure["error"].get("error") in ("document_changed", "snapshot_failed")
             kept = entry_outcome(1, completed, "kept") + " " if completed else ""
             remaining = entry_outcome(failed, count, "not run") + " " if failed < count else ""
             advice = ("Check the model, then send only the unrun entries as a new call." if project_check else
                       "Re-sending the same entry will be refused until the cause is resolved.")
-            summary.update(state="partial", next=f"Entry {failed} did not run. {reason} {kept}{remaining}{advice}")
+            summary.update(state="partial", next=f"Entry {failed} did not run; see results[{failed - 1}].error "
+                           f"(zero-based index). {kept}{remaining}{advice}")
         elif failed:
             remaining = " " + entry_outcome(failed + 1, count, "not run") if failed < count else ""
             summary.update(state="partial", next=f"Inspect the failure at entry {failed} before retrying.{remaining} "

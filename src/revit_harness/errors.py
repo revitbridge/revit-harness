@@ -1,13 +1,4 @@
 """Structured harness errors."""
-from enum import StrEnum
-
-
-class ProjectCheckFailure(StrEnum):
-    """Project verification failures on a card. Other refusals can share the same error codes."""
-    FINGERPRINT = "Could not verify the project's fingerprint."
-    PROJECT_CHANGED = "The active project changed. Request a new card."
-    DOCUMENT_CHANGED = "The active document changed during the batch."
-    BETWEEN_WRITES = "The project changed or could not be verified between writes."
 
 
 # Built-in service refusal and failure codes. An embedding port's ApiError or
@@ -37,6 +28,15 @@ class ApiError(Exception):
         if message is not None:
             self.payload["message"] = message
         self.payload.update(extra)
+
+
+class ProjectCheckError(ApiError):
+    """A card's project verification failed before execution."""
+
+    FINGERPRINT = "Could not verify the project's fingerprint."
+    PROJECT_CHANGED = "The active project changed. Request a new card."
+    DOCUMENT_CHANGED = "The active document changed during the batch."
+    BETWEEN_WRITES = "The project changed or could not be verified between writes."
 
 
 def revit_unreachable(exc: BaseException | None = None, **extra) -> ApiError:
