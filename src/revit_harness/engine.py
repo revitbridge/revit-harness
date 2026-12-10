@@ -15,7 +15,7 @@ from revit_bridge.spec.gate import GateError, confirmation_invalid
 from revit_bridge.spec.rules import validate_spec
 
 from revit_harness import lean, lean_spec, ports, profiles, written_code
-from revit_harness.cards import CodeSpec, OpenViewSpec
+from revit_harness.cards import CodeSpec, OpenViewSpec, validate_pack_spec
 from revit_harness.context import parse_context
 from revit_harness.direct_reads import BuiltinStore, retire_token
 from revit_harness.errors import ApiError, turn_in_progress
@@ -55,7 +55,7 @@ def _validate_card(session, given):
         session.ready_card = session.spec = None
         session.model_card = False
         raise ApiError(409, "card_changed", "Pack defaults changed. Request a new card.")
-    errors = validate_spec(spec, pack)
+    errors = validate_pack_spec(spec, pack)
     if errors:
         raise ApiError(422, "invalid_spec", errors=[e.model_dump() for e in errors])
     return spec, pack
@@ -347,16 +347,19 @@ class Harness:
                 async for event in stream:
                     yield event
 
-    async def prepare_call(self, session, tool, params, task=None):
+    async def prepare_call(self, session, tool, params, task=None, *, derived=(), read_only=False):
         """Prepare a structured call on its own session, without resolving a model."""
         with self._turn(session):
-            if session.turns:
+            if session.turns and not read_only:
                 raise ApiError(409, "invalid_session", "Start a new session for a structured call.")
+            if read_only:
+                session.direct_reads = 0  # Each entry of a batch is a separate structured call.
             session.next_turn()
             session.chinese = _prefers_chinese(self.language or "en")
             session.language = "zh" if session.chinese else "en"
             try:
-                result = await lean_spec.run_pack(tool, params, tool if task is None else task, session, direct=True)
+                result = await lean_spec.run_pack(tool, params, tool if task is None else task, session, direct=True,
+                                                  derived=derived, read_only=read_only)
             except ValueError as exc:
                 raise ApiError(422, "invalid_args", str(exc)) from None
             if result.spec_event:

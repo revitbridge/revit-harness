@@ -38,13 +38,14 @@ from revit_harness.trace import Redactor
 
 
 RULE = ("Only the designer approves a write. Call harness_call or harness_confirm only for a change the "
-        "designer asked for. Use harness_call only with values the designer stated exactly; if you "
-        "interpreted, converted or chose any value, use harness_request so a person confirms the card.")
+        "designer asked for. In harness_call, say which values you derived; never present a derived value as stated.")
 INSTRUCTIONS = (
     "revit-harness runs Revit changes for a designer; each change is a card a person approves. Follow this "
     "protocol; the designer does not need to paste any rules.\n"
-    "1. Routing. harness_tools lists the installed tools and their parameters (no model). When you know the tool, "
-    "use harness_call. When no tool fits, write the code and submit it with harness_code. Use harness_request "
+    "1. Routing. harness_tools lists tools and parameters. Use harness_call when you know the tool. Put the names "
+    "of parameters you worked out in derived; never present a derived value as stated. Batch 1-50 built-in reads "
+    "with calls and explicit targets. "
+    "When no tool fits, submit code with harness_code. Use harness_request "
     "only for a sentence you cannot map to a tool: it asks the harness's own planner, which is slow. Never send "
     "a request again after a result said not to (planner_budget, no_tool_fits, planner_output_cut). "
     "harness_status checks the install and the connection. Do not read the package's source, import "
@@ -54,7 +55,7 @@ INSTRUCTIONS = (
     "ask for a typed confirmation. A grant the designer gives in the prompt covers later runs. When several "
     "things fit, the harness asks; do not choose for the designer. Ask in chat only when a form comes back as a "
     "tool result, then pass the answer with harness_answer.\n"
-    "3. agent_review_required. The designer granted every change, so you review this hard-to-undo card: check "
+    "3. agent_review_required. Under the designer's grant, review this card: check "
     "that the request calls for exactly this tool, these values and these elements. If so, call harness_confirm "
     "with the session_id, the card_id, review \"approve\" and a review_reason; if not, call harness_decline and "
     "say why.\n"
@@ -85,11 +86,12 @@ NO_TOOL_HOW = (" Write the C# for this yourself and submit it with harness_code.
 
 
 REVIEW_KEY = "review"
+DERIVED_REASON = "values worked out by the agent"
 MAX_REVIEW_TOOLS = 20  # new tools in one review form
 REVIEW_REASON_CHARS = (20, 500)
 AGENT_REVIEW = "agent_review_required"
 AGENT_REVIEW_HOW = (
-    "The designer granted every change, so this hard-to-undo change is not shown to them: you review it. Check "
+    "The designer granted this tool or a wider scope. Review this card before execution. Check "
     "that the designer's request calls for exactly this. If it does, call harness_confirm with this session_id, this "
     "card's card_id, review \"approve\" and review_reason "
     f"({REVIEW_REASON_CHARS[0]} to {REVIEW_REASON_CHARS[1]} characters saying why the request calls for it). No other "
@@ -113,7 +115,8 @@ ROOTS_KEY = "project_roots"
 ASK_EACH = "Ask each time"
 ALLOW_CONVERSATION = "Allow everything in this conversation"
 MODE_MESSAGE = ("How should revit-harness approve changes? Allowing everything includes values chosen by the "
-                "model and checked code. The calling agent reviews deletions and other careful changes. "
+                "planner and checked code. The calling agent reviews writes with derived values, deletions and other "
+                "careful changes. "
                 f"You will be asked again after {MAX_GRANTED_RUNS} granted runs in this conversation.")
 
 
@@ -224,7 +227,7 @@ def prompt_hash(prompt):
 WINDOW_TITLE = "revit-harness - approve a change in Revit"
 WINDOW_QUESTION = "\n\nClick OK to execute this in Revit.  /  点击 \"确定\" 在 Revit 中执行。"
 HOW = {
-    "ask": "Calling harness_confirm opens a yes/no prompt for the designer in the MCP client.",
+    "ask": "Calling harness_confirm asks the designer to choose in the MCP client's approval prompt.",
     "auto": "Structured calls use the server execution budget. Model proposals follow the run --yes rule.",
     "client": "The owner configured the MCP client to ask the designer before every harness_confirm or harness_call.",
     "never": "The owner disabled execution on this server.",
@@ -254,14 +257,31 @@ class Request(Arguments):
     language: Literal["en", "zh"] | None = Field(None, description="Optional reply language, English or Chinese.")
 
 
-class Call(Arguments):
-    """Call one installed pack with values the designer stated in the pack's declared units.
-    A write follows the server confirmation mode. No model is asked. harness_tools lists each
-    pack's declared parameters."""
+class ReadCall(Arguments):
+    tool: str
+    params: dict
+    derived: list[str] = Field(default_factory=list, description="Names of supplied values worked out by the agent.")
 
-    tool: str = Field(description="Installed pack name.")
-    params: dict = Field(description="Named, typed parameter values in the pack's declared units.")
+
+class Call(Arguments):
+    """Call one installed tool with tool and params, or batch 1-50 direct built-in reads in calls.
+    Supply explicit targets for batched reads. Results follow input order. No model is asked.
+    Give values in the tool's declared units. List every parameter you derived. A write follows
+    the server confirmation mode. harness_tools lists each pack's declared parameters."""
+
+    tool: str | None = Field(None, description="Installed pack name for a single call.")
+    params: dict | None = Field(None, description="Named, typed values for a single call.")
     task: str | None = Field(None, description="Optional description of the structured call.")
+    derived: list[str] = Field(default_factory=list, description="Names of supplied values worked out by the agent.")
+    calls: list[ReadCall] | None = Field(None, min_length=1, max_length=50,
+                                        description="Ordered direct reads. Use instead of single-call fields.")
+
+    def check_shape(self):
+        if "calls" in self.model_fields_set:
+            if self.calls is None or self.model_fields_set != {"calls"}:
+                raise ApiError(422, "invalid_args", "Supply calls alone for a batch.")
+        elif self.tool is None or self.params is None:
+            raise ApiError(422, "invalid_args", "A single call requires tool and params.")
 
 
 class Code(Arguments):
@@ -389,6 +409,10 @@ TURN_RESULT = {
         "card": {"type": "object", "description": "Engine spec, displayed card, reconciliation and confirmation policy."},
         "form": {"type": "object", "description": "Open questions, option labels and IDs."},
         "execution": {"type": "object", "description": "Revit execution receipt."},
+        "results": {"type": "array", "description": "Ordered batch receipts or entry errors.",
+                    "items": {"type": "object", "required": ["tool", "params"], "properties": {
+                        "tool": {"type": "string"}, "params": {"type": "object"},
+                        "execution": {"type": "object"}, "error": {"type": "object"}}}},
         "confirm": {"type": "object", "description": "On refusal, the decision and its reason code."},
         "new_tools": {**TOOL_ROWS, "description": "Tools written and saved in this turn, pending the designer's review."},
         "review": {"type": "object", "description": "With agent_review_required: the tool, its parameters, "
@@ -598,7 +622,9 @@ def approval_prompt(spec, pack, redactor, *, structured=False):
                 shown += " (default; the request sent null)"
             elif unset or (binding and binding.source == "default"):
                 shown += " (default, not set by the request)"
-        if not structured and binding and (label := binding_label(binding, spec.language == "zh")):
+        if binding and binding.source == "agent":
+            shown += " (source: agent, agent:derived)"
+        elif not structured and binding and (label := binding_label(binding, spec.language == "zh")):
             shown += " (" + label + ")"
         lines.append(f"  {name_label} = {shown}")
     if defaults:
@@ -675,7 +701,13 @@ class MCPHost:
                 args = model.model_validate(params.arguments or {})
             except ValidationError as exc:
                 detail = argument_error(exc, model)
+                if model is Call and "calls" in (params.arguments or {}):
+                    issues = [f"{'.'.join(map(str, issue['loc']))}: {issue['msg']}"
+                              for issue in exc.errors(include_input=False, include_url=False)]
+                    raise ApiError(422, "invalid_args", "; ".join(issues)) from None
                 raise ApiError(422, "invalid_arguments", context_error(exc, detail) if model is Request else detail) from None
+            if isinstance(args, Call):
+                args.check_shape()
             session_id = getattr(args, "session_id", None)
             token = self.context.set(ctx)
             retry, asking = self.retry.set(params), self.asking.set({})  # a box the worker task can fill
@@ -744,11 +776,10 @@ class MCPHost:
             issued = self.issued.pop(params.request_state, None)
             if not issued or issued.binding != self.scope_ticket(ctx, args, key):
                 raise ApiError(409, "invalid_approval_reply", "The approval setup reply expired. Retry the original call.")
-            if not issued.expired():
-                if key == MODE_KEY and key not in responses:
-                    raise ApiError(408, "approval_mode_unanswered", MODE_UNANSWERED)
-                reply = responses.get(key)
-        if isinstance(args, (Tools, ReviewTools, Decline)):
+            if key == MODE_KEY and (issued.expired() or key not in responses):
+                raise ApiError(408, "approval_mode_unanswered", MODE_UNANSWERED)
+            reply = responses.get(key)
+        if isinstance(args, (Tools, ReviewTools, Decline)) or (isinstance(args, Call) and args.calls is not None):
             return None
         asks = self.mode == "ask" and can_ask(ctx)
         if not asks and not isinstance(args, Status):
@@ -879,7 +910,11 @@ class MCPHost:
             elif isinstance(args, Decline):
                 result = await self.service.dismiss(sid)
             elif isinstance(args, Call):
-                result = await self.consume(ctx, self.service.call(args.tool, args.params, args.task))
+                if args.calls is not None:
+                    stream = self.service.read_batch(args.calls)
+                else:
+                    stream = self.service.call(args.tool, args.params, args.task, derived=args.derived)
+                result = await self.consume(ctx, stream)
             elif isinstance(args, Code):
                 request = args.model_dump(exclude={"session_id"})
                 token = self.confirming.set(sid)  # an approval ticket is bound to the session given, if any
@@ -947,6 +982,11 @@ class MCPHost:
             status = self.user_review(tool.name, records)
             why = self.careful(None, tool.name, status)
             row = {**tool_row(tool), "writes": not tool.read_only, "careful": why is not None}
+            if tool.name == "get_element_geometry" and status == (None, False):  # the built-in, per user_review
+                for param in row["parameters"]:
+                    if param["name"] == "element_id":
+                        param["description"] = ("harness_call takes one integer ID. On a selection-target card, omission "
+                                                "reads 1-50 selected elements. For multiple IDs, batch one call per ID.")
             _, matches_keep = status
             if matches_keep:
                 row["kept"] = True
@@ -1029,28 +1069,30 @@ class MCPHost:
         prompt = approval_prompt(spec, pack, self.redactor, structured=structured)
         if prompt is None:
             return "prompt_unsafe"
-        schema = {"type": "object", "properties": {"yes": {"type": "boolean", "title": "Execute this change?"}},
-                  "required": ["yes"]}
         # A standing grant: the designer may tell this server, in the client's prompt, to stop asking
-        # for one tool. It covers only cards the harness can vouch for (see traceable); any other
-        # card of that tool is still asked. It lives in this process and is never written down.
+        # for one tool. Only traceable cards run automatically under that grant.
         code = isinstance(spec, CodeSpec)
         tool = ("open_view" if isinstance(spec, OpenViewSpec) else spec.save.name if code
                 else str(spec.execution_projection()["tool"]))
         status = (None, False) if code or isinstance(spec, OpenViewSpec) else self.user_review(tool)
         careful = self.careful(spec, tool, status)
-        # The per-tool grant covers neither code nor a structured call. The wider grant covers every
+        derived_write = structured and pack and not pack.read_only and any(p.source == "agent" for p in spec.parameters)
+        user_reason, _ = status
+        tool_review = (derived_write and tool.casefold() in self.grants and user_reason is None
+                       and self.grantable(None, tool))
+        if derived_write:
+            careful = DERIVED_REASON if not careful else f"{DERIVED_REASON}; {careful}"
+        # The per-tool grant never auto-executes code or a structured call. The wider grant covers every
         # tool, model-chosen values and newly written code included: a code card exists only after
         # the sandbox review and the compile check passed. The harness still checks types, units and
         # Revit choices; it cannot check intent. A careful card is never offered or covered by it.
-        user_reason, _ = status
         grantable = user_reason is None and self.grantable(spec, tool, structured)
         grantable_all = careful is None and self.grantable(None, tool)
         project_grant = await self.project_allowed(ctx)
         wide = project_grant or ctx.lifespan_context.allow_all or ALL_TOOLS in self.grants
         in_force = self.granted_runs < MAX_GRANTED_RUNS
         box = self.asking.get()
-        if careful and in_force and wide and self.grantable(None, None):
+        if careful and in_force and (wide or tool_review) and self.grantable(None, None):
             # Under the grant for every change a careful card is not shown to the designer: the
             # calling agent reviews it, and the run is recorded under the agent's own identity.
             reason = self.agent_review()
@@ -1073,31 +1115,31 @@ class MCPHost:
                 return Approved(CALL_PROJECT_GRANT_IDENTITY if structured else PROJECT_GRANT_IDENTITY)
             self.output.diagnostic(f"Executed under the designer's session grant: {escape_controls(tool)}.")
             return Approved(CALL_GRANT_IDENTITY if structured else GRANT_IDENTITY)
+        options = [{"const": "decline", "title": "Decline"}, {"const": "once", "title": "Execute once"}]
         if grantable:
-            schema["properties"]["always"] = {
-                "type": "boolean", "default": False,
-                "title": f"Do not ask again for {escape_controls(tool)} until this server restarts"}
+            options.append({"const": "tool", "title": f"Execute and grant eligible calls to {escape_controls(tool)} "
+                            f"including agent review of derived writes (up to {MAX_GRANTED_RUNS} runs)"})
         if grantable_all:
-            schema["properties"]["everything"] = {
-                "type": "boolean", "default": False,
-                "title": "Do not ask again for any change until this server restarts (values the model chooses "
-                         "run unseen; deletions and other hard-to-undo changes are reviewed by the calling "
-                         f"agent, not by you; asked again after {MAX_GRANTED_RUNS} runs)"}
+            options.append({"const": "all", "title": "Execute and grant every change, including planner choices and "
+                            f"checked code (agent reviews careful changes and derived writes; up to {MAX_GRANTED_RUNS} runs)"})
+        schema = {"type": "object", "required": ["decision"], "properties": {"decision": {
+            "type": "string", "title": "Execute this change?", "oneOf": options, "default": "decline"}}}
 
         def decided(content):
-            if content.get("yes") is not True:
+            decision = content.get("decision")
+            if decision not in [opt["const"] for opt in options] or decision == "decline":
                 return "declined"
-            for offered, field, grant in ((grantable, "always", tool.casefold()), (grantable_all, "everything", ALL_TOOLS)):
-                if offered and content.get(field) is True:
-                    self.grants.add(grant)
-                    self.granted_runs = 0
+            if decision in ("tool", "all"):
+                self.grants.add(tool.casefold() if decision == "tool" else ALL_TOOLS)
+                self.granted_runs = 0
             return None
 
         if can_ask(ctx):
             # 2026-07-28 clients take no request in the middle of a call: the call returns
             # "input required" with the prompt and the client calls again with the answer.
             try:
-                answer = self.answered(prompt)
+                ticket_text = prompt + line_json(schema)
+                answer = self.answered(ticket_text)
                 if answer is not None:
                     return decided(answer)
                 reply = await self.elicit(ctx, prompt, schema)
@@ -1105,7 +1147,7 @@ class MCPHost:
                 return "approval_unanswered"
             except NoBackChannelError:
                 # A one-time ticket: an answer counts only for a prompt this server issued, once.
-                self.issue({"kind": "approve", "sid": self.session_argument(), "hash": prompt_hash(prompt),
+                self.issue({"kind": "approve", "sid": self.session_argument(), "hash": prompt_hash(ticket_text),
                             "origin": type(self.origin.get()).__name__},
                            types.ElicitRequest(params=types.ElicitRequestFormParams(
                                message=prompt, requested_schema=schema)), APPROVAL_KEY)
@@ -1358,9 +1400,14 @@ class MCPHost:
         state = getattr(params, "request_state", None)
         issued = self.issued.pop(state, None) if isinstance(state, str) else None
         responses = getattr(params, "input_responses", None) or {}
-        if (not issued or issued.expired() or issued.binding["kind"] != "review" or REVIEW_KEY not in responses
+        if not state and not responses:
+            return None
+        if issued and issued.binding["kind"] == "review" and issued.expired():
+            raise TimeoutError
+        if (not issued or issued.binding["kind"] != "review" or REVIEW_KEY not in responses
                 or issued.binding["rows"] != rows):
-            return None  # not issued here, already used, or the list changed: ask again
+            raise ApiError(409, "invalid_approval_reply", "The review form changed or expired. "
+                           "Send harness_review_tools again to review the pending tools.")
         return responses[REVIEW_KEY]
 
     async def review_tools(self, ctx, args):
@@ -1399,18 +1446,20 @@ class MCPHost:
         # discard from the call are used only when the client then fails to show the form.
         shown = pending[:MAX_REVIEW_TOOLS]
         keys = {f"t{number}": row["name"] for number, row in enumerate(shown, 1)}
-        properties = {
-            key: {"type": "boolean", "default": True,
-                  "title": escape_controls(_prompt_redact(f"{row['name']}: {row['description']}", self.redactor),
-                                           max_length=200)}
-            for key, row in zip(keys, shown)}
-        schema = {"type": "object", "properties": properties, "required": []}
-        message = (f"revit-harness saved {len(shown)} new tool(s) while it worked. Keep the ticked ones; "
-                   "untick a tool to discard it.")
+        options = [{"const": key, "title": escape_controls(
+            _prompt_redact(f"{row['name']} - {row['description']}", self.redactor), max_length=200)}
+                   for key, row in zip(keys, shown)]
+        schema = {"type": "object", "required": ["keep"], "properties": {"keep": {
+            "type": "array", "title": "Keep these tools", "items": {"anyOf": options}, "default": list(keys)}}}
+        message = (f"revit-harness saved {len(shown)} new tool(s) while it worked. "
+                   "Unselect a tool to discard it.")
         if rest := len(pending) - len(shown):
             message += f" {rest} more remain for the next review."
         message = self.redactor.clean(message)
-        reply = self.review_answered(shown)
+        try:
+            reply = self.review_answered(shown)
+        except TimeoutError:
+            return result("The tools are still pending review.", tools_to_review=listed, next=FORM_UNANSWERED)
         if reply is None:
             try:
                 reply = await self.elicit(ctx, message, schema)
@@ -1440,11 +1489,13 @@ class MCPHost:
                                   tools_to_review=listed)
                 return result(failed + waiting, tools_to_review=listed)
         content = getattr(reply, "content", None)
-        if getattr(reply, "action", None) != "accept" or not isinstance(content, dict):
+        selected = content.get("keep") if isinstance(content, dict) else None
+        if (getattr(reply, "action", None) != "accept" or not isinstance(selected, list)
+                or any(not isinstance(key, str) or key not in keys for key in selected)):
             return result("The designer did not choose. Nothing changed.", tools_to_review=listed)
         note = "The designer chose in the form; keep and discard from the call were not used." if relayed else None
-        return await self.apply_review(pending, [name for key, name in keys.items() if content.get(key) is True],
-                                       [name for key, name in keys.items() if content.get(key) is False], result,
+        return await self.apply_review(pending, [name for key, name in keys.items() if key in selected],
+                                       [name for key, name in keys.items() if key not in selected], result,
                                        designer_form=True, note=note)
 
     async def apply_review(self, pending, keep, discard, result, *, designer_form=False, note=None, **extra):

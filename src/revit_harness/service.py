@@ -19,8 +19,9 @@ from revit_harness.engine import Harness
 from revit_harness.entry import Entry
 from revit_harness.errors import ApiError, turn_in_progress
 from revit_harness.events import Event
-from revit_harness.lean_spec import load_pack, stored_spec
+from revit_harness.lean_spec import check_batch_entry, load_pack, stored_spec
 from revit_harness.profiles import HarnessProfile
+from revit_harness.trace import Redactor
 
 
 CANCEL_RETRY_SECONDS = 0.05
@@ -505,16 +506,59 @@ class Service:
             if self.budget is not None and (session.ready_card is not None or session.spec is None):
                 self.budget.used -= 1
 
-    async def call(self, tool, params, task=None, dry_run=False):
+    async def read_batch(self, calls):
         sid = (await self.thread_start(profile="lean"))["thread_id"]
-        async with aclosing(self._stream(sid, self._call, tool, params, task, dry_run)) as stream:
+        async with aclosing(self._stream(sid, self._read_batch, calls)) as stream:
             async for frame in stream:
                 yield frame
 
-    async def _call(self, thread, session, emit, tool, params, task, dry_run):
+    async def _read_batch(self, thread, session, emit, calls):
+        problems = []
+        for i, entry in enumerate(calls, 1):
+            try:
+                check_batch_entry(entry.tool, entry.params, entry.derived)
+                if self.unattended and entry.tool.casefold() in self.policy.excluded:
+                    raise ValueError("excluded from unattended execution")
+            except (ApiError, ValueError, OSError) as exc:
+                problems.append(f"{i} ({entry.tool}): {exc}")
+        if problems:
+            raise ApiError(422, "invalid_args", "Invalid batch entries: " + "; ".join(problems))
+
+        results = []
+        revit = thread.harness.ports.revit
+        redactor = Redactor(*thread.harness.ports.known_secrets())
+        for entry in calls:
+            try:
+                stream = thread.harness.prepare_call(session, entry.tool, entry.params, derived=entry.derived, read_only=True)
+                result = await self._drive(thread, session, emit, stream, structured=True)
+                receipt = result["execution"]
+            except ApiError as exc:
+                receipt = exc.payload.copy()
+            except Exception as exc:
+                receipt = {"error": "read_failed", "message": type(exc).__name__}
+            key = "execution" if execution_ok(receipt) else "error"
+            if key == "error" and not receipt.get("evidence_id"):
+                # A choice lookup or another preparation step failed before the bridge wrote a receipt.
+                record = {"action": "run_tool", "tool": entry.tool, "params": entry.params, "success": False,
+                          "host": revit.host, "scope": revit.scope, "channel": revit.channel, "error": receipt.get("error")}
+                try:
+                    receipt["evidence_id"] = await asyncio.to_thread(revit.ledger.append, redactor.clean(record))
+                except OSError:
+                    receipt.setdefault("warnings", []).append("Evidence could not be recorded.")
+            results.append({"tool": entry.tool, "params": entry.params, key: receipt})
+        return {"session_id": session.session_id, "state": "answered", "text": f"Processed {len(results)} reads.",
+                "results": results}
+
+    async def call(self, tool, params, task=None, dry_run=False, *, derived=()):
+        sid = (await self.thread_start(profile="lean"))["thread_id"]
+        async with aclosing(self._stream(sid, self._call, tool, params, task, dry_run, derived)) as stream:
+            async for frame in stream:
+                yield frame
+
+    async def _call(self, thread, session, emit, tool, params, task, dry_run, derived):
         if self.approvals.mode == "unattended" and tool.casefold() in self.policy.excluded:
             raise ApiError(403, "excluded_tool", f"{tool} is excluded from unattended execution.")
-        stream = thread.harness.prepare_call(session, tool, params, task)
+        stream = thread.harness.prepare_call(session, tool, params, task, derived=derived)
         result = await self._drive(thread, session, emit, stream, structured=True)
         if "card" in result and not dry_run:
             prepared = result["card"]

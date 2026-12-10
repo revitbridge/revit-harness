@@ -442,7 +442,7 @@ async def test_mcp_interpreted_values(mode, phrase, label, server, model, revit)
 
     async def accept(ctx, params):
         prompts.append(params.message)
-        return types.ElicitResult(action="accept", content={"yes": True})
+        return types.ElicitResult(action="accept", content={"decision": "once"})
 
     async with connect(server(mode, profile="lean"), accept) as client:
         card = await call(client, "request", message=BRIEF.replace(", height=3000", phrase))

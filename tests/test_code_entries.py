@@ -134,7 +134,7 @@ async def test_the_mcp_result_tells_the_agent_to_write_the_code_and_harness_code
     async def accept(ctx, params):
         from mcp import types
         prompts.append(params)
-        return types.ElicitResult(action="accept", content={"yes": True})
+        return types.ElicitResult(action="accept", content={"decision": "once"})
 
     async with connect(server("ask"), accept) as client:
         model.script("planner", DECLINE, text_turn("unused"))

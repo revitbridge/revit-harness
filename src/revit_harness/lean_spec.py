@@ -6,9 +6,9 @@ from decimal import Decimal
 from revit_bridge.capabilities.scalars import BOOLEAN_TYPES, NUMERIC_TYPES, bare_literal
 from revit_bridge.capabilities.schema import optional_element_pick
 from revit_bridge.spec.models import ParamBinding, Source
-from revit_bridge.spec.rules import reconcile, validate_spec
+from revit_bridge.spec.rules import reconcile
 
-from revit_harness.cards import TASK_LIMIT, CardSpec, SelectionSpec, one_line, stored_spec
+from revit_harness.cards import TASK_LIMIT, AgentBinding, CardSpec, SelectionSpec, one_line, stored_spec, validate_pack_spec
 from revit_harness.direct_reads import try_read
 from revit_harness.driver import binding_label, selection_preview
 from revit_harness.errors import ApiError
@@ -162,7 +162,31 @@ def _sketch_matches(pack, params, points):
     return matches
 
 
-async def prepare_pack(tool, params, task, session, *, reads=None, direct=False):
+def check_derived(params, derived):
+    unknown = sorted(set(derived) - params.keys())
+    if unknown:
+        raise ValueError("derived must name supplied parameters: " + ", ".join(unknown))
+
+
+def direct_reader(pack, builtin, target):
+    return builtin and pack.read_only and pack.name != "delete_selected" and target is None
+
+
+def check_batch_entry(tool, params, derived):
+    revit = current().revit
+    pack = load_pack(tool)
+    builtin = revit.pack_origin(pack.name)[0] == "builtin"
+    target = selection_parameter(pack.name, pack.parameters, params, builtin=builtin)
+    if not direct_reader(pack, builtin, target):
+        raise ValueError("requires a built-in read with explicit targets")
+    _check_params(pack, params)
+    check_derived(params, derived)
+    valid, problems, _ = revit.store.validate_params(pack.name, params)
+    if not valid:
+        raise ValueError(", ".join(problems))
+
+
+async def prepare_pack(tool, params, task, session, *, reads=None, direct=False, derived=(), read_only=False):
     """Build and validate the same pack spec for model proposals and structured calls."""
     revit = current().revit
     pack = load_pack(tool)
@@ -171,6 +195,10 @@ async def prepare_pack(tool, params, task, session, *, reads=None, direct=False)
     name = pack.name
     builtin = revit.pack_origin(name)[0] == "builtin"
     target = selection_parameter(name, pack.parameters, params, builtin=builtin)
+    reader = name if direct_reader(pack, builtin, target) else None
+    if read_only and reader is None:
+        raise ValueError("no longer a direct built-in read")
+    check_derived(params, derived)
     selection_target = name == "delete_selected" or target is not None
     # Keep the selection recheck for user packs, but let them interpret their own defaults.
     selection_param = target if builtin and target and optional_element_pick(target) else None
@@ -209,20 +237,21 @@ async def prepare_pack(tool, params, task, session, *, reads=None, direct=False)
             continue
         value = params[key]
         binding = ParamBinding(name=key, value=value, unit=p.get("unit"), source=Source.tool, evidence="")
-        if direct:
+        if direct and key not in derived:
             inputs[key] = {"value": value, "source": "designer", "evidence": f"call:{key}={_literal(value)}"}
         selected = reads.selection_choices(p, value) if reads.selection and not direct else []
         if selected or choice_source(p):
             choices = selected or await reads.choices(p, supplied=value if direct else None)
             binding.value, binding.evidence = _match(value, choices, key)
-            if direct:
+            if direct and key not in derived:
                 binding.display = f"{compact(binding.value)} (designer: {inputs[key]['evidence']})"
             elif selected and not choice_source(p) and p.get("source") == "designer":
                 binding.source = Source.designer
             elif binding.value != value:
                 binding.display = f"{compact(binding.value)} (from {compact(value)})"
         elif direct:
-            binding.source, binding.evidence = Source.designer, inputs[key]["evidence"]
+            if key not in derived:
+                binding.source, binding.evidence = Source.designer, inputs[key]["evidence"]
         else:
             span = next((span for text in texts if (span := _request_span(text, value, binding.unit))), None)
             if span:
@@ -231,7 +260,11 @@ async def prepare_pack(tool, params, task, session, *, reads=None, direct=False)
                 binding.source, binding.evidence = Source.preference, "preference:sketch_match"
             else:
                 binding.source, binding.evidence = Source.preference, "preference:model_choice"
-        if not direct and (label := binding_label(binding, session.chinese)):
+        if key in derived:
+            binding = AgentBinding(name=key, value=binding.value, display=binding.display, unit=binding.unit,
+                                   source="agent", evidence="agent:derived", choice_evidence=binding.evidence or None)
+            inputs[key] = {"value": value, "source": binding.source, "evidence": binding.evidence}
+        elif not direct and (label := binding_label(binding, session.chinese)):
             binding.display = f"{compact(binding.value)}{(' ' + binding.unit) if binding.unit else ''} ({label})"
         bindings.append(binding)
     spec = CardSpec(task=task, action={"kind": "run_tool", "tool": name}, parameters=bindings,
@@ -241,7 +274,7 @@ async def prepare_pack(tool, params, task, session, *, reads=None, direct=False)
     valid, problems, _ = revit.store.validate_params(name, spec.execution_projection()["params"])
     if not valid:
         raise ApiError(422, "invalid_spec", ", ".join(problems))
-    errors = validate_spec(spec, pack)
+    errors = validate_pack_spec(spec, pack)
     report = reconcile(spec, reads.snapshot, pack)
     if errors or not report.ready:
         return ToolOutcome({"error": "invalid_spec", "errors": [e.model_dump() for e in errors],
@@ -253,7 +286,6 @@ async def prepare_pack(tool, params, task, session, *, reads=None, direct=False)
     if selection_target:
         event["selection_target"] = True
         event["selection_param"] = selection_param
-    reader = name if pack.read_only and builtin and not selection_target else None
     return ToolOutcome({"accepted": report.ready}, spec_event=event, read_tool=reader)
 
 
@@ -271,6 +303,7 @@ async def read_prepared(outcome, session, reads):
     return ToolOutcome(result, read_tool=name)
 
 
-async def run_pack(tool, params, task, session, *, reads=None, direct=False):
-    outcome = await prepare_pack(tool, params, task, session, reads=reads, direct=direct)
+async def run_pack(tool, params, task, session, *, reads=None, direct=False, derived=(), read_only=False):
+    outcome = await prepare_pack(tool, params, task, session, reads=reads, direct=direct, derived=derived,
+                                 read_only=read_only)
     return await read_prepared(outcome, session, reads) if outcome.read_tool else outcome

@@ -152,7 +152,7 @@ async def test_model_and_structured_cards_through_prompt_and_gate(
 
     async def accept(ctx, params):
         prompts.append(params.message)
-        return types.ElicitResult(action="accept", content={"yes": True})
+        return types.ElicitResult(action="accept", content={"decision": "once"})
 
     reference = None
     async with connect(host, accept) as client:

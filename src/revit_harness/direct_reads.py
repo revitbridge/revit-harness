@@ -3,9 +3,10 @@ import asyncio
 
 from revit_bridge.capabilities import ToolStore
 from revit_bridge.spec.gate import GateError
-from revit_bridge.spec.rules import reconcile, validate_spec
+from revit_bridge.spec.rules import reconcile
 
 from revit_harness import ports
+from revit_harness.cards import validate_pack_spec
 
 
 def reserve_direct_run(session):
@@ -46,7 +47,7 @@ async def try_read(spec, session):
     if limit := reserve_direct_run(session):
         return limit
     scope = revit.scope
-    errors = validate_spec(spec, pack)
+    errors = validate_pack_spec(spec, pack)
     if errors:
         return {"error": "invalid_spec", "errors": [e.model_dump() for e in errors]}
     client = await revit.client()

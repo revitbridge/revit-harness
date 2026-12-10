@@ -506,6 +506,26 @@ Both interfaces check the pack schema, resolve Revit choices against a fresh
 read, and use the bridge validation, confirmation token and ledger. Neither
 needs a model request. MCP applies the owner's confirmation mode to the call.
 
+If the designer asked for a level 6 m above zero and the agent converted that to
+millimetres, pass `"derived":["elevation"]` alongside `tool` and `params`. Each
+supplied value omitted from `derived` is taken as stated. A name in `derived`
+must occur in `params`. Pack defaults retain their own source.
+
+Group 1 to 50 direct built-in reads in one MCP call. For example:
+
+```json
+{"calls":[{"tool":"get_element_geometry","params":{"element_id":101}},{"tool":"get_element_geometry","params":{"element_id":102}}]}
+```
+
+Each entry takes `tool`, `params` and an optional `derived` list. Geometry
+accepts one explicit integer ID. The pack can also read a current selection
+of 1 to 50 elements through a selection-target card. `get_element_parameters`
+takes one explicit integer ID. Batches require explicit targets. A writer,
+user pack, selection target or invalid parameter list rejects the whole batch
+with `invalid_args` before the first read. Ordered `results` contain the original
+`tool` and `params` and either an `execution` receipt or an `error`. Each read
+has its own ledger evidence ID. An individual read failure leaves later reads running.
+
 One card ends the turn. A second write or
 form in the same message prevents either from being released. After confirmation,
 the harness reports element IDs, validation details, warnings and failed
@@ -844,16 +864,16 @@ call `harness_status`. If it reports a key as missing, list the variable
 in a configuration file. See [Codex's documentation on forwarding environment
 variables to a stdio server](https://developers.openai.com/codex/mcp/#stdio-servers).
 
-> Only the designer approves a write. Call harness_call or harness_confirm only for a change the designer asked for. Use harness_call only with values the designer stated exactly; if you interpreted, converted or chose any value, use harness_request so a person confirms the card.
+> Only the designer approves a write. Call harness_call or harness_confirm only for a change the designer asked for. In harness_call, say which values you derived; never present a derived value as stated.
 
 The owner sets the mode when registering the server.
 
 | `--confirm` | Approval for `harness_call` writes and `harness_confirm` proposals |
 | --- | --- |
-| `ask` (default) | The client shows the tool, an indented line per parameter and a labeled task when present. String values appear in double quotes, followed by any unit and server annotation. Accepting with **yes** executes the change. When the client advertises a prompt and then fails it, the refusal carries the client's error in `confirm.detail`. For a client that cannot ask at all, the owner can set `REVIT_HARNESS_WINDOW=1` (Windows, off by default): the harness then asks in its own window on the designer's desktop: OK and Cancel, Cancel as the default, no keyboard shortcut approves, 120-second limit. A program that controls the desktop could still click it. A decline, cancellation, timeout or unavailable prompt leaves the card pending. |
+| `ask` (default) | The client shows the tool, an indented line per parameter and a labeled task when present. String values appear in double quotes, followed by any unit and server annotation. Choosing **Execute once** or an offered grant executes the change. When the client advertises a prompt and then fails it, the refusal carries the client's error in `confirm.detail`. For a client that cannot ask at all, the owner can set `REVIT_HARNESS_WINDOW=1` (Windows, off by default): the harness then asks in its own window on the designer's desktop: OK and Cancel, Cancel as the default, no keyboard shortcut approves, 120-second limit. A program that controls the desktop could still click it. A decline, cancellation, timeout or unavailable prompt leaves the card pending. |
 | `auto` | With `harness_call`, the calling agent is responsible for the values it passes. The harness checks types, Revit choices and the exclusion list. It cannot tell whether the designer meant those values. Eligible writes use the server budget. Model cards receive `lean_needs_person`. |
 | `client` | The owner configures the client to prompt the designer before every `harness_call` and `harness_confirm`. A lean model card requires `ask` and returns `lean_needs_person` in client mode. |
-| `never` | The server displays cards and refuses every execution request. |
+| `never` | The server displays cards and refuses their execution. Direct built-in reads are available. |
 
 The ledger records the execution route in `confirmed_by`.
 
@@ -867,7 +887,7 @@ The ledger records the execution route in `confirmed_by`.
 | `designer:mcp-call-grant` | Structured MCP call run without a prompt under the grant for every change. |
 | `designer:mcp-project-grant` | Model or written-code card run under the remembered project grant. |
 | `designer:mcp-call-project-grant` | Structured MCP call run under the remembered project grant. |
-| `agent:mcp-review` | A careful change the calling agent reviewed under the grant for every change. |
+| `agent:mcp-review` | A careful change the calling agent reviewed under an applicable grant. |
 | `designer:mcp-call-auto` | Structured MCP call executed in `auto` mode. |
 | `designer:mcp-call-client` | Structured MCP call approved through the owner's client. |
 | `host:read-only` | Direct read-only pack execution. |
@@ -917,7 +937,7 @@ second for the queue to drain at exit. Stdout carries JSON-RPC.
 
 ### Automatic execution
 
-In `--confirm ask` mode, the first `harness_request`, `harness_call` or
+In `--confirm ask` mode, the first `harness_request`, single `harness_call` or
 `harness_code` in a conversation asks how to approve changes before the planner
 runs. The client's form offers **Ask each time**, **Allow everything in this
 conversation**, and **Allow everything in this project** when the client supplies
@@ -967,15 +987,18 @@ store grants nothing. The next update saves a `.bad` copy and retains valid,
 unexpired rows.
 
 With **Ask each time**, the ordinary card prompt still offers two kinds of
-grant until the server restarts.
+grant until the server restarts. One required `decision` offers `decline`
+(default), `once`, and eligible `tool` or `all` choices. The designer makes
+one selection to execute and grant.
 
-- **One tool.** "Do not ask again for <tool>" covers only cards the harness can
+- **One tool.** This grant automatically executes only cards the harness can
   vouch for: switching the view, or a tool card whose every value is the tool's
   declared default or the designer's own selection in Revit. A value found in
   the request text does not qualify, nor does a selection the assistant set, a
-  structured `harness_call`, or written code. Tools on the exclusion list are
-  never granted.
-- **Every change.** "Do not ask again for any change" also covers values the
+  structured `harness_call`, or written code for automatic execution. A derived
+  structured write under a matching, eligible tool grant goes to agent review.
+  Tools on the exclusion list are never granted.
+- **Every change.** A conversation or project grant also covers values the
   model chose, structured calls and newly written code that passed the sandbox
   review and the compile check. Nobody reads those cards; the harness still
   checks types, units and Revit choices.
@@ -989,7 +1012,11 @@ read through or that keeps running after the run. User tools need a matching
 kept record for either grant. A missing record, an edited template or an
 unreadable review file keeps the tool careful. A matching template still passes
 through all three code guards, the careful-name list and owner exclusions.
-A careful card under the grant for every change
+A structured write with any derived value is careful under an applicable tool,
+conversation or project grant. Its card and approval prompt mark those values
+with source `agent` and evidence `agent:derived`. Without a grant the designer
+approves the marked card in ask mode. Direct reads still run immediately.
+A careful card under an applicable grant
 comes back from `harness_confirm`, `harness_call` or `harness_code` with
 `confirm.reason: agent_review_required` and a `review` object: the session
 and card ids, the tool, its
@@ -1014,7 +1041,10 @@ refused before anything was sent to Revit does not count.
 When the designer's whole request is done, the agent summarises what was
 done, lists every change it approved with its reason, and calls
 `harness_review_tools`. A client that can show a form asks the designer there,
-one tick per new tool, at most 20 at a time, whatever the call passed.
+in one **Keep these tools** list of up to 20 tools, all selected by default,
+whatever the call passed. Unselecting a displayed tool discards it. The form
+says how many tools remain outside this review. A late answer leaves the tools
+pending and returns retry guidance. A new call opens the next form.
 Otherwise the list comes back
 and a second call passes `keep` and `discard` as the designer said in chat.
 When the client offers a form and then fails to show it, only `keep` from

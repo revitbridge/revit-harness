@@ -63,7 +63,7 @@ async def test_an_unlisted_event_never_runs_unseen_under_the_wide_grant(server, 
     host.grants = {mcp_server.ALL_TOOLS}
     body = "document.Application.FamilyLoadedIntoDocument += (s, e) => { };\nreturn 1;"
     prompts = []
-    async with connect(host, accepting(prompts, {"yes": True, "everything": True})) as client:
+    async with connect(host, accepting(prompts, {"decision": "all"})) as client:
         held = await call(client, "code", **{**HIDDEN, "code": body})
         assert not prompts
         assert held["state"] == "card" and held["confirm"]["reason"] == "agent_review_required", held

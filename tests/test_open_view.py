@@ -19,7 +19,7 @@ from tests.test_app_server import initialize, pipe
 from tests.test_assistant_selection import FILTER, propose
 from tests.test_command_line import cli
 from tests.test_engine import data, harness
-from tests.test_mcp_server import anyio_backend, call, connect, server
+from tests.test_mcp_server import approval_options, anyio_backend, call, connect, server
 from tests.test_turn_context import IMAGE, collect, library
 
 
@@ -434,7 +434,7 @@ async def test_mcp_existing_confirmation_prompts_for_the_view(by_id, server, mod
 
     async def approve(ctx, params):
         prompts.append(params.message)
-        return types.ElicitResult(action="accept", content={"yes": True})
+        return types.ElicitResult(action="accept", content={"decision": "once"})
 
     host = server("ask")
 
@@ -477,11 +477,11 @@ async def test_mcp_the_designer_can_stop_being_asked_for_one_tool(server, model,
     from tests.fake_revit import WALL
 
     revit.handler = model_handler(views=("Level 1", "Level 2"))
-    asked, answers = [], [{"yes": False, "always": True}, {"yes": True, "always": True}]
+    asked, answers = [], [{"decision": "decline"}, {"decision": "tool"}]
 
     async def answer(ctx, params):
         asked.append(params)
-        return types.ElicitResult(action="accept", content=answers.pop(0) if answers else {"yes": True})
+        return types.ElicitResult(action="accept", content=answers.pop(0) if answers else {"decision": "once"})
 
     async def switch(client):
         model.script("planner", tool_turn(("open_view", {"name": "Level 2"})))
@@ -492,7 +492,7 @@ async def test_mcp_the_designer_can_stop_being_asked_for_one_tool(server, model,
     async with connect(host, answer) as client:
         assert (await switch(client))["confirm"]["reason"] == "declined" and not host.grants
         assert (await switch(client))["execution"]["success"] and host.grants == {"open_view"}
-        assert "always" in asked[0].requested_schema["properties"] and len(asked) == 2
+        assert "tool" in approval_options(asked[0]) and len(asked) == 2
         for _ in range(mcp_server.MAX_GRANTED_RUNS):  # no prompt while the grant lasts
             assert (await switch(client))["execution"]["success"]
         assert len(asked) == 2 and (await call(client, "status"))["session_grants"] == ["open_view"]
@@ -500,9 +500,9 @@ async def test_mcp_the_designer_can_stop_being_asked_for_one_tool(server, model,
         # A card with values the model chose is always shown, and offers no grant.
         model.script("planner", tool_turn(("run", {"tool": "create_wall", "params": WALL, "task": "One wall"})))
         wall = await call(client, "request", message="Build one wall.")
-        answers.append({"yes": True, "always": True})
+        answers.append({"decision": "once"})
         assert (await call(client, "confirm", session_id=wall["session_id"]))["execution"]["success"]
-        assert "always" not in asked[-1].requested_schema["properties"] and host.grants == {"open_view"}
+        assert "tool" not in approval_options(asked[-1]) and host.grants == {"open_view"}
     assert len(activations(revit)) == mcp_server.MAX_GRANTED_RUNS + 2
 
 
@@ -514,11 +514,11 @@ async def test_mcp_the_designer_can_grant_every_tool_but_not_deletions(server, m
     from tests.fake_revit import WALL
     from tests.test_command_line import writes
 
-    asked, answers = [], [{"yes": False, "everything": True}, {"yes": True, "everything": True}]
+    asked, answers = [], [{"decision": "decline"}, {"decision": "all"}]
 
     async def answer(ctx, params):
         asked.append(params)
-        return types.ElicitResult(action="accept", content=answers.pop(0) if answers else {"yes": True})
+        return types.ElicitResult(action="accept", content=answers.pop(0) if answers else {"decision": "once"})
 
     async def wall(client):
         model.script("planner", tool_turn(("run", {"tool": "create_wall", "params": WALL, "task": "One wall"})))
@@ -528,8 +528,8 @@ async def test_mcp_the_designer_can_grant_every_tool_but_not_deletions(server, m
     host = server("ask")
     async with connect(host, answer) as client:
         assert (await wall(client))["confirm"]["reason"] == "declined" and not host.grants
-        offered = asked[0].requested_schema["properties"]
-        assert "everything" in offered and "always" not in offered  # the model chose these values
+        offered = approval_options(asked[0])
+        assert "all" in offered and "tool" not in offered  # the model chose these values
         assert (await wall(client))["execution"]["success"] and host.grants == {mcp_server.ALL_TOOLS}
         # The fake returns one element id for every wall, so a later receipt may fail validation;
         # what matters is that the write is sent without a prompt.
@@ -537,7 +537,7 @@ async def test_mcp_the_designer_can_grant_every_tool_but_not_deletions(server, m
         assert host.granted_runs == 1 and (await call(client, "status"))["session_grants"] == ["*"]
         host.granted_runs = mcp_server.MAX_GRANTED_RUNS  # at the limit the designer is asked again
         assert "execution" in await wall(client) and len(asked) == 3
-        assert "everything" in asked[-1].requested_schema["properties"]
+        assert "all" in approval_options(asked[-1])
     assert not host.grantable(None, "delete_elements") and host.grantable(None, "create_wall")
     for mode in ("auto", "client", "never"):
         assert not server(mode).grantable(None, "create_wall")

@@ -6,6 +6,21 @@
 
 ### Added
 
+- `harness_review_tools` shows one titled multi-select, up to 20 tools with
+  every displayed tool selected. The designer can discard any subset, including
+  all of them. An expired review or approval-mode answer returns retry guidance
+  instead of automatically opening another form. The write approval form also collects a
+  single decision, including any eligible standing grant.
+- `harness_call` accepts ordered batches of 1-50 direct built-in reads.
+  Preflight rejects ineligible entries before execution. Each admitted read
+  returns its own evidence and later entries run even if an earlier one fails.
+  The geometry tool listing distinguishes one explicit ID from a multi-element
+  Revit selection.
+- The calling agent may pass values it calculated to `harness_call` and must
+  list their parameter names in `derived`. The card and approval prompt show
+  `agent:derived`. Under a matching tool, conversation or project grant, a
+  derived write requires agent review and records `agent:mcp-review`.
+
 - `revit-harness doctor` reports in one read-only pass the version and path
   of the executable, the model routing and whether its key is present, whether
   the Revit add-in answers, its version and whether it opens views by ID, and
@@ -18,18 +33,18 @@
   the model had to guess the name of `message`. A call with wrong arguments
   now names the unknown, missing and mistyped fields and lists the fields the
   tool takes, without echoing a value.
-- In ask mode the approval prompt offers "do not ask again for <tool> until
-  this server restarts". The designer gives the grant in the client's prompt;
-  no tool argument and no agent can. The grant covers only cards the harness
+- In ask mode the approval prompt offers a per-tool grant until this server
+  restarts. The designer gives the grant in the client's prompt;
+  no tool argument and no agent can. The grant auto-executes only cards the harness
   can vouch for: switching the view, or a tool card where every value is the
   tool's declared default or the designer's own selection in Revit. A value
   that occurs in the request text does not qualify, nor does a selection the
-  assistant set, a structured call or written code: such a card is still
-  shown every time and offers no grant. Tools on the exclusion list are never
+  assistant set, a structured call or written code. A structured write with
+  derived values goes to agent review under an applicable tool grant. Tools on the exclusion list are never
   granted. After 20 runs the designer is asked again. `harness_status` lists
   the grants as `session_grants`.
-- The same prompt offers "do not ask again for any change until this server
-  restarts". That grant also covers values the model chose, structured calls
+- The same prompt offers a grant for every change until this server
+  restarts. That grant also covers values the model chose, structured calls
   and newly written code: the harness still checks types, units and Revit
   choices, but nobody reads the card. Careful cards are not run unseen under
   it: tools on the exclusion list, `set_parameter`, `change_type`,

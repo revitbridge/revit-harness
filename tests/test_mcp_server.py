@@ -84,6 +84,12 @@ async def connect(host, elicit=None):
             await asyncio.wait_for(server_task, 10)
 
 
+def approval_options(prompt):
+    properties = prompt.requested_schema["properties"]
+    assert list(properties) == ["decision"] and properties["decision"]["default"] == "decline"
+    return {option["const"] for option in properties["decision"]["oneOf"]}
+
+
 async def call(client, name, *, progress=None, **arguments):
     response = await client.call_tool("harness_" + name, arguments, progress_callback=progress)
     assert FAKE_KEY not in response.model_dump_json()
@@ -104,17 +110,18 @@ async def test_exact_tool_names(server):
 
 
 async def test_list_and_status(server, monkeypatch):
+    """Mutation: hide the batch or provenance fields, or publish the former stated-only routing rule."""
     monkeypatch.delenv("LLM_API_KEY")
     async with connect(server()) as client:
         tools = {tool.name: tool for tool in (await client.list_tools()).tools}
         review = ["review", "review_reason"]
-        fields = {"call": ["tool", "params", "task"], "request": ["message", "context", "session_id", "profile", "language"], "answer": ["answers", "session_id"],
+        fields = {"call": ["tool", "params", "task", "derived", "calls"], "request": ["message", "context", "session_id", "profile", "language"], "answer": ["answers", "session_id"],
                   "confirm": ["session_id", "card_id", *review],
                   "decline": ["session_id"], "status": ["session_id"]}
         assert tools["harness_confirm"].input_schema["required"] == ["session_id"]
         rule = ("Only the designer approves a write. Call harness_call or harness_confirm only for a change the "
-                "designer asked for. Use harness_call only with values the designer stated exactly; if you "
-                "interpreted, converted or chose any value, use harness_request so a person confirms the card.")
+                "designer asked for. In harness_call, say which values you derived; never present a derived value "
+                "as stated.")
         for name, keys in fields.items():
             tool = tools["harness_" + name]
             assert tool.description.endswith(rule) and tool.output_schema["type"] == "object"
@@ -150,10 +157,10 @@ async def test_ask_refusals_retain_card(server, model, revit, action, yes, reaso
     async def refuse(ctx, params):
         if action == "error":
             raise ValueError("broken test client")
-        return types.ElicitResult(action=action, content={"yes": yes} if action == "accept" else None)
+        return types.ElicitResult(action=action, content={"decision": yes} if action == "accept" else None)
 
     async def accept(ctx, params):
-        return types.ElicitResult(action="accept", content={"yes": True})
+        return types.ElicitResult(action="accept", content={"decision": "once"})
 
     async with connect(host, None if action == "unavailable" else refuse) as client:
         card = await call(client, "request", message="Build one wall.")
@@ -182,7 +189,7 @@ async def test_selection_changed_during_person_prompt(server, model, selection):
     async def accept(ctx, params):
         prompts.append(params.message)
         selection["ids"] = ["55", "56"]
-        return types.ElicitResult(action="accept", content={"yes": True})
+        return types.ElicitResult(action="accept", content={"decision": "once"})
 
     async with connect(server("ask"), accept) as client:
         card = await call(client, "request", message="Delete selected elements.")
@@ -196,7 +203,7 @@ async def test_confirm_checks_displayed_card_id(server, model, revit):
 
     async def accept(ctx, params):
         prompts.append(params.message)
-        return types.ElicitResult(action="accept", content={"yes": True})
+        return types.ElicitResult(action="accept", content={"decision": "once"})
 
     model.script("planner", tool_turn(("run", {"tool": "create_wall", "params": WALL, "task": "One wall"})))
     async with connect(server(), accept) as client:
@@ -241,7 +248,7 @@ async def test_assistant_selection_in_mcp_prompt(server, model, selection, langu
 
     async def accept(ctx, params):
         prompts.append(params.message)
-        return types.ElicitResult(action="accept", content={"yes": True})
+        return types.ElicitResult(action="accept", content={"decision": "once"})
 
     async with connect(server(), accept) as client:
         first = await call(client, "call", tool="select_by_filter", params={"category": "OST_Walls"})
@@ -545,7 +552,7 @@ def test_no_window_outside_a_desktop(monkeypatch):
     assert w.FLAGS & w.MB_DEFBUTTON2 and w.FLAGS & 0xF == w.MB_OKCANCEL and not w.FLAGS & 0x10000
 
 
-@pytest.mark.parametrize("yes,executed", [(True, True), (False, False)])
+@pytest.mark.parametrize("yes,executed", [("once", True), ("decline", False)])
 async def test_a_2026_client_is_asked_through_input_required(server, model, revit, yes, executed):
     """A 2026-07-28 client takes no request in the middle of a call. Mutations: fail with
     client_cannot_ask, execute on the first call, or accept an answer given for another text."""
@@ -555,7 +562,7 @@ async def test_a_2026_client_is_asked_through_input_required(server, model, revi
 
     async def answer(ctx, params):
         prompts.append(params.message)
-        return types.ElicitResult(action="accept", content={"yes": yes})
+        return types.ElicitResult(action="accept", content={"decision": yes})
 
     model.script("planner", tool_turn(("run", {"tool": "create_wall", "params": WALL, "task": "One wall"})))
     host = server("ask")
@@ -571,7 +578,7 @@ async def test_a_2026_client_is_asked_through_input_required(server, model, revi
         assert first.request_state != hashlib.sha256(request.params.message.encode()).hexdigest()
         stale = await client.session.call_tool(
             "harness_confirm", {"session_id": sid}, allow_input_required=True, request_state="0" * 64,
-            input_responses={mcp_server.APPROVAL_KEY: types.ElicitResult(action="accept", content={"yes": True})})
+            input_responses={mcp_server.APPROVAL_KEY: types.ElicitResult(action="accept", content={"decision": "once"})})
         assert isinstance(stale, types.InputRequiredResult) and not writes(revit)  # asked again, nothing ran
         done = (await client.call_tool("harness_confirm", {"session_id": sid})).structured_content
     assert len(prompts) == 1 and "create_wall" in prompts[0]
@@ -606,10 +613,11 @@ async def test_wrong_arguments_are_named(server):
         assert "wrong type or value in: session_id" in typed["text"]
 
 
-YES = {"accept-yes": ("accept", {"yes": True})}
+YES = {"accept-yes": ("accept", {"decision": "once"})}
 NOT_YES = {"decline": ("decline", None), "cancel": ("cancel", None), "no-content": ("accept", None),
-           "text-true": ("accept", {"yes": "true"}), "one": ("accept", {"yes": 1}), "false": ("accept", {"yes": False}),
-           "decline-with-yes": ("decline", {"yes": True})}
+           "text-true": ("accept", {"decision": "true"}), "one": ("accept", {"decision": 1}),
+           "decline-choice": ("accept", {"decision": "decline"}), "unoffered-tool-grant": ("accept", {"decision": "tool"}),
+           "decline-with-yes": ("decline", {"decision": "once"})}
 
 
 async def test_expired_modern_card_ticket_keeps_card_pending(server, model):
@@ -675,7 +683,7 @@ async def test_only_an_issued_ticket_approves_and_only_once(server, model, revit
 
 
 @pytest.mark.parametrize("shape", sorted(NOT_YES))
-async def test_only_accept_with_yes_true_approves(server, model, revit, shape):
+async def test_only_an_accepted_offered_execution_choice_approves(server, model, revit, shape):
     """Mutations: a truthy yes, or ignoring the action."""
     from mcp.client import Client
 
@@ -706,7 +714,7 @@ async def test_a_legacy_client_cannot_answer_ahead_of_the_prompt(server, model, 
         assert (await call(client, "confirm", session_id=sid))["confirm"]["reason"] == "declined"
         forged = await client.call_tool(
             "harness_confirm", {"session_id": sid}, request_state=hashlib.sha256(prompts[0].encode()).hexdigest(),
-            input_responses={mcp_server.APPROVAL_KEY: types.ElicitResult(action="accept", content={"yes": True})})
+            input_responses={mcp_server.APPROVAL_KEY: types.ElicitResult(action="accept", content={"decision": "once"})})
         assert forged.structured_content["confirm"]["reason"] == "declined"
     assert len(prompts) == 2 and not writes(revit) and not Ledger().recent() and not host.issued
 

@@ -6,7 +6,8 @@ import unicodedata
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from revit_bridge.spec.models import Source, TaskSpec
+from revit_bridge.spec.models import ParamBinding, Source, TaskSpec
+from revit_bridge.spec.rules import validate_spec
 
 from revit_harness.errors import ApiError
 from revit_harness.questions import MAX_OPTION_INTEGER
@@ -122,7 +123,27 @@ def defaults_line(items, chinese):
     return ("工具默认值: " if chinese else "Pack defaults: ") + ", ".join(items)
 
 
+class AgentBinding(ParamBinding):
+    source: Literal["agent"]
+    evidence: Literal["agent:derived"]
+    choice_evidence: str | None = None
+
+    def bridge_binding(self):
+        # The bridge checks Revit choices and accepts explicit non-designer values as preferences.
+        return ParamBinding(name=self.name, value=self.value, unit=self.unit, display=self.display,
+                            source=Source.tool if self.choice_evidence else Source.preference,
+                            evidence=self.choice_evidence or "preference:agent_derived")
+
+
+def validate_pack_spec(spec, pack):
+    if any(isinstance(p, AgentBinding) for p in spec.parameters):
+        bindings = [p.bridge_binding() if isinstance(p, AgentBinding) else p for p in spec.parameters]
+        spec = spec.model_copy(update={"parameters": bindings})
+    return validate_spec(spec, pack)
+
+
 class CardSpec(TaskSpec):
+    parameters: list[ParamBinding | AgentBinding]
     # Defaults absent from the execution projection still belong to the approved card.
     omitted_defaults: dict[str, Any] = Field(default_factory=dict)
     card_hint: str = ""
@@ -162,7 +183,7 @@ class CardSpec(TaskSpec):
             shown = p.display or card_json(p.value)
             if p.unit and (unit := escape_controls(p.unit)) not in shown:
                 shown += " " + unit
-            source = p.source.value
+            source = p.source if isinstance(p, AgentBinding) else p.source.value
             if p.evidence != source:
                 source += f" ({escape_controls(p.evidence)})"
             fields.append(f"  {name.ljust(width)} = {shown.ljust(28)} source: {source}")

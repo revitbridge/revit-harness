@@ -39,8 +39,30 @@ def choose(forms, choice):
             if isinstance(choice, int):
                 return types.ElicitResult(action="accept", content={MODE: fields[MODE]["enum"][choice]})
             return types.ElicitResult(action=choice)
-        return types.ElicitResult(action="accept", content={"yes": True})
+        return types.ElicitResult(action="accept", content={"decision": "once"})
     return answer
+
+
+@pytest.mark.parametrize("scope", ["tool", "conversation", "project"])
+async def test_a_derived_write_requires_review_under_each_matching_grant(server, scope):
+    """Mutations: auto-execute a derived write, review a stated write, or record the grant as its reviewer."""
+    host, forms = server(), []
+    if scope == "tool":
+        host.grants.add("create_level")
+    async with designer(host, choose(forms, 2 if scope == "project" else 1), uris=[URI]) as client:
+        held = await call(client, "call", **LEVEL, derived=["elevation"])
+        assert held["confirm"]["reason"] == "agent_review_required" and not identities()
+        assert held["review"]["why"] == "values worked out by the agent"
+        ids = {"session_id": held["session_id"], "card_id": held["card"]["card_id"]}
+        assert (await call(client, "confirm", **ids, review="approve"))["confirm"]["reason"] == "agent_review_required"
+        assert not identities()
+        done = await call(client, "confirm", **ids, review="approve", review_reason=REASON)
+        assert done["agent_reviewed"] and identities() == ["agent:mcp-review"]
+        stated = await call(client, "call", **LEVEL)
+        assert "execution" in stated and "agent_reviewed" not in stated
+        assert sum("decision" in fields for fields in forms) == (scope == "tool")
+        assert identities()[0] == {"tool": "designer:mcp-call", "conversation": "designer:mcp-call-grant",
+                                   "project": "designer:mcp-call-project-grant"}[scope]
 
 
 async def test_unanswered_mode_releases_conversation_before_any_model_call(server, model):
@@ -86,8 +108,8 @@ async def test_open_mode_ticket_expires_without_planning(server, model):
         assert late.structured_content["code"] == "invalid_approval_reply" and not model.requests
 
 
-async def test_late_project_choice_gets_a_new_mode_form_before_planning(server, model):
-    """Mutation: accept a project choice on the first use of a correctly bound but expired mode ticket."""
+async def test_late_project_choice_returns_timeout_without_opening_another_form(server, model):
+    """Mutations: accept an expired project choice, or silently ask it again before returning."""
     host = server(form_wait=.15)
     model.script("planner", text_turn("Ready."))
     async with designer(host, choose([], 2), uris=[URI], protocol="2026-07-28") as client:
@@ -101,8 +123,12 @@ async def test_late_project_choice_gets_a_new_mode_form_before_planning(server, 
         choices = first.input_requests[MODE].params.requested_schema["properties"][MODE]["enum"]
         project = types.ElicitResult(action="accept", content={MODE: choices[2]})
         await asyncio.sleep(host.form_wait + .02)
-        fresh = await request(request_state=first.request_state, input_responses={MODE: project})
-        assert isinstance(fresh, types.InputRequiredResult) and fresh.request_state != first.request_state
+        late = await request(request_state=first.request_state, input_responses={MODE: project})
+        assert late.structured_content["code"] == "approval_mode_unanswered"
+        assert late.structured_content["next"] == TIMEOUT_NEXT
+        roots = await request()
+        fresh = await request(request_state=roots.request_state, input_responses={
+            mcp_server.ROOTS_KEY: types.ListRootsResult(roots=[types.Root(uri=URI)])})
         assert fresh.input_requests[MODE].params.requested_schema["properties"][MODE]["enum"] == choices
     assert not ProjectGrants().file.read() and not model.requests
 
@@ -227,7 +253,7 @@ async def test_project_grant_restart_isolation_and_live_revocation(server, capsy
         assert cli.main(["grants", "--revoke", digest[:9]]) == 0
         assert (await call(client, "status"))["grant_scope"] == "none"
         assert "granted" not in await call(client, "call", **LEVEL)
-        assert len(forms) == 1 and "yes" in forms[0]
+        assert len(forms) == 1 and "decision" in forms[0]
     assert not store.entries()
 
 
@@ -310,7 +336,7 @@ async def test_client_root_change_invalidates_project_authority(server, protocol
             await client.session.send_roots_list_changed()
         assert (await call(client, "status"))["grant_scope"] == "none"
         assert "granted" not in await call(client, "call", **LEVEL)
-        assert len(forms) == 2 and "yes" in forms[1]
+        assert len(forms) == 2 and "decision" in forms[1]
 
 
 async def test_project_store_cannot_write_inside_a_checkout(server, tmp_path, monkeypatch):
@@ -361,7 +387,7 @@ async def test_careful_code_budget_and_tool_arguments(server, monkeypatch):
         assert done["agent_reviewed"] and (await call(client, "call", **LEVEL))["granted"]
         assert (await call(client, "status"))["grant_scope"] == "none"
         assert "granted" not in await call(client, "call", **LEVEL)
-        assert len(forms) == 2 and "yes" in forms[1]
+        assert len(forms) == 2 and "decision" in forms[1]
     assert identities() == ["designer:mcp-call", "designer:mcp-call-project-grant", "agent:mcp-review"]
 
 
@@ -577,7 +603,7 @@ async def test_mode_form_error_never_grants_project(server):
     async def answer(ctx, params):
         if MODE in params.requested_schema["properties"]:
             raise ValueError("Test form failed")
-        return types.ElicitResult(action="accept", content={"yes": True})
+        return types.ElicitResult(action="accept", content={"decision": "once"})
     async with designer(server(), answer, uris=[URI]) as client:
         result = await call(client, "call", **LEVEL)
         assert result["execution"]["success"] and "granted" not in result

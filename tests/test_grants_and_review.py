@@ -14,7 +14,7 @@ from revit_harness import cli, mcp_server, new_tools
 from revit_harness.cards import Selection, AssistantSelection
 from revit_harness.errors import ApiError
 from tests.fake_model import FAKE_KEY, tool_turn
-from tests.test_mcp_server import TIMEOUT_NEXT, anyio_backend, call, connect, server
+from tests.test_mcp_server import approval_options, TIMEOUT_NEXT, anyio_backend, call, connect, server
 
 pytestmark = pytest.mark.anyio
 GRID = {"name": "D2", "start_x": 2, "start_y": 0, "end_x": 5000, "end_y": 3000}
@@ -25,7 +25,7 @@ STAR = mcp_server.ALL_TOOLS
 def accepting(prompts, answer=None):
     async def accept(ctx, params):
         prompts.append(params)
-        return types.ElicitResult(action="accept", content=answer or {"yes": True})
+        return types.ElicitResult(action="accept", content=answer or {"decision": "once"})
     return accept
 
 
@@ -76,13 +76,13 @@ async def test_values_found_in_the_request_text_do_not_make_a_card_grantable(mes
     prompts = []
     host = server("ask")
     host.grants = {"create_grid"}
-    async with connect(host, accepting(prompts, {"yes": True, "always": True})) as client:
+    async with connect(host, accepting(prompts, {"decision": "once"})) as client:
         card = await grid_card(client, model, message, **changes)
         sources = {p["name"]: p["source"] for p in card["card"]["spec"]["parameters"]}
         assert sources["start_x"] == sources["end_x"] == "designer"  # the display hint still says so
         done = await call(client, "confirm", session_id=card["session_id"])
         assert done["execution"]["success"] and len(prompts) == 1 and "granted" not in done
-        assert set(prompts[0].requested_schema["properties"]) == {"yes", "everything"}
+        assert approval_options(prompts[0]) == {"decline", "once", "all"}
     assert identities() == ["designer:mcp"] and host.grants == {"create_grid"}
 
 
@@ -97,7 +97,7 @@ async def test_granted_runs_are_recorded_apart_from_prompted_ones(server, model)
         host.grants = {"create_level"}
         asked = await call(client, "call", **level)
         assert asked["execution"]["success"] and len(prompts) == 1 and "granted" not in asked
-        assert "always" not in prompts[0].requested_schema["properties"]
+        assert "tool" not in approval_options(prompts[0])
         host.grants = {STAR}
         called = await call(client, "call", **level)
         # The fake returns one element id for every write, so a later receipt may fail validation;
@@ -160,12 +160,12 @@ async def test_without_the_wide_grant_a_careful_tool_is_asked_as_before(server, 
     prompts = []
     host = server("ask")
     host.grants = {"create_grid"}  # a per-tool grant never covers an excluded tool
-    async with connect(host, accepting(prompts, {"yes": True, "everything": True, "always": True})) as client:
+    async with connect(host, accepting(prompts, {"decision": "once"})) as client:
         card = await grid_card(client, model)
         done = await call(client, "confirm", session_id=card["session_id"], card_id=card["card"]["card_id"],
                           review="approve", review_reason=REASON)
         assert done["execution"]["success"] and "agent_reviewed" not in done and "granted" not in done
-    assert len(prompts) == 1 and set(prompts[0].requested_schema["properties"]) == {"yes"}
+    assert len(prompts) == 1 and approval_options(prompts[0]) == {"decline", "once"}
     assert identities() == ["designer:mcp"] and host.grants == {"create_grid"} and not host.agent_reviewed
 
 
@@ -193,11 +193,11 @@ async def test_the_run_limit_asks_the_designer_and_a_renewal_resets_it(server, m
     prompts = []
     host = server("ask")
     host.grants, host.granted_runs = {STAR}, mcp_server.MAX_GRANTED_RUNS
-    async with connect(host, accepting(prompts, {"yes": True, "everything": True})) as client:
+    async with connect(host, accepting(prompts, {"decision": "all"})) as client:
         card = await grid_card(client, model)
         done = await call(client, "confirm", session_id=card["session_id"])
         assert done["execution"]["success"] and len(prompts) == 1 and "granted" not in done
-        assert "everything" in prompts[0].requested_schema["properties"] and host.granted_runs == 0
+        assert "all" in approval_options(prompts[0]) and host.granted_runs == 0
         card = await grid_card(client, model, name="D3")
         assert (await call(client, "confirm", session_id=card["session_id"]))["granted"] is True
     assert len(prompts) == 1 and host.granted_runs == 1 and identities() == ["designer:mcp-grant", "designer:mcp"]
@@ -263,7 +263,7 @@ async def test_unanswered_card_refunds_a_reservation_and_can_be_confirmed(server
     prompts = []
 
     async def reserving(ctx, message, schema):
-        if "yes" in schema["properties"] and not prompts:
+        if "decision" in schema["properties"] and not prompts:
             host.granted_runs += 1
             host.asking.get()["spent"] = True
         return await elicit(ctx, message, schema)
@@ -272,7 +272,7 @@ async def test_unanswered_card_refunds_a_reservation_and_can_be_confirmed(server
         prompts.append(params)
         if len(prompts) == 1:
             await asyncio.Future()
-        return types.ElicitResult(action="accept", content={"yes": True})
+        return types.ElicitResult(action="accept", content={"decision": "once"})
 
     monkeypatch.setattr(host, "elicit", reserving)
     async with connect(host, answer) as client:
@@ -315,9 +315,10 @@ async def test_expired_review_ticket_cannot_keep_or_discard(server):
         assert key in first.input_requests
         await asyncio.sleep(host.form_wait + .02)
         fresh = await review(request_state=first.request_state, input_responses={
-            key: types.ElicitResult(action="accept", content={"t1": True, "t2": False})})
-        assert isinstance(fresh, types.InputRequiredResult) and fresh.request_state != first.request_state
-        assert key in fresh.input_requests
+            key: types.ElicitResult(action="accept", content={"keep": ["t1"]})})
+        assert fresh.structured_content["next"] == TIMEOUT_NEXT
+        assert fresh.structured_content["still_pending"] == ["tool_a", "tool_b"]
+        assert key in (await review()).input_requests  # only an explicit new call opens a new form
     assert await host.pending_tools() == rows and stored(host) == {"tool_a", "tool_b"}
     assert not host.h.ports.revit.new_tools.kept()
 
@@ -334,7 +335,7 @@ async def test_keep_requires_the_pending_row_shown_to_the_designer(server, resav
             registry.add(name="tool_a", description="Revised description", task="New task", code="return 1;")
         else:
             registry.remove(["tool_a"])
-        return types.ElicitResult(action="accept", content={"t1": True})
+        return types.ElicitResult(action="accept", content={"keep": ["t1"]})
 
     async with connect(host, keep) as client:
         result = await call(client, "review_tools")
@@ -349,7 +350,7 @@ async def test_keep_checks_the_digest_of_what_ran_and_leaves_changed_tool_pendin
     seed(host, "tool_a", "tool_b")
     revit = host.h.ports.revit
     revit.store.solidify(name="tool_a", code="return 2;", description="Changed after execution.")
-    async with connect(host, accepting([], {"t1": True, "t2": True})) as client:
+    async with connect(host, accepting([], {"keep": ["t1", "t2"]})) as client:
         result = await call(client, "review_tools")
     assert result["kept"] == ["tool_b"] and result["still_pending"] == ["tool_a"]
     assert "changed" in result["not_kept"]["tool_a"].lower()
@@ -437,7 +438,7 @@ async def test_unkept_pack_cannot_use_an_existing_per_tool_grant(server, model):
         card = await call(client, "request", message="Run owner pack")
         done = await call(client, "confirm", session_id=card["session_id"])
         assert done["execution"]["success"] and "granted" not in done
-    assert len(prompts) == 1 and set(prompts[0].requested_schema["properties"]) == {"yes"}
+    assert len(prompts) == 1 and approval_options(prompts[0]) == {"decline", "once"}
 
 
 async def test_failed_atomic_replace_preserves_other_kept_records(server, monkeypatch):
@@ -462,13 +463,13 @@ def stored(host):
 
 
 async def test_the_designer_keeps_and_discards_new_tools_in_a_form(server, revit):
-    """Mutations: discard a tool the designer left alone, keep a
+    """Mutations: ask twice, fail to discard an unselected tool, keep a
     discarded tool in the store or in the record, let the agent pass keep or discard past the
     form, or change something when the form is declined."""
     host = server("ask")
     seed(host, "tool_a", "tool_b", "tool_c")
     asked, replies = [], [types.ElicitResult(action="decline"), types.ElicitResult(action="cancel"),
-                          types.ElicitResult(action="accept", content={"t1": True, "t2": False, "t9": False})]
+                          types.ElicitResult(action="accept", content={"keep": ["t1", "t3"]})]
 
     async def answer(ctx, params):
         asked.append(params)
@@ -483,16 +484,20 @@ async def test_the_designer_keeps_and_discards_new_tools_in_a_form(server, revit
         assert stored(host) == {"tool_a", "tool_b", "tool_c"}
         # The form is shown whatever the agent passed, and the designer's ticks decide.
         done = await call(client, "review_tools", discard=["tool_a"], keep=["tool_b"])
-        assert (done["kept"], done["discarded"], done["still_pending"]) == (["tool_a"], ["tool_b"], ["tool_c"])
+        assert (done["kept"], done["discarded"], done["still_pending"]) == (["tool_a", "tool_c"], ["tool_b"], [])
         assert "The designer chose in the form" in done["text"] and "not_deleted" not in done
         assert stored(host) == {"tool_a", "tool_c"}
-        assert host.h.ports.revit.new_tools.kept() == {"tool_a": new_tools.code_digest("return 1;")}
-        assert [row["name"] for row in (await call(client, "status"))["tools_to_review"]] == ["tool_c"]
+        assert host.h.ports.revit.new_tools.kept() == dict.fromkeys(["tool_a", "tool_c"], new_tools.code_digest("return 1;"))
+        assert "tools_to_review" not in await call(client, "status")
         gone = await call(client, "call", tool="tool_b", params={})
         assert gone["state"] == "error" and "tool_b" in gone["text"]
     form = asked[0].requested_schema
-    assert list(form["properties"]) == ["t1", "t2", "t3"] and form["required"] == []
-    assert form["properties"]["t2"] == {"type": "boolean", "default": True, "title": "tool_b: Does tool_b."}
+    assert list(form["properties"]) == form["required"] == ["keep"]
+    field = form["properties"]["keep"]
+    assert field["title"] == "Keep these tools" and field["type"] == "array"
+    assert field["default"] == ["t1", "t2", "t3"]
+    assert field["items"]["anyOf"] == [{"const": key, "title": f"{name} - Does {name}."}
+                                       for key, name in zip(field["default"], ("tool_a", "tool_b", "tool_c"))]
     assert "3 new tool(s)" in asked[0].message and len(asked) == 3
     assert not [r for r in revit.requests[before:] if r.get("method") == "send_code_to_revit" and "return 1;" in str(r)]
 
@@ -509,9 +514,9 @@ async def test_review_labels_are_cleaned_and_a_long_list_is_split(server):
         left = await call(client, "review_tools")
         assert len(left["still_pending"]) == 22 and not left["kept"] and not left["discarded"]
     form, message = asked[0].requested_schema["properties"], asked[0].message
-    assert list(form) == [f"t{n}" for n in range(1, mcp_server.MAX_REVIEW_TOOLS + 1)]
-    title = form["t1"]["title"]
-    assert title.startswith("tool_00: Key [redacted] ") and len(title) <= 200
+    assert form["keep"]["default"] == [f"t{n}" for n in range(1, mcp_server.MAX_REVIEW_TOOLS + 1)]
+    title = form["keep"]["items"]["anyOf"][0]["title"]
+    assert title.startswith("tool_00 - Key [redacted] ") and len(title) <= 200
     assert FAKE_KEY not in title and "\x1b" not in title and "\u202e" not in title
     assert "20 new tool(s)" in message and "2 more remain" in message
 
@@ -536,7 +541,7 @@ async def test_a_client_without_prompts_relays_the_designers_choice(server):
     assert [row["name"] for row in host.h.ports.revit.new_tools.pending()] == ["tool_c"]
 
 
-async def test_a_2026_client_reviews_through_input_required_and_a_stale_ticket_asks_again(server):
+async def test_a_2026_client_consumes_one_form_and_rejects_stale_tickets(server):
     """Mutations: apply an answer without a ticket this server issued, apply one given for another
     list of tools, or take a ticket twice."""
     from mcp.client import Client
@@ -557,19 +562,41 @@ async def test_a_2026_client_reviews_through_input_required_and_a_stale_ticket_a
         first = await review()
         assert isinstance(first, types.InputRequiredResult)
         form = first.input_requests[mcp_server.REVIEW_KEY].params.requested_schema["properties"]
-        assert [field["title"] for field in form.values()] == ["tool_a: Does tool_a.", "tool_b: Does tool_b."]
-        forged = await review("0" * 22, answer(t1=False, t2=False))
-        assert isinstance(forged, types.InputRequiredResult) and stored(host) == {"tool_a", "tool_b"}
+        assert list(form) == ["keep"] and form["keep"]["default"] == ["t1", "t2"]
+        forged = await review("0" * 22, answer(keep=[]))
+        assert forged.structured_content["code"] == "invalid_approval_reply" and stored(host) == {"tool_a", "tool_b"}
         seed(host, "tool_c")  # the list changed after the first form was issued
-        stale = await review(first.request_state, answer(t1=False, t2=False))
-        assert isinstance(stale, types.InputRequiredResult) and stored(host) == {"tool_a", "tool_b", "tool_c"}
-        assert len(stale.input_requests[mcp_server.REVIEW_KEY].params.requested_schema["properties"]) == 3
-        done = (await review(stale.request_state, answer(t1=False, t2=True))).structured_content
-        assert (done["kept"], done["discarded"], done["still_pending"]) == (["tool_b"], ["tool_a"], ["tool_c"])
-        again = await review(stale.request_state, answer(t1=False))
-        assert isinstance(again, types.InputRequiredResult) and stored(host) == {"tool_b", "tool_c"}
-        declined = await review(again.request_state, {mcp_server.REVIEW_KEY: types.ElicitResult(action="decline")})
+        stale = await review(first.request_state, answer(keep=[]))
+        assert stale.structured_content["code"] == "invalid_approval_reply" and stored(host) == {"tool_a", "tool_b", "tool_c"}
+        fresh = await review()
+        done = (await review(fresh.request_state, answer(keep=["t2", "t3"]))).structured_content
+        assert (done["kept"], done["discarded"], done["still_pending"]) == (["tool_b", "tool_c"], ["tool_a"], [])
+        seed(host, "tool_c")
+        again = await review(fresh.request_state, answer(keep=[]))
+        assert again.structured_content["code"] == "invalid_approval_reply" and stored(host) == {"tool_b", "tool_c"}
+        declined = await review((await review()).request_state, {mcp_server.REVIEW_KEY: types.ElicitResult(action="decline")})
         assert declined.structured_content["still_pending"] == ["tool_c"] and stored(host) == {"tool_b", "tool_c"}
+
+
+@pytest.mark.parametrize("protocol", ["legacy", "2026-07-28"])
+async def test_one_sdk_elicitation_can_discard_every_displayed_tool(server, protocol):
+    """Mutations: send a second form, emit an invalid array schema, or treat an empty selection as cancellation."""
+    from mcp.client import Client
+    from mcp.server.elicitation import _validate_rendered_properties
+
+    host = server()
+    seed(host, "tool_a", "tool_b")
+    prompts = []
+
+    async def discard_all(ctx, params):
+        prompts.append(params)
+        _validate_rendered_properties(params.requested_schema)
+        return types.ElicitResult(action="accept", content={"keep": []})
+
+    async with Client(host.server, mode=protocol, elicitation_callback=discard_all) as client:
+        result = (await client.call_tool("harness_review_tools", {})).structured_content
+    assert len(prompts) == 1
+    assert result["discarded"] == ["tool_a", "tool_b"] and not stored(host) and not host.h.ports.revit.new_tools.kept()
 
 
 # -- review fixes: what discard may delete, and a form the client fails to show -------------------

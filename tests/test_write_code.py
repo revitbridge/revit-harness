@@ -15,7 +15,7 @@ from revit_harness.trace import Redactor
 from tests.fake_model import FAKE_KEY, text_turn, tool_turn
 from tests.fake_revit import FakeRevit, with_check_code
 from tests.test_engine import data, harness
-from tests.test_mcp_server import anyio_backend, connect, server
+from tests.test_mcp_server import approval_options, anyio_backend, connect, server
 
 MARK = "LabelMarker"
 CODE = ("// " + MARK + "\n"
@@ -401,7 +401,7 @@ def test_the_deletes_guard_errs_on_the_side_of_asking(code, deletes):
 def accepting(prompts, answer=None):
     async def accept(ctx, params):
         prompts.append(params)
-        return types.ElicitResult(action="accept", content=answer or {"yes": True})
+        return types.ElicitResult(action="accept", content=answer or {"decision": "once"})
     return accept
 
 
@@ -436,7 +436,7 @@ async def test_harness_code_takes_the_same_pipeline_and_a_person_approves(server
     assert shown[:4] == ["Task: Count the levels and label the count", "Written by the model",
                          "Save as tool: label_level_count", "Description: " + ARGS["description"]]
     assert '  return new { prefix = "L", count = n * 2 };' == shown[-1]
-    assert FAKE_KEY not in prompt.message and set(prompt.requested_schema["properties"]) == {"yes", "everything"}
+    assert FAKE_KEY not in prompt.message and approval_options(prompt) == {"decline", "once", "all"}
     row, = Ledger().recent()
     assert row["confirmed_by"] == "designer:mcp" and len(ran(revit)) == 1
     # The record of unreviewed tools is on disk: a new server process still lists it.
@@ -462,7 +462,7 @@ async def test_harness_code_never_runs_unattended(mode, reason, server, revit):
 @pytest.mark.anyio
 async def test_a_declined_code_card_stays_pending_and_saves_nothing(server, revit):
     """Mutations: save on a declined prompt, or drop the card so it cannot be confirmed later."""
-    answers = [{"yes": False}, {"yes": True}]
+    answers = [{"decision": "decline"}, {"decision": "once"}]
 
     async def answer(ctx, params):
         return types.ElicitResult(action="accept", content=answers.pop(0))
@@ -515,7 +515,7 @@ async def test_only_the_grant_for_everything_covers_clean_written_code(server, r
     async with connect(host, accepting(prompts)) as client:
         host.grants = {"label_level_count", "write_code", "execute_code"}
         assert (await call(client, "code", **ARGS))["execution"]["success"] and len(prompts) == 1
-        assert "always" not in prompts[0].requested_schema["properties"]
+        assert "tool" not in approval_options(prompts[0])
         host.grants = {mcp_server.ALL_TOOLS}
         second = {**ARGS, "name": "label_level_count_two"}
         assert (await call(client, "code", **second))["code"] == "duplicate_code"  # the very code saved a moment ago
@@ -572,17 +572,17 @@ async def test_without_the_wide_grant_a_review_changes_nothing(server, revit):
     prompts = []
     host = server("ask")
     reason = "The designer asked to drop the marked levels in this request."
-    async with connect(host, accepting(prompts, {"yes": False, "everything": True})) as client:
+    async with connect(host, accepting(prompts, {"decision": "decline"})) as client:
         held = await call(client, "code", **DELETING)
         assert held["confirm"]["reason"] == "declined" and held["state"] == "card" and len(prompts) == 1
         assert "This code deletes" in prompts[0].message.splitlines()
-        assert set(prompts[0].requested_schema["properties"]) == {"yes"}  # no grant is offered on a deletion
+        assert approval_options(prompts[0]) == {"decline", "once"}  # no grant is offered on a deletion
         again = await call(client, "confirm", session_id=held["session_id"], card_id=held["card"]["card_id"],
                            review="approve", review_reason=reason)
         assert again["confirm"]["reason"] == "declined" and len(prompts) == 2
         assert not ran(revit) and not host.grants and not host.agent_reviewed and not Ledger().recent()
     host.grants = {"drop_marked"}  # the per-tool grant never covers code either
-    async with connect(host, accepting(prompts, {"yes": True, "everything": True})) as client:
+    async with connect(host, accepting(prompts, {"decision": "once"})) as client:
         done = await call(client, "confirm", session_id=held["session_id"], review="approve", review_reason=reason)
         assert done["execution"]["success"] and len(prompts) == 3 and "agent_reviewed" not in done
     assert host.grants == {"drop_marked"}  # "everything" was not offered, so taking it grants nothing
@@ -623,7 +623,7 @@ async def test_code_that_can_hide_a_deletion_never_runs_unseen(body, why, line, 
     host = server("ask")
     host.grants = {mcp_server.ALL_TOOLS}
     hidden = {**HIDDEN, "code": "// " + MARK + "\n" + body + "\nreturn 1;"}
-    async with connect(host, accepting(prompts, {"yes": True, "everything": True})) as client:
+    async with connect(host, accepting(prompts, {"decision": "once"})) as client:
         held = await call(client, "code", **hidden)
         assert held["state"] == "card", held
         assert held["confirm"]["reason"] == "agent_review_required" and held["review"]["why"] == why
@@ -634,7 +634,7 @@ async def test_code_that_can_hide_a_deletion_never_runs_unseen(body, why, line, 
         done = await call(client, "confirm", session_id=held["session_id"])
         assert done["execution"]["success"] and len(prompts) == 1 and "granted" not in done
         assert line in prompts[0].message.splitlines()
-        assert set(prompts[0].requested_schema["properties"]) == {"yes"} and not host.grants
+        assert approval_options(prompts[0]) == {"decline", "once"} and not host.grants
     assert [row["confirmed_by"] for row in Ledger().recent()] == ["designer:mcp"]
 
 
@@ -667,7 +667,7 @@ async def test_a_key_learned_later_leaves_no_part_of_itself_in_the_card(server, 
             "parameters": [{"name": "label", "type": "string", "description": "label", "default": "d" * 70 + late}]}
     prompts = []
     host = server("ask")
-    async with connect(host, accepting(prompts, {"yes": False})) as client:
+    async with connect(host, accepting(prompts, {"decision": "decline"})) as client:
         held = await call(client, "code", **args)
         assert held["confirm"]["reason"] == "declined" and late in held["card"]["card"]
         host.redactor.add(late)
@@ -697,7 +697,7 @@ async def test_a_granted_run_that_is_never_sent_is_not_counted(server, revit):
     """Mutation: spend a run of the grant when the approval is given, though the card is then
     refused before anything is sent to Revit."""
     host = server("ask")
-    async with connect(host, accepting([], {"yes": False})) as client:
+    async with connect(host, accepting([], {"decision": "decline"})) as client:
         held = await call(client, "code", **ARGS)
         assert held["confirm"]["reason"] == "declined"
         host.grants = {mcp_server.ALL_TOOLS}
@@ -757,7 +757,7 @@ async def test_commands_by_id_and_lingering_code_never_run_unseen(body, why, lin
     host = server("ask")
     host.grants = {mcp_server.ALL_TOOLS}
     hidden = {**HIDDEN, "code": "// " + MARK + "\n" + body + "\nreturn 1;"}
-    async with connect(host, accepting(prompts, {"yes": True, "everything": True})) as client:
+    async with connect(host, accepting(prompts, {"decision": "once"})) as client:
         held = await call(client, "code", **hidden)
         assert held["state"] == "card", held
         assert held["confirm"]["reason"] == "agent_review_required" and held["review"]["why"] == why
@@ -767,7 +767,7 @@ async def test_commands_by_id_and_lingering_code_never_run_unseen(body, why, lin
         done = await call(client, "confirm", session_id=held["session_id"])
         assert done["execution"]["success"] and len(prompts) == 1 and "granted" not in done
         assert line in prompts[0].message.splitlines()
-        assert set(prompts[0].requested_schema["properties"]) == {"yes"} and not host.grants
+        assert approval_options(prompts[0]) == {"decline", "once"} and not host.grants
     assert [row["confirmed_by"] for row in Ledger().recent()] == ["designer:mcp"]
 
 

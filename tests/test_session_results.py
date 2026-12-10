@@ -511,7 +511,7 @@ def test_the_instructions_hold_the_six_rules_and_stay_short():
     """Mutations: drop a rule from the instructions, or let them grow past what clients keep."""
     text = mcp_server.INSTRUCTIONS
     assert len(text) < 2500
-    for phrase in ("harness_tools lists", "use harness_call", "submit it with harness_code",
+    for phrase in ("harness_tools lists", "Use harness_call", "Batch 1-50", "derived", "submit code with harness_code",
                    "only for a sentence you cannot map", "Never send a request again",          # 1 routing
                    "Never ask the designer in chat to confirm", "typed confirmation",
                    "covers later runs",                                                          # 2 approval

@@ -27,6 +27,9 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
 
 - In the lean loop, no code decides from request text that an unattended write is authorised.
   Only a structured call supplies the tool and values for unattended execution.
+  A calling agent may use `harness_call` for values it worked out. List those
+  supplied parameter names in `derived`. Never present a derived value as stated.
+  Use `harness_request` for a sentence the agent cannot map.
 
 - Client approval wording belongs in the entry. Visual clients attach through the protocol.
 - Context is turn-local data and never authorizes a write. Only the harness reads
@@ -55,10 +58,18 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   an updater, a timer, a thread, asynchronous dispatch or a continuation) never runs unseen:
   it returns `agent_review_required` and runs only through `harness_confirm` with the session
   id, the card id, `review` and a reason. `harness_call` and `harness_code` take no review.
-  Without that grant `review` changes nothing. A reserved run that is refused before it is sent
+  A structured write with a derived value shows `source: agent` and `agent:derived`
+  on the card and in the approval prompt. It requires the same agent review under
+  any applicable tool, conversation or project grant. A per-tool grant never
+  automatically executes a structured call. Without an applicable grant, `review`
+  changes nothing. A reserved run that is refused before it is sent
   does not count. Both grants end after `MAX_GRANTED_RUNS` runs until renewed
   in a prompt. Structured calls honour the unattended exclusions before contacting Revit
   and share the MCP server's process-wide unattended execution budget.
+  A `calls` batch takes 1-50 direct built-in reads. Validate all entries before
+  contacting Revit, reject selection targets, and recheck direct-read eligibility
+  at execution. Return one ordered receipt or error per entry and continue after
+  an individual read fails. A batch never creates an approval card.
   Keep the card pending if a prompt fails. Client mode requires the owner's
   per-call permission prompt for structured calls. Never accept a caller-provided confirmer.
   The one exception is the MCP approval prompt in ask mode: it may return `service.Approved`
@@ -90,7 +101,10 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   files only: no model, no Revit, no session, no ledger. Discard deletes a pack only while it
   is still the user tool that was saved, and never hides a built-in. On a client that shows
   forms, only the designer's own form answer discards a tool.
-  Only a keep ticked in the client form or the owner's `tools --trust NAME` records trust.
+  One required multi-select shows up to 20 pending tools, all selected. An accepted
+  selection keeps those tools and discards the other displayed tools. An expired
+  review ticket leaves them pending until an explicit retry.
+  Only a keep selected in the client form or the owner's `tools --trust NAME` records trust.
   A form keep must match the pending row and its saved template digest. A mismatch
   leaves the row pending and reports the reason under `not_kept`. The owner trusts the current file.
   Atomically store casefolded names and template SHA-256 digests in `kept_tools.json` next to
@@ -119,8 +133,10 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   prompt the designer pastes.
 - Ask for approval in the MCP client: a request during the call for clients before
   protocol 2026-07-28, an `input_required` result for later ones. A single-choice
-  task clarification form is asked the same way and never approves. In ask mode prompt once before
-  the first request, structured call or written code when no grant applies, before planning.
+  task clarification form is asked the same way and never approves. A card approval
+  has one decision field for decline, execute once and any eligible grant choices.
+  In ask mode prompt once before the first request, single structured call or written
+  code when no grant applies, before planning. A read batch skips approval setup.
   Only the designer's approval-mode form can create a project grant. Decline or close means
   ask each time. Resolve the complete project from client-declared file roots. Offer the project
   choice only for eligible roots and a writable store. Exclude the user's home, shallow
