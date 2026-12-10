@@ -1,5 +1,8 @@
 """Legacy elicitation over a real MCP connection to the private TCP fake."""
 import asyncio
+import subprocess
+import sys
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -373,18 +376,8 @@ async def test_expiry_discards_an_already_received_review_answer(server, monkeyp
         assert len(answer.prompts) == 2 and stored(host) == {"tool_a"}
 
 
-@pytest.mark.parametrize("change", ["revoke all", "revoke during save", "grant then revoke", "re-grant",
-                                    "prune expired", "other project"])
-async def test_late_project_choice_depends_on_its_projects_grant_history(server, monkeypatch, change):
-    """Mutations: recreate a revoked grant, check outside the writer lock, or match the wrong project history."""
-    host = server(form_wait=.05)
-    store = ProjectGrants()  # The owner can change the file through a different process.
-    project = project_from_roots([URI], str)
-    other = project_from_roots([URI + "-other"], str)
-    if change == "prune expired":
-        created = (datetime.now(timezone.utc) - timedelta(days=31)).isoformat()
-        store.file.path.parent.mkdir(parents=True)
-        store.file.write({project.digest: {"created": created, "label": project.label, "client": "Fake designer"}})
+@asynccontextmanager
+async def held_project_choice(host):
     answer = Delayed({})
     modes = []
 
@@ -399,6 +392,22 @@ async def test_late_project_choice_depends_on_its_projects_grant_history(server,
 
     async with designer(host, choose, uris=[URI]) as client:
         assert (await call(client, "call", **LEVEL))["code"] == "approval_mode_unanswered"
+        yield client, answer, modes
+
+
+@pytest.mark.parametrize("change", ["revoke all", "revoke during save", "grant then revoke", "re-grant",
+                                    "prune expired", "other project"])
+async def test_late_project_choice_depends_on_its_projects_grant_history(server, monkeypatch, change):
+    """Mutations: recreate a revoked grant, check outside the writer lock, or match the wrong project history."""
+    host = server(form_wait=.05)
+    store = ProjectGrants()
+    project = project_from_roots([URI], str)
+    other = project_from_roots([URI + "-other"], str)
+    if change == "prune expired":
+        created = (datetime.now(timezone.utc) - timedelta(days=31)).isoformat()
+        store.allow(project, "Fake designer")
+        store.file.write({project.digest: {"created": created, "label": project.label, "client": "Fake designer"}})
+    async with held_project_choice(host) as (client, answer, modes):
         await answer.deliver(client)
         if change == "revoke all":
             assert cli.main(["grants", "--revoke", "all"]) == 0
@@ -428,6 +437,51 @@ async def test_late_project_choice_depends_on_its_projects_grant_history(server,
             assert project.digest not in store.entries() and not identities()
 
 
+@pytest.mark.parametrize("history", ["read-only", "deleted"])
+async def test_late_project_answer_requires_a_fresh_form_after_loss_of_revisions(server, history):
+    """Mutations: block revoke on read-only revisions, or match a missing or stale revision to the first-run state."""
+    host = server(form_wait=.05)
+    store = ProjectGrants()
+    project = project_from_roots([URI], str)
+    if history == "read-only":
+        store.allow(project_from_roots([URI + "-other"], str), "Owner")
+    else:
+        assert not store.file.path.exists() and not store.revisions.path.exists()
+        assert store.state(project) == (None, None, None)
+    async with held_project_choice(host) as (client, answer, modes):
+        if history == "read-only":
+            path = store.revisions.path
+            mode = path.stat().st_mode
+            path.chmod(0o444)
+            try:
+                cmd = [sys.executable, "-I", "-m", "revit_harness.cli", "grants", "--revoke", "all"]
+                result = await asyncio.to_thread(subprocess.run, cmd, capture_output=True, text=True, timeout=10)
+                assert result.returncode == 2 and "were revoked" in result.stderr
+                assert "project_grant_revisions.json could not be updated" in result.stderr
+                assert store.file.read() == {} and store.state(project) is None
+            finally:
+                path.chmod(mode)
+            assert store.state(project) is None
+        else:
+            owner = """\
+import sys
+from revit_harness.project_grants import ProjectGrants, project_from_roots
+
+project = project_from_roots([sys.argv[1]], str)
+store = ProjectGrants()
+store.allow(project, "Owner")
+assert store.revoke(project.digest) == 1
+"""
+            await asyncio.to_thread(subprocess.run, [sys.executable, "-I", "-c", owner, URI], check=True, timeout=10)
+            store.revisions.path.unlink()
+            assert store.file.path.exists() and store.state(project) is None
+        await answer.deliver(client)
+        host.form_wait = 3
+        result = await call(client, "call", **LEVEL)
+        assert len(modes) == 2 and result["confirm"]["reason"] == "declined"
+        assert not store.entries() and not identities()
+
+
 async def test_reads_tools_and_status_pass_a_held_mode_form_while_writes_still_wait(server):
     """Mutations: open setup for a read, queue a read behind setup, or let another grant bypass the held form."""
     host = server(form_wait=.05)
@@ -454,6 +508,19 @@ async def test_single_read_rechecks_eligibility_after_skipping_setup(server, mon
         refused = await call(client, "call", **LEVEL)
         assert refused["code"] == "invalid_args" and "no longer a direct built-in read" in refused["text"]
         assert not answer.prompts and not identities()
+
+
+async def test_selection_target_read_opens_the_mode_form_before_refusal(server):
+    """Mutation: drop the selection-target clause and route an implicit geometry read past mode setup."""
+    host = server(form_wait=.05)
+    answer = Delayed({})
+    tool = "get_element_geometry"
+    assert host.service.read_only_pack(tool, {"element_id": 42})
+    async with designer(host, answer) as client:
+        held = await call(client, "call", tool=tool, params={})
+        prompt, = answer.prompts
+        assert MODE in prompt.requested_schema["properties"]
+        assert held["code"] == "approval_mode_unanswered" and not identities()
 
 
 async def test_revoke_while_retry_is_waiting_requires_a_new_mode_form(server, monkeypatch):

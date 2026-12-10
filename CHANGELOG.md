@@ -12,6 +12,9 @@
   expired sessions release the original call to prepare a fresh card.
   Only a foreground confirmation can execute a late-approved write.
   Project grant changes invalidate held mode choices for that project.
+  Revocation removes the grant rows even if recording their revisions fails.
+  The CLI reports that partial failure. A held mode choice requires a fresh
+  answer when the revision history is incomplete or missing from an existing store.
   Single direct built-in reads and read batches skip the mode form.
   Ticket clients retain the existing one-time expiry.
 - `--trace` records phase milliseconds for each MCP structured call, including

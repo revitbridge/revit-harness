@@ -652,6 +652,62 @@ def test_expired_grants_do_not_match_revoke_and_are_pruned_on_write(revit, opera
     assert not store.file.path.with_suffix(".json.bad").exists()
 
 
+@pytest.mark.parametrize("operation", ["allow", "revoke"])
+def test_failed_row_replace_leaves_the_existing_revision_current(revit, monkeypatch, operation):
+    """Mutation: bump revisions before replacing the grant rows, invalidating an unchanged form."""
+    store = ProjectGrants()
+    project = project_from_roots([URI], str)
+    store.allow(project, "First client")
+    before = store.state(project)
+    revisions = store.revisions.path.read_bytes()
+
+    def deny(rows):
+        raise PermissionError("Grant rows are read-only")
+
+    monkeypatch.setattr(store.file, "write", deny)
+    with pytest.raises(PermissionError):
+        if operation == "allow":
+            store.allow(project, "Second client")
+        else:
+            store.revoke("all")
+    assert store.revisions.path.read_bytes() == revisions
+    assert ProjectGrants().state(project) == before and before[-1]["client"] == "First client"
+
+
+@pytest.mark.parametrize("operation", ["allow", "allow with failed rollback", "revoke"])
+def test_revision_failure_stays_unknown_until_repair_and_cannot_revive_a_grant(revit, monkeypatch, operation):
+    """Mutations: trust an uncommitted row after rollback fails, lose a revoke, or revive stale history on repair."""
+    store = ProjectGrants()
+    project = project_from_roots([URI], str)
+    sibling = project_from_roots([URI + "-other"], str)
+    store.allow(sibling, "Existing client")
+    if operation == "revoke":
+        store.allow(project, "Existing client")
+    fresh = project_from_roots([URI + "-fresh"], str)
+    before = store.state(fresh)
+
+    def deny_rollback(rows):
+        raise PermissionError("Could not restore rows")
+
+    def deny(revisions):
+        if operation == "allow with failed rollback":
+            monkeypatch.setattr(store.file, "write", deny_rollback)
+        raise PermissionError("Could not replace revisions")
+
+    monkeypatch.setattr(store.revisions, "write", deny)
+    with pytest.raises(OSError):
+        if operation == "revoke":
+            store.revoke(project.digest)
+        else:
+            store.allow(project, "New client")
+    reopened = ProjectGrants()
+    assert (project.digest in reopened.file.read()) == (operation == "allow with failed rollback")
+    assert reopened.state(fresh) is None and set(reopened.entries()) == {sibling.digest}
+    reopened.allow(sibling, "Renewed client")
+    assert reopened.state(fresh) is not None and reopened.state(fresh) != before
+    assert set(reopened.entries()) == {sibling.digest}
+
+
 @pytest.mark.parametrize("damage", [{"extra": "field"}, {"created": "2026-01-01T00:00:00"}])
 @pytest.mark.parametrize("operation", ["allow", "revoke"])
 def test_invalid_rows_fail_closed_then_valid_rows_survive_repair(revit, damage, operation):

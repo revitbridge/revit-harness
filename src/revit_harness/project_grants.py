@@ -2,10 +2,12 @@
 import hashlib
 import json
 import ntpath
+import os
 import posixpath
 import re
 import secrets
 import socket
+import stat
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import cache
@@ -18,6 +20,17 @@ from revit_bridge.paths import data_root
 
 PROJECT_GRANT_DAYS = 30
 DRIVE_PATH = re.compile(r"/([A-Za-z])([:$])(?:/(.*))?")
+
+
+def _check_writable_file(path):
+    try:
+        mode = path.stat().st_mode
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(mode) or not mode & 0o222:
+        raise PermissionError(path.name)
+    with path.open("r+b"):
+        pass
 
 
 @dataclass(frozen=True)
@@ -114,16 +127,23 @@ class GrantChanged(Exception):
     """The owner changed the project grant while a mode form was open."""
 
 
+class GrantUpdateIncomplete(OSError):
+    """The rows were replaced, but their revision update did not finish."""
+
+
 class ProjectGrants:
     def __init__(self):
         self.file = LockedJsonFile(data_root() / "harness" / "project_grants.json")
         self.revisions = LockedJsonFile(self.file.path.with_name("project_grant_revisions.json"))
+        self.pending = LockedJsonFile(self.file.path.with_suffix(".pending"))
 
-    def _user_file(self):
+    def _user_file(self, *, check_revisions=True):
         # A replace writes in the parent directory, even when the old file is a symlink.
         file = self.file.path
         parent = file.parent.resolve()
-        directories = {parent, *parent.parents, *file.resolve().parents, *self.revisions.path.resolve().parents}
+        directories = {parent, *parent.parents, *file.resolve().parents, *self.pending.path.resolve().parents}
+        if check_revisions:
+            directories.update(self.revisions.path.resolve().parents)
         return not any((directory / ".git").exists() for directory in directories)
 
     def writable(self):
@@ -131,12 +151,8 @@ class ProjectGrants:
             self._check_location()
             # Taking the real writer lock probes creation and deletion in the store directory.
             with self.file.locked(required=True):
-                for path in (self.file.path, self.revisions.path):
-                    if path.exists():
-                        if not path.is_file():
-                            return False
-                        with path.open("r+b"):
-                            pass
+                for path in (self.file.path, self.revisions.path, self.pending.path):
+                    _check_writable_file(path)
                 return True
         except (OSError, RuntimeError, ValueError):
             return False
@@ -158,40 +174,88 @@ class ProjectGrants:
         try:
             if not self._user_file():
                 return {}
-            rows = self.file.read()
+            # Hold the file open across the marker read. A concurrent atomic replace
+            # cannot reuse this file's identity while we are checking its rows.
+            with self.file.path.open(encoding="utf-8-sig") as handle:
+                rows = json.load(handle)
+                pending = self._pending() or {}
+                if not os.path.samestat(os.fstat(handle.fileno()), self.file.path.stat()):
+                    return {}
             now = datetime.now(timezone.utc)
-            if not all(self._valid(key, row, now) for key, row in rows.items()):
+            if not isinstance(rows, dict) or not all(self._valid(key, row, now) for key, row in rows.items()):
                 return {}
-            return {key: row for key, row in rows.items() if expires_at(row) > now}
-        except (OSError, RuntimeError):
+            return {key: row for key, row in rows.items() if key not in pending and expires_at(row) > now}
+        except (OSError, RuntimeError, ValueError):
             return {}
 
-    def _check_location(self):
-        if not self._user_file():
+    def _pending(self):
+        try:
+            pending = json.loads(self.pending.path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return None
+        if not isinstance(pending, dict) or not all(re.fullmatch(r"[0-9a-f]{64}", key) and value is True
+                                                    for key, value in pending.items()):
+            raise ValueError("Invalid pending project grant update.")
+        return pending
+
+    def _check_location(self, *, check_revisions=True):
+        if not self._user_file(check_revisions=check_revisions):
             raise ValueError("Project grants need a user data directory outside a Git checkout.")
 
     def state(self, project):
         """Include revocations even when the project had no row at display or retry."""
         try:
             self._check_location()
-            try:
-                revisions = json.loads(self.revisions.path.read_text(encoding="utf-8-sig"))
-            except FileNotFoundError:
-                revisions = {}
-            if isinstance(revisions, dict):
-                return (revisions.get("all"), revisions.get(project.digest), self.entries().get(project.digest))
+            with self.file.locked(required=True):
+                return self._state(project)
         except (OSError, ValueError, RuntimeError):
-            pass
+            return None
+
+    def _state(self, project):
+        try:
+            if self.pending.path.exists():
+                return None
+            revisions = json.loads(self.revisions.path.read_text(encoding="utf-8-sig"))
+        except FileNotFoundError:
+            return None if self.file.path.exists() else (None, None, None)
+        except (OSError, ValueError, RuntimeError):
+            return None
+        if isinstance(revisions, dict):
+            return (revisions.get("all"), revisions.get(project.digest), self.entries().get(project.digest))
         return None
 
-    def _write(self, rows, changed):
-        # Both files share the grant writer lock. Invalidate open choices first so
-        # even a failed grant write cannot make an earlier answer current again.
-        revision = secrets.token_hex(16)
-        revisions = {} if "all" in changed else self.revisions.read_for_update()
-        revisions.update(dict.fromkeys(changed, revision))
-        self.revisions.write(revisions)
-        self.file.write(rows)
+    def _write(self, rows, changed, pending, *, grant=None):
+        # The marker survives a crash between the two replaces. While it exists,
+        # late answers cannot match and no provisional grant can authorize a write.
+        had_rows = self.file.path.exists()
+        provisional = dict(pending or {})
+        if grant:
+            provisional[grant] = True
+        self.pending.write(provisional)
+        try:
+            self.file.write(rows)
+        except OSError:
+            if pending is None:
+                self.pending.path.unlink()
+            else:
+                self.pending.write(pending)
+            raise
+        try:
+            revision = secrets.token_hex(16)
+            if grant is None:
+                self._check_location()
+            _check_writable_file(self.revisions.path)
+            revisions = {} if "all" in changed else self.revisions.read_for_update()
+            if pending is not None or (had_rows and not revisions):
+                revisions["all"] = revision
+            revisions.update(dict.fromkeys(changed, revision))
+            self.revisions.write(revisions)
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise GrantUpdateIncomplete(f"{self.revisions.path.name} could not be updated.") from exc
+        try:
+            self.pending.path.unlink()
+        except OSError as exc:
+            raise GrantUpdateIncomplete(f"{self.pending.path.name} could not be removed.") from exc
 
     def _rows_for_update(self):
         rows = self.file.read_for_update()
@@ -199,23 +263,29 @@ class ProjectGrants:
         valid = {key: row for key, row in rows.items() if self._valid(key, row, now)}
         if len(valid) != len(rows):
             self.file._keep_bad(self.file.path.read_bytes())
-        active = {key: row for key, row in valid.items() if expires_at(row) > now}
-        return active, valid.keys() - active.keys()
+        pending = self._pending()
+        active = {key: row for key, row in valid.items() if key not in (pending or {}) and expires_at(row) > now}
+        return active, valid.keys() - active.keys(), pending
 
     def allow(self, project, client, *, expected=None):
         self._check_location()
         row = {"created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                "client": client, "label": project.label}
         with self.file.locked(required=True):
-            if expected is not None and self.state(project) != expected:
+            if expected is not None and self._state(project) != expected:
                 raise GrantChanged
-            rows, pruned = self._rows_for_update()
-            self._write({**rows, project.digest: row}, pruned | {project.digest})
+            rows, pruned, pending = self._rows_for_update()
+            try:
+                self._write({**rows, project.digest: row}, pruned | {project.digest}, pending, grant=project.digest)
+            except GrantUpdateIncomplete:
+                self.file.write(rows)
+                self.pending.write(pending or {})
+                raise
 
     def revoke(self, prefix):
-        self._check_location()
+        self._check_location(check_revisions=False)
         with self.file.locked(required=True):
-            rows, pruned = self._rows_for_update()
+            rows, pruned, pending = self._rows_for_update()
             if prefix == "all":
                 matches = list(rows)
             else:
@@ -224,5 +294,5 @@ class ProjectGrants:
                     raise ValueError("Supply a hash prefix matching exactly one stored project grant.")
             for key in matches:
                 del rows[key]
-            self._write(rows, {"all"} if prefix == "all" else pruned.union(matches))
+            self._write(rows, {"all"} if prefix == "all" else pruned.union(matches), pending)
         return len(matches)

@@ -220,6 +220,11 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   within that deadline. Match the displayed pending rows, the undecided mode's roots,
   project and grant state, or the live session and pending question ID. Revocation,
   expiry pruning and re-grant invalidate a held mode choice for the affected project.
+  Replace the grant rows before writing revisions. A revision failure leaves a
+  revoke effective, an unfinished allow ineligible and the history unknown until
+  a successful update. Report the completed revoke and the failed revisions
+  file to the owner. Missing revisions with an existing grant file also make
+  the history unknown. Two missing files identify a clean first run.
   Dismissal clears its held forms. A repeated call starts fresh when the original
   session or pending item is gone. Apply a write decision only on foreground confirmation
   of the same session, card ID and exact prompt. A grant cannot supersede an

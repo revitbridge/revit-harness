@@ -1144,6 +1144,12 @@ keyed by the SHA-256 digest of normalized roots. Each value contains `created`
 The sibling `project_grant_revisions.json` records revision tokens for changed
 project digests and for revocations of all grants. These tokens let a running
 server detect changes made by another process while a form was open.
+The store replaces the grant rows before updating their revisions. If the
+revision update fails during revocation, the grants are already revoked and
+the command names the failed file and exits with status 2. A temporary
+`project_grants.pending` marker keeps the history unknown and withholds any
+unfinished grant until a successful update. Missing revisions beside an
+existing grant file also require a fresh answer to a held mode form.
 Only the designer's answer in the client's form can create a project grant.
 A creation time more than one day in the future makes a row invalid. A malformed
 store grants nothing. The next update saves a `.bad` copy and retains valid,

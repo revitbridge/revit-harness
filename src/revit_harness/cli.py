@@ -353,7 +353,7 @@ def main(argv: list[str] | None = None, *, reader=None) -> int:
             return 2
         return 0
     if args.command == "grants":
-        from revit_harness.project_grants import ProjectGrants, expires_at
+        from revit_harness.project_grants import GrantUpdateIncomplete, ProjectGrants, expires_at
         store = ProjectGrants()
         if args.revoke is None:
             rows = store.entries()
@@ -366,6 +366,9 @@ def main(argv: list[str] | None = None, *, reader=None) -> int:
         else:
             try:
                 count = store.revoke(args.revoke)
+            except GrantUpdateIncomplete as exc:
+                print(f"The requested grants were revoked, but {exc}", file=sys.stderr)
+                return 2
             except (ValueError, OSError, RuntimeError) as exc:
                 print(str(exc) if isinstance(exc, ValueError) else "Could not update the project grant file.",
                       file=sys.stderr)
