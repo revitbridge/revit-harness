@@ -7,6 +7,7 @@ import re
 import socket
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from functools import cache
 from ipaddress import ip_address
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
@@ -25,7 +26,7 @@ class Project:
     folders: tuple[str, ...]
 
 
-def _loopback(authority):
+def _loopback(authority, local_fqdn):
     if not authority:
         return False
     authority = authority.removesuffix(".").casefold()
@@ -39,17 +40,17 @@ def _loopback(authority):
         address = ip_address(authority)
     except ValueError:
         # Numeric-only conversion also accepts short, octal and hexadecimal IPv4.
-        if not re.fullmatch(r"[0-9a-fx.]+", authority):
-            return False
-        try:
-            address = ip_address(socket.inet_aton(authority))
-        except OSError:
-            return False
+        if re.fullmatch(r"[0-9a-fx.]+", authority):
+            try:
+                return ip_address(socket.inet_aton(authority)).is_loopback
+            except OSError:
+                pass
+        return authority == local_fqdn().removesuffix(".").casefold()
     return (getattr(address, "ipv4_mapped", None) or address).is_loopback
 
 
-def _normalized_root(authority, path):
-    local = _loopback(authority)
+def _normalized_root(authority, path, local_fqdn):
+    local = _loopback(authority, local_fqdn)
     normalized = posixpath.normpath(path)
     # Anchor parents at the drive even if the first component below it is "..".
     drive = DRIVE_PATH.fullmatch(path) or DRIVE_PATH.fullmatch(normalized)
@@ -63,6 +64,7 @@ def _normalized_root(authority, path):
 def project_from_roots(uris, clean):
     """Hash the complete set. A malformed or unnamed root cannot identify a project."""
     roots = {}
+    local_fqdn = cache(socket.getfqdn)
     for uri in uris:
         try:
             url = urlsplit(uri)
@@ -74,7 +76,7 @@ def project_from_roots(uris, clean):
             return None
         if path.startswith("//"):
             return None
-        authority, normalized = _normalized_root(url.netloc.lower(), path)
+        authority, normalized = _normalized_root(url.netloc.lower(), path, local_fqdn)
         if authority and not re.fullmatch(r"[\w.-]+", authority):
             return None
         if not authority and re.fullmatch(r"/(?:mnt/[^/]+|Volumes/[^/]+|media/[^/]+/[^/]+)", normalized):

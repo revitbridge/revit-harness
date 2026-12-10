@@ -532,16 +532,26 @@ JSON text prefix ending in ` ... [cut by the host: N characters in total, the fi
 If receipt metadata or parameters alone exceed the budget, the entry's `preview`
 covers the full row and an oversized `params` object is omitted.
 Look up the full redacted entry in `batch-<evidence_id>.json` in the ledger
-directory. The bridge ledger row retains its result summary. An
-`evidence_warning` on the entry reports a failure to save the full copy.
+directory. After saving full copies the harness prunes the oldest by file
+modification time, keeping up to 200 files and 50 MB (50,000,000 bytes).
+Retention applies to regular files matching `batch-[A-Za-z0-9_-]{1,120}\.json`
+as a complete filename.
+A pruned evidence ID still retrieves the bridge ledger row and its result
+summary. The original cut response keeps its preview. Only the companion
+file expires. An `evidence_warning` reports a failure to save the full copy.
+If pruning fails, the read still returns and the next batch that saves a
+companion tries again.
 
 The local harness shares one project snapshot across sessions. With the
-0.7.0 add-in's `document_changes` feature, each structured read checks
+0.7.0 add-in's `document_changes` feature, each independent structured read checks
 `get_document_state`. An unchanged watcher, document and change number lets
 a warm `query_levels` run in two requests, regardless of snapshot age.
-Each batch entry checks separately so it sees intervening edits. From a new
-connection, 28 unchanged reads cost 58 requests including capability discovery
-and the initial snapshot. Separate CLI invocations start separate processes.
+A batch shares its state check across entries. Each reader still verifies
+the document ID inside its own request before its body runs. A harness write,
+failed request, reconnect or observed document switch invalidates reuse.
+From a new connection, 28 unchanged `query_levels` reads cost 31 requests
+including capability discovery and the initial snapshot. Separate CLI
+invocations start separate processes.
 
 When the number advances, the harness asks for events since the applied
 snapshot. A complete increment containing only modifications to known levels
@@ -556,11 +566,20 @@ because pending cards may already carry those numbers.
 Watched cards include `snapshot_document_state`. An unchanged project and,
 for a selection-bound card, unchanged selection prove the recorded facts at
 confirm time. A mismatch uses the fresh fingerprint, document and membership
-comparison. The harness still checks pack defaults from disk, and the bridge
+comparison. Client-written code cards also bind the project fingerprint
+and document ID on older add-ins. A historical code card missing either
+requires a new proposal. Local pack and code writes check the
+approved document ID inside the callback that runs the body. A switch before
+the write returns `card_changed`. The harness still checks pack defaults from disk, and the bridge
 runs its own preconditions and live validators. A successful write samples
 the new state and keeps the applied cursor for the next increment. Ledger
 rows with a known stamp record `document.document_state.basis` as
-`unchanged` or `reread`.
+`unchanged`, `reread` or `batch`. The last means that the entry reused a
+state poll from the batch. A direct read that supplies the title, Revit
+version and fingerprint from a snapshot also records
+`document.document_basis` with `source: "snapshot"` and `age_seconds`,
+the elapsed time since collection at dispatch. An outside edit between batch
+entries can make a live result newer than those document fields and their revision.
 
 `harness_status.document` reports the current change and selection numbers,
 the number of observed changes since the process first saw each active
@@ -1019,8 +1038,11 @@ The project comes from the client's MCP `roots/list`. The approval form shows
 each full folder path. A home directory, a filesystem or drive root, a directory
 only one segment below that root, or a UNC share root makes the project ineligible.
 Administrative shares on localhost, a numeric loopback address such as `127.1`,
-or the local machine name use the corresponding local drive path. Hostname
-comparison ignores case and requires no network lookup. Whole-volume mount roots at `/mnt/<volume>`, `/Volumes/<volume>`
+or the local machine's short or fully qualified hostname use the corresponding
+local drive path. The harness compares names case-insensitively against
+`socket.gethostname()` and checks `socket.getfqdn()` at most once per set of
+roots. Numeric loopback aliases use numeric parsing. It performs no lookup
+of the URI host. LAN interface addresses are not enumerated. Whole-volume mount roots at `/mnt/<volume>`, `/Volumes/<volume>`
 and `/media/<user>/<volume>` are also ineligible.
 The project option requires a writable grant store outside Git checkouts.
 A grant applies to the complete set of roots, including in a

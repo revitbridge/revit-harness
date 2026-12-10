@@ -1,6 +1,7 @@
 """Structured calls through the public CLI and MCP against the TCP fake."""
 import hashlib
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -13,7 +14,7 @@ from tests.fake_model import FAKE_KEY
 from tests.fake_revit import FakeRevit, SNAPSHOT_RESULT, model_handler
 from tests.test_command_line import cli, writes
 from tests.test_engine import data
-from tests.test_mcp_server import anyio_backend, call, connect, server
+from tests.test_mcp_server import approval_options, anyio_backend, call, connect, server
 from tests.test_project_grants import choose, designer
 from tests.fake_revit import WALL
 
@@ -493,6 +494,51 @@ def test_batch_evidence_write_failure_preserves_bounded_receipt_and_warning(tmp_
     assert len(json.dumps(cut)) <= 20_000 and "could not be saved" in cut["evidence_warning"]
 
 
+@pytest.mark.parametrize("limit", ["count", "bytes"])
+def test_batch_retention_evicts_only_oldest_matching_full_copies(tmp_path, monkeypatch, limit):
+    """Mutation: ignore either cap, prune newest first, or delete a ledger, directory or filename lookalike."""
+    from revit_harness import batch_results
+
+    assert batch_results.BATCH_FILES == 200 and batch_results.BATCH_BYTES == 50_000_000
+    ledger = Ledger(tmp_path)
+    if limit == "count":
+        monkeypatch.setattr(batch_results, "BATCH_FILES", 2)
+    else:
+        monkeypatch.setattr(batch_results, "BATCH_BYTES", 65_000)
+    directory = tmp_path / "batch-directory.json"
+    directory.mkdir()
+    protected = ["batch-a.json.tmp", "batch-a.b.json", "BATCH-keep.json", "unrelated.json"]
+    for name in protected:
+        (tmp_path / name).write_bytes(b"keep")
+    receipts, files = [], []
+    for i in range(3):
+        evidence = ledger.append({"success": True, "result_summary": {"items": i}})
+        row = {"tool": "query_levels", "params": {}, "execution": {"evidence_id": evidence, "result": "x" * 30_000}}
+        cut, = batch_results.batch_response("session", [row], ledger)["results"]
+        receipts.append(cut)
+        path = tmp_path / f"batch-{evidence}.json"
+        os.utime(path, (10000 + i, 10000 + i))
+        files.append(path)
+    assert [path.exists() for path in files] == [False, True, True]
+    assert receipts[0]["cut"] and ledger.get(receipts[0]["execution"]["evidence_id"])["result_summary"] == {"items": 0}
+    assert directory.is_dir() and all((tmp_path / name).read_bytes() == b"keep" for name in protected)
+
+
+@pytest.mark.parametrize("failure", [PermissionError, RuntimeError])
+def test_pruning_failure_still_returns_saved_cut_receipt(tmp_path, monkeypatch, failure):
+    """Mutation: lose the read or report a failed evidence write when the retention scan fails."""
+    from revit_harness import batch_results
+
+    def denied(self):
+        raise failure("Fake directory listing failure")
+
+    monkeypatch.setattr(Path, "iterdir", denied)
+    row = {"tool": "query_levels", "params": {}, "execution": {"evidence_id": "test_cut", "result": "x" * 30_000}}
+    cut, = batch_results.batch_response("session", [row], Ledger(tmp_path))["results"]
+    assert cut["cut"] and "evidence_warning" not in cut
+    assert json.loads((tmp_path / "batch-test_cut.json").read_text()) == row
+
+
 def test_full_batch_evidence_replaces_image_bytes_with_metadata(tmp_path):
     """F2: persist base64 from a nested image in a shortened read's full evidence."""
     from revit_harness.batch_results import batch_data, batch_response
@@ -510,10 +556,11 @@ def test_full_batch_evidence_replaces_image_bytes_with_metadata(tmp_path):
 
 @pytest.mark.anyio
 async def test_derived_input_sources_survive_choice_resolution_and_ask_prompt(server, revit):
-    """Mutations: label a derived scalar or Revit choice as designer-stated, or hide it on the prompt."""
+    """MX2: offer an all-tools grant for a derived write, hide its origin, or label it designer-stated."""
     prompts = []
 
     async def decline(ctx, params):
+        assert approval_options(params) == {"decline", "once"}
         prompts.append(params.message)
         return types.ElicitResult(action="decline")
 

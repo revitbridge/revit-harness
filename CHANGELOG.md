@@ -6,6 +6,15 @@
 
 ### Added
 
+- Local pack and code writes verify the approved document in the write
+  callback. Client-written code cards carry project identity on legacy add-ins.
+  Direct reads record the source and age of snapshot document metadata.
+  Read batches share one document-state poll until invalidated and identify
+  the reused revision in the ledger.
+- Full batch evidence copies expire oldest first at 200 files or 50 MB.
+  Ledger summaries remain available by evidence ID. Project roots also
+  recognize the machine's fully qualified hostname.
+
 - Add-ins advertising `document_changes` can validate cached project facts
   and cards with a document change number. The harness tracks incremental
   changes, updates known levels selectively, and reports the observed changes

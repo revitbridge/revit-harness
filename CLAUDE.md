@@ -75,6 +75,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   and the batch response to 200,000. Mark shortened entries with `cut: true`
   and the session memory's original-length and shown-length marker. Keep the
   complete redacted entry in `batch-<evidence_id>.json` beside its ledger.
+  Prune only matching companion files, oldest first, to 200 files and
+  50,000,000 bytes. A pruning failure must preserve the read receipt.
   Report a companion write failure in `evidence_warning`.
   A batch never creates an approval card.
   Keep the card pending if a prompt fails. Client mode requires the owner's
@@ -137,7 +139,9 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   and call digest private.
 - Share one project snapshot across sessions. Discover `document_changes`
   per connection. With the feature, check the add-in's watcher, document and
-  change number on every independent use, including each batch entry. Check
+  change number on every independent use. A validated read batch may share
+  its state poll while the local write count, connection and cached document
+  remain valid. Check the document inside each reader's own request. Check
   the selection counter for selection and the view ID for active-view facts.
   A null selection counter requires live membership. Collect increments from
   the last applied revision. Refresh the full snapshot on uncertainty. Keep
@@ -147,9 +151,13 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   document switches invalidate the snapshot. Local direct reads verify document
   identity in their execution callback. On confirm, a matching card stamp can
   satisfy the harness project check. Otherwise compare fresh observations.
+  Stamp client-written code cards like planner code cards. Check the approved
+  document ID inside each local pack or code write before running its body.
   Reread pack defaults from disk and preserve bridge preconditions, live
   validators, and the receipt and ledger verdict. Store the document-state
-  basis beside the ledger fingerprint. Omit absent card stamps when serializing.
+  basis beside the ledger fingerprint. Identify document metadata supplied
+  from a snapshot and record its age at dispatch, including on legacy add-ins.
+  Mark a reused batch poll with basis `batch`. Omit absent card stamps when serializing.
 - The MCP `INSTRUCTIONS` are the whole operating protocol for the calling agent and stay under
   2500 characters. A result that needs a next step says it in `next`; no rule may depend on a
   prompt the designer pastes.
@@ -162,9 +170,10 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Only the designer's approval-mode form can create a project grant. Decline or close means
   ask each time. Resolve the complete project from client-declared file roots. Offer the project
   choice only for eligible roots and a writable store. Exclude the user's home, shallow
-  roots, UNC share roots and whole-volume mount roots. Normalize local-hostname
-  and numeric loopback aliases, including short IPv4 forms, without a network
-  lookup. Resolve their drive shares to local paths before checking the root.
+  roots, UNC share roots and whole-volume mount roots. Normalize the machine's
+  short hostname, its own `socket.getfqdn()` and numeric loopback aliases,
+  including short IPv4 forms. Map those drive shares to local paths before
+  checking the root. Never resolve the client-supplied host through DNS.
   Show the full folder paths in the form. Store the digest and
   redacted leaf labels, client and creation time outside repositories. Project grants expire
   after 30 days. A creation time more than a day ahead is invalid. An unreadable or

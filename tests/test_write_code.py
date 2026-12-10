@@ -11,6 +11,7 @@ from revit_harness import cards, mcp_server, written_code
 from revit_harness.cards import CodeSpec, code_deletes
 from revit_harness.errors import ApiError
 from revit_harness.profiles import Budget, HarnessProfile, parse_harness
+from revit_harness.read_client import callback
 from revit_harness.trace import Redactor
 from tests.fake_model import FAKE_KEY, text_turn, tool_turn
 from tests.fake_revit import FakeRevit, with_check_code
@@ -653,7 +654,8 @@ async def test_the_prompt_shows_code_of_the_largest_size_to_its_last_line(server
         assert over["code"] == "code_too_long" and len(prompts) == 1
     shown = prompts[0].message.splitlines()
     assert shown[-cards.CODE_CARD_LINES:] == ["  " + line for line in code.splitlines()]
-    assert shown[-1] == "  return 4242; // the last line" and ran(revit)[0]["params"]["code"] == code
+    assert shown[-1] == "  return 4242; // the last line"
+    assert ran(revit)[0]["params"]["code"] == callback(code, expected="doc-1")
 
 
 @pytest.mark.anyio

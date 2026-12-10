@@ -10,7 +10,9 @@ from revit_harness import ports
 from revit_harness.cards import validate_pack_spec
 from revit_harness.errors import ApiError
 from revit_harness.document_changes import state_evidence
-from revit_harness.read_client import INLINE_COUNT, DirectReadClient, element_guard, inline_reader, register_inline_validator
+from revit_harness.read_client import (
+    INLINE_COUNT, DirectReadClient, StampedClient, element_guard, inline_reader, register_inline_validator,
+)
 from revit_harness.snapshots import project_snapshot
 
 
@@ -102,19 +104,23 @@ async def try_read(spec, session, prepared=None):
                 if not inline or guard is None:
                     raise ApiError(409, "not_ready", "Could not verify the supplied element in this project.")
                 guards.append(guard)
+        snapshot_age = None
         if inline:
             if pack.validator:
                 register_inline_validator()
                 readers.inline_count = True
             client = DirectReadClient(client, snapshot, guards)
-        with state_evidence(at_dispatch.stamp, at_dispatch.basis):
+            snapshot_age = max(0., ports.current().clock.monotonic() - at_dispatch.taken)
+        elif getattr(revit, "inline_reads", False) and spec.snapshot_document_id:
+            client = StampedClient(client, expected=spec.snapshot_document_id)
+        with state_evidence(at_dispatch.stamp, at_dispatch.basis, snapshot_age=snapshot_age):
             result = await revit.run_pack(store=readers, client=client, name=name,
                                           params=projection["params"], token=confirmation.token)
         if not result.success:
             ports.current().writes.forget_snapshot()
             if inline and client.invalid_choice:
                 raise ApiError(422, "invalid_choice", result.error, evidence_id=result.evidence_id)
-            if inline and client.changed:
+            if isinstance(client, (DirectReadClient, StampedClient)) and client.changed:
                 raise ApiError(409, "document_changed", result.error, evidence_id=result.evidence_id)
         return revit.execution_payload(result)
     except BaseException:

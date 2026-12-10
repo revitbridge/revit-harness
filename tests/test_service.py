@@ -18,6 +18,7 @@ from revit_bridge.spec.models import projection_hash
 
 from revit_harness import ports
 from revit_harness.errors import ApiError, TURN_ERROR_CODES
+from revit_harness.read_client import callback
 from revit_harness.service import CANCEL_RETRY_SECONDS, Approvals, Service
 from tests.fake_model import text_turn, tool_turn
 from tests.test_command_line import cli, writes
@@ -315,6 +316,24 @@ def test_failed_structured_approval_preserves_card_and_budget(harness, runner, r
     runner.run(exercise())
 
 
+def test_unattended_service_refuses_a_pending_derived_write_before_engine_confirm(harness, runner, revit):
+    """M2d: let a pending derived card pass the service's unattended approval decision."""
+    service = Service(harness(), Approvals("person"))
+
+    async def exercise():
+        result = await completed(service.call("create_level", {"name": "L3", "elevation": 6000},
+                                              derived=["elevation"], dry_run=True))
+        sid = result["session_id"]
+        revit.requests.clear()
+        service.unattended = True
+        decision = {"allowed": False, "reason": "lean_needs_person"}
+        assert (await service.thread_status(sid))["card"]["confirm"] == decision
+        assert (await completed(service.approval_respond(sid, "approve")))["confirm"] == decision
+        assert service.has_pending_card(sid) and not revit.requests and not Ledger().recent()
+
+    runner.run(exercise())
+
+
 @pytest.mark.parametrize("retry", [0, 1], ids=["stale-snapshot", "budget-refusal"])
 def test_exhausted_budget_in_status_and_retry_after_release(harness, runner, revit, monkeypatch, retry):
     h = harness()
@@ -449,6 +468,7 @@ def test_selection_read_failure_keeps_card(harness, runner, model, selection, mo
 
 @pytest.mark.parametrize("empty", [{}, {"element_ids": ""}])
 def test_move_binds_selection_through_dispatch(harness, runner, model, revit, selection, empty):
+    """Mutation: send the current selection at dispatch in place of the IDs bound to the approved card."""
     h = harness()
     s = h.session()
     params = {"x": 50, "y": 0, "z": 0}
@@ -469,7 +489,9 @@ def test_move_binds_selection_through_dispatch(harness, runner, model, revit, se
                                                       "params": params | {"element_ids": "42,43"}})
     assert "Selected elements: 2" in issued.card.splitlines()
     rendered = h.ports.revit.store.render_code("move_elements", params | {"element_ids": "42,43"})
-    assert rendered and any(r.get("params", {}).get("code") == rendered for r in revit.requests)
+    assert rendered
+    expected = callback(rendered, expected=card["spec"]["snapshot_document_id"])
+    assert any(r.get("params", {}).get("code") == expected for r in revit.requests)
 
 
 def test_bound_move_rechecks_selection(harness, runner, model, selection):

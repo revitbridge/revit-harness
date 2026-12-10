@@ -59,13 +59,14 @@ def test_slow_batch_keeps_one_snapshot_and_never_shares_receipts(size, harness, 
 
 
 def test_age_limit_includes_five_seconds_but_not_the_next_tick(harness, runner, revit):
-    """Mutations: refresh at exactly five seconds, slide the deadline on hits, or use wall time."""
+    """Mutations: refresh at five seconds, reset the ledger age on a hit, or use wall time."""
     now = [17.]
     h = harness(clock=SimpleNamespace(monotonic=lambda: now[0]))
     levels(h, runner)
     now[0] += 5
     levels(h, runner)
     assert len(revit.requests) == 4
+    assert Ledger().recent()[0]["document"]["document_basis"] == {"source": "snapshot", "age_seconds": 5}
     now[0] += 0.001
     levels(h, runner)
     assert len(revit.requests) == 6
@@ -141,13 +142,24 @@ def test_confirm_rejects_project_change_before_dispatch(change, harness, runner,
 
 
 def test_warm_reader_refuses_an_unobserved_switch_before_its_body(harness, runner, revit):
-    """Mutation: execute the same element or reader in a different document under stale ledger metadata."""
+    """R1: run the reader and then report the document mismatch."""
     h = harness()
     levels(h, runner)
-    revit.handler = model_handler(document_id="new")
+    switched = model_handler(document_id="new")
+    bodies = []
+
+    def record_body(request):
+        if "CultureInfo.InvariantCulture" in request["params"].get("code", ""):
+            bodies.append(request)
+        return switched(request)
+
+    revit.handler = record_body
     with pytest.raises(ApiError) as caught:
         levels(h, runner)
     assert caught.value.payload["error"] == "document_changed"
+    assert not bodies
+    callback = revit.requests[-1]["params"]["code"]
+    assert callback.index("if (harnessDoc !=") < callback.rindex("HarnessValue()")
     before = len(revit.requests)
     levels(h, runner)
     assert len(revit.requests) == before + 2
@@ -355,6 +367,66 @@ def test_snapshot_in_flight_cannot_repopulate_cache_after_an_overlapping_write(h
             assert h.ports.writes.snapshot is None
 
     runner.run(overlap())
+
+
+@pytest.mark.parametrize("watch", [False, True])
+def test_completed_write_during_collection_cannot_publish_old_snapshot(watch, harness, runner, local, revit, monkeypatch):
+    """W2: remove both epoch and write-count checks after an intervening write has finished."""
+    from revit_harness.snapshots import project_snapshot
+
+    revit.document_changes = watch
+    h = harness()
+    original = local.snapshot_now
+
+    async def write_before_return(*args):
+        old = await original(*args)
+        with h.ports.writes.attempt(False):
+            pass
+        return old
+
+    monkeypatch.setattr(local, "snapshot_now", write_before_return)
+
+    async def collect():
+        async with h.bound():
+            await project_snapshot()
+
+    runner.run(collect())
+    assert h.ports.writes.read_version() == 1 and h.ports.writes.snapshot is None
+
+
+def test_document_observed_by_selection_clears_cached_snapshot(harness, runner, selection):
+    """S2/S17: ignore an observed document switch until an RPC fails or the snapshot expires."""
+    h = harness()
+    levels(h, runner)
+    assert h.ports.writes.snapshot is not None
+    selection.update(document_id="other")
+
+    async def select():
+        async with h.bound():
+            return await current_selection(h.session())
+
+    assert runner.run(select())["document_id"] == "other"
+    assert h.ports.writes.snapshot is None
+
+
+def test_dispatch_reconciles_again_after_a_write_during_gate_issue(harness, runner, revit, local, monkeypatch):
+    """R4: skip the dispatch reconcile and send a reader reconciled against the old document."""
+    h = harness()
+    levels(h, runner)
+    original = local.gate.issue
+
+    def issue(*args, **kwargs):
+        token = original(*args, **kwargs)
+        with h.ports.writes.attempt(False):
+            revit.handler = model_handler(document_id="other")
+        return token
+
+    monkeypatch.setattr(local.gate, "issue", issue)
+    revit.requests.clear()
+    events = runner.run(h.collect(h.prepare_call, h.session(), "query_levels", {}))
+    refusal, = data(events, "execution")
+    assert refusal["error"] == "document_changed"
+    assert len(revit.requests) == 1 and "CategoryNames" in revit.requests[0]["params"]["code"]
 
 
 def test_failed_written_code_in_another_session_invalidates_a_direct_read(harness, runner, revit):

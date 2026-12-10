@@ -4,6 +4,7 @@ from collections import deque
 from revit_bridge.execution import document_info, preconditions
 
 from revit_harness.errors import ApiError
+from revit_harness.ports import current
 from revit_harness.read_client import StampedClient
 
 
@@ -54,6 +55,17 @@ class ConfirmReads(StampedClient):
                 self.invalid = True
                 raise RuntimeError("Revit precondition probes changed during confirmation.")
             return reply
+        if method == "send_code":
+            stamp = self.spec.snapshot_document_state
+            latest = current().writes.history.latest
+            if stamp and latest and not stamp.same_document(latest):
+                self.changed = self.invalid = True
+                raise ConnectionError("The document watcher or the active document changed.")
+            self.expected = self.spec.snapshot_document_id or self.expected
+            reply = await super().send_code(*args, **kwargs)
+            if self.changed:
+                self.invalid = True
+            return reply
         return await getattr(self.client, method)(*args, **kwargs)
 
     async def send_code(self, *args, **kwargs):
@@ -74,3 +86,4 @@ class ConfirmReads(StampedClient):
         if (document["fingerprint"] != self.spec.snapshot_fingerprint or len(self.documents) != 1
                 or self.spec.snapshot_document_id and self.spec.snapshot_document_id not in self.documents):
             raise ApiError(409, "card_changed", "The active project changed. Request a new card.")
+        self.expected, = self.documents

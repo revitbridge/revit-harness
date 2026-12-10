@@ -478,6 +478,7 @@ def test_loopback_drive_share_uses_local_depth_home_and_identity(monkeypatch, ho
     """F3: allow home via a numeric alias or local hostname, resolve DNS, or give its child a second digest."""
     monkeypatch.setattr(Path, "home", lambda: PureWindowsPath("C:/Users/Designer"))
     monkeypatch.setattr(socket, "gethostname", lambda: "Design-PC")
+    monkeypatch.setattr(socket, "getfqdn", lambda: "design-pc.example")
     monkeypatch.setattr(socket, "getaddrinfo", lambda *args: pytest.fail("Unexpected network lookup"))
     base = f"file://{host}/c$"
     for suffix in ("", "/Users", "/users/designer/", "/../Users/Designer"):
@@ -486,6 +487,30 @@ def test_loopback_drive_share_uses_local_depth_home_and_identity(monkeypatch, ho
     project = project_from_roots([base + "/Users/Designer/Studio"], str)
     assert project == project_from_roots(["file:///c:/Users/Designer/Studio"], str)
     assert project.digest != project_from_roots(["file://files/c$/Users/Designer/Studio"], str).digest
+
+
+def test_own_fqdn_uses_local_home_and_project_digest_without_resolving_uri_hosts(monkeypatch):
+    """Mutation: omit the local FQDN or resolve a hostname supplied in the URI."""
+    monkeypatch.setattr(Path, "home", lambda: PureWindowsPath("C:/Users/Designer"))
+    monkeypatch.setattr(socket, "gethostname", lambda: "workstation")
+    lookups = []
+
+    def fqdn():
+        lookups.append(True)
+        return "workstation.studio.example."
+
+    monkeypatch.setattr(socket, "getfqdn", fqdn)
+    for name in ("getaddrinfo", "gethostbyname", "gethostbyname_ex", "gethostbyaddr"):
+        monkeypatch.setattr(socket, name, lambda *args: pytest.fail("Unexpected address lookup"))
+    base = "file://WORKSTATION.Studio.Example/c$/Users/Designer"
+    assert project_from_roots(["file://127.1/c$/Users/Designer/Studio"], str)
+    assert not lookups
+    assert project_from_roots([base + "/Studio", base + "/Library"], str)
+    assert len(lookups) == 1
+    assert project_from_roots([base], str) is None
+    project = project_from_roots([base + "/Studio"], str)
+    assert project.digest == project_from_roots(["file:///C:/Users/Designer/Studio"], str).digest
+    assert project.digest != project_from_roots(["file://remote.studio.example/c$/Users/Designer/Studio"], str).digest
 
 
 @pytest.mark.parametrize("mount", ["/mnt/data", "/Volumes/Studio%20Disk", "/media/designer/backup"])

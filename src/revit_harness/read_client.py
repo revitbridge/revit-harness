@@ -102,18 +102,30 @@ def callback(code, *, expected=None, count=None, guards=()):
 
 
 class StampedClient(ClientAdapter):
-    """The published snapshot collector owns its C# and parsing. Add only document identity."""
+    """Stamp a callback, optionally requiring a particular document before its body runs."""
     document_id = None
+    changed = False
 
-    async def send_code(self, code):
-        reply = await self.client.send_code(callback(code))
+    def __init__(self, client, *, expected=None):
+        super().__init__(client)
+        self.expected = expected
+
+    async def send_code(self, code, *args, **kwargs):
+        expected = self.expected
+        reply = await self.client.send_code(callback(code, expected=expected), *args, **kwargs)
         if not reply.success:
             return reply
         value = reply.result
-        if not isinstance(value, dict) or not isinstance(value.get("HarnessDocument"), str) or "Value" not in value:
+        if not isinstance(value, dict) or not isinstance(value.get("HarnessDocument"), str):
             return replace(reply, success=False, error="Invalid document read from Revit.")
         self.document_id = value["HarnessDocument"]
         observe(self.document_id)
+        if expected is not None and self.document_id != expected:
+            self.changed = True
+            return replace(reply, success=False, result=None,
+                           error="InvalidOperationException: REFUSED: The active document changed.")
+        if "Value" not in value:
+            return replace(reply, success=False, error="Invalid document read from Revit.")
         return replace(reply, result=value["Value"])
 
 

@@ -24,7 +24,6 @@ from revit_harness.cards import (
     code_too_long, one_line,
 )
 from revit_harness.lean_spec import ToolOutcome
-from revit_harness.document_changes import supported
 from revit_harness.packs import STOP_WORDS, ranked_tools, tool_row
 from revit_harness.ports import code_checker, current, writes_code
 from revit_harness.snapshots import project_snapshot
@@ -377,10 +376,12 @@ async def propose(args, session, *, fingerprint=None, document_id=None, stamp=No
         hints = [one_line(h.get("text"), 300) for h in (check.get("hints") or [])[:3] if isinstance(h, dict)]
         return refused("compile_failed", "The code does not compile. Fix it and call write_code again.",
                        diagnostics=_diagnostics(check), hints=hints)
-    if fingerprint is None and await supported(await revit.client()):
-        entry = await project_snapshot()
+    if fingerprint is None:
+        entry = await project_snapshot(fresh=True)
         fingerprint, document_id = entry.value.fingerprint, entry.value.document.get("document_id")
         stamp = entry.observed
+    if not fingerprint or not document_id:
+        return refused("revit_unreachable", "Could not identify the project for the code card.")
     spec = CodeSpec(task=request["task"], parameters=[], card_hint=session.entry.card_hint,
                     action={"kind": "execute_code", "code": code, "code_parameters": []},
                     save={"name": request["name"], "description": request["description"],

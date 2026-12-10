@@ -1,5 +1,6 @@
 """Bound the caller's batch receipts and retain shortened entries with their ledger evidence."""
 import re
+import stat
 
 from revit_bridge.jsonfile import LockedJsonFile
 
@@ -10,6 +11,34 @@ from revit_harness.lean_context import bounded_result
 
 BATCH_ENTRY_CHARS = 20_000
 BATCH_RESULT_CHARS = 200_000
+BATCH_FILES = 200
+BATCH_BYTES = 50_000_000
+EVIDENCE_ID = re.compile(r"[A-Za-z0-9_-]{1,120}")
+BATCH_FILENAME = re.compile(rf"batch-{EVIDENCE_ID.pattern}\.json")
+
+
+def _prune(directory):
+    # Serialize sweeps so concurrent batches do not both evict the same budget.
+    with LockedJsonFile(directory / "batch-retention").locked(required=True):
+        files = []
+        for path in directory.iterdir():
+            if BATCH_FILENAME.fullmatch(path.name):
+                try:
+                    info = path.lstat()
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISREG(info.st_mode):
+                    files.append((info.st_mtime_ns, path, info.st_size))
+        count, size = len(files), sum(row[2] for row in files)
+        for _, path, length in sorted(files):
+            if count <= BATCH_FILES and size <= BATCH_BYTES:
+                break
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                continue
+            count -= 1
+            size -= length
 
 
 def _image_result(media, encoded):
@@ -85,6 +114,7 @@ def batch_response(session_id, rows, ledger):
     # MCP adds an empty usage array to a structured batch. Count its envelope and the list separators.
     remaining = BATCH_RESULT_CHARS - len(line_json({**response, "usage": []})) - 2 * (len(rows) - 1)
     sizes = sorted((len(line_json(row)), i) for i, row in enumerate(rows))
+    saved = False
     # Keep small rows whole before sharing the remaining space among the larger receipts.
     for n, (size, i) in enumerate(sizes):
         limit = min(BATCH_ENTRY_CHARS, remaining // (len(rows) - n))
@@ -93,14 +123,20 @@ def batch_response(session_id, rows, ledger):
             receipt = row["execution"] if "execution" in row else row["error"]
             evidence_id = receipt.get("evidence_id")
             try:
-                if not isinstance(evidence_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,120}", evidence_id):
+                if not isinstance(evidence_id, str) or not EVIDENCE_ID.fullmatch(evidence_id):
                     raise ValueError("No usable evidence ID")
                 file = LockedJsonFile(ledger.directory / f"batch-{evidence_id}.json")
                 file.write(row)
+                saved = True
             except (OSError, ValueError):
                 row = {**row, "evidence_warning": "Full batch entry could not be saved."}
             rows[i] = _cut_batch_entry(row, limit)
             size = len(line_json(rows[i]))
         remaining -= size
+    if saved:
+        try:
+            _prune(ledger.directory)
+        except Exception:
+            pass  # Evidence retention is best effort; a completed read keeps its receipt.
     response["results"] = rows
     return response

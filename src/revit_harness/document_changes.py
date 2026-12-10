@@ -203,10 +203,13 @@ _evidence = ContextVar("document_state_evidence", default=None)
 
 
 @contextmanager
-def state_evidence(state, basis):
-    meta = None
+def state_evidence(state, basis, *, snapshot_age=None):
+    meta = {}
     if isinstance(state, DocumentStamp):
-        meta = dict(watch_id=state.watch_id, document_id=state.document_id, change_seq=state.change_seq, basis=basis)
+        meta["document_state"] = dict(watch_id=state.watch_id, document_id=state.document_id,
+                                      change_seq=state.change_seq, basis=basis)
+    if snapshot_age is not None:
+        meta["document_basis"] = {"source": "snapshot", "age_seconds": snapshot_age}
     token = _evidence.set(meta)
     try:
         yield
@@ -220,7 +223,7 @@ class _DocumentLedger:
         self.meta = meta
 
     def append(self, record):
-        return self.ledger.append({**record, "document": {**(record.get("document") or {}), "document_state": self.meta}})
+        return self.ledger.append({**record, "document": {**(record.get("document") or {}), **self.meta}})
 
 
 def execution_ledger(ledger):

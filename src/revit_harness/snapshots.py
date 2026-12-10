@@ -7,7 +7,7 @@ from revit_bridge.snapshot.project import ActiveView, ProjectSnapshot, SelectedE
 from revit_bridge.snapshot.query import LEVELS_CODE
 
 from revit_harness.ports import current
-from revit_harness.document_changes import UNSUPPORTED, DocumentStamp, document_changes, document_state
+from revit_harness.document_changes import UNSUPPORTED, DocumentHeader, DocumentStamp, document_changes, document_state
 from revit_harness.read_client import StampedClient
 
 
@@ -30,6 +30,7 @@ class SnapshotEntry:
 @dataclass
 class _Batch:
     epoch: int | None = None
+    state: DocumentHeader | None = None
 
 
 _batch = ContextVar("snapshot_batch", default=None)
@@ -132,10 +133,13 @@ async def _snapshot(ports, client, needed, fresh, level_names, checked, selectio
             and count == checked.write_count and needed <= checked.categories
             and (not checked.observed or checked.observed.same_project(writes.history.latest))):
         return checked
-    state = await document_state(client, writes)
+    batch = _batch.get()
+    pinned_state = (batch.state if batch and batch.epoch == epoch and batch.state and entry
+                    and count is not None and count == entry.write_count and batch.state.same_project(entry.stamp)
+                    and batch.state.same_project(writes.history.latest) else None)
+    state = pinned_state or await document_state(client, writes)
     watched = state is not UNSUPPORTED
     now = ports.clock.monotonic()
-    batch = _batch.get()
     if state is UNSUPPORTED:
         if (not fresh and entry and entry.stamp is None and count == entry.write_count and needed <= entry.categories):
             pinned = batch is not None and batch.epoch == epoch
@@ -150,16 +154,20 @@ async def _snapshot(ports, client, needed, fresh, level_names, checked, selectio
         if state.change_seq == since and state.oldest_seq <= since + 1 and needed <= entry.categories:
             hit = await _refresh_ui(client, entry, state, selection, view)
             if hit:
-                hit = replace(hit, write_count=count, taken=now)
+                hit = replace(hit, write_count=count, basis="batch" if pinned_state else "unchanged")
                 writes.remember_snapshot(hit, epoch)
+                if batch:
+                    batch.epoch, batch.state = epoch, state
                 return hit
         elif state.change_seq > since:
             report = await document_changes(client, since, state, writes)
             if report and state.oldest_seq <= since + 1 and needed <= entry.categories:
                 updated = await _apply_level_changes(client, entry, report)
                 if updated and (hit := await _refresh_ui(client, updated, report, selection, view)):
-                    hit = replace(hit, write_count=count, taken=now, basis="reread")
+                    hit = replace(hit, write_count=count, basis="reread")
                     writes.remember_snapshot(hit, epoch)
+                    if batch:
+                        batch.epoch, batch.state = epoch, report
                     return hit
             if report is None:
                 # The changes reply may belong to a new watcher. No clock from that
@@ -175,11 +183,12 @@ async def _snapshot(ports, client, needed, fresh, level_names, checked, selectio
     snapshot = await ports.revit.snapshot_now(client, sorted(needed))
     doc = snapshot.document.get("document_id")
     stamp = state.stamp() if state and doc == state.document_id and not snapshot.warnings else None
-    result = SnapshotEntry(snapshot, needed, now, count, stamp, stamp, watched=watched)
+    result = SnapshotEntry(snapshot, needed, now, count, stamp, stamp,
+                           basis="batch" if pinned_state else "reread", watched=watched)
     if snapshot.warnings or not doc or state and stamp is None:
         writes.forget_snapshot()
     elif count is not None and connection[-1] == getattr(client, "connection_generation", None):
         writes.remember_snapshot(result, epoch)
         if batch:
-            batch.epoch = epoch
+            batch.epoch, batch.state = epoch, state if stamp else None
     return result

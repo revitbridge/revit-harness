@@ -5,6 +5,8 @@ from types import SimpleNamespace
 
 import pytest
 from revit_bridge.evidence.ledger import Ledger
+from revit_bridge.execution import DOCUMENT_PROBE
+from revit_bridge.mention_cache import DOCUMENT_STAMP
 from revit_bridge.snapshot.query import LEVELS_CODE
 from revit_bridge.spec.models import projection_hash
 
@@ -19,7 +21,7 @@ from tests.test_lean import run
 from tests.test_mcp_server import anyio_backend, call, connect, server
 from tests.test_service import completed
 from tests.test_snapshot_reuse import levels
-from tests.test_write_code import ARGS
+from tests.test_write_code import ARGS, MARK
 
 
 STATE = "get_document_state"
@@ -54,6 +56,172 @@ def confirm(h, runner, session):
 
 
 @pytest.mark.parametrize("watch", [False, True])
+@pytest.mark.parametrize("kind", ["wall", "code"])
+def test_document_switch_in_the_write_request_skips_body(watch, kind, harness, runner, revit):
+    """Mutation: check the document only before sending approved pack or client-written code."""
+    revit.document_changes = watch
+    h = harness()
+    session = h.session()
+    original = with_check_code(revit.handler)
+    marker = "Wall.Create(" if kind == "wall" else MARK
+    bodies = []
+
+    def model(request):
+        code = request["params"].get("code", "")
+        if code == DOCUMENT_STAMP:
+            return revit.code_result(request["id"], {"document": revit.document_id})
+        if request["method"] == CODE and marker in code:
+            bodies.append(code)
+        return original(request)
+
+    revit.handler = model
+    if kind == "wall":
+        runner.run(h.collect(h.prepare_call, session, "create_wall", WALL))
+    else:
+        runner.run(h.collect(h.prepare_code, session, ARGS))
+    spec = h.pending(session)
+    assert spec["snapshot_document_id"] == "doc-1" and spec["snapshot_fingerprint"]
+    assert ("snapshot_document_state" in spec) == watch
+    original_answer = revit._answer
+
+    def switched_on_arrival(request):
+        if marker in request["params"].get("code", ""):
+            revit.switch_document()
+        return original_answer(request)
+
+    revit._answer = switched_on_arrival
+    with pytest.raises(ApiError) as caught:
+        runner.run(h.collect(h.confirm, session))
+    assert caught.value.payload["error"] == "card_changed"
+    assert not bodies and not h.pending(session)
+    row = Ledger().get(caught.value.payload["evidence_id"])
+    assert row["success"] is False and h.ports.revit.store.load(ARGS["name"]) is None
+
+
+@pytest.mark.parametrize("watch", [False, True])
+def test_client_code_binds_the_current_project_and_refuses_a_preconfirm_switch(watch, harness, runner, revit):
+    """Mutation: omit legacy code-card identity or reuse the previously active project when proposing code."""
+    revit.document_changes = watch
+    h = harness()
+    original = with_check_code(revit.handler)
+
+    def in_project(request):
+        if request["params"].get("code") == DOCUMENT_STAMP:
+            return revit.code_result(request["id"], {"document": revit.document_id})
+        return original(request)
+
+    revit.handler = in_project
+    levels(h, runner)
+    revit.switch_document()
+    session = h.session()
+    runner.run(h.collect(h.prepare_code, session, ARGS))
+    assert h.pending(session)["snapshot_document_id"] == revit.document_id
+    revit.switch_document()
+    revit.requests.clear()
+    with pytest.raises(ApiError) as caught:
+        runner.run(h.collect(h.confirm, session))
+    assert caught.value.payload["error"] == "card_changed"
+    assert all(MARK not in r["params"].get("code", "") for r in revit.requests)
+
+
+def test_old_unbound_client_code_card_requires_a_new_proposal(harness, runner, revit):
+    """Mutation: confirm a historical client code card that has no document identity to verify."""
+    revit.handler = with_check_code(revit.handler)
+    h = harness()
+    session = h.session()
+    runner.run(h.collect(h.prepare_code, session, ARGS))
+    old = session.ready_card[1]
+    for name in ("snapshot_document_id", "snapshot_fingerprint"):
+        old.pop(name)
+    revit.requests.clear()
+    with pytest.raises(ApiError) as caught:
+        runner.run(h.collect(h.confirm, session))
+    assert caught.value.payload["error"] == "card_changed" and not revit.requests and not h.pending(session)
+
+
+def test_switch_after_a_successful_body_keeps_the_failed_validation_receipt(harness, runner, revit):
+    """Mutation: report card_changed and drop the receipt for a write that actually ran."""
+    revit.document_changes = True
+    h = harness()
+    session = h.session()
+    runner.run(h.collect(h.prepare_call, session, "create_wall", WALL))
+    original = revit.handler
+    bodies = []
+
+    def switch_after_write(request):
+        reply = original(request)
+        if "Wall.Create(" in request["params"].get("code", ""):
+            bodies.append(revit.document_id)
+            revit.switch_document()
+        return reply
+
+    revit.handler = switch_after_write
+    receipt, = data(runner.run(h.collect(h.confirm, session)), "execution")
+    assert bodies == ["doc-1"] and receipt["error"] == "validation_failed"
+    assert Ledger().get(receipt["evidence_id"])["validation"]["passed"] is False
+
+
+def test_confirm_probes_in_different_documents_cannot_be_combined(harness, runner, revit):
+    """C3: accept two probes from different documents when the card ID is one of them."""
+    h = harness()
+    session = h.session()
+    revit.handler = with_check_code(revit.handler)
+    runner.run(h.collect(h.prepare_code, session, ARGS))
+    original = revit.handler
+    document = "doc-1"
+    probes = []
+
+    def switch_between_probes(request):
+        nonlocal document
+        code = request["params"].get("code", "")
+        if code == DOCUMENT_STAMP:
+            return revit.code_result(request["id"], {"document": document})
+        if code in (DOCUMENT_PROBE, LEVELS_CODE):
+            probes.append(document)
+            document = "other" if code == DOCUMENT_PROBE else "doc-1"
+        return original(request)
+
+    revit.handler = switch_between_probes
+    with pytest.raises(ApiError) as caught:
+        runner.run(h.collect(h.confirm, session))
+    assert probes == ["doc-1", "other"] and caught.value.payload["error"] == "card_changed"
+    assert not Ledger().recent() and not h.pending(session)
+
+
+def test_reconnect_after_confirm_probes_stops_the_write(harness, runner, revit, monkeypatch):
+    """C6: drop the connection-generation check between confirm verification and dispatch."""
+    h = harness()
+    session = h.session()
+    runner.run(h.collect(h.prepare_call, session, "create_wall", WALL))
+    original = ConfirmReads.send_code
+
+    async def reconnect(self, code, *args, **kwargs):
+        if "Wall.Create(" in code:
+            assert not self.pending and not self.replies
+            await self.client.disconnect()
+            await self.client.ensure_connected()
+        return await original(self, code, *args, **kwargs)
+
+    monkeypatch.setattr(ConfirmReads, "send_code", reconnect)
+    receipt, = data(runner.run(h.collect(h.confirm, session)), "execution")
+    assert not receipt["success"] and "interrupted" in receipt["error"]
+    assert not any("Wall.Create(" in r["params"].get("code", "") for r in revit.requests)
+
+
+def test_observed_watcher_restart_before_dispatch_refuses_same_document_id(harness, runner, revit):
+    """Mutation: authorize a card from a previous watcher when its document ID and fingerprint recur."""
+    revit.document_changes = True
+    h = harness()
+    session = h.session()
+    runner.run(h.collect(h.prepare_call, session, "create_wall", WALL))
+    revit.restart_bridge()
+    with pytest.raises(ApiError) as caught:
+        runner.run(h.collect(h.confirm, session))
+    assert caught.value.payload["error"] == "card_changed"
+    assert not any("Wall.Create(" in r["params"].get("code", "") for r in revit.requests)
+
+
+@pytest.mark.parametrize("watch", [False, True])
 def test_aged_snapshot_uses_only_the_watch_or_the_five_second_fallback(watch, harness, runner, revit):
     """Mutation: expire a proven snapshot, trust an old legacy snapshot, or skip the reader."""
     revit.document_changes = watch
@@ -65,16 +233,19 @@ def test_aged_snapshot_uses_only_the_watch_or_the_five_second_fallback(watch, ha
     levels(h, runner)
     assert revit.request_counts == ({STATE: 1, CODE: 1} if watch else {CODE: 2})
     doc = Ledger().recent()[0]["document"]
+    assert doc["document_basis"] == {"source": "snapshot", "age_seconds": 600 if watch else 0}
     if watch:
         assert doc["document_state"] == dict(watch_id=revit.watch_id, document_id="doc-1", change_seq=0, basis="unchanged")
     else:
         assert "document_state" not in doc
 
 
-@pytest.mark.parametrize("edit", [False, True])
-def test_batch_checks_each_of_28_entries_and_observes_a_write_between_them(edit, harness, runner, revit):
-    """Mutation: pin the change number for the entire batch or check more than once per entry."""
+@pytest.mark.parametrize("edit", ["none", "outside", "harness"])
+def test_batch_polls_again_only_after_a_local_write(edit, harness, runner, revit):
+    """Mutation: poll per entry, ignore a completed local write, or label reused metadata as current."""
     revit.document_changes = True
+    now = [10.]
+    h = harness(clock=SimpleNamespace(monotonic=lambda: now[0]))
     original = revit.handler
     reads = 0
 
@@ -83,16 +254,49 @@ def test_batch_checks_each_of_28_entries_and_observes_a_write_between_them(edit,
         reply = original(request)
         if "CultureInfo.InvariantCulture" in request["params"].get("code", ""):
             reads += 1
-            if edit and reads == 14:
+            now[0] += 1
+            if edit != "none" and reads == 14:
                 revit.outside_edit(added=[93])
+                if edit == "harness":
+                    with h.ports.writes.attempt(False):
+                        pass
+            return revit.code_result(request["id"], {"revision_read": revit.change_seq})
         return reply
 
     revit.handler = between_entries
     entries = [SimpleNamespace(tool="query_levels", params={}, derived=[]) for _ in range(28)]
-    result = runner.run(completed(Service(harness()).read_batch(entries)))
+    result = runner.run(completed(Service(h).read_batch(entries)))
     assert len({r["execution"]["evidence_id"] for r in result["results"]}) == 28
-    assert revit.request_counts == Counter({CAPS: 1, STATE: 28, CODE: 29 + int(edit), CHANGES: int(edit)})
-    assert snapshots(revit) == 1 + int(edit)
+    repoll = int(edit == "harness")
+    assert revit.request_counts == Counter({CAPS: 1, STATE: 1 + repoll, CODE: 29 + repoll, CHANGES: repoll})
+    last = result["results"][-1]["execution"]
+    assert last["result"]["revision_read"] == int(edit != "none")
+    doc = Ledger().get(last["evidence_id"])["document"]
+    assert doc["document_state"]["change_seq"] == repoll and doc["document_state"]["basis"] == "batch"
+    assert doc["document_basis"] == {"source": "snapshot", "age_seconds": 13 if repoll else 27}
+
+
+def test_batch_document_switch_skips_one_body_then_recovers_with_a_new_state(harness, runner, revit):
+    """Mutation: trust the batch's document at dispatch or keep its observation after a mismatch."""
+    revit.document_changes = True
+    original = revit.handler
+    bodies = []
+
+    def switch_after_first(request):
+        reply = original(request)
+        if "CultureInfo.InvariantCulture" in request["params"].get("code", ""):
+            bodies.append(revit.document_id)
+            if len(bodies) == 1:
+                revit.switch_document()
+        return reply
+
+    revit.handler = switch_after_first
+    entries = [SimpleNamespace(tool="query_levels", params={}, derived=[]) for _ in range(3)]
+    result = runner.run(completed(Service(harness()).read_batch(entries)))
+    first, second, third = result["results"]
+    assert first["execution"]["success"] and second["error"]["error"] == "document_changed" and third["execution"]["success"]
+    assert bodies == ["doc-1", revit.document_id] and revit.request_counts[STATE] == 2
+    assert Ledger().get(third["execution"]["evidence_id"])["document"]["document_state"]["document_id"] == bodies[-1]
 
 
 @pytest.mark.parametrize("watch", [False, True])
@@ -416,6 +620,30 @@ def test_unchanged_card_cannot_hide_failed_live_write_validation(kind, harness, 
     assert receipt["error"] == "validation_failed" and not receipt["validation"]["passed"]
     row = Ledger().recent()[0]
     assert row["document"]["document_state"]["basis"] == "unchanged" and row["validation"] == receipt["validation"]
+
+
+@pytest.mark.parametrize("watch", [False, True])
+def test_planner_never_uses_remembered_selection_after_user_changes_it(watch, harness, runner, model, revit):
+    """S15: build planner context from the remembered selection without checking live membership or its counter."""
+    revit.document_changes = watch
+    original = revit.handler
+
+    def selected(request):
+        reply = original(request)
+        if not watch and "CategoryNames" in request["params"].get("code", ""):
+            return revit.code_result(request["id"], {**SNAPSHOT_RESULT, "SelectionCount": len(revit.selected),
+                "Selection": [{"Id": i, "Name": "Wall", "Category": "Walls"} for i in revit.selected]})
+        return reply
+
+    revit.handler = selected
+    h = harness()
+    session = h.session()
+    for ids in ([21, 22], [31]):
+        revit.change_selection(*ids)
+        model.script("planner", text_turn("OK"))
+        runner.run(h.collect(h.message, session, "Describe the selection"))
+        facts = json.loads(model.requests[-1]["messages"][-1]["content"].split("\n\n", 1)[1])
+        assert facts["project"]["selection_count"] == len(ids)
 
 
 def test_planner_reuses_counts_refreshes_only_changed_ui_and_summarizes_transactions(harness, runner, model, revit):
