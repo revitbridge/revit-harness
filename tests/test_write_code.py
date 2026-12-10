@@ -407,6 +407,30 @@ def accepting(prompts, answer=None):
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("changed_call", [False, True])
+async def test_code_ticket_declines_the_checked_card_or_refuses_a_different_invocation(server, revit, changed_call):
+    """P13: recompile or execute a declined code card, or reuse its ticket with different arguments."""
+    from mcp.client import Client
+
+    host = server("ask")
+    async with Client(host.server, mode="2026-07-28", elicitation_callback=accepting([])) as client:
+        async def invoke(args, **retry):
+            return await client.session.call_tool("harness_code", args, allow_input_required=True, **retry)
+
+        mode = await invoke(ARGS)
+        ticket = await invoke(ARGS, request_state=mode.request_state, input_responses={
+            mcp_server.MODE_KEY: types.ElicitResult(action="accept", content={mcp_server.MODE_KEY: mcp_server.ASK_EACH})})
+        assert "approve" in ticket.input_requests and len(checked(revit)) == 1
+        host.grants.add("*")
+        revit.requests.clear()
+        args = dict(ARGS, task="Different task") if changed_call else ARGS
+        answer = types.ElicitResult(action="accept", content={"decision": "once" if changed_call else "decline"})
+        result = (await invoke(args, request_state=ticket.request_state, input_responses={"approve": answer})).structured_content
+        assert result["code"] == ("invalid_approval_reply" if changed_call else "declined")
+        assert not revit.requests and not Ledger().recent() and host.granted_runs == 0
+
+
+@pytest.mark.anyio
 async def test_harness_code_takes_the_same_pipeline_and_a_person_approves(server, revit):
     """Mutations: skip the guard or a check on the client route, execute without the prompt, leave
     the name, description, code or the model's authorship off the prompt, or show a key."""

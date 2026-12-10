@@ -17,6 +17,10 @@
   A grant with too few runs left sends the whole batch to the designer.
   Designer-approved batches use no grant capacity, including the batch that
   grants future runs.
+- A designer's answer to a single-write or batch approval ticket decides that
+  card even if a grant becomes available before the reply. A watched batch
+  retries a missing post-write state once. If the next entry cannot run, the
+  partial receipt identifies which entries to send in a new call.
 
 - Local pack and code writes verify the approved document in the write
   callback. Client-written code cards carry project identity on legacy add-ins.

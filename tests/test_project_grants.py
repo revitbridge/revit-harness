@@ -158,6 +158,28 @@ async def test_late_project_choice_returns_timeout_without_opening_another_form(
     assert not ProjectGrants().file.read() and not model.requests
 
 
+async def test_issued_mode_choice_is_recorded_after_a_conversation_grant_appears(server, model):
+    """P13: skip the designer's project choice on a valid mode ticket because another form granted all."""
+    host = server()
+    async with designer(host, choose([], 2), uris=[URI], protocol="2026-07-28") as client:
+        async def request(**retry):
+            return await client.session.call_tool("harness_request", {"message": "Hello"},
+                                                  allow_input_required=True, **retry)
+
+        roots = await request()
+        mode = await request(request_state=roots.request_state, input_responses={
+            mcp_server.ROOTS_KEY: types.ListRootsResult(roots=[types.Root(uri=URI)])})
+        project = mode.input_requests[MODE].params.requested_schema["properties"][MODE]["enum"][2]
+        host.grants.add("*")
+        other = await client.call_tool("harness_request", {"message": "Another request"})
+        assert other.structured_content["code"] == "approval_mode_pending" and not model.requests
+        model.script("planner", text_turn("Ready."))
+        result = await request(request_state=mode.request_state, input_responses={
+            MODE: types.ElicitResult(action="accept", content={MODE: project})})
+        assert result.structured_content["state"] == "answered"
+        assert project_from_roots([URI], str).digest in host.project_grants.entries()
+
+
 async def test_client_with_a_slash_cannot_invalidate_other_project_grants(server):
     """Mutation: store X/1.0 verbatim, causing the row check to disable every grant."""
     store = ProjectGrants()

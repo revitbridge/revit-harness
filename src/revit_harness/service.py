@@ -29,6 +29,7 @@ from revit_harness.snapshots import batch_snapshots
 
 
 CANCEL_RETRY_SECONDS = 0.05
+CALL_IDENTITY = "designer:mcp-call"
 GRANT_IDENTITY = "designer:mcp-grant"            # a model card run under the designer's standing grant, unprompted
 CALL_GRANT_IDENTITY = "designer:mcp-call-grant"  # a structured call run under the grant for every change
 PROJECT_GRANT_IDENTITY = "designer:mcp-project-grant"
@@ -77,7 +78,7 @@ class Approvals:
         suffix = "-" + mode if mode in ("auto", "client") else ""
         if mode == "auto" and budget is None:
             budget = "policy"
-        return cls(policy, "designer:mcp" if mode == "ask" else None, "designer:mcp-call" + suffix,
+        return cls(policy, "designer:mcp" if mode == "ask" else None, CALL_IDENTITY + suffix,
                    mode == "ask", prompt if mode == "ask" else None, available if mode == "ask" else None, budget,
                    frozenset({GRANT_IDENTITY, CALL_GRANT_IDENTITY, PROJECT_GRANT_IDENTITY, CALL_PROJECT_GRANT_IDENTITY,
                               AGENT_REVIEW_IDENTITY}) if mode == "ask" else frozenset())
@@ -566,7 +567,7 @@ class Service:
     async def _execute_batch(self, thread, session, batch, who):
         count = len(batch.entries)
         budget = self.budget
-        if budget is None and who in (CALL_GRANT_IDENTITY, CALL_PROJECT_GRANT_IDENTITY, AGENT_REVIEW_IDENTITY):
+        if budget is None and who != CALL_IDENTITY:
             budget = self.grant_budget
         if budget and not budget.reserve_batch(count):
             return self._refused(thread, session, "auto_budget" if budget is self.budget else "grant_budget")
@@ -594,23 +595,34 @@ class Service:
         failed = next((r["index"] for r in rows if r["status"] == "failed"), None)
         completed = sum(r["status"] == "done" for r in rows)
         summary = {"text": f"Completed {completed} of {count} writes."}
-        if spent and who == AGENT_REVIEW_IDENTITY:
-            summary["agent_reviewed"] = True
-        if spent and who in (CALL_GRANT_IDENTITY, CALL_PROJECT_GRANT_IDENTITY):
-            summary["granted"] = True
+        if spent and budget is not None and budget is self.grant_budget:
+            summary["agent_reviewed" if who == AGENT_REVIEW_IDENTITY else "granted"] = True
         for row in rows:
             receipt = row.get("execution") or row.get("error") or {}
             ids = extract_ids(receipt.get("result"))
             if ids:
                 label = "created" if row["tool"].startswith("create_") else "reported"
                 summary["text"] += f" Entry {row['index']} {label} element IDs {', '.join(map(str, ids[:50]))}."
-        if failed:
-            remaining = f" Entries {failed + 1}-{count} were not run." if failed < count else ""
+
+        def entry_outcome(first, last, outcome):
+            subject = f"Entry {first} was" if first == last else f"Entries {first}-{last} were"
+            return f"{subject} {outcome}."
+
+        if failed and spent == completed:
+            # Every completed write spent a token. The refused entry did not.
+            when = f"after entry {completed}" if completed else "before the first write"
+            kept = entry_outcome(1, completed, "kept") + " " if completed else ""
+            remaining = entry_outcome(failed, count, "not run")
+            summary.update(state="partial", next=f"Entry {failed} did not run: the project changed or could not be "
+                           f"checked {when}. {kept}{remaining} "
+                           "Check the model, then send only the unrun entries as a new call.")
+        elif failed:
+            remaining = " " + entry_outcome(failed + 1, count, "not run") if failed < count else ""
             summary.update(state="partial", next=f"Inspect the failure at entry {failed} before retrying.{remaining} "
                            "Check the reported elements first. Completed writes were kept.")
         elif completed < count:
-            summary.update(state="partial", next=f"Interrupted. Entries {completed + 1}-{count} were not run. "
-                           "Check the reported elements before continuing.")
+            remaining = entry_outcome(completed + 1, count, "not run")
+            summary.update(state="partial", next=f"Interrupted. {remaining} Check the reported elements before continuing.")
         return await asyncio.to_thread(batch_response, session.session_id, rows, revit.ledger, summary=summary)
 
     async def read_batch(self, calls):

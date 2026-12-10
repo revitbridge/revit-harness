@@ -585,6 +585,8 @@ class Harness:
             after = None
             if execution.get("success") and state is not UNSUPPORTED:
                 after = await document_state(client, self.ports.writes)
+                if after is None and batch and batch["index"] < batch["of"]:
+                    after = await document_state(client, self.ports.writes)
                 if after is UNSUPPORTED:
                     after = None
                 self.ports.writes.after_write(after)

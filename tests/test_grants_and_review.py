@@ -555,7 +555,7 @@ async def test_a_client_without_prompts_relays_the_designers_choice(server):
 
 async def test_a_2026_client_consumes_one_form_and_rejects_stale_tickets(server):
     """Mutations: apply an answer without a ticket this server issued, apply one given for another
-    list of tools, or take a ticket twice."""
+    list of tools, skip a keep ticket under a later grant, or take a ticket twice."""
     from mcp.client import Client
 
     async def never(ctx, params):
@@ -581,6 +581,7 @@ async def test_a_2026_client_consumes_one_form_and_rejects_stale_tickets(server)
         stale = await review(first.request_state, answer(keep=[]))
         assert stale.structured_content["code"] == "invalid_approval_reply" and stored(host) == {"tool_a", "tool_b", "tool_c"}
         fresh = await review()
+        host.grants.add("*")
         done = (await review(fresh.request_state, answer(keep=["t2", "t3"]))).structured_content
         assert (done["kept"], done["discarded"], done["still_pending"]) == (["tool_b", "tool_c"], ["tool_a"], [])
         seed(host, "tool_c")

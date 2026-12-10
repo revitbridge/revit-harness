@@ -770,6 +770,10 @@ class MCPHost:
                     return pending
                 result = await self.dispatch(ctx, args, batch_kind)
                 if (ask := self.asking.get().get("result")) is not None:
+                    if isinstance(args, (Call, Code)) and APPROVAL_KEY in ask.input_requests:
+                        self.issued[ask.request_state].binding.update(
+                            sid=result["session_id"], card_id=result["card"]["card_id"],
+                            arguments=prompt_hash(args.model_dump_json()))
                     return ask  # the card stays pending; the client shows the prompt and calls again
             finally:
                 self.context.reset(token)
@@ -828,6 +832,11 @@ class MCPHost:
             del self.issued[params.request_state]
             raise ApiError(409, "invalid_approval_reply", "The form reply does not match its request. Retry the original call.")
         waiting = ticket.binding if ticket else {}
+        if "arguments" in waiting:
+            if waiting["origin"] != type(args).__name__ or waiting["arguments"] != prompt_hash(args.model_dump_json()):
+                del self.issued[params.request_state]
+                raise ApiError(409, "invalid_approval_reply", "The approval reply belongs to a different call.")
+            self.asking.get()["resume_card"] = waiting
         key = next((k for k in (ROOTS_KEY, MODE_KEY) if k in responses), None)
         if not key and waiting.get("kind") in (ROOTS_KEY, MODE_KEY):
             key = waiting["kind"]
@@ -866,10 +875,12 @@ class MCPHost:
         if not asks or batch_kind or not isinstance(args, (Request, Call, Code)):
             return None
         async with state.lock:
+            if state.pending is not None or key == MODE_KEY:
+                return await self.choose_mode(ctx, args, reply if key == MODE_KEY else None)
             if state.asked or self.grants or await self.project_allowed(ctx):
                 state.asked = True
                 return None
-            return await self.choose_mode(ctx, args, reply if key == MODE_KEY else None)
+            return await self.choose_mode(ctx, args, None)
 
     async def project_allowed(self, ctx):
         project = ctx.lifespan_context.project
@@ -969,6 +980,16 @@ class MCPHost:
                 result = await self.service.thread_status(sid)
             elif isinstance(args, Decline):
                 result = await self.service.dismiss(sid)
+            elif binding := self.asking.get().get("resume_card"):
+                # The direct call already prepared this card. Resume its confirmation so even a
+                # decline on a watched project requires no further Revit reads.
+                sid = binding["sid"]
+                prepared = (await self.service.thread_status(sid)).get("card")
+                result = await self.approve(ctx, sid, binding["card_id"])
+                if prepared:
+                    result.setdefault("card", prepared)
+                if isinstance(args, Call) and result.get("code") == "execution_failed":
+                    result["state"] = "error"
             elif isinstance(args, Call):
                 if batch_kind:
                     stream = (self.service.read_batch(args.calls) if batch_kind == "read" else
@@ -1211,6 +1232,38 @@ class MCPHost:
                 careful = DERIVED_REASON if not careful else f"{DERIVED_REASON}; {careful}"
             grantable = user_reason is None and self.grantable(spec, tool, structured)
             grantable_all = careful is None and self.grantable(None, tool)
+        options = [{"const": "decline", "title": "Decline"}, {"const": "once", "title": "Execute once"}]
+        if grantable:
+            options.append({"const": "tool", "title": f"Execute and grant eligible calls to {escape_controls(tool)} "
+                            f"(up to {MAX_GRANTED_RUNS} runs)"})
+        if grantable_all:
+            options.append({"const": "all", "title": "Execute and grant every change, including planner choices and "
+                            f"checked code (agent reviews careful changes and derived writes; up to {MAX_GRANTED_RUNS} runs)"})
+        title = f"Execute {count} writes?" if batch else "Execute this change?"
+        schema = {"type": "object", "required": ["decision"], "properties": {"decision": {
+            "type": "string", "title": title, "oneOf": options, "default": "decline"}}}
+        if batch:
+            schema["title"] = title
+
+        def decided(content):
+            decision = content.get("decision")
+            if decision not in [opt["const"] for opt in options] or decision == "decline":
+                return "declined"
+            if decision in ("tool", "all"):
+                self.grants.add(tool.casefold() if decision == "tool" else ALL_TOOLS)
+                self.service.grant_budget.renew()
+            return None
+
+        asks = can_ask(ctx)
+        if asks:
+            ticket_text = prompt + line_json(schema)
+            try:
+                answer = self.answered(ticket_text)
+            except TimeoutError:
+                return "approval_unanswered"
+            if answer is not None:
+                return decided(answer)
+
         wide = await self.wide_scope(ctx, count)
         project_grant = wide == "project"
         in_force = self.service.grant_budget.covers(count)
@@ -1241,36 +1294,10 @@ class MCPHost:
                 return Approved(CALL_PROJECT_GRANT_IDENTITY if structured else PROJECT_GRANT_IDENTITY)
             self.output.diagnostic(f"Executed under the designer's session grant: {escape_controls(tool)}.")
             return Approved(CALL_GRANT_IDENTITY if structured else GRANT_IDENTITY)
-        options = [{"const": "decline", "title": "Decline"}, {"const": "once", "title": "Execute once"}]
-        if grantable:
-            options.append({"const": "tool", "title": f"Execute and grant eligible calls to {escape_controls(tool)} "
-                            f"(up to {MAX_GRANTED_RUNS} runs)"})
-        if grantable_all:
-            options.append({"const": "all", "title": "Execute and grant every change, including planner choices and "
-                            f"checked code (agent reviews careful changes and derived writes; up to {MAX_GRANTED_RUNS} runs)"})
-        title = f"Execute {count} writes?" if batch else "Execute this change?"
-        schema = {"type": "object", "required": ["decision"], "properties": {"decision": {
-            "type": "string", "title": title, "oneOf": options, "default": "decline"}}}
-        if batch:
-            schema["title"] = title
-
-        def decided(content):
-            decision = content.get("decision")
-            if decision not in [opt["const"] for opt in options] or decision == "decline":
-                return "declined"
-            if decision in ("tool", "all"):
-                self.grants.add(tool.casefold() if decision == "tool" else ALL_TOOLS)
-                self.service.grant_budget.renew()
-            return None
-
-        if can_ask(ctx):
+        if asks:
             # 2026-07-28 clients take no request in the middle of a call: the call returns
             # "input required" with the prompt and the client calls again with the answer.
             try:
-                ticket_text = prompt + line_json(schema)
-                answer = self.answered(ticket_text)
-                if answer is not None:
-                    return decided(answer)
                 reply = await self.elicit(ctx, prompt, schema)
             except TimeoutError:
                 return "approval_unanswered"
