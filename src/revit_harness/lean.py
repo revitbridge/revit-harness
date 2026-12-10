@@ -211,6 +211,8 @@ class Turn:
 
     async def only_repeated(self):
         """The turn ended with nothing new: the planner only asked again for what already ran."""
+        if self.options.delegate:
+            return Event("repeated_run", {"earlier": {k: self.repeated[k] for k in ("tool", "success")}})
         return Event("repeated_run", {"earlier": shown_execution(self.repeated), **await self.nearest()})
 
     async def nearest(self):
@@ -701,7 +703,7 @@ async def planner(run, target, text, attachments):
             details = {"error": last_tool_error} if last_tool_error else {}
             if outcome.read_tool:
                 details["read"] = {"name": outcome.read_tool, "result": outcome.result}
-            if not last_tool_error and (outcome.read_tool or call.name == "query"):
+            if not run.options.delegate and not last_tool_error and (outcome.read_tool or call.name == "query"):
                 run.ran.append({"tool": outcome.read_tool or call.name, "result": result["content"][:READ_CHARS]})
             yield run.tool_event(PLANNER, ident, call.name, shown, "error" if last_tool_error else "ok",
                                  ms=int((current().clock.monotonic() - start) * 1000), size=len(result["content"]),
@@ -720,12 +722,13 @@ async def planner(run, target, text, attachments):
             messages.append(look_message)
         if reply:
             session.add_message("assistant", reply)
-            for part in parts:
-                yield Event("token", part)
+            if not run.options.delegate or not calls or terminal:
+                for part in parts:
+                    yield Event("token", part)
         if not calls:
             if run.repeated and not run.fresh:
                 yield await run.only_repeated()
-                yield Event("token", " " + repeat_advice(session.chinese))
+                yield Event("token", " " + repeat_advice(session.chinese, attached=not run.options.delegate))
             return
         if terminal:
             if found := terminal.no_tool_event:
@@ -747,14 +750,19 @@ async def planner(run, target, text, attachments):
                 yield Event("questions", terminal.questions_event)
             return
     limit = run.limit
-    notice = (f"已达到本轮 {limit} 次模型调用上限。最近的工具结果" if session.chinese else
-              f"Turn ended at the limit of {limit} model requests. Latest tool result")
-    latest = one_line(last_tool_error, TOOL_ERROR_TEXT) if last_tool_error else messages[-1]["content"][:READ_CHARS]
     only_repeated = run.repeated and not run.fresh
     if only_repeated:
         yield await run.only_repeated()
+    if run.options.delegate:
+        yield Event("planner_stopped", {"reason": "model_calls"})
+        yield Event("token", f"本轮已达到 {limit} 次模型调用上限\u3002" if session.chinese else
+                    f"Turn ended at the limit of {limit} model requests.")
+        return
     if run.agent:
         yield Event("planner_stopped", {"reason": "model_calls", "ran_tools": run.ran[-RAN_TOOLS:], **await run.nearest()})
+    notice = (f"已达到本轮 {limit} 次模型调用上限\u3002最近的工具结果" if session.chinese else
+              f"Turn ended at the limit of {limit} model requests. Latest tool result")
+    latest = one_line(last_tool_error, TOOL_ERROR_TEXT) if last_tool_error else messages[-1]["content"][:READ_CHARS]
     advice = " " + repeat_advice(session.chinese) if only_repeated else run.no_repeat()
     yield Event("token", notice + ": " + latest + advice)
 

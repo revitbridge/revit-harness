@@ -7,7 +7,7 @@ import warnings
 from datetime import datetime, timezone
 from contextlib import aclosing, asynccontextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import Literal
 
 from mcp import types
@@ -71,6 +71,29 @@ INSTRUCTIONS = (
     "6. Results. Report element ids and what the harness returned; do not invent values. Give values in each "
     "tool's declared units. Every result that needs a next step says so in its next field."
 )
+DELEGATE_FALLBACK = ("only after planner_budget, no_tool_fits or planner_output_cut, or for a single "
+                     "follow-up check the designer requested")
+DELEGATE_INSTRUCTIONS = (
+    "Send the designer's message in their own words to harness_request first, with any context items. "
+    "The harness planner reads Revit, chooses tools and writes code when enabled. Do not read Revit yourself "
+    "or re-derive its results. Use harness_call or harness_code " + DELEGATE_FALLBACK + ". "
+    "Never resend a stopped request. In harness_call, name every derived parameter in derived. Never present "
+    "a derived value as stated. Use harness_status for connection checks.\n"
+    "Relay forms and cards. For a returned question, use harness_answer with what the designer already said, "
+    "or ask the designer. Never choose for them. Check each card's tool, values and elements against the "
+    "designer's request. If it matches, call harness_confirm at once. Only the designer approves writes, "
+    "in the client prompt or through a grant. Never ask for confirmation in chat.\n"
+    "For agent_review_required, call harness_confirm with session_id, card_id, review \"approve\" and a "
+    "review_reason only for an exact match. Otherwise call harness_decline and say why. If any result has "
+    "new_tools, call harness_review_tools once before the final summary. Report the result, element IDs "
+    "and values in the tool's declared units. List each change you approved by review and why."
+)
+
+
+def instructions_for(route):
+    return DELEGATE_INSTRUCTIONS if route == "delegate" else INSTRUCTIONS
+
+
 MODEL_HELP = ("Set LLM_BASE_URL, LLM_MODEL and LLM_API_KEY in the environment of the program that starts this "
               "server, or add --models with the absolute path of a models file, then restart the server. List "
               "variable names in the client's configuration, never a key value. harness_call works without a model.")
@@ -412,6 +435,14 @@ class Status(Arguments):
 INPUTS = {"harness_call": Call, "harness_request": Request, "harness_answer": Answer, "harness_confirm": Confirm,
           "harness_decline": Decline, "harness_status": Status, "harness_code": Code,
           "harness_review_tools": ReviewTools, "harness_tools": Tools}
+DELEGATE_DESCRIPTIONS = {
+    Request: "First send the designer's message in their own words with any context items. The harness planner "
+             "reads Revit, chooses tools and writes code when enabled. Relay its answer, form or card. Use "
+             "harness_call or harness_code " + DELEGATE_FALLBACK + ".",
+    Call: "Call an installed tool " + DELEGATE_FALLBACK + ". Send the designer's message to harness_request first.",
+    Code: "Submit a C# card when no installed tool fits, " + DELEGATE_FALLBACK + ". Use harness_request first. "
+          "The harness reviews and compiles the code. A successful run saves the tool for designer review.",
+}
 TOOL_ROWS = {"type": "array", "items": {"type": "object", "required": ["name", "description"],
                                         "properties": {"name": {"type": "string"}, "description": {"type": "string"}}}}
 PARAMETER_ROWS = {"type": "array", "description": "The tool's declared parameters.", "items": {
@@ -511,6 +542,8 @@ STATUS_RESULT = {
     "type": "object",
     "oneOf": [CONFIG_RESULT, TURN_RESULT],
     "properties": {
+        "route": {"enum": ["direct", "delegate"]},
+        "planner_code": {"type": "boolean", "description": "Whether the owner enables planner-written code."},
         "document": {"type": "object", "description": "Document clock and observed changes on a capable add-in.",
                      "required": ["change_seq", "selection_seq", "changes_since_start", "recent_changes"],
                      "properties": {
@@ -565,6 +598,7 @@ def error_result(session_id, exc, output):
 class MCPHost:
     def __init__(self, options, output):
         built = cli.BuildOptions.from_cli(options)
+        self.route = built.route
         self.grants = set()  # tools the designer told this server, in a prompt, to stop asking about
         self.project_grants = ProjectGrants()
         self.agent_reviewed = []  # careful changes run on the calling agent's review, this process only
@@ -580,7 +614,7 @@ class MCPHost:
             # Start anyway: a client that cannot see harness_status will probe the machine instead.
             self.model_error = str(exc)
             output.diagnostic("Started without a model: " + self.model_error)
-            self.h, self.redactor, self.trace = cli.build(replace(built, command="call"), output=output)
+            self.h, self.redactor, self.trace = cli.build(built, without_model=True, output=output)
         self.output = output
         self.mode = options.confirm
         self.label = options.label
@@ -594,8 +628,9 @@ class MCPHost:
         self.service = Service(self.h, approvals, run_label=self.label, batch_eligibility=self.batch_eligibility,
                                grant_limit=MAX_GRANTED_RUNS if self.mode == "ask" else None)
         self.budget = self.service.budget
-        self.server = Server("revit-harness", version=__version__, instructions=INSTRUCTIONS, on_list_tools=self.list_tools,
-                             on_call_tool=self.call_tool, lifespan=approval_conversation, on_roots_list_changed=roots_changed)
+        self.server = Server("revit-harness", version=__version__, instructions=instructions_for(self.route),
+                             on_list_tools=self.list_tools, on_call_tool=self.call_tool, lifespan=approval_conversation,
+                             on_roots_list_changed=roots_changed)
 
     @property
     def granted_runs(self):
@@ -625,7 +660,10 @@ class MCPHost:
             # One flat object: clients that turn the schema into their own tool declaration
             # dropped every field outside an allOf, so their model never saw "message".
             schema = model.model_json_schema()
-            description = " ".join(schema.pop("description").split()) + " " + RULE
+            description = " ".join(schema.pop("description").split())
+            if self.route == "delegate":
+                description = DELEGATE_DESCRIPTIONS.get(model, description)
+            description += " " + RULE
             if model in (Tools, Code, Call):
                 limits = VALUE_LIMITS if model is Call else VALUE_LIMITS + " " + CODE_LIMITS
                 description = limits + " " + description
@@ -701,6 +739,7 @@ class MCPHost:
             if isinstance(args, Status) and self.budget is not None:
                 result["auto"] = {"budget": self.budget.limit, "used": self.budget.used}
             if isinstance(args, Status) and result.get("state") != "error":
+                result.update(route=self.route, planner_code=self.h.options.entry.planner_code)
                 async with self.h.bound():
                     try:
                         client = await self.h.ports.revit.client()
@@ -1099,7 +1138,7 @@ class MCPHost:
         if result.get("code") in ("grant_budget", "auto_budget") and "card" not in result:
             steps.append("Send a smaller batch within the remaining run budget.")
         if result.get("repeated_run"):
-            steps.append(repeat_advice())
+            steps.append(repeat_advice(attached=self.route != "delegate"))
         elif (result.get("no_tool_fits") or result.get("planner_budget")
                 or result.get("code") == "planner_output_cut"):
             steps.append(NEXT_NO_PLANNER)

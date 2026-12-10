@@ -298,7 +298,8 @@ raise SystemExit(p.wait())
 turn, round, role, actual model and entry, profile, elapsed
 milliseconds and input, output, cache-read and cache-write tokens. Unknown
 counts are JSON null. Failed or interrupted calls carry `"failed": true` in
-the trace and can have a row without an engine usage event.
+the trace and can have a row without an engine usage event. MCP model and
+structured-call timing rows carry the server's `route` (`direct` or `delegate`).
 
 Each model row also says how much of the reply was thinking. `reasoning` is the
 provider's own count of reasoning tokens
@@ -325,7 +326,7 @@ includes pack loading, rendering and sandbox review. Dispatch includes inline
 validation samples collected in the same Revit callback. Usage times the
 bridge's durable update of the pack's usage counters. Total covers the MCP
 handler through response construction, including unclassified overhead.
-The timing row contains only the event name, phase names and numbers.
+Timing rows contain the event name, route, phase names and numbers.
 
 `--trace-requests requests` also writes numbered JSON files with the outgoing
 request body, reply text and any returned tool calls. The directory can be
@@ -682,19 +683,17 @@ preconditions directly from the receipt.
 ### Writing code when no tool fits
 
 When no installed tool can do a request, the harness can run C# written for it.
-There are two routes and one pipeline. The planner calls its `write_code`
+The planner calls its `write_code`
 function, or an MCP client calls `harness_code` with code its own agent wrote.
 Both give a task, the code, optional parameters, a snake_case name and a
 description for the tool the code is saved as, and `considered`: the installed
 tools the author looked at, each as `tool_name: why it does not fit` with a
 reason of at least 20 characters.
 
-Who writes the code depends on the entry. In `run`, `chat` and `bench` the
-planner is offered `write_code`. Under `mcp` and `app-server` a calling
-program is present and the planner is not: a planner that writes code spends
-minutes of one model call on it, and the calling agent writes it faster. There
-the planner has a `no_tool_fits` function instead and is told to call it at
-once. The turn ends after that one model request, and the result carries
+In `run`, `chat`, `bench` and `mcp --route delegate`, the planner is offered
+`write_code` when the profile and add-in support it. With the default settings
+for `mcp --route direct` and `app-server`, the calling program writes code.
+The planner can call `no_tool_fits` to end the turn, and the result carries
 `no_tool_fits: true`, `no_tool_reason` and `nearest_tools` (names and
 descriptions of the installed tools closest to the request). The MCP result's
 text tells the agent to write the C# and submit it with `harness_code`, listing
@@ -702,21 +701,22 @@ those tools in `considered`. `harness_code` is accepted either way. To let the
 planner write code there as well, the owner starts the server with
 `revit-harness mcp --planner-code` or `revit-harness app-server --planner-code`.
 
-Under `mcp` and `app-server` the planner also has a time budget: all planner
-model calls of one turn may take 60 seconds together. When the budget runs
-out, the running model call is cancelled and its request closed, and the turn
+The planner's model calls share a per-turn budget of 60 seconds on
+`mcp --route direct` and `app-server`, or 300 seconds on `mcp --route delegate`.
+When the budget runs out, the running model call is cancelled and its request closed, and the turn
 ends as an ordinary result, not an error: `code: planner_budget`,
 `planner_budget: true`, `budget_s`, `nearest_tools` (name, description and
 declared parameters of the closest installed tools) and, when reads already
-ran in the turn, `ran_tools` with their results. The text says that the
-planner did not settle, that the request must not be sent again, and to call a
+ran in the turn outside delegate mode, `ran_tools` with their results. The text
+says that the planner did not settle, that the request must not be sent again, and to call a
 listed tool or submit code instead. Nothing is rolled back and no card is left
 pending. The owner sets the budget with `--planner-budget SECONDS` on either
 command; `0` means no budget. A client cannot change it. `run`, `chat` and
 `bench` have no budget. With `--trace`, the cancelled call is a row with
 `failed: true` and its milliseconds. A reply cut at the output limit and a
 turn that reaches the limit of model requests carry `nearest_tools` and the
-same advice there.
+same advice on the direct route. Delegate also returns fallback tools after a
+cut reply. At the model-call limit it reports that the limit was reached.
 
 A session remembers up to three card runs and three direct reads. Running a
 call with the same execution key refreshes its result and moves it to the most
@@ -734,7 +734,8 @@ same call a second time in that turn, bypasses the reminder. A built-in reader
 with no selection target runs directly again and the next reminder uses its fresh
 result. A call that requires a card still produces one. When the planner finishes
 after just the reminder, the result includes `repeated_run: true`,
-`earlier_result` and guidance for requesting the repeat explicitly.
+`earlier_result` and guidance for requesting the repeat explicitly. On the
+delegate route this attachment contains the tool name and success flag.
 
 The shared write counter advances on every execution attempt except a direct
 read, including failed attempts. An overlapping or intervening write prevents
@@ -751,7 +752,7 @@ true` for a newly written tool awaiting review, `kept: true` for a user tool
 whose current template matches its recorded SHA-256, and
 `parameters`, each with `name`, `type`, `required`, and `unit`, `default` and
 `description` where declared. The result also carries `total`, `matched` and
-`text`. It works when the server started without a model. A calling agent that
+`text`. It works when the server started without a model. On the direct route a calling agent that
 knows the tool uses `harness_tools` and `harness_call` and never waits on the
 planner.
 
@@ -1001,6 +1002,21 @@ Install the `mcp` extra and register the stdio command
 installed executable if it is outside the client's PATH. The client owns the
 server process and its pipes. The planner uses the owner's configured model.
 
+`--route direct` is the default. To have the configured planner do the work,
+register `revit-harness mcp --route delegate`. The calling agent sends the
+designer's words and context to `harness_request` first. The planner reads
+Revit, chooses tools and can write code. The caller relays questions and
+cards, checks them against the request and reports the result. It may use
+`harness_call` or `harness_code` after `planner_budget`, `no_tool_fits` or
+`planner_output_cut`, or for a single follow-up check the designer requested.
+Designer approval, grants and careful-card review apply on either route.
+
+`harness_status` reports `route` and the owner's `planner_code` setting.
+Use `--no-planner-code` to turn planner code off explicitly. Override either
+route's time budget with `--planner-budget SECONDS` (`0` for unlimited).
+Delegate returns final text, forms, complete review cards, errors and usage.
+Intermediate read payloads stay with the planner.
+
 For Claude Code, place the following entry in the project's `.mcp.json`.
 Set the named variables in the environment that launches the client.
 [Claude Code configuration](https://code.claude.com/docs/en/mcp#environment-variable-expansion-in-mcpjson)
@@ -1030,7 +1046,8 @@ code, to call `harness_review_tools` before the final summary, and to report
 only what the harness returned. Every result that needs a next step also says
 it in a one-line `next` field, for a client that drops or shortens the
 instructions. If your client wants the text in its own settings,
-`revit-harness mcp --print-instructions` prints it and exits.
+`revit-harness mcp --print-instructions` prints it and exits. Include
+`--route delegate` to print the delegate protocol.
 
 For Codex, register the stdio server with the CLI. For the default model,
 set `LLM_BASE_URL`, `LLM_MODEL` and `LLM_API_KEY`. To select a model file, append `--models` and the absolute path to your model file to

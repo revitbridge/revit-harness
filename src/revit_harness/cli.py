@@ -15,7 +15,8 @@ from revit_harness.models import ENV_ENTRY, ModelsFile, load_models, resolve, re
 from revit_harness.profiles import BUILTINS, Harness, load_harness
 
 
-PLANNER_BUDGET_SECONDS = 60.0  # default under mcp and app-server
+PLANNER_BUDGET_SECONDS = 60.0
+DELEGATE_PLANNER_BUDGET_SECONDS = 300.0
 
 
 class _UsageError(Exception):
@@ -103,19 +104,24 @@ def _driving_options(commands):
     app.add_argument("--client-name", metavar="NAME")
     app.set_defaults(json=False, debug=False)
     mcp = commands.add_parser("mcp", help="serve the harness as MCP tools over stdio")
+    mcp.add_argument("--route", choices=("direct", "delegate"), default="direct",
+                     help="choose who drives the task: the calling agent (direct) or the harness planner (delegate)")
     mcp.add_argument("--form-wait", type=float, metavar="SECONDS",
                      help="maximum time to wait for a client form (default: 120 seconds, 0 for no limit)")
     mcp.add_argument("--confirm", choices=("ask", "auto", "client", "never"), default="ask",
                      help="'ask' prompts the designer (default). 'auto' refuses model cards and runs structured "
                           "calls within the exclusions and budget. 'client' trusts a client prompt. "
                           "'never' disables write approvals.")
+    app.add_argument("--planner-code", action="store_true",
+                     help="let the planner write code itself when no tool fits (off by default here: "
+                          "the calling program writes it)")
+    mcp.add_argument("--planner-code", action=argparse.BooleanOptionalAction, default=None,
+                     help="let the planner write code when no tool fits (default: on for delegate, off for direct)")
     for served in (app, mcp):
-        served.add_argument("--planner-code", action="store_true",
-                            help="let the planner write code itself when no tool fits (off by default here: "
-                                 "the calling program writes it)")
+        default_budget = "60 for direct, 300 for delegate" if served is mcp else "60"
         served.add_argument("--planner-budget", type=float, metavar="SECONDS",
                             help="seconds the planner's model calls of one turn may take together before the turn "
-                                 "is handed back to the calling program (default: 60; 0 for no budget)")
+                                 f"is handed back to the calling program (default: {default_budget}; 0 for no budget)")
     mcp.add_argument("--print-instructions", action="store_true",
                      help="print the instructions this server gives the calling agent and exit, for a client "
                           "whose settings need them pasted once")
@@ -160,7 +166,8 @@ class BuildOptions:
     command: str | None = None
     entry: str = "neutral"
     unattended: bool = False
-    planner_code: bool = False
+    route: str = "direct"
+    planner_code: bool | None = None
     planner_budget: float | None = None
 
     @classmethod
@@ -177,7 +184,7 @@ class BuildOptions:
         return cls(**values)
 
 
-def build(options: BuildOptions, *, output=None, redactor=None):
+def build(options: BuildOptions, *, output=None, redactor=None, without_model=False):
     """Build the driving ports without opening a connection. The CLI observes setup diagnostics."""
     from revit_bridge.revit import RevitClient, RevitSettings
     from revit_harness.engine import Harness as Driver
@@ -189,7 +196,7 @@ def build(options: BuildOptions, *, output=None, redactor=None):
     redactor.add(os.environ.get("LLM_API_KEY", "").strip(), os.environ.get("REVIT_BRIDGE_TOKEN", "").strip())
     allow_http = options.allow_http or os.environ.get("LLM_ALLOW_HTTP") == "1"
     command = getattr(options, "command", None)
-    if command == "call":
+    if command == "call" or without_model:
         models, registry, rows = None, Harness(), {}
         profile = registry.profile("lean")
     else:
@@ -215,7 +222,8 @@ def build(options: BuildOptions, *, output=None, redactor=None):
     revit = LocalRevit(client=RevitClient(settings=settings, host=options.host, port=port))
     if options.trace_requests and output is not None:
         output.diagnostic("Request traces contain the conversation, including model requests and replies.")
-    trace = CallTrace(options.trace, options.trace_requests, redactor)
+    route = getattr(options, "route", "direct") if command == "mcp" else None
+    trace = CallTrace(options.trace, options.trace_requests, redactor, route=route)
     if output is not None:
         trace.on_error = output.diagnostic
     model_port = ObservedModels(models, allow_http=allow_http, trace=trace)
@@ -223,18 +231,20 @@ def build(options: BuildOptions, *, output=None, redactor=None):
     entries = {"terminal": Entry.terminal, "mcp": Entry.mcp, "neutral": Entry.neutral}
     unattended = getattr(options, "unattended", False)
     entry = entries[getattr(options, "entry", "neutral")]()
-    # Where a calling program is present (mcp, app-server) it writes the code when no tool fits, unless
-    # the owner says otherwise. Everywhere else the planner does, whatever wording the entry uses.
-    entry = replace(entry, planner_code=command not in ("mcp", "app-server") or bool(getattr(options, "planner_code", False)))
-    # A calling program waits on each turn: the planner gets a time budget there, and nowhere else.
+    delegate = route == "delegate"
+    planner_code = getattr(options, "planner_code", None)
+    if planner_code is None:
+        planner_code = delegate
+    entry = replace(entry, planner_code=command not in ("mcp", "app-server") or planner_code)
     budget = None
-    if command in ("mcp", "app-server"):
+    if command in ("mcp", "app-server") and not without_model:
         budget = getattr(options, "planner_budget", None)
-        budget = PLANNER_BUDGET_SECONDS if budget is None else budget
+        if budget is None:
+            budget = DELEGATE_PLANNER_BUDGET_SECONDS if delegate else PLANNER_BUDGET_SECONDS
         if budget < 0 or budget != budget:
             raise ConfigError("--planner-budget must be 0 (no budget) or a positive number of seconds.")
         budget = budget or None
-    turn = TurnOptions(entry=entry, unattended=unattended, planner_budget=budget)
+    turn = TurnOptions(entry=entry, unattended=unattended, planner_budget=budget, delegate=delegate)
     harness = Driver(ports, harness=registry, profile=profile, language=options.lang, options=turn)
     return harness, redactor, trace
 
@@ -395,8 +405,8 @@ def main(argv: list[str] | None = None, *, reader=None) -> int:
             print("The MCP Python SDK is required. Install revit-harness[mcp].", file=sys.stderr)
             return 2
         if args.print_instructions:
-            from revit_harness.mcp_server import INSTRUCTIONS
-            print(INSTRUCTIONS)
+            from revit_harness.mcp_server import instructions_for
+            print(instructions_for(args.route))
             return 0
         # The client reads this server's stderr as UTF-8 and stops reading at the first byte
         # that is not: a locale encoding (cp936 on a Chinese Windows) must never reach it.

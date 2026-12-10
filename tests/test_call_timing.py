@@ -29,7 +29,8 @@ async def test_each_call_has_one_content_free_row_including_preflight_refusal(se
     rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
     assert len(rows) == 3
     for row in rows:
-        assert row.keys() == {"event", "ms", "entries"} and row["event"] == "harness_call"
+        assert row.keys() == {"event", "ms", "entries", "route"} and row["event"] == "harness_call"
+        assert row["route"] == "direct"
         assert row["ms"].keys() == {*PHASES, "total"}
         assert all(type(ms) in (int, float) and ms >= 0 for ms in row["ms"].values())
         assert sum(row["ms"][p] for p in PHASES) <= row["ms"]["total"] + .01

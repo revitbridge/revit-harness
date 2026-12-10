@@ -29,7 +29,9 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Only a structured call supplies the tool and values for unattended execution.
   A calling agent may use `harness_call` for values it worked out. List those
   supplied parameter names in `derived`. Never present a derived value as stated.
-  Use `harness_request` for a sentence the agent cannot map.
+  On the default direct route use `harness_request` for a sentence the agent
+  cannot map. On the delegate route send the designer's words and context
+  there first. Routing never grants approval.
 
 - Client approval wording belongs in the entry. Visual clients attach through the protocol.
 - Context is turn-local data and never authorizes a write. Only the harness reads
@@ -146,13 +148,14 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   or spelled with character escapes; an embedding host with other keys sets `Ports.secrets`. Save code as a tool only after a
   successful run, and record it for the designer's review. The profile flag `write_code` says
   whether written code may run at all; `Entry.planner_code` says whether the planner writes it
-  (off under `mcp` and `app-server` unless the owner passes `--planner-code`; there the planner
-  calls `no_tool_fits` and the calling program submits code). Braces in written code that name
+  (off by default under MCP direct and `app-server`, on under MCP delegate;
+  `--planner-code` enables it and MCP accepts `--no-planner-code`). When planner code
+  is off, the planner can call `no_tool_fits` and the caller submits code. Braces in written code that name
   no declared parameter are the author's C#: never refuse them, and render the first run from
   the code as submitted (`written_code.shielded` respells them only in the saved template).
   A planner reply cut at its output limit ends the turn as `planner_output_cut`; never run or
   resend it. `TurnOptions.planner_budget` bounds the planner's model calls of one turn (60 s under
-  `mcp` and `app-server`, owner flag `--planner-budget`, never a client argument): at the budget
+  MCP direct and `app-server`, 300 s under MCP delegate, owner flag `--planner-budget`, never a client argument): at the budget
   the call is cancelled, its stream closed, and the turn ends as a `planner_stopped` event, not an
   error. Never put a `yield` inside the deadline in `Turn.completion`. `harness_tools` reads pack
   files only: no model, no Revit, no session, no ledger. Discard deletes a pack only while it
@@ -211,8 +214,10 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   basis beside the ledger fingerprint. Identify document metadata supplied
   from a snapshot and record its age at dispatch, including on legacy add-ins.
   Mark a reused batch poll with basis `batch`. Omit absent card stamps when serializing.
-- The MCP `INSTRUCTIONS` are the whole operating protocol for the calling agent and stay under
-  2500 characters. A result that needs a next step says it in `next`; no rule may depend on a
+- Each route's MCP instructions are the whole operating protocol for the calling agent and stay under
+  2500 characters. Preserve the direct instructions and tool descriptions byte for byte. Delegate
+  returns final text and complete forms and cards. Keep intermediate read results with the planner,
+  including on exhaustion and repeats. A result that needs a next step says it in `next`; no rule may depend on a
   prompt the designer pastes.
 - Ask for approval in the MCP client: a request during the call for clients before
   protocol 2026-07-28, an `input_required` result for later ones. A single-choice
@@ -266,7 +271,7 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
 - Once a write starts, let it finish. Retry cancellation of interruptible work
   until the producer exits, including when a stream closes.
 - With `--trace`, append one content-free phase timing row per MCP `harness_call`
-  invocation. Keep these rows out of model usage accounting.
+  invocation. Label MCP model usage and timing rows with the server route. Keep timing rows out of model usage accounting.
 - App-server approval mode comes only from the owner's command line and defaults
   to `none`. There is no unattended mode. In `person` mode the server trusts the
   client program to approve a card only after a person acts on it. A write sent

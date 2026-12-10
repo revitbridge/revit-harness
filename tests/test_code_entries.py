@@ -86,7 +86,7 @@ def test_the_command_decides_the_entry_setting(monkeypatch, tmp_path, harness, r
     parser = argparse.ArgumentParser()
     cli._driving_options(parser.add_subparsers(dest="command"))
     assert parser.parse_args(["mcp", "--planner-code"]).planner_code is True
-    assert parser.parse_args(["mcp"]).planner_code is False
+    assert parser.parse_args(["mcp"]).planner_code is None  # the route supplies the default
     assert parser.parse_args(["app-server", "--planner-code"]).planner_code is True
     assert not hasattr(parser.parse_args(["chat"]), "planner_code")
 

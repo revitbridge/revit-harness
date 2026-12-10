@@ -6,6 +6,13 @@
 
 ### Added
 
+- `mcp --route delegate` sends the designer's request to the harness planner
+  first. Planner code defaults on and the planner budget defaults to 300
+  seconds. `--no-planner-code` and `--planner-budget` override these choices.
+  The caller receives the planner's answer or full review card without
+  intermediate read payloads. Both routes use the same approval rules.
+  `harness_status` reports `route` and `planner_code`. MCP trace rows identify
+  the route. `direct` remains the default.
 - Legacy MCP form waits retain the client request for up to 30 more minutes.
   A retry collects the answer to the same review, approval-mode choice,
   clarification or write card within that deadline. Dismissed cards and
@@ -167,7 +174,7 @@
   `write_code: false` on a profile turns the feature off. It needs an add-in
   that compiles code without running it.
 - The entry decides who writes that code. `run`, `chat` and `bench` offer the
-  planner `write_code`. `mcp` and `app-server` do not: the planner calls
+  planner `write_code`. With the defaults for MCP direct and `app-server`, the planner calls
   `no_tool_fits`, the turn ends after one model request and the result carries
   `no_tool_fits`, `no_tool_reason` and `nearest_tools`, with the advice to
   submit code with `harness_code`. `--planner-code` on either command gives the
@@ -181,7 +188,7 @@
 - A planner reply that ends at its output limit ends the turn with
   `planner_output_cut` instead of being sent back to the model as bad
   arguments and asked for again.
-- Under `mcp` and `app-server` the planner's model calls of one turn share a
+- Under MCP direct and `app-server` the planner's model calls of one turn share a
   time budget of 60 seconds (`--planner-budget SECONDS`, `0` for none). At
   the budget the running call is cancelled and the turn returns
   `code: planner_budget` with `planner_budget`, `budget_s`, `nearest_tools`
@@ -214,8 +221,8 @@
   text. They keep up to 400,000 characters, omit unfinished keys at the cut,
   and report the full non-image character count in `reasoning_chars`.
 - `nearest_tools` rows now carry each tool's `parameters`. A cut reply and a
-  turn at the model-request limit carry `nearest_tools` where a calling
-  program waits. A refused `harness_call` names `harness_tools`, and the
+  turn at the model-request limit carry fallback tools on MCP direct and
+  `app-server`. A refused `harness_call` names `harness_tools`, and the
   `harness_request` description says when not to use it.
 - New tools await the designer's review. They are recorded in
   `harness/new_tools.json` under the bridge's data directory, listed by

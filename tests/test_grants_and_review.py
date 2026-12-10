@@ -112,12 +112,13 @@ async def test_granted_runs_are_recorded_apart_from_prompted_ones(server, model)
     assert identities() == ["designer:mcp-grant", "designer:mcp-call-grant", "designer:mcp-call"]
 
 
-async def test_a_careful_tool_under_the_wide_grant_waits_for_the_agents_review(server, model, monkeypatch):
+@pytest.mark.parametrize("route", ["direct", "delegate"])
+async def test_a_careful_tool_under_the_wide_grant_waits_for_the_agents_review(server, model, monkeypatch, route):
     """Mutations: ignore the careful list where the grant is used, let the wide grant cover an
     excluded tool, show the designer a prompt instead, or run on a review without its reason."""
     monkeypatch.setenv("AUTO_RUN_EXCLUDE", "create_grid")
     prompts = []
-    host = server("ask")
+    host = server("ask", route=route)
     host.grants = {STAR}
     async with connect(host, accepting(prompts)) as client:
         card = await grid_card(client, model)

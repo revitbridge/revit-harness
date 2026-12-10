@@ -489,6 +489,7 @@ async def test_the_server_starts_without_a_model_and_says_what_is_missing(server
         assert len((await client.list_tools()).tools) == 9
         status = await call(client, "status")
         assert status["revit_reachable"] is True and status["roles"] == {} and status["version"]
+        assert status["route"] == "direct" and status["planner_code"] is False
         assert "LLM_BASE_URL" in status["model_error"] and "never a key value" in status["model_error"]
         refused = await call(client, "request", message="List the levels")
         assert refused["state"] == "error" and refused["code"] == "model_not_configured"

@@ -197,11 +197,12 @@ class CallTrace(ports.MemoryCallLog):
     include_failed = True
     include_details = True  # takes reasoning, finish and cut for each call
 
-    def __init__(self, path: Path | None, directory: Path | None, redactor: Redactor):
+    def __init__(self, path: Path | None, directory: Path | None, redactor: Redactor, *, route=None):
         super().__init__()
         self.path = path
         self.directory = directory
         self.redactor = redactor
+        self.route = route
         # asyncio.to_thread copies the calling task's context even if the next
         # turn starts while a cancelled call's trace is still being flushed.
         self.entry = ContextVar("cli_model_entry", default=None)
@@ -232,6 +233,8 @@ class CallTrace(ports.MemoryCallLog):
                 return
             row = self.rows[-1].copy()
             del row["mode"]
+            if self.route is not None:
+                row["route"] = self.route
             row["time"] = datetime.now(timezone.utc).isoformat()
             try:
                 with self.path.open("a", encoding="utf-8") as out:
@@ -255,7 +258,7 @@ class CallTrace(ports.MemoryCallLog):
         with self._record_lock:
             try:
                 with self.path.open("a", encoding="utf-8") as out:
-                    out.write(json.dumps(report.row()) + "\n")
+                    out.write(json.dumps({**report.row(), "route": self.route}) + "\n")
             except OSError as exc:
                 self._unwritten(exc)
 

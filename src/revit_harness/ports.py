@@ -40,6 +40,7 @@ class TurnOptions:
     # Seconds all planner model calls of one turn may take together; None is no budget. Set by the
     # owner where a calling agent waits on the turn. A client never sets it.
     planner_budget: float | None = None
+    delegate: bool = False  # return the planner's conclusions and cards without intermediate read payloads
 
     def __post_init__(self):
         if self.direct_run_limit < 0:

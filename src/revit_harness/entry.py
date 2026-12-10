@@ -12,8 +12,7 @@ class Entry:
     name: str
     confirm_step: str = _NEUTRAL
     card_hint: str = ""
-    # Whether the planner is offered write_code. Off where a calling agent is present: the agent
-    # writes the code and submits it, and the planner only says that no tool fits.
+    # The owner chooses who writes code when no tool fits. Profile and add-in checks still apply.
     planner_code: bool = True
 
     @classmethod
