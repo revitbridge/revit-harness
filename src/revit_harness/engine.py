@@ -16,7 +16,8 @@ from revit_bridge.spec.gate import GateError, confirmation_invalid
 from revit_bridge.spec.rules import validate_spec
 
 from revit_harness import lean, lean_spec, ports, profiles, write_batch, written_code
-from revit_harness.cards import CodeSpec, OpenViewSpec, validate_pack_spec
+from revit_harness.approval import check_prompt_size
+from revit_harness.cards import CodeSpec, OpenViewSpec, single_card, validate_pack_spec
 from revit_harness.context import parse_context
 from revit_harness.direct_reads import BuiltinStore, retire_token
 from revit_harness.document_changes import UNSUPPORTED, append_batch_record, document_state, state_evidence
@@ -481,8 +482,6 @@ class Harness:
                 refusal = dict(result.result)
                 raise ApiError(422, refusal.pop("error"), refusal.pop("message", None), **refusal)
             card = result.spec_event
-            await lean_spec.bind_card(card, session)
-            card.update(run="confirm", run_reason="lean_needs_person")
             _store_card(session, card)
             session.model_card = session.ready_card is not None
             yield Event("spec", card)
@@ -527,6 +526,8 @@ class Harness:
             spec, pack = _validate_card(session, card[1])
             if expected is not None and spec.spec_hash() != expected:
                 raise ApiError(409, "card_changed", "A different card is pending.")
+            single_card(spec, {})
+            check_prompt_size(spec, pack, self.ports.known_secrets(), structured=not session.model_card)
             execution, read_version, _ = await self._execute(session, spec, pack, card[0], confirmed_by, on_write_start)
             session.confirmed_spec = spec.model_dump(mode="json")
             stream = self._report_turn(session, execution, language or self.language or session.language, read_version)

@@ -153,6 +153,7 @@ class ProjectGrants:
             with self.file.locked(required=True):
                 for path in (self.file.path, self.revisions.path, self.pending.path):
                     _check_writable_file(path)
+                self._pending()
                 return True
         except (OSError, RuntimeError, ValueError):
             return False
@@ -193,9 +194,11 @@ class ProjectGrants:
             pending = json.loads(self.pending.path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             return None
+        except (ValueError, RecursionError) as exc:
+            raise ValueError(f"Invalid pending project grant update in {self.pending.path.name}.") from exc
         if not isinstance(pending, dict) or not all(re.fullmatch(r"[0-9a-f]{64}", key) and value is True
                                                     for key, value in pending.items()):
-            raise ValueError("Invalid pending project grant update.")
+            raise ValueError(f"Invalid pending project grant update in {self.pending.path.name}.")
         return pending
 
     def _check_location(self, *, check_revisions=True):
@@ -257,14 +260,23 @@ class ProjectGrants:
         except OSError as exc:
             raise GrantUpdateIncomplete(f"{self.pending.path.name} could not be removed.") from exc
 
-    def _rows_for_update(self):
+    def _rows_for_update(self, *, revoke_all=False):
         rows = self.file.read_for_update()
         now = datetime.now(timezone.utc)
         valid = {key: row for key, row in rows.items() if self._valid(key, row, now)}
         if len(valid) != len(rows):
             self.file._keep_bad(self.file.path.read_bytes())
-        pending = self._pending()
-        active = {key: row for key, row in valid.items() if key not in (pending or {}) and expires_at(row) > now}
+        active = {key: row for key, row in valid.items() if expires_at(row) > now}
+        try:
+            pending = self._pending()
+        except (ValueError, OSError):
+            if not revoke_all:
+                raise
+            # The old marker may have withheld any row. Cover them all until the
+            # empty row file replaces them, including if that replace fails.
+            pending = dict.fromkeys(valid, True)
+        else:
+            active = {key: row for key, row in active.items() if key not in (pending or {})}
         return active, valid.keys() - active.keys(), pending
 
     def allow(self, project, client, *, expected=None):
@@ -285,7 +297,7 @@ class ProjectGrants:
     def revoke(self, prefix):
         self._check_location(check_revisions=False)
         with self.file.locked(required=True):
-            rows, pruned, pending = self._rows_for_update()
+            rows, pruned, pending = self._rows_for_update(revoke_all=prefix == "all")
             if prefix == "all":
                 matches = list(rows)
             else:

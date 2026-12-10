@@ -17,7 +17,7 @@ from revit_harness import auto, write_batch
 from revit_harness.call_timing import entry_timing, phase, timed
 from revit_harness.write_batch import BatchSpec, execution_ok
 from revit_harness.batch_results import batch_data, batch_response
-from revit_harness.cards import OpenViewSpec
+from revit_harness.cards import OpenViewSpec, bound_card
 from revit_harness.driver import message_language, form_reply, outcome
 from revit_harness.engine import Harness
 from revit_harness.entry import Entry
@@ -363,6 +363,13 @@ class Service:
             return "client_cannot_ask"
         return None
 
+    def _checked_card(self, card, confirm):
+        displayed = bound_card({**card, "confirm": confirm})
+        if keys := self.harness.ports.known_secrets():
+            # Replacing even a short key with "[redacted]" can enlarge the wire card.
+            bound_card(Redactor(*keys).clean(displayed))
+        return displayed
+
     def _snapshot(self, thread, session, events=()):
         if p := thread.proposal:
             reason = self._reason(thread, session)
@@ -372,8 +379,18 @@ class Service:
             card = p.card
             if card["spec"].get("kind") == "batch":
                 card = BatchSpec.model_validate(card["spec"]).card()
-            events = (*events, Event("spec", {**card, "confirm": confirm}))
+            events = (*events, Event("spec", self._checked_card(card, confirm)))
         return outcome(thread.harness, session, events, redactor=None)
+
+    def _publish(self, thread, session, proposal, events=()):
+        thread.proposal = proposal
+        try:
+            return self._snapshot(thread, session, events)
+        except ApiError:
+            # The completed card (including approval fields) could not be issued.
+            thread.proposal = session.ready_card = session.spec = None
+            session.model_card = False
+            raise
 
     async def thread_status(self, thread_id):
         return deepcopy(self._snapshot(*self._thread(thread_id)))
@@ -400,8 +417,9 @@ class Service:
                 thread.proposal = previous
         latest = {event.name: event.data for event in events}
         if "spec" in latest and "error" not in latest:
-            thread.proposal = Proposal(latest["spec"], session.language, structured)
-        result = self._snapshot(thread, session, events)
+            result = self._publish(thread, session, Proposal(latest["spec"], session.language, structured), events)
+        else:
+            result = self._snapshot(thread, session, events)
         if "spec" in latest and self.unattended and not structured:
             result["refusal"] = "lean_needs_person"
         return result
@@ -490,6 +508,9 @@ class Service:
             raise ApiError(422, "not_ready", "There is no ready card.")
         reason = self._reason(thread, session)
         batch = BatchSpec.model_validate(p.card["spec"]) if p.card["spec"].get("kind") == "batch" else None
+        if not reason:
+            card = batch.card() if batch else p.card
+            self._checked_card(card, {"allowed": True})
         if not reason and self.approvals.prompt:
             spec = batch or stored_spec(p.card["spec"])
             pack = None if batch or isinstance(spec, OpenViewSpec) else h.ports.revit.pack_for(spec)
@@ -560,13 +581,12 @@ class Service:
         batch = await thread.harness.prepare_batch(session, calls, task, self.batch_eligibility, unattended)
         capacity()  # Other sessions can spend the budget during live choice resolution.
         given = batch.model_dump(mode="json")
-        write_batch.bound_card(batch.card())
+        bound_card(batch.card())
         if validate_prompt:
             validate_prompt(batch)
         session.spec = given
         session.ready_card = (thread.harness.ports.revit.scope, deepcopy(given))
-        thread.proposal = Proposal({"spec": given, "card_id": batch.spec_hash()}, session.language, True)
-        return self._snapshot(thread, session)
+        return self._publish(thread, session, Proposal({"spec": given, "card_id": batch.spec_hash()}, session.language, True))
 
     async def _execute_batch(self, thread, session, batch, who):
         count = len(batch.entries)

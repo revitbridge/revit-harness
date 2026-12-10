@@ -11,6 +11,7 @@ from revit_bridge.evidence.ledger import Ledger
 from revit_bridge.mention_cache import DOCUMENT_STAMP
 
 from revit_harness import batch_results, mcp_server
+from revit_harness.cards import CardSpec
 from revit_harness.errors import ApiError, ProjectCheckError
 from revit_harness.service import Approved, GRANT_IDENTITY
 from revit_harness.project_grants import project_from_roots
@@ -788,6 +789,25 @@ async def test_read_batch_refuses_oversize_parameter_before_reading_any_entry(se
                             {"tool": "count_by_level", "params": {"category": "x" * 3999}}])
         assert result["code"] == "invalid_args" and "4001 characters as JSON; the limit is 4000" in result["text"]
         assert not revit.requests and not Ledger().recent()
+
+
+async def test_single_pack_proposal_counts_displayed_defaults_before_contacting_revit(server, revit):
+    """Mutation: limit raw JSON only, or wait until a grant or prompt to refuse oversized pack data."""
+    host = server()
+    port = host.h.ports.revit
+    value = "\u200b" * 3998
+    port.store.solidify(name="tag_floor", code='return "{tag}";', description="Tag a floor",
+                        parameters=[{"name": "tag", "type": "string", "default": value}])
+    port.new_tools.trust(port.store, "tag_floor")
+    async with connect(host, accepting([])) as client:
+        refused = await call(client, "call", tool="tag_floor", params={})
+        spec = CardSpec(task="tag_floor", action={"kind": "run_tool", "tool": "tag_floor"}, parameters=[], language="en")
+        prompt = mcp_server.approval_prompt(spec, port.store.load("tag_floor"), host.redactor, structured=True)
+        size = len(prompt)
+        assert size > 2 * 3998 * 6
+        assert refused["code"] == "invalid_args" and f"{size} characters" in refused["text"]
+        assert "30000" in refused["text"] and "split it across calls" in refused["text"]
+        assert "card" not in refused and not revit.requests and not Ledger().recent()
 
 
 async def test_oversize_prompt_fields_refuse_card_and_request_fewer_writes(server, revit):

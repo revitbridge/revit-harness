@@ -313,10 +313,16 @@
 - Written-code defaults and installed-tool calls now accept 4000 JSON
   characters per value and 16000 per call, including each batch entry.
   Large string substitutions can use the existing code argument array for
-  the first run. Cards and approval prompts show the whole value. A batch
-  that exceeds the card or prompt limit requests fewer writes.
+  the first run. The sandbox also checks the saved pack's inline defaults.
+  A long value in a constant context is refused with its parameter name.
+  Single cards and batches share a 30,000-character displayed prompt limit
+  and a 60,000-character JSON card limit. Code cards show the code digest
+  and whole body before the values. Continuation lines keep escapes together.
   Tool descriptions publish the data and code limits. Long literal lines
   suggest moving data into parameters or wrapping the line.
+
+- A corrupt or unwritable pending grant marker hides the project choice.
+  Revoking all grants repairs a corrupt marker under the writer lock.
 
 - Requires `revit-bridge==0.15.0`. By-ID activation requires Revit Bridge
   add-in 0.7.0 or later and its `features.activate_view_by_id` capability.

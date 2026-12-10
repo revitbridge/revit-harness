@@ -488,7 +488,7 @@ async def _dispatch(name, args, run, reads, lines, shortened, can_write_code=Fal
         card = outcome.spec_event
         if card:
             if card.get("selection_target") and session.executions:
-                await bind_card(card, session)
+                await bind_card(card, session, model=True)
             key = call_digest(card["spec"])
             repeat = repeat or key in run.run_calls
             run.run_calls.add(key)
@@ -500,6 +500,9 @@ async def _dispatch(name, args, run, reads, lines, shortened, can_write_code=Fal
                 outcome = await read_prepared(outcome, session, reads)
                 if outcome.result.get("success"):
                     reads.values.update(_options(outcome.result.get("result")))
+            elif not card.get("selection_target"):
+                # Return size refusals to the planner along with other proposal errors.
+                await bind_card(card, session, model=True)
         outcome.result = _project(outcome.result)
         return outcome
     if name == "ask":
@@ -737,8 +740,7 @@ async def planner(run, target, text, attachments):
                 yield Event("token", notice)
             elif card := terminal.spec_event:
                 if "card_id" not in card:
-                    await bind_card(card, session)
-                card.update(run="confirm", run_reason="lean_needs_person")
+                    await bind_card(card, session, model=True)
                 yield Event("spec", card)
             else:
                 session.pending_form = terminal.questions_event

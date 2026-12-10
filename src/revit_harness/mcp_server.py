@@ -17,15 +17,16 @@ from mcp.shared.exceptions import NoBackChannelError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from revit_harness import __version__, cli, new_tools, window
+from revit_harness.approval import _prompt_field, _prompt_redact, approval_prompt
 from revit_harness.call_timing import call_times, entry_timing, phase, timed
 from revit_harness.config_file import ConfigError
 from revit_harness.console import Output
 from revit_harness.context import RawContext, context_error
 from revit_harness.document_changes import read_status
-from revit_harness.driver import binding_label, raise_for_status, repeat_advice, selection_preview
+from revit_harness.driver import raise_for_status, repeat_advice
 from revit_harness.cards import (
-    CODE_LIMITS, TASK_LIMIT, VALUE_LIMITS, CodeSpec, OpenViewSpec, checked_lines, code_deletes, code_lingers,
-    code_opaque, defaults_line, escape_controls, escaped_prefix, line_json, wrapped_field,
+    CODE_LIMITS, VALUE_LIMITS, CodeSpec, OpenViewSpec, bound_card, bound_prompt, code_deletes, code_lingers,
+    code_opaque, escape_controls, line_json,
 )
 from revit_harness.errors import ApiError
 from revit_harness.llm import LLMError
@@ -37,7 +38,7 @@ from revit_harness.service import (
 )
 from revit_harness.session import MAX_MESSAGE_CHARS
 from revit_harness.trace import Redactor
-from revit_harness.write_batch import BatchSpec, bound_card
+from revit_harness.write_batch import BatchSpec
 
 
 RULE = ("Only the designer approves a write. Call harness_call or harness_confirm only for a change the "
@@ -117,7 +118,6 @@ FORM_UNANSWERED = ("The designer did not answer in time. Tell the designer, "
 MODE_UNANSWERED = CARD_UNANSWERED = FORM_UNANSWERED
 ALL_TOOLS = "*"  # the grant for every tool; no tool has this name
 MAX_GRANTED_RUNS = 20  # then the designer is asked again, and may renew the grant
-BATCH_PROMPT_CHARS = 30_000
 MODE_KEY = "approval_mode"
 ROOTS_KEY = "project_roots"
 ASK_EACH = "Ask each time"
@@ -560,97 +560,6 @@ def error_result(session_id, exc, output):
         exc = ApiError(500, "harness_error", str(exc))
     return {"session_id": session_id, "state": "error", "text": str(exc), "code": exc.payload["error"],
             "status": exc.status, "errors": [exc.payload], "usage": []}
-
-
-def _prompt_redact(value, redactor):
-    # Redactor.clean also replaces lone surrogates. Keep them distinct until escaping.
-    if isinstance(value, str):
-        for key in sorted(redactor.keys, key=len, reverse=True):
-            value = value.replace(key, "[redacted]")
-        value = redactor.spelled(value)
-    elif isinstance(value, list):
-        return [_prompt_redact(item, redactor) for item in value]
-    elif isinstance(value, dict):
-        return {_prompt_redact(k, redactor): _prompt_redact(v, redactor) for k, v in value.items()}
-    return value
-
-
-def _prompt_field(value, redactor, *, label=False):
-    value = _prompt_redact(value, redactor)
-    if isinstance(value, str):
-        text, _ = escaped_prefix(value, escape="=" if label else '"')
-        return text if label else '"' + text + '"'
-    return escaped_prefix(json.dumps(value, ensure_ascii=False), json_spaces=True)[0]
-
-
-def approval_prompt(spec, pack, redactor, *, structured=False):
-    if isinstance(spec, CodeSpec):
-        # Redact full fields before inserting any display line breaks.
-        fields = spec.card_fields(clean=lambda text: _prompt_redact(text, redactor), wrap=True)
-        return checked_lines(fields[:-1] if spec.card_hint else fields)
-    if isinstance(spec, OpenViewSpec):
-        # The hint is for the calling agent, not for the designer reading the prompt.
-        hint = escape_controls(spec.card_hint) if spec.card_hint else None
-        return checked_lines([_prompt_redact(line, redactor) for line in spec.card_fields() if line != hint])
-    if pack is None:
-        return None
-    projection = spec.execution_projection()
-    params = projection["params"]
-    declared = {p["name"]: p for p in pack.parameters}
-    bindings = {b.name: b for b in spec.parameters}
-    selection = getattr(spec, "selection", None)
-    names = dict.fromkeys((*params, *declared))
-    if len(names) > 60:
-        return None
-
-    tool_label = "Tool: "
-    task_label = "Task: " if structured else "Task (written by the model): "
-    lines = [tool_label + _prompt_field(projection["tool"], redactor, label=True)]
-    defaults = []
-    for name in names:
-        parameter = declared.get(name, {})
-        binding = bindings.get(name)
-        name_label = _prompt_field(name, redactor, label=True)
-        if selection and binding and binding.evidence == "tool:current_selection":
-            preview = selection_preview(selection.element_ids, spec.language == "zh")
-            if preview:
-                lines.append(f"  {name_label} = {_prompt_redact(preview, redactor)}")
-                continue
-        unset = name in declared and params.get(name) is None
-        sent_null = unset and name in params
-        if unset and "default" not in parameter:
-            shown = "(not set; the request sent null; the tool decides)" if sent_null else "(not set; the tool decides)"
-        else:
-            value = parameter["default"] if unset else params[name]
-            shown = _prompt_field(value, redactor)
-            if unset or (binding and binding.source == "default"):
-                defaults.append(f"{name_label}={shown}")
-            if unit := parameter.get("unit"):
-                shown += " " + escape_controls(_prompt_redact(unit, redactor))
-            if name not in declared:
-                shown += " (not declared by the tool)"
-            elif sent_null:
-                shown += " (default; the request sent null)"
-            elif unset or (binding and binding.source == "default"):
-                shown += " (default, not set by the request)"
-        if binding and binding.source == "agent":
-            shown += " (source: agent, agent:derived)"
-        elif not structured and binding and (label := binding_label(binding, spec.language == "zh")):
-            shown += " (" + label + ")"
-        lines.append(f"  {name_label} = {shown}")
-    if defaults:
-        lines.append(defaults_line(defaults, spec.language == "zh"))
-    if spec.task:
-        lines.append(task_label + escape_controls(_prompt_redact(spec.task, redactor), max_length=TASK_LIMIT))
-    end_params = 1 + len(names)
-    if (len(lines) != end_params + bool(defaults) + bool(spec.task)
-            or not lines[0].startswith(tool_label)
-            or any(not line.startswith("  ") for line in lines[1:end_params])
-            or (spec.task and not lines[-1].startswith(task_label))):
-        raise ApiError(422, "invalid_spec", "Invalid approval prompt fields.")
-    if selection:
-        lines.extend(_prompt_redact(line, redactor) for line in spec.selection_lines())
-    return checked_lines([part for line in lines for part in wrapped_field(line)])
 
 
 class MCPHost:
@@ -1099,7 +1008,7 @@ class MCPHost:
                     result = await self.follow(ctx, result)
             sid = result["session_id"]
             result = self.present(result)
-            if (card := result.get("card")) and card.get("kind") == "batch":
+            if card := result.get("card"):
                 try:
                     result["card"] = bound_card(self.redactor.clean(card))
                 except ApiError:
@@ -1266,11 +1175,7 @@ class MCPHost:
             if part is None:
                 raise ApiError(422, "prompt_unsafe", f"Cannot display the fields for entry {i}.")
             messages.append(f"{i}. {part}")
-        prompt = "\n".join(messages)
-        if len(prompt) > BATCH_PROMPT_CHARS:
-            raise ApiError(422, "invalid_args", f"The complete batch approval prompt has {len(prompt)} characters; "
-                           f"the limit is {BATCH_PROMPT_CHARS}. Send fewer writes.")
-        return prompt
+        return bound_prompt("\n".join(messages))
 
     @timed("approval")
     async def prompt(self, spec, pack, structured):
@@ -1289,6 +1194,7 @@ class MCPHost:
             prompt = approval_prompt(spec, pack, self.redactor, structured=structured)
             if prompt is None:
                 return "prompt_unsafe"
+            bound_prompt(prompt)
             code = isinstance(spec, CodeSpec)
             tool = ("open_view" if isinstance(spec, OpenViewSpec) else spec.save.name if code
                     else str(spec.execution_projection()["tool"]))

@@ -154,7 +154,7 @@ def test_the_harness_refuses_a_duplicate_tool(harness, runner, model, revit, loc
 
 @pytest.mark.anyio
 async def test_geometry_default_is_checked_shown_and_dispatched_whole(server, revit):
-    """Mutations: count coordinates as code, truncate a prompt, or save the first run's positional code as a pack."""
+    """Mutations: count coordinates as code, put values first, cut a prompt, or save positional code as a pack."""
     outline = ("1.25,2.75;" * 56)[:-2]
     assert len(json.dumps(outline)) == 560
     args = {**ARGS, "code": '// ' + MARK + '\nreturn "wall:{prefix}/{prefix}";',
@@ -171,8 +171,9 @@ async def test_geometry_default_is_checked_shown_and_dispatched_whole(server, re
         assert ran(revit)[-1]["params"]["code"] == callback(code, expected="doc-1")
         assert ran(revit)[-1]["params"]["parameters"] == [outline]
         field = 'parameters[0] = prefix=' + json.dumps(outline)
-        assert field in result["card"]["card"] and "\n    | " in prompts[0].message
-        assert field in prompts[0].message.replace("\n    | ", "") and code.splitlines()[-1] in prompts[0].message
+        assert "\n    | " in prompts[0].message
+        for display in (result["card"]["card"], prompts[0].message.replace("\n    | ", "")):
+            assert display.index("Code sha256") < display.index(code.splitlines()[-1]) < display.index(field)
         pack = host.h.ports.revit.store.load(ARGS["name"])
         assert pack.code_template == args["code"] and pack.parameters[0]["default"] == outline
         host.h.ports.revit.new_tools.trust(host.h.ports.revit.store, pack.name)
@@ -182,6 +183,85 @@ async def test_geometry_default_is_checked_shown_and_dispatched_whole(server, re
         assert json.dumps(replacement) in prompts[-1].message.replace("\n    | ", "")
         rendered = args["code"].replace("{prefix}", escape_param_value(replacement))
         assert ran(revit)[-1]["params"]["code"] == callback(rendered, expected="doc-1")
+
+
+def test_space_padded_defaults_refused_at_proposal_with_exact_displayed_size(harness, runner, model, revit):
+    """Mutation: size raw JSON defaults, omit wrapping, or defer the refusal until confirmation."""
+    parameters = [{"name": f"p{i}", "type": "string", "default": " " * 3998} for i in range(4)]
+    template = 'return "{p0}{p1}{p2}{p3}";'
+    args = {**ARGS, "parameters": parameters, "code": template}
+    code = "return (" + " + ".join(f"(string)parameters[{i}]" for i in range(4)) + ");"
+    expected = CodeSpec(task=ARGS["task"], parameters=[], language="en",
+                        action={"kind": "execute_code", "code": code, "code_parameters": [" " * 3998] * 4},
+                        save={"name": ARGS["name"], "description": ARGS["description"], "parameters": parameters,
+                              "code_template": template})
+    size = len(mcp_server.approval_prompt(expected, None, Redactor()))
+    assert size > 95_000
+    h = harness()
+    session, events = propose(h, runner, model, args)
+    refusal = tool_result(model)
+    assert refusal["error"] == "invalid_args" and f"{size} characters" in refusal["message"]
+    assert "30000" in refusal["message"] and "split it across calls" in refusal["message"]
+    assert not data(events, "spec") and h.pending(session) is None and not checked(revit)
+
+
+def test_bound_default_receives_saved_tools_inline_sandbox_review(harness, runner, model, revit, local):
+    """Mutation: review only the positional body, letting a saved pack fail its own default."""
+    value = "unsafe " + "1.25,2.75;" * 50
+    args = {**ARGS, "parameters": [{**ARGS["parameters"][0], "default": value}], "code": 'return "{prefix}";'}
+    _, events = propose(harness(), runner, model, args)
+    refusal = tool_result(model)
+    assert refusal["error"] == "blocked_code" and "Blocked pattern: unsafe code block" in refusal["message"]
+    assert not data(events, "spec") and not checked(revit) and local.store.load(ARGS["name"]) is None
+
+
+def test_code_proposal_with_short_enough_prompt_refuses_oversize_wire_card(harness, runner, model, revit):
+    """Mutation: check only the visible prompt, omitting JSON copies of bound arguments and defaults."""
+    parameters = [{"name": f"p{i}", "type": "string", "default": '"' * 1999} for i in range(4)]
+    _, events = propose(harness(), runner, model, {**ARGS, "code": 'return "{p0}{p1}{p2}{p3}";',
+                                                   "parameters": parameters})
+    refusal = tool_result(model)
+    assert refusal["error"] == "invalid_args" and "card as JSON" in refusal["message"] and "60000" in refusal["message"]
+    assert not data(events, "spec") and not checked(revit)
+
+
+@pytest.mark.parametrize("code", [
+    'const /* note */ string s = ("start" + "{prefix}"); return s;',
+    'switch ("name") { case /* note */ ("{prefix}"): return 1; } return 0;',
+    '[System.Obsolete("use " + "{prefix}")] string F() => ""; return F();',
+    'string F(int n, string s = ("{prefix}")) => s; return F(1);',
+    'return "{prefix}"u8.Length;',
+])
+def test_long_constant_slot_names_parameter_before_compile(code, harness, runner, model, revit):
+    """Mutation: substitute an argument array lookup where C# requires a compile-time literal."""
+    _, events = propose(harness(), runner, model, {**ARGS, "code": code,
+                        "parameters": [{**ARGS["parameters"][0], "default": "x" * 500}]})
+    refusal = tool_result(model)
+    assert refusal["error"] == "invalid_tool" and "constant" in refusal["message"] and "prefix" in refusal["message"]
+    assert not data(events, "spec") and not checked(revit)
+
+
+def test_binding_keeps_short_strings_inline_and_counts_unicode_characters(harness, runner, model, revit):
+    """Mutations: count ensure_ascii escapes, bind short strings, or mistake comments and indices for constants."""
+    value = "\u4e2d" * 3998
+    assert len(json.dumps(value, ensure_ascii=False)) == 4000
+    code = ('const string s = "{short}"; // case [Attribute(\n'
+            'var tags = new[] { "const" }; return tags[Array.IndexOf(tags, "{prefix}")] + s;')
+    _, events = propose(harness(), runner, model, {**ARGS, "code": code, "parameters": [
+        {"name": "short", "type": "string", "default": "ok"}, {**ARGS["parameters"][0], "default": value}]})
+    card, = data(events, "spec")
+    checked_args = checked(revit)[0]["params"]
+    assert checked_args["parameters"] == ["ok", value] and checked_args["code"] == card["spec"]["action"]["code"]
+    assert 'const string s = "ok";' in checked_args["code"] and "(string)parameters[1]" in checked_args["code"]
+    assert value in card["card"]
+
+
+def test_code_arguments_must_match_defaults_in_declaration_order():
+    """Mutation: accept the same argument count with different execution and display values."""
+    spec = code_spec('return (string)parameters[0];', parameters=[{"name": "tag", "default": "shown"}]).model_dump()
+    spec["action"]["code_parameters"] = ["different"]
+    with pytest.raises(ValueError, match="match the displayed defaults"):
+        CodeSpec.model_validate(spec)
 
 
 def test_defaults_count_json_quotes_escapes_and_the_exact_total(harness, runner, model, revit):
@@ -440,11 +520,11 @@ def test_a_code_card_shows_the_whole_code_and_keeps_its_lines_apart():
     lines = text.splitlines()
     assert lines[0] == "Task: Many lines" and lines[1] == "Written by the model"
     assert lines[3] == "Description: Does\\nmuch."
-    assert lines[4] == 'Parameters (this run uses the defaults): label="' + default + '"'
+    assert lines[-1] == 'Parameters (this run uses the defaults): label="' + default + '"'
     digest = hashlib.sha256(code.encode()).hexdigest()[:16]
-    assert lines[5] == "Code sha256: " + digest and lines[6] == f"Code ({cards.CODE_CARD_LINES} lines):"
-    assert lines[7:] == ["  " + line.expandtabs(4).replace("\x1b", "\\u001b") for line in code.splitlines()]
-    assert lines[-1] == "  return 4242;" and "\x1b" not in text and "\t" not in text and "..." not in text
+    assert lines[4] == "Code sha256: " + digest and lines[5] == f"Code ({cards.CODE_CARD_LINES} lines):"
+    assert lines[6:-1] == ["  " + line.expandtabs(4).replace("\x1b", "\\u001b") for line in code.splitlines()]
+    assert lines[-2] == "  return 4242;" and "\x1b" not in text and "\t" not in text and "..." not in text
     for too_long in ("\n".join(["var a = 1;"] * cards.CODE_CARD_LINES + ["return 0;"]),
                      "x" * (cards.CODE_LINE_CHARS + 1) + "\nreturn 0;",
                      "\n".join(["y" * 399] * 20 + ["return 0;" + " " * 20])):
@@ -556,7 +636,8 @@ async def test_harness_code_takes_the_same_pipeline_and_a_person_approves(server
     shown = prompt.message.splitlines()
     assert shown[:4] == ["Task: Count the levels and label the count", "Written by the model",
                          "Save as tool: label_level_count", "Description: " + ARGS["description"]]
-    assert '  return new { prefix = "L", count = n * 2 };' == shown[-1]
+    assert '  return new { prefix = "L", count = n * 2 };' == shown[-2]
+    assert shown[-1] == 'Parameters (this run uses the defaults): prefix="L", factor=2'
     assert FAKE_KEY not in prompt.message and approval_options(prompt) == {"decline", "once", "all"}
     row, = Ledger().recent()
     assert row["confirmed_by"] == "designer:mcp" and len(ran(revit)) == 1

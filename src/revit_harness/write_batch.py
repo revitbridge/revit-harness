@@ -8,14 +8,13 @@ from revit_bridge.spec.models import projection_hash
 
 from revit_harness import lean_spec
 from revit_harness.call_timing import entry_timing
-from revit_harness.cards import TASK_LIMIT, CardSpec, line_json, one_line
+from revit_harness.cards import TASK_LIMIT, CardSpec, one_line
 from revit_harness.errors import ApiError
 from revit_harness.lean_context import Reads, choice_source
 from revit_harness.snapshots import project_snapshot
 
 
 MAX_WRITES = 20
-CARD_CHARS = 60_000
 
 
 def execution_ok(receipt):
@@ -67,15 +66,6 @@ class BatchSpec(BaseModel):
             card["entries"].append({"index": index, "tool": entry.spec.action.tool, "params": entry.params,
                                     "derived": entry.derived, "lines": entry.spec.card(confirmation=False).splitlines()})
         return card
-
-
-def bound_card(card):
-    """Publish complete bindings and display lines together or refuse the batch."""
-    size = len(line_json(card))
-    if size > CARD_CHARS:
-        raise ApiError(422, "invalid_args", f"The complete batch card has {size} characters as JSON; "
-                       f"the limit is {CARD_CHARS}. Send fewer writes.")
-    return card
 
 
 def check_writer(tool, params, derived, eligibility):

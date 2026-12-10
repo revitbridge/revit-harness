@@ -17,7 +17,7 @@ uv run revit-harness check --models models.example.yml --harness harness.example
 - `models.py` resolves the planner and named model entries. `profiles.py` loads lean variants and budgets. `llm.py` implements the model transport. `trace.py` records usage and optional redacted request bodies.
 - `ports.py` binds dependencies to the consuming task. `local.py` implements the Revit port, `packs.py` adapts bridge pack data and `direct_reads.py` executes built-in read-only packs. Tests use a private TCP fake in `tests/fake_revit.py`.
 - `session.py` holds bounded conversation state. `questions.py` verifies form answers. `entry.py` supplies client approval hints. `events.py` serializes events and `driver.py` composes form replies and turn outcomes.
-- `service.py` owns threads, streaming, approval decisions and cancellation. `write_batch.py` binds ordered writes and limits the size of the complete card. `batch_results.py` bounds batch receipts and saves their full evidence on a cut. `auto.py` holds structured-call exclusions and the execution budget. `app_server.py` exposes the protocol as JSON-RPC over stdio.
+- `service.py` owns threads, streaming, approval decisions and cancellation. `write_batch.py` binds ordered writes. `cards.py` defines the shared card and prompt size limits. `approval.py` renders the designer prompt for proposal checks and confirmation. `batch_results.py` bounds batch receipts and saves their full evidence on a cut. `auto.py` holds structured-call exclusions and the execution budget. `app_server.py` exposes the protocol as JSON-RPC over stdio.
 - The terminal (`cli.py`, `console.py`), MCP (`mcp_server.py`) and `bench/` are service clients. The bench measures tasks in fresh sessions and compares saved results.
 
 ## Hard constraints
@@ -125,8 +125,15 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   4000 JSON characters each and 16000 in total per call, including each batch entry.
   Show the full values on the card and in the approval form. When placeholder
   expansion would exceed the code limits, bind strings through the existing
-  code argument array. Show its indices and values and compile-check the body
-  with the same arguments that execution receives.
+  code argument array. Refuse a long value in a constant context with its parameter
+  name. Sandbox-review the inline default rendering as well as the executed body.
+  Compile-check the body with the same arguments that execution receives.
+  In the card and approval form, show the summary, code digest and whole body
+  before parameter values, with indices for bound arguments. Preserve escapes
+  across continuation lines. For singles and batches, cap the displayed prompt
+  at 30,000 characters and the complete card at 60,000 JSON characters. Refuse
+  oversized proposals with the measured size, limit and advice to shorten or
+  split the data. Recheck the limits before approval.
   Refuse a request that contains a key `Ports.known_secrets()` returns, typed plainly
   or spelled with character escapes; an embedding host with other keys sets `Ports.secrets`. Save code as a tool only after a
   successful run, and record it for the designer's review. The profile flag `write_code` says
@@ -217,7 +224,10 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   redacted leaf labels, client and creation time outside repositories. Project grants expire
   after 30 days. A creation time more than a day ahead is invalid. An unreadable or
   corrupt grant store authorizes nothing. Back up malformed data on update, retain
-  valid unexpired rows and match revocations only against those rows. Conversation and project grants for everything use the existing
+  valid unexpired rows and match revocations only against those rows. A corrupt
+  pending marker withholds all grants. Omit the project option if the marker is
+  corrupt or unwritable. Revoke-all replaces a corrupt marker under the writer
+  lock and removes the grant rows. Conversation and project grants for everything use the existing
   careful-card checks and session run limit. Without client forms keep the previous approval
   behavior. Bound client form waits and open form tickets to `FORM_WAIT_SECONDS` (120 by default,
   owner flag `mcp --form-wait`, 0 disables). A timeout leaves the decision pending.

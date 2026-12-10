@@ -24,6 +24,8 @@ CODE_CARD_CHARS = 8000
 CODE_LINE_CHARS = 400
 VALUE_CHARS = 4000
 CALL_VALUE_CHARS = 16000
+PROMPT_CHARS = 30_000
+CARD_CHARS = 60_000
 VALUE_LIMITS = (f"Parameter defaults and supplied values take up to {VALUE_CHARS} JSON characters each "
                 f"and {CALL_VALUE_CHARS} in total per call.")
 CODE_LIMITS = (f"Written C# allows up to {CODE_CARD_LINES} lines, {CODE_CARD_CHARS} characters "
@@ -137,6 +139,27 @@ def line_json(value, **options):
     return "".join(ch if ch.isprintable() else json.dumps(ch)[1:-1] for ch in text)
 
 
+def _check_display_size(label, size, limit):
+    if size > limit:
+        raise ApiError(422, "invalid_args", f"The displayed {label} has {size} characters; the limit is {limit}. "
+                       "Shorten the data or split it across calls (send fewer writes per batch).")
+
+
+def bound_card(card):
+    _check_display_size("card as JSON", len(line_json(card)), CARD_CHARS)
+    return card
+
+
+def bound_prompt(prompt):
+    _check_display_size("approval prompt", len(prompt), PROMPT_CHARS)
+    return prompt
+
+
+def single_card(spec, data):
+    return bound_card({**data, "spec": spec.model_dump(mode="json"), "card": spec.card(confirmation=False),
+                       "card_id": spec.spec_hash()})
+
+
 def checked_lines(fields):
     text = "\n".join(fields)
     # Comparing the fields also catches a trailing separator and CR followed by LF.
@@ -150,9 +173,16 @@ def wrapped_field(field):
     """Wrap one escaped approval field. Only the renderer can start a continuation line."""
     width = 400
     continued = "    | "
-    yield field[:width]
-    for start in range(width, len(field), width - len(continued)):
-        yield continued + field[start:start + width - len(continued)]
+    if len(field) <= width:
+        yield field
+        return
+    prefix, start = "", 0
+    # A backslash and its escaped character (or four hex digits after u) travel together.
+    for token in re.finditer(r"\\(?:u[0-9a-fA-F]{4}|.)|.", field, re.DOTALL):
+        if len(prefix) + token.end() - start > width:
+            yield prefix + field[start:token.start()]
+            prefix, start = continued, token.start()
+    yield prefix + field[start:]
 
 
 def defaults_line(items, chinese):
@@ -429,6 +459,11 @@ class CodeSpec(CardSpec):
             fields.append(CODE_LINGERS)
         fields.append(f"Save as tool: {escape_controls(tidy(self.save.name))}")
         fields.append(f"Description: {escape_controls(tidy(self.save.description))}")
+        code = self.action.code
+        digest = hashlib.sha256(code.encode("utf-8", errors="surrogatepass")).hexdigest()[:16]
+        fields.append(f"Code sha256: {digest}")
+        fields.append(f"Code ({len(code.splitlines())} lines):")
+        fields.extend(self.code_lines(clean))
         if self.save.parameters:
             items = [f"{escape_controls(tidy(str(p.get('name'))))}="
                      + escaped_prefix(tidy(json.dumps(p.get("default"), ensure_ascii=False)), json_spaces=True)[0]
@@ -438,11 +473,6 @@ class CodeSpec(CardSpec):
                       else ["Parameters (this run uses the defaults): " + ", ".join(items)])
             for value in values:
                 fields.extend(wrapped_field(value) if wrap else [value])
-        code = self.action.code
-        digest = hashlib.sha256(code.encode("utf-8", errors="surrogatepass")).hexdigest()[:16]
-        fields.append(f"Code sha256: {digest}")
-        fields.append(f"Code ({len(code.splitlines())} lines):")
-        fields.extend(self.code_lines(clean))
         if self.card_hint:
             fields.append(escape_controls(self.card_hint))
         return fields

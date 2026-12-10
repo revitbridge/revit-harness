@@ -643,6 +643,33 @@ async def _confirm(client, sid, state=None, reply=None):
                                           request_state=state, input_responses=responses)
 
 
+@pytest.mark.parametrize("oversized", ["prompt", "card"])
+async def test_confirm_rechecks_both_limits_on_single_card_before_wide_grant(oversized, server, model, revit, monkeypatch):
+    """Mutation: cap only proposals or batches, or check the returned card after a granted write."""
+    host = server()
+    host.grants.add("*")
+    prompts = []
+
+    async def approve(ctx, params):
+        prompts.append(params)
+        return types.ElicitResult(action="accept", content={"decision": "once"})
+
+    async with connect(host, approve) as client:
+        sid = await _wall_card(client, model)
+        if oversized == "prompt":
+            monkeypatch.setattr(mcp_server, "approval_prompt", lambda *args, **kwargs: "p" * 30001)
+            expected, limit = 30001, 30000
+        else:
+            card = host.service.threads[sid].proposal.card
+            expected = len(mcp_server.line_json({**card, "confirm": {"allowed": True}}))
+            card["card"] += "c" * (60001 - expected)
+            expected, limit = 60001, 60000
+        refusal = await call(client, "confirm", session_id=sid)
+        assert refusal["code"] == "invalid_args" and f"{expected} characters" in refusal["text"]
+        assert str(limit) in refusal["text"] and "split it across calls" in refusal["text"]
+        assert "card" not in refusal and not prompts and not writes(revit) and not Ledger().recent()
+
+
 @pytest.mark.parametrize("reply,same_text", [
     (("accept", {}), False), (NOT_YES["cancel"], False), (NOT_YES["decline"], False),
     (NOT_YES["decline-choice"], False), (YES["accept-yes"], False), (YES["accept-yes"], True),

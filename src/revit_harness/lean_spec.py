@@ -8,8 +8,10 @@ from revit_bridge.capabilities.schema import optional_element_pick
 from revit_bridge.spec.models import ParamBinding, Source
 from revit_bridge.spec.rules import reconcile
 
+from revit_harness.approval import check_prompt_size
 from revit_harness.cards import (
-    TASK_LIMIT, AgentBinding, CardSpec, SelectionSpec, one_line, stored_spec, validate_pack_spec, value_size_problems,
+    TASK_LIMIT, AgentBinding, CardSpec, SelectionSpec, one_line, single_card, stored_spec, validate_pack_spec,
+    value_size_problems,
 )
 from revit_harness.call_timing import timed
 from revit_harness.direct_reads import try_read
@@ -32,7 +34,7 @@ class ToolOutcome:
     observation: SnapshotEntry | None = None
 
 
-async def bind_card(data, session):
+async def bind_card(data, session, *, model=False):
     given = data["spec"]
     if data.get("selection_target"):
         selection = await current_selection(session)
@@ -54,9 +56,10 @@ async def bind_card(data, session):
             binding.display = selection_preview(ids, chinese) or f"{compact(value)} ({binding_label(binding, chinese)})"
             spec.parameters.append(binding)
             spec.omitted_defaults.pop(binding.name)
-    data["spec"] = spec.model_dump(mode="json")
-    data["card"] = spec.card(confirmation=False)
-    data["card_id"] = spec.spec_hash()
+        check_prompt_size(spec, current().revit.pack_for(spec), current().known_secrets())
+    if model:
+        data.update(run="confirm", run_reason="lean_needs_person")
+    data.update(single_card(spec, data))
 
 
 def selection_parameter(name, parameters, params, *, builtin):
@@ -228,10 +231,10 @@ async def prepare_pack(tool, params, task, session, *, reads=None, direct=False,
     check_params(pack, params)
     if direct and selection_target:
         raise ApiError(422, "selection_target", "This call targets the current selection. Supply explicit element IDs.")
-    if reads is None:
+    live_params = [p for p in pack.parameters if p["name"] in params and choice_source(p)]
+    if reads is None and (not direct or live_params):
         # Check a card's exact spelling live before resolving a cache miss as a fuzzy match.
-        levels = [params[p["name"]] for p in pack.parameters if not reader and p["name"] in params
-                  and choice_source(p) == "levels"]
+        levels = [params[p["name"]] for p in live_params if not reader and choice_source(p) == "levels"]
         reads = Reads(await project_snapshot(level_names=levels))
     texts = [session.request_text]
     if not direct:
@@ -263,7 +266,7 @@ async def prepare_pack(tool, params, task, session, *, reads=None, direct=False,
         binding = ParamBinding(name=key, value=value, unit=p.get("unit"), source=Source.tool, evidence="")
         if direct and key not in derived:
             inputs[key] = {"value": value, "source": "designer", "evidence": f"call:{key}={_literal(value)}"}
-        selected = reads.selection_choices(p, value) if reads.selection and not direct else []
+        selected = reads.selection_choices(p, value) if not direct and reads.selection else []
         if selected or choice_source(p):
             if (direct and reader and getattr(revit, "inline_reads", False) and inline_reader(reads.snapshot, pack)
                     and element_guard(p, value, reads.snapshot)):
@@ -297,10 +300,15 @@ async def prepare_pack(tool, params, task, session, *, reads=None, direct=False,
         bindings.append(binding)
     spec = CardSpec(task=task, action={"kind": "run_tool", "tool": name}, parameters=bindings,
                     omitted_defaults=omitted_defaults(pack, bindings), card_hint="" if direct else session.entry.card_hint,
-                    snapshot_fingerprint=reads.snapshot.fingerprint,
-                    snapshot_document_id=reads.snapshot.document.get("document_id"),
-                    snapshot_document_state=reads.stamp,
                     language=session.language or "en")
+    if not reader:
+        check_prompt_size(spec, pack, current().known_secrets(), structured=direct)
+    if reads is None:
+        # Static structured parameters can be bound and measured before reading the project.
+        reads = Reads(await project_snapshot())
+    spec.snapshot_fingerprint = reads.snapshot.fingerprint
+    spec.snapshot_document_id = reads.snapshot.document.get("document_id")
+    spec.snapshot_document_state = reads.stamp
     valid, problems, _ = revit.store.validate_params(name, spec.execution_projection()["params"])
     if not valid:
         raise ApiError(422, "invalid_spec", ", ".join(problems))

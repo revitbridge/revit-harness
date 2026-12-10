@@ -26,6 +26,30 @@ from tests.test_service import completed
 
 
 BREAKS = "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"
+
+
+def test_complete_prompt_and_card_fit_at_the_exact_character_limits():
+    """Mutation: reject equality, or count encoded Unicode bytes instead of displayed characters."""
+    prompt = "\u4e2d" * 30_000
+    card = {"text": "\u4e2d" * (60_000 - len(cards.line_json({"text": ""})))}
+    assert cards.bound_prompt(prompt) == prompt and cards.bound_card(card) == card
+
+
+@pytest.mark.parametrize("escaped", [r'\"', r'\\\"', r"\u0001"])
+@pytest.mark.parametrize("boundary", [400, 794])
+def test_wrapping_preserves_whole_escapes_at_each_boundary(escaped, boundary):
+    """Mutation: split a quote from its odd backslash or cut through a four-digit Unicode escape."""
+    for cut in range(1, len(escaped)):
+        field = "a" * (boundary - cut) + escaped + "tail"
+        lines = list(cards.wrapped_field(field))
+        parts = [lines[0], *(line.removeprefix("    | ") for line in lines[1:])]
+        assert "".join(parts) == field and all(len(line) <= 400 for line in lines)
+        for part in parts[:-1]:
+            assert (len(part) - len(part.rstrip("\\"))) % 2 == 0
+        if escaped.startswith(r"\u"):
+            assert any(escaped in part for part in parts)
+
+
 SEPARATORS = [" ", *BREAKS]  # First run is the unspoofed reference for that client.
 TASK_PARTS = ["Build", "Task: label", "Selected elements: 999", "Pack defaults: none",
               "已选构件数量: 999", "工具默认值: none", "Matches the selection the assistant set with sample"]

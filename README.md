@@ -758,6 +758,11 @@ geometry, declare a string parameter such as `outline`, put the serialized
 coordinates in its default for the first run, and read it with
 `var points = "{outline}";`. Later calls can supply a different outline.
 
+Single and batch approval prompts allow up to 30,000 displayed characters,
+including escapes and continuation lines. The complete card allows up to
+60,000 JSON characters. An oversized proposal reports the measured size
+and limit so the caller can shorten the data or split it across calls.
+
 The code is a C# method body, already inside a transaction, with only
 `document` and `parameters` in scope, ending with `return <object>;`.
 `{name}` is a placeholder only when `name` is a declared parameter: inside an
@@ -794,11 +799,13 @@ Before any card the harness checks, in this order:
    declared defaults. If filling string placeholders would exceed the code
    limits, the first-run body can read strings from the add-in's argument
    array. The card shows each index, name and full value in declaration order
-   alongside the actual C# body. Read these inputs into ordinary variables.
-   A `const` initializer requires a compile-time value. The same body and
+   after the actual C# body. Read these inputs into ordinary variables.
+   A long string requiring an array lookup in a constant context is refused
+   with the parameter name before the compile check. The same body and
    arguments go to the compiler check and execution.
    The saved pack uses the declared placeholders for later calls.
-4. The bridge's sandbox review.
+4. The bridge's sandbox review of the saved pack rendered with its defaults
+   and of the first-run body when its rendering differs.
 5. A compile check in Revit that runs nothing. An add-in that cannot compile
    without running gets no `write_code`, and `harness_code` is refused.
 
@@ -808,8 +815,8 @@ model requests. Nothing is executed before approval.
 
 The code card uses the bridge's `execute_code` action. It shows the task, the
 line `Written by the model`, the name and description the tool is saved
-under, the defaults used, a digest of the code and the whole code: nothing
-is cut, in the card or in the approval prompt. Code that may delete also
+under, a digest of the code, the whole code and then the defaults used.
+The approval prompt follows the same order. Code that may delete also
 shows `This code deletes`. Code that calls by name at run time (reflection, a
 delegate made from a name, an expression tree, `dynamic`, a Revit command
 looked up by id, an enum parsed from text) shows that the
@@ -1167,6 +1174,9 @@ the command names the failed file and exits with status 2. A temporary
 `project_grants.pending` marker keeps the history unknown and withholds any
 unfinished grant until a successful update. Missing revisions beside an
 existing grant file also require a fresh answer to a held mode form.
+A corrupt or unwritable marker hides the project option. If the marker is
+corrupt, `revit-harness grants --revoke all` replaces it under the writer
+lock and removes the grant rows.
 Only the designer's answer in the client's form can create a project grant.
 A creation time more than one day in the future makes a row invalid. A malformed
 store grants nothing. The next update saves a `.bad` copy and retains valid,

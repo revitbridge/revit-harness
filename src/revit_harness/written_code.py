@@ -18,9 +18,12 @@ from revit_bridge.capabilities.template import CODE, PLACEHOLDER_RE, STRING, Lex
 from revit_bridge.revit import sandbox
 from revit_bridge.spec.rules import validate_spec
 
+from revit_harness.approval import check_prompt_size
 from revit_harness.cards import (
-    CODE_CARD_CHARS, DESCRIPTION_LIMIT, TASK_LIMIT, CodeSpec, code_too_long, one_line, value_size_problems,
+    CODE_CARD_CHARS, DESCRIPTION_LIMIT, TASK_LIMIT, CodeSpec, code_too_long, one_line, single_card,
+    value_size_problems,
 )
+from revit_harness.errors import ApiError
 from revit_harness.lean_spec import ToolOutcome
 from revit_harness.packs import STOP_WORDS, ranked_tools, tool_row
 from revit_harness.ports import code_checker, current, writes_code
@@ -38,6 +41,7 @@ FIELDS = ("task", "code", "parameters", "name", "description", "considered")
 REQUIRED = ("task", "code", "name", "description", "considered")
 TOOL_NAME = re.compile(r"[a-z][a-z0-9_]{2,63}")
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+_UTF8_SUFFIX = re.compile(r"[uU]8\b")
 CANNOT_COMPILE = ("This Revit add-in cannot compile code without running it, so written code cannot be checked. "
                   "Nothing was proposed. Use an installed tool, or tell the designer the add-in needs an update.")
 _STOP_WORDS = STOP_WORDS
@@ -288,6 +292,59 @@ def _guard(store: ToolStore, request: dict) -> ToolOutcome | None:
     return None
 
 
+def _constant_literals(template, tokens):
+    """Locate literal tokens in constant-only syntax. Comments and literal contents are opaque."""
+    words, literals = [], {}
+    for token in tokens:
+        if token.context == CODE:
+            words.extend(re.findall(r"@?\w+|::|=>|==|\S", template[token.start:token.end]))
+        elif token.context.endswith("literal"):
+            literals[len(words)] = token
+            words.append('""')
+
+    # Matching groups let a delimiter inside a nested expression stay local to it.
+    stack, ends, parent = [], {}, {}
+    for i, word in enumerate(words):
+        if stack:
+            parent[i] = stack[-1]
+        if word in ("(", "[", "{"):
+            stack.append(i)
+        elif word in (")", "]", "}") and stack:
+            ends[stack.pop()] = i
+
+    def until(start, delimiters):
+        end = start
+        while end < len(words) and words[end] not in delimiters:
+            end = ends.get(end, end) + 1
+        return end
+
+    protected = set()
+    stop = 0
+    for i, word in enumerate(words):
+        before = words[i - 1] if i else ""
+        if word == "const":
+            stop = until(i + 1, {";"})
+        elif word == "case":
+            stop = until(i + 1, {":", "when"})
+        elif word == "[" and i in ends and before in ("", "{", "}", ";", "(", ",", "]", "=", "=>", "return"):
+            # Attribute sections precede a declaration, a lambda or another attribute.
+            after = words[ends[i] + 1:ends[i] + 2]
+            if after and (after[0] in ("(", "[") or re.match(r"@?\w", after[0])):
+                stop = max(stop, ends[i])
+        elif word == "=" and i >= 2 and (group := parent.get(i)) is not None and words[group] == "(":
+            # A typed name in a parameter list. An assignment argument has no type;
+            # for/using/fixed declarations initialize ordinary runtime variables.
+            if (re.fullmatch(r"@?\w+", before) and
+                    (re.fullmatch(r"@?\w+", words[i - 2]) or words[i - 2] in ("]", ">", "?", "*", ")"))
+                    and (not group or words[group - 1] not in ("for", "using", "fixed"))):
+                stop = max(stop, until(i + 1, {",", ")"}))
+        if i in literals:
+            token = literals[i]
+            if i < stop or _UTF8_SUFFIX.match(template, token.end):
+                protected.add(token.start)
+    return protected
+
+
 def _bind_strings(template, parameters):
     """Use the add-in's argument array for string slots in a validated first-run template."""
     references = {}
@@ -297,13 +354,18 @@ def _bind_strings(template, parameters):
         if isinstance(value, str) and len(escape_param_value(value)) > len(reference):
             references[param["name"]] = reference
     parts = []
-    for token in Lexer(template).tokens():
+    tokens = list(Lexer(template).tokens())
+    constants = _constant_literals(template, tokens)
+    for token in tokens:
         text = template[token.start:token.end]
         if token.context == STRING:
             terms = []
             start = 1
             for slot in PLACEHOLDER_RE.finditer(text):
                 if slot[1] in references:
+                    if token.start in constants:
+                        raise ValueError(f"A long value cannot go into a constant: parameter {slot[1]}. "
+                                         "Use a shorter value or read it in a runtime expression.")
                     if start < slot.start():
                         terms.append('"' + text[start:slot.start()] + '"')
                     terms.append(references[slot[1]])
@@ -318,7 +380,7 @@ def _bind_strings(template, parameters):
 
 def _render(request: dict):
     """Validate the tool as a bridge pack and render its first run with the declared defaults, in
-    scratch stores that are deleted afterwards. Returns code, declarations, runtime arguments and problems.
+    scratch stores that are deleted afterwards. Keep the saved pack's inline rendering for sandbox review.
     The saved template is ``request["template"]``, where braces that are plain C# are shielded
     from the bridge. The first run is rendered from the code as submitted: those braces are held
     behind markers while the bridge fills the declared parameters, and put back unchanged."""
@@ -341,7 +403,8 @@ def _render(request: dict):
                     body = body.replace(marker, text)
             return body
 
-        code, parameters, problems = rendered("saved", request["template"])
+        inline, parameters, problems = rendered("saved", request["template"])
+        code = inline
         if code is not None and not problems and markers:
             code, _, problems = rendered("first", marked)
             code = restore(code)
@@ -349,12 +412,15 @@ def _render(request: dict):
         if code is not None and not problems and code_too_long(code):
             # Only the data expansion exceeded the submitted code budget. Keep the saved
             # pack's normal substitutions, but check, show and run a compact first-run body.
-            bound = _bind_strings(marked, parameters)
+            try:
+                bound = _bind_strings(marked, parameters)
+            except ValueError as exc:
+                return None, inline, parameters, [], [str(exc)]
             if bound != marked:
                 code, _, problems = rendered("bound", bound)
                 code = restore(code)
                 values = [p["default"] for p in parameters]
-        return code, parameters, values, problems
+        return code, inline, parameters, values, problems
 
 
 def _diagnostics(check: dict) -> list[str]:
@@ -384,7 +450,7 @@ async def propose(args, session, *, fingerprint=None, document_id=None, stamp=No
         return refused("unsupported_addin", CANNOT_COMPILE)
     if duplicate := await asyncio.to_thread(_guard, revit.store, request):
         return duplicate
-    code, parameters, values, problems = await asyncio.to_thread(_render, request)
+    code, inline, parameters, values, problems = await asyncio.to_thread(_render, request)
     if problems or code is None:
         return refused("invalid_tool", one_line("; ".join(problems) or "the code could not be rendered", 1200)
                        + " Every parameter needs a default: the first run uses the defaults. {name} is a "
@@ -392,9 +458,22 @@ async def propose(args, session, *, fingerprint=None, document_id=None, stamp=No
                          "literal, or bare for a number or boolean. Any other braces are plain C#.")
     if long := _too_long(code):  # the defaults may lengthen the template
         return long
-    safe, warnings = sandbox.review(code)
-    if not safe:
-        return refused("blocked_code", "The sandbox review refused this code: " + one_line("; ".join(warnings), 600))
+    for body in dict.fromkeys((inline, code)):
+        safe, warnings = await asyncio.to_thread(sandbox.review, body)
+        if not safe:
+            return refused("blocked_code", "The sandbox review refused this code: " + one_line("; ".join(warnings), 600))
+    spec = CodeSpec(task=request["task"], parameters=[], card_hint=session.entry.card_hint,
+                    action={"kind": "execute_code", "code": code, "code_parameters": values},
+                    save={"name": request["name"], "description": request["description"],
+                          "code_template": request["template"], "parameters": parameters},
+                    snapshot_fingerprint=fingerprint, snapshot_document_id=document_id, snapshot_document_state=stamp,
+                    language=session.language or "en")
+    try:
+        check_prompt_size(spec, None, current().known_secrets())
+        event = single_card(spec, {"errors": [], "reconcile": {"ready": True},
+                                   "run": "confirm", "run_reason": "lean_needs_person"})
+    except ApiError as exc:
+        return refused(exc.payload["error"], str(exc))
     check = await code_checker(revit)(code, values)
     if not isinstance(check, dict) or check.get("checked") is not True:
         reason = one_line((check.get("reason") if isinstance(check, dict) else None) or "no reason given", 300)
@@ -408,20 +487,18 @@ async def propose(args, session, *, fingerprint=None, document_id=None, stamp=No
                        diagnostics=_diagnostics(check), hints=hints)
     if fingerprint is None:
         entry = await project_snapshot(fresh=True)
-        fingerprint, document_id = entry.value.fingerprint, entry.value.document.get("document_id")
-        stamp = entry.observed
-    if not fingerprint or not document_id:
+        spec.snapshot_fingerprint = entry.value.fingerprint
+        spec.snapshot_document_id = entry.value.document.get("document_id")
+        spec.snapshot_document_state = entry.observed
+        try:
+            event = single_card(spec, event)
+        except ApiError as exc:
+            return refused(exc.payload["error"], str(exc))
+    if not spec.snapshot_fingerprint or not spec.snapshot_document_id:
         return refused("revit_unreachable", "Could not identify the project for the code card.")
-    spec = CodeSpec(task=request["task"], parameters=[], card_hint=session.entry.card_hint,
-                    action={"kind": "execute_code", "code": code, "code_parameters": values},
-                    save={"name": request["name"], "description": request["description"],
-                          "code_template": request["template"], "parameters": parameters},
-                    snapshot_fingerprint=fingerprint, snapshot_document_id=document_id, snapshot_document_state=stamp,
-                    language=session.language or "en")
     errors = validate_spec(spec, None)
     if errors:
         return refused("invalid_spec", one_line("; ".join(e.message for e in errors), 600))
-    event = {"spec": spec.model_dump(mode="json"), "errors": [], "reconcile": {"ready": True}}
     return ToolOutcome({"accepted": True, "note": f"The designer sees a code card. A successful run is saved "
                                                   f"as tool {request['name']}."}, spec_event=event)
 

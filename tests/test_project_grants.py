@@ -567,6 +567,65 @@ async def test_project_choice_requires_a_writable_file(server, blocked):
     assert forms[0][MODE]["enum"] == [mcp_server.ASK_EACH, mcp_server.ALLOW_CONVERSATION]
 
 
+@pytest.mark.parametrize("bad", [b"{", b"\xff", b"[]"])
+def test_pending_decode_or_shape_error_names_the_marker(revit, bad):
+    """Mutation: leak an anonymous decoder error, or interpret a damaged marker as empty."""
+    store = ProjectGrants()
+    store.allow(project_from_roots([URI], str), "Designer")
+    store.pending.path.write_bytes(bad)
+    with pytest.raises(ValueError, match=r"project_grants\.pending"):
+        store._pending()
+    assert not store.entries()
+
+
+@pytest.mark.parametrize("damage", ["corrupt", "read-only"])
+async def test_project_choice_requires_a_readable_and_writable_marker(server, damage):
+    """Mutations: skip decoding a corrupt marker or check only read access to a valid marker."""
+    host = server()
+    store = host.project_grants
+    store.pending.path.parent.mkdir(parents=True, exist_ok=True)
+    store.pending.write({})
+    if damage == "corrupt":
+        store.pending.path.write_bytes(b"{")
+    else:
+        store.pending.path.chmod(0o444)
+    try:
+        assert not store.writable()
+        forms = []
+        async with designer(host, choose(forms, 0), uris=[URI]) as client:
+            await call(client, "call", **LEVEL)
+        assert forms[0][MODE]["enum"] == [mcp_server.ASK_EACH, mcp_server.ALLOW_CONVERSATION]
+    finally:
+        store.pending.path.chmod(0o666)
+
+
+def test_revoke_all_replaces_corrupt_marker_under_lock_before_removing_rows(revit, monkeypatch):
+    """Mutations: abort revocation on decode, repair outside the lock, or expose an old row during repair."""
+    store = ProjectGrants()
+    project = project_from_roots([URI], str)
+    store.allow(project, "Designer")
+    store.pending.path.write_bytes(b"{")
+    with pytest.raises(ValueError, match=r"project_grants\.pending"):
+        store.revoke(project.digest)
+    write_marker = store.pending.write
+    write_rows = store.file.write
+
+    def replace_marker(pending):
+        assert store.file.lock_path.exists()
+        write_marker(pending)
+
+    def remove_rows(rows):
+        assert store.file.lock_path.exists()
+        assert store._pending() == {project.digest: True} and not store.entries()
+        write_rows(rows)
+
+    monkeypatch.setattr(store.pending, "write", replace_marker)
+    monkeypatch.setattr(store.file, "write", remove_rows)
+    assert store.revoke("all") == 1
+    assert store.file.read() == {} and not store.pending.path.exists()
+    assert store.revisions.read()["all"] and store.writable()
+
+
 async def test_later_writability_cannot_add_a_choice_to_an_issued_form(server, model):
     """Mutation: reconstruct modern choices at reply time, authorizing a grant the form never offered."""
     store = ProjectGrants()
