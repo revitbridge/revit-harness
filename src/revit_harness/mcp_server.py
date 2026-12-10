@@ -271,15 +271,15 @@ class Call(Arguments):
 
     tool: str | None = Field(None, description="Installed pack name for a single call.")
     params: dict | None = Field(None, description="Named, typed values for a single call.")
-    task: str | None = Field(None, description="Optional description of the structured call.")
+    task: str | None = Field(None, description="Optional description of the single call or read batch.")
     derived: list[str] = Field(default_factory=list, description="Names of supplied values worked out by the agent.")
     calls: list[ReadCall] | None = Field(None, min_length=1, max_length=50,
                                         description="Ordered direct reads. Use instead of single-call fields.")
 
     def check_shape(self):
         if "calls" in self.model_fields_set:
-            if self.calls is None or self.model_fields_set != {"calls"}:
-                raise ApiError(422, "invalid_args", "Supply calls alone for a batch.")
+            if self.calls is None or self.model_fields_set - {"calls", "task"}:
+                raise ApiError(422, "invalid_args", "A batch accepts calls and an optional task description.")
         elif self.tool is None or self.params is None:
             raise ApiError(422, "invalid_args", "A single call requires tool and params.")
 

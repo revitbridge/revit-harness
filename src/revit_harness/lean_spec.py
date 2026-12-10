@@ -14,6 +14,8 @@ from revit_harness.driver import binding_label, selection_preview
 from revit_harness.errors import ApiError
 from revit_harness.lean_context import Reads, choice_source, compact, current_selection, remember_execution
 from revit_harness.ports import current
+from revit_harness.snapshots import project_snapshot
+from revit_harness.read_client import element_guard, inline_reader
 
 
 @dataclass
@@ -216,7 +218,10 @@ async def prepare_pack(tool, params, task, session, *, reads=None, direct=False,
     if direct and selection_target:
         raise ApiError(422, "selection_target", "This call targets the current selection. Supply explicit element IDs.")
     if reads is None:
-        reads = Reads(await revit.snapshot_now(await revit.client(), []))
+        # Check a card's exact spelling live before resolving a cache miss as a fuzzy match.
+        levels = [params[p["name"]] for p in pack.parameters if not reader and p["name"] in params
+                  and choice_source(p) == "levels"]
+        reads = Reads(await project_snapshot(level_names=levels))
     texts = [session.request_text]
     if not direct:
         for entry in session.request_answers:
@@ -249,8 +254,12 @@ async def prepare_pack(tool, params, task, session, *, reads=None, direct=False,
             inputs[key] = {"value": value, "source": "designer", "evidence": f"call:{key}={_literal(value)}"}
         selected = reads.selection_choices(p, value) if reads.selection and not direct else []
         if selected or choice_source(p):
-            choices = selected or await reads.choices(p, supplied=value if direct else None)
-            binding.value, binding.evidence = _match(value, choices, key)
+            if (direct and reader and getattr(revit, "inline_reads", False) and inline_reader(reads.snapshot, pack)
+                    and element_guard(p, value, reads.snapshot)):
+                binding.evidence = "tool:element_at_dispatch"
+            else:
+                choices = selected or await reads.choices(p, supplied=value if direct else None)
+                binding.value, binding.evidence = _match(value, choices, key)
             if direct and key not in derived:
                 binding.display = f"{compact(binding.value)} (designer: {inputs[key]['evidence']})"
             elif selected and not choice_source(p) and p.get("source") == "designer":
@@ -278,6 +287,7 @@ async def prepare_pack(tool, params, task, session, *, reads=None, direct=False,
     spec = CardSpec(task=task, action={"kind": "run_tool", "tool": name}, parameters=bindings,
                     omitted_defaults=omitted_defaults(pack, bindings), card_hint="" if direct else session.entry.card_hint,
                     snapshot_fingerprint=reads.snapshot.fingerprint,
+                    snapshot_document_id=reads.snapshot.document.get("document_id"),
                     language=session.language or "en")
     valid, problems, _ = revit.store.validate_params(name, spec.execution_projection()["params"])
     if not valid:

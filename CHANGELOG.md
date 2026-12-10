@@ -6,6 +6,13 @@
 
 ### Added
 
+- Local direct reads share a five-second project snapshot across sessions and
+  collect their live validation samples in the reader's add-in request.
+  Read batches accept a descriptive top-level `task` and retain one snapshot
+  across entries until a write, failure, reconnect or document switch.
+  Pack confirmation checks the active document and fingerprint using the
+  execution's fresh precondition and ledger probes.
+
 - `harness_review_tools` shows one titled multi-select, up to 20 tools with
   every displayed tool selected. The designer can discard any subset, including
   all of them. An expired review or approval-mode answer returns retry guidance

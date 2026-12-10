@@ -517,7 +517,8 @@ Group 1 to 50 direct built-in reads in one MCP call. For example:
 {"calls":[{"tool":"get_element_geometry","params":{"element_id":101}},{"tool":"get_element_geometry","params":{"element_id":102}}]}
 ```
 
-Each entry takes `tool`, `params` and an optional `derived` list. Geometry
+The batch can include a top-level `task` description. Only the entries in
+`calls` determine what runs. Each entry takes `tool`, `params` and an optional `derived` list. Geometry
 accepts one explicit integer ID. The pack can also read a current selection
 of 1 to 50 elements through a selection-target card. `get_element_parameters`
 takes one explicit integer ID. Batches require explicit targets. A writer,
@@ -533,6 +534,25 @@ covers the full row and an oversized `params` object is omitted.
 Look up the full redacted entry in `batch-<evidence_id>.json` in the ledger
 directory. The bridge ledger row retains its result summary. An
 `evidence_warning` on the entry reports a failure to save the full copy.
+
+The local harness shares a project snapshot across its sessions for five
+seconds. A cold `query_levels` sends two add-in requests. The first reads the
+project facts, and the second runs the reader with its live validation probes.
+A warm read sends one request. A batch keeps its starting snapshot through its
+last entry, even across the five-second boundary. A write attempt, failed Revit
+request, reconnect or observed document switch invalidates it. Separate CLI
+invocations start separate processes.
+
+The one-request path checks the active document in its execution callback.
+An explicit element picker checks the ID there too. For a pack with a
+`count_delta` validator, the callback samples its category before and after the
+reader. The bridge evaluates both samples and records the verdict. Selection
+cards always read live document and membership IDs. Confirming a model card
+checks its recorded project fingerprint against fresh Revit facts and verifies
+the pack defaults from disk. The bridge uses the same fresh observations for
+the execution's preconditions and ledger.
+Partial snapshots, ports without a document identity and packs with other
+validators use the bridge's ordinary execution probes.
 
 One card ends the turn. A second write or
 form in the same message prevents either from being released. After confirmation,

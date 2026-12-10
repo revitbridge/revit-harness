@@ -26,6 +26,7 @@ from revit_harness.ports import (
 from revit_harness.profiles import LEAN_MAX_CALLS
 from revit_harness.questions import MAX_OPTION_INTEGER, DesignerForm
 from revit_harness.views import view_error_text
+from revit_harness.snapshots import project_snapshot
 
 
 TOOL_PREVIEW = 2000          # characters of a tool result in its closing ``tool`` event
@@ -465,7 +466,8 @@ async def _dispatch(name, args, run, reads, lines, shortened, can_write_code=Fal
     if name == "open_view":
         return await _propose_view(args, session, reads)
     if name == "write_code" and can_write_code:
-        return await written_code.propose(args, session, fingerprint=reads.snapshot.fingerprint)
+        return await written_code.propose(args, session, fingerprint=reads.snapshot.fingerprint,
+                                          document_id=reads.snapshot.document.get("document_id"))
     if name == "no_tool_fits" and can_decline_code:
         return await _no_tool_fits(args, session)
     if name == "query":
@@ -551,7 +553,7 @@ async def capture_active(args):
 async def planner(run, target, text, attachments):
     session = run.session
     revit = current().revit
-    snapshot = await revit.snapshot_now(await revit.client(), [])
+    snapshot = await project_snapshot(fresh=True)
     can_list = view_lister(revit) is not None
     can_open_by_id = can_list and current().accepts_view_id
     addin_name_only = False

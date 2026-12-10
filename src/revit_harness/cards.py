@@ -5,7 +5,7 @@ import re
 import unicodedata
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer
 from revit_bridge.spec.models import ParamBinding, Source, TaskSpec
 from revit_bridge.spec.rules import validate_spec
 
@@ -143,10 +143,18 @@ def validate_pack_spec(spec, pack):
 
 
 class CardSpec(TaskSpec):
+    snapshot_document_id: str | None = None
     parameters: list[ParamBinding | AgentBinding]
     # Defaults absent from the execution projection still belong to the approved card.
     omitted_defaults: dict[str, Any] = Field(default_factory=dict)
     card_hint: str = ""
+
+    @model_serializer(mode="wrap")
+    def serialize_card(self, handler):
+        fields = handler(self)
+        if self.snapshot_document_id is None:
+            fields.pop("snapshot_document_id", None)  # Preserve historical card hashes.
+        return fields
 
     @field_validator("task")
     @classmethod

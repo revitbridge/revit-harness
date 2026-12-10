@@ -23,6 +23,7 @@ from revit_harness.events import Event
 from revit_harness.lean_spec import check_batch_entry, load_pack, require_stated_write, stored_spec
 from revit_harness.profiles import HarnessProfile
 from revit_harness.trace import Redactor
+from revit_harness.snapshots import batch_snapshots
 
 
 CANCEL_RETRY_SECONDS = 0.05
@@ -525,6 +526,10 @@ class Service:
         if problems:
             raise ApiError(422, "invalid_args", "Invalid batch entries: " + "; ".join(problems))
 
+        with batch_snapshots():
+            return await self._batch_entries(thread, session, emit, calls)
+
+    async def _batch_entries(self, thread, session, emit, calls):
         results = []
         revit = thread.harness.ports.revit
         redactor = Redactor(*thread.harness.ports.known_secrets())

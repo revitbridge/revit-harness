@@ -13,6 +13,7 @@ import asyncio
 import json
 import re
 import threading
+from collections import Counter
 
 from revit_bridge.execution import DOCUMENT_PROBE
 from revit_bridge.mention_cache import DOCUMENT_STAMP
@@ -47,6 +48,55 @@ class FakeRevit:
             loop.call_soon_threadsafe(loop.stop)
         if self._thread is not None:
             self._thread.join(timeout=5)
+
+    @property
+    def request_counts(self):
+        return Counter(r["method"] for r in self.requests)
+
+    def _answer(self, request):
+        code = request.get("params", {}).get("code", "")
+        prefix = "// revit-harness: document read\nobject HarnessValue() {\n"
+        if not code.startswith(prefix):
+            return self.handler(request)
+
+        def evaluate(snippet):
+            reply = self.handler({**request, "params": {**request["params"], "code": snippet}})
+            inner = reply.get("result", {})
+            if not isinstance(inner, dict) or not inner.get("success"):
+                return None, reply
+            return json.loads(inner["result"]), None
+
+        body, tail = code[len(prefix):].split("\n}\nvar harnessDoc = document.GetHashCode().ToString();\n", 1)
+        stamp, failure = evaluate(DOCUMENT_STAMP)
+        if failure:
+            return failure
+        doc = stamp["document"]
+        expected = re.search(r'^if \(harnessDoc != (.+)\)$', tail, re.M)
+        if expected and json.loads(expected[1]) != doc:
+            return self.code_result(request["id"], {"HarnessDocument": doc, "Changed": True})
+        for guard in re.findall(r"bool HarnessChoice\d+\(\) \{\n(.+?)\n\}", tail, re.S):
+            number = int(re.search(r"new ElementId\((\d+)\)", guard)[1])
+            entries, failure = evaluate(f"var ids = new ElementId[] {{ new ElementId({number}) }};")
+            if failure:
+                return failure
+            category = re.search(r"BuiltInCategory\.(OST_\w+)", guard)
+            if not any(int(row["id"]) == number and (not category or row.get("category") == category[1]
+                       and not row.get("is_type")) for row in entries.get("items", [])):
+                return self.code_result(request["id"], {"HarnessDocument": doc, "InvalidChoice": True})
+        sample = re.search(r"int HarnessCount\(\) \{\n(.+?)\n\}\nvar before = HarnessCount", tail, re.S)
+        result = {"HarnessDocument": doc}
+        if sample:
+            result["Before"], failure = evaluate(sample[1])
+            if failure:
+                return failure
+        result["Value"], failure = evaluate(body)
+        if failure:
+            return failure
+        if sample:
+            result["After"], failure = evaluate(sample[1])
+            if failure:
+                return failure
+        return self.code_result(request["id"], result)
 
     def _run(self) -> None:
         loop = asyncio.new_event_loop()
@@ -85,7 +135,7 @@ class FakeRevit:
                     continue                      # incomplete: keep reading
                 buf = b""
                 self.requests.append(request)
-                writer.write(json.dumps(self.handler(request)).encode("utf-8"))
+                writer.write(json.dumps(self._answer(request)).encode("utf-8"))
                 await writer.drain()
         except (ConnectionError, asyncio.IncompleteReadError):
             pass
@@ -137,7 +187,9 @@ SNAPSHOT_RESULT = {
     "Levels": [{"Id": 1, "Name": "L1", "ElevationMm": 0.0}, {"Id": 2, "Name": "L2", "ElevationMm": 3500.0}],
     "Grids": {"Count": 2, "Names": ["A", "1"]},
     "Selection": [], "SelectionCount": 0, "Links": [], "Phases": ["New Construction"],
-    "CategoryNames": {"OST_Walls": "Walls"},
+    "CategoryNames": {"OST_Walls": "Walls", "OST_StructuralColumns": "Structural Columns",
+                      "OST_StructuralFraming": "Structural Framing", "OST_Floors": "Floors",
+                      "OST_Doors": "Doors", "OST_Windows": "Windows"},
     "Warnings": [],
 }
 

@@ -217,6 +217,39 @@ class WriteCounter:
         self._count = 0
         self._active = 0
         self._lock = threading.Lock()
+        self.snapshot = None
+        self._epoch = 0
+        self._connection = None
+        self._document_id = None
+
+    def _forget(self):
+        self.snapshot = None
+        self._epoch += 1
+
+    def forget_snapshot(self):
+        with self._lock:
+            self._forget()
+
+    def observe_document(self, document_id):
+        if document_id:
+            with self._lock:
+                if self._document_id is not None and self._document_id != document_id:
+                    self._forget()
+                self._document_id = document_id
+
+    def snapshot_state(self, connection):
+        with self._lock:
+            if self._connection != connection:
+                self._forget()
+                self._connection = connection
+                self._document_id = None
+            return self.snapshot, self._epoch, self._count if not self._active else None
+
+    def remember_snapshot(self, entry, epoch):
+        with self._lock:
+            if (self._epoch == epoch and not self._active and entry.write_count == self._count
+                    and (self.snapshot is None or self.snapshot.taken <= entry.taken)):
+                self.snapshot = entry
 
     def read_version(self):
         with self._lock:
@@ -228,6 +261,7 @@ class WriteCounter:
             yield self.read_version()
             return
         with self._lock:
+            self._forget()
             self._count += 1
             self._active += 1
             version = self._count if self._active == 1 else None
@@ -282,6 +316,11 @@ def current() -> Ports:
         return _current.get()
     except LookupError:
         raise RuntimeError("no ports bound: use harness.bound(), harness.collect(), or ports.use()") from None
+
+
+def bound_writes():
+    bound = _current.get(None)
+    return bound.writes if bound is not None else None
 
 
 @contextmanager

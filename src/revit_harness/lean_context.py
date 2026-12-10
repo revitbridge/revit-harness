@@ -76,6 +76,8 @@ def call_digest(spec):
     selection = spec.get("selection")
     target = [selection["document_id"], selection["element_ids"]] if selection else None
     fields = [spec["action"]["tool"], _call_params(spec), spec.get("snapshot_fingerprint"), target]
+    if spec.get("snapshot_document_id"):
+        fields.append(spec["snapshot_document_id"])
     return hashlib.sha256(json.dumps(fields, sort_keys=True, default=str).encode("ascii")).hexdigest()
 
 
@@ -246,10 +248,12 @@ return new {{ document_id = document.GetHashCode().ToString(), count = ids.Count
 """)
         data = reply.result if reply.success else None
     except Exception as exc:
+        current().writes.forget_snapshot()
         raise ApiError(503, "revit_unreachable", "Could not read the current Revit selection.") from exc
     if isinstance(data, dict):
         doc, count, raw = data.get("document_id"), data.get("count"), data.get("ids")
         if isinstance(doc, str) and doc and type(count) is int:
+            current().writes.observe_document(doc)
             if count > MAX_SELECTION:
                 session.assistant_selection = None
                 raise ApiError(409, "selection_changed", SELECTION_SIZE_MESSAGE)
@@ -262,6 +266,7 @@ return new {{ document_id = document.GetHashCode().ToString(), count = ids.Count
                     if not ids and not allow_empty:
                         raise ApiError(409, "selection_changed", SELECTION_SIZE_MESSAGE)
                     return observed
+    current().writes.forget_snapshot()
     raise ApiError(503, "revit_unreachable", "Could not read the current Revit selection.")
 
 
@@ -316,6 +321,7 @@ class Reads:
                 return None
             try:
                 self._views = ViewList.model_validate(await list_views())
+                current().writes.observe_document(self._views.document_id)
             except ValidationError:
                 self._views_error = ApiError(502, "bad_reply", "The view list from Revit has an invalid shape.")
             except ApiError as exc:
@@ -394,8 +400,12 @@ class Reads:
                 rows.extend(batch)
         except RevitQueryError as exc:
             raise ApiError(422, "invalid_spec", str(exc)) from None
-        if len({row["document_id"] for row in rows}) > 1:
+        documents = {row["document_id"] for row in rows}
+        if len(documents) > 1:
+            current().writes.forget_snapshot()
             raise ApiError(409, "document_changed", "The document changed during the element read.")
+        if documents:
+            current().writes.observe_document(documents.pop())
         return rows
 
     async def read_selection(self, ids):
@@ -468,7 +478,8 @@ class Reads:
             # Reconcile can now check even a name beyond the snapshot's 50-name sample.
             names = [row[field] for row in data["items"]]
             summaries = [t for t in self.snapshot.family_types if t.category != category]
-            self.snapshot.family_types = [*summaries, TypeSummary(category=category, names=names, count=len(names))]
+            self.snapshot = self.snapshot.model_copy(update={
+                "family_types": [*summaries, TypeSummary(category=category, names=names, count=len(names))]})
         else:
             executor = RevitQueryExecutor(await current().revit.client())
             options = await executor.get_tool_choices([{**p, "choices_from": source}])

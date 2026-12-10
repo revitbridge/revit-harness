@@ -11,6 +11,7 @@ from dataclasses import replace
 
 from pydantic import ValidationError
 from revit_bridge.revit.capabilities import MethodUnavailable
+from revit_bridge.execution import snapshot_document
 from revit_bridge.spec.gate import GateError, confirmation_invalid
 from revit_bridge.spec.rules import validate_spec
 
@@ -51,7 +52,8 @@ def _validate_card(session, given):
     pack = revit.pack_for(spec)
     if pack is None or pack.name != spec.action.tool:
         raise ApiError(404, "unknown_tool", f"Tool '{spec.action.tool}' not found", tool=spec.action.tool)
-    if not lean_spec.same_json(lean_spec.omitted_defaults(pack, spec.parameters), spec.omitted_defaults):
+    supplied = [p for p in spec.parameters if p.source != "default"]
+    if not lean_spec.same_json(lean_spec.omitted_defaults(pack, supplied), spec.applied_defaults()):
         session.ready_card = session.spec = None
         session.model_card = False
         raise ApiError(409, "card_changed", "Pack defaults changed. Request a new card.")
@@ -99,6 +101,7 @@ async def _open_confirmed_view(revit, session, approval, projection, scope, on_w
         client = await revit.client()
         if view_id is not None:
             doc = await active_document_id(client)
+            current().writes.observe_document(doc)
             if doc is not None and doc != projection["document_id"]:
                 session.ready_card = session.spec = None
                 session.model_card = False
@@ -149,17 +152,45 @@ async def _open_confirmed_view(revit, session, approval, projection, scope, on_w
     return {**reply, "tool": "open_view", "success": reply.get("error") is None}
 
 
-async def _run_confirmed_pack(revit, session, pack, token, projection, on_write_start):
+@asynccontextmanager
+async def _verified_client(revit, session, spec, pack):
     client = await revit.client()
-    if on_write_start is not None:
-        on_write_start()
+    if not spec.snapshot_fingerprint:
+        yield client
+        return
+    try:
+        if check := getattr(revit, "checked_client", None):
+            checked = check(client, spec, pack)
+            yield checked
+            if checked.verification_error:
+                raise checked.verification_error
+        else:
+            snapshot = await revit.snapshot_now(client, [])
+            fingerprint = snapshot_document(snapshot)["fingerprint"]
+            if not fingerprint:
+                raise ApiError(503, "revit_unreachable", "Could not verify the project's fingerprint.")
+            if (fingerprint != spec.snapshot_fingerprint or spec.snapshot_document_id
+                    and spec.snapshot_document_id != snapshot.document.get("document_id")):
+                raise ApiError(409, "card_changed", "The active project changed. Request a new card.")
+            yield client
+    except ApiError as exc:
+        if exc.payload["error"] == "card_changed":
+            session.ready_card = session.spec = None
+            session.model_card = False
+        raise
+
+
+async def _run_confirmed_pack(revit, session, spec, pack, token, projection, on_write_start):
     store = revit.store
     selection_writer = (not pack.read_only and pack.name in SELECTION_WRITERS
                         and revit.pack_origin(pack.name)[0] == "builtin")
     if selection_writer:
         store = BuiltinStore(user_dir=store.user_dir, builtin_dir=store.builtin_dir)
-    result = await revit.run_pack(store=store, client=client, name=projection["tool"],
-                                  params=projection["params"], token=token)
+    async with _verified_client(revit, session, spec, pack) as client:
+        if on_write_start is not None:
+            on_write_start()
+        result = await revit.run_pack(store=store, client=client, name=projection["tool"],
+                                      params=projection["params"], token=token)
     execution = revit.execution_payload(result)
     if execution.get("success"):
         session.ready_card = None
@@ -173,10 +204,10 @@ async def _run_confirmed_code(revit, session, spec, token, projection, on_write_
     run_code = code_runner(revit)
     if run_code is None:
         return {"success": False, "error": "unsupported_addin", "message": written_code.CANNOT_COMPILE}
-    client = await revit.client()
-    if on_write_start is not None:
-        on_write_start()
-    result = await run_code(client=client, code=projection["code"], parameters=projection["parameters"], token=token)
+    async with _verified_client(revit, session, spec, None) as client:
+        if on_write_start is not None:
+            on_write_start()
+        result = await run_code(client=client, code=projection["code"], parameters=projection["parameters"], token=token)
     execution = revit.execution_payload(result)
     if execution.get("success") is True:
         session.ready_card = None
@@ -460,7 +491,7 @@ class Harness:
                         execution = await _run_confirmed_code(revit, session, spec, token, projection, on_write_start)
                 else:
                     async with approval as token:
-                        execution = await _run_confirmed_pack(revit, session, pack, token, projection, on_write_start)
+                        execution = await _run_confirmed_pack(revit, session, spec, pack, token, projection, on_write_start)
             session.confirmed_spec = spec.model_dump(mode="json")
             stream = self._report_turn(session, execution, language or self.language or session.language, read_version)
             async with aclosing(stream):

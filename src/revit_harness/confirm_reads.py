@@ -1,0 +1,76 @@
+"""Use the executor's own fresh precondition/ledger probes to verify the pending card."""
+from collections import deque
+
+from revit_bridge.execution import document_info, preconditions
+
+from revit_harness.errors import ApiError
+from revit_harness.read_client import StampedClient
+
+
+class ConfirmReads(StampedClient):
+    """Collect at the executor's first probe, after its gate, health and sandbox checks."""
+    def __init__(self, client, spec, pack):
+        super().__init__(client)
+        self.spec = spec
+        self.pack = pack
+        self.pending = True
+        self.recording = False
+        self.replies = deque()
+        self.generation = client.connection_generation
+        self.documents = set()
+        self.invalid = False
+        self.verification_error = None
+
+    async def _read(self, method, args, kwargs):
+        if self.pending:
+            self.pending = False
+            self.recording = True
+            try:
+                await self._verify()
+            except ApiError as exc:
+                self.verification_error = exc
+                self.invalid = True
+                # Transport errors stop the bridge's best-effort preconditions before token consumption.
+                raise ConnectionError(str(exc)) from exc
+            except BaseException:
+                self.invalid = True
+                raise
+            finally:
+                self.recording = False
+        if self.invalid or self.generation != self.client.connection_generation:
+            raise ConnectionError("Project verification was interrupted during confirmation.")
+        request = method, args, kwargs
+        if self.recording:
+            if method == "send_code":
+                reply = await super().send_code(*args, **kwargs)
+                self.documents.add(self.document_id)
+            else:
+                reply = await self.client.send_command(*args, **kwargs)
+            self.replies.append((request, reply))
+            return reply
+        if self.replies:
+            expected, reply = self.replies.popleft()
+            if request != expected:
+                self.invalid = True
+                raise RuntimeError("Revit precondition probes changed during confirmation.")
+            return reply
+        return await getattr(self.client, method)(*args, **kwargs)
+
+    async def send_code(self, *args, **kwargs):
+        return await self._read("send_code", args, kwargs)
+
+    async def send_command(self, *args, **kwargs):
+        return await self._read("send_command", args, kwargs)
+
+    async def _verify(self):
+        warnings = []
+        if self.pack is None:
+            document = await document_info(self, warnings)
+        else:
+            _, document = await preconditions(self, self.pack, warnings)
+        if (not document.get("fingerprint") or None in self.documents or not self.documents
+                or any(w.startswith("preconditions skipped:") for w in warnings)):
+            raise ApiError(503, "revit_unreachable", "Could not verify the project's fingerprint.")
+        if (document["fingerprint"] != self.spec.snapshot_fingerprint or len(self.documents) != 1
+                or self.spec.snapshot_document_id and self.spec.snapshot_document_id not in self.documents):
+            raise ApiError(409, "card_changed", "The active project changed. Request a new card.")

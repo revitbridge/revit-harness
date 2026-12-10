@@ -334,7 +334,7 @@ def _diagnostics(check: dict) -> list[str]:
             for d in rows[:MAX_DIAGNOSTICS]]
 
 
-async def propose(args, session, *, fingerprint=None) -> ToolOutcome:
+async def propose(args, session, *, fingerprint=None, document_id=None) -> ToolOutcome:
     """Run the guard and the checks. A refusal is a tool result; success carries the card's event."""
     request = arguments(args)
     if secret_in(args, current().known_secrets()):
@@ -379,7 +379,8 @@ async def propose(args, session, *, fingerprint=None) -> ToolOutcome:
                     action={"kind": "execute_code", "code": code, "code_parameters": []},
                     save={"name": request["name"], "description": request["description"],
                           "code_template": request["template"], "parameters": parameters},
-                    snapshot_fingerprint=fingerprint, language=session.language or "en")
+                    snapshot_fingerprint=fingerprint, snapshot_document_id=document_id,
+                    language=session.language or "en")
     errors = validate_spec(spec, None)
     if errors:
         return refused("invalid_spec", one_line("; ".join(e.message for e in errors), 600))

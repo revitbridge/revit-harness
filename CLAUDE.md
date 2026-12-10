@@ -135,6 +135,14 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   A reminder requires an unchanged count, no overlapping write and an age of at most
   `REPEAT_READ_SECONDS` (300 seconds) on the bound monotonic clock. Keep the timestamp, counter
   and call digest private.
+- Keep one project snapshot on the shared write counter. Reuse it for up to
+  five seconds, or through the end of a validated read batch. A write attempt,
+  failed request, reconnect or observed document switch invalidates it. Keep
+  planner context and selection membership live. Local direct readers verify
+  document identity in the same callback as the approved read. Preserve both
+  live count samples and the bridge validator's receipt and ledger verdict.
+  Verify a model card's recorded fingerprint and document identity on fresh
+  confirm-time probes before dispatch, and reread its pack defaults from disk.
 - The MCP `INSTRUCTIONS` are the whole operating protocol for the calling agent and stay under
   2500 characters. A result that needs a next step says it in `next`; no rule may depend on a
   prompt the designer pastes.

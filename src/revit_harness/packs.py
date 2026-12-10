@@ -8,6 +8,7 @@ from revit_bridge.snapshot.project import ProjectSnapshot, take_snapshot
 from revit_bridge.spec.models import TaskSpec
 
 from revit_harness.errors import ApiError, revit_unreachable
+from revit_harness.read_client import StampedClient
 
 
 # The name becomes a filename in ToolStore.
@@ -73,7 +74,11 @@ def pack_for(spec: TaskSpec, store: ToolStore):
 async def snapshot_now(client, categories: list[str] | None = None) -> ProjectSnapshot:
     """A fresh snapshot for a route that was not given one (same mapping as the MCP tool)."""
     try:
-        return await take_snapshot(client, categories)
+        stamped = StampedClient(client)
+        snapshot = await take_snapshot(stamped, categories)
+        if stamped.document_id:
+            snapshot.document["document_id"] = stamped.document_id
+        return snapshot
     except OSError as exc:                     # refused, timed out, reset: no add-in
         raise revit_unreachable(exc) from None
     except Exception as exc:                   # a bug in the snapshot itself

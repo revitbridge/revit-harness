@@ -1,5 +1,6 @@
 """Execute read-only built-ins from the installed wheel."""
 import asyncio
+from dataclasses import replace
 
 from revit_bridge.capabilities import ToolStore
 from revit_bridge.spec.gate import GateError
@@ -7,6 +8,17 @@ from revit_bridge.spec.rules import reconcile
 
 from revit_harness import ports
 from revit_harness.cards import validate_pack_spec
+from revit_harness.errors import ApiError
+from revit_harness.read_client import INLINE_COUNT, DirectReadClient, element_guard, inline_reader, register_inline_validator
+from revit_harness.snapshots import project_snapshot
+
+
+def _reconcile_read(spec, snapshot, pack):
+    if spec.snapshot_document_id and spec.snapshot_document_id != snapshot.document.get("document_id"):
+        return {"error": "document_changed", "message": "The active document changed. Request the read again."}
+    report = reconcile(spec, snapshot, pack)
+    if not report.ready:
+        return {"error": "not_ready", "reconcile": report.model_dump(mode="json")}
 
 
 def reserve_direct_run(session):
@@ -22,6 +34,16 @@ class BuiltinStore(ToolStore):
     def path_of(self, name):
         path = super().path_of(name)
         return path if path is not None and path.parent == self.builtin_dir else None
+
+
+class DirectReaderStore(BuiltinStore):
+    inline_count = False
+
+    def load(self, name):
+        pack = super().load(name)
+        if self.inline_count and pack and (pack.validator or {}).get("kind") == "count_delta":
+            return replace(pack, validator={**pack.validator, "kind": INLINE_COUNT.kind})
+        return pack
 
 
 def retire_token(gate, token, projection, scope):
@@ -40,7 +62,7 @@ async def try_read(spec, session):
     pack = store.load(name)
     if pack is None or not pack.read_only or revit.pack_origin(name)[0] != "builtin":
         return None
-    readers = BuiltinStore(user_dir=store.user_dir, builtin_dir=store.builtin_dir)
+    readers = DirectReaderStore(user_dir=store.user_dir, builtin_dir=store.builtin_dir)
     pack = readers.load(name)
     if pack is None or not pack.read_only:
         return None
@@ -50,18 +72,50 @@ async def try_read(spec, session):
     errors = validate_pack_spec(spec, pack)
     if errors:
         return {"error": "invalid_spec", "errors": [e.model_dump() for e in errors]}
-    client = await revit.client()
-    report = reconcile(spec, await revit.snapshot_now(client), pack)
-    if not report.ready:
-        return {"error": "not_ready", "reconcile": report.model_dump(mode="json")}
+    bound = {p.name for p in spec.parameters}
+    categories = [source.partition(":")[2] for p in pack.parameters if p["name"] in bound
+                  and (source := p.get("choices_from", "")).startswith("family_types:")]
+    snapshot = await project_snapshot(categories)
+    if refusal := _reconcile_read(spec, snapshot, pack):
+        return refusal
     gate = revit.gate
     confirmer = "host:read-only"
     confirmation = await asyncio.to_thread(gate.issue, spec, confirmed_by=confirmer,
                                           channel=revit.channel, scope=scope)
     projection = spec.execution_projection()
     try:
+        client = await revit.client()
+        # Issuing the gate token yields. Another session can write or reconnect during file I/O.
+        at_dispatch = await project_snapshot(categories, client=client)
+        if at_dispatch is not snapshot:
+            snapshot = at_dispatch
+            if refusal := _reconcile_read(spec, snapshot, pack):
+                return refusal
+        inline = getattr(revit, "inline_reads", False) and inline_reader(snapshot, pack)
+        guards = []
+        for p in pack.parameters:
+            if any(b.name == p["name"] and "tool:element_at_dispatch" in
+                   (b.evidence, getattr(b, "choice_evidence", None)) for b in spec.parameters):
+                guard = element_guard(p, projection["params"][p["name"]], snapshot)
+                if not inline or guard is None:
+                    raise ApiError(409, "not_ready", "Could not verify the supplied element in this project.")
+                guards.append(guard)
+        if inline:
+            if pack.validator:
+                register_inline_validator()
+                readers.inline_count = True
+            client = DirectReadClient(client, snapshot, guards)
         result = await revit.run_pack(store=readers, client=client, name=name,
                                       params=projection["params"], token=confirmation.token)
+        if not result.success:
+            ports.current().writes.forget_snapshot()
+            if inline and client.invalid_choice:
+                raise ApiError(422, "invalid_choice", result.error, evidence_id=result.evidence_id)
+            if inline and client.changed:
+                raise ApiError(409, "document_changed", result.error, evidence_id=result.evidence_id)
         return revit.execution_payload(result)
+    except BaseException:
+        ports.current().writes.forget_snapshot()
+        raise
     finally:
         await asyncio.to_thread(retire_token, gate, confirmation.token, projection, scope)

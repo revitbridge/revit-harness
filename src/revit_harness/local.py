@@ -13,9 +13,13 @@ from revit_bridge.spec.models import TaskSpec
 from revit_harness import packs, views
 from revit_harness.errors import ApiError, revit_unreachable
 from revit_harness.new_tools import NewTools
+from revit_harness.ports import bound_writes
+from revit_harness.read_client import ObservedClient
+from revit_harness.confirm_reads import ConfirmReads
 
 
 class LocalRevit:
+    inline_reads = True
     scope = "local"
     host = "harness"
     channel = "host_ui"
@@ -23,6 +27,7 @@ class LocalRevit:
     def __init__(self, *, client: RevitClient | None = None, store: ToolStore | None = None,
                  gate: Gate | None = None, ledger: Ledger | None = None, new_tools: NewTools | None = None):
         self._client = client
+        self._observed = None
         self.store = store if store is not None else ToolStore()
         self.gate = gate if gate is not None else Gate()
         self.ledger = ledger if ledger is not None else Ledger()
@@ -31,10 +36,16 @@ class LocalRevit:
     async def client(self) -> RevitClient:
         try:
             if self._client is None:
-                return await RevitClientPool.get_client()
-            await self._client.ensure_connected()
-            return self._client
+                client = await RevitClientPool.get_client()
+            else:
+                client = self._client
+                await client.ensure_connected()
+            if self._observed is None or self._observed.client is not client:
+                self._observed = ObservedClient(client)
+            return self._observed
         except OSError as exc:
+            if writes := bound_writes():
+                writes.forget_snapshot()
             endpoint = self._client or RevitSettings.from_env()
             raise revit_unreachable(exc, endpoint=f"{endpoint.host}:{endpoint.port}") from None
 
@@ -75,6 +86,7 @@ class LocalRevit:
             await self._client.disconnect()
 
     snapshot_now = staticmethod(packs.snapshot_now)
+    checked_client = ConfirmReads
     require_tool_name = staticmethod(packs.require_tool_name)
     execution_payload = staticmethod(packs._execution_payload)
 
