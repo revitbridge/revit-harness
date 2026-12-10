@@ -23,7 +23,7 @@ from revit_bridge.spec.gate import Gate
 from revit_bridge.spec.models import TaskSpec
 
 from revit_harness import llm, models
-from revit_harness.config_file import ConfigError
+from revit_harness.config_file import ConfigError, is_secret_key
 from revit_harness.entry import Entry
 from revit_harness.document_changes import ChangeHistory
 from revit_harness.llm import CallStats, ModelTarget, ProviderMemory, ToolCall
@@ -310,15 +310,14 @@ class Ports:
     def known_secrets(self) -> frozenset[str]:
         """Key values this harness knows: what the host listed, the two environment keys and the
         keys of the model port's models file, read now so a rotated key is seen."""
-        keys = {*self.secrets(), os.environ.get("LLM_API_KEY", "").strip(),
-                os.environ.get("REVIT_BRIDGE_TOKEN", "").strip()}
+        keys = {*models.configured_keys().values(), *self.secrets()}
         entries = getattr(getattr(self.models, "models", None), "entries", None) or {}
         for entry in entries.values():
             try:
                 keys.add(entry.api_key())
             except Exception:  # noqa: BLE001 - a custom entry without a key is not a reason to fail the check
                 continue
-        return frozenset(key for key in keys if isinstance(key, str) and key)
+        return frozenset(key for key in keys if is_secret_key(key))
 
     @cached_property
     def accepts_view_id(self) -> bool:

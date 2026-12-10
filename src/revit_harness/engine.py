@@ -423,7 +423,8 @@ class Harness:
             try:
                 attachments = parse_context([] if context is ... else context, images=self.options.images)
             except ValueError as exc:
-                raise ApiError(422, "invalid_args", str(exc)) from None
+                # Delegate reserves invalid_args for a failed planner/coder proposal.
+                raise ApiError(422, "invalid_arguments" if self.options.delegate else "invalid_args", str(exc)) from None
             stream = _drive(self._profile(profile), self._options(unattended), session, text, attachments, answers=answers,
                             language=language or self.language, run_label=run_label)
             async with aclosing(stream):

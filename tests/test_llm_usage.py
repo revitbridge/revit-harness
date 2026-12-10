@@ -188,20 +188,19 @@ def test_a_refusal_is_remembered_only_once_the_retry_is_accepted(monkeypatch):
 
 
 def test_the_memory_is_per_address_and_model(monkeypatch):
-    """One gateway, several providers behind it: a model that refuses the option does not
-    switch usage off for the others."""
+    """Mutation: let one model's refusal of the usage option disable it for a different model or address."""
     seen = _scripted(monkeypatch, [(400, '{"error": "Unrecognized request argument supplied: stream_options"}')])
-    refusing = LLMSettings(base_url="https://gateway.example/v1", model="old-model", api_key="k")
+    refusing = LLMSettings(base_url="https://gateway.example/v1", model="old-model", api_key="fake-key")
     stats = CallStats()
     asyncio.run(_collect(refusing, stats))
     assert stats.retried and stats.accepted and len(seen) == 2
     assert set(llm_module._REFUSES_USAGE_OPTION) == {("https://gateway.example/v1/chat/completions", "old-model")}
     asyncio.run(_collect(refusing, CallStats()))
     assert "stream_options" not in seen[2]        # remembered for this address and model
-    other_model = LLMSettings(base_url="https://gateway.example/v1", model="new-model", api_key="k")
+    other_model = LLMSettings(base_url="https://gateway.example/v1", model="new-model", api_key="fake-key")
     asyncio.run(_collect(other_model, CallStats()))
     assert "stream_options" in seen[3]            # same gateway, another model: still asked
-    other_address = LLMSettings(base_url="https://other.example/v1", model="old-model", api_key="k")
+    other_address = LLMSettings(base_url="https://other.example/v1", model="old-model", api_key="fake-key")
     asyncio.run(_collect(other_address, CallStats()))
     assert "stream_options" in seen[4]
 

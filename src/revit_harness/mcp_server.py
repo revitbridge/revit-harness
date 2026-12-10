@@ -29,7 +29,9 @@ from revit_harness.cards import (
     code_opaque, csharp_lines, escape_controls, line_json, wrapped_field,
 )
 from revit_harness.errors import ApiError
+from revit_harness.events import TOOL_ERROR_TEXT
 from revit_harness.llm import LLMError
+from revit_harness.models import configured_keys, short_key_notes
 from revit_harness.packs import ranked_tools, tool_row
 from revit_harness.project_grants import GrantChanged, Project, ProjectGrants, project_from_roots
 from revit_harness.service import (
@@ -74,16 +76,27 @@ INSTRUCTIONS = (
 DELEGATE_STOPS = ("planner_budget", "no_tool_fits", "planner_output_cut", "model_calls", "coder_not_configured",
                   "invalid_args", "model_not_configured", "provider_error", "empty_reply", "lean_unsupported",
                   "turn_budget", "no_vision_model", "request_failed")
+DELEGATE_HOST_FAILURES = frozenset({
+    "bad_reply", "capture_failed", "harness_error", "no_dry_run", "revit_unreachable", "snapshot_failed",
+    "turn_error", "views_read_failed",
+})
+DELEGATE_RETRY = frozenset({
+    "approval_mode_pending", "approval_mode_unanswered", "card_changed", "document_changed", "form_changed",
+    "form_limit", "images_disabled", "invalid_answers", "invalid_approval_reply", "invalid_arguments",
+    "invalid_message", "invalid_spec", "lean_needs_person", "no_open_form", "selection_changed",
+    "sessions_full", "turn_in_progress", "turn_interrupted", "unknown_element", "unknown_profile", "unknown_session",
+})
 DELEGATE_FALLBACK = ("when stop_code is one of " + ", ".join(DELEGATE_STOPS)
                      + ", or for a single follow-up check the designer requested")
 DELEGATE_REPORT = ("A harness_request answer by itself never changes Revit. Report a change only from a "
-                   "harness_confirm or harness_call result that carries an execution.")
+                   "harness_confirm, harness_call or harness_code result that carries an execution.")
 DELEGATE_CODE_REVIEW = "For a code card, read the code and confirm it does only what the designer asked."
 DELEGATE_INSTRUCTIONS = (
     "Send the designer's message in their own words to harness_request first, with any context items. "
     "The harness planner reads Revit, chooses tools and writes code when enabled. Do not read Revit yourself "
     "or re-derive its results. Use harness_call or harness_code yourself " + DELEGATE_FALLBACK + ". "
-    "Never resend a stopped request. In harness_call, name every derived parameter in derived. Never present "
+    "Never resend a stopped request. On an error, follow next. Resolve the session's pending card or form first. "
+    "In harness_call, name every derived parameter in derived. Never present "
     "a derived value as stated. Use harness_status for connection checks.\n"
     "Relay forms and cards. For a returned question, use harness_answer with what the designer already said, "
     "or ask the designer. Never choose for them. Check each card's tool, values and elements against the "
@@ -540,6 +553,9 @@ TURN_RESULT = {
                   "description": "Calls, tokens and milliseconds grouped by role and model. Session totals on status."},
     },
 }
+DELEGATE_TURN_RESULT = {**TURN_RESULT, "properties": {**TURN_RESULT["properties"], "wrote": {
+    "type": "boolean", "description": "The harness reports false on delegate requests and answers. "
+                                      "These turns can read and prepare cards but never write."}}}
 CONFIG_RESULT = {
     "type": "object",
     "required": ["profile", "roles", "revit_reachable", "confirm_mode"],
@@ -552,6 +568,7 @@ STATUS_RESULT = {
     "type": "object",
     "oneOf": [CONFIG_RESULT, TURN_RESULT],
     "properties": {
+        "notes": {"type": "array", "items": {"type": "string"}},
         "route": {"enum": ["direct", "delegate"]},
         "planner_code": {"type": "boolean", "description": "Whether the owner enables planner-written code."},
         "document": {"type": "object", "description": "Document clock and observed changes on a capable add-in.",
@@ -678,6 +695,8 @@ class MCPHost:
                 limits = VALUE_LIMITS if model is Call else VALUE_LIMITS + " " + CODE_LIMITS
                 description = limits + " " + description
             output = STATUS_RESULT if model is Status else TOOLS_RESULT if model is Tools else TURN_RESULT
+            if self.route == "delegate" and model in (Request, Answer):
+                output = DELEGATE_TURN_RESULT
             tools.append(types.Tool(name=name, description=description, input_schema=schema,
                                     output_schema=output,
                                     annotations=types.ToolAnnotations(read_only_hint=model in (Status, Tools),
@@ -706,6 +725,10 @@ class MCPHost:
                 with phase("prepare"):
                     args = model.model_validate(params.arguments or {})
             except ValidationError as exc:
+                if delegate is not None:
+                    supplied = (params.arguments or {}).get("session_id")
+                    if self.service.has_thread(supplied):
+                        session_id = supplied
                 detail = argument_error(exc, model)
                 if model is Call and "calls" in (params.arguments or {}):
                     issues = []
@@ -753,6 +776,10 @@ class MCPHost:
                 result["auto"] = {"budget": self.budget.limit, "used": self.budget.used}
             if isinstance(args, Status) and result.get("state") != "error":
                 result.update(route=self.route, planner_code=self.h.options.entry.planner_code)
+                keys = configured_keys(getattr(self.h.ports.models, "models", None))
+                self.redactor.add(*keys.values())
+                if notes := short_key_notes(keys):
+                    result["notes"] = notes
                 async with self.h.bound():
                     try:
                         client = await self.h.ports.revit.client()
@@ -774,17 +801,37 @@ class MCPHost:
         with phase("response_build"):
             if delegate is not None:
                 result.update(delegate)
-                code = result.get("code")
-                if "card" not in result and "form" not in result:
-                    if code in DELEGATE_STOPS:
-                        step = repeat_advice(attached=False) + " " if result.get("repeated_run") else ""
-                        result.update(stop_code=code, next=step + NEXT_NO_PLANNER)
-                    elif result.get("state") == "error" and "next" not in result:
-                        # Port/service failures retain their own code. Pending forms keep their retry instruction.
-                        result.update(stop_code="request_failed", next=NEXT_NO_PLANNER)
+                self.delegate_next(result)
             result = self.redactor.clean(result)
+            if delegate and "last_tool_error" in result:
+                result["last_tool_error"] = result["last_tool_error"][:TOOL_ERROR_TEXT]
             return types.CallToolResult(structured_content=result, is_error=result.get("state") == "error",
                                         content=[types.TextContent(text=line_json(result))])
+
+    def delegate_next(self, result):
+        code = result.get("code")
+        if not code:
+            return
+        sid = result["session_id"]
+        if pending := self.service.pending_decision(sid):
+            kind, ident = pending
+            action = ("Confirm or decline this card first with harness_confirm or harness_decline."
+                      if kind == "card" else "Answer this form first with harness_answer.")
+            wait = "Wait for the running turn to finish. " if code == "turn_in_progress" else ""
+            result["next"] = f"{wait}The {kind} {ident} of session {sid} is still pending. {action}"
+        elif code in DELEGATE_STOPS or code in DELEGATE_HOST_FAILURES:
+            step = repeat_advice(attached=False) + " " if result.get("repeated_run") else ""
+            result.update(stop_code=code if code in DELEGATE_STOPS else "request_failed", next=step + NEXT_NO_PLANNER)
+        elif code in DELEGATE_RETRY:
+            if code in ("turn_in_progress", "sessions_full"):
+                result["next"] = "Wait for a running turn to finish, then send the call again."
+            elif code in ("approval_mode_pending", "approval_mode_unanswered", "form_limit") and result.get("next"):
+                return  # Keep the client's instructions for collecting or reopening its form.
+            else:
+                result["next"] = "Correct the call and send it again."
+        else:
+            # An embedding port may supply a domain-specific error. It cannot authorize a handoff.
+            result["next"] = "Check the reported error and session status before continuing."
 
     def scope_ticket(self, ctx, args, key):
         # Bind a continuation to the connection, root generation and exact invocation. Only a

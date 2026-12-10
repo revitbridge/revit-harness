@@ -156,7 +156,11 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   and `roles.coder` configured, that function hands the designer's request, planner brief and
   bounded host facts to the coder. Only the coder receives `write_code` and its repair
   diagnostics. Redact known keys in message text at the shared planner, coder and looker
-  request boundary. Without a coder role, preserve the planner's request bytes except for redaction.
+  request boundary. Accept model keys and bridge tokens of any length at their endpoints.
+  Only register keys of eight or more characters for redaction, including host-supplied keys.
+  For shorter values, `doctor` and `harness_status` name the variable in a note that
+  the value can appear in output. Keep readiness independent of key length.
+  Without a coder role, preserve the planner's request bytes except for redaction.
   An embedding model port can opt in with `coder_configured` and `resolve("coder")`.
   Braces in written code that name
   no declared parameter are the author's C#: never refuse them, and render the first run from
@@ -227,7 +231,10 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   returns final text and complete forms and cards. Keep intermediate read results with the planner,
   including on exhaustion and repeats. Delegate reports write execution and the last failed tool run
   independently of model text. Every delegate planning stop names its `stop_code` and hands the
-  task back through `next`. A last-call handoff keeps its bounded reason and nearest tools.
+  task back through `next`. Before issuing a stop, check the live session's
+  ready card and open question. Give a pending decision priority and identify
+  it and its session in `next`. Only listed planning and host failures permit
+  a handoff. Caller errors give retry instructions. A last-call handoff keeps its bounded reason and nearest tools.
   Read code cards against the requested change before confirming. A result that needs a next step says it in `next`; no rule may depend on a
   prompt the designer pastes.
 - Ask for approval in the MCP client: a request during the call for clients before
@@ -292,6 +299,6 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   from `--client-name` if supplied, otherwise from the client's `initialize`.
 - Use httpx for OpenAI-compatible HTTP. Do not use a vendor LLM SDK.
 - Access Revit only through the published `revit_bridge` package.
-- Read API keys only from the environment. Never put a key in a file, log, event or trace.
+- Read configured API keys only from the environment. Redact known secrets in files, logs, events and traces.
 - Use ASCII typographic symbols in code. Preserve functional Chinese literals.
 - The only Markdown files are README.md, CHANGELOG.md and CLAUDE.md.

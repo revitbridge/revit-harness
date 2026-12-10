@@ -2,7 +2,7 @@
 
 For a person or another program that has to decide whether this install can be
 used. It always prints the whole report: a missing model, key or Revit is an
-item in it, not a reason to stop. It never prints a key and changes nothing.
+item in it, not a reason to stop. It reports key availability by variable name.
 """
 from __future__ import annotations
 
@@ -14,20 +14,22 @@ from pathlib import Path
 
 from revit_harness import __version__
 from revit_harness.config_file import ConfigError
+from revit_harness.models import configured_keys, load_models, short_key_notes
 
 VERIFY = ("To verify this install, read this report (revit-harness doctor --json, or the MCP tool "
           "harness_status). Do not read the source, import revit_harness or connect to Revit yourself.")
 
 
-def model_report(models_file, allow_http, harness_file=None):
-    """Model routing with key presence only, or the configuration error in plain words."""
+def model_report(models_file, allow_http, harness_file=None, *, keys=None):
+    """Report routing or configuration errors. Collect configured keys for cleaning the full report."""
     from revit_harness import cli
-    from revit_harness.models import load_models
     from revit_harness.profiles import load_harness
 
     try:
         models = load_models(models_file or Path("models.yml"), explicit=models_file is not None,
                              allow_http=allow_http)
+        if keys is not None and models:
+            keys.update(configured_keys(models))
         registry = load_harness(harness_file or Path("harness.yml"), explicit=harness_file is not None)
         cli._profiles(registry, models)  # the same validation the server runs at startup
         profile = registry.profile(registry.default or "lean")
@@ -35,8 +37,8 @@ def model_report(models_file, allow_http, harness_file=None):
     except (ConfigError, KeyError) as exc:
         return {"ok": False, "source": str(models_file) if models_file else "environment",
                 "error": str(exc) or "Unknown harness profile."}
-    report = {"ok": roles["planner"]["key"] == "set", "source": str(models_file) if models_file else
-              ("models.yml" if models else "environment"), "roles": roles}
+    report = {"ok": roles["planner"]["key"] == "set", "source": str(models.path) if models else "environment",
+              "roles": roles}
     if not report["ok"]:
         report["error"] = "The planner's API key is not set in the environment."
     elif roles.get("coder", {}).get("key") == "missing":
@@ -109,11 +111,14 @@ def next_steps(models, revit):
 
 
 async def report(models_file=None, harness_file=None, allow_http=False, host=None, port=None):
+    from revit_harness.trace import Redactor
+
     allow_http = allow_http or os.environ.get("LLM_ALLOW_HTTP") == "1"
-    models = model_report(models_file, allow_http, harness_file)
+    keys = configured_keys()
+    models = model_report(models_file, allow_http, harness_file, keys=keys)
     revit = await revit_report(host, port)
     usable = revit["reachable"] and not revit.get("refused")
-    return {
+    data = {
         "revit_harness": __version__,
         "executable": str(Path(sys.argv[0]).resolve()) if sys.argv and sys.argv[0] else sys.executable,
         "python": sys.executable,
@@ -125,6 +130,9 @@ async def report(models_file=None, harness_file=None, allow_http=False, host=Non
         "next": next_steps(models, revit),
         "how_to_verify": VERIFY,
     }
+    if notes := short_key_notes(keys):
+        data["notes"] = notes
+    return _clean_values(data, Redactor(*keys.values()))
 
 
 def text(data):
@@ -147,6 +155,7 @@ def text(data):
     ready = data["ready"]
     lines.append(f"Ready: requests in words {'yes' if ready['requests_in_words'] else 'no'}, "
                  f"structured calls {'yes' if ready['structured_calls'] else 'no'}")
+    lines.extend(f"Note: {note}" for note in data.get("notes", []))
     lines.extend(f"Next: {step}" for step in data["next"])
     return "\n".join(lines)
 
@@ -154,13 +163,8 @@ def text(data):
 def command(args):
     import json
 
-    from revit_harness.trace import Redactor
-
     data = asyncio.run(report(args.models, args.harness, args.allow_http, args.host, args.port))
-    redactor = Redactor()
-    redactor.add(os.environ.get("LLM_API_KEY", "").strip(), os.environ.get("REVIT_BRIDGE_TOKEN", "").strip())
     code = 0 if data["models"]["ok"] and data["ready"]["requests_in_words"] else 1
-    data = _clean_values(data, redactor)
     print(json.dumps(data, ensure_ascii=False) if args.json else text(data))
     return code
 

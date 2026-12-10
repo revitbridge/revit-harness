@@ -13,7 +13,7 @@ from pathlib import Path
 import httpx
 
 from revit_harness.config_file import (
-    ConfigError, ENTRY_NAME, SHOWN_NAME, entry_label, read_config_file, shown_field,
+    ConfigError, ENTRY_NAME, SHOWN_NAME, entry_label, is_secret_key, read_config_file, shown_field,
 )
 from revit_harness.llm import (
     APIS, MAX_TOKENS_PARAMS, REASONING_EFFORTS, RESPONSES_API, LLMSettings, ModelTarget, has_credential,
@@ -70,6 +70,20 @@ class ModelsFile:
 
     def entry(self, role: str) -> ModelEntry:
         return self.entries[self.roles[role]]
+
+
+def configured_keys(models: ModelsFile | None = None) -> dict[str, str]:
+    """Current credentials by variable name, including entries outside the active profile."""
+    keys = {name: os.environ.get(name, "").strip() for name in ("LLM_API_KEY", "REVIT_BRIDGE_TOKEN")}
+    if models:
+        keys.update((entry.api_key_env, entry.api_key()) for entry in models.entries.values())
+    return keys
+
+
+def short_key_notes(keys: Mapping[str, str]) -> list[str]:
+    return [f"{name} is too short to be treated as a secret and will not be hidden in output."
+            for name, key in keys.items() if key and not is_secret_key(key)]
+
 
 def _looks_secret(name) -> bool:
     return isinstance(name, str) and any(word in name.lower() for word in _SECRET_WORDS)

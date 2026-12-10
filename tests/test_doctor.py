@@ -111,16 +111,19 @@ def test_model_ready_but_revit_away(no_model, monkeypatch, capsys):
 @pytest.mark.parametrize("key", ["x", "e", "revit"])
 @pytest.mark.parametrize("as_json", [True, False])
 def test_a_short_key_does_not_break_the_report(no_model, monkeypatch, revit, capsys, key, as_json):
-    """Mutations: redact field names (the report then crashes) or stop redacting values."""
+    """Mutations: redact field names or ordinary text, or report a placeholder as a readiness error."""
     monkeypatch.setenv("LLM_API_KEY", key)
     monkeypatch.setenv("LLM_MODEL", "scripted")
     monkeypatch.setenv("LLM_BASE_URL", "https://fake.example/v1")
     assert cli.main(["doctor"] + (["--json"] if as_json else [])) == 0
     out = capsys.readouterr().out
+    note = "LLM_API_KEY is too short to be treated as a secret and will not be hidden in output."
     if as_json:
-        assert {"executable", "revit", "ready", "models"} <= set(json.loads(out))
+        data = json.loads(out)
+        assert {"executable", "revit", "ready", "models"} <= set(data)
+        assert data["notes"] == [note] and data["ready"] == {"requests_in_words": True, "structured_calls": True}
     else:
-        assert out.startswith("revit-harness ")
+        assert out.startswith("revit-harness ") and "Note: " + note in out
 
 
 def test_values_are_redacted(monkeypatch):

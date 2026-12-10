@@ -1,6 +1,8 @@
 """Role routing through the model transport, MCP approval and the local Revit fake."""
+import asyncio
 import hashlib
 import json
+import logging
 from dataclasses import replace
 from itertools import count
 from types import SimpleNamespace
@@ -50,6 +52,25 @@ def models_file(tmp_path, monkeypatch):
         path.write_text(json.dumps(config), encoding="utf-8")
         return path
     return configure
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("name", ["LLM_API_KEY", "FAKE_CODER_KEY", "REVIT_BRIDGE_TOKEN"])
+async def test_doctor_and_status_note_short_keys_without_changing_readiness(server, models_file, monkeypatch, capsys, name):
+    """Mutation: reject a placeholder, omit a variable from either report or disclose its value in the note."""
+    path = models_file()
+    key = "fake007"
+    monkeypatch.setenv(name, key)
+    note = f"{name} is too short to be treated as a secret and will not be hidden in output."
+    async with connect(server(models=path)) as client:
+        status = await call(client, "status")
+    assert status["notes"] == [note] and key not in compact(status)
+    assert status["revit_reachable"] and "model_error" not in status
+    assert await asyncio.to_thread(cli.main, ["doctor", "--models", str(path), "--json"]) == 0
+    out = capsys.readouterr()
+    report = json.loads(out.out)
+    assert report["notes"] == [note] and key not in out.out + out.err
+    assert report["ready"] == {"requests_in_words": True, "structured_calls": True}
 
 
 @pytest.mark.anyio
@@ -362,6 +383,132 @@ async def test_each_delegate_stop_hands_control_to_caller(server, models_file, m
 
 
 @pytest.mark.anyio
+async def test_direct_last_call_handoff_keeps_direct_limit_response(server, model, models_file, compiling):
+    """Mutation: apply delegate no_tool_fits to direct, or spend a fifth call on the coder."""
+    model.turns.extend([READ] * 3 + [handoff()])
+    async with connect(server(models=models_file(), route="direct", planner_code=True)) as client:
+        result = await call(client, "request", message=ARGS["task"])
+    assert [r["model"] for r in model.requests] == ["dispatch-model"] * 4
+    assert "limit of 4 model requests" in result["text"] and "Do not send this request again" in result["text"]
+    assert result["ran_tools"] and result["nearest_tools"]
+    assert not {"no_tool_fits", "stop_code", "wrote"}.intersection(result)
+
+
+@pytest.mark.anyio
+async def test_looker_requires_room_for_planner_and_reports_model_calls(server, model, tmp_path):
+    """Mutation: use the direct looker budget code on delegate, or spend the planner's final call on the looker."""
+    profile = tmp_path / "harness.yml"
+    profile.write_text("profiles: {lean: {base: lean, budget: {model_calls: 1}}}", encoding="ascii")
+    async with connect(server(models=settings(tmp_path, "looker"), harness=profile, route="delegate")) as client:
+        result = await call(client, "request", message="Inspect", context=[IMAGE])
+    assert result["code"] == result["stop_code"] == "model_calls" and not model.requests
+    assert result["next"] == mcp_server.NEXT_NO_PLANNER
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("placeholder", ["1234", 'q"u"o"t'])
+async def test_planner_preserves_placeholders_and_redacts_other_role_key(server, models_file, model, revit,
+                                                                        monkeypatch, tmp_path, placeholder):
+    """Mutations: redact an ID or escaped placeholder, drop the auth header, or leak the coder key in text or trace."""
+    path = models_file()
+    secret = "fake-key"
+    monkeypatch.setenv("FAKE_DISPATCH_KEY", placeholder)
+    monkeypatch.setenv("FAKE_CODER_KEY", secret)
+    message = f"Compare views 1234 and 51234 for {placeholder}."
+    label = f"Plan {placeholder} {secret}"
+    revit.handler = model_handler(view_rows=[
+        {"Id": n, "Name": label, "Type": "FloorPlan", "Level": None} for n in (1234, 51234)])
+    headers = []
+
+    def respond(request):
+        headers.append(request.headers["Authorization"])
+        return model._handle(request)
+
+    model.transport = httpx.MockTransport(respond)
+    model.turns.extend([READ, text_turn("View 51234 " + secret)])
+    traces = tmp_path / "requests"
+    async with connect(server(models=path, route="delegate", trace_requests=traces)) as client:
+        result = await call(client, "request", message=message)
+    first, second = model.requests
+    assert headers == ["Bearer " + placeholder] * 2
+    assert first["messages"][-1]["content"].split("\n\n", 1)[0] == message
+    read = json.loads(second["messages"][-1]["content"])
+    assert [(row["id"], row["name"]) for row in read["items"]] == [
+        (n, f"Plan {placeholder} [redacted]") for n in (1234, 51234)]
+    assert result["text"] == "View 51234 [redacted]" and secret not in compact([model.requests, result])
+    captures = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(traces.glob("*.json"))]
+    assert [c["request"] for c in captures] == model.requests
+    assert captures[-1]["reply"] == result["text"] and secret not in compact(captures)
+
+
+@pytest.mark.anyio
+async def test_mixed_keys_in_card_prompt_logs_and_doctor(server, models_file, model, revit, monkeypatch, capsys):
+    """Mutations: hide a numeric placeholder on any output, or register only the active model's key."""
+    path = models_file()
+    monkeypatch.setenv("FAKE_DISPATCH_KEY", "1234")
+    monkeypatch.setenv("FAKE_CODER_KEY", "fake-key")
+    label = "Plan 51234 / fake-key"
+    shown = "Plan 51234 / [redacted]"
+    original = revit.handler
+
+    def version(request):
+        reply = original(request)
+        if request["method"] == "get_bridge_capabilities":
+            reply["result"]["addin_version"] = label
+        return reply
+
+    revit.handler = version
+    assert await asyncio.to_thread(cli.main, ["doctor", "--models", str(path), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["revit"]["addin_version"] == shown
+    host = server(models=path)
+    with host.output.logs():
+        logging.getLogger("revit_harness").warning(label)
+    assert capsys.readouterr().err.strip() == shown
+    prompts = []
+
+    async def decline(ctx, params):
+        prompts.append(params.message)
+        return types.ElicitResult(action="decline")
+
+    model.turns.append(tool_turn(("run", {"tool": "create_level", "params": {"name": label, "elevation": 0},
+                                         "task": "Prepare a level."})))
+    async with connect(host, decline) as client:
+        result = await call(client, "request", message="Prepare a level.")
+        assert result["state"] == "card", result["text"]
+        assert shown in result["card"]["card"] and "fake-key" not in compact(result)
+        status = await call(client, "status", session_id=result["session_id"])
+        assert status["notes"] == ["FAKE_DISPATCH_KEY is too short to be treated as a secret and will not be hidden in output."]
+        await call(client, "confirm", session_id=result["session_id"])
+    prompt, = prompts
+    assert shown in prompt and "fake-key" not in prompt
+
+
+@pytest.mark.anyio
+async def test_one_character_key_preserves_mcp_request_output_schema(server, model, monkeypatch):
+    """Mutation: replace x in the required text field or in its value before MCP output validation."""
+    monkeypatch.setenv("LLM_API_KEY", "x")
+    model.turns.append(text_turn("Next text."))
+    async with connect(server()) as client:
+        # ClientSession.call_tool validates successful results against the advertised output schema.
+        result = await call(client, "request", message="Explain the next step.")
+    assert result["state"] == "answered" and result["text"] == "Next text."
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("key", ['fake"key1234', "fake\\key1234"])
+async def test_planner_view_ids_survive_redaction_of_json_escaped_key(server, model, revit, monkeypatch, key):
+    """Mutation: redact part of a view ID, or miss a key whose quote or backslash was escaped in JSON."""
+    monkeypatch.setenv("REVIT_BRIDGE_TOKEN", key)
+    rows = [{"Id": n, "Name": "Plan " + key, "Type": "FloorPlan", "Level": None} for n in (1234, 51234)]
+    revit.handler = with_check_code(model_handler(view_rows=rows))
+    model.turns.extend([READ, text_turn("Done.")])
+    async with connect(server(route="delegate")) as client:
+        assert (await call(client, "request", message="List the views."))["text"] == "Done."
+    read = json.loads(model.requests[1]["messages"][-1]["content"])
+    assert [(row["id"], row["name"]) for row in read["items"]] == [(1234, "Plan [redacted]"), (51234, "Plan [redacted]")]
+
+
+@pytest.mark.anyio
 async def test_planner_read_and_coder_inputs_redact_other_roles_keys(server, models_file, model, revit, monkeypatch):
     """Mutation: expose a configured key in a read, note, brief, referenced host fact or repair diagnostic."""
     rows = [{"Id": 301, "Name": "Plan " + FAKE_KEY, "Type": "FloorPlan", "Level": None}]
@@ -401,20 +548,21 @@ async def test_looker_redacts_other_known_key_without_changing_image(server, mod
 
 @pytest.mark.anyio
 async def test_oversize_brief_refused_and_nonread_context_fact_bounded(server, models_file, model, compiling, monkeypatch):
-    """Mutation: accept 2001 brief characters, discard a valid 2000 or bound the fact before expanding redactions."""
-    def brief(size):
-        return tool_turn(("no_tool_fits", {"reason": "B" * size, "considered": [], "facts": ["attached context"]}))
-    model.turns.extend([brief(2001), brief(2000), tool_turn(("write_code", ARGS))])
-    monkeypatch.setenv("REVIT_BRIDGE_TOKEN", "fake!")
+    """Mutation: accept 2001 brief characters or bound the brief and fact only before redaction expands them."""
+    def brief(reason):
+        return tool_turn(("no_tool_fits", {"reason": reason, "considered": [], "facts": ["attached context"]}))
+    key = "fake-123"
+    model.turns.extend([brief("B" * 2001), brief(key * 250), tool_turn(("write_code", ARGS))])
+    monkeypatch.setenv("REVIT_BRIDGE_TOKEN", key)
     async with connect(server(models=models_file(), route="delegate")) as client:
-        result = await call(client, "request", message=ARGS["task"], context=[{"type": "text", "text": "fake!" * 800}])
+        result = await call(client, "request", message=ARGS["task"], context=[{"type": "text", "text": key * 500}])
     assert result["state"] == "card"
     _, retry, coder = model.requests
     assert "brief exceeds 2000" in retry["messages"][-1]["content"]
     task = json.loads(coder["messages"][1]["content"])
     fact = task["facts"]["attached context"]
-    assert task["brief"] == "B" * 2000 and fact["truncated"] and len(compact(fact)) <= 4000 < fact["chars"]
-    assert "[redacted]" in fact["preview"] and "fake!" not in fact["preview"]
+    assert task["brief"] == "[redacted]" * 200 and fact["truncated"] and len(compact(fact)) <= 4000 < fact["chars"]
+    assert "[redacted]" in fact["preview"] and key not in fact["preview"]
 
 
 @pytest.mark.anyio

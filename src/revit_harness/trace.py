@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from revit_harness import ports
+from revit_harness.config_file import is_secret_key
 from revit_harness.llm import REASONING_TEXT_CHARS, _count as llm_count, clean_surrogates
 
 
@@ -55,7 +56,7 @@ class Redactor:
         self.add(*keys)
 
     def add(self, *keys):
-        self.keys.update(key for key in keys if key)
+        self.keys.update(key for key in keys if is_secret_key(key))
 
     def spelled(self, text):
         """Redact keys written with character escapes. The bridge renders a string default into

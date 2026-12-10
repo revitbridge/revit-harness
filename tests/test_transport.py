@@ -9,7 +9,7 @@ from revit_harness.llm import LLMError, LLMSettings
 
 
 def test_stream_completion_parses_openai_sse(monkeypatch):
-    """The httpx layer: SSE deltas become tokens, error statuses become LLMError."""
+    """Mutation: drop an SSE delta, send the wrong bearer token, or expose the refused credential."""
     body = (
         'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n'
         'data: {"choices":[{"delta":{"content":"A"}}]}\n\n'
@@ -21,7 +21,7 @@ def test_stream_completion_parses_openai_sse(monkeypatch):
     def handler(request: httpx.Request) -> httpx.Response:
         captured["url"] = str(request.url)
         captured["auth"] = request.headers.get("authorization")
-        if request.headers.get("authorization") == "Bearer bad":
+        if request.headers.get("authorization") == "Bearer fake-bad-key":
             return httpx.Response(401, text='{"error":"bad key"}')
         return httpx.Response(200, text=body, headers={"content-type": "text/event-stream"})
 
@@ -37,17 +37,17 @@ def test_stream_completion_parses_openai_sse(monkeypatch):
         settings = LLMSettings(base_url="https://api.example/v1", model="m", api_key=key)
         return [t async for t in llm_module.stream_completion(settings, [{"role": "user", "content": "x"}])]
 
-    assert asyncio.run(collect("good")) == ["A", "B"]
+    assert asyncio.run(collect("fake-good-key")) == ["A", "B"]
     assert captured["url"] == "https://api.example/v1/chat/completions"
-    assert captured["auth"] == "Bearer good"
+    assert captured["auth"] == "Bearer fake-good-key"
 
     with pytest.raises(LLMError) as exc:
-        asyncio.run(collect("bad"))
+        asyncio.run(collect("fake-bad-key"))
     assert exc.value.status == 502 and "HTTP 401" in str(exc.value) and "Bearer" not in str(exc.value)
 
 
 def test_a_trickling_endpoint_cannot_hold_a_call_forever(monkeypatch):
-    """Every chunk arrives well inside the per-read timeout; the call as a whole still ends."""
+    """Mutation: enforce only a per-read timeout and allow a trickling stream to run past the deadline."""
     monkeypatch.setattr(llm_module, "MODEL_CALL_DEADLINE", 0.5)
 
     async def trickle():
@@ -69,7 +69,7 @@ def test_a_trickling_endpoint_cannot_hold_a_call_forever(monkeypatch):
     monkeypatch.setattr(llm_module.httpx, "AsyncClient", patched)
 
     async def collect():
-        settings = LLMSettings(base_url="https://api.example/v1", model="m", api_key="k")
+        settings = LLMSettings(base_url="https://api.example/v1", model="m", api_key="fake-key")
         got = []
         async for item in llm_module.stream_completion(settings, [{"role": "user", "content": "x"}]):
             got.append(item)
@@ -83,7 +83,7 @@ def test_a_trickling_endpoint_cannot_hold_a_call_forever(monkeypatch):
 
 
 def test_a_redirect_from_the_model_endpoint_is_not_followed(monkeypatch):
-    """A public endpoint answering 302 to an internal address must not become a request there."""
+    """Mutation: follow a model endpoint's redirect to another address."""
     seen: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -100,7 +100,7 @@ def test_a_redirect_from_the_model_endpoint_is_not_followed(monkeypatch):
     monkeypatch.setattr(llm_module.httpx, "AsyncClient", patched)
 
     async def collect():
-        settings = LLMSettings(base_url="https://8.8.8.8/v1", model="m", api_key="k")
+        settings = LLMSettings(base_url="https://8.8.8.8/v1", model="m", api_key="fake-key")
         return [t async for t in llm_module.stream_completion(settings, [{"role": "user", "content": "x"}])]
 
     with pytest.raises(LLMError) as exc:
@@ -110,11 +110,12 @@ def test_a_redirect_from_the_model_endpoint_is_not_followed(monkeypatch):
 
 
 def test_an_unrequestable_server_url_is_a_model_error_not_a_crash(monkeypatch):
+    """Mutation: let a malformed URL reach the transport or escape as a raw exception."""
     from tests.test_llm_usage import _scripted
     seen = _scripted(monkeypatch, [])
 
     async def collect():
-        settings = LLMSettings(base_url="https://8.8.8.8/a\tb", model="m", api_key="k")
+        settings = LLMSettings(base_url="https://8.8.8.8/a\tb", model="m", api_key="fake-key")
         return [t async for t in llm_module.stream_completion(settings, [{"role": "user", "content": "x"}])]
 
     with pytest.raises(LLMError) as exc:

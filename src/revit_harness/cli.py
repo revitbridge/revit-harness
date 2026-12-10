@@ -11,7 +11,7 @@ from pathlib import Path
 
 from revit_harness import __version__
 from revit_harness.config_file import ConfigError, entry_label
-from revit_harness.models import CODER, LOOKER, ENV_ENTRY, ModelsFile, load_models, resolve, resolve_entry
+from revit_harness.models import CODER, LOOKER, ENV_ENTRY, ModelsFile, configured_keys, load_models, resolve, resolve_entry
 from revit_harness.profiles import BUILTINS, Harness, load_harness
 
 
@@ -194,7 +194,7 @@ def build(options: BuildOptions, *, output=None, redactor=None, without_model=Fa
     from revit_harness.trace import CallTrace, ObservedModels, Redactor
 
     redactor = output.redactor if output is not None else redactor or Redactor()
-    redactor.add(os.environ.get("LLM_API_KEY", "").strip(), os.environ.get("REVIT_BRIDGE_TOKEN", "").strip())
+    redactor.add(*configured_keys().values())
     allow_http = options.allow_http or os.environ.get("LLM_ALLOW_HTTP") == "1"
     command = getattr(options, "command", None)
     if command == "call" or without_model:

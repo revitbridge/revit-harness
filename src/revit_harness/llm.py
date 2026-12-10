@@ -51,6 +51,7 @@ def clean_surrogates(value):
 
 
 def has_credential(value: str, key: str) -> bool:
+    """Detect credentials in model configuration and provider replies."""
     return bool(key and key in value and (len(key) > 4 or re.search(r"(?<!\w)" + re.escape(key) + r"(?!\w)", value)))
 
 

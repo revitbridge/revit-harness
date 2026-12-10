@@ -74,11 +74,11 @@ def test_oversize_redacted_publication_clears_ready_card(harness, runner, monkey
     service = Service(harness(secrets=lambda: keys), "person")
 
     def propose():
-        return runner.run(completed(service.call("create_level", {"name": "demo" * 20, "elevation": 0}, dry_run=True)))
+        return runner.run(completed(service.call("create_level", {"name": "demo-key" * 10, "elevation": 0}, dry_run=True)))
 
     card = propose()["card"]
     monkeypatch.setattr(cards, "CARD_CHARS", len(cards.line_json(card)))
-    keys.append("demo")
+    keys.append("demo-key")
     refused = propose()
     assert refused["code"] == "invalid_args" and "card as JSON" in refused["text"]
     sid = refused["session_id"]

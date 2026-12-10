@@ -13,7 +13,7 @@ from revit_harness.cards import (
 from revit_harness.context import image_message, image_metadata
 from revit_harness.driver import repeat_advice
 from revit_harness.errors import ApiError
-from revit_harness.events import Event
+from revit_harness.events import TOOL_ERROR_TEXT, Event
 from revit_harness.lean_context import (
     READ_CHARS, SHARED_VIEW_GUIDANCE, SHARED_VIEW_ID_GUIDANCE, WRITE_CODE_GUIDANCE, Reads, call_digest, compact,
     earlier_run, index, one_line, pack_line, shown_execution,
@@ -34,7 +34,6 @@ from revit_harness.trace import Redactor
 
 TOOL_PREVIEW = 2000          # characters of a tool result in its closing ``tool`` event
 RAN_TOOLS = 8                # tool results reported when the planner is stopped before it answers
-TOOL_ERROR_TEXT = 500        # characters of the error text in a closing ``tool`` event
 # Arguments whose JSON text is longer than TOOL_ARGS_LIMIT go out in both tool events as
 # {"_truncated": true, "_chars": <length>, "_head": <first TOOL_ARGS_HEAD characters>}.
 TOOL_ARGS_LIMIT = 8000
@@ -82,9 +81,9 @@ def parse_arguments(raw: str) -> dict | None:
 
 def provider_messages(messages, target):
     """Clean text at the shared model-port boundary. Image URLs carry encoded pixels."""
-    keys = current().known_secrets() | {target.api_key}
+    redactor = Redactor(*current().known_secrets(), target.api_key)
     # Facts and tool arguments can already be JSON text inside a message.
-    redactor = Redactor(*keys, *(json.dumps(k, ensure_ascii=False)[1:-1] for k in keys if k))
+    redactor.add(*(json.dumps(key, ensure_ascii=False)[1:-1] for key in redactor.keys))
 
     def clean(value):
         if isinstance(value, list):

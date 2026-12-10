@@ -186,14 +186,14 @@ def test_the_example_file_and_its_commented_examples_are_valid(tmp_path):
 
 
 def test_a_cut_reply_with_text_or_a_call_is_still_a_reply(monkeypatch):
-    """finish_reason length after some text, or with a tool call: as before, not an error."""
+    """Mutation: discard streamed text or tool calls when finish_reason is length."""
     provider = Provider()
     provider.chat.script("planner", {"content": "Half a sen", "finish": "length"},
                          {"content": "", "finish": "length", "tool_calls": [{"name": "list_tools", "arguments": {}}]})
     real_client = httpx.AsyncClient
     monkeypatch.setattr(llm_module.httpx, "AsyncClient",
                         lambda *a, **k: real_client(*a, **{**k, "transport": provider.transport}))
-    llm = LLMSettings(base_url="https://m.example/v1", model="m", api_key="made-up")
+    llm = LLMSettings(base_url="https://m.example/v1", model="m", api_key="made-up-key")
 
     async def run():
         return [item async for item in stream_completion(llm, [{"role": "user", "content": "x"}], stats=CallStats())]

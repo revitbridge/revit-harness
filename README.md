@@ -28,9 +28,8 @@ status 2. A valid mapping with an unset key reports `missing`.
 ## Verify an install
 
 This section is for a person, or for an agent or app that has been asked
-whether revit-harness is installed and working. One command answers it. It
-reads only, changes nothing, never prints a key and always prints the whole
-report, whatever is missing:
+whether revit-harness is installed and working. One read-only command reports
+key availability by variable name and prints the whole report even when setup is incomplete.
 
 ```sh
 revit-harness doctor          # add --json for one JSON document
@@ -332,7 +331,8 @@ Timing rows contain the event name, route, phase names and numbers.
 request body, reply text and any returned tool calls. The directory can be
 reused across runs. These files contain prompts, model data and conversation
 history. Only enable them when you intend to retain that content. Headers
-are excluded and configured credentials are redacted on output. Image parts are recorded only as byte counts and SHA-256 hashes.
+are excluded and configured credentials of eight or more characters are redacted on output.
+Image parts are recorded only as byte counts and SHA-256 hashes.
 
 The file of a call shows its input, output and thinking together. Besides
 `request`, `reply` and `tool_calls` it has `reasoning_text` (the reasoning the
@@ -712,9 +712,9 @@ the same `write_code` function and validation diagnostics. A refusal goes
 back to the coder while the turn has model calls and time left. When the
 calling program writes the code, status marks the configured coder as unused.
 
-Before each planner, coder or looker request, the harness redacts known keys
+Before each planner, coder or looker request, the harness redacts known keys of eight or more characters
 from message text, including tool results, facts, briefs and attached notes.
-A model sees `[redacted]` wherever a key occurred in an element or view name.
+A model sees `[redacted]` wherever such a key occurred in an element or view name.
 It may therefore need a verified element or view ID for an exact match.
 
 The planner and coder share a per-turn model time budget of 60 seconds on
@@ -733,8 +733,9 @@ command; `0` means no budget. A client cannot change it. `run`, `chat` and
 turn that reaches the limit of model requests carry `nearest_tools` and the
 same advice on the direct route. Delegate also returns fallback tools after a
 cut reply. A delegate turn at the model-call limit reports the final tool
-error if the last run failed. A handoff on the last call returns
-`no_tool_fits` with the planner's one-line reason and nearby tools.
+error if the last run failed. If the planner asks the coder to take over on
+that last call, delegate returns `no_tool_fits` with its one-line reason and
+nearby tools. Direct reports the call limit.
 
 A session remembers up to three card runs and three direct reads. Running a
 call with the same execution key refreshes its result and moves it to the most
@@ -1003,6 +1004,10 @@ or you explicitly allow HTTP with `LLM_ALLOW_HTTP=1` or `check --allow-http`.
 
 API keys come only from environment variables. Each file entry's `api_key_env`
 holds the **name** of its variable. Resolution reads its value on each call.
+Model keys and `REVIT_BRIDGE_TOKEN` can be any length. The harness sends each
+configured key to its endpoint. Only keys of eight or more characters are
+treated as secrets for redaction. Shorter placeholders can appear in output.
+`doctor` and `harness_status` name their environment variables in a note.
 The HTTP client's `stream_completion(..., title="my-app")` overrides the
 default `X-Title` of `revit-harness` for either API.
 
@@ -1032,7 +1037,7 @@ designer's words and context to `harness_request` first. The planner reads
 Revit, chooses tools and can write code. For a code card the caller reads
 the code and checks that it does only what the designer asked. A request
 answer by itself never changes Revit. Report a change only from a
-`harness_confirm` or `harness_call` result carrying an execution.
+`harness_confirm`, `harness_call` or `harness_code` result carrying an execution.
 When delegate planning stops, `stop_code` names the ending and `next`
 directs the caller to use `harness_call` or `harness_code` itself. The
 caller may also use them for a single follow-up check the designer requested.
@@ -1042,10 +1047,15 @@ Designer approval, grants and careful-card review apply on either route.
 Use `--no-planner-code` to turn planner code off explicitly. Override either
 route's time budget with `--planner-budget SECONDS` (`0` for unlimited).
 Delegate returns final text, forms, complete review cards, errors and usage.
-Its request and answer results include `wrote` from successful write executions
-in that invocation and `last_tool_error` when the last tool run failed.
-Intermediate read payloads stay with the planner. For a host or service
-failure, `stop_code: request_failed` preserves the underlying reason in `code`.
+Its request and answer results include `wrote: false`, the harness's own
+statement that the turn changed nothing. If the last tool run failed,
+`last_tool_error` carries up to 500 characters. Intermediate read payloads
+stay with the planner. On an error, a pending card or question in the same
+session takes priority. Follow `next` to confirm or decline the identified
+card, or answer the identified form. Caller errors ask for a corrected call.
+A busy session asks the caller to wait. A recognized host failure such as
+`snapshot_failed` retains its reason in `code` and returns
+`stop_code: request_failed` once the session has no pending card or form.
 
 For Claude Code, place the following entry in the project's `.mcp.json`.
 Set the named variables in the environment that launches the client.
@@ -1355,9 +1365,9 @@ async def main():
 asyncio.run(main())
 ```
 
-Written code is refused when it contains a key the harness knows:
-`LLM_API_KEY`, `REVIT_BRIDGE_TOKEN` and the keys named by the models file of
-a `FileModels` port. A host that holds other keys, or uses its own model
+The harness checks written code for keys of eight or more characters from
+`LLM_API_KEY`, `REVIT_BRIDGE_TOKEN` and the variables named in a `FileModels`
+port's models file. A match blocks the proposal. A host that holds other keys, or uses its own model
 port, passes them as `Ports(..., secrets=lambda: [...])`; without that the
 check cannot see them.
 

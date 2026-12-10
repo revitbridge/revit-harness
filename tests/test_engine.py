@@ -37,6 +37,13 @@ def data(events, name):
     return [event.data for event in events if event.name == name]
 
 
+def test_embedded_secrets_filter_placeholders_independently_of_echo_detection(harness):
+    """Mutation: register a seven-character placeholder, skip an eight-character secret or change echo detection."""
+    h = harness(secrets=lambda: ["fake007", "fake-key"])
+    assert "fake007" not in h.ports.known_secrets() and "fake-key" in h.ports.known_secrets()
+    assert llm.has_credential("view 1234", "1234") and not llm.has_credential("view 51234", "1234")
+
+
 def test_unattended_confirm_cannot_run_a_prepared_derived_write(harness, runner, revit):
     """M2: bypass the unattended gate by confirming a derived card prepared in person mode."""
     from revit_bridge.evidence.ledger import Ledger

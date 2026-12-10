@@ -280,13 +280,26 @@ class Service:
     def has_thread(self, thread_id: str) -> bool:
         return self._peek_session(thread_id) is not None
 
-    def awaiting_designer(self, thread_id: str) -> bool:
-        """Whether this live thread has a ready card or an open form, without touching its LRU."""
+    def pending_decision(self, thread_id: str | None) -> tuple[str, str] | None:
+        """Peek at the live question or ready card, even while the thread is busy."""
         session = self._peek_session(thread_id)
         if session is None:
-            return False
+            return None
+        if session.pending_form is not None:
+            return "form", session.pending_form["ask_id"]
         card = session.ready_card
-        return session.pending_form is not None or (card is not None and card[0] == self.harness.ports.revit.scope)
+        if card is not None and card[0] == self.harness.ports.revit.scope:
+            proposal = self.threads[thread_id].proposal
+            if proposal:
+                return "card", proposal.card["card_id"]
+            # The engine can release a card before _drive publishes its proposal.
+            spec = card[1]
+            model = BatchSpec.model_validate(spec) if spec.get("kind") == "batch" else stored_spec(spec)
+            return "card", model.spec_hash()
+
+    def awaiting_designer(self, thread_id: str) -> bool:
+        """Whether this live thread has a ready card or an open form, without touching its LRU."""
+        return self.pending_decision(thread_id) is not None
 
     def any_awaiting_designer(self) -> bool:
         return any(self.awaiting_designer(thread_id) for thread_id in self.threads)

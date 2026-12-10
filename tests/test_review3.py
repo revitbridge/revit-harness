@@ -96,8 +96,8 @@ def test_redaction_repeats_until_no_key_is_left_in_any_reading():
 def test_nested_keys_and_repeated_spelled_keys_are_all_redacted():
     """Mutations: redact the short key first and leave the rest of the long one, or stop after the
     first spelled occurrence."""
-    redactor = Redactor("sk-test-AB_9z", "k-tes")
-    for text in ("a sk-test-AB_9z b", "a k-tes b sk-test-AB_9z", "sk-test-AB_9zk-tes"):
+    redactor = Redactor("sk-test-AB_9z", "k-test-A")
+    for text in ("a sk-test-AB_9z b", "a k-test-A b sk-test-AB_9z", "sk-test-AB_9zk-test-A"):
         cleaned = redactor.clean_text(text)
         assert not spelled_keys(redactor, cleaned) and "AB_9z" not in cleaned and "k-tes" not in cleaned, text
     spelled = "sk" + B + "u002dtest-AB_9z"
