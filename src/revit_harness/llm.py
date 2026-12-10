@@ -13,6 +13,8 @@ from urllib.parse import unquote
 
 import httpx
 
+from revit_harness.config_file import is_secret_key
+
 _log = logging.getLogger(__name__)
 DEFAULT_TITLE = "revit-harness"
 
@@ -52,7 +54,7 @@ def clean_surrogates(value):
 
 def has_credential(value: str, key: str) -> bool:
     """Detect credentials in model configuration and provider replies."""
-    return bool(key and key in value and (len(key) > 4 or re.search(r"(?<!\w)" + re.escape(key) + r"(?!\w)", value)))
+    return is_secret_key(key) and key in value
 
 
 class LLMError(Exception):
@@ -599,24 +601,15 @@ def _reply_strings(value):
 
 def _check_reply(value, key: str) -> None:
     """A provider can echo Authorization in content, errors or tool arguments."""
-    if any(has_credential(text, key) for text in _reply_strings(value)):
+    if is_secret_key(key) and any(key in text for text in _reply_strings(value)):
         raise LLMError("Model endpoint included a credential in its reply")
 
 
-def _safe_delta(pending: str, token: str, key: str, previous: str, *, final=False) -> tuple[str, str]:
+def _safe_delta(pending: str, token: str, key: str) -> tuple[str, str]:
     text = pending + token
-    if len(key) > 4:
-        _check_reply(text, key)
-    else:
-        # A chunk boundary inside a word (e.g. "loo" + "k.") is not a
-        # word boundary. Look behind one emitted character and wait for the
-        # following character before deciding whether a short token was echoed.
-        sample = previous + text
-        pattern = re.compile(r"(?<!\w)" + re.escape(key) + r"(?!\w)")
-        if any(final or m.end() < len(sample) for m in pattern.finditer(sample, len(previous))):
-            raise LLMError("Model endpoint included a credential in its reply")
-    if final:
+    if not is_secret_key(key):
         return text, ""
+    _check_reply(text, key)
     # A credential may straddle SSE chunks. Hold only a possible prefix.
     index = text.find(key[0], max(0, len(text) - len(key)))
     while index >= 0:
@@ -774,7 +767,6 @@ async def stream_completion(
     finish: str | None = None
     wrote = False
     pending = ""
-    previous = ""
     client_timeout = httpx.Timeout(timeout, connect=15.0)
     # httpx's timeouts are per read: an endpoint that sends a byte now and then would
     # hold the call forever. Every wait below also stops at this deadline.
@@ -853,9 +845,8 @@ async def stream_completion(
                         token = delta.get("content")
                         if token:
                             wrote = True
-                            safe, pending = _safe_delta(pending, clean_surrogates(token), llm.api_key, previous)
+                            safe, pending = _safe_delta(pending, clean_surrogates(token), llm.api_key)
                             if safe:
-                                previous = safe[-1]
                                 if image_bodies:
                                     image_reply.append(safe)
                                 else:
@@ -870,11 +861,10 @@ async def stream_completion(
         _log.warning("model request failed (%s): %s", llm.model, type(exc).__name__)
         raise LLMError(f"Model endpoint unreachable: {type(exc).__name__}", status=502) from None
     if pending:
-        safe, _ = _safe_delta(pending, "", llm.api_key, previous, final=True)
         if image_bodies:
-            image_reply.append(safe)
+            image_reply.append(pending)
         else:
-            yield safe
+            yield pending
     for call in calls.values():
         _check_reply(call, llm.api_key)
     assembled = [ToolCall(id=c["id"] or f"call_{i}", name=c["name"], arguments=c["arguments"], extra=c["extra"])
@@ -1079,7 +1069,8 @@ async def stream_responses(
         if image_bodies:
             raise LLMError("Model endpoint reported the response failed", status=502)
         error = data.get("error") if isinstance(data.get("error"), dict) else {}
-        _check_reply(error.get("code"), llm.api_key)
+        if _error_echoes_key(str(error.get("code") or ""), llm.api_key):
+            raise LLMError("Model endpoint included a credential in its reply")
         code = clean_surrogates(str(error.get("code") or "unknown")[:100])
         raise LLMError(f"Model endpoint reported the response failed ({code})", status=502)
     output = data.get("output") if isinstance(data.get("output"), list) else []

@@ -8,7 +8,7 @@ import pytest
 
 from revit_harness import cli, mcp_server
 from revit_harness.cards import CodeSpec
-from revit_harness.errors import TURN_ERROR_CODES
+from revit_harness.errors import ApiError, TURN_ERROR_CODES
 from tests.fake_model import text_turn, tool_turn
 from tests.fake_revit import WALL, model_handler, with_check_code
 from tests.test_command_line import writes
@@ -57,10 +57,14 @@ async def test_delegate_protocol_routes_first_and_preserves_schemas_and_rule(ser
     assert delegated.keys() == direct.keys()
     for name, tool in delegated.items():
         expected = direct[name].model_dump(exclude={"description"})
+        assert '"wrote"' not in json.dumps(direct[name].output_schema)
         if name in ("harness_request", "harness_answer"):
-            description = tool.output_schema["properties"]["wrote"]["description"]
+            wrote = tool.output_schema["properties"]["wrote"]
+            description = wrote["description"]
             assert "reports false" in description and "never write" in description
-            expected["output_schema"]["properties"]["wrote"]["description"] = description
+            expected["output_schema"]["properties"]["wrote"] = {"type": "boolean", "description": description}
+        elif name == "harness_status":
+            assert tool.output_schema["properties"]["notes"] == {"type": "array", "items": {"type": "string"}}
         assert tool.model_dump(exclude={"description"}) == expected
         assert tool.description.endswith(mcp_server.RULE) and "which is slow" not in tool.description
         if name == "harness_request":
@@ -164,14 +168,17 @@ async def test_delegate_answer_cannot_claim_a_write_or_hide_last_failed_run(serv
     ("request", {"message": "Inspect", "context": [{"type": "text", "text": "x" * 4001}]}, "invalid_arguments"),
     ("answer", {"answers": ["1"]}, "no_open_form"),
     ("request", {"message": "Inspect", "profile": "missing"}, "unknown_profile"),
-], ids=["oversize-context", "answer-without-form", "unknown-profile"])
-async def test_delegate_error_points_to_confirmable_card(server, model, revit, tool, arguments, code):
-    """Mutation: hand off after a caller error while the original card can still run under a wide grant."""
+    ("request", {"message": "Inspect"}, "model_not_configured"),
+], ids=["oversize-context", "answer-without-form", "unknown-profile", "planner-key-removed"])
+async def test_delegate_error_points_to_confirmable_card(server, model, revit, monkeypatch, tool, arguments, code):
+    """Mutation: lose a confirmable granted card on a caller error or when the planner becomes unavailable."""
     host = server(route="delegate")
     host.grants = {mcp_server.ALL_TOOLS}
     async with connect(host, accepting([])) as client:
         card = await grid_card(client, model)
         sid, cid = card["session_id"], card["card"]["card_id"]
+        if code == "model_not_configured":
+            monkeypatch.delenv("LLM_API_KEY")
         result = await call(client, tool, session_id=sid, **arguments)
         assert result["code"] == code and result["session_id"] == sid and "stop_code" not in result
         for word in (sid, cid, "still pending", "harness_confirm", "harness_decline", "first"):
@@ -198,8 +205,8 @@ async def test_invalid_answer_preserves_form_and_wrong_session_does_not_claim_it
 
 
 @pytest.mark.anyio
-async def test_pending_form_precedes_model_failure_and_busy_turn(server, model, monkeypatch):
-    """Mutation: hand off on a model failure with an open form, or require an idle session to find it."""
+async def test_pending_form_survives_model_stop_and_busy_turn(server, model, monkeypatch):
+    """Mutation: loop on an answer without a planner or lose the busy session and its open form."""
     host = server(route="delegate")
     model.turns.append(tool_turn(LEVEL_FORM))
     async with connect(host) as client:
@@ -207,12 +214,54 @@ async def test_pending_form_precedes_model_failure_and_busy_turn(server, model, 
         sid, fid = form["session_id"], form["form"]["ask_id"]
         with host.h.find_session(sid).bridge_turn:
             busy = await call(client, "answer", session_id=sid, answers=["L2"])
-        assert busy["code"] == "turn_in_progress" and "Wait" in busy["next"]
+        assert busy["code"] == "turn_in_progress" and busy["session_id"] == sid and "stop_code" not in busy
+        assert all(s in busy["next"] for s in ("Wait", sid, fid, "harness_answer"))
         monkeypatch.delenv("LLM_API_KEY")
         failed = await call(client, "answer", session_id=sid, answers=["L2"])
-        assert failed["code"] == "model_not_configured"
-        for result in (busy, failed):
-            assert "stop_code" not in result and all(s in result["next"] for s in (sid, fid, "harness_answer"))
+        assert failed["stop_code"] == failed["code"] == "model_not_configured"
+        assert all(s in failed["next"] for s in (sid, fid, "stays open", "needs the planner", mcp_server.NEXT_NO_PLANNER))
+        assert (await call(client, "status", session_id=sid))["form"]["ask_id"] == fid
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("profile,code", [("other", "model_not_configured"), ("absent", "unknown_profile")])
+async def test_failed_profile_switch_leaves_form_answerable(server, model, tmp_path, monkeypatch, profile, code):
+    """Mutation: persist an unusable profile or revert to the server default instead of the form's profile."""
+    models = {name: {"base_url": "https://fake.example/v1", "model": name, "api_key_env": key}
+              for name, key in (("default", "LLM_API_KEY"), ("original", "FAKE_ORIGINAL_KEY"), ("other", "FAKE_OTHER_KEY"))}
+    (tmp_path / "models.yml").write_text(json.dumps({"models": models, "roles": {"planner": "default"}}))
+    (tmp_path / "harness.yml").write_text("profiles: {original: {base: lean, model: original}, "
+                                         "other: {base: lean, model: other}}")
+    monkeypatch.setenv("FAKE_ORIGINAL_KEY", "fake-original-key")
+    monkeypatch.delenv("FAKE_OTHER_KEY", raising=False)
+    model.turns.extend([text_turn("Ready."), tool_turn(LEVEL_FORM), text_turn("Answered.")])
+    async with connect(server(route="delegate")) as client:
+        initial = await call(client, "request", message="Start.")
+        form = await call(client, "request", session_id=initial["session_id"], message="Choose a level.", profile="original")
+        sid, fid = form["session_id"], form["form"]["ask_id"]
+        failed = await call(client, "request", session_id=sid, message="Inspect levels.", profile=profile)
+        assert failed["code"] == code and sid in failed["next"] and fid in failed["next"]
+        if profile == "other":
+            assert failed["stop_code"] == code and mcp_server.NEXT_NO_PLANNER in failed["next"]
+            assert "needs the planner" in failed["next"]
+        else:
+            assert "stop_code" not in failed and "harness_answer" in failed["next"]
+        assert (await call(client, "answer", session_id=sid, answers=["L2"]))["text"] == "Answered."
+        assert [request["model"] for request in model.requests] == ["default", "original", "original"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["auto", "never"])
+async def test_blocked_planner_card_directs_agent_to_decline(server, model, mode):
+    """Mutation: direct the agent to confirm a planner card on a server that refuses it."""
+    async with connect(server(mode, route="delegate")) as client:
+        card = await grid_card(client, model)
+        sid = card["session_id"]
+        error = await call(client, "answer", session_id=sid, answers=["L2"])
+        for result in (card, error):
+            assert "harness_decline" in result["next"] and "harness_confirm" not in result["next"]
+            assert "cannot confirm planner cards" in result["next"] and "stop_code" not in result
+        assert (await call(client, "decline", session_id=sid))["state"] == "answered"
 
 
 @pytest.mark.anyio
@@ -246,8 +295,68 @@ async def test_delegate_takeover_cannot_also_confirm_previous_card(server, model
 
 
 @pytest.mark.anyio
-async def test_every_delegate_error_class_checks_the_live_session_before_handoff(server, model):
-    """Mutation: add an unclassified turn error, hand off on a retry, or skip the pending guard on any stop."""
+async def test_new_session_stop_names_replaceable_cards_before_granted_write(server, model, revit):
+    """Mutation: miss a live card outside the stopped session, block the handoff, or list more than five."""
+    host = server(route="delegate")
+    host.grants = {mcp_server.ALL_TOOLS}
+    async with connect(host, accepting([])) as client, connect(host) as other:
+        foreign = await grid_card(other, model, start_x=99)
+        cards = [await grid_card(client, model, start_x=i) for i in range(7)]
+        inactive = cards.pop(1)
+        await call(client, "decline", session_id=inactive["session_id"])
+        model.turns.extend([READ] * 4)
+        stopped = await call(client, "request", message="Inspect levels.")
+        step = stopped["next"]
+        assert stopped["stop_code"] == "model_calls" and mcp_server.NEXT_NO_PLANNER in step
+        for row in cards[:5]:
+            assert row["session_id"] in step and row["card"]["card_id"] in step
+        assert "create_grid" in step and "One grid" in step and "Additional pending cards: 1." in step
+        assert inactive["session_id"] not in step and cards[-1]["session_id"] not in step
+        assert foreign["session_id"] not in step and foreign["card"]["card_id"] not in step
+        assert "harness_decline" in step and "if your own call replaces it" in step
+        sid = cards[2]["session_id"]
+        await call(client, "decline", session_id=sid)
+        replacement = await call(client, "call", tool="create_grid", params=GRID)
+        assert replacement["granted"] and replacement["execution"]["success"]
+        assert (await call(client, "confirm", session_id=sid))["code"] == "not_ready"
+        assert len(ran(revit, "Grid.Create(")) == 1
+
+
+def emitted_codes():
+    sources = [ast.parse(path.read_text(encoding="utf-8")) for path in Path(mcp_server.__file__).parent.rglob("*.py")]
+
+    def name(node):
+        return getattr(node, "id", getattr(node, "attr", None))
+
+    def literals(node):
+        if isinstance(node, ast.IfExp):
+            yield from literals(node.body)
+            yield from literals(node.orelse)
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            yield node.value
+
+    classes = [node for source in sources for node in ast.walk(source) if isinstance(node, ast.ClassDef)]
+    errors = {"ApiError"}
+    while subclasses := {c.name for c in classes if any(name(base) in errors for base in c.bases)} - errors:
+        errors.update(subclasses)
+    emitted = set(TURN_ERROR_CODES) | {"no_tool_fits", "planner_budget", "request_failed"}
+    for source in sources:
+        for node in ast.walk(source):
+            if isinstance(node, ast.Call):
+                if name(node.func) in errors and len(node.args) >= 2:
+                    emitted.update(literals(node.args[1]))
+                for kw in node.keywords:
+                    if kw.arg == "code" or (name(node.func) in errors and kw.arg == "error"):
+                        emitted.update(literals(kw.value))
+            elif isinstance(node, ast.Dict):
+                for key, value in zip(node.keys, node.values):
+                    if isinstance(key, ast.Constant) and key.value == "code":
+                        emitted.update(literals(value))
+    return emitted
+
+
+def test_every_emitted_error_code_is_classified():
+    """Mutation: rename a conditional, keyword or subclass error code or add an unclassified one in a subpackage."""
     # Other entry points, the direct-only looker limit, and an intermediate planner tool diagnostic.
     other_operations = {
         "approval_misconfigured", "approvals_off", "auto_budget", "blocked_code", "client_cannot_ask",
@@ -257,40 +366,112 @@ async def test_every_delegate_error_class_checks_the_live_session_before_handoff
         "selection_target", "similar_tools", "unknown_tool", "unsupported_addin", "write_code_off", "unknown_tools",
         "already_initialized", "not_initialized", "look_limit",
     }
-    emitted = set(TURN_ERROR_CODES) | {"no_tool_fits", "planner_budget", "request_failed"}
-    for source in Path(mcp_server.__file__).parent.glob("*.py"):
-        for node in ast.walk(ast.parse(source.read_text(encoding="utf-8"))):
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "ApiError":
-                if len(node.args) >= 2 and isinstance(node.args[1], ast.Constant):
-                    emitted.add(node.args[1].value)
-            elif isinstance(node, ast.Dict):
-                emitted.update(v.value for k, v in zip(node.keys, node.values)
-                               if isinstance(k, ast.Constant) and k.value == "code" and isinstance(v, ast.Constant))
     stops = set(mcp_server.DELEGATE_STOPS)
     host_errors = {"revit_unreachable", "snapshot_failed", "turn_error", "bad_reply", "harness_error",
                    "capture_failed", "no_dry_run", "views_read_failed"}
-    retry = emitted - other_operations - stops - host_errors
+    retry = emitted_codes() - other_operations - stops - host_errors
     assert mcp_server.DELEGATE_HOST_FAILURES == host_errors and mcp_server.DELEGATE_RETRY == retry
     assert stops.isdisjoint(host_errors) and retry.isdisjoint(stops | host_errors)
+
+
+@pytest.mark.anyio
+async def test_every_delegate_error_class_checks_the_live_session_before_handoff(server, model):
+    """Mutation: hand off on a retry, overwrite a form retry, or skip the live card on a stop."""
+    stops = set(mcp_server.DELEGATE_STOPS)
+    host_errors, retry = mcp_server.DELEGATE_HOST_FAILURES, mcp_server.DELEGATE_RETRY
     host = server(route="delegate")
     async with connect(host) as client:
         card = await grid_card(client, model)
+        connection = host.service.threads[card["session_id"]].connection
         model.turns.append(tool_turn(LEVEL_FORM))
         form = await call(client, "request", message="Choose a level.")
         for code in stops | host_errors | retry | {"custom_port_error"}:
-            result = {"state": "error", "code": code, "session_id": None}
-            host.delegate_next(result)
+            result = {"state": "error", "code": code}
+            if code in ("approval_mode_pending", "approval_mode_unanswered", "form_limit"):
+                result["next"] = "Reopen the client form."
+            host.delegate_next(result, connection)
             if code in stops | host_errors:
                 assert result["stop_code"] == (code if code in stops else "request_failed")
-                assert result["next"] == mcp_server.NEXT_NO_PLANNER
+                assert mcp_server.NEXT_NO_PLANNER in result["next"] and card["session_id"] in result["next"]
             else:
                 assert "stop_code" not in result and "harness_code" not in result["next"]
-                if code in retry:
+                if code == "invalid_approval_reply":
+                    assert result["next"] == "Retry the original call."
+                elif code in ("approval_mode_pending", "approval_mode_unanswered", "form_limit"):
+                    assert result["next"] == "Reopen the client form."
+                elif code in ("turn_in_progress", "sessions_full"):
+                    assert "Wait" in result["next"] and "again" in result["next"]
+                elif code in retry:
                     assert "again" in result["next"]
             for item, ident in ((card, card["card"]["card_id"]), (form, form["form"]["ask_id"])):
                 result = {"state": "error", "code": code, "session_id": item["session_id"]}
-                host.delegate_next(result)
-                assert "stop_code" not in result and ident in result["next"] and "first" in result["next"]
+                host.delegate_next(result, connection)
+                assert ident in result["next"]
+                if item is form and code in stops | host_errors:
+                    assert result["stop_code"] == (code if code in stops else "request_failed")
+                    assert "needs the planner" in result["next"] and mcp_server.NEXT_NO_PLANNER in result["next"]
+                else:
+                    assert "stop_code" not in result and "first" in result["next"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("pending", ["form", "card", "none"])
+async def test_scripted_delegate_agent_never_follows_three_identical_coded_steps(server, model, monkeypatch, pending):
+    """Mutation: advise an action that still requires the stopped planner, trapping the agent in the same next."""
+    host = server(route="delegate")
+    dispatch = host.dispatch
+    stops = set(mcp_server.DELEGATE_STOPS) | mcp_server.DELEGATE_HOST_FAILURES
+    failure = None
+
+    async def scripted(ctx, args, kind):
+        nonlocal failure
+        if failure and isinstance(args, (mcp_server.Request, mcp_server.Answer)):
+            code = failure
+            if code not in stops:
+                failure = None  # The caller can correct the arguments or wait for the transient condition.
+            detail = {"approval_mode_pending": "Answer the approval form in the client, then retry.",
+                      "approval_mode_unanswered": mcp_server.MODE_UNANSWERED,
+                      "form_limit": "Retry the original call."}.get(code)
+            raise ApiError(409, code, detail)
+        return await dispatch(ctx, args, kind)
+
+    monkeypatch.setattr(host, "dispatch", scripted)
+    async with connect(host) as client:
+        for code in sorted(stops | mcp_server.DELEGATE_RETRY | {"custom_port_error"}):
+            failure = None
+            if pending == "card":
+                initial = await grid_card(client, model)
+            else:
+                model.turns.append(tool_turn(LEVEL_FORM) if pending == "form" else text_turn("Ready."))
+                initial = await call(client, "request", message="Choose a level.")
+            sid = initial["session_id"]
+            failure = code
+            result = await call(client, "request", session_id=sid, message="Inspect levels.")
+            assert result["code"] == code
+            history = []
+            while result.get("code") and not result.get("stop_code"):
+                step = result["next"]
+                history.append((result["code"], step))
+                assert len(history) < 3 or history[-3:] != [history[-1]] * 3, history
+                assert len(history) <= 6, history
+                if "harness_answer" in step:
+                    if not failure:
+                        model.turns.append(text_turn("Answered."))
+                    result = await call(client, "answer", session_id=sid, answers=["L2"])
+                elif "harness_decline" in step:
+                    result = await call(client, "decline", session_id=sid)
+                elif "session status" in step:
+                    result = await call(client, "status", session_id=sid)
+                elif any(word in step.lower() for word in ("again", "retry", "repeat")):
+                    if not failure:
+                        model.turns.append(text_turn("Answered."))
+                    result = await call(client, "request", session_id=sid, message="Inspect levels.")
+                else:
+                    pytest.fail(f"No actionable instruction for {code}: {step}")
+            if code in stops and pending != "card":
+                assert mcp_server.NEXT_NO_PLANNER in result["next"]
+            else:
+                assert not result.get("code") and result["state"] == "answered"
 
 
 @pytest.mark.anyio

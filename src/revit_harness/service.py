@@ -5,6 +5,7 @@ import logging
 import re
 from collections.abc import Awaitable, Callable
 from contextlib import aclosing
+from contextvars import ContextVar
 from copy import copy, deepcopy
 from dataclasses import dataclass, replace
 from typing import Literal
@@ -103,6 +104,14 @@ class Proposal:
     structured: bool
 
 
+@dataclass(frozen=True)
+class PendingDecision:
+    kind: str
+    ident: str
+    summary: str = ""
+    confirm_blocked: bool = False
+
+
 @dataclass
 class ActiveTurn:
     worker: asyncio.Task
@@ -155,6 +164,7 @@ class Thread:
     language: str | None
     proposal: Proposal | None = None
     active: ActiveTurn | None = None
+    connection: object | None = None
 
     def mark_write_started(self):
         if self.active.interrupted:
@@ -175,6 +185,7 @@ class Service:
         self.approvals = approvals
         self.run_label = run_label
         self.threads = WeakValueDictionary()
+        self.connection = ContextVar("service_connection", default=None)
         self.policy = None
         self.budget = None
         self.batch_eligibility = batch_eligibility
@@ -280,22 +291,36 @@ class Service:
     def has_thread(self, thread_id: str) -> bool:
         return self._peek_session(thread_id) is not None
 
-    def pending_decision(self, thread_id: str | None) -> tuple[str, str] | None:
+    def pending_decision(self, thread_id: str | None) -> PendingDecision | None:
         """Peek at the live question or ready card, even while the thread is busy."""
         session = self._peek_session(thread_id)
         if session is None:
             return None
-        if session.pending_form is not None:
-            return "form", session.pending_form["ask_id"]
         card = session.ready_card
         if card is not None and card[0] == self.harness.ports.revit.scope:
+            spec = card[1]
             proposal = self.threads[thread_id].proposal
             if proposal:
-                return "card", proposal.card["card_id"]
-            # The engine can release a card before _drive publishes its proposal.
-            spec = card[1]
-            model = BatchSpec.model_validate(spec) if spec.get("kind") == "batch" else stored_spec(spec)
-            return "card", model.spec_hash()
+                ident = proposal.card["card_id"]
+            else:
+                # The engine can release a card before _drive publishes its proposal.
+                model = BatchSpec.model_validate(spec) if spec.get("kind") == "batch" else stored_spec(spec)
+                ident = model.spec_hash()
+            if spec.get("kind") == "batch":
+                label = f"{len(spec['entries'])} writes"
+            else:
+                label = spec["action"].get("tool") or spec["action"]["kind"]
+            summary = f"{label} ({spec['task']})" if spec.get("task") else label
+            return PendingDecision("card", ident, summary, self._approval_block(session) is not None)
+        if session.pending_form is not None:
+            return PendingDecision("form", session.pending_form["ask_id"])
+
+    def other_pending_cards(self, thread_id, connection):
+        for sid, thread in self.threads.items():
+            if sid != thread_id and thread.connection is connection:
+                pending = self.pending_decision(sid)
+                if pending and pending.kind == "card":
+                    yield sid, pending
 
     def awaiting_designer(self, thread_id: str) -> bool:
         """Whether this live thread has a ready card or an open form, without touching its LRU."""
@@ -334,7 +359,7 @@ class Service:
         session = h.session()
         sid = session.session_id
         # Lifetime follows the engine's bounded session store, including expiry and eviction.
-        session.service_thread = Thread(h, profile, language or h.language)
+        session.service_thread = Thread(h, profile, language or h.language, connection=self.connection.get())
         self.threads[sid] = session.service_thread
         return {"thread_id": sid}
 
@@ -359,12 +384,16 @@ class Service:
     async def turn_interrupt(self, thread_id):
         return {"interrupted": self.cancel_turn(thread_id)}
 
-    def _reason(self, thread, session):
-        p = thread.proposal
+    def _approval_block(self, session):
         if self.approvals.mode == "none":
             return "approvals_off"
         if (self.unattended or not self.approvals.person_present) and session.needs_card_review():
             return "lean_needs_person"
+
+    def _reason(self, thread, session):
+        p = thread.proposal
+        if blocked := self._approval_block(session):
+            return blocked
         if self.budget is not None and self.budget.exhausted:
             return "auto_budget"
         if p and p.card["spec"].get("kind") == "batch":
@@ -437,17 +466,26 @@ class Service:
             result["refusal"] = "lean_needs_person"
         return result
 
-    async def _message(self, thread, session, emit, text, answers, context=...):
+    async def _message(self, thread, session, emit, text, answers, context=..., profile=None, language=None):
         if not isinstance(text, str) or not text.strip():
             raise ApiError(422, "invalid_message", "Supply a designer message.")
+        requested = profile is not None
+        profile = self._profile(profile) if requested else thread.profile
+        language = (language or thread.harness.language) if requested else thread.language
+        before = session.turns
         stream = thread.harness.message(session, text, answers=answers, context=context,
-                                         profile=thread.profile, unattended=self.unattended,
-                                         language=message_language(text, session.language if answers is not None else thread.language),
+                                         profile=profile, unattended=self.unattended,
+                                         language=message_language(text, session.language if answers is not None else language),
                                          run_label=self.run_label)
-        return await self._drive(thread, session, emit, stream)
+        try:
+            return await self._drive(thread, session, emit, stream)
+        finally:
+            # The planner starts a numbered turn only after its profile's model resolves.
+            if requested and session.turns != before:
+                thread.profile, thread.language = profile, language
 
-    async def turn_start(self, thread_id, text, answers=None, context=...):
-        async with aclosing(self._stream(thread_id, self._message, text, answers, context)) as frames:
+    async def turn_start(self, thread_id, text, answers=None, context=..., *, profile=None, language=None):
+        async with aclosing(self._stream(thread_id, self._message, text, answers, context, profile, language)) as frames:
             async for frame in frames:
                 yield frame
 

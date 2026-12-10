@@ -1007,7 +1007,10 @@ holds the **name** of its variable. Resolution reads its value on each call.
 Model keys and `REVIT_BRIDGE_TOKEN` can be any length. The harness sends each
 configured key to its endpoint. Only keys of eight or more characters are
 treated as secrets for redaction. Shorter placeholders can appear in output.
-`doctor` and `harness_status` name their environment variables in a note.
+Commands that load model configuration name each short key's variable on
+stderr at startup. `doctor` and `harness_status` also include the notes in
+their reports. A short key can occur in ordinary model replies. The harness
+still drops HTTP error bodies that echo a key of any length.
 The HTTP client's `stream_completion(..., title="my-app")` overrides the
 default `X-Title` of `revit-harness` for either API.
 
@@ -1050,12 +1053,19 @@ Delegate returns final text, forms, complete review cards, errors and usage.
 Its request and answer results include `wrote: false`, the harness's own
 statement that the turn changed nothing. If the last tool run failed,
 `last_tool_error` carries up to 500 characters. Intermediate read payloads
-stay with the planner. On an error, a pending card or question in the same
-session takes priority. Follow `next` to confirm or decline the identified
-card, or answer the identified form. Caller errors ask for a corrected call.
-A busy session asks the caller to wait. A recognized host failure such as
-`snapshot_failed` retains its reason in `code` and returns
-`stop_code: request_failed` once the session has no pending card or form.
+stay with the planner. On a coded result, a pending card in the same session
+takes priority. Follow `next` to confirm or decline it. A server that cannot
+confirm planner cards directs the caller to decline. Caller errors give retry
+instructions and a busy session asks the caller to wait.
+
+A planning stop with an open question hands the request back. The form stays
+open and answering it needs the planner. A failed switch to an unknown profile
+or an unconfigured model preserves the form's previous profile. A recognized
+host failure such as `snapshot_failed` retains its reason in `code` and returns
+`stop_code: request_failed` when the session has no pending card.
+The handoff lists pending cards in other live sessions on this connection,
+with the session ID, card ID and a one-line summary for up to five cards and
+a count of any others. Decline a card with `harness_decline` if your own call replaces it.
 
 For Claude Code, place the following entry in the project's `.mcp.json`.
 Set the named variables in the environment that launches the client.
@@ -1368,8 +1378,10 @@ asyncio.run(main())
 The harness checks written code for keys of eight or more characters from
 `LLM_API_KEY`, `REVIT_BRIDGE_TOKEN` and the variables named in a `FileModels`
 port's models file. A match blocks the proposal. A host that holds other keys, or uses its own model
-port, passes them as `Ports(..., secrets=lambda: [...])`; without that the
-check cannot see them.
+port, passes them as `Ports(..., secrets=lambda: [...])`. The same eight-character
+threshold applies to these values. When the harness reads a shorter nonempty
+host key, it emits a Python warning naming `Ports.secrets`. The value can
+appear in output.
 
 `await harness.collect(harness.message, session, text)` binds the ports and
 returns the events as a list. Use `message` to set the per-turn

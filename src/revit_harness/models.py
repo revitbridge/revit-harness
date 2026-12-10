@@ -227,7 +227,7 @@ def _entry(name: str, position: int, raw, problems: list[str], allow_http: bool)
                       vision=raw.get("vision", False))
 
 
-def parse_models(data, path: Path, *, allow_http: bool = False) -> ModelsFile:
+def parse_models(data, path: Path, *, allow_http: bool = False, diagnostic=None) -> ModelsFile:
     """Validate the role mappings and provider options, collecting field diagnostics."""
     problems: list[str] = []
     entries: dict[str, ModelEntry] = {}
@@ -261,7 +261,11 @@ def parse_models(data, path: Path, *, allow_http: bool = False) -> ModelsFile:
         else:
             unused = _UNUSED_ROLES.intersection(named)
             if unused:
-                print("Unused model roles: " + ", ".join(sorted(unused)), file=sys.stderr)
+                message = "Unused model roles: " + ", ".join(sorted(unused))
+                if diagnostic is None:
+                    print(message, file=sys.stderr)
+                else:
+                    diagnostic(message)
             for role, target in named.items():
                 if role in unused:
                     continue
@@ -279,8 +283,8 @@ def parse_models(data, path: Path, *, allow_http: bool = False) -> ModelsFile:
     return ModelsFile(path=path, entries=entries, roles=roles)
 
 
-def load_models(path: Path, *, explicit: bool = False, allow_http: bool = False) -> ModelsFile | None:
-    return read_config_file(path, "models", explicit, partial(parse_models, allow_http=allow_http),
+def load_models(path: Path, *, explicit: bool = False, allow_http: bool = False, diagnostic=None) -> ModelsFile | None:
+    return read_config_file(path, "models", explicit, partial(parse_models, allow_http=allow_http, diagnostic=diagnostic),
                             missing_hint="create it (see models.example.yml) or omit --models to use LLM_*")
 
 

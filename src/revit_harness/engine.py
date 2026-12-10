@@ -288,8 +288,6 @@ async def _drive(profile, options, session, message, attachments, *, answers=Non
             raise ApiError(422, "invalid_answers") from None
         if verified is None:
             raise ApiError(422, "invalid_answers", "answers must match this session's open form")
-    session.ready_card = session.spec = session.confirmed_spec = None
-    session.model_card = False
     try:
         models = current().models
         target = await models.resolve_entry(profile.model) if profile.model else await models.resolve("planner")
@@ -299,6 +297,8 @@ async def _drive(profile, options, session, message, attachments, *, answers=Non
         details = {"code": "model_not_configured"} if options.delegate else {}
         yield Event("error", {"detail": str(exc), **details})
         return
+    session.ready_card = session.spec = session.confirmed_spec = None
+    session.model_card = False
     language = language or (session.language if answers is not None else None)
     session.chinese = _prefers_chinese(language) if language else bool(re.search(r"[\u3400-\u9fff]", message))
     session.language = "zh" if session.chinese else "en"

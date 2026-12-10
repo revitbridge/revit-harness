@@ -65,6 +65,23 @@ USAGE = {"input_tokens": 9668, "input_tokens_details": {"cached_tokens": 9594, "
          "output_tokens": 255, "output_tokens_details": {"reasoning_tokens": 40}, "total_tokens": 9923}
 
 
+def test_responses_short_key_in_text_passes_and_echoed_error_body_is_dropped(provider, runner):
+    """Mutation: reject a short key in successful Responses output or disclose an HTTP error echo of it."""
+    text = "Grid spacing is 600 x 600."
+    provider.replies.extend([{"status": "completed", "output": [
+        {"type": "message", "content": [{"type": "output_text", "text": text}]}]},
+        httpx.Response(400, text="bad value x")])
+
+    async def read():
+        settings = LLMSettings("https://fake.example/v1", "fake-model", "x")
+        return [part async for part in stream_completion(settings, [], api="responses")]
+
+    assert runner.run(read()) == [text]
+    with pytest.raises(llm_module.LLMError) as error:
+        runner.run(read())
+    assert str(error.value) == "Model endpoint returned HTTP 400"
+
+
 def test_responses_usage_mapping():
     assert parse_responses_usage(USAGE) == Usage(input=9668, output=255, cache_read=9594, cache_write=71)
     # No cache fields: unknown, never 0; output_tokens already holds the reasoning.

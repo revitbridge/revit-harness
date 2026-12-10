@@ -95,12 +95,12 @@ DELEGATE_INSTRUCTIONS = (
     "Send the designer's message in their own words to harness_request first, with any context items. "
     "The harness planner reads Revit, chooses tools and writes code when enabled. Do not read Revit yourself "
     "or re-derive its results. Use harness_call or harness_code yourself " + DELEGATE_FALLBACK + ". "
-    "Never resend a stopped request. On an error, follow next. Resolve the session's pending card or form first. "
+    "Never resend a stopped request. Follow next for pending cards and forms. Answering a form needs the planner. "
     "In harness_call, name every derived parameter in derived. Never present "
     "a derived value as stated. Use harness_status for connection checks.\n"
     "Relay forms and cards. For a returned question, use harness_answer with what the designer already said, "
     "or ask the designer. Never choose for them. Check each card's tool, values and elements against the "
-    "designer's request. " + DELEGATE_CODE_REVIEW + " If it matches, call harness_confirm at once. "
+    "designer's request. " + DELEGATE_CODE_REVIEW + " If it matches and this server can confirm it, call harness_confirm at once. "
     "Only the designer approves writes, in the client prompt or through a grant. Never ask for confirmation in chat.\n"
     "For agent_review_required, call harness_confirm with session_id, card_id, review \"approve\" and a "
     "review_reason only for an exact match. Otherwise call harness_decline and say why. If any result has "
@@ -121,6 +121,7 @@ APPROVAL_KEY = "approve"
 STALE_ANSWER = object()
 PENDING_WHY = "pending review"
 NEXT_CONFIRM = "Call harness_confirm now with this session_id; the designer approves in the client's prompt."
+NEXT_DECLINE = "Decline this card first with harness_decline. This server cannot confirm planner cards."
 NEXT_REVIEW = ("Check this card against the designer's request, then call harness_confirm with this session_id, "
                "the card_id, review \"approve\" and a review_reason, or call harness_decline.")
 NEXT_NO_PLANNER = ("Do not send this request again. Call a listed tool with harness_call, or write the code and "
@@ -173,6 +174,7 @@ MODE_MESSAGE = ("How should revit-harness approve changes? Allowing everything i
 
 @dataclass(eq=False)
 class ApprovalConversation:
+    connection_id: object = field(default_factory=object, init=False, repr=False)
     project: Project | None = None
     roots_digest: str | None = None
     roots_known: bool = False
@@ -507,7 +509,6 @@ TURN_RESULT = {
         "card": {"type": "object", "description": "Engine spec, displayed card, reconciliation and confirmation policy."},
         "form": {"type": "object", "description": "Open questions, option labels and IDs."},
         "execution": {"type": "object", "description": "Revit execution receipt."},
-        "wrote": {"type": "boolean", "description": "Whether a delegate request or answer executed a successful write."},
         "last_tool_error": {"type": "string", "description": "Bounded error from the last tool run if it failed."},
         "stop_code": {"enum": list(DELEGATE_STOPS), "description": "Delegate planning stopped. Follow next."},
         "results": {"type": "array", "description": "Ordered batch receipts or errors. Writes stop at the first failure.",
@@ -755,6 +756,7 @@ class MCPHost:
                     call_kind = "read"
             session_id = getattr(args, "session_id", None)
             token = self.context.set(ctx)
+            connection = self.service.connection.set(ctx.lifespan_context.connection_id)
             retry, asking = self.retry.set(params), self.asking.set({"delegate_request": delegate})
             origin = self.origin.set(args)
             try:
@@ -768,6 +770,7 @@ class MCPHost:
                             sid=result["session_id"], arguments=prompt_hash(args.model_dump_json()))
                     return ask  # the card stays pending; the client shows the prompt and calls again
             finally:
+                self.service.connection.reset(connection)
                 self.context.reset(token)
                 self.retry.reset(retry)
                 self.asking.reset(asking)
@@ -801,30 +804,50 @@ class MCPHost:
         with phase("response_build"):
             if delegate is not None:
                 result.update(delegate)
-                self.delegate_next(result)
+                self.delegate_next(result, ctx.lifespan_context.connection_id)
             result = self.redactor.clean(result)
             if delegate and "last_tool_error" in result:
                 result["last_tool_error"] = result["last_tool_error"][:TOOL_ERROR_TEXT]
             return types.CallToolResult(structured_content=result, is_error=result.get("state") == "error",
                                         content=[types.TextContent(text=line_json(result))])
 
-    def delegate_next(self, result):
+    def delegate_next(self, result, connection=None):
         code = result.get("code")
         if not code:
             return
-        sid = result["session_id"]
-        if pending := self.service.pending_decision(sid):
-            kind, ident = pending
-            action = ("Confirm or decline this card first with harness_confirm or harness_decline."
-                      if kind == "card" else "Answer this form first with harness_answer.")
+        sid = result.get("session_id")
+        pending = self.service.pending_decision(sid)
+        stop = code in DELEGATE_STOPS or code in DELEGATE_HOST_FAILURES
+        if pending and (pending.kind == "card" or not stop):
+            if pending.kind == "form":
+                action = "Answer this form first with harness_answer."
+            elif pending.confirm_blocked:
+                action = NEXT_DECLINE
+            else:
+                action = "Confirm or decline this card first with harness_confirm or harness_decline."
             wait = "Wait for the running turn to finish. " if code == "turn_in_progress" else ""
-            result["next"] = f"{wait}The {kind} {ident} of session {sid} is still pending. {action}"
-        elif code in DELEGATE_STOPS or code in DELEGATE_HOST_FAILURES:
-            step = repeat_advice(attached=False) + " " if result.get("repeated_run") else ""
-            result.update(stop_code=code if code in DELEGATE_STOPS else "request_failed", next=step + NEXT_NO_PLANNER)
+            result["next"] = f"{wait}The {pending.kind} {pending.ident} of session {sid} is still pending. {action}"
+        elif stop:
+            steps = [repeat_advice(attached=False)] if result.get("repeated_run") else []
+            steps.append(NEXT_NO_PLANNER)
+            if pending:
+                steps.append(f"The form {pending.ident} of session {sid} stays open. Answering it needs the planner.")
+            cards = list(self.service.other_pending_cards(sid, connection))
+            if cards:
+                for other, card in cards[:5]:
+                    steps.append(f"Session {other} has pending card {card.ident}: {card.summary}.")
+                if len(cards) > 5:
+                    steps.append(f"Additional pending cards: {len(cards) - 5}.")
+                steps.append("Decline a pending card with harness_decline if your own call replaces it.")
+            result.update(stop_code=code if code in DELEGATE_STOPS else "request_failed", next=" ".join(steps))
         elif code in DELEGATE_RETRY:
             if code in ("turn_in_progress", "sessions_full"):
                 result["next"] = "Wait for a running turn to finish, then send the call again."
+            elif code == "invalid_approval_reply":
+                retry = "Retry the original call."
+                step = result.get("next") or ""
+                if retry not in step:
+                    result["next"] = f"{step} {retry}".strip()
             elif code in ("approval_mode_pending", "approval_mode_unanswered", "form_limit") and result.get("next"):
                 return  # Keep the client's instructions for collecting or reopening its form.
             else:
@@ -1110,9 +1133,8 @@ class MCPHost:
                     profile = args.profile or self.h.profile.name
                     if sid is None:
                         sid = (await self.service.thread_start(profile, args.language))["thread_id"]
-                    else:
-                        self.service.configure_thread(sid, profile, args.language)
-                    result = await self.consume(ctx, self.service.turn_start(sid, args.message, context=args.context))
+                    result = await self.consume(ctx, self.service.turn_start(
+                        sid, args.message, context=args.context, profile=profile, language=args.language))
                 elif isinstance(args, Answer):
                     result = await self.consume(ctx, self.service.turn_answer(sid, args.answers))
                 else:
@@ -1204,6 +1226,9 @@ class MCPHost:
             steps.append(FORM_OPEN if self.asking.get().get("form_open") else CARD_UNANSWERED)
         elif confirm.get("reason") == AGENT_REVIEW:
             steps.append(NEXT_REVIEW)
+        elif (confirm.get("reason") in ("never", "lean_needs_person")
+              and (self.asking.get() or {}).get("delegate_request") is not None):
+            steps.append(NEXT_DECLINE)
         elif result.get("state") == "card" and confirm.get("allowed"):
             if self.mode == "ask":
                 steps.append(NEXT_CONFIRM)

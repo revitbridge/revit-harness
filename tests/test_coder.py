@@ -57,19 +57,30 @@ def models_file(tmp_path, monkeypatch):
 @pytest.mark.anyio
 @pytest.mark.parametrize("name", ["LLM_API_KEY", "FAKE_CODER_KEY", "REVIT_BRIDGE_TOKEN"])
 async def test_doctor_and_status_note_short_keys_without_changing_readiness(server, models_file, monkeypatch, capsys, name):
-    """Mutation: reject a placeholder, omit a variable from either report or disclose its value in the note."""
+    """Mutation: reject a placeholder, miss or repeat its diagnostic, or omit a rotated key from status redaction."""
     path = models_file()
     key = "fake007"
     monkeypatch.setenv(name, key)
     note = f"{name} is too short to be treated as a secret and will not be hidden in output."
-    async with connect(server(models=path)) as client:
+    host = server(models=path)
+    startup = capsys.readouterr()
+    assert startup.err.splitlines() == [note] and not startup.out
+    async with connect(host) as client:
         status = await call(client, "status")
+        rotated = "fake-rotated-credential"
+        monkeypatch.setenv(name, rotated)
+        host.agent_reviewed.append({"review_reason": rotated})
+        refreshed = await call(client, "status")
+        assert "notes" not in refreshed and refreshed["agent_reviewed"] == [{"review_reason": "[redacted]"}]
+        assert not capsys.readouterr().err
+        monkeypatch.setenv(name, key)
     assert status["notes"] == [note] and key not in compact(status)
     assert status["revit_reachable"] and "model_error" not in status
     assert await asyncio.to_thread(cli.main, ["doctor", "--models", str(path), "--json"]) == 0
     out = capsys.readouterr()
     report = json.loads(out.out)
     assert report["notes"] == [note] and key not in out.out + out.err
+    assert out.err.splitlines() == [note]
     assert report["ready"] == {"requests_in_words": True, "structured_calls": True}
 
 
@@ -463,7 +474,8 @@ async def test_mixed_keys_in_card_prompt_logs_and_doctor(server, models_file, mo
     host = server(models=path)
     with host.output.logs():
         logging.getLogger("revit_harness").warning(label)
-    assert capsys.readouterr().err.strip() == shown
+    assert capsys.readouterr().err.splitlines() == [
+        "FAKE_DISPATCH_KEY is too short to be treated as a secret and will not be hidden in output.", shown]
     prompts = []
 
     async def decline(ctx, params):

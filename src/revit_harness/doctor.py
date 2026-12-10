@@ -14,7 +14,7 @@ from pathlib import Path
 
 from revit_harness import __version__
 from revit_harness.config_file import ConfigError
-from revit_harness.models import configured_keys, load_models, short_key_notes
+from revit_harness.models import configured_keys, short_key_notes
 
 VERIFY = ("To verify this install, read this report (revit-harness doctor --json, or the MCP tool "
           "harness_status). Do not read the source, import revit_harness or connect to Revit yourself.")
@@ -26,8 +26,7 @@ def model_report(models_file, allow_http, harness_file=None, *, keys=None):
     from revit_harness.profiles import load_harness
 
     try:
-        models = load_models(models_file or Path("models.yml"), explicit=models_file is not None,
-                             allow_http=allow_http)
+        models = cli.startup_models(models_file, allow_http)
         if keys is not None and models:
             keys.update(configured_keys(models))
         registry = load_harness(harness_file or Path("harness.yml"), explicit=harness_file is not None)

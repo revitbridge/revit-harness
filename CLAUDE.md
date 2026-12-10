@@ -158,8 +158,11 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   diagnostics. Redact known keys in message text at the shared planner, coder and looker
   request boundary. Accept model keys and bridge tokens of any length at their endpoints.
   Only register keys of eight or more characters for redaction, including host-supplied keys.
-  For shorter values, `doctor` and `harness_status` name the variable in a note that
-  the value can appear in output. Keep readiness independent of key length.
+  For shorter values, commands that load models name the variable on stderr at startup.
+  Keep these notes in `doctor` and `harness_status`. Warn about short keys from
+  `Ports.secrets` without including their values. Keep readiness independent of key length.
+  Accept short placeholders in successful model replies and suppress HTTP error bodies
+  that echo any key.
   Without a coder role, preserve the planner's request bytes except for redaction.
   An embedding model port can opt in with `coder_configured` and `resolve("coder")`.
   Braces in written code that name
@@ -232,8 +235,13 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   including on exhaustion and repeats. Delegate reports write execution and the last failed tool run
   independently of model text. Every delegate planning stop names its `stop_code` and hands the
   task back through `next`. Before issuing a stop, check the live session's
-  ready card and open question. Give a pending decision priority and identify
-  it and its session in `next`. Only listed planning and host failures permit
+  ready card and open question. A pending card takes priority. Direct the caller
+  to decline it when this server cannot confirm planner cards. A stop with an open
+  form hands off and identifies the form and session. Answering it needs the planner.
+  Keep the previous profile when a requested profile is unknown or its model is
+  unconfigured. On handoff, identify up to five pending cards in the connection's
+  other live sessions, summarize each and count the rest. Tell the caller to decline
+  a card if its own call replaces it. Only listed planning and host failures permit
   a handoff. Caller errors give retry instructions. A last-call handoff keeps its bounded reason and nearest tools.
   Read code cards against the requested change before confirming. A result that needs a next step says it in `next`; no rule may depend on a
   prompt the designer pastes.

@@ -14,6 +14,9 @@
   Model keys and bridge tokens accept any length. Redaction covers keys of
   eight or more characters. For shorter keys, `doctor` and `harness_status`
   name the variable and explain that its value can appear in output.
+  Commands that load models also emit this note on stderr at startup.
+  Short host-supplied keys produce a warning. Ordinary model replies can
+  contain short keys. HTTP error bodies that echo a key are suppressed.
 - Code cards, approval prompts and review excerpts use C# physical line numbers.
   String binding reports the parameter name when a static local function or
   static lambda cannot capture the argument array. Structured selection binding
@@ -26,8 +29,11 @@
   `harness_status` reports `route` and `planner_code`. MCP trace rows identify
   the route. `direct` remains the default. Delegate requests and answers
   report `wrote: false` and include the error when the last tool failed.
-  Planning stops carry `stop_code` and `next` only when the session has no
-  pending card or open form. Caller errors give retry instructions. A delegate
+  Planning stops carry `stop_code` and `next` when the session has no pending
+  card. The handoff identifies any open form that needs the planner and lists
+  up to five other sessions' pending cards with a count of the rest. The caller
+  can decline a card its own call replaces. A failed profile switch preserves
+  the previous profile for answering the form. Caller errors give retry instructions. A delegate
   handoff on the final model call keeps its reason and nearby tools. Code cards
   require the caller to read the code and check its scope against the designer's request.
 - Legacy MCP form waits retain the client request for up to 30 more minutes.

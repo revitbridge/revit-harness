@@ -5,6 +5,7 @@ import inspect
 import os
 import threading
 import time
+import warnings
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -295,10 +296,9 @@ class WriteCounter:
 
 @dataclass(frozen=True)
 class Ports:
-    """The dependencies of one harness. ``secrets`` returns key values written code must never
-    contain (see ``known_secrets``). A host whose keys are neither in ``LLM_API_KEY`` or
-    ``REVIT_BRIDGE_TOKEN`` nor named by the model port's models file must set it, or the check
-    cannot see them."""
+    """The dependencies of one harness. Supply host credentials through ``secrets`` when
+    they are outside the configured model entries, ``LLM_API_KEY`` and ``REVIT_BRIDGE_TOKEN``.
+    ``known_secrets`` guards written code and output for keys of eight or more characters."""
     revit: RevitPort
     models: ModelPort = field(default_factory=FileModels)
     call_log: CallLog = field(default_factory=NullCallLog)
@@ -310,7 +310,11 @@ class Ports:
     def known_secrets(self) -> frozenset[str]:
         """Key values this harness knows: what the host listed, the two environment keys and the
         keys of the model port's models file, read now so a rotated key is seen."""
-        keys = {*models.configured_keys().values(), *self.secrets()}
+        supplied = set(self.secrets())
+        if any(isinstance(key, str) and key and not is_secret_key(key) for key in supplied):
+            warnings.warn("A key supplied by Ports.secrets is too short to be treated as a secret "
+                          "and will not be hidden in output.")
+        keys = supplied.union(models.configured_keys().values())
         entries = getattr(getattr(self.models, "models", None), "entries", None) or {}
         for entry in entries.values():
             try:

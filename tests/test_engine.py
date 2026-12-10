@@ -37,11 +37,14 @@ def data(events, name):
     return [event.data for event in events if event.name == name]
 
 
-def test_embedded_secrets_filter_placeholders_independently_of_echo_detection(harness):
-    """Mutation: register a seven-character placeholder, skip an eight-character secret or change echo detection."""
+def test_embedded_short_secret_warns_without_registering_or_rejecting_its_echo(harness):
+    """Mutation: silently discard a short host key, register it, or exempt an eight-character key."""
     h = harness(secrets=lambda: ["fake007", "fake-key"])
-    assert "fake007" not in h.ports.known_secrets() and "fake-key" in h.ports.known_secrets()
-    assert llm.has_credential("view 1234", "1234") and not llm.has_credential("view 51234", "1234")
+    with pytest.warns(UserWarning, match="Ports.secrets.*too short") as notes:
+        known = h.ports.known_secrets()
+    assert all("fake007" not in str(note.message) for note in notes)
+    assert "fake007" not in known and "fake-key" in known
+    assert not llm.has_credential("view fake007", "fake007") and llm.has_credential("view fake-key", "fake-key")
 
 
 def test_unattended_confirm_cannot_run_a_prepared_derived_write(harness, runner, revit):

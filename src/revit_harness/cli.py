@@ -11,7 +11,9 @@ from pathlib import Path
 
 from revit_harness import __version__
 from revit_harness.config_file import ConfigError, entry_label
-from revit_harness.models import CODER, LOOKER, ENV_ENTRY, ModelsFile, configured_keys, load_models, resolve, resolve_entry
+from revit_harness.models import (
+    CODER, LOOKER, ENV_ENTRY, ModelsFile, configured_keys, load_models, resolve, resolve_entry, short_key_notes,
+)
 from revit_harness.profiles import BUILTINS, Harness, load_harness
 
 
@@ -185,6 +187,27 @@ class BuildOptions:
         return cls(**values)
 
 
+def startup_models(path, allow_http, *, redactor=None, diagnostic=None):
+    """Register credentials and report short placeholders before other configuration output."""
+    from revit_harness.trace import Redactor
+
+    messages = []
+    models = None
+    try:
+        models = load_models(path or Path("models.yml"), explicit=path is not None, allow_http=allow_http,
+                             diagnostic=messages.append)
+        return models
+    finally:
+        keys = configured_keys(models)
+        redactor = redactor or Redactor()
+        redactor.add(*keys.values())
+        for message in [*short_key_notes(keys), *messages]:
+            if diagnostic is None:
+                print(redactor.clean_text(message), file=sys.stderr, flush=True)
+            else:
+                diagnostic(message)
+
+
 def build(options: BuildOptions, *, output=None, redactor=None, without_model=False):
     """Build the driving ports without opening a connection. The CLI observes setup diagnostics."""
     from revit_bridge.revit import RevitClient, RevitSettings
@@ -194,17 +217,15 @@ def build(options: BuildOptions, *, output=None, redactor=None, without_model=Fa
     from revit_harness.trace import CallTrace, ObservedModels, Redactor
 
     redactor = output.redactor if output is not None else redactor or Redactor()
-    redactor.add(*configured_keys().values())
     allow_http = options.allow_http or os.environ.get("LLM_ALLOW_HTTP") == "1"
     command = getattr(options, "command", None)
     if command == "call" or without_model:
+        redactor.add(*configured_keys().values())
         models, registry, rows = None, Harness(), {}
         profile = registry.profile("lean")
     else:
-        models = load_models(options.models or Path("models.yml"), explicit=options.models is not None,
-                             allow_http=allow_http)
-        if models:
-            redactor.add(*(entry.api_key() for entry in models.entries.values()))
+        models = startup_models(options.models, allow_http, redactor=redactor,
+                                diagnostic=output.diagnostic if output is not None else None)
         registry = load_harness(options.harness or Path("harness.yml"), explicit=options.harness is not None)
         _profiles(registry, models)
         try:
@@ -423,13 +444,12 @@ def main(argv: list[str] | None = None, *, reader=None) -> int:
                     stream.reconfigure(encoding="utf-8", errors="backslashreplace")
         return asyncio.run(_drive(args, reader))
     try:
-        harness = load_harness(args.harness or Path("harness.yml"), explicit=args.harness is not None)
         models = None
         report = {}
         if args.command == "check":
             allow_http = args.allow_http or os.environ.get("LLM_ALLOW_HTTP") == "1"
-            models = load_models(args.models or Path("models.yml"), explicit=args.models is not None,
-                                 allow_http=allow_http)
+            models = startup_models(args.models, allow_http)
+        harness = load_harness(args.harness or Path("harness.yml"), explicit=args.harness is not None)
         report["profiles"] = _profiles(harness, models, validate_models=args.command == "check")
         if args.command == "check":
             report["roles"] = routing(models, allow_http, harness.profile(harness.default or "lean").model)
