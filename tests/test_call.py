@@ -9,6 +9,7 @@ import yaml
 from mcp import types
 from revit_bridge.evidence.ledger import Ledger
 
+from revit_harness.mcp_server import BatchCall
 from revit_harness.trace import ObservedModels
 from tests.fake_model import FAKE_KEY
 from tests.fake_revit import FakeRevit, SNAPSHOT_RESULT, model_handler
@@ -16,6 +17,7 @@ from tests.test_command_line import cli, writes
 from tests.test_engine import data
 from tests.test_mcp_server import approval_options, anyio_backend, call, connect, server
 from tests.test_project_grants import choose, designer
+from tests.test_service import completed
 from tests.fake_revit import WALL
 
 
@@ -320,6 +322,28 @@ async def test_batch_refuses_all_non_direct_entries_before_touching_revit(server
         result = await call(client, "call", calls=batch)
     assert result["code"] == "invalid_args" and "results" not in result and "card" not in result
     assert all(entry["tool"] in result["text"] for entry in batch[1:])
+    assert not revit.requests and not Ledger().recent()
+
+
+@pytest.mark.anyio
+async def test_unattended_service_refuses_excluded_reader_before_batch_execution(server, revit, monkeypatch):
+    """B9: drop the unattended exclusion check from read_batch preflight."""
+    monkeypatch.setenv("AUTO_RUN_EXCLUDE", "query_levels")
+    service = server("auto").service
+    result = await completed(service.read_batch([BatchCall(tool="query_levels", params={})]))
+    assert (result["status"], result["code"]) == (422, "invalid_args")
+    assert "query_levels" in result["text"] and "excluded" in result["text"]
+    assert not revit.requests and not Ledger().recent()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("params", [{"category": "OST_Walls", "bogus": 1}, {"category": "   "},
+                                    {"category": "OST_Walls", "level_name": 3}])
+async def test_invalid_typed_reader_rejects_valid_batch_sibling(params, server, revit):
+    """B11: skip check_params for an undeclared key, blank required category or mistyped level name."""
+    entries = [BatchCall(tool="query_levels", params={}), BatchCall(tool="list_elements", params=params)]
+    result = await completed(server("never").service.read_batch(entries))
+    assert (result["status"], result["code"]) == (422, "invalid_args") and "2 (list_elements)" in result["text"]
     assert not revit.requests and not Ledger().recent()
 
 

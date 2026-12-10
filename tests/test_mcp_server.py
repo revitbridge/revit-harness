@@ -648,6 +648,33 @@ async def _confirm(client, sid, state=None, reply=None):
                                           request_state=state, input_responses=responses)
 
 
+@pytest.mark.parametrize("batch", [False, True])
+async def test_changed_approval_options_require_a_fresh_ticket(batch, server, model, revit, monkeypatch):
+    """P4: hash only the prompt text and execute a newly offered grant with the old ticket."""
+    from mcp.client import Client
+
+    host = server("ask")
+    async with Client(host.server, mode="2026-07-28", elicitation_callback=ask_each_then(None)) as client:
+        if batch:
+            args = {"calls": [{"tool": "create_wall", "params": WALL}]}
+            sid = (await client.call_tool("harness_call", args)).structured_content["session_id"]
+        else:
+            sid = await _wall_card(client, model)
+        with monkeypatch.context() as restricted:
+            restricted.setattr(host, "grantable", lambda *args: False)
+            first = await _confirm(client, sid)
+        old = first.input_requests[mcp_server.APPROVAL_KEY].params
+        assert approval_options(old) == {"decline", "once"}
+        answer = ("accept", {"decision": "all"})
+        fresh = await _confirm(client, sid, first.request_state, answer)
+        assert isinstance(fresh, types.InputRequiredResult) and fresh.request_state != first.request_state
+        new = fresh.input_requests[mcp_server.APPROVAL_KEY].params
+        assert old.message == new.message and "all" in approval_options(new)
+        assert not host.grants and not writes(revit) and not Ledger().recent()
+        done = (await _confirm(client, sid, fresh.request_state, answer)).structured_content
+        assert done["state"] == "answered" and len(writes(revit)) == 1
+
+
 async def test_only_an_issued_ticket_approves_and_only_once(server, model, revit):
     """Mutations: accept an answer the server never asked for (a state the client computed from the
     card text, or any state on a first call), accept a ticket twice, or accept one session's ticket

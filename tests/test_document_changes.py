@@ -1,6 +1,7 @@
 """Wire measurements and mutations of the document-change protocol."""
 import json
 from collections import Counter
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -12,10 +13,14 @@ from revit_bridge.spec.models import projection_hash
 
 from revit_harness.cards import stored_spec
 from revit_harness.confirm_reads import ConfirmReads
+from revit_harness.document_changes import read_status
 from revit_harness.errors import ApiError
+from revit_harness.lean_context import Reads
 from revit_harness.service import Service
+from revit_harness.snapshots import VIEW_CODE, batch_snapshots, project_snapshot
 from tests.fake_model import text_turn, tool_turn
-from tests.fake_revit import LEVELS_RESULT, SNAPSHOT_RESULT, WALL, with_check_code
+from tests.fake_revit import LEVELS_RESULT, SNAPSHOT_RESULT, WALL, model_handler, with_check_code
+from tests.test_assistant_selection import read_positions
 from tests.test_engine import data, harness
 from tests.test_lean import run
 from tests.test_mcp_server import anyio_backend, call, connect, server
@@ -47,6 +52,28 @@ def floors(fake):
         return original(request)
 
     fake.handler = handle
+
+
+def change_snapshot_fingerprint(fake, field):
+    original = fake.handler
+    document = SNAPSHOT_RESULT["Document"]
+    levels = LEVELS_RESULT
+    if field == "title":
+        document = {**document, "Title": "Renamed project"}
+    else:
+        levels = [levels[0], {**levels[1], "ElevationMm": 3700.}]
+
+    def edited(request):
+        code = request["params"].get("code", "")
+        if "CategoryNames" in code:
+            return fake.code_result(request["id"], {**SNAPSHOT_RESULT, "Document": document, "Levels": levels})
+        if code == DOCUMENT_PROBE:
+            return fake.code_result(request["id"], document)
+        if code == LEVELS_CODE:
+            return fake.code_result(request["id"], levels)
+        return original(request)
+
+    fake.handler = edited
 
 
 def confirm(h, runner, session):
@@ -329,8 +356,8 @@ def test_warm_floor_card_and_consecutive_writes_keep_bridge_checks(watch, runs, 
         if watch:
             assert h.ports.writes.snapshot.observed.change_seq == i + 1
             assert h.ports.writes.snapshot.stamp.change_seq == i
-            assert Ledger().recent()[0]["document"]["document_state"]["basis"] == "unchanged"
-    assert len(verifies) == (0 if watch else runs)
+            assert Ledger().recent()[0]["document"]["document_state"]["basis"] == "reread"
+    assert len(verifies) == runs
     assert revit.request_counts == Counter({CODE: 4 * runs + runs - 1, "get_available_family_types": runs,
                                            STATE: 3 * runs if watch else 0, CHANGES: runs - 1 if watch else 0})
 
@@ -364,6 +391,31 @@ def test_outside_edit_forces_the_historical_confirm_comparison(different, harnes
     assert snapshots(revit) == 2
 
 
+@pytest.mark.parametrize("field", ["title", "elevation"])
+@pytest.mark.parametrize("checked_client", [True, False])
+@pytest.mark.parametrize("kind", ["floor", "code"])
+def test_matching_clock_cannot_hide_changed_fingerprint(field, checked_client, kind, harness, runner, revit, monkeypatch):
+    """H1: skip a fresh pack or code fingerprint comparison on a matching stamp in either adapter path."""
+    revit.document_changes = True
+    floors(revit)
+    h = harness()
+    if not checked_client:
+        monkeypatch.setattr(h.ports.revit, "checked_client", None)
+    session = h.session()
+    if kind == "code":
+        revit.handler = with_check_code(revit.handler)
+        runner.run(h.collect(h.prepare_code, session, ARGS))
+    else:
+        runner.run(h.collect(h.prepare_call, session, "create_floor", FLOOR))
+    revit.requests.clear()
+    change_snapshot_fingerprint(revit, field)
+    with pytest.raises(ApiError) as caught:
+        runner.run(h.collect(h.confirm, session))
+    assert caught.value.payload["error"] == "card_changed" and h.pending(session) is None
+    marker = MARK if kind == "code" else "Floor.Create("
+    assert not any(marker in r["params"].get("code", "") for r in revit.requests)
+
+
 @pytest.mark.parametrize("old_revit", [False, True])
 def test_selection_change_without_a_document_edit_refuses_the_card(old_revit, runner, harness, model, revit):
     """Mutation: trust change_seq alone or treat two null selection counters as proof."""
@@ -382,19 +434,53 @@ def test_selection_change_without_a_document_edit_refuses_the_card(old_revit, ru
     assert caught.value.payload["error"] == "selection_changed"
 
 
-def test_unchanged_selection_skips_membership_at_confirm(harness, runner, model, revit):
-    """Mutation: retrieve the same selection membership again after approval."""
+def test_silent_selection_change_binds_live_ids_and_confirms_them_again(harness, runner, model, revit):
+    """H2: use the planner snapshot to bind a move, or skip its membership read at confirm."""
     revit.document_changes = True
-    revit.change_selection(42, 43)
+    revit.change_selection(42)
+    h = harness()
+    session = h.session()
+    levels(h, runner)
+    revit.selected = [99]
+    model.script("planner", tool_turn(run({"x": 50, "y": 0, "z": 0}, "move_elements")))
+    card, = data(runner.run(h.collect(h.message, session, "Move my selection 50 mm.")), "spec")
+    assert card["spec"]["selection"]["element_ids"] == [99]
+    assert card["spec"]["snapshot_document_state"]["selection_seq"] == revit.selection_seq == 1
+    assert len(read_positions(revit)) == 1
+    revit.requests.clear()
+    receipt, = data(runner.run(h.collect(h.confirm, session)), "execution")
+    assert receipt["success"] and Ledger().recent()[0]["document"]["document_state"]["basis"] == "reread"
+    assert revit.request_counts[STATE] == 2
+    assert len(read_positions(revit)) == 1
+
+
+def test_selection_read_in_another_document_cannot_bind_to_the_stamp(harness, runner, model, revit, selection):
+    """N13+N29: bind a membership read from document B to a move in document A."""
+    revit.document_changes = True
+    revit.change_selection(42)
+    selection.update(document_id="other", count=1, ids=["42"])
     h = harness()
     session = h.session()
     model.script("planner", tool_turn(run({"x": 50, "y": 0, "z": 0}, "move_elements")))
-    runner.run(h.collect(h.message, session, "Move my selection 50 mm."))
-    revit.requests.clear()
-    receipt, = data(runner.run(h.collect(h.confirm, session)), "execution")
-    assert receipt["success"] and Ledger().recent()[0]["document"]["document_state"]["basis"] == "unchanged"
-    assert revit.request_counts[STATE] == 2
-    assert all("count = ids.Count," not in r["params"].get("code", "") for r in revit.requests)
+    events = runner.run(h.collect(h.message, session, "Move my selection."))
+    assert data(events, "error")[0]["error"] == "card_changed" and not h.pending(session)
+    assert not data(events, "spec") and not Ledger().recent()
+
+
+def test_mixed_document_selection_on_stored_card_refused_at_confirm(harness, runner, model, revit, selection):
+    """N29: accept an older card with matching live IDs from a different document than its project."""
+    revit.document_changes = True
+    revit.change_selection(42)
+    selection.update(count=1, ids=["42"])
+    h = harness()
+    session = h.session()
+    model.script("planner", tool_turn(run({"x": 50, "y": 0, "z": 0}, "move_elements")))
+    runner.run(h.collect(h.message, session, "Move my selection."))
+    session.ready_card[1]["selection"]["document_id"] = selection["document_id"] = "other"
+    with pytest.raises(ApiError) as caught:
+        runner.run(h.collect(h.confirm, session))
+    assert caught.value.payload["error"] == "card_changed" and h.pending(session) is None
+    assert not Ledger().recent()
 
 
 def test_named_view_card_refuses_same_title_document_switch(harness, runner, model, revit):
@@ -408,6 +494,19 @@ def test_named_view_card_refuses_same_title_document_switch(harness, runner, mod
     with pytest.raises(ApiError) as caught:
         runner.run(h.collect(h.confirm, session))
     assert caught.value.payload["error"] == "card_changed" and revit.request_counts["activate_view_in_revit"] == 0
+
+
+def test_matching_view_stamp_saves_extra_snapshot(harness, runner, model, revit):
+    """H1: apply the unconditional pack fingerprint read to native view confirmation."""
+    revit.document_changes = True
+    h = harness()
+    session = h.session()
+    model.script("planner", tool_turn(("open_view", {"name": "Level 2"})))
+    runner.run(h.collect(h.message, session, "Open Level 2"))
+    revit.requests.clear()
+    receipt, = data(runner.run(h.collect(h.confirm, session)), "execution")
+    assert receipt["success"] and not snapshots(revit) and revit.request_counts["activate_view_in_revit"] == 1
+    assert Ledger().recent()[0]["document"]["document_state"]["basis"] == "unchanged"
 
 
 def test_reused_number_after_an_observed_rollback_cannot_approve_an_older_card(harness, runner, revit):
@@ -432,6 +531,206 @@ def test_reused_number_after_an_observed_rollback_cannot_approve_an_older_card(h
     with pytest.raises(ApiError) as caught:
         runner.run(h.collect(h.confirm, session))
     assert caught.value.payload["error"] == "card_changed"
+
+
+def test_view_card_at_old_high_water_mark_still_requires_fresh_snapshot(harness, runner, model, revit):
+    """N5: use < ceiling and trust a view card stamped at the previous maximum."""
+    revit.document_changes = True
+    revit.outside_edit(modified=[2])
+    h = harness()
+    session = h.session()
+    model.script("planner", tool_turn(("open_view", {"name": "Level 2"})))
+    runner.run(h.collect(h.message, session, "Open Level 2"))
+    assert h.pending(session)["snapshot_document_state"]["change_seq"] == 1
+    revit.events.clear()
+    revit.change_seq = 0
+    levels(h, runner)
+    revit.outside_edit(modified=[2])
+    change_snapshot_fingerprint(revit, "elevation")
+    with pytest.raises(ApiError) as caught:
+        runner.run(h.collect(h.confirm, session))
+    assert caught.value.payload["error"] == "card_changed" and revit.request_counts["activate_view_in_revit"] == 0
+
+
+@pytest.mark.parametrize("modified,rename", [(4242, False), (2, True)])
+def test_non_level_or_renamed_level_requires_full_snapshot(modified, rename, harness, runner, revit):
+    """N18b/N19: classify an unknown ID as a level, or apply a rename to levels alone."""
+    revit.document_changes = True
+    h = harness()
+    levels(h, runner)
+    revit.requests.clear()
+    revit.outside_edit(modified=[modified])
+    original = revit.handler
+
+    def edited(request):
+        code = request["params"].get("code", "")
+        rows = [LEVELS_RESULT[0], {**LEVELS_RESULT[1], "Name": "Upper"}]
+        if rename and code == LEVELS_CODE:
+            return revit.code_result(request["id"], rows)
+        if "CategoryNames" in code:
+            return revit.code_result(request["id"], {**SNAPSHOT_RESULT, "Levels": rows if rename else LEVELS_RESULT,
+                                                     "Phases": ["New phase"]})
+        return original(request)
+
+    revit.handler = edited
+    levels(h, runner)
+    assert snapshots(revit) == 1 and h.ports.writes.snapshot.value.phases == ["New phase"]
+    assert any(LEVELS_CODE in r["params"].get("code", "") for r in revit.requests) == rename
+
+
+@pytest.mark.parametrize("oldest,seqs", [(1, [1, 3]), (1, [1, 2]), (1, [1, 3, 3]), (1, [1, 3, 4]),
+                                        (1, [2, 1, 3]), (2, [2, 3])])
+def test_complete_report_requires_each_revision_once_in_order(oldest, seqs, harness, runner, revit):
+    """N7/N8: accept a gap, wrong count, duplicate, out-of-range or unordered revision as complete."""
+    revit.document_changes = True
+    h = harness()
+    levels(h, runner)
+    revit.requests.clear()
+    for _ in range(3):
+        revit.outside_edit(modified=[2])
+    original = revit.handler
+
+    def broken(request):
+        reply = original(request)
+        if request["method"] == CHANGES:
+            report = reply["result"]
+            assert report["complete"]
+            report["oldest_seq"] = oldest
+            report["changes"] = [{**report["changes"][0], "seq": n} for n in seqs]
+        return reply
+
+    revit.handler = broken
+    levels(h, runner)
+    assert snapshots(revit) == 1 and not h.ports.writes.history.status()["recent_changes"]
+    assert h.ports.writes.snapshot.stamp is None
+
+
+@pytest.mark.parametrize("offset", [1, 2])
+def test_oldest_revision_bounds_reuse_at_equal_change_number(offset, harness, runner, revit):
+    """N3+N16: accept oldest_seq beyond change_seq+1 or reject the valid empty ring at equality."""
+    revit.document_changes = True
+    h = harness()
+    levels(h, runner)
+    revit.requests.clear()
+    original = revit.handler
+
+    def header(request):
+        reply = original(request)
+        if request["method"] == STATE:
+            reply["result"]["oldest_seq"] = revit.change_seq + offset
+        return reply
+
+    revit.handler = header
+    levels(h, runner)
+    assert snapshots(revit) == int(offset > 1)
+    assert (h.ports.writes.snapshot.stamp is None) == (offset > 1)
+
+
+@pytest.mark.parametrize("reuse", ["batch", "prepared"])
+def test_new_status_observation_invalidates_earlier_state_poll(reuse, harness, runner, revit):
+    """N24/snapshots:134: reuse a batch poll or prepared read after status observed a newer project."""
+    revit.document_changes = True
+    h = harness()
+
+    async def observe():
+        async with h.bound():
+            with batch_snapshots() if reuse == "batch" else nullcontext():
+                entry = await project_snapshot()
+                revit.outside_edit(modified=[2])
+                await read_status(await h.ports.revit.client(), h.ports.writes)
+                revit.requests.clear()
+                fresh = await project_snapshot(checked=entry if reuse == "prepared" else None)
+                assert fresh.stamp.change_seq == 1 and fresh.basis == "reread"
+
+    runner.run(observe())
+    assert revit.request_counts == {STATE: 1, CHANGES: 1, CODE: 1}
+
+
+def test_refreshed_picker_discards_only_unqualified_selection_choices(harness, runner, revit):
+    """lean_context:331: retain stale selected IDs or discard category choices on a selection event."""
+    revit.document_changes = True
+    h = harness()
+    original = revit.handler
+
+    def selected(request):
+        if "Selection.GetElementIds().Take(50)" in request["params"].get("code", ""):
+            return revit.code_result(request["id"], [{"Id": i} for i in revit.selected])
+        return original(request)
+
+    revit.handler = selected
+    picker = {"name": "element_id", "type": "int", "choices_from": "elements"}
+
+    async def observe():
+        async with h.bound():
+            reads = Reads(await project_snapshot())
+            reads.element_choices("elements:OST_Walls", [12])
+            revit.change_selection(42)
+            assert [n for n, _ in await reads.choices(picker)] == [42]
+            revit.change_selection(99)
+            refreshed = await reads.refreshed()
+            assert [n for n, _ in await refreshed.choices(picker)] == [99]
+            assert [n for n, _ in await refreshed.choices({**picker, "choices_from": "elements:OST_Walls"})] == [12]
+
+    runner.run(observe())
+
+
+def test_view_list_from_another_document_cannot_issue_a_named_view_card(harness, runner, model, revit):
+    """lean:428: bind a view from another document to the current project's stamp."""
+    revit.document_changes = True
+    h = harness()
+    original = revit.handler
+    other = model_handler(document_id="other")
+    revit.handler = lambda r: other(r) if r["method"] == "dry_run_code_in_revit" else original(r)
+    session = h.session()
+    model.script("planner", tool_turn(("open_view", {"name": "Level 2"})), text_turn("Please query again."))
+    events = runner.run(h.collect(h.message, session, "Open Level 2"))
+    assert any("active document changed" in (e.get("error") or "") for e in data(events, "tool"))
+    assert h.pending(session) is None and revit.request_counts["activate_view_in_revit"] == 0
+
+
+@pytest.mark.parametrize("bad_view", ["view_id", "document", "failed"])
+def test_level_increment_with_invalid_view_refresh_collects_full_snapshot(bad_view, harness, runner, revit):
+    """snapshots:64/166: accept an invalid UI observation after applying a level increment."""
+    revit.document_changes = True
+    h = harness()
+    levels(h, runner)
+    revit.requests.clear()
+    revit.outside_edit(modified=[2])
+    revit.active_view_id = 4
+    original = revit._answer
+
+    def stale_view(request):
+        if VIEW_CODE in request["params"].get("code", ""):
+            return revit.code_result(request["id"], {
+                "HarnessDocument": "other" if bad_view == "document" else revit.document_id,
+                "Value": {"id": 3 if bad_view == "view_id" else 4, "name": "Stale", "view_type": "FloorPlan",
+                          "level": "L1"}},
+                success=bad_view != "failed")
+        return original(request)
+
+    revit._answer = stale_view
+
+    async def observe():
+        async with h.bound():
+            return await project_snapshot(view=True)
+
+    entry = runner.run(observe())
+    assert snapshots(revit) == 1 and entry.value.active_view.name == "Level 4"
+    assert any(VIEW_CODE in r["params"].get("code", "") for r in revit.requests)
+
+
+@pytest.mark.parametrize("change", [None, {"document_id": "other"}, {"watch_id": "other"}, {"change_seq": 0}])
+def test_after_write_discards_snapshot_without_compatible_revision(change, harness, runner, revit):
+    """ports:259: retain a baseline after a missing, switched or regressed post-write observation."""
+    revit.document_changes = True
+    revit.outside_edit(modified=[2])
+    h = harness()
+    levels(h, runner)
+    writes = h.ports.writes
+    state = writes.snapshot.stamp
+    assert state.change_seq == 1
+    writes.after_write(state.model_copy(update=change) if change else None)
+    assert writes.snapshot is None
 
 
 @pytest.mark.parametrize("mutation", ["restart", "switch", "overflow", "truncated", "backwards", "state_error",
@@ -619,18 +918,20 @@ def test_unchanged_card_cannot_hide_failed_live_write_validation(kind, harness, 
     assert probes == {"count_delta": ["count", "count"], "created_ids": ["existence"], "param_equals": ["parameter"]}[kind]
     assert receipt["error"] == "validation_failed" and not receipt["validation"]["passed"]
     row = Ledger().recent()[0]
-    assert row["document"]["document_state"]["basis"] == "unchanged" and row["validation"] == receipt["validation"]
+    assert row["document"]["document_state"]["basis"] == "reread" and row["validation"] == receipt["validation"]
 
 
-@pytest.mark.parametrize("watch", [False, True])
+@pytest.mark.parametrize("watch", ["legacy", "counter", "null_counter"])
 def test_planner_never_uses_remembered_selection_after_user_changes_it(watch, harness, runner, model, revit):
-    """S15: build planner context from the remembered selection without checking live membership or its counter."""
-    revit.document_changes = watch
+    """S15/N21: reuse planner selection facts when membership changes, including with two null counters."""
+    revit.document_changes = watch != "legacy"
+    if watch == "null_counter":
+        revit.selection_seq = None
     original = revit.handler
 
     def selected(request):
         reply = original(request)
-        if not watch and "CategoryNames" in request["params"].get("code", ""):
+        if watch == "legacy" and "CategoryNames" in request["params"].get("code", ""):
             return revit.code_result(request["id"], {**SNAPSHOT_RESULT, "SelectionCount": len(revit.selected),
                 "Selection": [{"Id": i, "Name": "Wall", "Category": "Walls"} for i in revit.selected]})
         return reply

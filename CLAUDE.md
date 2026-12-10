@@ -89,7 +89,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   a wide grant requires agent review of the entire card. Reserve capacity for
   every entry before executing and charge
   each spent token. Refuse an unaffordable batch before issuing a card.
-  Compare the project as for a single confirm before the first write. Keep
+  Compare the card's starting fingerprint before the first write, even when
+  the document change number matches. Keep
   each write's document guard, bridge token, preconditions, validators and
   ledger row. Stamp each attempted entry with one-based batch membership.
   Stop on the first failure or document/watcher switch. Return ordered
@@ -158,15 +159,19 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   change number on every independent use. A validated read batch may share
   its state poll while the local write count, connection and cached document
   remain valid. Check the document inside each reader's own request. Check
-  the selection counter for selection and the view ID for active-view facts.
-  A null selection counter requires live membership. Collect increments from
+  the selection counter and view ID when refreshing planner facts.
+  A null selection counter requires a fresh planner selection read. Read live
+  selection membership and document identity together whenever a card binds
+  or confirms a selection. Collect increments from
   the last applied revision. Refresh the full snapshot on uncertainty. Keep
   the applied revision when observing a successful write's new state.
   Without the feature, reuse for five seconds or through the validated batch.
   In that mode, write attempts, failed requests, reconnects and observed
   document switches invalidate the snapshot. Local direct reads verify document
-  identity in their execution callback. On confirm, a matching card stamp can
-  satisfy the harness project check. Otherwise compare fresh observations.
+  identity in their execution callback. At pack and code confirmation compare
+  the card fingerprint and document ID with fresh observations. Local writes
+  reuse the bridge's own precondition and ledger probes for the comparison.
+  A matching view card stamp can save the extra snapshot before opening the view.
   Stamp client-written code cards like planner code cards. Check the approved
   document ID inside each local pack or code write before running its body.
   Reread pack defaults from disk and preserve bridge preconditions, live
@@ -200,7 +205,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   owner flag `mcp --form-wait`, 0 disables). A timeout leaves the decision pending and
   tells the caller to inform the designer and send the same call again to show the form. Before
   the mode choice it releases the conversation lock without planning. Accept an answer only
-  for a one-time ticket this server issued for that session and that exact text. The harness window
+  for a one-time ticket this server issued for that session and that exact text.
+  Card approval tickets also bind the offered decision schema. The harness window
   (`window.py`) is an owner opt-in (`REVIT_HARNESS_WINDOW=1`), ask mode only, used only
   when the client cannot ask, with Cancel as the default and no keyboard shortcut that
   approves. A card too long for the window is refused as `prompt_too_long`, never as declined. Tests never open a real window.

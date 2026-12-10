@@ -165,6 +165,57 @@ def test_warm_reader_refuses_an_unobserved_switch_before_its_body(harness, runne
     assert len(revit.requests) == before + 2
 
 
+def test_non_inline_reader_checks_document_inside_its_callback(harness, runner, revit, monkeypatch):
+    """N34: dispatch an unguarded reader when its probes run in separate callbacks."""
+    from revit_harness import direct_reads
+
+    h = harness()
+    revit.document_changes = True
+    levels(h, runner)
+    monkeypatch.setattr(direct_reads, "inline_reader", lambda snapshot, pack: False)
+    original = revit._answer
+    handler = revit.handler
+    bodies = []
+
+    def switch_on_dispatch(request):
+        if "CultureInfo.InvariantCulture" in request["params"].get("code", ""):
+            revit.switch_document()
+        return original(request)
+
+    def record(request):
+        if "CultureInfo.InvariantCulture" in request["params"].get("code", ""):
+            bodies.append(request)
+        return handler(request)
+
+    revit._answer, revit.handler = switch_on_dispatch, record
+    with pytest.raises(ApiError) as caught:
+        levels(h, runner)
+    assert (caught.value.status, caught.value.payload["error"]) == (409, "document_changed")
+    assert not bodies
+
+
+@pytest.mark.parametrize("derived", [False, True])
+def test_dispatch_bound_element_refused_when_inline_reads_become_unavailable(derived, harness, runner, revit, monkeypatch):
+    """R4: dispatch a reader with tool:element_at_dispatch evidence after inline checks become unavailable."""
+    h = harness()
+    port = h.ports.revit
+    issue = port.gate.issue
+
+    def lose_inline(spec, **kwargs):
+        binding = next(p for p in spec.parameters if p.name == "element_id")
+        assert (binding.choice_evidence if derived else binding.evidence) == "tool:element_at_dispatch"
+        port.inline_reads = False
+        return issue(spec, **kwargs)
+
+    monkeypatch.setattr(port.gate, "issue", lose_inline)
+    with pytest.raises(ApiError) as caught:
+        runner.run(h.collect(h.prepare_call, h.session(), "get_element_geometry", {"element_id": 42},
+                             derived=["element_id"] if derived else []))
+    assert (caught.value.status, caught.value.payload["error"]) == (409, "not_ready")
+    assert not any("string idText =" in r["params"].get("code", "") for r in revit.requests)
+    assert not Ledger().recent()
+
+
 def test_failed_live_count_delta_is_in_the_receipt_and_ledger(harness, runner, revit):
     """Mutations: skip either live validator sample, use a synthetic zero delta, or overwrite the report."""
     h = harness()

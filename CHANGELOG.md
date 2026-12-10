@@ -21,17 +21,21 @@
   recognize the machine's fully qualified hostname.
 
 - Add-ins advertising `document_changes` can validate cached project facts
-  and cards with a document change number. The harness tracks incremental
+  and avoid an extra snapshot on view confirmation. The harness tracks incremental
   changes, updates known levels selectively, and reports the observed changes
   in MCP status and planner context. Ledger document metadata records the
   verification basis. Capability discovery repeats on reconnect.
 
-- Local direct reads share a five-second project snapshot across sessions and
-  collect their live validation samples in the reader's add-in request.
+- On add-ins without a document watcher, independent direct reads can share
+  a project snapshot across sessions for five seconds. Inline readers collect
+  their live validation samples in the reader's add-in request.
   Read batches accept a descriptive top-level `task` and retain one snapshot
   across entries until a write, failure, reconnect or document switch.
-  Pack confirmation checks the active document and fingerprint using the
-  execution's fresh precondition and ledger probes.
+  Pack and code confirmation compare the active document and fingerprint using
+  the execution's fresh precondition and ledger probes, even with a matching
+  change number. The first write of a batch uses the same comparison. The ledger
+  records the comparison as `reread`. Selection-bound cards read membership
+  live at binding and confirmation even when the selection counter matches.
 
 - `harness_review_tools` shows one titled multi-select, up to 20 tools with
   every displayed tool selected. The designer can discard any subset, including

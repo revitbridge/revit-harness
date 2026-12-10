@@ -238,16 +238,8 @@ def _selection_digest(selection):
     return hashlib.sha256(payload.encode("ascii")).digest()
 
 
-async def current_selection(session, *, allow_empty=False, observation=None):
+async def current_selection(session, *, allow_empty=False):
     """Read membership and document identity in one bounded, read-only callback."""
-    if observation and observation.stamp and observation.stamp.selection_seq is not None:
-        snap = observation.value
-        if observation.stamp.selection_seq == observation.observed.selection_seq and len(snap.selection) == snap.selection_count:
-            return _selection_result(session, snap.document["document_id"], snap.selection_count,
-                                     [item.id for item in snap.selection], allow_empty)
-        saved = observation.facts.get("selection")
-        if saved and saved[0] == observation.observed.selection_seq:
-            return _selection_result(session, observation.observed.document_id, len(saved[1]), saved[1], allow_empty)
     try:
         client = await current().revit.client()
         reply = await client.send_code(f"""
@@ -260,11 +252,7 @@ return new {{ document_id = document.GetHashCode().ToString(), count = ids.Count
         current().writes.forget_snapshot()
         raise ApiError(503, "revit_unreachable", "Could not read the current Revit selection.") from exc
     if isinstance(data, dict):
-        selected = _selection_result(session, data.get("document_id"), data.get("count"), data.get("ids"), allow_empty)
-        if (observation and observation.observed and observation.observed.selection_seq is not None
-                and observation.observed.document_id == selected["document_id"]):
-            observation.facts["selection"] = observation.observed.selection_seq, selected["element_ids"]
-        return selected
+        return _selection_result(session, data.get("document_id"), data.get("count"), data.get("ids"), allow_empty)
     current().writes.forget_snapshot()
     raise ApiError(503, "revit_unreachable", "Could not read the current Revit selection.")
 

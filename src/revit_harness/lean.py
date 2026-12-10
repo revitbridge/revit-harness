@@ -486,7 +486,7 @@ async def _dispatch(name, args, run, reads, lines, shortened, can_write_code=Fal
         card = outcome.spec_event
         if card:
             if card.get("selection_target") and session.executions:
-                await bind_card(card, session, outcome.observation)
+                await bind_card(card, session)
             key = call_digest(card["spec"])
             repeat = repeat or key in run.run_calls
             run.run_calls.add(key)
@@ -735,7 +735,7 @@ async def planner(run, target, text, attachments):
                 yield Event("token", notice)
             elif card := terminal.spec_event:
                 if "card_id" not in card:
-                    await bind_card(card, session, terminal.observation)
+                    await bind_card(card, session)
                 card.update(run="confirm", run_reason="lean_needs_person")
                 yield Event("spec", card)
             else:

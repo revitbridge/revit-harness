@@ -10,9 +10,11 @@ from revit_bridge.evidence.ledger import Ledger
 
 from revit_harness.project_grants import project_from_roots
 from revit_harness.write_batch import BatchSpec
+from tests.fake_model import tool_turn
 from tests.fake_revit import SNAPSHOT_RESULT
-from tests.test_document_changes import CAPS, CHANGES, CODE, FLOOR, STATE, floors
+from tests.test_document_changes import CAPS, CHANGES, CODE, FLOOR, STATE, change_snapshot_fingerprint, floors
 from tests.test_grants_and_review import accepting
+from tests.test_lean import run
 from tests.test_mcp_server import anyio_backend, approval_options, call, connect, server
 from tests.test_project_grants import URI, designer
 
@@ -51,11 +53,13 @@ async def test_five_entries_share_review_but_keep_gate_validator_ledger_and_wire
         monkeypatch.setattr(gate, "issue", tracked)
         revit.requests.clear()
         async with connect(host, accepting(prompts)) as client:
-            for group in ([calls] if grouped else [[e] for e in calls]):
+            for index, group in enumerate([calls] if grouped else [[e] for e in calls]):
                 card = await call(client, "call", **({"calls": group, "task": "Five floors"} if grouped else group[0]))
                 assert card["confirm"]["reason"] == "agent_review_required"
                 done = await call(client, "confirm", **card_ids(card), **REVIEW)
                 assert done["agent_reviewed"] and done["state"] == "answered" and not done["usage"], done
+                if not grouped and index == 0:
+                    assert revit.request_counts == {CAPS: 1, STATE: 3, CODE: 5, "get_available_family_types": 1}
             counts.append(revit.request_counts)
             assert not prompts and host.granted_runs == 5
             rows = list(reversed(Ledger().recent(5)))
@@ -69,6 +73,7 @@ async def test_five_entries_share_review_but_keep_gate_validator_ledger_and_wire
                     assert entry == {"index": index, **original, "lines": entry["lines"]}
                     assert any("agent:derived" in line for line in entry["lines"])
                     assert row["batch"] == {"card_id": shown["card_id"], "index": index, "of": 5}
+                    assert row["document"]["document_state"]["basis"] == ("reread" if index == 1 else "batch")
                     assert receipt["status"] == "done" and receipt["execution"]["evidence_id"] == row["id"]
                     assert receipt["execution"]["validation"]["validator"] == "created_ids"
                 assert "4242" in done["text"] and len(host.agent_reviewed) == 1
@@ -142,6 +147,8 @@ async def test_unattended_rejects_one_derived_entry_before_any_revit_contact(ser
     ({"tool": "create_floor", "params": FLOOR, "dry_run": True}, "dry_run"),
     ({"tool": "create_floor", "params": FLOOR, "derived": ["missing"]}, "missing"),
     ({"tool": "create_floor", "params": {**FLOOR, "width": "five"}}, "width"),
+    ({"tool": "create_floor", "params": {**FLOOR, "bogus": 1}}, "bogus"),
+    ({"tool": "create_floor", "params": {**FLOOR, "level_name": "   "}}, "level_name"),
 ])
 async def test_ineligible_entry_never_prepares_or_executes_a_sibling(server, revit, bad, detail):
     """Mutation: prepare the first valid write before rejecting an ineligible or malformed sibling."""
@@ -251,6 +258,89 @@ async def test_outside_edit_before_confirmation_compares_fresh_project(server, r
         done = await call(client, "confirm", **ids)
         assert done["state"] == ("partial" if changed else "answered")
         assert sum("Floor.Create(" in r["params"].get("code", "") for r in revit.requests) == (0 if changed else 2)
+
+
+@pytest.mark.parametrize("field", ["title", "elevation"])
+@pytest.mark.parametrize("checked_client", [True, False])
+async def test_matching_clock_checks_batch_starting_fingerprint(server, revit, monkeypatch, field, checked_client):
+    """H1: trust the clock before entry one, including on a port without a checked client."""
+    floors(revit)
+    revit.document_changes = True
+    host = server("client")
+    if not checked_client:
+        monkeypatch.setattr(host.h.ports.revit, "checked_client", None)
+    async with connect(host) as client:
+        ids = card_ids(await call(client, "call", calls=entries()))
+        change_snapshot_fingerprint(revit, field)
+        done = await call(client, "confirm", **ids)
+    first, second = done["results"]
+    assert (first["status"], first["error"]["error"], second["status"]) == ("failed", "card_changed", "not_run")
+    assert not any("Floor.Create(" in r["params"].get("code", "") for r in revit.requests)
+    row, = Ledger().recent()
+    assert row["batch"]["index"] == 1 and row["success"] is False
+
+
+@pytest.mark.parametrize("checked_client", [True, False])
+async def test_batch_continues_after_its_own_write_changes_fingerprint(server, revit, monkeypatch, checked_client):
+    """H1: compare later entries with the starting fingerprint or reuse it as their ledger fingerprint."""
+    revit.document_changes = True
+    floors(revit)
+    host = server("client")
+    if not checked_client:
+        monkeypatch.setattr(host.h.ports.revit, "checked_client", None)
+    async with connect(host) as client:
+        card = await call(client, "call", calls=entries())
+        original = revit.handler
+
+        def first_write(request):
+            reply = original(request)
+            if "Floor.Create(" in request["params"].get("code", ""):
+                revit.handler = original
+                change_snapshot_fingerprint(revit, "elevation")
+            return reply
+
+        revit.handler = first_write
+        done = await call(client, "confirm", **card_ids(card))
+    assert [entry["status"] for entry in done["results"]] == ["done", "done"]
+    second, first = [row["document"] for row in Ledger().recent()]
+    assert first["fingerprint"] == card["card"]["snapshot_fingerprint"] != second["fingerprint"]
+    assert [d["document_state"]["basis"] for d in (first, second)] == ["reread", "batch"]
+
+
+@pytest.mark.parametrize("writer", ["external", "select_elements", "batch"])
+async def test_silent_selection_change_refuses_pending_move(server, model, revit, writer):
+    """H2: confirm a move using an unchanged selection_seq after a manual, single or batched API selection."""
+    revit.document_changes = True
+    revit.change_selection(42)
+    original = revit.handler
+
+    def selecting(request):
+        code = request["params"].get("code", "")
+        if "details = true" in code:
+            return revit.code_result(request["id"], {"document_id": "doc-1", "items": [
+                {"id": "99", "name": "Wall", "category": "OST_Walls", "family": "Basic", "level": "L1"}]})
+        if ".SetElementIds(" in code:
+            revit.selected = [99]
+        return original(request)
+
+    revit.handler = selecting
+    async with connect(server("ask"), accepting([])) as client:
+        model.script("planner", tool_turn(run({"x": 50, "y": 0, "z": 0}, "move_elements")))
+        pending = await call(client, "request", message="Move my selection 50 mm.")
+        assert pending["card"]["spec"]["selection"]["element_ids"] == [42]
+        if writer == "external":
+            revit.selected = [99]
+        else:
+            entry = {"tool": "select_elements", "params": {"element_ids": "99", "mode": "replace"}}
+            if writer == "batch":
+                selected = await call(client, "confirm", **card_ids(await call(client, "call", calls=[entry])))
+                assert selected["results"][0]["execution"]["success"]
+            else:
+                assert (await call(client, "call", **entry))["execution"]["success"]
+        assert revit.selected == [99] and (revit.selection_seq, revit.change_seq) == (1, 0)
+        refused = await call(client, "confirm", **card_ids(pending))
+        assert refused.get("code") == "selection_changed", refused
+    assert not any("MoveElements(" in r["params"].get("code", "") for r in revit.requests)
 
 
 async def test_order_values_and_derived_marks_bind_confirmation_to_entire_card(server, revit):

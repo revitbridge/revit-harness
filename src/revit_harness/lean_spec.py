@@ -29,11 +29,11 @@ class ToolOutcome:
     observation: SnapshotEntry | None = None
 
 
-async def bind_card(data, session, observation=None):
+async def bind_card(data, session):
     given = data["spec"]
     if data.get("selection_target"):
-        selection = await current_selection(session, observation=observation)
-        if given.get("snapshot_document_state") and selection["document_id"] != given["snapshot_document_id"]:
+        selection = await current_selection(session)
+        if given.get("snapshot_document_id") and selection["document_id"] != given["snapshot_document_id"]:
             raise ApiError(409, "card_changed", "The active project changed. Request a new card.")
         if remembered := session.assistant_selection:
             selection["set_by"] = {"tool": remembered.tool, "count": remembered.count}
@@ -224,7 +224,7 @@ async def prepare_pack(tool, params, task, session, *, reads=None, direct=False,
         # Check a card's exact spelling live before resolving a cache miss as a fuzzy match.
         levels = [params[p["name"]] for p in pack.parameters if not reader and p["name"] in params
                   and choice_source(p) == "levels"]
-        reads = Reads(await project_snapshot(level_names=levels, selection=selection_target))
+        reads = Reads(await project_snapshot(level_names=levels))
     texts = [session.request_text]
     if not direct:
         for entry in session.request_answers:

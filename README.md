@@ -580,33 +580,39 @@ a warm `query_levels` run in two requests, regardless of snapshot age.
 A batch shares its state check across entries. Each reader still verifies
 the document ID inside its own request before its body runs. A harness write,
 failed request, reconnect or observed document switch invalidates reuse.
-From a new connection, 28 unchanged `query_levels` reads cost 31 requests
-including capability discovery and the initial snapshot. Separate CLI
-invocations start separate processes.
+From a new connection, one batch of 28 `query_levels` reads on an unchanged
+project costs 31 requests including capability discovery and the initial
+snapshot. Separate CLI invocations start separate processes.
 
 When the number advances, the harness asks for events since the applied
 snapshot. A complete increment containing only modifications to known levels
 can refresh the levels and fingerprint with one level query if their names
 still match. Unclassified IDs, renamed levels, gaps and truncated events
 require a full snapshot. The planner refreshes the active view and selection
-independently on UI changes. Older Revit versions report a null selection
-counter and require live selection observations. If a document's counter goes
-backwards, numbers through its previous maximum require fresh comparisons
+independently on UI changes. A null selection counter makes the planner read
+the current selection each turn. If a document's counter goes backwards,
+numbers through its previous maximum require fresh comparisons
 because pending cards may already carry those numbers.
 
-Watched cards include `snapshot_document_state`. An unchanged project and,
-for a selection-bound card, unchanged selection prove the recorded facts at
-confirm time. A mismatch uses the fresh fingerprint, document and membership
-comparison. Client-written code cards also bind the project fingerprint
-and document ID on older add-ins. A historical code card missing either
-requires a new proposal. Local pack and code writes check the
+Watched cards include `snapshot_document_state`. Pack and code confirmation
+compare the approved fingerprint and document ID with fresh observations,
+even when the change number matches. Local confirmation uses the bridge's
+own precondition and ledger probes for this comparison. A write batch compares
+its starting fingerprint before its first entry. A matching stamp lets
+`open_view` skip its extra snapshot. Selection-bound cards read the live
+element IDs and their document at binding and again at confirmation, including
+when the selection counter stays the same. Client-written code cards also
+bind the project fingerprint and document ID on older add-ins. A historical
+code card missing either requires a new proposal. Local pack and code writes check the
 approved document ID inside the callback that runs the body. A switch before
 the write returns `card_changed`. The harness still checks pack defaults from disk, and the bridge
 runs its own preconditions and live validators. A successful write samples
 the new state and keeps the applied cursor for the next increment. Ledger
 rows with a known stamp record `document.document_state.basis` as
-`unchanged`, `reread` or `batch`. On a read, `batch` records a reused
-state poll. On a subsequent write in an approved batch, it records a fresh
+`unchanged`, `reread` or `batch`. A confirmed pack or code fingerprint
+comparison records `reread`, including the first write of a batch.
+On a read, `batch` records a reused state poll. On a subsequent write in an
+approved batch, it records a fresh
 watcher and document identity check. The change number may have advanced
 during earlier writes. A direct read that supplies the title, Revit
 version and fingerprint from a snapshot also records

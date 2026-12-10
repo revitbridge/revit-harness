@@ -173,17 +173,23 @@ async def _open_confirmed_view(revit, session, approval, projection, scope, on_w
     return {**reply, "tool": "open_view", "success": reply.get("error") is None}
 
 
-async def _run_verified(revit, client, session, spec, pack, unchanged, on_write_start, execute, **kwargs):
+async def _run_verified(revit, client, session, spec, pack, on_write_start, execute, *, batch_continuation=False, **kwargs):
     checked = None
     try:
         if spec.snapshot_fingerprint:
             if check := getattr(revit, "checked_client", None):
                 client = checked = check(client, spec, pack)
-                if unchanged:
+                if batch_continuation:
+                    # Earlier approved writes can change the card's starting fingerprint.
+                    # Keep the checked client's document guard around each remaining body.
                     checked.pending = False
-            elif not unchanged:
+            else:
                 snapshot = await revit.snapshot_now(client, [])
-                _compare_project(spec, snapshot)
+                if batch_continuation:
+                    if spec.snapshot_document_id != snapshot.document.get("document_id"):
+                        raise ApiError(409, "card_changed", "The active document changed during the batch.")
+                else:
+                    _compare_project(spec, snapshot)
         if on_write_start is not None:
             on_write_start()
         result = await execute(client=client, **kwargs)
@@ -211,15 +217,15 @@ def _compare_project(spec, snapshot):
         raise ApiError(409, "card_changed", "The active project changed. Request a new card.")
 
 
-async def _run_confirmed_pack(revit, client, session, spec, pack, token, projection, on_write_start, unchanged,
-                              *, batch=False):
+async def _run_confirmed_pack(revit, client, session, spec, pack, token, projection, on_write_start, batch):
     store = ApprovedPackStore(revit.store, pack) if batch else revit.store
     selection_writer = (not pack.read_only and pack.name in SELECTION_WRITERS
                         and revit.pack_origin(pack.name)[0] == "builtin")
     if selection_writer and not batch:
         store = BuiltinStore(user_dir=store.user_dir, builtin_dir=store.builtin_dir)
-    result = await _run_verified(revit, client, session, spec, pack, unchanged, on_write_start,
-                                 revit.run_pack, store=store, name=projection["tool"],
+    result = await _run_verified(revit, client, session, spec, pack, on_write_start,
+                                 revit.run_pack, batch_continuation=batch is not None and batch["index"] > 1,
+                                 store=store, name=projection["tool"],
                                  params=projection["params"], token=token)
     execution = revit.execution_payload(result)
     if execution.get("success"):
@@ -229,12 +235,12 @@ async def _run_confirmed_pack(revit, client, session, spec, pack, token, project
     return execution
 
 
-async def _run_confirmed_code(revit, client, session, spec, token, projection, on_write_start, unchanged):
+async def _run_confirmed_code(revit, client, session, spec, token, projection, on_write_start):
     """Run approved code through the bridge (sandbox review, gate, ledger), then save it as a tool."""
     run_code = code_runner(revit)
     if run_code is None:
         return {"success": False, "error": "unsupported_addin", "message": written_code.CANNOT_COMPILE}
-    result = await _run_verified(revit, client, session, spec, None, unchanged, on_write_start,
+    result = await _run_verified(revit, client, session, spec, None, on_write_start,
                                  run_code, code=projection["code"], parameters=projection["parameters"], token=token)
     execution = revit.execution_payload(result)
     if execution.get("success") is True:
@@ -249,25 +255,18 @@ def _store_card(session, data):
     session.ready_card = (current().revit.scope, deepcopy(session.spec)) if ready else None
 
 
-async def _confirm_state(session, spec, client):
-    state = await document_state(client, current().writes)
-    unchanged = (state is not UNSUPPORTED and state is not None and state.same_project(spec.snapshot_document_state)
-                 and state.document_id == spec.snapshot_document_id)
-    if unchanged and isinstance(spec, OpenViewSpec):
-        unchanged = getattr(spec.action, "document_id", state.document_id) == state.document_id
-    if isinstance(spec, lean_spec.SelectionSpec):
-        unchanged = (unchanged and state.selection_seq is not None and state.selection_seq == spec.snapshot_document_state.selection_seq
-                     and spec.selection.document_id == state.document_id)
-        if not unchanged:
-            try:
-                if await current_selection(session) != spec.selection.model_dump(exclude={"set_by"}):
-                    raise ApiError(409, "selection_changed", "The selection changed. Request a new card.")
-            except ApiError as exc:
-                if exc.payload["error"] == "selection_changed":
-                    session.ready_card = session.spec = None
-                    session.model_card = False
-                raise
-    return state, unchanged
+async def _check_selection(session, spec):
+    try:
+        selection = await current_selection(session)
+        if selection != spec.selection.model_dump(exclude={"set_by"}):
+            raise ApiError(409, "selection_changed", "The selection changed. Request a new card.")
+        if spec.snapshot_document_id and selection["document_id"] != spec.snapshot_document_id:
+            raise ApiError(409, "card_changed", "The active project changed. Request a new card.")
+    except ApiError as exc:
+        if exc.payload["error"] in ("selection_changed", "card_changed"):
+            session.ready_card = session.spec = None
+            session.model_card = False
+        raise
 
 
 async def _drive(profile, options, session, message, attachments, *, answers=None, language=None, run_label=None):
@@ -444,7 +443,7 @@ class Harness:
             except ValueError as exc:
                 raise ApiError(422, "invalid_args", str(exc)) from None
             if result.spec_event:
-                await lean_spec.bind_card(result.spec_event, session, result.observation)
+                await lean_spec.bind_card(result.spec_event, session)
                 _store_card(session, result.spec_event)
                 yield Event("spec", result.spec_event)
             elif result.read_tool:
@@ -551,7 +550,13 @@ class Harness:
             except OSError as exc:
                 raise revit_unreachable(exc) from None
             previous = self.ports.writes.history.latest
-            state, unchanged = await _confirm_state(session, spec, client)
+            state = await document_state(client, self.ports.writes)
+            if isinstance(spec, lean_spec.SelectionSpec):
+                await _check_selection(session, spec)
+            unchanged = (native and state is not UNSUPPORTED and state is not None
+                         and state.same_project(spec.snapshot_document_state)
+                         and state.document_id == spec.snapshot_document_id
+                         and state.document_id == getattr(spec.action, "document_id", state.document_id))
             basis = "unchanged" if unchanged else "reread"
             if batch and batch["index"] > 1:
                 stamp = spec.snapshot_document_state
@@ -560,7 +565,7 @@ class Harness:
                     raise ApiError(409, "card_changed", "The document or watcher changed during the batch.")
                 # Earlier writes may have changed the fingerprint. The executor still checks
                 # the approved document inside each request and runs its own preconditions.
-                unchanged, basis = True, "batch"
+                basis = "batch"
             if token is None:
                 read_version = stack.enter_context(self.ports.writes.attempt(False))
                 if not native:
@@ -571,10 +576,10 @@ class Harness:
                     execution = await _open_confirmed_view(revit, session, approval, projection, scope,
                                                            on_write_start, unchanged, watched_spec)
                 elif isinstance(spec, CodeSpec):
-                    execution = await _run_confirmed_code(revit, client, session, spec, token, projection, on_write_start, unchanged)
+                    execution = await _run_confirmed_code(revit, client, session, spec, token, projection, on_write_start)
                 else:
                     execution = await _run_confirmed_pack(revit, client, session, spec, pack, token, projection,
-                                                          on_write_start, unchanged, batch=batch is not None)
+                                                          on_write_start, batch)
             if execution.get("success") and state is not UNSUPPORTED:
                 after = await document_state(client, self.ports.writes)
                 self.ports.writes.after_write(None if after is UNSUPPORTED else after)

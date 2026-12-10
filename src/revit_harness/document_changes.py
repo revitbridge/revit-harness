@@ -184,7 +184,7 @@ async def document_changes(client, since, state, writes):
     start = max(since + 1, report.oldest_seq)
     sequences = [event.seq for event in report.changes]
     if (sequences != sorted(set(sequences)) or any(n < start or n > report.change_seq for n in sequences)
-            or report.complete and len(sequences) != report.change_seq - start + 1):
+            or report.complete and len(sequences) != report.change_seq - since):
         return None
     if not writes.history.observe(report):
         return None
