@@ -978,6 +978,10 @@ class DelegateWalk:
                     return "reported"
                 self.retried.add(seen)
                 self.release_prompt.set()
+                if reason == "approval_unanswered":
+                    # The released answer travels back through the client. Repeating the call
+                    # before it lands is a second "still open", not a persistent refusal.
+                    await asyncio.sleep(.5)
                 if "harness_status" in step:
                     result = await self.act("status", sid)
                 else:
