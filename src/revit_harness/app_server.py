@@ -217,7 +217,14 @@ class AppServer:
 
 
 async def serve(options, reader):
-    out = Output(options, Redactor())
+    out = Output(options, Redactor()).background()
+    try:
+        return await _serve(options, reader, out)
+    finally:
+        out.flush()
+
+
+async def _serve(options, reader, out):
     harness = None
     try:
         with warnings.catch_warnings(), out.logs(""):

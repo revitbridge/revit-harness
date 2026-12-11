@@ -9,6 +9,11 @@ class ConfigError(RuntimeError):
     """The deployment cannot run with these settings."""
 
 
+def is_secret_key(value: object) -> bool:
+    """Short placeholders may be ordinary text or IDs. Only longer keys are redaction patterns."""
+    return isinstance(value, str) and len(value) >= 8
+
+
 SHOWN_ENTRY_MAX = 16
 MAX_FILE_BYTES = 64 * 1024
 ENTRY_NAME = re.compile(r"[A-Za-z0-9_.-]{1,32}")

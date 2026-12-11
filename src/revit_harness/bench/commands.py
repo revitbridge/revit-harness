@@ -3,7 +3,6 @@ import asyncio
 import hashlib
 import json
 import math
-import os
 import signal
 import sys
 import tempfile
@@ -17,6 +16,7 @@ import yaml
 from revit_harness import __version__
 from revit_harness.cards import line_json
 from revit_harness.config_file import ConfigError
+from revit_harness.models import configured_keys
 from revit_harness.errors import ApiError
 from .report import compare_files, print_profiles
 from .tasks import DEVICE_NAMES, REQUIRE, check_label, is_loopback_host, load_tasks
@@ -244,7 +244,7 @@ def command_bench(args):
     from revit_harness.console import Output
     from revit_harness.trace import Redactor
 
-    output = Output(args, Redactor(os.environ.get("LLM_API_KEY"), os.environ.get("REVIT_BRIDGE_TOKEN")))
+    output = Output(args, Redactor(*configured_keys().values()))
     if args.json and hasattr(sys.stdout, "reconfigure") and not sys.stdout.isatty():
         sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
     try:

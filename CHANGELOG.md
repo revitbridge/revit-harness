@@ -2,6 +2,431 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-11
+
+### Added
+
+- Optional `roles.coder` sends code writing and repairs to a separate model
+  when harness-written code is enabled. Planner and coder share the turn
+  budget, validation and approval path. Status, usage and trace rows identify
+  the configured coder and its calls. Planner, coder and looker requests
+  redact configured keys in tool results, facts, briefs and context text.
+  Model keys and bridge tokens accept any length. Redaction covers keys of
+  eight or more characters. For shorter keys, `doctor` and `harness_status`
+  name the variable and explain that its value can appear in output.
+  Commands that load models also emit this note on stderr at startup.
+  Structured CLI calls also report short environment keys. Short host-supplied
+  keys produce one warning per supplied key set. Ordinary model replies and
+  Responses failure codes can contain short keys. HTTP error bodies that echo
+  a key are suppressed.
+- Code cards, approval prompts and review excerpts use C# physical line numbers.
+  String binding reports the parameter name when a static local function or
+  static lambda cannot capture the argument array. Structured selection binding
+  requires explicit opt-in at the engine entry point.
+- `mcp --route delegate` sends the designer's request to the harness planner
+  first. Planner code defaults on and the planner budget defaults to 300
+  seconds. `--no-planner-code` and `--planner-budget` override these choices.
+  The caller receives the planner's answer or full review card without
+  intermediate read payloads. Both routes use the same approval rules.
+  `--route delegate` is experimental, has not been run against real calling
+  agents, and relies on instructions alone to prevent unattended takeover of a
+  refused change, decline a replaced card or form, and mark derived values.
+  `harness_status` reports `route` and `planner_code`. MCP trace rows identify
+  the route. `direct` remains the default. Delegate requests and answers
+  report `wrote: false` and include the error when the last tool failed.
+  Delegate checks the live card's confirmation reason. A blocked card directs
+  the caller to decline it. Auto and never return a terminal stop on both a
+  model proposal and its dismissal. Client mode returns `client_approves`
+  for a model proposal so the client can prompt for the agent's replacement
+  structured call. Ask mode without an approval UI ends writes with a report
+  to the designer. Only delegate cards retain standing refusals, including
+  a designer's decline and a removed tool. A failed client prompt can be
+  retried once. Budget held by a running write can be rechecked when it ends.
+  Session status accepts the agent review history in its output schema.
+  A planning handoff identifies any open
+  form and lists up to five other sessions' cards in `pending_cards`, with
+  a count of the rest. Only delegate decline can close a form.
+  The caller declines a form or card its own call
+  replaces. Profile switches take effect once the new turn starts. Caller
+  errors give retry instructions. A delegate
+  handoff on the final model call keeps its reason and nearby tools. Code cards
+  require the caller to read the code and check its scope against the designer's request.
+- Legacy MCP form waits retain the client request for up to 30 more minutes.
+  A retry collects the answer to the same review, approval-mode choice,
+  clarification or write card within that deadline. Dismissed cards and
+  expired sessions release the original call to prepare a fresh card.
+  Only a foreground confirmation can execute a late-approved write.
+  Project grant changes invalidate held mode choices for that project.
+  Revocation removes the grant rows even if recording their revisions fails.
+  The CLI reports that partial failure. A held mode choice requires a fresh
+  answer when the revision history is incomplete or missing from an existing store.
+  Single direct built-in reads and read batches skip the mode form.
+  Ticket clients retain the existing one-time expiry.
+- `--trace` records phase milliseconds for each MCP structured call, including
+  batches. Built-in pack loads reuse parsing of identical file contents while
+  checking current visibility, defaults and usage on each load.
+- MCP `harness_call` accepts 1-20 eligible structured writes on one ordered
+  card. One confirmation covers the set. Each dispatched write gets its own
+  gate token. Each attempted entry has a ledger row. A failure returns a
+  partial result identifying the remaining entries. Each watched write after the first compares
+  its project revision with the preceding write's post-write observation.
+  Interrupted entries that never start release their reservations and have
+  no ledger rows. The approval form shows the write count and fits every
+  entry and derived mark within 30,000 characters or asks for fewer writes.
+  A grant with too few runs left sends the whole batch to the designer.
+  Designer-approved batches use no grant capacity, including the batch that
+  grants future runs.
+- If only the choices change on an open approval ticket, a decline,
+  cancellation or empty answer still stands. A replacement card or changed
+  prompt text requires a fresh ticket for every decision, even under a new grant.
+  A watched batch retries a missing post-write state once. For a pre-execution
+  refusal, `next` points to the failed entry's error in `results`. Only a
+  project-check stop advises checking the model and sending the unrun entries
+  as a new call.
+
+- Local pack and code writes verify the approved document in the write
+  callback. Client-written code cards carry project identity on legacy add-ins.
+  Direct reads record the source and age of snapshot document metadata.
+  Read batches share one document-state poll until invalidated and identify
+  the reused revision in the ledger.
+- Full batch evidence copies expire oldest first at 200 files or 50 MB.
+  Ledger summaries remain available by evidence ID. Project roots also
+  recognize the machine's fully qualified hostname.
+
+- Add-ins advertising `document_changes` can validate cached project facts
+  and avoid an extra snapshot on view confirmation. The harness tracks incremental
+  changes, updates known levels selectively, and reports the observed changes
+  in MCP status and planner context. Ledger document metadata records the
+  verification basis. Capability discovery repeats on reconnect.
+
+- On add-ins without a document watcher, independent direct reads can share
+  a project snapshot across sessions for five seconds. Inline readers collect
+  their live validation samples in the reader's add-in request.
+  Read batches accept a descriptive top-level `task` and retain one snapshot
+  across entries until a write, failure, reconnect or document switch.
+  Pack and code confirmation compare the active document and fingerprint using
+  the execution's fresh precondition and ledger probes, even with a matching
+  change number. The first write of a batch uses the same comparison. The ledger
+  records the comparison as `reread`. Selection-bound cards read membership
+  live at binding and confirmation. The selection counter only refreshes
+  planner context and picker caches.
+
+- `harness_review_tools` shows one titled multi-select, up to 20 tools with
+  every displayed tool selected. The designer can discard any subset, including
+  all of them. An expired review or approval-mode ticket returns retry guidance
+  instead of automatically opening another form. The write approval form also collects a
+  single decision, including any eligible standing grant.
+- `harness_call` accepts ordered batches of 1-50 direct built-in reads.
+  Preflight rejects ineligible entries before execution. Each admitted read
+  returns its own evidence and later entries run even if an earlier one fails.
+  Batch replies allow 20,000 JSON characters per entry and 200,000 overall.
+  Shortened entries carry `cut: true` and a preview with the original length.
+  Their full redacted receipts are saved alongside the bridge ledger under the same evidence ID.
+  The geometry tool listing distinguishes one explicit ID from a multi-element
+  Revit selection.
+- The calling agent may pass values it calculated to `harness_call` and must
+  list their parameter names in `derived`. The card and approval prompt show
+  `agent:derived`. A per-tool grant prompts the designer for each structured
+  write. A conversation or project grant requires agent review for derived
+  writes and records `agent:mcp-review`. Auto and client modes refuse derived
+  writes before contacting Revit. Only built-in packs qualify for read-only handling.
+- Project roots recognize short numeric loopback addresses and the local
+  machine name in drive-share paths. Home and drive-depth checks use the local path.
+
+- `revit-harness doctor` reports in one read-only pass the version and path
+  of the executable, the model routing and whether its key is present, whether
+  the Revit add-in answers, its version and whether it opens views by ID, and
+  the next steps. It prints the whole report whatever is missing and never a
+  key. The README has a new section, Verify an install, written for agents
+  and apps as well as people.
+- The `harness_request` tool schema is one flat object. It kept `context`
+  under `allOf` with `unevaluatedProperties`; a client that builds its own
+  tool declaration from the schema then showed its model only `context`, and
+  the model had to guess the name of `message`. A call with wrong arguments
+  now names the unknown, missing and mistyped fields and lists the fields the
+  tool takes, without echoing a value.
+- In ask mode the approval prompt offers a per-tool grant until this server
+  restarts. The designer gives the grant in the client's prompt;
+  no tool argument and no agent can. The grant auto-executes only cards the harness
+  can vouch for: switching the view, or a tool card where every value is the
+  tool's declared default or the designer's own selection in Revit. A value
+  that occurs in the request text does not qualify, nor does a selection the
+  assistant set, a structured call or written code. Tools on the exclusion list are never
+  granted. After 20 runs the designer is asked again. `harness_status` lists
+  the grants as `session_grants`.
+- The same prompt offers a grant for every change until this server
+  restarts. That grant also covers values the model chose, structured calls
+  and newly written code. The harness checks types, units and Revit choices.
+  Ordinary cards run immediately. Careful cards are not run unseen under
+  it: tools on the exclusion list, `set_parameter`, `change_type`,
+  `change_type_by_name`, `load_family`, `link_cad`, `link_revit_model`, tools
+  that are not built in and code that may delete, that calls by name at
+  run time or that keeps running after the run come back as
+  `agent_review_required` with a `review` object. The calling agent checks
+  the card against the designer's request and approves it only with
+  `harness_confirm`, giving the `session_id`, the `card_id`,
+  `review: "approve"` and a `review_reason`. Without the grant `review`
+  changes nothing. The designer is
+  asked again after 20 runs that were sent to Revit.
+- The ledger tells granted and reviewed runs from prompted ones:
+  `designer:mcp-grant`, `designer:mcp-call-grant` and `agent:mcp-review`. The
+  result of such a run carries `granted` or `agent_reviewed`, and
+  `harness_status` lists the reviewed changes with their reasons as
+  `agent_reviewed`.
+- Ask mode offers the designer a conversation or remembered project grant in
+  the client's form before the first change-capable call reaches the planner.
+  A project is the complete set of client-declared file roots.
+  `harness_status` reports `grant_scope` and `project_label`.
+  `revit-harness grants` lists remembered grants and `--revoke <prefix|all>`
+  removes them. Project executions use `designer:mcp-project-grant` or
+  `designer:mcp-call-project-grant` and share the existing review and run limits.
+- Client forms have a 120-second deadline, configurable with the owner's
+  `mcp --form-wait SECONDS` (0 disables it). Unanswered approval forms leave
+  setup or the card pending. Expired mode tickets can be replaced on the next call.
+  Timeout results for mode, card, question and review forms describe how to
+  retry on the negotiated protocol.
+- The project form displays full paths and excludes home directories, shallow
+  roots and share roots. It offers project approval only with a writable store.
+  Project grants expire after 30 days. The grant listing includes client and
+  expiry. Store updates preserve a `.bad` backup and recover valid rows.
+  Loopback administrative shares use the local drive's identity and eligibility
+  checks. Whole-volume mount roots are ineligible. Grant timestamps allow one
+  day of clock skew. Writes prune expired grants and revocation matches active
+  grants only.
+- The stdio diagnostics writer uses its own copy of fd 2 so a full stderr
+  pipe on Windows allows the MCP SDK to initialize and the server to exit.
+- Written code. When no installed tool fits, the planner's new `write_code`
+  function and the new MCP tool `harness_code` propose C#. The harness refuses
+  a request that contains a configured key, code past 120 lines or 8,000
+  characters, a name that exists, code an installed tool already has and any
+  likely duplicate not listed in `considered`,
+  validates the tool as a bridge pack, runs the sandbox review and a compile
+  check in Revit, and only then shows a code card (the bridge's
+  `execute_code` action) with the task, the name, the description, the
+  whole code and the line `Written by the model`. A code card never runs in
+  the `auto`, `client` or `never` modes or with `run --yes`, and the per-tool
+  grant never covers it. Under the designer's grant for every change, code
+  that passes every check runs and is reported. After a successful run
+  the code is saved as a user tool, usable with `run` at once, and the result
+  carries `new_tools`. A failed or declined run saves nothing.
+  `write_code: false` on a profile turns the feature off. It needs an add-in
+  that compiles code without running it.
+- The entry decides who writes that code. `run`, `chat` and `bench` offer the
+  planner `write_code`. With the defaults for MCP direct and `app-server`, the planner calls
+  `no_tool_fits`, the turn ends after one model request and the result carries
+  `no_tool_fits`, `no_tool_reason` and `nearest_tools`, with the advice to
+  submit code with `harness_code`. `--planner-code` on either command gives the
+  planner `write_code` back.
+- In written code only `{name}` of a declared parameter is a placeholder. All
+  other braces are plain C# and reach Revit unchanged; the saved template
+  respells them so the bridge leaves them alone. `harness_code` states its
+  rules in its description and field descriptions, and reports every argument
+  problem in one refusal. A parameter without a default is now refused as
+  `invalid_args`.
+- A planner reply that ends at its output limit ends the turn with
+  `planner_output_cut` instead of being sent back to the model as bad
+  arguments and asked for again.
+- Under MCP direct and `app-server` the planner's model calls of one turn share a
+  time budget of 60 seconds (`--planner-budget SECONDS`, `0` for none). At
+  the budget the running call is cancelled and the turn returns
+  `code: planner_budget` with `planner_budget`, `budget_s`, `nearest_tools`
+  and `ran_tools`, and the advice not to send the request again.
+- New MCP tool `harness_tools`: the installed tools with their declared
+  parameters, whether each writes and whether it is careful, with an optional
+  `query` and `limit`. It asks no model and works without one. A row is
+  marked `excluded` for an owner-excluded tool and `pending_review` for a new
+  tool awaiting the designer's choice.
+- Written code that subscribes to any event is recognised by the shape of the
+  subscription, not by the event's name, as are `Register...` calls, failures
+  processors, timers, continuations and threads: such a card never runs unseen
+  under the grant for every change.
+- Redaction makes up to three passes over the text as typed or as spelled
+  with escapes. A log record that cannot be formatted and a trace file that
+  cannot be written no longer fail the call; the trace failure is reported
+  once. Both stdio servers write their diagnostics from a background thread and
+  drops them when 1000 are waiting, so a client that stops reading stderr does
+  not stop the server. `app-server` writes stderr as UTF-8.
+- The trace shows how much of a reply was thinking. A `--trace` row has
+  `reasoning` (the provider's reasoning token count, null when it reports
+  none; `output` is unchanged), `finish` and `cut`. A `--trace-requests` file
+  has `reasoning_text`, `reasoning_chars`, `text_chars`, `finish`, `usage` and
+  `ended`, and is written for a cut, cancelled or failed call with what had
+  arrived. The `usage` event and a turn result's usage totals carry
+  `reasoning`.
+- At exit both stdio servers wait up to one second for queued diagnostics.
+  Interpreter shutdown can finish even when a client leaves the stderr pipe full.
+- Reasoning capture counts deltas in linear time. Only request traces retain
+  text. They keep up to 400,000 characters, omit unfinished keys at the cut,
+  and report the full non-image character count in `reasoning_chars`.
+- `nearest_tools` rows now carry each tool's `parameters`. A cut reply and a
+  turn at the model-request limit carry fallback tools on MCP direct and
+  `app-server`. A refused `harness_call` names `harness_tools`, and the
+  `harness_request` description says when not to use it.
+- New tools await the designer's review. They are recorded in
+  `harness/new_tools.json` under the bridge's data directory, listed by
+  `harness_status` as `tools_to_review`, and kept or discarded with the new
+  MCP tool `harness_review_tools`: a form in a client that can ask, otherwise
+  `keep` and `discard` relayed by the agent. A discarded tool is deleted only
+  while it is still the tool that was saved. When a client that shows forms
+  fails to show this one, a relayed `keep` is applied and a relayed
+  `discard` is not.
+
+- A single-choice form is shown in the MCP client's own form when the client
+  can ask: `harness_request` and `harness_answer` prompt for the choice and
+  go on to the card in the same call. A form with several choices or free
+  text, or a client without prompts, gets the form as a tool result as before.
+  The server instructions tell the agent to call `harness_confirm` as soon as
+  a card comes back in ask mode, so the designer is not asked twice.
+- Approval works with MCP clients on protocol 2026-07-28. That version has no
+  server request in the middle of a call, so `harness_confirm` returns
+  `input_required` with the approval prompt and the client calls again with
+  the designer's answer. Each prompt carries a one-time ticket. Approval
+  requires the same session, prompt text and decision schema. Before, the prompt
+  could not be sent and every confirmation ended in `client_cannot_ask`.
+  Clients on earlier versions are asked with a request during the call, as
+  before.
+- When a client that advertises an approval prompt then fails it,
+  `harness_confirm` reports the client's own error in `confirm.detail` and on
+  stderr. Before, it only said `client_cannot_ask`.
+- A last resort the owner switches on with `REVIT_HARNESS_WINDOW=1` (Windows
+  only, off by default): in `ask` mode, when the client cannot show the
+  prompt or answers it without showing it, the server asks in its own window on
+  the designer's desktop. The window shows the whole card prompt, up to the
+  30,000-character prompt cap, in a scrollable read-only box with Execute once
+  and Cancel buttons (Cancel is the default, no keyboard shortcut approves) and
+  a 120-second limit. Where the server's Python has no Tk, a message box asks
+  for prompts up to 6000 characters.
+  Approval belongs in the client; this is for a client that cannot ask.
+- The MCP server starts when no model is configured. `harness_status` then
+  reports `model_error` and the steps to fix it, `harness_request` and
+  `harness_answer` answer `model_not_configured`, and `harness_call` works.
+  Before, the server exited at startup, the client saw no tools and an agent
+  asked to check the install had nothing to call. `harness_status` also
+  reports `version`. The server sends MCP `instructions`: verify with
+  `harness_status`, do not read the source or connect to Revit directly, pass
+  the designer's words unchanged.
+- A views query remembers exposed IDs for the current thread, device scope and
+  open document. The fixed dry run returns `DocumentId` using the selection
+  read's document hash. A fresh query replaces the previous turn's choices.
+  Proposal rechecks the row, picks up a rename, refuses a deletion and asks
+  for a fresh query after a document change.
+- The harness writes the label of every choice in a question from the Revit
+  read. The planner gives option values only; `label` is optional in the `ask`
+  tool and a label that no read returned is replaced, not refused. Earlier
+  versions refused it, which cost a model request each time the model added
+  or translated a word. A value that no read returned is still refused. A
+  written label is trimmed, falls back to the value when the Revit name is
+  empty, and is cut to 500 characters, so every shown choice can be answered. A
+  remembered view ID is shown as `<name> (<type>, <level>, id <n>)`, omitting
+  the level when absent. By-ID activation and choice values
+  share the browser-safe ceiling of 9,007,199,254,740,991. For larger IDs,
+  use a unique name or switch in Revit.
+- By-ID cards in both languages show `Activate view: id 321, FloorPlan - L1 - Architectural`,
+  with the escaped, bounded name last. Approval binds the document, ID, type
+  and exact name. The existing bridge document-stamp read catches a document
+  switch before issuing a token and clears the card with `card_changed`.
+  Hosts without a code reader rely on the receipt. A different ID fails the
+  receipt. A different type at the approved ID reports `view_changed` with
+  both types. A rename at the same ID and type reports the new name.
+- A session keeps the results of what ran. The planner's data block had only
+  a one-line summary of the last execution, for one turn, so a planner asked
+  to continue proposed the same read again and the designer was prompted for
+  it each time. Every later turn of the session now gets `earlier_executions`:
+  up to three card runs and three direct reads, with a fresh result replacing
+  an earlier record with the same key. Each includes tool, parameters, success and the result as
+  JSON text (at most 6000 characters, cut with a marker that gives the total
+  length), or the error text of a failed run; redacted and marked as data
+  from the host. `last_execution` is unchanged.
+- Within 300 seconds of a successful run, the planner receives the earlier
+  result once for the same tool, values, selection and project fingerprint.
+  An overlapping or intervening write attempt in any session prevents the
+  reminder. An explicit `repeat: true` or second identical call in the same
+  turn bypasses the reminder. Direct readers run again and other calls produce
+  their usual card. A turn ending after the reminder carries
+  `repeated_run: true`, `earlier_result` and advice on requesting the repeat.
+  Oversized remembered parameters use the result's redacted 6000-character preview.
+- The planner's system text points to earlier results and explicit repeats. Where the
+  calling program writes the code, `no_tool_fits` is also to be called when
+  the remaining step needs geometry or logic no tool offers.
+- The MCP `instructions` are now the complete operating protocol for the
+  calling agent (routing, approval, agent review, written code, end of task,
+  results), under 2500 characters, so the designer pastes no opening prompt.
+  MCP results that need a next step carry it as one line in the new field
+  `next`: a card to confirm, a card to review, `no_tool_fits`,
+  `planner_budget`, `repeated_run`, `planner_output_cut`, and `new_tools`.
+  `revit-harness mcp --print-instructions` prints the instructions and exits.
+
+### Changed
+
+- Written-code defaults and installed-tool calls now accept 4000 JSON
+  characters per value and 16000 per call, including each batch entry.
+  Large string substitutions can use the existing code argument array for
+  the first run. The sandbox also checks the saved pack's inline defaults.
+  A long value in a constant context is refused with its parameter name.
+  Single cards and batches share a 30,000-character displayed prompt limit
+  and a 60,000-character JSON card limit. The card measurement includes source
+  evidence and excludes volatile confirmation metadata and ID copies from the
+  current Revit selection. Selection cards cover up to 5,000 elements, including
+  single reviewed calls to built-in ID-list pickers. Code cards show the digest
+  and numbered body before the values. Wrapped code continues with `    | `.
+  Continuation lines keep escapes and counted space runs together. When a
+  constant pattern needs a shorter value, the refusal names the parameter.
+  Tool descriptions publish the data and code limits. Long literal lines
+  suggest moving data into parameters or wrapping the line.
+
+- A corrupt or unwritable pending grant marker hides the project choice.
+  Revoking all grants repairs a corrupt marker under the writer lock.
+
+- An MCP confirmation refusal suggests another confirmation mode only when
+  the server's mode caused it: `never`, `lean_needs_person` in auto and client
+  modes, and `auto_budget` in auto mode.
+
+- Requires `revit-bridge==0.15.0`. By-ID activation requires Revit Bridge
+  add-in 0.7.0 or later and its `features.activate_view_by_id` capability.
+- The optional port method `view_id_supported()` and public helper
+  `embed.view_id_supported(client)` use the bridge's connection-scoped
+  capability discovery. The planner checks once per eligible turn. Older
+  add-ins get name-only choices immediately and unreadable capabilities are
+  retried next turn. Ports accepting `view_id` without the method are assumed
+  capable. A post-approval `no_view_id` receipt explains the add-in update.
+- The planner describes and enforces exactly one argument to
+  `open_view(name=None, *, view_id=None)`. Its schema omits `minProperties`
+  and `maxProperties`. Name-only ports retain the 0.1.3 unique-exact-name
+  guidance, by-name card text and card IDs, and store no view IDs.
+- User tool grants require a matching SHA-256 of the current template in
+  `harness/kept_tools.json`. The designer's review-form keep and the owner's
+  `revit-harness tools --trust NAME` record that digest. A form keep checks
+  the digest against the pending review. A changed template stays pending
+  and appears with its reason in `not_kept`. The owner can list records with
+  `--list`. The `--untrust NAME` result says whether it removed trust. Relayed keeps
+  settle pending reviews without granting trust. Missing or unreadable records,
+  pending tools and template edits require review. Matching templates still
+  pass through the three code guards and name lists. `harness_tools` marks a
+  matching record with `kept: true`.
+- Lingering-code checks recognize subscriptions split by directives or line
+  comments, asynchronous dispatch, progress callbacks, awaiters and task factories.
+  `Timer` and `Thread` match whole words with their API capitalization.
+
+### Fixed
+
+- A choice that arrives after its form closed returns the session status
+  instead of `no_open_form`.
+- Any error while reading the exclusion list, not only a configuration
+  error, means no grant applies; the approval prompt is still shown.
+- A key written with unicode or hex escapes, as rendered code
+  spells a string default, is redacted like the key itself, also when it
+  arrives split across streamed pieces.
+- A card too long for the harness window is refused as `prompt_too_long`.
+  Before, it was reported as `declined` although nothing had been shown.
+- A client that answers the approval form itself without showing it, with a
+  cancel or a decline within two seconds of the prompt (a later one is the
+  designer's own), no longer counts as the
+  designer's decline. The harness asks in its own window when the owner
+  enabled it, and asks later cards on that connection without the client.
+  Without the window, the result is `client_did_not_show`: it says nothing was
+  written, names `REVIT_HARNESS_WINDOW=1`, and the card stays pending. Before,
+  `harness_code` and `harness_confirm` reported `declined` for such a client.
+
 ## [0.1.3] - 2026-12-08
 
 ### Added

@@ -3,10 +3,12 @@ import asyncio
 import json
 import logging
 import os
+import queue
 import re
 import signal
 import sys
 import threading
+import time
 import traceback
 from contextlib import aclosing, contextmanager
 from pathlib import Path
@@ -26,8 +28,21 @@ _TERMINAL_CONTROLS = {code: json.dumps(chr(code))[1:-1] for code in (*range(32),
 _TERMINAL_CONTROLS.update({ord("\n"): "\n", ord("\t"): "    "})
 
 
+EXIT_FLUSH_SECONDS = 1.0  # how long a server waits at exit for its queued diagnostics
+DIAGNOSTIC_QUEUE = 1000  # diagnostics a server holds for a client that reads stderr slowly
+
+
 def terminal_text(text):
     return text.translate(_TERMINAL_CONTROLS)
+
+
+def _write_diagnostic(fd, text):
+    data = memoryview((text + "\n").encode("utf-8", errors="backslashreplace"))
+    while data:
+        size = os.write(fd, data)
+        if not size:
+            raise OSError("Incomplete diagnostic write")
+        data = data[size:]
 
 
 def _question_field(text):
@@ -73,6 +88,58 @@ class Output:
         self.redactor = redactor
         self.in_text = False
         self.held_tokens = []
+        self.queued = None  # diagnostics waiting for the writer thread (see background)
+        self._closed = False
+
+    def background(self, size=DIAGNOSTIC_QUEUE):
+        """Write diagnostics from a daemon thread. A server whose client stopped reading stderr
+        would otherwise block in the write, inside the event loop. When the queue is full the
+        diagnostic is dropped: the turn matters more than its log line."""
+        if self.queued is None:
+            try:
+                fd = os.dup(2)
+            except OSError:
+                self._closed = True
+                return self
+            self.queued = queue.Queue(maxsize=size)
+            threading.Thread(target=self._drain, args=(fd,), name="revit-harness-diagnostics", daemon=True).start()
+        return self
+
+    def flush(self, seconds=EXIT_FLUSH_SECONDS):
+        """Wait until the queued diagnostics are written, at most ``seconds``: a startup error must
+        reach the owner, and a reader that stopped reading must not hold the exit."""
+        if self.queued is None or self._closed:
+            return
+        deadline = time.monotonic() + seconds
+        while self.queued.unfinished_tasks and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self._closed = True
+        if self.queued.unfinished_tasks:
+            while True:
+                try:
+                    self.queued.get_nowait()
+                except queue.Empty:
+                    break
+                self.queued.task_done()
+        try:
+            self.queued.put_nowait(None)
+        except queue.Full:
+            pass  # a producer already in diagnostic woke the closing writer
+
+    def _drain(self, fd):
+        try:
+            while True:
+                text = self.queued.get()
+                try:
+                    if self._closed or text is None:
+                        return
+                    _write_diagnostic(fd, text)
+                except Exception:
+                    pass  # a reader that went away, or a closed stream
+                finally:
+                    self.queued.task_done()
+        finally:
+            os.close(fd)
 
     def line(self, text, *, dim=False, reset=False):
         self.end_text()
@@ -110,7 +177,16 @@ class Output:
             self.event(Event("cli", {"state": state, **data}))
 
     def diagnostic(self, message):
-        print(terminal_text(self.redactor.clean(message)), file=sys.stderr, flush=True)
+        if self._closed:
+            return
+        try:
+            text = terminal_text(self.redactor.clean(message))
+            if self.queued is not None:
+                self.queued.put_nowait(text)
+            else:
+                print(text, file=sys.stderr, flush=True)
+        except (OSError, ValueError, queue.Full):
+            pass  # a reader that went away or stopped reading must not fail the turn that only wanted to log
 
     @contextmanager
     def logs(self, *extra_names):
@@ -119,7 +195,10 @@ class Output:
 
         class Handler(logging.Handler):
             def emit(self, record):
-                output.diagnostic(self.format(record) if output.debug else record.getMessage())
+                try:  # a record that cannot be formatted must never raise into the code that logged it
+                    output.diagnostic(self.format(record) if output.debug else record.getMessage())
+                except Exception:
+                    pass
 
         handler = Handler()
         loggers = [logging.getLogger(name) for name in ("revit_harness", "revit_bridge", *extra_names)]

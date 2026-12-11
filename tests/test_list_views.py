@@ -7,6 +7,7 @@ from pydantic import ValidationError
 from revit_bridge import dry_run
 
 from revit_harness import embed, views
+from revit_harness.cards import csharp_lines
 from revit_harness.embed import RevitPort
 from revit_harness.lean import READ_CHARS
 from revit_harness.views import LIST_VIEWS_CODE
@@ -53,7 +54,8 @@ def test_snippet_openable_views_and_portable_ids():
                  "catch (Exception) { return null; }", ".Where(view => view != null)",
                  "Func<ElementId, long> idOf = id => long.Parse(id.ToString(), System.Globalization.CultureInfo.InvariantCulture)",
                  "Total = views.Count, Truncated = views.Count > 10000", "var activeId = document.ActiveView?.Id;",
-                 "ActiveViewId = activeId == null ? (long?)null : idOf(activeId)"):
+                 "ActiveViewId = activeId == null ? (long?)null : idOf(activeId)",
+                 "DocumentId = document.GetHashCode().ToString()"):
         assert term in code
     assert code.index(".OrderBy(view => view.Type") < code.index(".ThenBy(view => view.Name") < code.index(".Take(10000)")
 
@@ -62,10 +64,11 @@ def test_embed_list_views_and_ledger(local, runner, revit):
     """Mutations: expose only the port method, return the bridge envelope, or lose ledger identity/code head."""
     result = runner.run(embed.list_views(runner.run(local.client()), ledger=local.ledger, host="host-a", scope="scope-b"))
     assert result["Total"] == len(result["Views"]) == 5 and result["ActiveViewId"] == 1
+    assert result["DocumentId"] == "doc-1"
     assert native_reads(revit) == [{"code": LIST_VIEWS_CODE, "parameters": []}]
     row, = local.ledger.recent()
     assert (row["action"], row["host"], row["scope"]) == ("dry_run", "host-a", "scope-b")
-    assert row["code_head"].splitlines()[0] == "// revit-harness: list views (read only)"
+    assert csharp_lines(row["code_head"])[0] == "// revit-harness: list views (read only)"
 
 
 def test_local_delegates_list_views(local, runner, monkeypatch):
@@ -170,7 +173,7 @@ def test_answer_rechecks_the_chosen_view(changed, harness, runner, model, revit)
     assert [r["action"] for r in h.ports.revit.ledger.recent()] == ["dry_run", "dry_run"]
 
 
-def test_filter_after_320_sheets_and_explain_shared_name(harness, runner, model, revit):
+def test_filter_after_320_sheets_and_explain_shared_name(harness, runner, model, revit, monkeypatch):
     """Mutations: cap the read at 300, filter after projection, count only filtered rows,
     omit cross-type candidates, or offer shared names as view choices in either model instruction."""
     rows = [{"Id": i, "Type": "DrawingSheet", "Name": f"Sheet {i}", "Level": None} for i in range(1, 321)]
@@ -181,6 +184,12 @@ def test_filter_after_320_sheets_and_explain_shared_name(harness, runner, model,
     ])
     revit.handler = model_handler(view_rows=rows)
     h = harness()
+    open_native = h.ports.revit.open_view
+
+    async def legacy_open(name):
+        return await open_native(name)
+
+    monkeypatch.setattr(h.ports.revit, "open_view", legacy_open)
     model.script("planner", tool_turn(query(type="FloorPlan")), text_turn("Level 2 is available."))
     runner.run(h.collect(h.message, h.session(), "Which floor plans can I open?"))
     result = last_tool_result(model.requests[1])

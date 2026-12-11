@@ -4,6 +4,8 @@ from collections import defaultdict
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pydantic.alias_generators import to_pascal
 from revit_bridge import dry_run
+from revit_bridge.mention_cache import DOCUMENT_STAMP
+from revit_bridge.revit.capabilities import discover
 
 from revit_harness.cards import compact, escape_controls, escaped_prefix
 from revit_harness.errors import ApiError
@@ -30,8 +32,29 @@ var views = new FilteredElementCollector(document).OfClass(typeof(View)).Cast<Vi
     .ThenBy(view => view.Id)
     .ToList();
 var activeId = document.ActiveView?.Id;
-return new { Views = views.Take(10000).ToArray(), Total = views.Count, Truncated = views.Count > 10000,
+return new { DocumentId = document.GetHashCode().ToString(),
+    Views = views.Take(10000).ToArray(), Total = views.Count, Truncated = views.Count > 10000,
     ActiveViewId = activeId == null ? (long?)null : idOf(activeId) };"""
+
+
+async def view_id_supported(client) -> bool:
+    """Use the bridge's per-connection discovery cache. Unknown replies are retryable."""
+    return (await discover(client)).can_activate_view_by_id
+
+
+async def active_document_id(client) -> str | None:
+    """Read the bridge's fixed document stamp when the host exposes the code reader."""
+    read = getattr(client, "send_code", None)
+    if not callable(read):
+        return None
+    try:
+        reply = await read(DOCUMENT_STAMP)
+        stamp = reply.result if reply.success else None
+        if isinstance(stamp, dict) and isinstance(doc := stamp.get("document"), str) and doc:
+            return doc
+    except (OSError, RuntimeError) as exc:
+        raise ApiError(503, "revit_unreachable", "Could not verify the active Revit document.") from exc
+    raise ApiError(503, "revit_unreachable", "Could not verify the active Revit document.")
 
 
 async def list_views(client, *, ledger, host, scope) -> dict:
@@ -64,6 +87,12 @@ class ViewRow(BaseModel):
     level: str | None
     id: int
 
+    def choice_label(self, *, include_id=True):
+        detail = f"{self.type}, {self.level}" if self.level else self.type
+        if include_id:
+            detail += f", id {self.id}"
+        return f"{self.name} ({detail})"
+
 
 def _name_key(name):
     # OrdinalIgnoreCase compares characters without expansions (e.g. German sharp s to SS).
@@ -76,8 +105,19 @@ def _name_key(name):
     return "".join(parts)
 
 
+def matching_views(views, name):
+    key = _name_key(name)
+    return [v for v in views if _name_key(v.name) == key]
+
+
+def view_candidates(label, candidates):
+    choices = ", ".join(f"{v.name} ({v.type}, id {v.id})" for v in candidates)
+    return view_error_text(f"{label} {choices}")
+
+
 class ViewList(BaseModel):
     model_config = ConfigDict(alias_generator=to_pascal, strict=True)
+    document_id: str | None = None  # A pre-0.2.0 host can still validate names.
     views: list[ViewRow] = Field(max_length=10000)
     total: int = Field(ge=0)
     truncated: bool
@@ -89,7 +129,7 @@ class ViewList(BaseModel):
             raise ValueError("inconsistent view count or truncation flag")
         return self
 
-    def query(self, view_type, name_contains, evidence_id, *, limit):
+    def query(self, view_type, name_contains, evidence_id, *, limit, exposed=None):
         by_name = defaultdict(list)
         for view in self.views:
             by_name[_name_key(view.name)].append(view)
@@ -110,6 +150,10 @@ class ViewList(BaseModel):
             details = None
             if len(by_name[name]) > 1 and name not in reported:
                 details = [v.model_dump(include={"type", "level", "id"}) for v in by_name[name]]
+                if exposed is not None:
+                    for candidate, detail in zip(by_name[name], details):
+                        if candidate.name != view.name:
+                            detail["name"] = candidate.name
                 # The name occurs in the list and as the key of its complete candidate group.
                 group_cost = 2 * len(compact(view.name)) + 1 + len(compact(details)) + 2 * bool(reported)
                 if group_cost > remaining:
@@ -119,25 +163,27 @@ class ViewList(BaseModel):
                 result["truncated"] = True
                 continue
             result["items"].append(row)
+            if exposed is not None:
+                exposed[view.id] = view
             if details is not None:
                 reported.add(name)
                 result["shared_names"].append(view.name)
                 result["shared_views"][view.name] = details
+                if exposed is not None:
+                    exposed.update((v.id, v) for v in by_name[name])
             remaining -= cost
         return result
 
     def validate_name(self, name: str) -> bool:
         """Raise for a known invalid choice. Return False for a name missing from a partial list."""
-        key = _name_key(name)
-        matches = [v for v in self.views if _name_key(v.name) == key]
+        matches = matching_views(self.views, name)
         if len(matches) > 1:
             label, candidates = "Matching views:", matches
         elif not matches and not self.truncated:
             label, candidates = "Available views:", self.views
         else:
             return bool(matches)
-        choices = ", ".join(f"{v.name} ({v.type}, id {v.id})" for v in candidates)
-        raise ApiError(422, "invalid_choice", view_error_text(f"{label} {choices}"))
+        raise ApiError(422, "invalid_choice", view_candidates(label, candidates))
 
 
 def view_error_text(text):

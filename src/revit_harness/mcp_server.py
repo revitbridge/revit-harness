@@ -1,36 +1,381 @@
 """Stdio MCP schemas, progress messages and designer elicitation for the service."""
+import asyncio
 import hashlib
 import json
+import secrets
 import warnings
-from contextlib import aclosing
+from datetime import datetime, timezone
+from contextlib import aclosing, asynccontextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 from typing import Literal
 
 from mcp import types
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
+from mcp.shared.exceptions import NoBackChannelError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from revit_harness import cli
+from revit_harness import __version__, cli, new_tools, window
+from revit_harness.approval import _prompt_field, _prompt_redact, approval_prompt
+from revit_harness.call_timing import call_times, entry_timing, phase, timed
 from revit_harness.config_file import ConfigError
 from revit_harness.console import Output
 from revit_harness.context import RawContext, context_error
-from revit_harness.driver import binding_label, raise_for_status, selection_preview
+from revit_harness.document_changes import read_status
+from revit_harness.driver import raise_for_status, repeat_advice
 from revit_harness.cards import (
-    TASK_LIMIT, OpenViewSpec, checked_lines, defaults_line, escape_controls, escaped_prefix, line_json,
+    CODE_LIMITS, VALUE_LIMITS, CodeSpec, OpenViewSpec, bound_card, bound_prompt, code_deletes, code_lingers,
+    code_opaque, csharp_lines, escape_controls, line_json, wrapped_field,
 )
 from revit_harness.errors import ApiError
+from revit_harness.events import TOOL_ERROR_TEXT
 from revit_harness.llm import LLMError
-from revit_harness.service import Approvals, Service
+from revit_harness.models import configured_keys, short_key_notes
+from revit_harness.packs import ranked_tools, tool_row
+from revit_harness.project_grants import GrantChanged, Project, ProjectGrants, project_from_roots
+from revit_harness.service import (
+    AGENT_REVIEW_IDENTITY, BLOCK_REASONS, CALL_GRANT_IDENTITY, CALL_PROJECT_GRANT_IDENTITY, GRANT_IDENTITY,
+    PROJECT_GRANT_IDENTITY, Approvals, Approved, Service,
+)
 from revit_harness.session import MAX_MESSAGE_CHARS
 from revit_harness.trace import Redactor
+from revit_harness.write_batch import BatchSpec
 
 
 RULE = ("Only the designer approves a write. Call harness_call or harness_confirm only for a change the "
-        "designer asked for. Use harness_call only with values the designer stated exactly; if you "
-        "interpreted, converted or chose any value, use harness_request so a person confirms the card.")
+        "designer asked for. In harness_call, say which values you derived; never present a derived value as stated.")
+INSTRUCTIONS = (
+    "revit-harness runs Revit changes for a designer; each change is a card a person approves. Follow this "
+    "protocol; the designer does not need to paste any rules.\n"
+    "1. Routing. harness_tools lists tools and parameters. Use harness_call when you know the tool. Put the names "
+    "of parameters you worked out in derived; never present a derived value as stated. Batch 1-50 built-in reads "
+    "with calls and explicit targets. Send reads first. Put up to 20 writes of the same kind in one calls batch. "
+    "When no tool fits, submit code with harness_code. Use harness_request "
+    "only for a sentence you cannot map to a tool: it asks the harness's own planner, which is slow. Never send "
+    "a request again after a result said not to (planner_budget, no_tool_fits, planner_output_cut). "
+    "harness_status checks the install and the connection. Do not read the package's source, import "
+    "revit_harness or connect to Revit yourself.\n"
+    "2. Approval. Only the designer approves a write, in the prompt this server opens in your client. When a "
+    "card comes back, call harness_confirm at once. Never ask the designer in chat to confirm a change and never "
+    "ask for a typed confirmation. A grant the designer gives in the prompt covers later runs. When several "
+    "things fit, the harness asks; do not choose for the designer. Ask in chat only when a form comes back as a "
+    "tool result, then pass the answer with harness_answer.\n"
+    "3. agent_review_required. Under the designer's grant, review this card: check "
+    "that the request calls for exactly this tool, these values and these elements. If so, call harness_confirm "
+    "with the session_id, the card_id, review \"approve\" and a review_reason; if not, call harness_decline and "
+    "say why.\n"
+    "4. Written code. A C# method body with only document and parameters in scope, already inside a transaction, ending "
+    "with return; every parameter has a default; list the tools you considered. A successful run saves the code "
+    "as a new tool (new_tools in the result): keep going, do not stop to report it.\n"
+    "5. End of task. If any result carried new_tools, call harness_review_tools once before your final summary, "
+    "so the designer chooses which to keep. List every change you approved by review, with its reason.\n"
+    "6. Results. Report element ids and what the harness returned; do not invent values. Give values in each "
+    "tool's declared units. Every result that needs a next step says so in its next field."
+)
+DELEGATE_STOPS = ("planner_budget", "no_tool_fits", "planner_output_cut", "model_calls", "coder_not_configured",
+                  "invalid_args", "model_not_configured", "provider_error", "empty_reply", "lean_unsupported",
+                  "turn_budget", "no_vision_model", "request_failed")
+DELEGATE_END = ("needs_person", "approvals_off", "auto_budget")
+CLIENT_APPROVES = "client_approves"
+DELEGATE_HOST_FAILURES = frozenset({
+    "bad_reply", "capture_failed", "harness_error", "no_dry_run", "revit_unreachable", "snapshot_failed",
+    "turn_error", "views_read_failed",
+})
+DELEGATE_RETRY = frozenset({
+    "approval_mode_pending", "approval_mode_unanswered", "card_changed", "document_changed", "form_changed",
+    "form_limit", "images_disabled", "invalid_answers", "invalid_approval_reply", "invalid_arguments",
+    "invalid_message", "invalid_spec", "lean_needs_person", "no_open_form", "selection_changed",
+    "sessions_full", "turn_in_progress", "turn_interrupted", "unknown_element", "unknown_profile", "unknown_session",
+})
+DELEGATE_FALLBACK = ("when stop_code is one of " + ", ".join(DELEGATE_STOPS)
+                     + ", or for a single follow-up check the designer requested")
+DELEGATE_REPORT = ("A harness_request answer by itself never changes Revit. Report a change only from a "
+                   "harness_confirm, harness_call or harness_code result that carries an execution.")
+DELEGATE_CODE_REVIEW = "For a code card, read the code and confirm it does only what the designer asked."
+DELEGATE_INSTRUCTIONS = (
+    "Send the designer's message in their own words to harness_request first, with any context items. "
+    "The harness planner reads Revit, chooses tools and writes code when enabled. Do not read Revit yourself "
+    "or re-derive its results. Use harness_call or harness_code yourself " + DELEGATE_FALLBACK + ". "
+    "Never resend a stopped request. Follow next for pending cards and forms. For " + ", ".join(DELEGATE_END) +
+    ", report to the designer and end. Never take over that change. Decline a form your own call replaces. "
+    "Answering it needs the planner. For client_approves, decline the model card, then use your own harness_call "
+    "for the same change. Your client asks the designer to approve it. Without an approval UI, report writes "
+    "to the designer. A listed read-only tool can still handle a read. "
+    "In harness_call, name every derived parameter in derived. Never present "
+    "a derived value as stated. Use harness_status for connection checks.\n"
+    "Relay forms and cards. For a returned question, use harness_answer with what the designer already said, "
+    "or ask the designer. Never choose for them. Check each card's tool, values and elements against the "
+    "designer's request. " + DELEGATE_CODE_REVIEW + " If it matches and this server can confirm it, call harness_confirm at once. "
+    "Only the designer approves writes, in the client prompt or through a grant. Never ask for confirmation in chat.\n"
+    "For agent_review_required, call harness_confirm with session_id, card_id, review \"approve\" and a "
+    "review_reason only for an exact match. Otherwise call harness_decline and say why. If any result has "
+    "new_tools, call harness_review_tools once before the final summary. " + DELEGATE_REPORT
+    + " Report the result, element IDs and values in the tool's declared units. List each change you approved "
+    "by review and why."
+)
+
+
+def instructions_for(route):
+    return DELEGATE_INSTRUCTIONS if route == "delegate" else INSTRUCTIONS
+
+
+MODEL_HELP = ("Set LLM_BASE_URL, LLM_MODEL and LLM_API_KEY in the environment of the program that starts this "
+              "server, or add --models with the absolute path of a models file, then restart the server. List "
+              "variable names in the client's configuration, never a key value. harness_call works without a model.")
+APPROVAL_KEY = "approve"
+STALE_ANSWER = object()
+UNSHOWN_ANSWER = object()  # a ticket reply the client gave without showing the card
+PENDING_WHY = "pending review"
+NEXT_CONFIRM = "Call harness_confirm now with this session_id; the designer approves in the client's prompt."
+NEXT_DECLINE = "Decline this card first with harness_decline."
+NEXT_REVIEW = ("Check this card against the designer's request, then call harness_confirm with this session_id, "
+               "the card_id, review \"approve\" and a review_reason, or call harness_decline.")
+NEXT_NO_PLANNER = ("Do not send this request again. Call a listed tool with harness_call, or write the code and "
+                   "submit it with harness_code.")
+NEXT_NEW_TOOLS = "Keep working; call harness_review_tools once before your final summary."
+TOOLS_LIMIT, TOOLS_MAX = 20, 50  # harness_tools: rows by default and at most
+EXCLUDED_WHY = "excluded by the owner from unattended runs"
+CALL_HELP = "harness_tools lists every installed tool with its declared parameters (pass the tool name as query)."
+NO_TOOL_HOW = (" Write the C# for this yourself and submit it with harness_code. List each tool in nearest_tools "
+               "in considered as 'tool_name: reason it does not fit'.")
+
+
+REVIEW_KEY = "review"
+DERIVED_REASON = "values worked out by the agent"
+MAX_REVIEW_TOOLS = 20  # new tools in one review form
+REVIEW_REASON_CHARS = (20, 500)
+AGENT_REVIEW = "agent_review_required"
+AGENT_REVIEW_HOW = (
+    "The designer granted every change. Review this card before execution. Check "
+    "that the designer's request calls for exactly this. If it does, call harness_confirm with this session_id, this "
+    "card's card_id, review \"approve\" and review_reason "
+    f"({REVIEW_REASON_CHARS[0]} to {REVIEW_REASON_CHARS[1]} characters saying why the request calls for it). No other "
+    "tool takes a review. If the request does not call for it, call harness_decline and tell the designer why."
+)
+REVIEW_HELP = ("Only for a card returned as agent_review_required: \"approve\", after you checked it against "
+               "the designer's request. Ignored for every other card.")
+REASON_HELP = "With review: why the designer's request calls for this change, in 20 to 500 characters."
+FORM_KEY = "choose"
+FORM_MESSAGE = "revit-harness needs a choice before it can continue."
+MAX_OPEN_PROMPTS = 64
+MAX_PROMPTS_PER_CALL = 4
+FORM_WAIT_SECONDS = 120
+FORM_LATE_SECONDS = 1800
+FORM_OPEN = ("The form is still open in the designer's client. Call the same tool again later "
+             "with the same arguments to collect the answer.")
+FORM_UNANSWERED = ("The designer did not answer in time. Tell the designer, "
+                   "then send the same call again to show the form again.")
+MODE_UNANSWERED = CARD_UNANSWERED = FORM_UNANSWERED
+# A card prompt's cancel, or a decline sooner than this after the prompt was sent, is the client's
+# own reply, not the designer's decision: nobody reads a card and answers it that fast.
+UNSHOWN_SECONDS = 2
+NOT_SHOWN = "client_did_not_show"
+NOT_SHOWN_TEXT = ("The client answered the approval form itself without showing it to the designer. Nothing was "
+                  "written and the card is still pending. The owner can enable the harness's own approval window "
+                  "by setting REVIT_HARNESS_WINDOW=1 for this server; then call harness_confirm again.")
+NOT_SHOWN_NEXT = ("Tell the designer that the client did not show the approval form and nothing was written. After "
+                  "the owner sets REVIT_HARNESS_WINDOW=1 for this server, call harness_confirm again with this "
+                  "session_id.")
+CONFIRM_RETRY = {
+    "approval_misconfigured": "Confirm after the owner corrects the server's approval identity.",
+    "approval_unanswered": CARD_UNANSWERED,
+    AGENT_REVIEW: NEXT_REVIEW,
+    "client_prompt_failed": "The client could not show the prompt. Retry once with harness_confirm for this card.",
+    "auto_budget_pending": "Wait for the running write, then confirm again with harness_confirm.",
+    "card_changed": "Check harness_status for the current card ID. Confirm only the reviewed ID with the approved "
+                    "tool still eligible. Otherwise decline the card and report to the designer.",
+    "document_changed": "Report the document change to the designer. A new card needs the intended document.",
+    "selection_changed": "Report the selection change to the designer. A new card needs the intended selection.",
+    "grant_budget": "Confirm after the designer renews the grant or approves the whole batch in a prompt.",
+    "not_ready": "Check harness_status. Confirmation needs a ready card in this session.",
+    "unknown_session": "Check the session ID. Confirmation needs the live session that issued the card.",
+    "revit_unreachable": "Confirm after the connection to the intended Revit document is restored.",
+    "snapshot_failed": "Confirm after Revit can read the intended project's state.",
+    "turn_in_progress": "Wait for the running turn to finish, then check the card with harness_status.",
+    "turn_interrupted": "Check harness_status and the execution result before retrying an interrupted confirmation.",
+    "turn_error": "Report the error and check the card and Revit state before trying confirmation again.",
+    "harness_error": "Report the server error and verify the card and Revit state before retrying.",
+    "invalid_approval_reply": "Retry the original call with the current approval form.",
+    "invalid_arguments": "Correct the confirmation arguments and use the current session and card IDs.",
+    "approval_mode_unanswered": MODE_UNANSWERED,
+    "approval_mode_pending": "Collect the open approval-mode form, then retry the original call.",
+    "form_limit": "Collect an existing form with its original call, then retry.",
+}
+ALL_TOOLS = "*"  # the grant for every tool; no tool has this name
+MAX_GRANTED_RUNS = 20  # then the designer is asked again, and may renew the grant
+MODE_KEY = "approval_mode"
+ROOTS_KEY = "project_roots"
+ASK_EACH = "Ask each time"
+ALLOW_CONVERSATION = "Allow everything in this conversation"
+MODE_MESSAGE = ("How should revit-harness approve changes? Allowing everything includes values chosen by the "
+                "planner and checked code. The calling agent reviews writes with derived values, deletions and other "
+                "careful changes. "
+                f"You will be asked again after {MAX_GRANTED_RUNS} granted runs in this conversation.")
+
+
+@dataclass(eq=False)
+class ApprovalConversation:
+    connection_id: object = field(default_factory=object, init=False, repr=False)
+    project: Project | None = None
+    roots_digest: str | None = None
+    roots_known: bool = False
+    generation: int = 0
+    asked: bool = False
+    allow_all: bool = False
+    unshown: bool = False  # the client answered a card prompt without showing it: ask in the window instead
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    pending: types.InputRequiredResult | None = None
+    forms: dict = field(default_factory=dict)
+    review_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+    def drop(self, slot):
+        if form := self.forms.pop(slot, None):
+            if form.expiry:
+                form.expiry.cancel()
+            form.task.cancel()
+
+    def live_form(self, slot):
+        form = self.forms.get(slot)
+        if form and form.expiry and asyncio.get_running_loop().time() >= form.expiry.when():
+            self.drop(slot)
+            return None
+        return form
+
+
+@dataclass
+class LegacyForm:
+    binding: dict
+    invocation: str
+    task: asyncio.Task
+    expiry: asyncio.TimerHandle | None = None
+    sent: float = 0.0              # the bound monotonic clock when the request went to the client
+    arrived: float | None = None   # and when its reply came back
+
+
+class FormStillOpen(TimeoutError):
+    pass
+
+
+@dataclass
+class FormTicket:
+    connection: ApprovalConversation
+    key: str
+    binding: dict
+    expires: float | None
+    sent: float = 0.0  # the bound monotonic clock when the input-required result was returned
+
+    def expired(self):
+        return self.expires is not None and asyncio.get_running_loop().time() >= self.expires
+
+
+@asynccontextmanager
+async def approval_conversation(server):
+    state = ApprovalConversation()
+    try:
+        yield state
+    finally:
+        tasks = [form.task for form in state.forms.values()]
+        for slot in list(state.forms):
+            state.drop(slot)
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def roots_changed(ctx, params):
+    state = ctx.lifespan_context
+    state.generation += 1
+    state.roots_known = False
+    state.project = state.pending = None
+    state.drop((MODE_KEY, None))
+
+
+def traceable(spec, structured=False):
+    """True when the harness can vouch for every value on the card without a person reading it.
+    Switching the view changes nothing in the model. For a tool, every value must be the tool's
+    declared default or the designer's own selection in Revit, never one the assistant set. A value
+    that merely occurs in the request text does not qualify: nothing ties it to this parameter.
+    A structured call and code the model wrote are never traceable."""
+    if structured or isinstance(spec, CodeSpec):
+        return False
+    if isinstance(spec, OpenViewSpec):
+        return True
+    selection = getattr(spec, "selection", None)
+    own_selection = selection is not None and getattr(selection, "set_by", None) is None
+    if selection is not None and not own_selection:
+        return False
+    for binding in spec.parameters:
+        source = getattr(binding.source, "value", binding.source)
+        if source == "default" and binding.evidence.startswith("default:"):
+            continue
+        if own_selection and binding.evidence == "tool:current_selection":
+            continue
+        return False
+    return True
+
+
+# Tools whose cards the calling agent reviews under the grant for every change, with the reason.
+# The owner's exclusion list (deletions), new tools pending review, user tools whose own code may
+# delete, call by name or keep running, and code that deletes are
+# added where the card is judged (MCPHost.careful).
+CAREFUL = {
+    **dict.fromkeys(("set_parameter", "change_type", "change_type_by_name"),
+                    "changes many elements' parameters or types"),
+    **dict.fromkeys(("load_family", "link_cad", "link_revit_model"), "loads or links a file"),
+}
+
+
+def form_schema(form, redactor):
+    """A flat schema the client can show as a form: one single choice per question.
+    None when a question takes several choices or free text; that form stays a tool result."""
+    questions = (form or {}).get("questions") or []
+    if not questions or any(q.get("multiple") or q.get("allow_other") for q in questions):
+        return None
+    properties = {}
+    for question in questions:
+        # Labels come from Revit reads: clean them like every other text sent to the client.
+        shown = [escape_controls(_prompt_redact(str(text), redactor))
+                 for text in (question["text"], *(option["label"] for option in question["options"]))]
+        choices = [f"{number}. {label}" for number, label in enumerate(shown[1:], 1)]
+        properties[question["id"]] = {"type": "string", "title": shown[0], "enum": choices}
+    return {"type": "object", "properties": properties, "required": list(properties)}
+
+
+def form_replies(reply, choices):
+    """Option numbers from the client's answer, in question order. ``choices`` maps each question
+    to the exact strings offered; None unless every question got one of them."""
+    content = getattr(reply, "content", None) or {}
+    if getattr(reply, "action", None) != "accept" or not isinstance(content, dict):
+        return None
+    replies = []
+    for name, offered in choices.items():
+        chosen = content.get(name)
+        if not isinstance(chosen, str) or chosen not in offered:
+            return None
+        replies.append(str(offered.index(chosen) + 1))
+    return replies
+
+
+def not_shown(reply, seconds):
+    """True when a reply to a card prompt is not the designer's decision: any reply other than
+    accept that came back sooner than a person could read the card. It never approves. A later
+    cancel is the designer closing the form: a decline, and the client keeps being asked."""
+    return getattr(reply, "action", None) != "accept" and seconds < UNSHOWN_SECONDS
+
+
+def prompt_hash(prompt):
+    return hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+
+
+def invocation_key(args):
+    # JSON object field order can change when the client retries the very same call.
+    return prompt_hash(json.dumps([type(args).__name__, args.model_dump(mode="json")], sort_keys=True))
+
+
+WINDOW_TITLE = "revit-harness - approve a change in Revit"
+# Refusals the server's confirmation mode decides; another mode or the chat can change them.
+MODE_REFUSALS = {"never": ("never",), "auto": ("lean_needs_person", "auto_budget"), "client": ("lean_needs_person",)}
 HOW = {
-    "ask": "Calling harness_confirm opens a yes/no prompt for the designer in the MCP client.",
+    "ask": "Calling harness_confirm asks the designer to choose in the MCP client's approval prompt.",
     "auto": "Structured calls use the server execution budget. Model proposals follow the run --yes rule.",
     "client": "The owner configured the MCP client to ask the designer before every harness_confirm or harness_call.",
     "never": "The owner disabled execution on this server.",
@@ -45,7 +390,13 @@ class Arguments(BaseModel):
 class Request(Arguments):
     """Send one designer message to the configured planner. Sessions live in this server process's memory.
     Attach optional raw context items (elements, image, points or text) to this turn.
-    This turn can read Revit and prepare a proposal. It returns assistant text, a card, a form or an error."""
+    This turn can read Revit and prepare a proposal. It returns assistant text, a card, a form or an error.
+    If you already know the tool, use harness_call; list tools and their parameters with harness_tools; if no
+    tool fits, write code and submit it with harness_code. harness_request asks the harness's own planner model:
+    its model calls are bounded by the planner budget (60 seconds unless the owner changed it), and the reads
+    of Revit around them add to that. A result with
+    planner_budget, no_tool_fits or the code planner_output_cut means the planner did not settle: do not send
+    the same request again, even with more context; use harness_call or harness_code."""
 
     message: str = Field(max_length=MAX_MESSAGE_CHARS, description="The designer's message in their own words.")
     context: RawContext = Field(default_factory=list, description="Raw items attached to this turn.")
@@ -54,13 +405,77 @@ class Request(Arguments):
     language: Literal["en", "zh"] | None = Field(None, description="Optional reply language, English or Chinese.")
 
 
-class Call(Arguments):
-    """Call one installed pack with values the designer stated in the pack's declared units.
-    A write follows the server confirmation mode."""
+class BatchCall(Arguments):
+    tool: str
+    params: dict
+    derived: list[str] = Field(default_factory=list, description="Names of supplied values worked out by the agent.")
 
-    tool: str = Field(description="Installed pack name.")
-    params: dict = Field(description="Named, typed parameter values in the pack's declared units.")
-    task: str | None = Field(None, description="Optional description of the structured call.")
+
+class Call(Arguments):
+    """Call one installed tool or batch 1-50 direct built-in reads with explicit targets in calls.
+    Send reads first. Put several writes of the same kind (up to 20) in one calls batch for one approval.
+    Give values in the tool's declared units. List every parameter you derived. A write follows
+    the server confirmation mode. harness_tools lists each pack's declared parameters."""
+
+    tool: str | None = Field(None, description="Installed pack name for a single call.")
+    params: dict | None = Field(None, description="Named, typed values for a single call.")
+    task: str | None = Field(None, description="Optional description of the call or batch.")
+    derived: list[str] = Field(default_factory=list, description="Names of supplied values worked out by the agent.")
+    calls: list[BatchCall] | None = Field(None, min_length=1, max_length=50,
+                                         description="Ordered reads or ordered writes. Send reads first.")
+
+    def check_shape(self):
+        if "calls" in self.model_fields_set:
+            if self.calls is None or self.model_fields_set - {"calls", "task"}:
+                raise ApiError(422, "invalid_args", "A batch accepts calls and an optional task description.")
+        elif self.tool is None or self.params is None:
+            raise ApiError(422, "invalid_args", "A single call requires tool and params.")
+
+
+class Code(Arguments):
+    """Propose C# you wrote when no installed tool can do the designer's request. The harness refuses a
+    duplicate of an installed tool, reviews and compiles the code, and prepares a code card the designer
+    approves under the server confirmation mode. It never runs in the auto, client or never modes. Under
+    the designer's grant for every change, code that passes every check runs without a prompt and is
+    reported. A successful run is saved as the named tool and listed for the designer's review.
+    Rules: the code is a C# method body, already inside a transaction, with only document and parameters
+    in scope, ending with return <object>;. {name} is a placeholder only when name is a declared
+    parameter; all other braces are plain C#. Every parameter needs a default. Code an installed tool
+    already has is refused. A refusal lists every problem it found."""
+
+    task: str = Field(description="One sentence: what the code does.")
+    code: str = Field(description="A C# method body: only document and parameters are in scope, a transaction is "
+                                  "open, end with return <object>;. Write {name} for a declared parameter: "
+                                  "inside an ordinary string literal, or bare for a number or boolean. " + CODE_LIMITS)
+    name: str = Field(description="snake_case name the tool is saved under: a lowercase letter, then 2 to 63 "
+                                  "lowercase letters, digits or _. A name that exists is refused.")
+    description: str = Field(description="What the tool does, its inputs and what it returns, in at most 500 characters.")
+    considered: list[str] = Field(description="Installed tools you looked at, each as 'tool_name: reason it does "
+                                              "not fit', the reason at least 20 characters. A similar tool that "
+                                              "is not listed is refused with its name.")
+    parameters: list[dict] = Field(default_factory=list, description="Optional parameter objects {name, type, "
+                                   "description, default, unit}. Every parameter needs a default: the first run "
+                                   "uses the defaults, so set them to this request's values. " + VALUE_LIMITS)
+    session_id: str | None = Field(None, description=SESSION_ID + " Omit to use a new session.")
+
+
+class Tools(Arguments):
+    """List the installed tools with their declared parameters, to choose one for harness_call or to fill
+    considered for harness_code. No model is asked, Revit is not contacted and nothing is written."""
+
+    query: str | None = Field(None, max_length=200, description="Optional words to match against tool names and "
+                              "descriptions; the best matches come first. Omit to list tools by name.")
+    limit: int = Field(TOOLS_LIMIT, ge=1, le=TOOLS_MAX, description=f"How many tools to return, 1 to {TOOLS_MAX}. "
+                                                                    f"Default {TOOLS_LIMIT}.")
+
+
+class ReviewTools(Arguments):
+    """Let the designer choose which newly written tools to keep. Call it when the designer's whole request
+    is finished. A client that can show a form asks the designer there; otherwise the list comes back and a
+    second call passes what the designer said in chat. It never touches Revit."""
+
+    keep: list[str] | None = Field(None, description="Names the designer keeps. Used only when the client cannot show the form.")
+    discard: list[str] | None = Field(None, description="Names the designer discards. Used only when the client cannot show the form.")
 
 
 class Existing(Arguments):
@@ -78,6 +493,8 @@ class Confirm(Existing):
     """Confirm the pending, ready card under the owner's confirmation mode. Returns the execution receipt and report."""
 
     card_id: str | None = Field(None, description="The displayed card ID. A mismatch refuses approval.")
+    review: Literal["approve"] | None = Field(None, description=REVIEW_HELP + " Needs card_id.")
+    review_reason: str | None = Field(None, max_length=2000, description=REASON_HELP)
 
 
 class Decline(Existing):
@@ -85,29 +502,129 @@ class Decline(Existing):
 
 
 class Status(Arguments):
-    """Inspect the owner's model routing, key availability, Revit connection and confirmation mode.
+    """Inspect the owner's model routing, key availability, Revit connection, document changes and confirmation mode.
     Supply a session ID to see its pending card, questions and total usage."""
 
     session_id: str | None = Field(None, description=SESSION_ID + " Omit to inspect the server configuration.")
 
 
 INPUTS = {"harness_call": Call, "harness_request": Request, "harness_answer": Answer, "harness_confirm": Confirm,
-          "harness_decline": Decline, "harness_status": Status}
+          "harness_decline": Decline, "harness_status": Status, "harness_code": Code,
+          "harness_review_tools": ReviewTools, "harness_tools": Tools}
+DELEGATE_DESCRIPTIONS = {
+    Decline: "Dismiss the pending card, or close the open question form if there is no card. Return the session state.",
+    Request: "First send the designer's message in their own words with any context items. The harness planner "
+             "reads Revit, chooses tools and writes code when enabled. " + DELEGATE_REPORT + " "
+             + DELEGATE_CODE_REVIEW + " Use harness_call or harness_code yourself " + DELEGATE_FALLBACK + ".",
+    Call: "Call an installed tool " + DELEGATE_FALLBACK + ", or after client_approves directs you to replace "
+          "a model card. Send the designer's message to harness_request first.",
+    Code: "Submit a C# card when no installed tool fits, " + DELEGATE_FALLBACK + ". Use harness_request first. "
+          "The harness reviews and compiles the code. A successful run saves the tool for designer review.",
+}
+TOOL_ROWS = {"type": "array", "items": {"type": "object", "required": ["name", "description"],
+                                        "properties": {"name": {"type": "string"}, "description": {"type": "string"}}}}
+PARAMETER_ROWS = {"type": "array", "description": "The tool's declared parameters.", "items": {
+    "type": "object", "required": ["name", "type", "required"],
+    "properties": {"name": {"type": "string"}, "type": {"type": "string"}, "unit": {"type": "string"},
+                   "required": {"type": "boolean", "description": "False when the default is used if omitted."},
+                   "default": {}, "description": {"type": "string"}}}}
+NEAREST_ROWS = {"type": "array", "items": {"type": "object", "required": ["name", "description", "parameters"],
+                                           "properties": {"name": {"type": "string"}, "description": {"type": "string"},
+                                                          "parameters": PARAMETER_ROWS}}}
+TOOLS_RESULT = {
+    "type": "object",
+    "required": ["tools", "total", "matched", "text"],
+    "properties": {
+        "tools": {"type": "array", "items": {
+            "type": "object", "required": ["name", "description", "writes", "careful", "parameters"],
+            "properties": {"name": {"type": "string"}, "description": {"type": "string"},
+                           "writes": {"type": "boolean", "description": "False for a tool that only reads."},
+                           "careful": {"type": "boolean", "description": "A write that is hard to undo: under the "
+                                       "designer's grant for every change it needs your review."},
+                           "careful_reason": {"type": "string"},
+                           "excluded": {"type": "boolean", "description": "On the owner's exclusion list: never "
+                                        "runs unattended."},
+                           "pending_review": {"type": "boolean", "description": "A newly written tool the designer "
+                                              "has not yet kept or discarded."},
+                           "kept": {"type": "boolean", "description": "The current user template matches its kept digest."},
+                           "parameters": PARAMETER_ROWS}}},
+        "total": {"type": "integer", "description": "Installed tools."},
+        "matched": {"type": "integer", "description": "Tools that matched the query; total without a query."},
+        "text": {"type": "string"},
+    },
+}
+NAMES = {"type": "array", "items": {"type": "string"}}
 
 TURN_RESULT = {
     "type": "object",
     "required": ["session_id", "state", "text", "usage"],
     "properties": {
         "session_id": {"type": ["string", "null"], "description": "Use this ID for follow-up calls."},
-        "state": {"enum": ["answered", "card", "form", "error"]},
+        "state": {"enum": ["answered", "card", "form", "error", "partial"]},
         "text": {"type": "string", "description": "Assistant reply, execution report or error detail."},
         "card": {"type": "object", "description": "Engine spec, displayed card, reconciliation and confirmation policy."},
         "form": {"type": "object", "description": "Open questions, option labels and IDs."},
         "execution": {"type": "object", "description": "Revit execution receipt."},
+        "last_tool_error": {"type": "string", "description": "Bounded error from the last tool run if it failed."},
+        "stop_code": {"enum": list(DELEGATE_STOPS), "description": "Delegate planning stopped. Follow next."},
+        "results": {"type": "array", "description": "Ordered batch receipts or errors. Writes stop at the first failure.",
+                    "items": {"type": "object", "required": ["tool"],
+                              "anyOf": [{"required": ["params"]}, {"required": ["cut", "preview"]}], "properties": {
+                        "tool": {"type": "string"}, "params": {"type": "object"},
+                        "index": {"type": "integer"}, "status": {"enum": ["done", "failed", "not_run"]},
+                        "cut": {"const": True}, "preview": {"type": "string", "description": "Bounded JSON of the full entry."},
+                        "evidence_warning": {"type": "string"},
+                        "execution": {"type": "object"}, "error": {"type": "object"}}}},
         "confirm": {"type": "object", "description": "On refusal, the decision and its reason code."},
+        "new_tools": {**TOOL_ROWS, "description": "Tools written and saved in this turn, pending the designer's review."},
+        "review": {"type": "object", "description": "With agent_review_required: the tool, its parameters, "
+                                                     "counts where known and why the card needs your review."},
+        "agent_reviewed": {"type": "boolean", "description": "This change ran on the calling agent's review."},
+        "granted": {"type": "boolean", "description": "This change ran under the designer's standing grant."},
+        "tools_to_review": {**TOOL_ROWS, "description": "New tools awaiting the designer's keep-or-discard choice."},
+        "kept": NAMES, "discarded": NAMES, "still_pending": NAMES,
+        "no_tool_fits": {"type": "boolean", "description": "No installed tool can do the request: write the code "
+                                                           "and submit it with harness_code."},
+        "nearest_tools": {**NEAREST_ROWS, "description": "When the planner did not settle (no_tool_fits, "
+                                                         "planner_budget, planner_output_cut, the model-call "
+                                                         "limit): the closest installed tools with their "
+                                                         "parameters, for harness_call or for considered."},
+        "no_tool_reason": {"type": "string"},
+        "next": {"type": "string", "description": "What to do next, in one line, when the result needs a next step."},
+        "repeated_run": {"type": "boolean", "description": "The planner only asked again for a tool that already "
+                                                           "ran in this session; earlier_result holds its result."},
+        "earlier_result": {"type": "object", "description": "With repeated_run: the tool, its parameters and the "
+                                                            "result of the earlier execution."},
+        "planner_budget": {"type": "boolean", "description": "The planner was stopped at its time budget. Do not "
+                                                             "send the request again: use harness_call or harness_code."},
+        "budget_s": {"type": "number", "description": "With planner_budget: the budget in seconds."},
+        "ran_tools": {"type": "array", "description": "Reads that ran in this turn before the planner was stopped, "
+                                                      "with their results as JSON text.",
+                      "items": {"type": "object", "required": ["tool", "result"],
+                                "properties": {"tool": {"type": "string"}, "result": {"type": "string"}}}},
+        "code": {"type": "string", "description": "Machine-readable reason for an error, refusal or stopped planner."},
+        "not_deleted": {"type": "object", "description": "Discarded names whose pack was left alone, with the reason."},
+        "not_kept": {"type": "object", "description": "Tools still pending review, with the reason each keep failed."},
         "errors": {"type": "array", "items": {"type": "object"}},
         "usage": {"type": "array", "items": {"type": "object"},
                   "description": "Calls, tokens and milliseconds grouped by role and model. Session totals on status."},
+    },
+}
+DELEGATE_RESULT = {
+    **TURN_RESULT, "properties": {
+        **TURN_RESULT["properties"],
+        "stop_code": {"enum": [*DELEGATE_STOPS, *DELEGATE_END, CLIENT_APPROVES], "description": "Follow next for handoff or reporting."},
+    },
+}
+DELEGATE_TURN_RESULT = {
+    **DELEGATE_RESULT, "properties": {
+        **DELEGATE_RESULT["properties"],
+        "pending_cards": {"type": "array", "maxItems": 5, "items": {
+            "type": "object", "required": ["session_id", "card_id", "task"],
+            "properties": {key: {"type": "string"} for key in ("session_id", "card_id", "task")}}},
+        "additional_pending_cards": {"type": "integer", "minimum": 1},
+        "wrote": {"type": "boolean", "description": "The harness reports false on delegate requests and answers. "
+                                                     "These turns can read and prepare cards but never write."},
     },
 }
 CONFIG_RESULT = {
@@ -118,12 +635,34 @@ CONFIG_RESULT = {
         "revit_reachable": {"type": "boolean"}, "confirm_mode": {"enum": list(HOW)},
     },
 }
+
+
+def status_branch(turn):
+    # Status reports the review history at the top level, including for a single session.
+    return {**turn, "properties": {k: v for k, v in turn["properties"].items() if k != "agent_reviewed"}}
+
+
 STATUS_RESULT = {
     "type": "object",
-    "oneOf": [CONFIG_RESULT, TURN_RESULT],
+    "oneOf": [CONFIG_RESULT, status_branch(TURN_RESULT)],
     "properties": {
+        "notes": {"type": "array", "items": {"type": "string"}},
+        "route": {"enum": ["direct", "delegate"]},
+        "planner_code": {"type": "boolean", "description": "Whether the owner enables planner-written code."},
+        "document": {"type": "object", "description": "Document clock and observed changes on a capable add-in.",
+                     "required": ["change_seq", "selection_seq", "changes_since_start", "recent_changes"],
+                     "properties": {
+                         "change_seq": {"type": "integer"}, "selection_seq": {"type": ["integer", "null"]},
+                         "changes_since_start": {"type": "integer"},
+                         "recent_changes": {"type": "array", "maxItems": 100, "items": {"type": "object",
+                                            "required": ["seq", "counts", "transactions", "added", "modified", "deleted"]}}}},
         "auto": {"type": "object", "required": ["budget", "used"],
                  "properties": {"budget": {"type": "integer"}, "used": {"type": "integer"}}},
+        "tools_to_review": TOOL_ROWS,
+        "grant_scope": {"enum": ["none", "conversation", "project"]},
+        "project_label": {"type": ["string", "null"], "description": "Client project folder name(s), when available."},
+        "agent_reviewed": {"type": "array", "items": {"type": "object"},
+                           "description": "Changes this server ran on the calling agent's review."},
     },
 }
 
@@ -133,6 +672,22 @@ def can_ask(ctx):
     elicitation = caps.elicitation if caps else None
     # An empty elicitation capability is the original form-only declaration.
     return elicitation is not None and (elicitation.form is not None or elicitation.url is None)
+
+
+def argument_error(exc, model):
+    """Name the fields that are wrong and the ones the tool takes. Never echo a value."""
+    unknown, missing, wrong = [], [], []
+    for issue in exc.errors(include_input=False, include_url=False):
+        name = str(issue["loc"][0]) if issue["loc"] else "arguments"
+        group = unknown if issue["type"] == "extra_forbidden" else missing if issue["type"] == "missing" else wrong
+        if name not in group:
+            group.append(name)
+    parts = [f"{label}: {', '.join(names[:8])}" for label, names in
+             (("unknown field", unknown), ("missing field", missing), ("wrong type or value in", wrong)) if names]
+    required = [name for name, field in model.model_fields.items() if field.is_required()]
+    optional = [name for name in model.model_fields if name not in required]
+    takes = "This tool takes " + ", ".join(required + [name + " (optional)" for name in optional]) + "."
+    return escape_controls("; ".join(parts) + ". " + takes)[:600]
 
 
 def error_result(session_id, exc, output):
@@ -145,232 +700,722 @@ def error_result(session_id, exc, output):
             "status": exc.status, "errors": [exc.payload], "usage": []}
 
 
-def _prompt_redact(value, redactor):
-    # Redactor.clean also replaces lone surrogates. Keep them distinct until escaping.
-    if isinstance(value, str):
-        for key in sorted(redactor.keys, key=len, reverse=True):
-            value = value.replace(key, "[redacted]")
-    elif isinstance(value, list):
-        return [_prompt_redact(item, redactor) for item in value]
-    elif isinstance(value, dict):
-        return {_prompt_redact(k, redactor): _prompt_redact(v, redactor) for k, v in value.items()}
-    return value
-
-
-def _prompt_literal(value, limit, *, label=False, nested=False):
-    """Return a bounded preview and whether it contains the entire value."""
-    if isinstance(value, str):
-        quote = "" if label else '"'
-        room = limit - 2 * len(quote)
-        if room < 0:
-            return "", False
-        shown, complete = escaped_prefix(value, room, escape="=" if label else '"', json_spaces=nested)
-        return quote + shown + quote, complete
-    if not isinstance(value, (list, dict)):
-        shown = json.dumps(value)
-        if len(shown) > limit:
-            return "" if nested else shown[:limit], False
-        return shown, True
-
-    # Reserve the closing delimiter so the server's suffix always follows the JSON preview.
-    if limit < 2:
-        return "", False
-    is_object = isinstance(value, dict)
-    start, end = ("{", "}") if is_object else ("[", "]")
-    room = limit - 2
-    parts = []
-    for key, item in value.items() if is_object else enumerate(value):
-        prefix = ", " if parts else ""
-        if is_object:
-            key_text, complete = _prompt_literal(key, room - len(prefix), nested=True)
-            if not complete:
-                break
-            prefix += key_text + ": "
-        if len(prefix) >= room:
-            break
-        shown, complete = _prompt_literal(item, room - len(prefix), nested=True)
-        if shown:
-            parts.append(prefix + shown)
-            room -= len(parts[-1])
-        if not complete:
-            break
-    else:
-        return start + "".join(parts) + end, True
-    return start + "".join(parts) + end, False
-
-
-def _prompt_field(value, redactor, *, label=False):
-    value = _prompt_redact(value, redactor)
-    quoted = isinstance(value, str) and not label
-    limit = 202 if quoted else 200
-    shown, complete = _prompt_literal(value, limit, label=label)
-    if not complete:
-        text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
-        digest = hashlib.sha256(text.encode("utf-8", errors="surrogatepass")).hexdigest()[:8]
-        shown += f" ... ({len(text)} characters, sha256 {digest})"
-    return shown
-
-
-def approval_prompt(spec, pack, redactor, *, structured=False):
-    if isinstance(spec, OpenViewSpec):
-        return checked_lines([_prompt_redact(line, redactor) for line in spec.card_fields()])
-    if pack is None:
-        return None
-    projection = spec.execution_projection()
-    params = projection["params"]
-    declared = {p["name"]: p for p in pack.parameters}
-    bindings = {b.name: b for b in spec.parameters}
-    selection = getattr(spec, "selection", None)
-    names = dict.fromkeys((*params, *declared))
-    if len(names) > 60:
-        return None
-
-    tool_label = "Tool: "
-    task_label = "Task: " if structured else "Task (written by the model): "
-    lines = [tool_label + _prompt_field(projection["tool"], redactor, label=True)]
-    defaults = []
-    for name in names:
-        parameter = declared.get(name, {})
-        binding = bindings.get(name)
-        name_label = _prompt_field(name, redactor, label=True)
-        if selection and binding and binding.evidence == "tool:current_selection":
-            preview = selection_preview(selection.element_ids, spec.language == "zh")
-            if preview:
-                lines.append(f"  {name_label} = {_prompt_redact(preview, redactor)}")
-                continue
-        unset = name in declared and params.get(name) is None
-        sent_null = unset and name in params
-        if unset and "default" not in parameter:
-            shown = "(not set; the request sent null; the tool decides)" if sent_null else "(not set; the tool decides)"
-        else:
-            value = parameter["default"] if unset else params[name]
-            shown = _prompt_field(value, redactor)
-            if unset or (binding and binding.source == "default"):
-                defaults.append(f"{name_label}={shown}")
-            if unit := parameter.get("unit"):
-                shown += " " + escape_controls(_prompt_redact(unit, redactor))
-            if name not in declared:
-                shown += " (not declared by the tool)"
-            elif sent_null:
-                shown += " (default; the request sent null)"
-            elif unset or (binding and binding.source == "default"):
-                shown += " (default, not set by the request)"
-        if not structured and binding and (label := binding_label(binding, spec.language == "zh")):
-            shown += " (" + label + ")"
-        lines.append(f"  {name_label} = {shown}")
-    if defaults:
-        lines.append(defaults_line(defaults, spec.language == "zh"))
-    if spec.task:
-        lines.append(task_label + escape_controls(_prompt_redact(spec.task, redactor), max_length=TASK_LIMIT))
-    end_params = 1 + len(names)
-    if (len(lines) != end_params + bool(defaults) + bool(spec.task)
-            or not lines[0].startswith(tool_label)
-            or any(not line.startswith("  ") for line in lines[1:end_params])
-            or (spec.task and not lines[-1].startswith(task_label))):
-        raise ApiError(422, "invalid_spec", "Invalid approval prompt fields.")
-    if selection:
-        lines.extend(_prompt_redact(line, redactor) for line in spec.selection_lines())
-    return checked_lines(lines)
-
-
 class MCPHost:
     def __init__(self, options, output):
-        self.h, self.redactor, self.trace = cli.build(cli.BuildOptions.from_cli(options), output=output)
+        built = cli.BuildOptions.from_cli(options)
+        self.route = built.route
+        self.grants = set()  # tools the designer told this server, in a prompt, to stop asking about
+        self.project_grants = ProjectGrants()
+        self.agent_reviewed = []  # careful changes run on the calling agent's review, this process only
+        self.excluded = None
+        self.issued = {}
+        seconds = getattr(options, "form_wait", None)
+        self.form_wait = FORM_WAIT_SECONDS if seconds is None else seconds
+        self.model_error = None
+        self.prompt_error = None
+        try:
+            self.h, self.redactor, self.trace = cli.build(built, output=output)
+        except ConfigError as exc:
+            # Start anyway: a client that cannot see harness_status will probe the machine instead.
+            self.model_error = str(exc)
+            output.diagnostic("Started without a model: " + self.model_error)
+            self.h, self.redactor, self.trace = cli.build(built, without_model=True, output=output)
         self.output = output
         self.mode = options.confirm
         self.label = options.label
         self.context = ContextVar("mcp_request")
-        approvals = Approvals.mcp(self.mode, self.prompt, lambda: can_ask(self.context.get()),
-                                  options.auto_budget)
-        self.service = Service(self.h, approvals, run_label=self.label)
+        self.retry = ContextVar("mcp_retry", default=None)     # this call's params, for input_responses
+        self.asking = ContextVar("mcp_asking", default=None)   # the input-required result to return
+        self.confirming = ContextVar("mcp_confirming", default=None)  # the session whose card is being approved
+        self.origin = ContextVar("mcp_origin", default=None)   # this call's validated arguments
+        approvals = Approvals.mcp(self.mode, self.prompt, self.prompt_available, options.auto_budget)
+        self.service = Service(self.h, approvals, run_label=self.label, batch_eligibility=self.batch_eligibility,
+                               delegate=self.route == "delegate",
+                               grant_limit=MAX_GRANTED_RUNS if self.mode == "ask" else None)
         self.budget = self.service.budget
-        self.server = Server("revit-harness", on_list_tools=self.list_tools, on_call_tool=self.call_tool)
+        self.server = Server("revit-harness", version=__version__, instructions=instructions_for(self.route),
+                             on_list_tools=self.list_tools, on_call_tool=self.call_tool, lifespan=approval_conversation,
+                             on_roots_list_changed=roots_changed)
+
+    @property
+    def granted_runs(self):
+        return self.service.grant_budget.used if self.service.grant_budget else 0
+
+    def prompt_available(self):
+        ctx = self.context.get()
+        return can_ask(ctx) or window.available()
+
+    def nobody_asked(self):
+        """Why a write on this connection cannot be put to the designer, or None."""
+        if not self.prompt_available():
+            return "client_cannot_ask"
+        if self.context.get().lifespan_context.unshown and not window.available():
+            return NOT_SHOWN
+        return None
+
+    @granted_runs.setter
+    def granted_runs(self, value):
+        if self.service.grant_budget:
+            self.service.grant_budget.used = value
+
+    def batch_eligibility(self, tool):
+        status = self.user_review(tool)
+        why = self.careful(None, tool, status) if self.exclusions() is not None else "unreadable exclusion list"
+        return status == (None, False), why
+
+    @timed("prepare")
+    def batch_kind(self, calls):
+        reads = [self.service.read_only_pack(tool) for tool in dict.fromkeys(e.tool for e in calls)]
+        if any(reads) and not all(reads):
+            names = ", ".join(f"{i} ({e.tool})" for i, e in enumerate(calls, 1))
+            raise ApiError(422, "invalid_args", f"Mixed batch: {names}. Send the reads first.")
+        return "read" if all(reads) else "write"
 
     async def list_tools(self, ctx, params):
         tools = []
         for name, model in INPUTS.items():
+            # One flat object: clients that turn the schema into their own tool declaration
+            # dropped every field outside an allOf, so their model never saw "message".
             schema = model.model_json_schema()
-            if model is Request:
-                # Extend the v1 request fields with the optional attachment schema.
-                # Close the composed object only after both sets of properties are evaluated.
-                context = schema["properties"].pop("context")
-                schema["allOf"] = [{"properties": {"context": context}}]
-                schema["unevaluatedProperties"] = schema.pop("additionalProperties")
-            description = " ".join(schema.pop("description").split()) + " " + RULE
-            output = STATUS_RESULT if model is Status else TURN_RESULT
+            description = " ".join(schema.pop("description").split())
+            if self.route == "delegate":
+                description = DELEGATE_DESCRIPTIONS.get(model, description)
+            description += " " + RULE
+            if model in (Tools, Code, Call):
+                limits = VALUE_LIMITS if model is Call else VALUE_LIMITS + " " + CODE_LIMITS
+                description = limits + " " + description
+            output = STATUS_RESULT if model is Status else TOOLS_RESULT if model is Tools else TURN_RESULT
+            if self.route == "delegate" and output is TURN_RESULT:
+                output = DELEGATE_TURN_RESULT if model in (Request, Answer) else DELEGATE_RESULT
+            elif self.route == "delegate" and model is Status:
+                output = {**STATUS_RESULT, "oneOf": [CONFIG_RESULT, status_branch(DELEGATE_RESULT)]}
             tools.append(types.Tool(name=name, description=description, input_schema=schema,
                                     output_schema=output,
-                                    annotations=types.ToolAnnotations(read_only_hint=model is Status,
-                                                                      destructive_hint=model in (Confirm, Call))))
+                                    annotations=types.ToolAnnotations(read_only_hint=model in (Status, Tools),
+                                                                      destructive_hint=model in (Confirm, Call, Code, ReviewTools))))
         return types.ListToolsResult(tools=tools)
 
     async def call_tool(self, ctx, params):
+        token = self.context.set(ctx)  # Approval availability also applies to validation errors and next.
+        connection = self.service.connection.set(ctx.lifespan_context.connection_id)
+        times = None
+        try:
+            if params.name != "harness_call" or not self.trace.path:
+                return await self._call_tool(ctx, params)
+            with call_times(self.h.ports.clock) as times:
+                return await self._call_tool(ctx, params)
+        finally:
+            self.service.connection.reset(connection)
+            self.context.reset(token)
+            if times is not None:
+                await asyncio.to_thread(self.trace.record_phases, times)
+
+    async def _call_tool(self, ctx, params):
         session_id = None
+        delegate = None
+        if self.route == "delegate" and params.name in ("harness_request", "harness_answer"):
+            delegate = {"wrote": False}
         try:
             model = INPUTS.get(params.name)
             if model is None:
                 raise ApiError(404, "unknown_tool")
             try:
-                args = model.model_validate(params.arguments or {})
+                with phase("prepare"):
+                    args = model.model_validate(params.arguments or {})
             except ValidationError as exc:
-                detail = "Supply the fields described by the tool schema."
+                if delegate is not None:
+                    supplied = (params.arguments or {}).get("session_id")
+                    if self.service.has_thread(supplied):
+                        session_id = supplied
+                detail = argument_error(exc, model)
+                if model is Call and "calls" in (params.arguments or {}):
+                    issues = []
+                    for issue in exc.errors(include_input=False, include_url=False):
+                        loc = issue["loc"]
+                        label = ".".join(map(str, loc))
+                        if loc[:1] == ("calls",) and len(loc) > 1 and isinstance(loc[1], int):
+                            row = params.arguments["calls"][loc[1]]
+                            if isinstance(row, dict):
+                                label += f" (entry {loc[1] + 1}, {row.get('tool', 'unknown')})"
+                        elif loc == ("dry_run",):
+                            names = [str(row.get("tool", "unknown")) for row in params.arguments["calls"]
+                                     if isinstance(row, dict)] if isinstance(params.arguments["calls"], list) else []
+                            label += " (batch entries: " + ", ".join(names) + ")"
+                        issues.append(f"{label}: {issue['msg']}")
+                    raise ApiError(422, "invalid_args", "; ".join(issues)) from None
                 raise ApiError(422, "invalid_arguments", context_error(exc, detail) if model is Request else detail) from None
+            call_kind = None
+            if isinstance(args, Call):
+                args.check_shape()
+                if args.calls:
+                    call_kind = self.batch_kind(args.calls)
+                elif self.mode == "ask" and can_ask(ctx) and self.service.read_only_pack(args.tool, args.params):
+                    call_kind = "read"
             session_id = getattr(args, "session_id", None)
-            token = self.context.set(ctx)
+            retry, asking = self.retry.set(params), self.asking.set({"delegate_request": delegate})
+            origin = self.origin.set(args)
             try:
-                result = await self.dispatch(ctx, args)
+                if pending := await self.prepare_approval(ctx, args, call_kind):
+                    return pending
+                self.resume_legacy(ctx, args)
+                result = await self.dispatch(ctx, args, call_kind)
+                if (ask := self.asking.get().get("result")) is not None:
+                    if isinstance(args, (Call, Code)) and APPROVAL_KEY in ask.input_requests:
+                        self.issued[ask.request_state].binding.update(
+                            sid=result["session_id"], arguments=prompt_hash(args.model_dump_json()))
+                    return ask  # the card stays pending; the client shows the prompt and calls again
             finally:
-                self.context.reset(token)
+                self.retry.reset(retry)
+                self.asking.reset(asking)
+                self.origin.reset(origin)
             if isinstance(args, Status) and self.budget is not None:
                 result["auto"] = {"budget": self.budget.limit, "used": self.budget.used}
+            if isinstance(args, Status) and result.get("state") != "error":
+                result.update(route=self.route, planner_code=self.h.options.entry.planner_code)
+                keys = configured_keys(getattr(self.h.ports.models, "models", None))
+                self.redactor.add(*keys.values())
+                notes = short_key_notes(keys)
+                if self.route == "delegate":
+                    notes.append("--route delegate is experimental.")
+                if notes:
+                    result["notes"] = notes
+                async with self.h.bound():
+                    try:
+                        client = await self.h.ports.revit.client()
+                        if document := await read_status(client, self.h.ports.writes):
+                            result["document"] = document
+                    except ApiError:
+                        pass
+                result["grant_scope"] = await self.grant_scope(ctx)
+                project = ctx.lifespan_context.project
+                result["project_label"] = project.label if project else None
+                if pending := await self.pending_tools():
+                    result["tools_to_review"] = [{"name": row["name"], "description": row["description"]} for row in pending]
+                if self.agent_reviewed:
+                    result["agent_reviewed"] = list(self.agent_reviewed)
         except Exception as exc:
             result = error_result(session_id, exc, self.output)
-        result = self.redactor.clean(result)
-        return types.CallToolResult(structured_content=result, is_error=result.get("state") == "error",
-                                    content=[types.TextContent(text=line_json(result))])
+            if result["code"] in ("invalid_approval_reply", "approval_mode_pending", "approval_mode_unanswered", "form_limit"):
+                result["next"] = result["text"]
+        with phase("response_build"):
+            if delegate is not None:
+                result.update(delegate)
+                self.delegate_next(result, ctx.lifespan_context.connection_id)
+            elif self.route == "delegate" and model in (Confirm, Call, Code) and result.get("state") == "error":
+                pending = self.service.pending_decision(result.get("session_id"))
+                if model is Confirm or (pending and pending.kind == "card"):
+                    self.confirm_error_next(result, pending)
+            result = self.redactor.clean(result)
+            if delegate and "last_tool_error" in result:
+                result["last_tool_error"] = result["last_tool_error"][:TOOL_ERROR_TEXT]
+            return types.CallToolResult(structured_content=result, is_error=result.get("state") == "error",
+                                        content=[types.TextContent(text=line_json(result))])
 
-    async def dispatch(self, ctx, args):
+    def confirm_error_next(self, result, pending):
+        reason = result["code"]
+        if pending and pending.reason in BLOCK_REASONS:
+            block = self.report_block(pending.reason, pending)
+            result.update(block, next=NEXT_DECLINE + " " + block["next"])
+        elif reason == "card_changed" and not pending:
+            result.update(stop_code="needs_person", next="Report the card change to the designer. "
+                          "Check the intended project and plan again with harness_request.")
+        elif reason == "auto_budget" and pending:
+            # A port refused, but the live card's capacity check now permits it.
+            result["next"] = ("Check harness_status for the remaining budget before retrying. "
+                              "If the refusal persists, report it to the designer.")
+        elif reason in CONFIRM_RETRY:
+            result.setdefault("next", CONFIRM_RETRY[reason])
+            if pending and pending.kind == "card":
+                result["next"] += (" After resolving the cause, check harness_status before retrying. "
+                                   "If the refusal persists, report it to the designer.")
+        else:
+            result.setdefault("next", "Report the confirmation error to the designer and check harness_status.")
+
+    def delegate_next(self, result, connection=None):
+        code = result.get("code")
+        if not code:
+            return
+        sid = result.get("session_id")
+        pending = self.service.pending_decision(sid)
+        stop = code in DELEGATE_STOPS or code in DELEGATE_HOST_FAILURES
+        steps = []
+        if pending and pending.reason in BLOCK_REASONS:
+            decline = f"The card {pending.ident} of session {sid} is still pending. {NEXT_DECLINE}"
+            if code == "turn_in_progress":
+                decline = "Wait for the running turn to finish. " + decline
+            if not stop or pending.reason != "auto_budget":
+                block = self.report_block(pending.reason, pending)
+                result.update(block, next=decline + " " + block["next"])
+                return
+            steps.append(decline + " " + self.block_reason(pending.reason).capitalize() + ".")
+        elif pending and pending.reason in CONFIRM_RETRY:
+            result["next"] = CONFIRM_RETRY[pending.reason]
+            return
+        elif pending and (pending.kind == "card" or not stop):
+            if pending.kind == "form":
+                action = "Answer this form first with harness_answer."
+            else:
+                action = "Confirm or decline this card first with harness_confirm or harness_decline."
+            wait = "Wait for the running turn to finish. " if code == "turn_in_progress" else ""
+            result["next"] = f"{wait}The {pending.kind} {pending.ident} of session {sid} is still pending. {action}"
+            return
+        if stop:
+            if result.get("repeated_run"):
+                steps.append(repeat_advice(attached=False))
+            if pending and pending.kind == "form":
+                steps.append(f"The form {pending.ident} of session {sid} stays open. Answering it needs the planner. "
+                             "Decline the form with harness_decline if your own call replaces this request.")
+            cards = list(self.service.other_pending_cards(sid, connection))
+            if cards:
+                result["pending_cards"] = [{"session_id": other, "card_id": card.ident, "task": card.task}
+                                           for other, card in cards[:5]]
+                if len(cards) > 5:
+                    result["additional_pending_cards"] = len(cards) - 5
+                steps.append("Check pending_cards. Decline a pending card with harness_decline if your own call "
+                             "replaces it. Follow any terminal stop on the decline before continuing.")
+            if self.mode == "ask" and (unasked := self.nobody_asked()):
+                block = self.report_block(unasked)
+                steps.append(block["next"] + " For a read, call a listed read-only tool with harness_call.")
+                result.update(block, next=" ".join(steps))
+            else:
+                steps.append(NEXT_NO_PLANNER)
+                result.update(stop_code=code if code in DELEGATE_STOPS else "request_failed", next=" ".join(steps))
+        elif code in DELEGATE_RETRY:
+            if code in ("turn_in_progress", "sessions_full"):
+                result["next"] = "Wait for a running turn to finish, then send the call again."
+            elif code == "invalid_approval_reply":
+                retry = "Retry the original call."
+                step = result.get("next") or ""
+                if retry not in step:
+                    result["next"] = f"{step} {retry}".strip()
+            elif code in ("approval_mode_pending", "approval_mode_unanswered", "form_limit") and result.get("next"):
+                return  # Keep the client's instructions for collecting or reopening its form.
+            elif code == "no_open_form":
+                result["next"] = "There is no open form in this session. Send the designer's message with harness_request."
+            elif code == "unknown_session":
+                result["next"] = "Resend the designer's message with harness_request without session_id to start a new session."
+            else:
+                result["next"] = "Correct the call and send it again."
+        else:
+            # An embedding port may supply a domain-specific error. It cannot authorize a handoff.
+            result["next"] = "Check the reported error and session status before continuing."
+
+    def block_reason(self, reason):
+        if reason == "lean_needs_person" and self.mode == "auto":
+            return "this change needs a person and this server is running unattended"
+        return BLOCK_REASONS[reason]
+
+    def report_block(self, reason, pending=None):
+        if reason == "lean_needs_person" and self.mode == "client" and pending and pending.planner_card:
+            return {"stop_code": CLIENT_APPROVES, "next": "Make the same change with your own harness_call. "
+                    "Your client will ask the designer to approve it. If no eligible listed tool fits, report to the designer."}
+        return {"stop_code": reason if reason in DELEGATE_END else "needs_person",
+                "next": f"Tell the designer {self.block_reason(reason)}. Do not resend and do not call harness_call "
+                        "for this change."}
+
+    def scope_ticket(self, ctx, args, key):
+        # Bind a continuation to the connection, root generation and exact invocation. Only a
+        # digest of the validated arguments is retained while the client is displaying the form.
+        state = ctx.lifespan_context
+        return {"kind": key, "generation": state.generation,
+                "project": state.project if key == MODE_KEY else None,
+                "origin": type(args).__name__, "hash": prompt_hash(args.model_dump_json())}
+
+    def set_project(self, state, reply):
+        roots = [str(root.uri) for root in reply.roots] if isinstance(reply, types.ListRootsResult) else None
+        project = project_from_roots(roots, self.redactor.clean_text) if roots else None
+        state.roots_digest = prompt_hash(line_json(sorted(roots))) if roots is not None else None
+        if state.roots_known and project != state.project:
+            state.generation += 1
+            state.pending = None
+            state.drop((MODE_KEY, None))
+        state.project = project
+        state.roots_known = True
+
+    @timed("approval")
+    async def prepare_approval(self, ctx, args, call_kind):
+        """Return input_required before any service or planner work, or let the invocation proceed."""
+        state = ctx.lifespan_context
+        params = self.retry.get()
+        responses = params.input_responses or {}
+        ticket = self.issued.get(params.request_state)
+        if ticket and (ticket.connection is not state or responses.keys() - {ticket.key}):
+            del self.issued[params.request_state]
+            raise ApiError(409, "invalid_approval_reply", "The form reply does not match its request. Retry the original call.")
+        waiting = ticket.binding if ticket else {}
+        if "arguments" in waiting:
+            if waiting["origin"] != type(args).__name__ or waiting["arguments"] != prompt_hash(args.model_dump_json()):
+                del self.issued[params.request_state]
+                raise ApiError(409, "invalid_approval_reply", "The approval reply belongs to a different call.")
+            self.asking.get()["resume_card"] = waiting
+        key = next((k for k in (ROOTS_KEY, MODE_KEY) if k in responses), None)
+        if not key and waiting.get("kind") in (ROOTS_KEY, MODE_KEY):
+            key = waiting["kind"]
+        reply = None
+        if key:
+            issued = self.issued.pop(params.request_state, None)
+            if not issued or issued.binding != self.scope_ticket(ctx, args, key):
+                raise ApiError(409, "invalid_approval_reply", "The approval setup reply expired. Retry the original call.")
+            if key == MODE_KEY and (issued.expired() or key not in responses):
+                raise ApiError(408, "approval_mode_unanswered", MODE_UNANSWERED)
+            reply = responses.get(key)
+        if isinstance(args, (Tools, ReviewTools, Decline)) or call_kind == "read":
+            return None
+        asks = self.mode == "ask" and can_ask(ctx)
+        if not asks and not isinstance(args, Status):
+            return None
+        caps = ctx.session.client_capabilities
+        if not caps or caps.roots is None:
+            self.set_project(state, None)
+        elif key == ROOTS_KEY:
+            self.set_project(state, reply)
+        elif (not state.roots_known or (not waiting and ctx.protocol_version >= "2026-07-28")
+              or (MODE_KEY, None) in state.forms):
+            # Modern clients have no roots-changed notification. Recheck on each new call;
+            # its input_required continuations still belong to that call's project.
+            entry = self.scope_ticket(ctx, args, ROOTS_KEY)
+            try:
+                async with asyncio.timeout(5):
+                    roots = await ctx.session.list_roots()
+            except NoBackChannelError:
+                return self.issue(entry, types.ListRootsRequest(), ROOTS_KEY)
+            except Exception:
+                roots = None
+            if entry["generation"] != state.generation:
+                raise ApiError(409, "invalid_approval_reply", "The client changed projects. Retry the original call.")
+            if roots is None:
+                state.drop((MODE_KEY, None))
+            self.set_project(state, roots)
+        if not asks or call_kind or not isinstance(args, (Request, Call, Code)):
+            return None
+        async with state.lock:
+            if state.pending is None and key != MODE_KEY:
+                if state.asked:
+                    state.drop((MODE_KEY, None))
+                    return None
+                if (MODE_KEY, None) not in state.forms and (self.grants or await self.project_allowed(ctx)):
+                    state.asked = True
+                    return None
+            while True:
+                try:
+                    return await self.choose_mode(ctx, args, reply if key == MODE_KEY else None)
+                except GrantChanged:
+                    # The late answer was collected but its grant changed during the wait.
+                    continue
+
+    async def project_allowed(self, ctx):
+        project = ctx.lifespan_context.project
+        if self.mode != "ask" or not project or not can_ask(ctx):
+            return False
+        rows = await asyncio.to_thread(self.project_grants.entries)
+        return ctx.lifespan_context.project == project and project.digest in rows
+
+    async def grant_scope(self, ctx):
+        if self.grantable(None, None) and self.service.grant_budget.covers(1):
+            if await self.project_allowed(ctx):
+                return "project"
+            if self.grants or ctx.lifespan_context.allow_all:
+                return "conversation"
+        return "none"
+
+    async def choose_mode(self, ctx, args, reply):
+        state = ctx.lifespan_context
+        project = state.project
+        roots = state.roots_digest
+        entry = self.scope_ticket(ctx, args, MODE_KEY)
+        pending = state.pending
+        grant_state = None
+        if reply is None:
+            if pending and (ticket := self.issued.get(pending.request_state)):
+                if not ticket.expired():
+                    if ticket.binding != entry:
+                        raise ApiError(409, "approval_mode_pending",
+                                       "Tell the designer to answer the approval form in the client, then retry.")
+                    return pending
+                del self.issued[pending.request_state]
+            if project and ctx.protocol_version < "2026-07-28":
+                grant_state = await asyncio.to_thread(self.project_grants.state, project)
+            scope = (entry["generation"], project, roots, grant_state)
+            previous = state.live_form((MODE_KEY, None))
+            if previous and previous.binding["scope"] == scope:
+                choices = previous.binding["choices"]
+            else:
+                choices = [ASK_EACH, ALLOW_CONVERSATION]
+                if project and await asyncio.to_thread(self.project_grants.writable):
+                    choices.append(f"Allow everything in this project ({', '.join(project.folders)}, remembered)")
+            schema = {"type": "object", "required": [MODE_KEY], "properties": {
+                MODE_KEY: {"type": "string", "title": "Approval mode", "enum": choices, "default": ASK_EACH}}}
+            try:
+                reply = await self.wait_form(ctx, (MODE_KEY, None), {"scope": scope, "choices": choices},
+                                             MODE_MESSAGE, schema)
+            except FormStillOpen:
+                raise ApiError(408, "approval_mode_unanswered", FORM_OPEN) from None
+            except TimeoutError:
+                raise ApiError(408, "approval_mode_unanswered", MODE_UNANSWERED) from None
+            except ApiError:
+                raise
+            except NoBackChannelError:
+                request = types.ElicitRequest(params=types.ElicitRequestFormParams(message=MODE_MESSAGE, requested_schema=schema))
+                state.pending = self.issue(entry, request, MODE_KEY)
+                return state.pending
+            except Exception:
+                reply = None
+        else:
+            if not pending or pending.request_state != self.retry.get().request_state:
+                raise ApiError(409, "invalid_approval_reply", "The approval setup reply expired. Retry the original call.")
+            # Writability may have changed. Use only the options actually offered on this ticket.
+            schema = pending.input_requests[MODE_KEY].params.requested_schema
+            choices = schema["properties"][MODE_KEY]["enum"]
+        late = self.asking.get().pop("late_answer", False)
+        if late and project:
+            if grant_state is None or grant_state != await asyncio.to_thread(self.project_grants.state, project):
+                raise GrantChanged
+        if ctx.protocol_version < "2026-07-28" and (state.asked or state.generation != entry["generation"]
+                                                    or state.project != project or state.roots_digest != roots):
+            raise ApiError(409, "invalid_approval_reply", "Approval setup changed. Retry the original call.")
+        answer = form_replies(reply, {MODE_KEY: choices})
+        if answer == ["2"]:
+            state.allow_all = True
+        elif answer == ["3"] and project == state.project and state.generation == entry["generation"]:
+            init = ctx.session.client_params
+            client = self.redactor.clean_text(init.client_info.name) if init else ""
+            if not client.isprintable() or not client or "/" in client or "\\" in client:
+                client = "unknown"
+            try:
+                await asyncio.to_thread(self.project_grants.allow, project, client, expected=grant_state if late else None)
+            except (OSError, ValueError, RuntimeError):
+                self.output.diagnostic("Could not save the project grant. Asking for each change.")
+        state.pending = None
+        state.asked = True
+        return None
+
+    async def dispatch(self, ctx, args, call_kind):
+        if self.model_error and isinstance(args, (Request, Answer)):
+            raise ApiError(503, "model_not_configured", "No model is configured for requests in words: "
+                           f"{self.model_error} {MODEL_HELP}")
         if isinstance(args, Status) and args.session_id is None:
             models = self.h.ports.models
-            rows = cli.routing(models.models, models.allow_http, self.h.profile.model)
+            rows = {} if self.model_error else cli.routing(models.models, models.allow_http, self.h.profile.model)
             try:
                 await self.h.ports.revit.client()
                 reachable = True
             except ApiError:
                 reachable = False
-            return {"profile": self.h.profile.name, "roles": rows, "revit_reachable": reachable, "confirm_mode": self.mode}
+            status = {"profile": self.h.profile.name, "roles": rows, "revit_reachable": reachable,
+                      "confirm_mode": self.mode, "version": __version__}
+            if self.grants:
+                status["session_grants"] = sorted(self.grants)
+            if self.model_error:
+                status["model_error"] = f"{self.model_error} {MODEL_HELP}"
+            elif rows["planner"]["key"] == "missing":
+                status["model_error"] = "The planner's API key is not set in this server's environment. " + MODEL_HELP
+            elif rows.get("coder", {}).get("key") == "missing":
+                status["model_error"] = "Set the coder entry's api_key_env in this server's environment to use the coder."
+            if "coder" in rows and not (self.h.options.entry.planner_code and self.h.profile.write_code):
+                rows["coder"]["status"] = "unused (planner code disabled)"
+            return status
 
+        if isinstance(args, Tools):
+            return await asyncio.to_thread(self.tools, args)
+        if isinstance(args, ReviewTools):
+            async with ctx.lifespan_context.review_lock:
+                try:
+                    return await self.review_tools(ctx, args)
+                except new_tools.ReviewChanged:
+                    return await self.review_tools(ctx, ReviewTools())
         sid = getattr(args, "session_id", None)
         before = self.service.turn_count(sid) if sid else 0
         try:
+            resume_card = self.asking.get().get("resume_card")
+            if resume_card:
+                prepared = (await self.service.thread_status(resume_card["sid"])).get("card")
+                if ctx.protocol_version < "2026-07-28" and (prepared or {}).get("card_id") != resume_card["card_id"]:
+                    ctx.lifespan_context.drop((APPROVAL_KEY, resume_card["sid"]))
+                    resume_card = None
+            question = self.asking.get().get("resume_question")
+            if question:
+                status = await self.service.thread_status(question["sid"])
+                if (status.get("form") or {}).get("ask_id") != question["ask_id"]:
+                    ctx.lifespan_context.drop((FORM_KEY, question["sid"]))
+                    question = None
             if isinstance(args, Status):
                 result = await self.service.thread_status(sid)
             elif isinstance(args, Decline):
-                result = await self.service.dismiss(sid)
+                pending = self.service.pending_decision(sid) if self.route == "delegate" else None
+                result = await self.service.dismiss(sid, allow_form=self.route == "delegate")
+                if pending and pending.reason in BLOCK_REASONS:
+                    result.update(self.report_block(pending.reason, pending))
+                ctx.lifespan_context.drop((APPROVAL_KEY, sid))
+                ctx.lifespan_context.drop((FORM_KEY, sid))
+            elif question:
+                sid = question["sid"]
+                result = await self.follow(ctx, status)
+            elif resume_card:
+                # The direct call already prepared this card. Resume its confirmation so even a
+                # decline on a watched project requires no further Revit reads.
+                sid = resume_card["sid"]
+                with entry_timing(1):
+                    result = await self.approve(ctx, sid, resume_card["card_id"])
+                if prepared:
+                    result.setdefault("card", prepared)
+                if isinstance(args, Call) and result.get("code") == "execution_failed":
+                    result["state"] = "error"
             elif isinstance(args, Call):
-                result = await self.consume(ctx, self.service.call(args.tool, args.params, args.task))
+                if args.calls:
+                    stream = (self.service.read_batch(args.calls) if call_kind == "read" else
+                              self.service.write_batch(args.calls, args.task, validate_prompt=self.batch_prompt))
+                else:
+                    stream = self.service.call(args.tool, args.params, args.task, derived=args.derived,
+                                               read_only=call_kind == "read")
+                result = await self.consume(ctx, stream)
+                card = result.get("card") or {}
+                if card.get("kind") == "batch":
+                    if args.task is not None:
+                        result["task"] = card["task"]
+                    if (card["confirm"]["allowed"] and any(e["derived"] for e in card["entries"])
+                            and await self.wide_scope(ctx, len(card["entries"]))):
+                        self.asking.get()["review"] = self.batch_review(card)
+                        result.update(confirm={"allowed": False}, refusal=AGENT_REVIEW)
+            elif isinstance(args, Code):
+                request = args.model_dump(exclude={"session_id"})
+                token = self.confirming.set(sid)  # an approval ticket is bound to the session given, if any
+                try:
+                    result = await self.consume(ctx, self.service.code(request, sid))
+                finally:
+                    self.confirming.reset(token)
+            elif (ticket := self.continued(args)) is not None:
+                # The client calls the same tool again with the designer's answer to a prompt
+                # this server issued during it: go on from there, do not start the turn again.
+                sid = ticket.binding["sid"]
+                result = await self.resume_form(ctx, sid, ticket)
             else:
                 if isinstance(args, Request):
                     profile = args.profile or self.h.profile.name
                     if sid is None:
                         sid = (await self.service.thread_start(profile, args.language))["thread_id"]
-                    else:
-                        self.service.configure_thread(sid, profile, args.language)
-                    stream = self.service.turn_start(sid, args.message, context=args.context)
+                    result = await self.consume(ctx, self.service.turn_start(
+                        sid, args.message, context=args.context, profile=profile, language=args.language))
                 elif isinstance(args, Answer):
-                    stream = self.service.turn_answer(sid, args.answers)
+                    result = await self.consume(ctx, self.service.turn_answer(sid, args.answers))
                 else:
-                    stream = self.service.approval_respond(sid, "approve", expected=args.card_id)
-                result = await self.consume(ctx, stream)
+                    result = await self.approve(ctx, sid, args.card_id)
+                if not isinstance(args, Confirm):
+                    result = await self.follow(ctx, result)
             sid = result["session_id"]
             result = self.present(result)
+            if card := result.get("card"):
+                try:
+                    bound_card(card, clean=self.redactor.clean)
+                except ApiError:
+                    if call_kind == "write":
+                        await self.service.dismiss(sid)
+                    raise
+            if result.get("no_tool_fits"):
+                result["text"] = (result.get("text") or "") + NO_TOOL_HOW
+            if step := self.next_step(result):
+                result["next"] = step
+            ran = "execution" in result or result.get("agent_reviewed") or result.get("granted")
+            if self.asking.get().get("granted") and ran:
+                result["granted"] = True
+            if (entry := self.asking.get().get("reviewed")) and ran:
+                result["agent_reviewed"] = True
+                self.agent_reviewed.append({**entry, "session_id": sid,
+                                            "success": (result["execution"].get("success") is True if "execution" in result
+                                                        else result["state"] == "answered")})
+            if not ran:
+                self.refund()
         except Exception as exc:
+            if isinstance(exc, ApiError) and exc.status in (403, 409, 422):
+                self.refund()  # refused before anything was sent to Revit
             sid = getattr(exc, "thread_id", sid)
             result = error_result(sid, exc, self.output)
-            if result["code"] == "excluded_tool":
+            if result["code"] in ("invalid_approval_reply", "form_limit"):
+                result["next"] = result["text"]
+            if result["code"] in ("excluded_tool", "lean_needs_person"):
                 result["confirm"] = {"allowed": False, "reason": result["code"]}
+            if isinstance(args, Call) and result["code"] == "lean_needs_person":
+                result["next"] = "Use an ask-mode server so the marked card can be reviewed."
+            if step := self.next_step(result):
+                result["next"] = step
+            if isinstance(args, Call) and result["code"] in ("invalid_args", "unknown_tool", "invalid_tool_name"):
+                result["text"] += " " + CALL_HELP
         result["usage"] = self.trace.totals(sid, after_turn=before if not isinstance(args, Status) else 0) if sid else []
         return result
+
+    def tools(self, args):
+        """The installed tools as a calling agent needs them. Reads pack files only."""
+        installed = self.h.ports.revit.store.list_tools()
+        query = " ".join((args.query or "").split())
+        matched = ranked_tools(installed, query) if query else sorted(installed, key=lambda tool: tool.name)
+        excluded = self.exclusions() or ()
+        records = self.review_records()
+        pending, _ = records
+        rows = []
+        for tool in matched[:args.limit]:
+            status = self.user_review(tool.name, records)
+            why = self.careful(None, tool.name, status)
+            builtin = status == (None, False)  # Only built-ins need neither a keep nor additional review.
+            row = {**tool_row(tool), "writes": not (builtin and tool.read_only), "careful": why is not None}
+            if tool.name == "get_element_geometry" and builtin:
+                for param in row["parameters"]:
+                    if param["name"] == "element_id":
+                        param["description"] = ("harness_call takes one integer ID. On a selection-target card, omission "
+                                                "reads 1-50 selected elements. For multiple IDs, batch one call per ID.")
+            _, matches_keep = status
+            if matches_keep:
+                row["kept"] = True
+            if tool.name.casefold() in excluded:
+                row["excluded"] = True
+                why = why and EXCLUDED_WHY  # the owner's list, whatever the tool does
+            if why:
+                row["careful_reason"] = why
+            if pending and tool.name.casefold() in pending:
+                row["pending_review"] = True
+            rows.append(row)
+        shown = f"{len(rows)} of {len(matched)} matching tools" if query else f"{len(rows)} of {len(installed)} installed tools"
+        text = (f"{shown}. {VALUE_LIMITS} {CODE_LIMITS} Call one with harness_call and its declared parameters. "
+                "If none fits, write the code and submit it with harness_code.")
+        return {"tools": rows, "total": len(installed), "matched": len(matched), "text": text}
+
+    def next_step(self, result):
+        """What the calling agent does next, in one line, for a result that needs a next step. The
+        same rules are in the server instructions; a client may not show those."""
+        if result.get("stop_code") in (*DELEGATE_END, CLIENT_APPROVES):
+            return result["next"]
+        steps = []
+        confirm = (result.get("card") or {}).get("confirm") or {}
+        if confirm.get("reason") == "approval_unanswered":
+            steps.append(FORM_OPEN if self.asking.get().get("form_open") else CARD_UNANSWERED)
+        elif confirm.get("reason") == AGENT_REVIEW:
+            steps.append(NEXT_REVIEW)
+        elif confirm.get("reason") == NOT_SHOWN and self.route != "delegate":
+            steps.append(NOT_SHOWN_NEXT)  # delegate reports it as a standing block for this connection
+        elif self.route == "delegate" and (step := CONFIRM_RETRY.get(confirm.get("reason"))):
+            steps.append(step)
+        elif result.get("state") == "card" and confirm.get("allowed"):
+            if self.mode == "ask":
+                steps.append(NEXT_CONFIRM)
+            elif result["card"].get("kind") == "batch":
+                steps.append("Call harness_confirm with this session_id and card_id to execute the batch.")
+            elif self.route == "delegate":
+                steps.append("Call harness_confirm with this session_id and the reviewed card_id.")
+        if result.get("code") in ("grant_budget", "auto_budget") and "card" not in result:
+            steps.append("Send a smaller batch within the remaining run budget.")
+        if result.get("code") == "auto_budget_pending" and "card" not in result:
+            steps.append("Wait for the running write, then send the same call again.")
+        if result.get("repeated_run"):
+            steps.append(repeat_advice(attached=self.route != "delegate"))
+        elif (result.get("no_tool_fits") or result.get("planner_budget")
+                or result.get("code") == "planner_output_cut"):
+            steps.append(NEXT_NO_PLANNER)
+        if result.get("new_tools"):
+            steps.append(NEXT_NEW_TOOLS)
+        return " ".join(steps) or None
+
+    def refund(self):
+        """A run reserved under a grant that was never sent to Revit does not count against it."""
+        if self.asking.get().pop("spent", None):
+            self.granted_runs = max(0, self.granted_runs - 1)
 
     def present(self, result):
         deciding = "confirm" in result
@@ -380,41 +1425,722 @@ class MCPHost:
         if "card" in result:
             confirm = result["card"]["confirm"]
             reason = refusal if deciding and refusal else confirm.get("reason")
+            if self.route == "delegate" and reason in BLOCK_REASONS:
+                block = self.report_block(reason, self.service.pending_decision(result["session_id"]))
+                result.update(block, next=NEXT_DECLINE + " " + block["next"])
             if reason == "approvals_off":
                 reason = "never"
             decision = {"allowed": reason is None}
             if reason:
                 decision["reason"] = reason
-            if reason != "prompt_unsafe":
+            if reason == AGENT_REVIEW:
+                decision["how"] = AGENT_REVIEW_HOW
+                if deciding and (facts := self.asking.get().get("review")):
+                    # The review is bound to this card: only harness_confirm with these two ids approves it.
+                    result["review"] = {**facts, "session_id": result["session_id"],
+                                        "card_id": result["card"].get("card_id")}
+            elif reason != "prompt_unsafe":
                 decision["how"] = HOW[self.mode]
+            if reason in ("client_cannot_ask", "client_prompt_failed") and self.prompt_error:
+                decision["detail"] = self.prompt_error
+            if reason == "prompt_too_long":
+                decision["detail"] = ("The client cannot show the approval prompt, and this card is too long for "
+                                      "the harness window. Nothing was shown to the designer and nothing ran. "
+                                      "Use a client that can show the prompt.")
+            if reason == NOT_SHOWN:
+                decision["detail"] = NOT_SHOWN_TEXT
             result["card"]["confirm"] = decision
             if deciding and refusal:
-                result.update(state="card", confirm=decision,
-                              text=f"Confirmation refused ({reason}). The owner can run the same request in "
-                                   "revit-harness chat or start the server with another confirmation mode.")
+                text = f"Confirmation refused ({reason})."
+                if reason in MODE_REFUSALS.get(self.mode, ()):
+                    text += (" The owner can run the same request in revit-harness chat or start the server "
+                             "with another confirmation mode.")
+                result.update(state="card", confirm=decision, text=text)
+                if reason == "approval_unanswered":
+                    result.update(code=reason, text="The approval prompt was not answered. The card is still pending.")
+                elif reason == NOT_SHOWN:
+                    result.update(code=NOT_SHOWN, text=NOT_SHOWN_TEXT)
         return result
 
+    async def wide_scope(self, ctx, count):
+        if not self.grantable(None, None):
+            return None
+        project = await self.project_allowed(ctx)
+        if not self.service.grant_budget.covers(count):
+            return None
+        if project:
+            return "project"
+        if ctx.lifespan_context.allow_all or ALL_TOOLS in self.grants:
+            return "conversation"
+
+    @staticmethod
+    def batch_review(card):
+        return {"tool": "batch", "card_id": card["card_id"], "why": DERIVED_REASON,
+                "entries": [{"index": e["index"], "tool": e["tool"], "derived": e["derived"]} for e in card["entries"]]}
+
+    def batch_prompt(self, batch):
+        header = f"Batch {batch.spec_hash()} ({len(batch.entries)} writes)"
+        if batch.task:
+            header += "\nTask: " + _prompt_field(batch.task, self.redactor, label=True)
+        messages = [header]
+        for i, entry in enumerate(batch.entries, 1):
+            pack = self.h.ports.revit.pack_for(entry.spec)
+            part = approval_prompt(entry.spec, pack, self.redactor, structured=True)
+            if part is None:
+                raise ApiError(422, "prompt_unsafe", f"Cannot display the fields for entry {i}.")
+            messages.append(f"{i}. {part}")
+        return bound_prompt("\n".join(messages))
+
+    @timed("approval")
     async def prompt(self, spec, pack, structured):
         ctx = self.context.get()
-        prompt = approval_prompt(spec, pack, self.redactor, structured=structured)
-        if prompt is None:
-            return "prompt_unsafe"
-        schema = {"type": "object", "properties": {"yes": {"type": "boolean", "title": "Execute this change?"}},
-                  "required": ["yes"]}
+        batch = isinstance(spec, BatchSpec)
+        count = len(spec.entries) if batch else 1
+        if batch:
+            tool = "batch"
+            if any(self.batch_eligibility(e.spec.action.tool)[1] for e in spec.entries):
+                return "card_changed"
+            prompt = self.batch_prompt(spec)
+            grantable = False
+            careful = DERIVED_REASON if any(e.derived for e in spec.entries) else None
+            grantable_all = not careful and self.grantable(None, None)
+        else:
+            prompt = approval_prompt(spec, pack, self.redactor, structured=structured)
+            if prompt is None:
+                return "prompt_unsafe"
+            bound_prompt(prompt)
+            code = isinstance(spec, CodeSpec)
+            tool = ("open_view" if isinstance(spec, OpenViewSpec) else spec.save.name if code
+                    else str(spec.execution_projection()["tool"]))
+            status = (None, False) if code or isinstance(spec, OpenViewSpec) else self.user_review(tool)
+            careful = self.careful(spec, tool, status)
+            builtin_read = status == (None, False) and pack and pack.read_only
+            derived_write = structured and not builtin_read and any(p.source == "agent" for p in spec.parameters)
+            user_reason, _ = status
+            if derived_write:
+                careful = DERIVED_REASON if not careful else f"{DERIVED_REASON}; {careful}"
+            grantable = user_reason is None and self.grantable(spec, tool, structured)
+            grantable_all = careful is None and self.grantable(None, tool)
+        options = [{"const": "decline", "title": "Decline"}, {"const": "once", "title": "Execute once"}]
+        if grantable:
+            options.append({"const": "tool", "title": f"Execute and grant eligible calls to {escape_controls(tool)} "
+                            f"(up to {MAX_GRANTED_RUNS} runs)"})
+        if grantable_all:
+            options.append({"const": "all", "title": "Execute and grant every change, including planner choices and "
+                            f"checked code (agent reviews careful changes and derived writes; up to {MAX_GRANTED_RUNS} runs)"})
+        title = f"Execute {count} writes?" if batch else "Execute this change?"
+        schema = {"type": "object", "required": ["decision"], "properties": {"decision": {
+            "type": "string", "title": title, "oneOf": options, "default": "decline"}}}
+        if batch:
+            schema["title"] = title
+
+        def decided(content):
+            decision = content.get("decision")
+            if decision not in [opt["const"] for opt in options] or decision == "decline":
+                return "declined"
+            if decision in ("tool", "all"):
+                self.grants.add(tool.casefold() if decision == "tool" else ALL_TOOLS)
+                self.service.grant_budget.renew()
+            return None
+
+        state = ctx.lifespan_context
+
+        def hidden(reply):
+            """A reply the client gave without showing the card; this connection's later cards skip the client."""
+            seconds = self.asking.get().pop("reply_seconds", 0.0)
+            if not not_shown(reply, seconds):
+                return False
+            state.unshown = True
+            self.output.diagnostic(f"The client answered an approval form after {seconds:.1f} s with "
+                                   f"{escape_controls(str(reply.action), max_length=20)}, without showing it to "
+                                   "the designer.")
+            return True
+
+        async def fallback():
+            # The client cannot ask or did not show the prompt: ask in this process's own window,
+            # which the client cannot answer. Only its execute button approves, and only this once.
+            reason = NOT_SHOWN if state.unshown else "client_cannot_ask"
+            if not window.available():
+                return reason
+            if len(prompt) > window.capacity():
+                return "prompt_too_long"  # nothing was shown, so nobody declined: the card stays pending
+            answer = await asyncio.to_thread(window.ask_yes_no, prompt, WINDOW_TITLE)
+            if answer == "too_long":
+                return "prompt_too_long"
+            if answer == "unavailable":
+                return reason
+            return None if answer == "yes" else "declined"
+
+        asks = can_ask(ctx) and not state.unshown
+        stale = False
+        if asks:
+            card_id = spec.spec_hash()
+            ticket_text = prompt + line_json(schema)
+            try:
+                answer = self.answered(card_id, prompt, ticket_text)
+            except TimeoutError:
+                return "approval_unanswered"
+            if answer is UNSHOWN_ANSWER:
+                state.unshown = True
+                return await fallback()
+            stale = answer is STALE_ANSWER
+            if answer is not None and not stale:
+                return decided(answer)
+            sid = self.session_argument() or self.asking.get().get("card_session")
+            slot = (APPROVAL_KEY, sid)
+            binding = {"sid": sid, "card_id": card_id, "text": prompt_hash(prompt), "hash": prompt_hash(ticket_text)}
+            if earlier := state.live_form(slot):
+                stale = True  # A new grant must never bypass an outstanding designer decision.
+                if earlier.binding["card_id"] == card_id and earlier.binding["text"] == binding["text"]:
+                    try:
+                        reply = await self.wait_form(ctx, slot, earlier.binding, prompt, schema)
+                    except TimeoutError:
+                        return "approval_unanswered"
+                    if hidden(reply):
+                        return await fallback()
+                    if reply.action != "accept" or (reply.content or {}).get("decision") in (None, "decline"):
+                        return "declined"
+                    if earlier.binding == binding:
+                        return decided(reply.content)
+                else:
+                    state.drop(slot)
+
+        wide = await self.wide_scope(ctx, count)
+        project_grant = wide == "project"
+        in_force = self.service.grant_budget.covers(count)
+        box = self.asking.get()
+        if not stale and careful and in_force and wide and self.grantable(None, None):
+            # Under the grant for every change a careful card is not shown to the designer: the
+            # calling agent reviews it, and the run is recorded under the agent's own identity.
+            reason = self.agent_review()
+            facts = self.batch_review(spec.card()) if batch else self.review_facts(spec, tool, careful)
+            if reason is None:
+                box["review"] = facts
+                return AGENT_REVIEW
+            if not batch:  # A batch reserves its whole budget atomically in the service.
+                self.granted_runs += 1
+                box["spent"] = True
+            box["reviewed"] = {**facts, "reason": reason,
+                               "time": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+            self.output.diagnostic(f"Executed on the calling agent's review: {escape_controls(tool)}.")
+            return Approved(AGENT_REVIEW_IDENTITY)
+        granted = (grantable and tool.casefold() in self.grants) or (grantable_all and wide)
+        if not stale and granted and in_force:
+            if not batch:  # A batch reserves its whole budget atomically in the service.
+                self.granted_runs += 1
+                box["spent"] = True
+            box["granted"] = True
+            if project_grant:
+                self.output.diagnostic(f"Executed under the designer's project grant: {escape_controls(tool)}.")
+                return Approved(CALL_PROJECT_GRANT_IDENTITY if structured else PROJECT_GRANT_IDENTITY)
+            self.output.diagnostic(f"Executed under the designer's session grant: {escape_controls(tool)}.")
+            return Approved(CALL_GRANT_IDENTITY if structured else GRANT_IDENTITY)
+        if asks:
+            # 2026-07-28 clients take no request in the middle of a call: the call returns
+            # "input required" with the prompt and the client calls again with the answer.
+            try:
+                reply = await self.wait_form(ctx, slot, binding, prompt, schema)
+            except TimeoutError:
+                return "approval_unanswered"
+            except ApiError:
+                raise
+            except NoBackChannelError:
+                # A one-time ticket: an answer counts only for a prompt this server issued, once.
+                self.issue({"kind": "approve", "sid": self.session_argument(), "hash": prompt_hash(ticket_text),
+                            "card_id": card_id, "text": prompt_hash(prompt), "origin": type(self.origin.get()).__name__},
+                           types.ElicitRequest(params=types.ElicitRequestFormParams(
+                               message=prompt, requested_schema=schema)), APPROVAL_KEY)
+                return "approval_unanswered"  # replaced by the input-required result in call_tool
+            except Exception as exc:
+                # Keep the client's own words: "cannot ask" alone hides a fixable incompatibility.
+                self.prompt_error = self.redactor.clean(escape_controls(f"{type(exc).__name__}: {exc}"))[:400]
+                self.output.diagnostic("The client refused the approval prompt: " + self.prompt_error)
+                if self.route == "delegate" and (not window.available() or len(prompt) > window.capacity()):
+                    return "client_prompt_failed"
+                reply = None
+            if reply is not None:
+                if reply.action == "accept":
+                    return decided(reply.content or {})
+                if not hidden(reply):
+                    return "declined"
+        return await fallback()
+
+    async def approve(self, ctx, sid, card_id):
+        token = self.confirming.set(sid)
         try:
-            reply = await ctx.session.elicit_form(prompt, schema, related_request_id=ctx.request_id)
+            return await self.consume(ctx, self.service.approval_respond(sid, "approve", expected=card_id))
+        finally:
+            self.confirming.reset(token)
+
+    async def follow(self, ctx, result):
+        """After a request or an answer, show a single-choice form in the client, so the designer
+        picks there and not in chat text. Approval stays with harness_confirm."""
+        for _ in range(MAX_PROMPTS_PER_CALL):
+            if (self.mode == "never" or not can_ask(ctx) or result.get("state") != "form"
+                    or self.asking.get().get("result") is not None):
+                break
+            answers = await self.ask_form(ctx, result)
+            if not answers:
+                break
+            result = await self.answer_form(ctx, result["session_id"], answers, result["form"]["ask_id"])
+        return result
+
+    async def answer_form(self, ctx, sid, answers, ask_id):
+        """Answer exactly the form the designer was shown; a form that changed meanwhile stays open."""
+        try:
+            return await self.consume(ctx, self.service.turn_answer(sid, answers, ask_id))
+        except ApiError as exc:
+            if exc.payload.get("error") not in ("form_changed", "no_open_form" if ask_id is not None else None):
+                raise
+            return await self.service.thread_status(sid)
+
+    async def elicit(self, ctx, message, schema):
+        return await ctx.session.elicit_form(message, schema, related_request_id=ctx.request_id)
+
+    def resume_legacy(self, ctx, args):
+        forms = ctx.lifespan_context.forms
+        if not forms or not isinstance(args, (Call, Code, Request, Answer)):
+            return
+        invocation = invocation_key(args)
+        for (kind, sid), form in forms.items():
+            if form.invocation == invocation and kind in (APPROVAL_KEY, FORM_KEY):
+                if not self.service.awaiting_designer(sid):
+                    ctx.lifespan_context.drop((kind, sid))
+                    return
+                if not ctx.lifespan_context.live_form((kind, sid)):
+                    return
+                key = "resume_card" if kind == APPROVAL_KEY else "resume_question"
+                self.asking.get()[key] = form.binding
+                return
+
+    async def wait_form(self, ctx, slot, binding, message, schema):
+        """Only the RPC outlives a legacy call. The consuming tool owns every decision. The seconds
+        from the request to its reply go in this call's ``reply_seconds``."""
+        clock = self.h.ports.clock
+        if ctx.protocol_version >= "2026-07-28":
+            sent = clock.monotonic()
+            async with asyncio.timeout(self.form_wait or None):
+                reply = await self.elicit(ctx, message, schema)
+            self.asking.get()["reply_seconds"] = clock.monotonic() - sent
+            return reply
+        state = ctx.lifespan_context
+        form = state.live_form(slot)
+        if form is None or form.binding != binding:
+            state.drop(slot)
+            if len(state.forms) >= MAX_OPEN_PROMPTS:
+                for old_slot, old in list(state.forms.items()):
+                    if old_slot[1] and old.task.done() and not self.service.awaiting_designer(old_slot[1]):
+                        state.drop(old_slot)
+            if len(state.forms) >= MAX_OPEN_PROMPTS:
+                raise ApiError(409, "form_limit", "Collect an existing form with its original call, then retry.")
+            task = asyncio.create_task(self.elicit(ctx, message, schema))
+            form = LegacyForm(binding, invocation_key(self.origin.get()), task, sent=clock.monotonic())
+            state.forms[slot] = form
+
+            def received(task):
+                form.arrived = clock.monotonic()  # a late answer is timed from its own request
+                if task.cancelled() or task.exception() is not None:
+                    return
+                if not form.expiry:
+                    return
+                if slot[0] == APPROVAL_KEY:
+                    reply = task.result()
+                    if reply.action != "accept" or (reply.content or {}).get("decision") in (None, "decline"):
+                        self.output.diagnostic(f"Late decline for card {binding['card_id']}.")
+
+            task.add_done_callback(received)
+        try:
+            done, _ = await asyncio.wait([form.task], timeout=self.form_wait or None)
+            if state.live_form(slot) is not form:
+                raise ApiError(409, "invalid_approval_reply", "The form changed or expired. Retry the original call.")
+            if not done:
+                if not form.expiry:
+                    form.expiry = asyncio.get_running_loop().call_later(FORM_LATE_SECONDS, state.drop, slot)
+                self.asking.get()["form_open"] = True
+                raise FormStillOpen
+            if form.expiry:
+                self.asking.get()["late_answer"] = True
+            reply = form.task.result()
+            arrived = form.arrived if form.arrived is not None else clock.monotonic()
+            self.asking.get()["reply_seconds"] = arrived - form.sent
+            return reply
+        finally:
+            if state.forms.get(slot) is form and (form.task.done() or not form.expiry):
+                state.drop(slot)
+
+    @timed("response_build")
+    def issue(self, entry, request, key):
+        """Hand the client a prompt with a one-time ticket; the call returns input_required."""
+        ticket = secrets.token_urlsafe(16)
+        expires = asyncio.get_running_loop().time() + self.form_wait if self.form_wait and key != ROOTS_KEY else None
+        self.issued[ticket] = FormTicket(self.context.get().lifespan_context, key, entry, expires,
+                                         self.h.ports.clock.monotonic())
+        while len(self.issued) > MAX_OPEN_PROMPTS:
+            self.issued.pop(next(iter(self.issued)))
+        self.asking.get()["result"] = types.InputRequiredResult(input_requests={key: request}, request_state=ticket)
+        return self.asking.get()["result"]
+
+    def continued(self, args):
+        """The ticket of a prompt issued during an earlier round of this same request or answer call."""
+        if not isinstance(args, (Request, Answer)):
+            return None
+        state = getattr(self.retry.get(), "request_state", None)
+        ticket = self.issued.get(state) if isinstance(state, str) else None
+        if ticket is None or ticket.binding["kind"] != "form" or ticket.binding["origin"] != type(args).__name__:
+            return None
+        return self.issued.pop(state)
+
+    async def ask_form(self, ctx, result):
+        """Show a single-choice form in the client. Returns the replies, or None when it stays open."""
+        sid, form = result["session_id"], result["form"]
+        schema = form_schema(form, self.redactor)
+        if schema is None:
+            return None
+        choices = {name: field["enum"] for name, field in schema["properties"].items()}
+        message = self.redactor.clean(FORM_MESSAGE)
+        try:
+            reply = await self.wait_form(ctx, (FORM_KEY, sid), {"sid": sid, "ask_id": form["ask_id"],
+                                                               "schema": prompt_hash(line_json(schema))}, message, schema)
+        except FormStillOpen:
+            result["next"] = FORM_OPEN
+            return None
+        except ApiError:
+            raise
+        except TimeoutError:
+            result["next"] = FORM_UNANSWERED
+            return None
+        except NoBackChannelError:
+            request = types.ElicitRequest(params=types.ElicitRequestFormParams(message=message, requested_schema=schema))
+            self.issue({"kind": "form", "sid": sid, "ask_id": form["ask_id"], "origin": type(self.origin.get()).__name__,
+                        "choices": choices}, request, FORM_KEY)
+            return None
+        except Exception as exc:
+            self.output.diagnostic("The client refused the choice form: "
+                                   + self.redactor.clean(f"{type(exc).__name__}: {exc}")[:300])
+            return None
+        return form_replies(reply, choices)
+
+    async def resume_form(self, ctx, sid, ticket):
+        ask_id = ticket.binding["ask_id"]
+        if ticket.expired():
+            result = await self.service.thread_status(sid)
+            if (result.get("form") or {}).get("ask_id") == ask_id:
+                result["next"] = FORM_UNANSWERED
+            return result
+        responses = getattr(self.retry.get(), "input_responses", None) or {}
+        answers = form_replies(responses.get(FORM_KEY), ticket.binding["choices"])
+        if not answers:
+            return await self.service.thread_status(sid)
+        result = await self.answer_form(ctx, sid, answers, ask_id)
+        return await self.follow(ctx, result)
+
+    def session_argument(self):
+        return self.confirming.get()
+
+    def answered(self, card_id, prompt, ticket_text):
+        """Return the decision, {} for refusal, STALE_ANSWER to re-prompt, UNSHOWN_ANSWER for a reply the
+        client gave without showing the card, or None without a matching ticket."""
+        params = self.retry.get()
+        state = getattr(params, "request_state", None)
+        # A ticket is spent by any use: right answer, wrong answer, other card, other session.
+        issued = self.issued.pop(state, None) if isinstance(state, str) else None
+        responses = getattr(params, "input_responses", None) or {}
+        if (not issued or issued.binding["kind"] != "approve" or APPROVAL_KEY not in responses
+                or issued.binding["sid"] != self.session_argument()):
+            return None
+        if issued.expired():
+            raise TimeoutError
+        if issued.binding["card_id"] != card_id or issued.binding["text"] != prompt_hash(prompt):
+            return STALE_ANSWER
+        reply = responses[APPROVAL_KEY]
+        if not_shown(reply, self.h.ports.clock.monotonic() - issued.sent):
+            self.output.diagnostic("The client answered an approval form without showing it to the designer.")
+            return UNSHOWN_ANSWER
+        content = getattr(reply, "content", None)
+        answer = content if getattr(reply, "action", None) == "accept" and isinstance(content, dict) else {}
+        if issued.binding["hash"] != prompt_hash(ticket_text):
+            return {} if answer.get("decision") in (None, "decline") else STALE_ANSWER
+        return answer
+
+    def exclusions(self):
+        """The owner's exclusion list, the same one unattended calls honour; None when unreadable."""
+        if self.excluded is None:
+            try:
+                self.excluded = self.service.excluded_tools()
+            except Exception as exc:
+                self.excluded = False  # an unreadable list: no standing grants at all
+                self.output.diagnostic("The exclusion list could not be read, so no grant applies: "
+                                       + self.redactor.clean(escape_controls(f"{type(exc).__name__}: {exc}"))[:300])
+        return None if self.excluded is False else self.excluded
+
+    def grantable(self, spec, tool, structured=False):
+        """Whether a standing grant may cover this card: ask mode, a readable exclusion list with
+        the tool outside it and, for the per-tool grant (``spec`` given), a card the harness can
+        vouch for. ``tool`` None asks only whether grants apply at all."""
+        if self.mode != "ask" or (spec is not None and not traceable(spec, structured)):
+            return False
+        excluded = self.exclusions()
+        return excluded is not None and (tool is None or tool.casefold() not in excluded)
+
+    def review_records(self):
+        registry = getattr(self.h.ports.revit, "new_tools", None)
+        if registry is None:
+            return None, None
+        try:
+            pending = {row["name"].casefold() for row in registry.pending(strict=True)}
+        except (OSError, ValueError, RecursionError):
+            pending = None
+        try:
+            kept = registry.kept()
+        except (OSError, ValueError, RecursionError):
+            kept = None
+        return pending, kept
+
+    def user_review(self, tool, records=None):
+        """The additional review reason for a user pack and whether its template matches a keep."""
+        revit = self.h.ports.revit
+        try:
+            origin, path = revit.pack_origin(tool)
+            if origin == "builtin":
+                return None, False
+            name = tool.casefold()
+            pending, kept = records if records is not None else self.review_records()
+            if pending is None:
+                return "pending review list unreadable", False
+            review = PENDING_WHY if name in pending else None
+            if path is None:
+                return review or "tool not built in", False
+            if kept is None:
+                return review or "kept tool record unreadable", False
+            if name not in kept:
+                return review or "tool not built in", False
+            template = getattr(revit.store.load(tool), "code_template", None)
+            if not isinstance(template, str) or not template.strip():
+                return review or "tool template unreadable", False
+            if new_tools.code_digest(template) != kept[name]:
+                return review or "tool template changed since keep", False
+            if review:
+                return review, True
+            why = ("code that deletes" if code_deletes(template) else
+                   "code the harness cannot read through" if code_opaque(template) else
+                   "code that keeps running after this run" if code_lingers(template) else None)
+            return why, True
         except Exception:
-            return "client_cannot_ask"
-        if reply.action != "accept" or (reply.content or {}).get("yes") is not True:
-            return "declined"
-        return None
+            return "tool not built in", False
+
+    def careful(self, spec, tool, status=None):
+        """Why the calling agent must review this card under the grant for every change, or None."""
+        if isinstance(spec, CodeSpec):
+            return ("code that deletes" if spec.deletes() else
+                    "code the harness cannot read through" if spec.opaque() else
+                    "code that keeps running after this run" if spec.lingers() else None)
+        if isinstance(spec, OpenViewSpec):
+            return None
+        name = tool.casefold()
+        if name in (self.exclusions() or ()):
+            return "deletes"
+        if name in CAREFUL:
+            return CAREFUL[name]
+        why, _ = status if status is not None else self.user_review(tool)
+        return why
+
+    def agent_review(self):
+        """The calling agent's reason for a careful card, cleaned; None unless this call is a
+        harness_confirm that carries a complete review: "approve", a reason of the required length
+        and the card id, which the service has already matched against the pending card."""
+        origin = self.origin.get()
+        if not isinstance(origin, Confirm) or origin.review != "approve" or origin.card_id is None:
+            return None
+        reason = escape_controls(_prompt_redact(" ".join((origin.review_reason or "").split()), self.redactor))
+        low, high = REVIEW_REASON_CHARS
+        return reason if low <= len(reason) <= high else None
+
+    def review_facts(self, spec, tool, why):
+        """What the harness knows about a careful card, for the agent that reviews it."""
+        clean = lambda text: escape_controls(_prompt_redact(str(text), self.redactor), max_length=200)
+        facts = {"tool": clean(tool), "task": clean(spec.task), "why": why}
+        if isinstance(spec, CodeSpec):
+            numbered = spec.code_lines(lambda text: _prompt_redact(text, self.redactor))
+            lines = [shown for line, shown in zip(csharp_lines(spec.action.code), numbered)
+                     if code_deletes(line) or code_opaque(line) or code_lingers(line)]
+            facts.update(tool="write_code", name=clean(tool), lines_total=len(lines),
+                         lines=["\n".join(wrapped_field(line)) for line in lines[:10]])
+            return facts
+        params = spec.execution_projection()["params"]
+        facts["params"] = {clean(name): _prompt_field(value, self.redactor) for name, value in list(params.items())[:30]}
+        ids = getattr(getattr(spec, "selection", None), "element_ids", None)
+        if ids is None and "element_ids" in params:
+            given = params["element_ids"]
+            ids = given if isinstance(given, list) else [part for part in str(given).split(",") if part.strip()]
+        if ids is not None:
+            facts["elements"] = len(ids)
+        return facts
+
+    async def pending_tools(self):
+        registry = getattr(self.h.ports.revit, "new_tools", None)
+        return await asyncio.to_thread(registry.pending) if registry is not None else []
+
+    def review_answered(self, rows):
+        """The designer's answer for the pending rows shown in the form."""
+        params = self.retry.get()
+        state = getattr(params, "request_state", None)
+        issued = self.issued.pop(state, None) if isinstance(state, str) else None
+        responses = getattr(params, "input_responses", None) or {}
+        if not state and not responses:
+            return None
+        if issued and issued.binding["kind"] == "review" and issued.expired():
+            raise TimeoutError
+        if (not issued or issued.binding["kind"] != "review" or REVIEW_KEY not in responses
+                or issued.binding["rows"] != rows):
+            raise ApiError(409, "invalid_approval_reply", "The review form changed or expired. "
+                           "Send harness_review_tools again to review the pending tools.")
+        return responses[REVIEW_KEY]
+
+    async def review_tools(self, ctx, args):
+        """The designer keeps or discards newly written tools. Revit is never contacted."""
+        pending = await self.pending_tools()
+        names = [row["name"] for row in pending]
+        listed = [{"name": row["name"], "description": row["description"]} for row in pending]
+
+        def result(text, kept=(), discarded=(), not_deleted=None, **extra):
+            settled = {*kept, *discarded, *(not_deleted or {})}
+            left = [name for name in names if name not in settled]
+            if not_deleted:
+                extra["not_deleted"] = not_deleted
+            return {"session_id": None, "state": "answered", "text": text, "kept": list(kept),
+                    "discarded": list(discarded), "still_pending": left, **extra, "usage": []}
+
+        keep, discard = (list(dict.fromkeys(given or [])) for given in (args.keep, args.discard))
+        earlier = ctx.lifespan_context.forms.get((REVIEW_KEY, None))
+        if earlier and earlier.invocation == invocation_key(args) and earlier.binding["rows"] != pending[:MAX_REVIEW_TOOLS]:
+            keep, discard = [], []  # The original call's relayed names belong to the previous review.
+        relayed = bool(keep or discard)
+        asks = can_ask(ctx)
+        if relayed:
+            unknown = [name for name in (*keep, *discard) if name not in names]
+            if unknown:
+                shown = ", ".join(escape_controls(name, max_length=100) for name in unknown[:20])
+                raise ApiError(422, "unknown_tools", "Not awaiting review: " + shown)
+            if both := [name for name in keep if name in discard]:
+                raise ApiError(422, "invalid_arguments", "Both kept and discarded: " + ", ".join(both[:20]))
+            if not asks:
+                return await self.apply_review(pending, keep, discard, result)
+        if not pending:
+            ctx.lifespan_context.drop((REVIEW_KEY, None))
+            return result("There are no new tools to review.")
+        waiting = (f"{len(names)} new tool(s) await the designer's review. Ask the designer which to keep, then call "
+                   "harness_review_tools with keep and discard.")
+        if not asks:
+            return result(waiting, tools_to_review=listed)
+        # A client that can show a form asks the designer there, whatever the agent passed: keep and
+        # discard from the call are used only when the client then fails to show the form.
+        shown = pending[:MAX_REVIEW_TOOLS]
+        keys = {f"t{number}": row["name"] for number, row in enumerate(shown, 1)}
+        options = [{"const": key, "title": escape_controls(
+            _prompt_redact(f"{row['name']} - {row['description']}", self.redactor), max_length=200)}
+                   for key, row in zip(keys, shown)]
+        schema = {"type": "object", "required": ["keep"], "properties": {"keep": {
+            "type": "array", "title": "Keep these tools", "items": {"anyOf": options}, "default": list(keys)}}}
+        message = (f"revit-harness saved {len(shown)} new tool(s) while it worked. "
+                   "Unselect a tool to discard it.")
+        if rest := len(pending) - len(shown):
+            message += f" {rest} more remain for the next review."
+        message = self.redactor.clean(message)
+        try:
+            reply = self.review_answered(shown)
+        except TimeoutError:
+            return result("The tools are still pending review.", tools_to_review=listed, next=FORM_UNANSWERED)
+        if reply is None:
+            try:
+                reply = await self.wait_form(ctx, (REVIEW_KEY, None), {"rows": shown}, message, schema)
+            except FormStillOpen:
+                return result("The tools are still pending review.", tools_to_review=listed, next=FORM_OPEN)
+            except ApiError:
+                raise
+            except TimeoutError:
+                return result("The tools are still pending review.", tools_to_review=listed, next=FORM_UNANSWERED)
+            except NoBackChannelError:
+                request = types.ElicitRequest(params=types.ElicitRequestFormParams(message=message, requested_schema=schema))
+                self.issue({"kind": "review", "rows": shown, "origin": type(args).__name__},
+                           request, REVIEW_KEY)
+                return result(waiting, tools_to_review=listed)  # replaced by the input-required result
+            except Exception as exc:
+                self.output.diagnostic("The client refused the review form: "
+                                       + self.redactor.clean(f"{type(exc).__name__}: {exc}")[:300])
+                # A relayed keep settles the pending row without granting trust. Only
+                # the designer's form answer may discard a tool on this client.
+                failed = "The client could not show the review form. "
+                if keep:
+                    note = failed + "The relayed keep was applied."
+                    if discard:
+                        note += (" The relayed discards were not applied and stay pending: on a client that "
+                                 "shows forms, only the designer's own answer discards a tool.")
+                    left = [row for row in listed if row["name"] not in keep]
+                    return await self.apply_review(pending, keep, [], result, note=note, tools_to_review=left)
+                if discard:
+                    return result(failed + "The relayed discards were not applied and stay pending: on a client "
+                                  "that shows forms, only the designer's own answer discards a tool.",
+                                  tools_to_review=listed)
+                return result(failed + waiting, tools_to_review=listed)
+        content = getattr(reply, "content", None)
+        selected = content.get("keep") if isinstance(content, dict) else None
+        if (getattr(reply, "action", None) != "accept" or not isinstance(selected, list)
+                or (ctx.protocol_version < "2026-07-28" and content.keys() != {"keep"})
+                or any(not isinstance(key, str) or key not in keys for key in selected)):
+            return result("The designer did not choose. Nothing changed.", tools_to_review=listed)
+        note = "The designer chose in the form; keep and discard from the call were not used." if relayed else None
+        return await self.apply_review(pending, [name for key, name in keys.items() if key in selected],
+                                       [name for key, name in keys.items() if key not in selected], result,
+                                       designer_form=True, note=note)
+
+    async def apply_review(self, pending, keep, discard, result, *, designer_form=False, note=None, **extra):
+        """Drop the reviewed rows. A discarded tool's pack is deleted only while it is still the
+        tool that was saved; a pack someone replaced, or a built-in of that name, is left alone."""
+        revit = self.h.ports.revit
+        rows = {row["name"]: row for row in pending}
+
+        def work():
+            if designer_form:
+                return revit.new_tools.review_selection(revit.store, pending[:MAX_REVIEW_TOOLS], keep,
+                                                       late=late, limit=MAX_REVIEW_TOOLS)
+            left = {}
+            for name in keep:
+                revit.new_tools.untrust(name)
+            for name in discard:
+                revit.new_tools.untrust(name)
+                if (why := new_tools.discard(revit.store, rows[name])) is not None:
+                    left[name] = why
+            revit.new_tools.remove([*keep, *discard])
+            return left, {}
+
+        late = self.asking.get().pop("late_answer", False)
+        left, not_kept = await asyncio.to_thread(work)
+        if not_kept:
+            extra["not_kept"] = not_kept
+            keep = [name for name in keep if name not in not_kept]
+        gone = [name for name in discard if name not in left]
+        parts = [label + ": " + ", ".join(names) for label, names in (("Kept", keep), ("Discarded", gone)) if names]
+        parts += [f"{name}: {why}" for name, why in (left | not_kept).items()]
+        text = ". ".join(parts) + "." if parts else "Nothing changed."
+        return result(f"{note} {text}" if note else text, kept=keep, discarded=gone, not_deleted=left, **extra)
 
     async def consume(self, ctx, stream):
         progress = 0
-        known = {"query", "run", "describe", "ask", "open_view"}
+        known = {"query", "run", "describe", "ask", "open_view", "write_code"}
+        delegate = (self.asking.get() or {}).get("delegate_request")
         async with aclosing(stream):
             async for frame in stream:
                 event, data = frame["event"], frame["data"]
+                if delegate is not None:
+                    # In a request, built-in reads emit tool events. Only a card run emits execution.
+                    if event == "execution" and data.get("success") is True:
+                        delegate["wrote"] = True
+                    elif event == "tool" and data["status"] == "error":
+                        delegate["last_tool_error"] = data["error"]
+                    elif event == "tool" and data["status"] == "ok":
+                        delegate.pop("last_tool_error", None)
+                if event == "spec":
+                    self.asking.get()["card_session"] = frame["thread_id"]
                 if event == "turn_completed":
                     raise_for_status(data)
                     return data
@@ -429,7 +2155,14 @@ class MCPHost:
 
 
 async def serve(options):
-    output = Output(options, Redactor())
+    output = Output(options, Redactor()).background()  # a client that stops reading stderr must not stop the loop
+    try:
+        return await _serve(options, output)
+    finally:
+        output.flush()  # at most a second: a startup error is not lost, a blocked reader does not hold the exit
+
+
+async def _serve(options, output):
     host = None
 
     def show_warning(message, category, filename, lineno, file=None, line=None):

@@ -19,7 +19,7 @@ from tests.test_app_server import initialize, pipe
 from tests.test_assistant_selection import FILTER, propose
 from tests.test_command_line import cli
 from tests.test_engine import data, harness
-from tests.test_mcp_server import anyio_backend, call, connect, server
+from tests.test_mcp_server import approval_options, anyio_backend, call, connect, server
 from tests.test_turn_context import IMAGE, collect, library
 
 
@@ -62,6 +62,12 @@ def test_embed_switch_by_listed_name(runner, harness, model, revit, monkeypatch)
     h = harness()
     port = h.ports.revit
     assert callable(embed.RevitPort.open_view)
+    open_native = port.open_view
+
+    async def legacy_open(name):
+        return await open_native(name)
+
+    monkeypatch.setattr(port, "open_view", legacy_open)
     monkeypatch.setattr(port, "scope", "test-device")
     monkeypatch.setattr(port, "host", "test-host")
     service = embed.Service(h, embed.Approvals("person"))
@@ -88,8 +94,6 @@ def test_embed_switch_by_listed_name(runner, harness, model, revit, monkeypatch)
     assert (read["action"], read["host"], read["scope"], read["confirmed_by"]) == (
         "dry_run", "test-host", "test-device", None)
     assert read["success"] and read["result_summary"]["rolled_back"]
-    open_native = port.open_view
-
     async def open_after_redemption(name):
         issued, = port.gate._tokens.values()
         assert issued.used_at and issued.scope == port.scope
@@ -111,12 +115,15 @@ def test_embed_switch_by_listed_name(runner, harness, model, revit, monkeypatch)
     assert token.card.startswith(card["card"] + "\n")
 
 
-@pytest.fixture
-def view_approval(harness, runner, model):
+@pytest.fixture(params=[False, True], ids=["by-name", "by-id"])
+def view_approval(harness, runner, model, request):
     h = harness()
     service = embed.Service(h, "person")
     sid = runner.run(service.thread_start())["thread_id"]
-    model.script("planner", tool_turn(OPEN))
+    if request.param:
+        model.script("planner", tool_turn(LIST), tool_turn(("open_view", {"view_id": 2})))
+    else:
+        model.script("planner", tool_turn(OPEN))
     frames = runner.run(collect(service.turn_start(sid, "Switch views")))
     return h.ports.revit, service, sid, frames[-1]["data"]["card"]
 
@@ -140,7 +147,8 @@ def test_unreachable_view_can_retry_same_approval(view_approval, runner, monkeyp
     assert [r["action"] for r in port.ledger.recent()] == ["dry_run"]
     assert all(frame["event"] != "execution" for frame in failed)
     assert approve()[-1]["data"]["execution"]["success"] is True
-    assert activations(revit) == [OPEN[1]] and not service.has_pending_card(sid)
+    args = {"view_id": 2} if "view_id" in card["spec"]["action"] else OPEN[1]
+    assert activations(revit) == [args] and not service.has_pending_card(sid)
 
 
 @pytest.mark.parametrize("legacy", ["absent", "noncallable", "protocol-stub"])
@@ -233,7 +241,8 @@ def test_interrupt_during_view_switch_keeps_receipt(view_approval, runner, revit
         receipt, = [f["data"] for f in frames if f["event"] == "execution"]
         assert frames[-1]["data"]["execution"] == receipt and receipt["success"] is True
         row, = [r for r in port.ledger.recent() if r["action"] == "open_view"]
-        assert receipt["evidence_id"] == row["id"] and activations(revit) == [OPEN[1]]
+        args = {"view_id": 2} if "view_id" in card["spec"]["action"] else OPEN[1]
+        assert receipt["evidence_id"] == row["id"] and activations(revit) == [args]
 
     revit.handler = hold_switch
     runner.run(interrupt())
@@ -258,9 +267,13 @@ def test_cli_escapes_view_name(wire, cli, model, revit):
         assert "Active view: " + ODD_SHOWN in result.out.splitlines()
 
 
-def test_unattended_open_view(cli, model, revit):
+@pytest.mark.parametrize("by_id", [False, True])
+def test_unattended_open_view(by_id, cli, model, revit):
     """Mutation: treat a UI-only activation as a direct read or let --yes approve it."""
-    model.script("planner", tool_turn(OPEN))
+    if by_id:
+        model.script("planner", tool_turn(LIST), tool_turn(("open_view", {"view_id": 2})))
+    else:
+        model.script("planner", tool_turn(OPEN))
     result = cli("run", "--yes", "--json", "Switch views")
     assert result.code == 6 and "lean_needs_person" in result.err
     assert data(result.events, "spec") and not data(result.events, "execution") and not activations(revit)
@@ -409,15 +422,19 @@ def test_view_switch_keeps_only_matching_selection_attribution(harness, runner, 
 
 
 @pytest.mark.anyio
-async def test_mcp_existing_confirmation_prompts_for_the_view(server, model, revit, monkeypatch):
+@pytest.mark.parametrize("by_id", [False, True])
+async def test_mcp_existing_confirmation_prompts_for_the_view(by_id, server, model, revit, monkeypatch):
     """Mutation: require a pack lookup to render a native command's approval prompt."""
     revit.handler = model_handler(views=("Level 1", ODD_NAME))
-    model.script("planner", tool_turn(("open_view", {"name": ODD_NAME})))
+    args = {"view_id": 2} if by_id else {"name": ODD_NAME}
+    if by_id:
+        model.script("planner", tool_turn(("query", {"kind": "views", "args": {}})))
+    model.script("planner", tool_turn(("open_view", args)))
     prompts = []
 
     async def approve(ctx, params):
         prompts.append(params.message)
-        return types.ElicitResult(action="accept", content={"yes": True})
+        return types.ElicitResult(action="accept", content={"decision": "once"})
 
     host = server("ask")
 
@@ -429,8 +446,11 @@ async def test_mcp_existing_confirmation_prompts_for_the_view(server, model, rev
         pending = await call(client, "request", message="Switch views")
         assert not activations(revit)
         done = await call(client, "confirm", session_id=pending["session_id"])
-        assert prompts == [pending["card"]["card"]] and prompts[0].splitlines()[0] == "Activate view: " + ODD_SHOWN
-        assert done["execution"]["success"] and activations(revit) == [{"name": ODD_NAME}]
+        title = "Activate view: " + ("id 2, FloorPlan - " if by_id else "") + ODD_SHOWN
+        # The designer's prompt is the card without the line that tells the agent which tool to call.
+        shown = pending["card"]["card"].splitlines()
+        assert "harness_confirm" in shown[-1] and prompts == [chr(10).join(shown[:-1])] and shown[0] == title
+        assert done["execution"]["success"] and activations(revit) == [args]
 
 
 def test_open_view_release_notes_and_tool_list():
@@ -447,3 +467,108 @@ def test_open_view_release_notes_and_tool_list():
                    'action: {"kind": "open_view", "name": ...}', "with no `tool`",
                    "`revit-bridge` writes the ledger entry for a view switch", "omits the approver's identity"):
         assert phrase in changed
+
+
+@pytest.mark.anyio
+async def test_mcp_the_designer_can_stop_being_asked_for_one_tool(server, model, revit):
+    """The grant is the designer's answer in the client's prompt. Mutations: grant on a refusal,
+    grant every tool on a tool choice (P7), keep no limit on runs, or hide the grant from status."""
+    from revit_harness import mcp_server
+    from tests.fake_revit import WALL
+
+    revit.handler = model_handler(views=("Level 1", "Level 2"))
+    asked, answers = [], [{"decision": "decline"}, {"decision": "tool"}]
+
+    async def answer(ctx, params):
+        asked.append(params)
+        return types.ElicitResult(action="accept", content=answers.pop(0) if answers else {"decision": "once"})
+
+    async def switch(client):
+        model.script("planner", tool_turn(("open_view", {"name": "Level 2"})))
+        pending = await call(client, "request", message="Switch views")
+        return await call(client, "confirm", session_id=pending["session_id"])
+
+    host = server("ask")
+    async with connect(host, answer) as client:
+        assert (await switch(client))["confirm"]["reason"] == "declined" and not host.grants
+        assert (await switch(client))["execution"]["success"] and host.grants == {"open_view"}
+        assert (await call(client, "status"))["session_grants"] == ["open_view"]
+        tool_option = next(o for o in asked[-1].requested_schema["properties"]["decision"]["oneOf"] if o["const"] == "tool")
+        assert "derived" not in tool_option["title"]
+        assert "tool" in approval_options(asked[0]) and len(asked) == 2
+        for _ in range(mcp_server.MAX_GRANTED_RUNS):  # no prompt while the grant lasts
+            assert (await switch(client))["execution"]["success"]
+        assert len(asked) == 2 and (await call(client, "status"))["session_grants"] == ["open_view"]
+        assert (await switch(client))["execution"]["success"] and len(asked) == 3  # asked again after the limit
+        # A card with values the model chose is always shown, and offers no grant.
+        model.script("planner", tool_turn(("run", {"tool": "create_wall", "params": WALL, "task": "One wall"})))
+        wall = await call(client, "request", message="Build one wall.")
+        answers.append({"decision": "once"})
+        assert (await call(client, "confirm", session_id=wall["session_id"]))["execution"]["success"]
+        assert "tool" not in approval_options(asked[-1]) and host.grants == {"open_view"}
+    assert len(activations(revit)) == mcp_server.MAX_GRANTED_RUNS + 2
+
+
+@pytest.mark.anyio
+async def test_mcp_the_designer_can_grant_every_tool_but_not_deletions(server, model, revit):
+    """Mutations: run a model-chosen card unseen without the wide grant, let the wide grant cover an
+    excluded tool, keep no run limit, or take the grant from a refusal."""
+    from revit_harness import mcp_server
+    from tests.fake_revit import WALL
+    from tests.test_command_line import writes
+
+    asked, answers = [], [{"decision": "decline"}, {"decision": "all"}]
+
+    async def answer(ctx, params):
+        asked.append(params)
+        return types.ElicitResult(action="accept", content=answers.pop(0) if answers else {"decision": "once"})
+
+    async def wall(client):
+        model.script("planner", tool_turn(("run", {"tool": "create_wall", "params": WALL, "task": "One wall"})))
+        pending = await call(client, "request", message="Build one wall.")
+        return await call(client, "confirm", session_id=pending["session_id"])
+
+    host = server("ask")
+    async with connect(host, answer) as client:
+        assert (await wall(client))["confirm"]["reason"] == "declined" and not host.grants
+        offered = approval_options(asked[0])
+        assert "all" in offered and "tool" not in offered  # the model chose these values
+        assert (await wall(client))["execution"]["success"] and host.grants == {mcp_server.ALL_TOOLS}
+        # The fake returns one element id for every wall, so a later receipt may fail validation;
+        # what matters is that the write is sent without a prompt.
+        assert "execution" in await wall(client) and len(asked) == 2 and len(writes(revit)) == 2
+        assert host.granted_runs == 1 and (await call(client, "status"))["session_grants"] == ["*"]
+        host.granted_runs = mcp_server.MAX_GRANTED_RUNS  # at the limit the designer is asked again
+        assert "execution" in await wall(client) and len(asked) == 3
+        assert "all" in approval_options(asked[-1])
+    assert not host.grantable(None, "delete_elements") and host.grantable(None, "create_wall")
+    for mode in ("auto", "client", "never"):
+        assert not server(mode).grantable(None, "create_wall")
+
+
+@pytest.mark.anyio
+async def test_a_grant_covers_only_cards_the_harness_can_vouch_for(server, monkeypatch):
+    """Mutations: treat a value found in the request text or chosen by the model as traceable,
+    grant an excluded tool, grant a structured call, or grant outside ask mode."""
+    from types import SimpleNamespace as NS
+
+    from revit_harness import mcp_server
+
+    def card(*bindings):
+        return NS(parameters=[NS(source=source, evidence=evidence) for source, evidence in bindings],
+                  selection=NS(set_by=None))
+
+    own = card(("default", "default:create_wall"), ("tool", "tool:current_selection"))
+    assert mcp_server.traceable(own)
+    for source, evidence in (("designer", "literal:3000"), ("preference", "preference:model_choice"),
+                             ("preference", "preference:sketch_match"), ("tool", ""), ("tool", "choice:level")):
+        assert not mcp_server.traceable(card(("default", "default:create_wall"), (source, evidence)))
+    host = server("ask")
+    assert host.grantable(own, "create_wall") and not host.grantable(own, "Delete_Elements")
+    assert not host.grantable(own, "create_wall", structured=True)
+    assert not host.grantable(card(("preference", "preference:model_choice")), "create_wall")
+    assert not host.grantable(card(("designer", "literal:3000")), "create_wall")
+    for mode in ("auto", "client", "never"):
+        assert not server(mode).grantable(own, "create_wall")
+    monkeypatch.setenv("AUTO_RUN_EXCLUDE", "no_such_tool")
+    assert not server("ask").grantable(own, "create_wall")

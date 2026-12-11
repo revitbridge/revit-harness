@@ -19,6 +19,7 @@ request 400 naming the option, as a provider that does not take it would.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 
 import httpx
@@ -167,10 +168,24 @@ class FakeModel:
         if callable(turn):
             turn = turn(body)
         asked = bool((body.get("stream_options") or {}).get("include_usage"))
+        if turn.get("hang"):
+            # The reply starts and never ends: everything but the finish chunk, then silence.
+            gap = chr(10) * 2
+            events = [event for event in self._stream(turn, asked).split(gap) if '"finish_reason": null' in event]
+            sent = (gap.join(events) + gap).encode("utf-8")
+
+            async def stalled():
+                yield sent
+                await asyncio.sleep(30)  # then the reply just ends: a test that relied on a deadline fails
+            return httpx.Response(200, content=stalled(), headers={"content-type": "text/event-stream"})
         return httpx.Response(200, text=self._stream(turn, asked), headers={"content-type": "text/event-stream"})
 
     def _stream(self, turn: dict, asked: bool = False) -> str:
         chunks: list[dict] = [{"role": "assistant"}]
+        # "reasoning": plain thinking streamed before the text, under "reasoning_key"
+        # (reasoning_content as DeepSeek names it, or reasoning as OpenRouter does).
+        for piece in _split(turn.get("reasoning") or "", self.pieces) if turn.get("reasoning") else []:
+            chunks.append({turn.get("reasoning_key", "reasoning_content"): piece})
         content = turn.get("content") or ""
         for piece in _split(content, self.pieces):
             chunks.append({"content": piece})

@@ -17,7 +17,9 @@ from revit_bridge.spec.gate import GateError
 from revit_bridge.spec.models import projection_hash
 
 from revit_harness import ports
+from revit_harness.cards import csharp_lines
 from revit_harness.errors import ApiError, TURN_ERROR_CODES
+from revit_harness.read_client import callback
 from revit_harness.service import CANCEL_RETRY_SECONDS, Approvals, Service
 from tests.fake_model import text_turn, tool_turn
 from tests.test_command_line import cli, writes
@@ -294,6 +296,26 @@ async def test_lean_default_in_human_prompt(server, model):
     assert "Do not submit the same proposal twice" in system and "no tool to confirm or execute a card" in system
 
 
+def test_app_person_host_rechecks_card_after_invalid_spec(harness, runner, revit, monkeypatch):
+    """Mutation: give the app host the delegate's standing engine refusals."""
+    service = Service(harness(), Approvals.app("person", "test"))
+
+    def invalid(*args):
+        raise ApiError(422, "invalid_spec")
+
+    async def exercise():
+        card = await completed(service.call("create_wall", PARAMS, dry_run=True))
+        sid = card["session_id"]
+        with monkeypatch.context() as patch:
+            patch.setattr("revit_harness.engine._validate_card", invalid)
+            assert (await completed(service.approval_respond(sid, "approve")))["code"] == "invalid_spec"
+        assert (await service.thread_status(sid))["card"]["confirm"] == {"allowed": True}
+        assert (await completed(service.approval_respond(sid, "approve")))["execution"]["success"]
+        assert len(writes(revit)) == 1
+
+    runner.run(exercise())
+
+
 def test_failed_structured_approval_preserves_card_and_budget(harness, runner, revit, monkeypatch):
     h = harness()
     service = Service(h, Approvals("unattended", budget=1))
@@ -312,6 +334,24 @@ def test_failed_structured_approval_preserves_card_and_budget(harness, runner, r
         result = [f async for f in service.approval_respond(sid, "approve")]
         assert result[-1]["data"]["execution"]["success"] and service.budget.used == 1
         assert len(Ledger().recent()) == 1
+    runner.run(exercise())
+
+
+def test_unattended_service_refuses_a_pending_derived_write_before_engine_confirm(harness, runner, revit):
+    """M2d: let a pending derived card pass the service's unattended approval decision."""
+    service = Service(harness(), Approvals("person"))
+
+    async def exercise():
+        result = await completed(service.call("create_level", {"name": "L3", "elevation": 6000},
+                                              derived=["elevation"], dry_run=True))
+        sid = result["session_id"]
+        revit.requests.clear()
+        service.unattended = True
+        decision = {"allowed": False, "reason": "lean_needs_person"}
+        assert (await service.thread_status(sid))["card"]["confirm"] == decision
+        assert (await completed(service.approval_respond(sid, "approve")))["confirm"] == decision
+        assert service.has_pending_card(sid) and not revit.requests and not Ledger().recent()
+
     runner.run(exercise())
 
 
@@ -449,6 +489,7 @@ def test_selection_read_failure_keeps_card(harness, runner, model, selection, mo
 
 @pytest.mark.parametrize("empty", [{}, {"element_ids": ""}])
 def test_move_binds_selection_through_dispatch(harness, runner, model, revit, selection, empty):
+    """Mutation: send the current selection at dispatch in place of the IDs bound to the approved card."""
     h = harness()
     s = h.session()
     params = {"x": 50, "y": 0, "z": 0}
@@ -469,7 +510,9 @@ def test_move_binds_selection_through_dispatch(harness, runner, model, revit, se
                                                       "params": params | {"element_ids": "42,43"}})
     assert "Selected elements: 2" in issued.card.splitlines()
     rendered = h.ports.revit.store.render_code("move_elements", params | {"element_ids": "42,43"})
-    assert rendered and any(r.get("params", {}).get("code") == rendered for r in revit.requests)
+    assert rendered
+    expected = callback(rendered, expected=card["spec"]["snapshot_document_id"])
+    assert any(r.get("params", {}).get("code") == expected for r in revit.requests)
 
 
 def test_bound_move_rechecks_selection(harness, runner, model, selection):
@@ -485,11 +528,12 @@ def test_bound_move_rechecks_selection(harness, runner, model, selection):
 
 
 def test_large_selection_card_and_execution(harness, runner, model, revit, selection):
+    """Mutation: measure the two full ID copies or hash, ticket and dispatch only the 20 shown IDs."""
     h = harness()
     session = h.session()
     tool = "zoom_to_elements"
-    ids = [*range(1, 22), *range(23, 5002)]
-    preview = ", ".join(map(str, range(1, 21))) + " (+4,980 more; 5,000 from the current selection)"
+    ids = [*range(1000001, 1000022), *range(1000023, 1005002)]
+    preview = ", ".join(map(str, ids[:20])) + " (+4,980 more; 5,000 from the current selection)"
 
     def propose():
         selection.update(ids=list(map(str, ids)), count=len(ids))
@@ -498,7 +542,7 @@ def test_large_selection_card_and_execution(harness, runner, model, revit, selec
         return next(e.data for e in events if e.name == "spec")
 
     first = propose()
-    ids[20] = 22
+    ids[20] = 1000022
     card = propose()
     assert preview in card["card"] and len(card["card"].encode("utf-8")) < 2048
     assert first["card"] == card["card"] and first["card_id"] != card["card_id"]
@@ -526,8 +570,67 @@ def test_large_selection_card_and_execution(harness, runner, model, revit, selec
     # The bridge escapes commas in the C# string literal as Unicode escapes.
     prefix = "string idText = "
     id_literal, = [line.strip().removeprefix(prefix).removesuffix(";") for r in revit.requests
-                   for line in r.get("params", {}).get("code", "").splitlines() if line.strip().startswith(prefix)]
+                   for line in csharp_lines(r.get("params", {}).get("code", "")) if line.strip().startswith(prefix)]
     assert json.loads(id_literal) == params["element_ids"]
+
+
+ID_LIST_PICKERS = [
+    ("change_type", {"category": "OST_Walls", "type_id": 42}),
+    ("change_type_by_name", {"category": "OST_Walls", "type_name": "OST_Walls-TypeA"}),
+    ("copy_elements", {"x": 10, "y": 0, "z": 0}),
+    ("mirror_elements", {"axis_start_x": 0, "axis_start_y": 0, "axis_end_x": 100, "axis_end_y": 0}),
+    ("move_elements", {"x": 10, "y": 0, "z": 0}),
+    ("rotate_elements", {"angle": 90}),
+    ("set_parameter", {"parameter_name": "Comments", "value": "Checked"}),
+    ("zoom_to_elements", {}),
+]
+
+
+def test_structured_selection_requires_explicit_opt_in(harness, runner, revit):
+    """Mutation: let an embedding caller bind a selection without opting into card review."""
+    h = harness()
+    with pytest.raises(ApiError) as refusal:
+        runner.run(h.collect(h.prepare_call, h.session(), "zoom_to_elements", {}))
+    assert refusal.value.payload["error"] == "selection_target" and not revit.requests
+
+
+def test_reviewed_direct_call_refuses_scalar_picker(harness, runner, revit):
+    """Mutation: allow a structured call with an element_id picker to bind the selection."""
+    result = runner.run(completed(Service(harness(), "person").call("get_element_geometry", {}, dry_run=True)))
+    assert result["code"] == "selection_target" and not revit.requests
+
+
+@pytest.mark.parametrize("tool,params", ID_LIST_PICKERS)
+def test_reviewed_direct_call_keeps_5000_live_ids(harness, runner, selection, tool, params):
+    """Mutation: count the ID record or its bound parameter against the card at proposal or status."""
+    ids = list(range(1000000, 1005000))
+    selection.update(ids=list(map(str, ids)), count=len(ids))
+    service = Service(harness(), "person")
+    result = runner.run(completed(service.call(tool, params, dry_run=True)))
+    card = result["card"]
+    assert card["selection_count"] == 5000 and card["spec"]["selection"]["element_ids"] == ids
+    binding, = [p for p in card["spec"]["parameters"] if p["name"] == "element_ids"]
+    assert binding["evidence"] == "tool:current_selection" and binding["value"] == ",".join(map(str, ids))
+    assert "4,980 more; 5,000 from the current selection" in card["card"]
+    assert card["card_id"] == projection_hash(card["spec"])
+    assert runner.run(service.thread_status(result["session_id"]))["card"] == card
+    h = service.harness
+    with pytest.raises(ApiError) as refused:
+        runner.run(h.collect(h.confirm, h.find_session(result["session_id"]), unattended=True))
+    assert refused.value.payload["error"] == "lean_needs_person" and not h.ports.revit.gate._tokens
+
+
+@pytest.mark.parametrize("tool,params", [
+    *ID_LIST_PICKERS, ("select_elements", {}), ("delete_elements", {}), ("select_in_box", {}), ("set_section_box", {}),
+])
+def test_all_id_list_tools_charge_typed_ids(harness, runner, revit, tool, params):
+    """Mutation: exempt caller-supplied values based on the parameter name or ID-list spelling."""
+    service = Service(harness(), "person")
+    ids = ",".join(map(str, range(1000000, 1005000)))
+    for derived in ([], ["element_ids"]):
+        result = runner.run(completed(service.call(tool, params | {"element_ids": ids}, derived=derived, dry_run=True)))
+        assert result["code"] == "invalid_args" and "element_ids has 40001 characters" in result["text"]
+        assert not service.has_pending_card(result["session_id"]) and not revit.requests
 
 
 @pytest.fixture
@@ -583,6 +686,7 @@ def test_geometry_scalar_binds_only_a_single_id(harness, runner, model, selectio
 
 
 def test_integer_picker_cannot_bind_multiple_ids(harness, runner, model, selection, local, tmp_path):
+    """Mutation: treat a scalar integer picker named element_ids as a structured ID list."""
     h = harness()
     pack = local.store.solidify(
         "element_picker", 'return "{element_ids}" == "" ? new UIDocument(document).Selection.GetElementIds().Count : 1;',
@@ -591,6 +695,8 @@ def test_integer_picker_cannot_bind_multiple_ids(harness, runner, model, selecti
                      "choices_from": "elements", "required": False, "default": "",
                      "description": "Omit to use the current selection."}])
     local.store = ToolStore(user_dir=tmp_path / "user", builtin_dir=local.store.user_dir)
+    refusal = runner.run(completed(Service(h, "person").call(pack.name, {}, dry_run=True)))
+    assert refusal["code"] == "selection_target"
     model.script("planner", tool_turn(run({}, pack.name)))
     events = runner.run(h.collect(h.message, h.session(), "Use the current selection."))
     card, = [e.data for e in events if e.name == "spec"]
@@ -844,3 +950,28 @@ def test_turn_error_logs_traceback_without_payload(harness, runner, monkeypatch,
     record, = [r for r in caplog.records if r.name == "revit_harness.service"]
     assert record.levelname == "ERROR" and record.exc_info and "in broken" in caplog.text
     assert all(private not in caplog.text for private in (request, key, image))
+
+
+def test_a_prompt_can_only_name_an_identity_the_owner_listed(harness, runner, model, revit):
+    """Mutation: record whatever name the prompt returns, so a prompt could write any identity
+    into the ledger."""
+    from revit_harness.service import Approved
+
+    names = ["x", "designer:listed"]
+
+    async def prompt(*args):
+        return Approved(names[0])
+
+    h = harness()
+    model.script("planner", tool_turn(run()))
+    service = Service(h, Approvals("person", "designer:test", prompt=prompt,
+                                   identities=frozenset({"designer:listed"})))
+    sid = runner.run(service.thread_start())["thread_id"]
+    runner.run(completed(service.turn_start(sid, BRIEF)))
+    failed = runner.run(completed(service.approval_respond(sid, "approve")))
+    assert (failed["code"], failed["status"]) == ("approval_misconfigured", 500)
+    assert not writes(revit) and not Ledger().recent() and service.has_pending_card(sid)
+    names.pop(0)
+    done = runner.run(completed(service.approval_respond(sid, "approve")))
+    assert done["execution"]["success"] and len(writes(revit)) == 1
+    assert [row["confirmed_by"] for row in Ledger().recent()] == ["designer:listed"]

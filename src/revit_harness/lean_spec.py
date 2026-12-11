@@ -6,14 +6,21 @@ from decimal import Decimal
 from revit_bridge.capabilities.scalars import BOOLEAN_TYPES, NUMERIC_TYPES, bare_literal
 from revit_bridge.capabilities.schema import optional_element_pick
 from revit_bridge.spec.models import ParamBinding, Source
-from revit_bridge.spec.rules import reconcile, validate_spec
+from revit_bridge.spec.rules import reconcile
 
-from revit_harness.cards import TASK_LIMIT, CardSpec, SelectionSpec, one_line, stored_spec
+from revit_harness.approval import check_prompt_size
+from revit_harness.cards import (
+    TASK_LIMIT, AgentBinding, CardSpec, SelectionSpec, one_line, single_card, stored_spec, validate_pack_spec,
+    value_size_problems,
+)
+from revit_harness.call_timing import timed
 from revit_harness.direct_reads import try_read
 from revit_harness.driver import binding_label, selection_preview
 from revit_harness.errors import ApiError
-from revit_harness.lean_context import Reads, choice_source, compact, current_selection
+from revit_harness.lean_context import Reads, choice_source, compact, current_selection, remember_execution
 from revit_harness.ports import current
+from revit_harness.snapshots import SnapshotEntry, project_snapshot
+from revit_harness.read_client import element_guard, inline_reader
 
 
 @dataclass
@@ -22,12 +29,17 @@ class ToolOutcome:
     spec_event: dict | None = None
     questions_event: dict | None = None
     read_tool: str | None = None
+    no_tool_event: dict | None = None  # the planner found no tool that fits: ends the turn
+    repeat: dict | None = None  # the earlier execution this call repeats; no card was issued
+    observation: SnapshotEntry | None = None
 
 
-async def bind_card(data, session):
+async def bind_card(data, session, *, model=False):
     given = data["spec"]
     if data.get("selection_target"):
         selection = await current_selection(session)
+        if given.get("snapshot_document_id") and selection["document_id"] != given["snapshot_document_id"]:
+            raise ApiError(409, "card_changed", "The active project changed. Request a new card.")
         if remembered := session.assistant_selection:
             selection["set_by"] = {"tool": remembered.tool, "count": remembered.count}
         given["selection"] = selection
@@ -44,9 +56,10 @@ async def bind_card(data, session):
             binding.display = selection_preview(ids, chinese) or f"{compact(value)} ({binding_label(binding, chinese)})"
             spec.parameters.append(binding)
             spec.omitted_defaults.pop(binding.name)
-    data["spec"] = spec.model_dump(mode="json")
-    data["card"] = spec.card(confirmation=False)
-    data["card_id"] = spec.spec_hash()
+        check_prompt_size(spec, current().revit.pack_for(spec), current().known_secrets(), structured=not model)
+    if model:
+        data.update(run="confirm", run_reason="lean_needs_person")
+    data.update(single_card(spec, data))
 
 
 def selection_parameter(name, parameters, params, *, builtin):
@@ -77,8 +90,12 @@ def omitted_defaults(pack, bindings):
     return {p["name"]: p["default"] for p in pack.parameters if "default" in p and p["name"] not in bound}
 
 
-def _check_params(pack, params):
+def check_params(pack, params):
     declared = {p["name"]: p for p in pack.parameters}
+    effective = {name: p["default"] for name, p in declared.items() if "default" in p}
+    effective.update(params)
+    if sizes := value_size_problems((f"parameter {name}", value) for name, value in effective.items()):
+        raise ValueError(". ".join(sizes) + ".")
     problems = [f"undeclared parameter {name}" for name in params if name not in declared]
     for name, p in declared.items():
         value, kind = params.get(name), p["type"]
@@ -160,7 +177,38 @@ def _sketch_matches(pack, params, points):
     return matches
 
 
-async def run_pack(tool, params, task, session, *, reads=None, direct=False):
+def check_derived(params, derived):
+    unknown = sorted(set(derived) - params.keys())
+    if unknown:
+        raise ValueError("derived must name supplied parameters: " + ", ".join(unknown))
+
+
+def require_stated_write(derived, *, builtin_read):
+    if derived and not builtin_read:
+        raise ApiError(422, "lean_needs_person", "A structured write with agent-derived values requires review.")
+
+
+def direct_reader(pack, builtin, target):
+    return builtin and pack.read_only and pack.name != "delete_selected" and target is None
+
+
+@timed("prepare")
+def check_batch_entry(tool, params, derived):
+    revit = current().revit
+    pack = load_pack(tool)
+    builtin = revit.pack_origin(pack.name)[0] == "builtin"
+    target = selection_parameter(pack.name, pack.parameters, params, builtin=builtin)
+    if not direct_reader(pack, builtin, target):
+        raise ValueError("requires a built-in read with explicit targets")
+    check_params(pack, params)
+    check_derived(params, derived)
+    valid, problems, _ = revit.store.validate_params(pack.name, params)
+    if not valid:
+        raise ValueError(", ".join(problems))
+
+
+async def prepare_pack(tool, params, task, session, *, reads=None, direct=False, derived=(), read_only=False,
+                       unattended=False, allow_selection=False):
     """Build and validate the same pack spec for model proposals and structured calls."""
     revit = current().revit
     pack = load_pack(tool)
@@ -169,16 +217,26 @@ async def run_pack(tool, params, task, session, *, reads=None, direct=False):
     name = pack.name
     builtin = revit.pack_origin(name)[0] == "builtin"
     target = selection_parameter(name, pack.parameters, params, builtin=builtin)
+    reader = name if direct_reader(pack, builtin, target) else None
+    if read_only and reader is None:
+        raise ValueError("no longer a direct built-in read")
+    check_derived(params, derived)
+    if unattended:
+        require_stated_write(derived, builtin_read=builtin and pack.read_only)
     selection_target = name == "delete_selected" or target is not None
     # Keep the selection recheck for user packs, but let them interpret their own defaults.
     selection_param = target if builtin and target and optional_element_pick(target) else None
     if selection_param and params.get(selection_param["name"]) == "":
         params = {k: v for k, v in params.items() if k != selection_param["name"]}
-    _check_params(pack, params)
-    if direct and selection_target:
+    check_params(pack, params)
+    if direct and selection_target and (unattended or not allow_selection or not selection_param
+                                        or (selection_param["name"], selection_param["type"]) != ("element_ids", "string")):
         raise ApiError(422, "selection_target", "This call targets the current selection. Supply explicit element IDs.")
-    if reads is None:
-        reads = Reads(await revit.snapshot_now(await revit.client(), []))
+    live_params = [p for p in pack.parameters if p["name"] in params and choice_source(p)]
+    if reads is None and (not direct or live_params):
+        # Check a card's exact spelling live before resolving a cache miss as a fuzzy match.
+        levels = [params[p["name"]] for p in live_params if not reader and choice_source(p) == "levels"]
+        reads = Reads(await project_snapshot(level_names=levels))
     texts = [session.request_text]
     if not direct:
         for entry in session.request_answers:
@@ -207,20 +265,25 @@ async def run_pack(tool, params, task, session, *, reads=None, direct=False):
             continue
         value = params[key]
         binding = ParamBinding(name=key, value=value, unit=p.get("unit"), source=Source.tool, evidence="")
-        if direct:
+        if direct and key not in derived:
             inputs[key] = {"value": value, "source": "designer", "evidence": f"call:{key}={_literal(value)}"}
-        selected = reads.selection_choices(p, value) if reads.selection and not direct else []
+        selected = reads.selection_choices(p, value) if not direct and reads.selection else []
         if selected or choice_source(p):
-            choices = selected or await reads.choices(p, supplied=value if direct else None)
-            binding.value, binding.evidence = _match(value, choices, key)
-            if direct:
+            if (direct and reader and getattr(revit, "inline_reads", False) and inline_reader(reads.snapshot, pack)
+                    and element_guard(p, value, reads.snapshot)):
+                binding.evidence = "tool:element_at_dispatch"
+            else:
+                choices = selected or await reads.choices(p, supplied=value if direct else None)
+                binding.value, binding.evidence = _match(value, choices, key)
+            if direct and key not in derived:
                 binding.display = f"{compact(binding.value)} (designer: {inputs[key]['evidence']})"
             elif selected and not choice_source(p) and p.get("source") == "designer":
                 binding.source = Source.designer
             elif binding.value != value:
                 binding.display = f"{compact(binding.value)} (from {compact(value)})"
         elif direct:
-            binding.source, binding.evidence = Source.designer, inputs[key]["evidence"]
+            if key not in derived:
+                binding.source, binding.evidence = Source.designer, inputs[key]["evidence"]
         else:
             span = next((span for text in texts if (span := _request_span(text, value, binding.unit))), None)
             if span:
@@ -229,29 +292,32 @@ async def run_pack(tool, params, task, session, *, reads=None, direct=False):
                 binding.source, binding.evidence = Source.preference, "preference:sketch_match"
             else:
                 binding.source, binding.evidence = Source.preference, "preference:model_choice"
-        if not direct and (label := binding_label(binding, session.chinese)):
+        if key in derived:
+            binding = AgentBinding(name=key, value=binding.value, display=binding.display, unit=binding.unit,
+                                   source="agent", evidence="agent:derived", choice_evidence=binding.evidence or None)
+            inputs[key] = {"value": value, "source": binding.source, "evidence": binding.evidence}
+        elif not direct and (label := binding_label(binding, session.chinese)):
             binding.display = f"{compact(binding.value)}{(' ' + binding.unit) if binding.unit else ''} ({label})"
         bindings.append(binding)
     spec = CardSpec(task=task, action={"kind": "run_tool", "tool": name}, parameters=bindings,
                     omitted_defaults=omitted_defaults(pack, bindings), card_hint="" if direct else session.entry.card_hint,
-                    snapshot_fingerprint=reads.snapshot.fingerprint,
                     language=session.language or "en")
+    if not reader:
+        check_prompt_size(spec, pack, current().known_secrets(), structured=direct)
+    if reads is None:
+        # Static structured parameters can be bound and measured before reading the project.
+        reads = Reads(await project_snapshot())
+    spec.snapshot_fingerprint = reads.snapshot.fingerprint
+    spec.snapshot_document_id = reads.snapshot.document.get("document_id")
+    spec.snapshot_document_state = reads.stamp
     valid, problems, _ = revit.store.validate_params(name, spec.execution_projection()["params"])
     if not valid:
         raise ApiError(422, "invalid_spec", ", ".join(problems))
-    errors = validate_spec(spec, pack)
+    errors = validate_pack_spec(spec, pack)
     report = reconcile(spec, reads.snapshot, pack)
     if errors or not report.ready:
         return ToolOutcome({"error": "invalid_spec", "errors": [e.model_dump() for e in errors],
                             "reconcile": report.model_dump()})
-    if pack.read_only and builtin and not selection_target:
-        result = await try_read(spec, session)
-        if result is None:
-            raise ValueError(f"{name} is unavailable for direct read on this device")
-        if result.get("success") and result.get("evidence_id"):
-            reads.record_reader(name, result)
-        return ToolOutcome(result, read_tool=name)
-
     event = {"spec": spec.model_dump(mode="json"), "errors": [e.model_dump() for e in errors],
              "reconcile": report.model_dump(mode="json")}
     if direct:
@@ -259,4 +325,26 @@ async def run_pack(tool, params, task, session, *, reads=None, direct=False):
     if selection_target:
         event["selection_target"] = True
         event["selection_param"] = selection_param
-    return ToolOutcome({"accepted": report.ready}, spec_event=event)
+    return ToolOutcome({"accepted": report.ready}, spec_event=event, read_tool=reader, observation=reads.entry)
+
+
+async def read_prepared(outcome, session, reads):
+    name = outcome.read_tool
+    spec = outcome.spec_event["spec"]
+    version = current().writes.read_version()
+    result = await try_read(stored_spec(spec), session, outcome.observation)
+    if result is None:
+        raise ValueError(f"{name} is unavailable for direct read on this device")
+    if result.get("success"):
+        remember_execution(session, result, version, spec=spec, direct_read=True)
+        if reads is not None and result.get("evidence_id"):
+            reads.record_reader(name, result)
+    return ToolOutcome(result, read_tool=name)
+
+
+@timed("prepare")
+async def run_pack(tool, params, task, session, *, reads=None, direct=False, derived=(), read_only=False,
+                   unattended=False, allow_selection=False):
+    outcome = await prepare_pack(tool, params, task, session, reads=reads, direct=direct, derived=derived,
+                                 read_only=read_only, unattended=unattended, allow_selection=allow_selection)
+    return await read_prepared(outcome, session, reads) if outcome.read_tool else outcome

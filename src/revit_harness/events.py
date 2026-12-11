@@ -7,6 +7,9 @@ from revit_harness.cards import line_json
 from revit_harness.llm import clean_surrogates
 
 
+TOOL_ERROR_TEXT = 500  # characters in a closing tool event and its delegate result
+
+
 @dataclass(frozen=True)
 class Event:
     name: str

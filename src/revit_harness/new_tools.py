@@ -1,0 +1,182 @@
+"""Pending reviews and explicit trust in a particular user pack template."""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from datetime import datetime, timezone
+from pathlib import Path
+
+from revit_bridge.jsonfile import LockedJsonFile
+from revit_bridge.paths import data_root
+
+from revit_harness.packs import pack_origin, tool_name_problem
+
+FILE_NAME = "new_tools.json"
+FIELDS = ("name", "description", "task", "created", "code_sha256")
+
+
+def default_path() -> Path:
+    """``<bridge data root>/harness/new_tools.json`` (``REVIT_BRIDGE_DATA_DIR`` moves the root)."""
+    return data_root() / "harness" / FILE_NAME
+
+
+def code_digest(code: str) -> str:
+    return hashlib.sha256(code.encode("utf-8", errors="surrogatepass")).hexdigest()
+
+
+NOT_DELETED = "changed since it was saved; not deleted"
+
+
+class ReviewChanged(Exception):
+    """The displayed set changed before a late choice could be applied."""
+
+
+def discard(store, row: dict) -> str | None:
+    """Delete the pack a pending row names, only when it is still the tool that was saved: a user
+    pack whose code has the recorded digest. Returns None when it was deleted, else why not.
+    A built-in pack is never deleted or hidden: next to one, only the user file is removed."""
+    name = row["name"]
+    origin, path = pack_origin(store, name)
+    if origin != "user" or path is None:
+        return NOT_DELETED
+    tool = store.load(name)
+    if tool is None or code_digest(tool.code_template or "") != row.get("code_sha256"):
+        return NOT_DELETED
+    if tool_name_problem(name) is None and (Path(store.builtin_dir) / f"{name}.yaml").exists():
+        path.unlink()  # ToolStore.delete would leave a .disabled marker that hides the built-in
+        store.usage.forget(name)  # the written tool's failures must not count against the built-in
+    else:
+        store.delete(name)
+    return None
+
+
+class NewTools:
+    def __init__(self, path: Path | str | None = None):
+        self.file = LockedJsonFile(path if path is not None else default_path())
+        self.kept_file = LockedJsonFile(self.file.path.with_name("kept_tools.json"))
+
+    @staticmethod
+    def _rows(document: dict) -> list[dict]:
+        rows = document.get("tools")
+        return [row for row in rows if isinstance(row, dict) and isinstance(row.get("name"), str)
+                and isinstance(row.get("description"), str)] if isinstance(rows, list) else []
+
+    @staticmethod
+    def _read(file, missing):
+        try:
+            return json.loads(file.path.read_text(encoding="utf-8-sig"))
+        except FileNotFoundError:
+            return missing
+
+    def pending(self, *, strict=False) -> list[dict]:
+        """The unreviewed tools, oldest first. Grant checks require a readable list."""
+        try:
+            document = self._read(self.file, {"tools": []})
+            if not isinstance(document, dict) or not isinstance(document.get("tools"), list):
+                raise ValueError("Invalid pending tool list.")
+            rows = self._rows(document)
+            if len(rows) != len(document["tools"]):
+                raise ValueError("Invalid pending tool row.")
+            return rows
+        except (ValueError, OSError, RecursionError):
+            if strict:
+                raise
+            return []
+
+    @staticmethod
+    def _digests(document):
+        if not isinstance(document, dict) or any(
+            tool_name_problem(name) or name != name.casefold() or not isinstance(digest, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", digest) for name, digest in document.items()
+        ):
+            raise ValueError("Invalid kept tool record.")
+        return document
+
+    def kept(self):
+        return self._digests(self._read(self.kept_file, {}))
+
+    def _update_kept(self, name, digest):
+        with self.kept_file.locked(required=True):
+            try:
+                rows = self._digests(self.kept_file.read_for_update())
+            except ValueError:
+                rows = {}  # no entry from a malformed document carries forward
+            name = name.casefold()
+            if digest is None:
+                if name not in rows:
+                    return False
+                del rows[name]
+            else:
+                rows[name] = digest
+            self.kept_file.write(rows)
+            return True
+
+    def _template_digest(self, store, name):
+        if problem := tool_name_problem(name):
+            raise ValueError(problem)
+        origin, path = pack_origin(store, name)
+        tool = store.load(name) if origin == "user" and path is not None else None
+        if not tool or not isinstance(tool.code_template, str) or not tool.code_template.strip():
+            raise ValueError("Trust requires an installed user tool with a readable template.")
+        return code_digest(tool.code_template)
+
+    def trust(self, store, name, *, pending=None):
+        if pending is None:
+            self._update_kept(name, self._template_digest(store, name))
+            return
+        if pending.get("name") != name:
+            raise ValueError("Review row changed since the tool was saved.")
+        _, refused = self.review_selection(store, [pending], [name], late=False, limit=1)
+        if refused:
+            raise ValueError(refused[name])
+
+    def review_selection(self, store, shown, keep, *, late, limit):
+        not_deleted, not_kept = {}, {}
+        with self.file.locked(required=True):
+            rows = self.pending(strict=True)
+            if late and rows[:limit] != shown:
+                raise ReviewChanged
+            for row in shown:
+                name = row["name"]
+                if row not in rows:
+                    (not_kept if name in keep else not_deleted)[name] = "Review row changed since the tool was saved."
+                    continue
+                if name in keep:
+                    try:
+                        digest = self._template_digest(store, name)
+                        if digest != row.get("code_sha256"):
+                            raise ValueError("Template changed since the tool was saved.")
+                        self._update_kept(name, digest)
+                    except ValueError as exc:
+                        not_kept[name] = str(exc)
+                        continue
+                else:
+                    self.untrust(name)
+                    if why := discard(store, row):
+                        not_deleted[name] = why
+                rows.remove(row)
+            self.file.write({"tools": rows})
+        return not_deleted, not_kept
+
+    def untrust(self, name):
+        if problem := tool_name_problem(name):
+            raise ValueError(problem)
+        return self._update_kept(name, None)
+
+    def add(self, *, name: str, description: str, task: str, code: str) -> dict:
+        row = {"name": name, "description": description, "task": task,
+               "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+               "code_sha256": code_digest(code)}
+        with self.file.locked():
+            rows = [r for r in self._rows(self.file.read_for_update()) if r["name"].casefold() != name.casefold()]
+            self.file.write({"tools": [*rows, row]})
+        return row
+
+    def remove(self, names) -> None:
+        gone = {name.casefold() for name in names}
+        if not gone:
+            return
+        with self.file.locked():
+            rows = self._rows(self.file.read_for_update())
+            self.file.write({"tools": [r for r in rows if r["name"].casefold() not in gone]})

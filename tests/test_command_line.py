@@ -48,6 +48,29 @@ def writes(fake):
     return [r for r in fake.requests if "Wall.Create(document" in r.get("params", {}).get("code", "")]
 
 
+def test_chat_warns_before_config_and_accepts_short_key_in_grid_spacing(cli, model, monkeypatch, tmp_path):
+    """Mutation: print the startup note late or twice, or reject a short key in ordinary streamed text."""
+    (tmp_path / "models.yml").write_text("models: {main: {base_url: https://fake.example, model: main, "
+                                        "api_key_env: FAKE_GRID_KEY}}\nroles: {planner: main, reviewer: main}")
+    monkeypatch.setenv("FAKE_GRID_KEY", "x")
+    model.turns.append(text_turn("Grid spacing is 600 x 600."))
+    result = cli("chat", stdin="Grid spacing?\n/quit\n")
+    assert result.code == 0 and "Grid spacing is 600 x 600." in result.out
+    note = "FAKE_GRID_KEY is too short to be treated as a secret and will not be hidden in output."
+    assert result.err.splitlines()[:2] == [note, "Unused model roles: reviewer"]
+    assert result.err.count(note) == 1 and note not in result.out
+
+
+def test_call_warns_for_short_environment_key_without_loading_models(cli, model, monkeypatch, tmp_path):
+    """Mutation: skip the note on call, leak the key, or make structured calls depend on the models file."""
+    monkeypatch.setenv("LLM_API_KEY", "fake007")
+    (tmp_path / "models.yml").write_text("invalid: [")
+    result = cli("call", "query_levels", "--dry-run", "--json")
+    note = "LLM_API_KEY is too short to be treated as a secret and will not be hidden in output."
+    assert result.code == 0 and not model.requests
+    assert result.err.count(note) == 1 and note not in result.out and "fake007" not in result.out + result.err
+
+
 def test_stdin_and_environment_example(cli, model):
     model.script("planner", text_turn("There are two levels."))
     result = cli("run", "-", stdin="Which levels are in this model?\n")
@@ -256,7 +279,9 @@ def test_responses_trace_matches_provider(cli, provider, tmp_path):
     result = cli("run", "Test", "--trace-requests", "requests")
     assert result.code == 0
     dump = (tmp_path / "requests/000001.json").read_text(encoding="utf-8")
-    assert json.loads(dump) == {"request": provider.sent[0]["body"], "reply": "OK"}
+    assert json.loads(dump) == {"request": provider.sent[0]["body"], "reply": "OK", "reasoning_text": None,
+                                "reasoning_chars": 0, "text_chars": 2, "finish": "completed", "ended": "completed",
+                                "usage": dict.fromkeys(("input", "output", "cache_read", "cache_write", "reasoning"))}
     assert provider.sent[0]["authorization"] not in dump and FAKE_KEY not in dump
 
 

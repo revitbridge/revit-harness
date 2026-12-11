@@ -12,11 +12,12 @@ uv run revit-harness check --models models.example.yml --harness harness.example
 
 ## Layout
 
-- `engine.py` owns session locking, pending cards, confirmation tokens and execution. `lean.py` runs the planner, meters model calls and reports execution receipts. `lean_context.py` builds the pack index and reads live project facts. `lean_spec.py` binds typed parameters and Revit choices for model cards and structured calls.
+- `written_code.py` checks code the model wrote (duplicate guard, pack validation, sandbox review, compile check), builds its card and saves it after a successful run. `new_tools.py` stores pending reviews and kept template digests.
+- `engine.py` owns session locking, pending cards, confirmation tokens and execution. `lean.py` runs the planner, meters model calls and reports execution receipts. `lean_context.py` builds the pack index, reads live project facts and remembers execution results. `lean_spec.py` binds typed parameters and Revit choices for model cards and structured calls.
 - `models.py` resolves the planner and named model entries. `profiles.py` loads lean variants and budgets. `llm.py` implements the model transport. `trace.py` records usage and optional redacted request bodies.
 - `ports.py` binds dependencies to the consuming task. `local.py` implements the Revit port, `packs.py` adapts bridge pack data and `direct_reads.py` executes built-in read-only packs. Tests use a private TCP fake in `tests/fake_revit.py`.
 - `session.py` holds bounded conversation state. `questions.py` verifies form answers. `entry.py` supplies client approval hints. `events.py` serializes events and `driver.py` composes form replies and turn outcomes.
-- `service.py` owns threads, streaming, approval decisions and cancellation. `auto.py` holds structured-call exclusions and the execution budget. `app_server.py` exposes the protocol as JSON-RPC over stdio.
+- `service.py` owns threads, streaming, approval decisions and cancellation. `write_batch.py` binds ordered writes. `cards.py` defines the shared card and prompt size limits. `approval.py` renders the designer prompt for proposal checks and confirmation. `batch_results.py` bounds batch receipts and saves their full evidence on a cut. `auto.py` holds structured-call exclusions and the execution budget. `app_server.py` exposes the protocol as JSON-RPC over stdio.
 - The terminal (`cli.py`, `console.py`), MCP (`mcp_server.py`) and `bench/` are service clients. The bench measures tasks in fresh sessions and compares saved results.
 
 ## Hard constraints
@@ -26,6 +27,11 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
 
 - In the lean loop, no code decides from request text that an unattended write is authorised.
   Only a structured call supplies the tool and values for unattended execution.
+  A calling agent may use `harness_call` for values it worked out. List those
+  supplied parameter names in `derived`. Never present a derived value as stated.
+  On the default direct route use `harness_request` for a sentence the agent
+  cannot map. On the delegate route send the designer's words and context
+  there first. Routing never grants approval.
 
 - Client approval wording belongs in the entry. Visual clients attach through the protocol.
 - Context is turn-local data and never authorizes a write. Only the harness reads
@@ -40,12 +46,287 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
 - Keep FastAPI and Starlette out of core modules. Keep the CLI usable without a web host.
 - Keep MCP SDK imports inside `mcp_server.py`. Only the designer approves a
   write. Request and answer may read Revit and prepare a card. A lean model card
-  requires a human prompt. Structured calls honour the unattended exclusions before contacting Revit
+  requires a human prompt, or the designer's standing grant for that tool given in a prompt
+  (ask mode, this process only, never an excluded tool, never a structured call or written
+  code, only a card whose every value is the tool's declared default or the designer's own
+  selection, not one the assistant set; `traceable` in `mcp_server.py`), or the
+  designer's wider grant for every change, given the same way, which also covers model-chosen
+  values, structured calls and clean written code. Under the wider grant a careful card
+  (`CAREFUL` and `MCPHost.careful`: an excluded tool, a listed hard-to-undo tool, a new tool
+  still pending the designer's review, a user tool without a matching kept digest, a tool whose
+  origin, review files or code cannot be read, and code - written now or stored in a user tool -
+  that may delete, that calls by name, id or parsed text at run time, or
+  that keeps running after the run through an event subscription of any name, a registration,
+  an updater, a timer, a thread, asynchronous dispatch or a continuation) never runs unseen.
+  To execute it under that grant, first return `agent_review_required`, then require
+  `harness_confirm` with the session id, the card id, `review` and a reason.
+  `harness_call` and `harness_code` take no review.
+  A structured write with a derived value shows `source: agent` and `agent:derived`
+  on the card and in the approval prompt. With a per-tool grant or no grant, the
+  designer approves each structured write in ask mode. Conversation and project
+  grants require agent review for derived writes. Without a wide grant, `review`
+  changes nothing. Only built-in packs qualify for read-only handling. Auto and
+  client modes refuse a derived write with `lean_needs_person` before contacting
+  Revit or recording evidence. A reserved run that is refused before it is sent
+  does not count. Both grants end after `MAX_GRANTED_RUNS` runs until renewed
+  in a prompt. Structured calls honour the unattended exclusions before contacting Revit
   and share the MCP server's process-wide unattended execution budget.
+  A read-only `calls` batch takes 1-50 direct built-in reads. Validate all entries before
+  contacting Revit, reject selection targets, and recheck direct-read eligibility
+  at execution. Return one ordered receipt or error per entry and continue after
+  an individual read fails. Limit each returned entry to 20,000 JSON characters
+  and the batch response to 200,000. Mark shortened entries with `cut: true`
+  and the session memory's original-length and shown-length marker. Keep the
+  complete redacted entry in `batch-<evidence_id>.json` beside its ledger.
+  Prune only matching companion files, oldest first, to 200 files and
+  50,000,000 bytes. A pruning failure must preserve the read receipt.
+  Report a companion write failure in `evidence_warning`.
+  A write-only MCP batch takes 1-20 installed, eligible structured writes on
+  one ordered, hashed card. Validate every entry before releasing the card.
+  Refuse mixed reads and writes, careful tools, selection targets, unkept user
+  tools, code and dry runs. Keep complete supplied params and derived marks
+  and complete display lines on a proposal of at most 60,000 JSON characters.
+  Apply the strictest entry's single-call approval rule once, with no per-tool
+  grant option. Check the current project grant when preparing a batch. Its
+  card prompt is the only designer decision for the set. A marked entry under
+  a wide grant requires agent review of the entire card when the grant can
+  cover every entry. Otherwise prompt the designer. Show the entry count in
+  the form title. Show every value, entry, tool and derived mark in the
+  approval prompt. If the complete card or its 30,000-character prompt
+  cannot fit, refuse the batch and ask for fewer writes.
+  Reserve the entire batch before execution in auto mode or when a grant
+  or agent review approved it. Charge only spent tokens. A designer's
+  once or all answer consumes no grant capacity for that batch. Refuse an
+  unaffordable auto batch before issuing a card.
+  Compare the card's starting fingerprint before the first write, even when
+  the document change number matches. Keep
+  each write's document guard, bridge token, preconditions, validators and
+  ledger row. Stamp each attempted entry with one-based batch membership.
+  For subsequent watched entries, compare the current project revision with
+  this batch's preceding post-write observation. On legacy add-ins only the
+  document identity can be verified between entries. Stop on the first
+  failure, document/watcher switch or interrupt between entries. Return ordered
+  done/failed/not_run results, keep completed writes, and bound receipts as
+  for read batches. A partial batch cannot be replayed.
   Keep the card pending if a prompt fails. Client mode requires the owner's
   per-call permission prompt for structured calls. Never accept a caller-provided confirmer.
+  The one exception is the MCP approval prompt in ask mode: it may return `service.Approved`
+  with an identity listed in `Approvals.identities`, and the service records that name for that
+  one approval: `designer:mcp-grant` or `designer:mcp-call-grant` for a run under the designer's
+  conversation grant without a prompt, `designer:mcp-project-grant` or
+  `designer:mcp-call-project-grant` under a project grant, and `agent:mcp-review` for a careful
+  card the calling agent reviewed. The caller never supplies the name; the agent's reason is kept
+  in `MCPHost.agent_reviewed`.
+- Written code (`write_code`, `harness_code`) reaches a card only after the duplicate guard,
+  the sandbox review and the add-in's compile check; never skip the check when the add-in
+  lacks it. A code card uses the bridge's `execute_code` action, is a model card, is never
+  `traceable` and never runs in the auto, client or never modes or with `run --yes`; under the
+  designer's grant for every change, code that passes every check runs and is reported. A code
+  card shows the whole executed body, up to 120 lines, 8000 characters and 400
+  characters per code line. Parameter defaults and supplied values take up to
+  4000 JSON characters each and 16000 in total per call, including each batch entry.
+  Show the full values on the card and in the approval form. When placeholder
+  expansion would exceed the code limits, bind strings through the existing
+  code argument array. Refuse a long value in a constant context or a static
+  function that cannot capture the array, naming its parameter. Use C# line
+  terminators for code numbering, limits and agent review excerpts.
+  Sandbox-review the inline default rendering as well as the executed body.
+  Compile-check the body with the same arguments that execution receives.
+  In the card and approval form, show the summary, code digest and whole body
+  before parameter values, with indices for bound arguments. Prefix each displayed
+  code line with two spaces, its one-based number aligned to the last number,
+  and `: `. Use the same numbering for agent review excerpts. Wrap with
+  `    | ` and no number. Preserve escapes, including `\s{N}`, across wraps.
+  For singles and batches, cap the displayed prompt at 30,000 characters and the
+  measured card at 60,000 JSON characters, including source evidence even when
+  supplied values fit the input limits. Exclude the volatile `confirm` metadata
+  and Revit's bounded selection IDs in the selection record and its picker binding
+  from the card measurement. Measure the preview, count and all caller-supplied
+  IDs. Hash and ticket the full spec. A single reviewed structured call can
+  bind a built-in ID-list picker that defaults to the current selection. Refuse
+  oversized proposals with the measured size, limit and advice to shorten or
+  split the data. Recheck the limits before approval.
+  Refuse a request that contains a key `Ports.known_secrets()` returns, typed plainly
+  or spelled with character escapes; an embedding host with other keys sets `Ports.secrets`. Save code as a tool only after a
+  successful run, and record it for the designer's review. The profile flag `write_code` says
+  whether written code may run at all; `Entry.planner_code` enables a harness model to write it
+  (off by default under MCP direct and `app-server`, on under MCP delegate;
+  `--planner-code` enables it and MCP accepts `--no-planner-code`). When planner code
+  is off, the planner can call `no_tool_fits` and the caller submits code. With planner code on
+  and `roles.coder` configured, that function hands the designer's request, planner brief and
+  bounded host facts to the coder. Only the coder receives `write_code` and its repair
+  diagnostics. Redact known keys in message text at the shared planner, coder and looker
+  request boundary. Accept model keys and bridge tokens of any length at their endpoints.
+  Only register keys of eight or more characters for redaction, including host-supplied keys.
+  For shorter values, commands that load models name the variable on stderr at startup.
+  Keep these notes in `doctor` and `harness_status`. Warn about short keys from
+  `Ports.secrets` once per supplied set without including their values. Structured CLI
+  calls also report short environment keys. Keep readiness independent of key length.
+  Accept short placeholders in successful model replies and suppress HTTP error bodies
+  that echo any key.
+  Without a coder role, preserve the planner's request bytes except for redaction.
+  An embedding model port can opt in with `coder_configured` and `resolve("coder")`.
+  Braces in written code that name
+  no declared parameter are the author's C#: never refuse them, and render the first run from
+  the code as submitted (`written_code.shielded` respells them only in the saved template).
+  A planner or coder reply cut at its output limit ends the turn as `planner_output_cut`; never run or
+  resend it. `TurnOptions.planner_budget` bounds their combined model-call time per turn (60 s under
+  MCP direct and `app-server`, 300 s under MCP delegate, owner flag `--planner-budget`, never a client argument): at the budget
+  the call is cancelled, its stream closed, and the turn ends as a `planner_stopped` event, not an
+  error. Never put a `yield` inside the deadline in `Turn.completion`. `harness_tools` reads pack
+  files only: no model, no Revit, no session, no ledger. Discard deletes a pack only while it
+  is still the user tool that was saved, and never hides a built-in. On a client that shows
+  forms, only the designer's own form answer discards a tool.
+  One required multi-select shows up to 20 pending tools, all selected. An accepted
+  selection keeps those tools and discards the other displayed tools. An expired
+  review ticket leaves them pending until an explicit retry.
+  Only a keep selected in the client form or the owner's `tools --trust NAME` records trust.
+  A form keep must match the pending row and its saved template digest. A mismatch
+  leaves the row pending and reports the reason under `not_kept`. The owner trusts the current file.
+  Atomically store casefolded names and template SHA-256 digests in `kept_tools.json` next to
+  `new_tools.json`. A relayed keep clears the pending row without granting trust. A fresh
+  save must not inherit a previous keep. Unreadable review files authorize no user tools.
+- Both stdio servers queue diagnostics off the event loop. Duplicate fd 2 before starting the
+  writer and write UTF-8 bytes through its private descriptor. A failed write drops the line.
+  Bound the exit flush to one second, including when interpreter shutdown flushes stderr.
+- Count plain non-image reasoning as it arrives. Keep text only for request capture, up to
+  400,000 characters per call, and drop an unfinished key at the cut.
+- A session keeps its last `EXECUTIONS_KEPT` card runs and `EXECUTIONS_KEPT` direct reads.
+  Replace an earlier record with the same non-null call digest and preserve run
+  order across both groups. The session keeps their parameters and results (bounded, redacted,
+  marked as host data) and shows them to the planner on every later turn. For the same tool,
+  values, selection and project fingerprint as a successful execution, remind the planner
+  once per turn with `already_ran` and the earlier result. An explicit `repeat: true` or a
+  second identical proposal in the same turn bypasses the reminder. Direct readers run
+  again and supply the next reminder's result. Calls requiring a card produce one.
+  Every non-direct-read attempt in any session
+  advances the shared write counter before execution, including attempts that fail.
+  A reminder requires an unchanged count, no overlapping write and an age of at most
+  `REPEAT_READ_SECONDS` (300 seconds) on the bound monotonic clock. Keep the timestamp, counter
+  and call digest private.
+- Share one project snapshot across sessions. Discover `document_changes`
+  per connection. With the feature, check the add-in's watcher, document and
+  change number on every independent use. A validated read batch may share
+  its state poll while the local write count, connection and cached document
+  remain valid. Check the document inside each reader's own request. Check
+  the view ID when refreshing planner facts. The selection counter only
+  refreshes planner context and picker caches.
+  A null selection counter requires a fresh planner selection read. Read live
+  selection membership and document identity together whenever a card binds
+  or confirms a selection. Collect increments from
+  the last applied revision. Refresh the full snapshot on uncertainty. Keep
+  the applied revision when observing a successful write's new state.
+  Without the feature, reuse for five seconds or through the validated batch.
+  In that mode, write attempts, failed requests, reconnects and observed
+  document switches invalidate the snapshot. Local direct reads verify document
+  identity in their execution callback. At pack and code confirmation compare
+  the card fingerprint and document ID with fresh observations. Local writes
+  reuse the bridge's own precondition and ledger probes for the comparison.
+  A matching view card stamp can save the extra snapshot before opening the view.
+  Stamp client-written code cards like planner code cards. Check the approved
+  document ID inside each local pack or code write before running its body.
+  Reread pack defaults from disk and preserve bridge preconditions, live
+  validators, and the receipt and ledger verdict. Store the document-state
+  basis beside the ledger fingerprint. Identify document metadata supplied
+  from a snapshot and record its age at dispatch, including on legacy add-ins.
+  Mark a reused batch poll with basis `batch`. Omit absent card stamps when serializing.
+- Each route's MCP instructions are the whole operating protocol for the calling agent and stay under
+  2500 characters. Preserve the direct instructions and tool descriptions byte for byte. Delegate
+  returns final text and complete forms and cards. Keep intermediate read results with the planner,
+  including on exhaustion and repeats. Delegate reports write execution and the last failed tool run
+  independently of model text. Every delegate stop names its `stop_code`. Its `next`
+  directs the caller to take over or report to the designer. Before issuing a stop, check the live session's
+  ready card and open question. Check a pending card's confirmation reason in the
+  current request context. A standing block directs the caller to decline and says
+  why. Only delegate remembers a standing prompt or engine refusal for the
+  proposal that failed. Direct MCP and the app host retry confirmation.
+  `--route delegate` is experimental, has not been run against real calling
+  agents, and relies on instructions alone to prevent unattended takeover of a
+  refused change, decline a replaced card or form, and mark derived values.
+  A transient confirmation refusal says what must change before retrying.
+  On delegate, a prompt error from a client that can ask is transient once per
+  card and connection, and budget held by a running write gives the transient
+  `auto_budget_pending`.
+  Auto and never end a model write with a report to the designer, on both the
+  card and its decline. In auto mode, "never take over that change" is a text-only
+  rule. Dismissing a card clears its remembered refusal. In client mode,
+  `client_approves` directs the caller to decline the planner's card and submit its
+  own eligible structured call for the client's permission prompt. The caller's
+  own code card is never replaced that way. In ask mode
+  without a client prompt or an available window, report the approval problem
+  for writes. Reads can still run. Only delegate decline can close a form.
+  A stop with an open form hands off and identifies the form
+  and session. Answering it needs the planner. Decline the form if the caller's
+  own call replaces the request.
+  Keep the previous profile when a requested profile is unknown or its model is
+  unconfigured. On handoff, identify up to five pending cards in the connection's
+  other live sessions in structured rows with their task text and count the rest.
+  Keep model-authored task text out of `next`. Tell the caller to decline
+  a card if its own call replaces it. Only listed planning and host failures permit
+  a handoff. Caller errors give retry instructions. A last-call handoff keeps its bounded reason and nearest tools.
+  Read code cards against the requested change before confirming. A result that needs a next step says it in `next`; no rule may depend on a
+  prompt the designer pastes.
+- Ask for approval in the MCP client: a request during the call for clients before
+  protocol 2026-07-28, an `input_required` result for later ones. A single-choice
+  task clarification form is asked the same way and never approves. A card approval
+  has one decision field for decline, execute once and any eligible grant choices.
+  In ask mode prompt once before the first request, single structured write or written
+  code when no grant applies, before planning. Single direct built-in reads and read
+  batches skip approval setup even while a mode form is open.
+  Only the designer's approval-mode form can create a project grant. Decline or close means
+  ask each time. Resolve the complete project from client-declared file roots. Offer the project
+  choice only for eligible roots and a writable store. Exclude the user's home, shallow
+  roots, UNC share roots and whole-volume mount roots. Normalize the machine's
+  short hostname, its own `socket.getfqdn()` and numeric loopback aliases,
+  including short IPv4 forms. Map those drive shares to local paths before
+  checking the root. Never resolve the client-supplied host through DNS.
+  Show the full folder paths in the form. Store the digest and
+  redacted leaf labels, client and creation time outside repositories. Project grants expire
+  after 30 days. A creation time more than a day ahead is invalid. An unreadable or
+  corrupt grant store authorizes nothing. Back up malformed data on update, retain
+  valid unexpired rows and match revocations only against those rows. A corrupt
+  pending marker withholds all grants. Omit the project option if the marker is
+  corrupt or unwritable. Revoke-all replaces a corrupt marker under the writer
+  lock and removes the grant rows. Conversation and project grants for everything use the existing
+  careful-card checks and session run limit. Without client forms keep the previous approval
+  behavior. Bound client form waits and open form tickets to `FORM_WAIT_SECONDS` (120 by default,
+  owner flag `mcp --form-wait`, 0 disables). A timeout leaves the decision pending.
+  On legacy clients keep the listener and its answer for up to `FORM_LATE_SECONDS`
+  (1800) from the end of the original wait. Tell the caller to repeat the call
+  within that deadline. Match the displayed pending rows, the undecided mode's roots,
+  project and grant state, or the live session and pending question ID. Revocation,
+  expiry pruning and re-grant invalidate a held mode choice for the affected project.
+  Replace the grant rows before writing revisions. A revision failure leaves a
+  revoke effective, an unfinished allow ineligible and the history unknown until
+  a successful update. Report the completed revoke and the failed revisions
+  file to the owner. Missing revisions with an existing grant file also make
+  the history unknown. Two missing files identify a clean first run.
+  Dismissal clears its held forms. A repeated call starts fresh when the original
+  session or pending item is gone. Apply a write decision only on foreground confirmation
+  of the same session, card ID and exact prompt. A grant cannot supersede an
+  outstanding decision. Record late declines. Stop listeners at connection shutdown.
+  On ticket clients an expired ticket requires an explicit retry for a new form. Before
+  the mode choice it releases the conversation lock without planning. A ticket-based reply
+  requires a one-time ticket this server issued for that session. Approval requires the
+  same card, exact prompt text and offered decision schema. On an unexpired ticket,
+  a change to the card or its text requires a fresh prompt for any reply. If only the
+  choices change, honor a decline or missing decision. Show the current
+  prompt for any other decision before applying a grant or routing to agent review.
+  A card prompt's non-accept reply sooner than `UNSHOWN_SECONDS` (2) on
+  the bound monotonic clock after the prompt was sent, is the client's own reply: never the
+  designer's decision, never an approval or grant. Remember it for the connection and ask that
+  connection's later cards without the client. An accept is handled the same at any speed. The harness window
+  (`window.py`) is an owner opt-in (`REVIT_HARNESS_WINDOW=1`), ask mode only, used when the
+  client cannot ask or did not show the prompt. It shows the whole prompt up to the prompt cap,
+  scrollable and read-only, offers only execute once or Cancel, has Cancel as the default and no
+  keyboard shortcut that approves, stays in front, and runs off the event loop. Where Tk cannot
+  build it, the message box asks within its own limit. A card too long for the window is refused as
+  `prompt_too_long`, and a prompt the client did not show, with no window, as `client_did_not_show`:
+  never as declined, and the card stays pending. Tests never open a real window.
 - Once a write starts, let it finish. Retry cancellation of interruptible work
   until the producer exits, including when a stream closes.
+- With `--trace`, append one content-free phase timing row per MCP `harness_call`
+  invocation. Label MCP model usage and timing rows with the server route. Keep timing rows out of model usage accounting.
 - App-server approval mode comes only from the owner's command line and defaults
   to `none`. There is no unattended mode. In `person` mode the server trusts the
   client program to approve a card only after a person acts on it. A write sent
@@ -55,6 +336,6 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   from `--client-name` if supplied, otherwise from the client's `initialize`.
 - Use httpx for OpenAI-compatible HTTP. Do not use a vendor LLM SDK.
 - Access Revit only through the published `revit_bridge` package.
-- Read API keys only from the environment. Never put a key in a file, log, event or trace.
+- Read configured API keys only from the environment. Redact known secrets in files, logs, events and traces.
 - Use ASCII typographic symbols in code. Preserve functional Chinese literals.
 - The only Markdown files are README.md, CHANGELOG.md and CLAUDE.md.

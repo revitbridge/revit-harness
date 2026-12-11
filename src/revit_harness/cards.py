@@ -1,20 +1,96 @@
 """Render approval fields without letting their contents create card lines."""
+import hashlib
 import json
 import re
+import unicodedata
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
-from revit_bridge.spec.models import Source, TaskSpec
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator
+from revit_bridge.capabilities.template import CODE, Lexer
+from revit_bridge.snapshot.selection import MAX_SELECTION
+from revit_bridge.spec.models import ParamBinding, Source, TaskSpec
+from revit_bridge.spec.rules import validate_spec
 
+from revit_harness.document_changes import DocumentStamp
 from revit_harness.errors import ApiError
+from revit_harness.questions import MAX_OPTION_INTEGER
 
 
 TASK_LIMIT = 300
 VIEW_NAME_PREVIEW = 200
+DESCRIPTION_LIMIT = 500      # characters of a written tool's description
+# A code card shows the whole code it runs. Code past these limits gets no card at all.
+CODE_CARD_LINES = 120
+CODE_CARD_CHARS = 8000
+CODE_LINE_CHARS = 400
+VALUE_CHARS = 4000
+CALL_VALUE_CHARS = 16000
+PROMPT_CHARS = 30_000
+CARD_CHARS = 60_000
+VALUE_LIMITS = (f"Parameter defaults and supplied values take up to {VALUE_CHARS} JSON characters each "
+                f"and {CALL_VALUE_CHARS} in total per call.")
+CODE_LIMITS = (f"Written C# allows up to {CODE_CARD_LINES} lines, {CODE_CARD_CHARS} characters "
+               f"and {CODE_LINE_CHARS} characters per line.")
+WRITTEN_BY_MODEL = "Written by the model"
+CODE_DELETES = "This code deletes"
+CODE_OPAQUE = "This code calls by name at run time: the harness cannot read through it"
+_UNICODE_ESCAPE = re.compile(r"\\u([0-9a-fA-F]{4})|\\U([0-9a-fA-F]{8})")
+CODE_LINGERS = "This code keeps running after this run"
+_DELETES = re.compile(r"delete|purge|remove|erase|ungroup|disassemble", re.I)
+# Late binding: a call whose target is a string, a number or a value built at run time (reflection,
+# a Revit command looked up by id, an enum parsed from text), so the words above need not appear.
+_OPAQUE = re.compile(
+    r"\b(?:Get(?:Runtime)?(?:Method|Member|Field|Propert(?:y|ie)|Constructor|Event)s?|GetTypeInfo|InvokeMember"
+    r"|Invoke|DynamicInvoke|CreateDelegate|CreateInstance|MethodInfo|MethodBase|MemberInfo|Expressions?|dynamic"
+    r"|Activator|Reflection|Assembly|Type\s*\.\s*GetType"
+    r"|PostCommand|RevitCommandId|PostableCommand|LookupCommandId|LookupPostableCommandId"
+    r"|Enum\s*\.\s*(?:Parse|TryParse|ToObject))\b",
+    re.I)
+# Code that outlives the approved run: an event subscription, an external event or an updater
+# runs again later, with nobody approving that run.
+_LINGERS = re.compile(
+    r"\b(?:EventHandler|ExternalEvent|IExternalEventHandler|IUpdater|UpdaterRegistry|AddTrigger|Idling"
+    r"|Document(?:Changed|Opened|Opening|Created|Creating|Saving|Saved|SavingAs|SavedAs|Closing|Closed"
+    r"|Printing|Printed|Synchronizing\w*|Synchronized\w*)|ViewActivat(?:ed|ing)|DialogBoxShowing"
+    r"|FailuresProcessing|ControlledApplication)\b",
+    re.I)
+# The shape of a subscription or of work handed to later, whatever the event is called: a member
+# that gets a handler added (a lambda, a delegate, a new handler, a method group), any event
+# arguments type, any Register...( call, a failures processor, a timer, a continuation or a thread.
+# An ordinary `label.Text += suffix;` matches too: that only makes the card one a person or the
+# reviewing agent reads.
+_LINGERS_SHAPE = re.compile(
+    r"\.\s*@?\w+\s*\+=\s*(?:\(|async\b|delegate\b|new\b|\w+\s*=>|@?[A-Za-z_][\w.\s]*;)"
+    r"|\b\w*EventArgs\b|\bRegister\w*\s*\(|\bI\w*Failures\w*Processor\b"
+    r"|(?-i:\b(?:Timer|Thread)\b)|ContinueWith|ThreadPool|\b(?:BeginInvoke|Threading|IProgress|GetAwaiter"
+    r"|OnCompleted|SynchronizationContext|PeriodicTimer|await)\b|\bProgress\s*<|\bTask\s*\.\s*(?:Run|Factory)\b",
+    re.I)
+_BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.S)
+_COMMENTS_AND_DIRECTIVES = re.compile(r"/\*.*?\*/|//[^\r\n]*|^[^\S\r\n]*\#[^\r\n]*", re.S | re.M)
 
 
 def compact(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def value_size_problems(items):
+    """Count each effective value's JSON spelling once, including string quotes and escapes."""
+    problems = []
+    total = 0
+    advice = "Split the data across several parameters or several calls"
+    for label, value in items:
+        try:
+            size = len(json.dumps(value, ensure_ascii=False, allow_nan=False))
+        except (TypeError, ValueError, RecursionError):
+            problems.append(f"{label} must be a JSON value")
+            continue
+        total += size
+        if size > VALUE_CHARS:
+            problems.append(f"{label} has {size} characters as JSON; the limit is {VALUE_CHARS}. {advice}")
+    if total > CALL_VALUE_CHARS:
+        problems.append(f"the parameter values total {total} characters as JSON; the limit is {CALL_VALUE_CHARS}. "
+                        "Split the data across several calls")
+    return problems
 
 
 def one_line(value, limit):
@@ -64,6 +140,43 @@ def line_json(value, **options):
     return "".join(ch if ch.isprintable() else json.dumps(ch)[1:-1] for ch in text)
 
 
+def _check_display_size(label, size, limit):
+    if size > limit:
+        raise ApiError(422, "invalid_args", f"The displayed {label} has {size} characters; the limit is {limit}. "
+                       "Use shorter values or fewer values per call. For a batch, split it across calls "
+                       "(send fewer writes per batch).")
+
+
+def bound_card(card, *, clean=None):
+    # Measure stable proposal data. Confirmation availability belongs to the current host/status.
+    measured = {key: value for key, value in card.items() if key != "confirm"}
+    spec = measured.get("spec", {})
+    if selection := spec.get("selection"):
+        # bind_card records provenance when it copies Revit's selection into a picker.
+        # Keep all other fields, including the preview, evidence and any caller-supplied IDs.
+        parameters = []
+        for binding in spec["parameters"]:
+            if (binding["name"] in ("element_id", "element_ids") and binding["source"] == "tool"
+                    and binding["evidence"] == "tool:current_selection"):
+                binding = {**binding, "value": ""}
+            parameters.append(binding)
+        measured["spec"] = {**spec, "selection": {**selection, "element_ids": []}, "parameters": parameters}
+    if clean:
+        measured = clean(measured)
+    _check_display_size("card as JSON", len(line_json(measured)), CARD_CHARS)
+    return card
+
+
+def bound_prompt(prompt):
+    _check_display_size("approval prompt", len(prompt), PROMPT_CHARS)
+    return prompt
+
+
+def single_card(spec, data):
+    return bound_card({**data, "spec": spec.model_dump(mode="json"), "card": spec.card(confirmation=False),
+                       "card_id": spec.spec_hash()})
+
+
 def checked_lines(fields):
     text = "\n".join(fields)
     # Comparing the fields also catches a trailing separator and CR followed by LF.
@@ -73,14 +186,61 @@ def checked_lines(fields):
     return text
 
 
+def wrapped_field(field):
+    """Wrap one escaped approval field. Only the renderer can start a continuation line."""
+    width = 400
+    continued = "    | "
+    if len(field) <= width:
+        yield field
+        return
+    prefix, start = "", 0
+    # A real space count fits in a string length. Arbitrarily long digit strings are ordinary text.
+    for token in re.finditer(r"\\(?:u[0-9a-fA-F]{4}|s\{[0-9]{1,19}\}|.)|.", field, re.DOTALL):
+        if len(prefix) + token.end() - start > width:
+            yield prefix + field[start:token.start()]
+            prefix, start = continued, token.start()
+    yield prefix + field[start:]
+
+
 def defaults_line(items, chinese):
     return ("工具默认值: " if chinese else "Pack defaults: ") + ", ".join(items)
 
 
+class AgentBinding(ParamBinding):
+    source: Literal["agent"]
+    evidence: Literal["agent:derived"]
+    choice_evidence: str | None = None
+
+    def bridge_binding(self):
+        # The bridge checks Revit choices and accepts explicit non-designer values as preferences.
+        return ParamBinding(name=self.name, value=self.value, unit=self.unit, display=self.display,
+                            source=Source.tool if self.choice_evidence else Source.preference,
+                            evidence=self.choice_evidence or "preference:agent_derived")
+
+
+def validate_pack_spec(spec, pack):
+    if any(isinstance(p, AgentBinding) for p in spec.parameters):
+        bindings = [p.bridge_binding() if isinstance(p, AgentBinding) else p for p in spec.parameters]
+        spec = spec.model_copy(update={"parameters": bindings})
+    return validate_spec(spec, pack)
+
+
 class CardSpec(TaskSpec):
+    snapshot_document_id: str | None = None
+    snapshot_document_state: DocumentStamp | None = None
+    parameters: list[ParamBinding | AgentBinding]
     # Defaults absent from the execution projection still belong to the approved card.
     omitted_defaults: dict[str, Any] = Field(default_factory=dict)
     card_hint: str = ""
+
+    @model_serializer(mode="wrap")
+    def serialize_card(self, handler):
+        fields = handler(self)
+        if self.snapshot_document_id is None:
+            fields.pop("snapshot_document_id", None)  # Preserve historical card hashes.
+        if self.snapshot_document_state is None:
+            fields.pop("snapshot_document_state", None)
+        return fields
 
     @field_validator("task")
     @classmethod
@@ -109,7 +269,7 @@ class CardSpec(TaskSpec):
         if self.action.kind == "run_tool":
             fields.append(f"Tool: {escape_controls(self.action.tool or '')} (run_tool)")
         else:
-            fields.append(f"Code: execute_code ({len((self.action.code or '').splitlines())} lines)")
+            fields.append(f"Code: execute_code ({len(csharp_lines(self.action.code or ''))} lines)")
         fields.append("Parameters:" if self.parameters else "Parameters: none")
         names = [escape_controls(p.name) for p in self.parameters]
         width = max(map(len, names), default=0)
@@ -117,7 +277,7 @@ class CardSpec(TaskSpec):
             shown = p.display or card_json(p.value)
             if p.unit and (unit := escape_controls(p.unit)) not in shown:
                 shown += " " + unit
-            source = p.source.value
+            source = p.source if isinstance(p, AgentBinding) else p.source.value
             if p.evidence != source:
                 source += f" ({escape_controls(p.evidence)})"
             fields.append(f"  {name.ljust(width)} = {shown.ljust(28)} source: {source}")
@@ -144,6 +304,7 @@ class CardSpec(TaskSpec):
 
 
 class OpenViewAction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     kind: Literal["open_view"]
     name: str
 
@@ -155,19 +316,194 @@ class OpenViewAction(BaseModel):
         return value
 
 
+class OpenViewByIdAction(OpenViewAction):
+    view_id: int = Field(strict=True, gt=0, le=MAX_OPTION_INTEGER)
+    view_type: str
+    document_id: str = Field(min_length=1)
+
+
+def view_preview(value):
+    shown, complete = escaped_prefix(value, VIEW_NAME_PREVIEW, escape="", edge_spaces=True)
+    return shown if complete else shown + f" ... ({len(value)} characters)"
+
+
 class OpenViewSpec(CardSpec):
-    action: OpenViewAction
+    action: OpenViewByIdAction | OpenViewAction
 
     def execution_projection(self):
         # A native command and a pack of the same name have distinct gate tokens.
         return self.action.model_dump()
 
     def card_fields(self):
-        name = self.action.name
-        shown, complete = escaped_prefix(name, VIEW_NAME_PREVIEW, escape="", edge_spaces=True)
-        if not complete:
-            shown += f" ... ({len(name)} characters)"
+        shown = view_preview(self.action.name)
+        if isinstance(self.action, OpenViewByIdAction):
+            shown = f"id {self.action.view_id}, {view_preview(self.action.view_type)} - {shown}"
         fields = ["Activate view: " + shown]
+        if self.card_hint:
+            fields.append(escape_controls(self.card_hint))
+        return fields
+
+
+def _readable(code):
+    """The text as the C# compiler reads it: a unicode escape names its character and format
+    characters drop out."""
+    def decoded(match):
+        point = int(match[1] or match[2], 16)
+        return chr(point) if point < 0x110000 and not 0xD800 <= point <= 0xDFFF else match[0]
+
+    return "".join(ch for ch in _UNICODE_ESCAPE.sub(decoded, code) if unicodedata.category(ch) != "Cf")
+
+
+def code_deletes(code):
+    """Whether written code may delete: a textual check that errs on the side of yes. It looks for
+    delete, purge, remove, erase, ungroup or disassemble anywhere, a comment or a string included, in the text
+    as typed and as the compiler reads it."""
+    return bool(_DELETES.search(code) or _DELETES.search(_readable(code)))
+
+
+def code_opaque(code):
+    """Whether written code calls something the text does not name: reflection, a delegate made
+    from a name, an expression tree, ``dynamic``, a Revit command looked up by id or an enum
+    parsed from text. Such code can delete without saying so."""
+    return bool(_OPAQUE.search(code) or _OPAQUE.search(_readable(code)))
+
+
+def code_lingers(code):
+    """Whether written code may leave something running after the approved run: an event
+    subscription (to any event, recognised by its shape), an external event, an updater, a
+    registration, a timer, a continuation or a thread. It reads the text as typed and as the
+    compiler reads it, including shapes split by comments and preprocessor lines."""
+    for text in (code, _readable(code)):
+        if (_LINGERS.search(text) or _LINGERS_SHAPE.search(text)
+                or _LINGERS_SHAPE.search(_BLOCK_COMMENT.sub(" ", text))
+                or _LINGERS_SHAPE.search(_COMMENTS_AND_DIRECTIVES.sub(" ", text))):
+            return True
+    return False
+
+
+_NUMBER = r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?[fFdDmMuUlL]*"
+_NUMBER_LIST = re.compile(rf"(?<![\w.]){_NUMBER}(?:\s*,\s*{_NUMBER})+(?!\w)")
+
+
+def _mostly_literal(line):
+    literal = 0
+    try:
+        for token in Lexer(line).tokens():
+            if token.context.endswith("string literal"):
+                literal += token.end - token.start
+            elif token.context == CODE:
+                literal += sum(m.end() - m.start() for m in _NUMBER_LIST.finditer(line, token.start, token.end))
+    except ValueError:
+        return False
+    return literal * 2 > len(line.strip())
+
+
+def csharp_lines(code: str) -> list[str]:
+    """Split physical C# lines. A final newline terminates the last displayed line."""
+    lines = re.split(r"\r\n|[\r\n\x85\u2028\u2029]", code)
+    if lines[-1] == "":
+        lines.pop()
+    return lines
+
+
+def code_too_long(code):
+    """Why this code cannot be shown whole on a card, or None."""
+    lines = csharp_lines(code)
+    if len(lines) > CODE_CARD_LINES:
+        return f"it has {len(lines)} lines; the limit is {CODE_CARD_LINES}. Split the work into smaller tools"
+    if len(code) > CODE_CARD_CHARS:
+        return f"it has {len(code)} characters; the limit is {CODE_CARD_CHARS}. Split the work into smaller tools"
+    for number, line in enumerate(lines, 1):
+        if len(line) > CODE_LINE_CHARS:
+            advice = (f"move the data into a parameter (up to {VALUE_CHARS} characters each) or wrap the line"
+                      if _mostly_literal(line) else "wrap the line")
+            return f"line {number} has {len(line)} characters; the limit is {CODE_LINE_CHARS}; {advice}"
+    return None
+
+
+class SavedTool(BaseModel):
+    """What a successful run of written code is saved as: the bridge's pack fields."""
+    model_config = ConfigDict(extra="forbid")
+    name: str
+    description: str = Field(min_length=1, max_length=DESCRIPTION_LIMIT)
+    code_template: str
+    parameters: list[dict] = Field(default_factory=list)
+
+
+class CodeSpec(CardSpec):
+    """A card for code the model wrote: the bridge's ``execute_code`` action plus the tool it is
+    saved as. The action's code is the template rendered with the declared defaults."""
+    save: SavedTool
+
+    @model_validator(mode="after")
+    def check_defaults(self):
+        defaults = [p.get("default") for p in self.save.parameters]
+        problems = value_size_problems((f"the default of parameter {p.get('name')}", p.get("default"))
+                                       for p in self.save.parameters)
+        if problems:
+            raise ValueError(". ".join(problems))
+        if self.action.code_parameters and compact(self.action.code_parameters) != compact(defaults):
+            raise ValueError("The code arguments must match the displayed defaults in declaration order.")
+        return self
+
+    @field_validator("action")
+    @classmethod
+    def require_code(cls, action):
+        if action.kind != "execute_code" or not (action.code or "").strip():
+            raise ValueError("a code card needs execute_code with code")
+        if problem := code_too_long(action.code):
+            raise ValueError("a code card shows the whole code: " + problem)
+        return action
+
+    def deletes(self):
+        return code_deletes(self.action.code)
+
+    def opaque(self):
+        return code_opaque(self.action.code)
+
+    def lingers(self):
+        return code_lingers(self.action.code)
+
+    def code_lines(self, clean=None):
+        """The whole code as card lines. Nothing is cut: longer code gets no card (code_too_long)."""
+        code = self.action.code
+        shown = clean(code) if clean else code
+        lines = csharp_lines(shown)
+        width = len(str(len(lines)))
+        numbered = []
+        for number, line in enumerate(lines, 1):
+            body = "".join(ch if ch.isprintable() else json.dumps(ch)[1:-1] for ch in line.expandtabs(4))
+            numbered.append(f"  {number:>{width}}: {body}")
+        return numbered
+
+    def card_fields(self, clean=None, *, wrap=False):
+        """Number and wrap code on both surfaces. In a form, redact fields first and wrap values too."""
+        tidy = clean or (lambda text: text)
+        fields = [f"Task: {escape_controls(tidy(self.task))}", WRITTEN_BY_MODEL]
+        if self.deletes():
+            fields.append(CODE_DELETES)
+        if self.opaque():
+            fields.append(CODE_OPAQUE)
+        if self.lingers():
+            fields.append(CODE_LINGERS)
+        fields.append(f"Save as tool: {escape_controls(tidy(self.save.name))}")
+        fields.append(f"Description: {escape_controls(tidy(self.save.description))}")
+        code = self.action.code
+        digest = hashlib.sha256(code.encode("utf-8", errors="surrogatepass")).hexdigest()[:16]
+        fields.append(f"Code sha256: {digest}")
+        numbered = self.code_lines(clean)
+        fields.append(f"Code ({len(numbered)} lines):")
+        for line in numbered:
+            fields.extend(wrapped_field(line))
+        if self.save.parameters:
+            items = [f"{escape_controls(tidy(str(p.get('name'))))}="
+                     + escaped_prefix(tidy(json.dumps(p.get("default"), ensure_ascii=False)), json_spaces=True)[0]
+                     + (" " + escape_controls(tidy(str(p["unit"]))) if p.get("unit") else "")
+                     for p in self.save.parameters]
+            values = ([f"  parameters[{i}] = {item}" for i, item in enumerate(items)] if self.action.code_parameters
+                      else ["Parameters (this run uses the defaults): " + ", ".join(items)])
+            for value in values:
+                fields.extend(wrapped_field(value) if wrap else [value])
         if self.card_hint:
             fields.append(escape_controls(self.card_hint))
         return fields
@@ -175,7 +511,7 @@ class OpenViewSpec(CardSpec):
 
 class Selection(BaseModel):
     document_id: str
-    element_ids: list[int]
+    element_ids: list[int] = Field(max_length=MAX_SELECTION)
 
 
 class SelectionSetter(BaseModel):
@@ -205,5 +541,7 @@ def stored_spec(data):
     action = data.get("action")
     if isinstance(action, dict) and action.get("kind") == "open_view":
         return OpenViewSpec.model_validate(data)
+    if isinstance(action, dict) and action.get("kind") == "execute_code":
+        return CodeSpec.model_validate(data)
     model = SelectionSpec if "selection" in data else CardSpec
     return model.model_validate(data)

@@ -1,37 +1,54 @@
 """Revit ports for the local TCP add-in and the package's on-disk stores."""
 from __future__ import annotations
 
-from revit_bridge import view_commands
+from revit_bridge import checking, view_commands
 from revit_bridge.capabilities import ToolStore
 from revit_bridge.evidence.ledger import Ledger
-from revit_bridge.execution import run_pack
+from revit_bridge.execution import run_code, run_pack
 from revit_bridge.revit import RevitClient, RevitClientPool, RevitSettings
+from revit_bridge.revit.capabilities import discover
 from revit_bridge.spec.gate import Gate
 from revit_bridge.spec.models import TaskSpec
 
 from revit_harness import packs, views
-from revit_harness.errors import revit_unreachable
+from revit_harness.call_timing import ExecutionTiming, timed
+from revit_harness.errors import ApiError, revit_unreachable
+from revit_harness.document_changes import execution_ledger
+from revit_harness.new_tools import NewTools
+from revit_harness.ports import bound_writes
+from revit_harness.read_client import ObservedClient
+from revit_harness.confirm_reads import ConfirmReads
 
 
 class LocalRevit:
+    inline_reads = True
     scope = "local"
     host = "harness"
     channel = "host_ui"
 
     def __init__(self, *, client: RevitClient | None = None, store: ToolStore | None = None,
-                 gate: Gate | None = None, ledger: Ledger | None = None):
+                 gate: Gate | None = None, ledger: Ledger | None = None, new_tools: NewTools | None = None):
         self._client = client
-        self.store = store if store is not None else ToolStore()
+        self._observed = None
+        self.store = store if store is not None else packs.LocalToolStore()
         self.gate = gate if gate is not None else Gate()
         self.ledger = ledger if ledger is not None else Ledger()
+        self.new_tools = new_tools if new_tools is not None else NewTools()
 
+    @timed("connect")
     async def client(self) -> RevitClient:
         try:
             if self._client is None:
-                return await RevitClientPool.get_client()
-            await self._client.ensure_connected()
-            return self._client
+                client = await RevitClientPool.get_client()
+            else:
+                client = self._client
+                await client.ensure_connected()
+            if self._observed is None or self._observed.client is not client:
+                self._observed = ObservedClient(client)
+            return self._observed
         except OSError as exc:
+            if writes := bound_writes():
+                writes.forget_snapshot()
             endpoint = self._client or RevitSettings.from_env()
             raise revit_unreachable(exc, endpoint=f"{endpoint.host}:{endpoint.port}") from None
 
@@ -39,18 +56,40 @@ class LocalRevit:
         return await view_commands.capture_view_image(await self.client(), ledger=self.ledger,
                                                       host=self.host, scope=self.scope)
 
-    async def open_view(self, name: str) -> dict:
-        return await view_commands.open_view(await self.client(), name, ledger=self.ledger,
+    async def open_view(self, name: str | None = None, *, view_id: int | None = None) -> dict:
+        return await view_commands.open_view(await self.client(), name, view_id=view_id, ledger=execution_ledger(self.ledger),
                                              host=self.host, scope=self.scope)
 
     async def list_views(self) -> dict:
         return await views.list_views(await self.client(), ledger=self.ledger, host=self.host, scope=self.scope)
+
+    async def view_id_supported(self) -> bool:
+        try:
+            client = await self.client()
+        except ApiError:
+            return False
+        return await views.view_id_supported(client)
+
+    async def code_supported(self) -> bool:
+        try:
+            client = await self.client()
+        except ApiError:
+            return False
+        return (await discover(client)).can_check_code
+
+    async def check_code(self, code: str, parameters: list | None = None) -> dict:
+        return await checking.check_code(await self.client(), code, parameters)
+
+    async def run_code(self, *, client: RevitClient, code: str, parameters: list, token: str):
+        return await run_code(gate=self.gate, ledger=execution_ledger(self.ledger), client=client, code=code, parameters=parameters,
+                              token=token, host=self.host, scope=self.scope)
 
     async def disconnect(self):
         if self._client is not None:
             await self._client.disconnect()
 
     snapshot_now = staticmethod(packs.snapshot_now)
+    checked_client = ConfirmReads
     require_tool_name = staticmethod(packs.require_tool_name)
     execution_payload = staticmethod(packs._execution_payload)
 
@@ -63,8 +102,9 @@ class LocalRevit:
     def pack_origin(self, name: str):
         return packs.pack_origin(self.store, name)
 
+    @timed("prepare")
     async def run_pack(self, *, store: ToolStore, client: RevitClient, name: str, params: dict, token: str):
         self.require_tool_name(name)
-        options = dict(store=store, client=client, gate=self.gate, ledger=self.ledger,
-                       name=name, params=params, token=token, host=self.host, scope=self.scope)
-        return await run_pack(**options)
+        with ExecutionTiming.for_gate(self.gate) as gate:
+            return await run_pack(store=store, client=client, gate=gate, ledger=execution_ledger(self.ledger),
+                                  name=name, params=params, token=token, host=self.host, scope=self.scope)

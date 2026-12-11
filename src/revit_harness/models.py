@@ -13,7 +13,7 @@ from pathlib import Path
 import httpx
 
 from revit_harness.config_file import (
-    ConfigError, ENTRY_NAME, SHOWN_NAME, entry_label, read_config_file, shown_field,
+    ConfigError, ENTRY_NAME, SHOWN_NAME, entry_label, is_secret_key, read_config_file, shown_field,
 )
 from revit_harness.llm import (
     APIS, MAX_TOKENS_PARAMS, REASONING_EFFORTS, RESPONSES_API, LLMSettings, ModelTarget, has_credential,
@@ -23,6 +23,8 @@ from revit_harness.llm import (
 
 PLANNER = "planner"
 LOOKER = "looker"
+CODER = "coder"
+ROLES = (PLANNER, LOOKER, CODER)
 _UNUSED_ROLES = {"supervisor", "analyst", "reviewer", "scout", "optimizer"}
 
 ENV_ENTRY = "environment"
@@ -68,6 +70,20 @@ class ModelsFile:
 
     def entry(self, role: str) -> ModelEntry:
         return self.entries[self.roles[role]]
+
+
+def configured_keys(models: ModelsFile | None = None) -> dict[str, str]:
+    """Current credentials by variable name, including entries outside the active profile."""
+    keys = {name: os.environ.get(name, "").strip() for name in ("LLM_API_KEY", "REVIT_BRIDGE_TOKEN")}
+    if models:
+        keys.update((entry.api_key_env, entry.api_key()) for entry in models.entries.values())
+    return keys
+
+
+def short_key_notes(keys: Mapping[str, str]) -> list[str]:
+    return [f"{name} is too short to be treated as a secret and will not be hidden in output."
+            for name, key in keys.items() if key and not is_secret_key(key)]
+
 
 def _looks_secret(name) -> bool:
     return isinstance(name, str) and any(word in name.lower() for word in _SECRET_WORDS)
@@ -211,7 +227,7 @@ def _entry(name: str, position: int, raw, problems: list[str], allow_http: bool)
                       vision=raw.get("vision", False))
 
 
-def parse_models(data, path: Path, *, allow_http: bool = False) -> ModelsFile:
+def parse_models(data, path: Path, *, allow_http: bool = False, diagnostic=None) -> ModelsFile:
     """Validate the role mappings and provider options, collecting field diagnostics."""
     problems: list[str] = []
     entries: dict[str, ModelEntry] = {}
@@ -241,16 +257,20 @@ def parse_models(data, path: Path, *, allow_http: bool = False) -> ModelsFile:
         if "roles" not in data:
             problems.append("roles: missing (roles.planner is required)")
         elif not isinstance(named, dict):
-            problems.append("roles: must be a mapping of roles (planner, looker) to entry names")
+            problems.append(f"roles: must be a mapping of roles ({', '.join(ROLES)}) to entry names")
         else:
             unused = _UNUSED_ROLES.intersection(named)
             if unused:
-                print("Unused model roles: " + ", ".join(sorted(unused)), file=sys.stderr)
+                message = "Unused model roles: " + ", ".join(sorted(unused))
+                if diagnostic is None:
+                    print(message, file=sys.stderr)
+                else:
+                    diagnostic(message)
             for role, target in named.items():
                 if role in unused:
                     continue
-                if role not in (PLANNER, LOOKER):
-                    problems.append(f"roles: {shown_field(role)} is not a role (planner, looker)")
+                if role not in ROLES:
+                    problems.append(f"roles: {shown_field(role)} is not a role ({', '.join(ROLES)})")
                 elif not isinstance(target, str) or not isinstance(models, dict) or target not in models:
                     problems.append(f"roles.{role}: must name an entry under models")
                 else:
@@ -263,8 +283,8 @@ def parse_models(data, path: Path, *, allow_http: bool = False) -> ModelsFile:
     return ModelsFile(path=path, entries=entries, roles=roles)
 
 
-def load_models(path: Path, *, explicit: bool = False, allow_http: bool = False) -> ModelsFile | None:
-    return read_config_file(path, "models", explicit, partial(parse_models, allow_http=allow_http),
+def load_models(path: Path, *, explicit: bool = False, allow_http: bool = False, diagnostic=None) -> ModelsFile | None:
+    return read_config_file(path, "models", explicit, partial(parse_models, allow_http=allow_http, diagnostic=diagnostic),
                             missing_hint="create it (see models.example.yml) or omit --models to use LLM_*")
 
 
@@ -291,7 +311,7 @@ def _target(entry: ModelEntry, models: ModelsFile | None) -> ModelTarget:
 
 def resolve(role: str, models: ModelsFile | None = None, *, allow_http: bool = False) -> ModelTarget:
     """Read the role's current key. An absent models file uses the shared environment entry."""
-    if role not in (PLANNER, LOOKER) or role == LOOKER and models is None:
+    if role not in ROLES or role != PLANNER and models is None:
         raise ValueError(f"unknown role {role!r}")
     return _target(models.entry(role) if models else _environment_entry(allow_http), models)
 

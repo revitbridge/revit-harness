@@ -5,10 +5,14 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from revit_harness.entry import Entry
 from revit_harness.errors import ApiError
 from revit_harness.llm import ProviderMemory, call_keys
+
+if TYPE_CHECKING:
+    from revit_harness.views import ViewRow
 
 TTL_SECONDS = 2 * 60 * 60
 MAX_MESSAGE_CHARS = 8000
@@ -33,8 +37,15 @@ class Session:
     ready_card: tuple[str, dict] | None = None  # Released, confirmable card and its device.
     model_card: bool = False
     assistant_selection: RememberedSelection | None = None
+    queried_views: dict[int, ViewRow] = field(default_factory=dict, repr=False)
+    views_scope: str | None = None
+    views_document_id: str | None = None
+    no_view_id_scope: str | None = None
     lean_last_execution: str | None = None
+    # The last few executions of this session with their results, for the planner's next turns.
+    executions: list = field(default_factory=list)
     turns: int = 0
+    document_change_cursor: int = 0
     pending_form: dict | None = None
     confirmed_spec: dict | None = None
     request_text: str = ""
@@ -62,6 +73,15 @@ class Session:
 
     def active(self) -> bool:
         return self.service_turn or self.bridge_turn.locked()
+
+    def needs_card_review(self) -> bool:
+        if self.ready_card and self.ready_card[1].get("kind") == "batch":
+            return any(entry["derived"] for entry in self.ready_card[1]["entries"])
+        if self.ready_card:
+            spec = self.ready_card[1]
+            if "selection" in spec or any(p.get("source") == "agent" for p in spec.get("parameters", [])):
+                return True
+        return self.model_card
 
     def is_expired(self) -> bool:
         return not self.active() and (time.time() - self.last_active) > TTL_SECONDS

@@ -184,8 +184,13 @@ def test_grounded_form(harness, runner, model):
     assert level["source"] == "tool" and level["evidence"].startswith("result:") and level["value"] == "L1"
     assert card["run_reason"] == "lean_needs_person"
     model.script("planner", tool_turn(("ask", {"questions": [{**question, "options": [
-        {"label": "Invented", "value": "L1"}, {"label": "L2", "value": "L2"}]}]})), text_turn("No options."))
+        {"label": "Invented", "value": "L1"}, {"value": "L2"}]}]})))
     out = runner.run(h.collect(h.message, s, "Choose another level."))
+    shown, = data(out, "questions")
+    assert [o["label"] for o in shown["questions"][0]["options"]] == ["L1", "L2"]  # the harness writes labels
+    model.script("planner", tool_turn(("ask", {"questions": [{**question, "options": [
+        {"value": "L9"}, {"value": "L2"}]}]})), text_turn("No options."))
+    out = runner.run(h.collect(h.message, s, "Choose again."))
     assert not data(out, "questions") and "must come from a Revit read" in model.requests[-1]["messages"][-1]["content"]
 
 
@@ -402,10 +407,12 @@ def test_conflicting_calls_release_nothing(first, later, harness, runner, model)
 @pytest.mark.parametrize("first,kind", [(run(), "spec"), (ASK, "questions")])
 def test_trailing_reads_are_skipped(first, kind, harness, runner, model):
     h = harness("lean")
-    model.script("planner", tool_turn(first, run({}, "query_levels"), ("query", {"kind": "levels", "args": {}})))
+    read = run({}, "query_levels")
+    repeat = ("run", {**read[1], "repeat": True})
+    model.script("planner", tool_turn(first, read, repeat, ("query", {"kind": "levels", "args": {}})))
     events = runner.run(h.collect(h.message, h.session(), BRIEF))
     skipped = [e for e in data(events, "tool") if e["status"] == "skipped"]
-    assert [(e["id"], e["name"]) for e in skipped] == [("1.1.2", "run"), ("1.1.3", "query")]
+    assert [(e["id"], e["name"]) for e in skipped] == [("1.1.2", "run"), ("1.1.3", "run"), ("1.1.4", "query")]
     assert len(data(events, kind)) == 1 and not Ledger().recent()
 
 
@@ -435,7 +442,7 @@ async def test_mcp_interpreted_values(mode, phrase, label, server, model, revit)
 
     async def accept(ctx, params):
         prompts.append(params.message)
-        return types.ElicitResult(action="accept", content={"yes": True})
+        return types.ElicitResult(action="accept", content={"decision": "once"})
 
     async with connect(server(mode, profile="lean"), accept) as client:
         card = await call(client, "request", message=BRIEF.replace(", height=3000", phrase))
@@ -502,7 +509,7 @@ def test_installed_tool_metadata_is_user_data(harness, runner, model, monkeypatc
 
 
 @pytest.mark.parametrize("entry,hint", [
-    (Entry.terminal(), "Type /yes to run, /no to decline."), (Entry.mcp(), "Approve in your client when asked."),
+    (Entry.terminal(), "Type /yes to run, /no to decline."), (Entry.mcp(), "Call harness_confirm now; the designer approves in the prompt the client then shows."),
     (Entry.neutral(), ""),
 ])
 def test_card_hint_and_chat_affirmation(entry, hint, harness, runner, model):
@@ -520,7 +527,7 @@ def test_card_hint_and_chat_affirmation(entry, hint, harness, runner, model):
 
 
 @pytest.mark.parametrize("entry,hint", [(Entry.terminal(), "输入 /yes 执行，或输入 /no 拒绝。"),
-                                        (Entry.mcp(), "请在客户端提示时批准执行。"),
+                                        (Entry.mcp(), "请立即调用 harness_confirm；设计者在客户端随后弹出的提示中批准。"),
                                         (Entry.neutral(), "请在宿主应用中确认待执行的任务卡。")])
 def test_pending_hint_uses_card_language(entry, hint, harness, runner, model):
     h = harness("lean", options=TurnOptions(entry=entry))

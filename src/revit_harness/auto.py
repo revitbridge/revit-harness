@@ -1,7 +1,7 @@
 """Exclusions and execution budget for unattended structured calls."""
 import os
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from revit_bridge.capabilities import ToolStore
 
@@ -31,13 +31,25 @@ class Policy:
 class ExecutionBudget:
     limit: int
     used: int = 0
+    reserved: int = field(default=0, init=False)
 
     @property
     def exhausted(self):
         return self.used >= self.limit
 
-    def reserve(self):
-        if self.exhausted:
+    def covers(self, count):
+        return self.used + count <= self.limit
+
+    def reserve(self, count=1):
+        if not self.covers(count):
             return False
-        self.used += 1
+        self.used += count
+        self.reserved += count
         return True
+
+    def settle(self, count, spent):
+        self.reserved -= count
+        self.used -= count - spent
+
+    def renew(self):
+        self.used = self.reserved

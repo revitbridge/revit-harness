@@ -5,6 +5,15 @@ from revit_harness.errors import ApiError
 from revit_harness.session import MAX_MESSAGE_CHARS
 
 
+def repeat_advice(chinese=False, *, attached=True):
+    if not attached:
+        return ("该工具已运行过\u3002如需再次运行\uff0c请明确提出\u3002" if chinese else
+                "This tool already ran. Ask explicitly to run it again.")
+    if chinese:
+        return "已附上先前的结果\u3002如需再次运行该工具\uff0c请明确提出\u3002"
+    return "The earlier result is attached. If you want to run the tool again, ask explicitly."
+
+
 def selection_preview(ids, chinese):
     limit = 20
     count = len(ids)
@@ -63,8 +72,32 @@ def outcome(harness, session, turn_events, *, redactor) -> dict:
             result.update(card=event.data, state="card")
         elif event.name == "execution":
             result[event.name] = event.data
+            saved = event.data.get("saved_tool") if isinstance(event.data, dict) else None
+            if isinstance(saved, dict) and saved.get("saved") is True:
+                result["new_tools"] = [{"name": saved["name"], "description": saved["description"]}]
+        elif event.name == "no_tool_fits":
+            result.update(no_tool_fits=True, nearest_tools=event.data["nearest_tools"],
+                          no_tool_reason=event.data["reason"])
+            if harness.options.delegate:
+                result["code"] = "no_tool_fits"
+        elif event.name == "repeated_run":
+            # The planner only asked again for something that already ran: say so, with that result.
+            result.update(repeated_run=True, earlier_result=event.data["earlier"])
+            if "nearest_tools" in event.data:
+                result["nearest_tools"] = event.data["nearest_tools"]
+        elif event.name == "planner_stopped":
+            # The planner was stopped; whatever ran before stays in the result.
+            result["nearest_tools"] = event.data.get("nearest_tools", [])
+            if event.data.get("ran_tools"):
+                result["ran_tools"] = event.data["ran_tools"]
+            if event.data["reason"] == "planner_budget":
+                result.update(code="planner_budget", planner_budget=True, budget_s=event.data["budget_s"])
+            elif harness.options.delegate:
+                result["code"] = event.data["reason"]
         elif event.name == "error":
             errors.append(event.data)
+            if "nearest_tools" in event.data:
+                result["nearest_tools"] = event.data["nearest_tools"]
     if form := harness.pending_form(session):
         result.update(form=form, state="form")
     result["text"] = "".join(tokens)

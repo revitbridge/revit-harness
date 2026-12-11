@@ -13,6 +13,8 @@ from urllib.parse import unquote
 
 import httpx
 
+from revit_harness.config_file import is_secret_key
+
 _log = logging.getLogger(__name__)
 DEFAULT_TITLE = "revit-harness"
 
@@ -51,7 +53,8 @@ def clean_surrogates(value):
 
 
 def has_credential(value: str, key: str) -> bool:
-    return bool(key and key in value and (len(key) > 4 or re.search(r"(?<!\w)" + re.escape(key) + r"(?!\w)", value)))
+    """Detect credentials in model configuration and provider replies."""
+    return is_secret_key(key) and key in value
 
 
 class LLMError(Exception):
@@ -409,10 +412,33 @@ class CallStats:
     accepted: bool = False
     asked_usage: bool = False
     retried: bool = False
+    # The reply ended at its output limit: whatever it holds (text, a tool call) may be incomplete.
+    cut: bool = False
+    # Reasoning tokens as the provider counted them (already part of ``usage.output`` where the
+    # provider includes them there); None when it reported none.
+    reasoning: int | None = None
+    # The reply's finish reason as sent: stop, length, tool_calls...; for the responses api the
+    # status, or the reason a reply is incomplete. None when none arrived.
+    finish: str | None = None
+    # Reasoning the provider streamed in plain form, for the opt-in request trace only. Never
+    # the encrypted content, and not kept for a call that carries an image.
+    reasoning_parts: list[str] = field(default_factory=list, repr=False)
+    reasoning_chars: int = 0
     # Opt-in body observer. It receives the exact JSON payload, never HTTP headers.
     request_bodies: list[dict] | None = field(default=None, repr=False)
     # Shared only by calls in one turn. Each image URL maps to its full base64 body.
     image_marker_cache: dict[str, str] | None = field(default=None, repr=False)
+
+
+FINISH_CHARS = 40             # a finish reason is a short word
+REASONING_TEXT_CHARS = 400_000  # plain reasoning kept per call for the request trace
+
+
+def _keep_reasoning(stats: CallStats, text: str) -> None:
+    remaining = REASONING_TEXT_CHARS - stats.reasoning_chars
+    stats.reasoning_chars += len(text)
+    if stats.request_bodies is not None and remaining > 0 and text:
+        stats.reasoning_parts.append(clean_surrogates(text[:remaining]))
 
 
 # The largest count taken as a number: beyond it a value is not a token count (and could
@@ -575,24 +601,15 @@ def _reply_strings(value):
 
 def _check_reply(value, key: str) -> None:
     """A provider can echo Authorization in content, errors or tool arguments."""
-    if any(has_credential(text, key) for text in _reply_strings(value)):
+    if is_secret_key(key) and any(key in text for text in _reply_strings(value)):
         raise LLMError("Model endpoint included a credential in its reply")
 
 
-def _safe_delta(pending: str, token: str, key: str, previous: str, *, final=False) -> tuple[str, str]:
+def _safe_delta(pending: str, token: str, key: str) -> tuple[str, str]:
     text = pending + token
-    if len(key) > 4:
-        _check_reply(text, key)
-    else:
-        # A chunk boundary inside a word (e.g. "loo" + "k.") is not a
-        # word boundary. Look behind one emitted character and wait for the
-        # following character before deciding whether a short token was echoed.
-        sample = previous + text
-        pattern = re.compile(r"(?<!\w)" + re.escape(key) + r"(?!\w)")
-        if any(final or m.end() < len(sample) for m in pattern.finditer(sample, len(previous))):
-            raise LLMError("Model endpoint included a credential in its reply")
-    if final:
+    if not is_secret_key(key):
         return text, ""
+    _check_reply(text, key)
     # A credential may straddle SSE chunks. Hold only a possible prefix.
     index = text.find(key[0], max(0, len(text) - len(key)))
     while index >= 0:
@@ -750,7 +767,6 @@ async def stream_completion(
     finish: str | None = None
     wrote = False
     pending = ""
-    previous = ""
     client_timeout = httpx.Timeout(timeout, connect=15.0)
     # httpx's timeouts are per read: an endpoint that sends a byte now and then would
     # hold the call forever. Every wait below also stops at this deadline.
@@ -812,19 +828,25 @@ async def stream_completion(
                             # repeat a running total, some split it over chunks. A later number
                             # replaces an earlier one; a missing one erases nothing.
                             stats.usage = stats.usage.merged(parse_usage(chunk["usage"]))
+                            thought = _count(_sub(chunk["usage"], "completion_tokens_details").get("reasoning_tokens"))
+                            if thought is not None:
+                                stats.reasoning = thought
                         choices = chunk.get("choices") or []
                         if not choices:
                             continue
                         choice = choices[0] if isinstance(choices[0], dict) else {}
                         if choice.get("finish_reason"):
                             finish = str(choice["finish_reason"])
+                            stats.finish = clean_surrogates(finish[:FINISH_CHARS])
                         delta = choice.get("delta") or {}
+                        thinking = delta.get("reasoning_content") or delta.get("reasoning")
+                        if isinstance(thinking, str) and not image_bodies:
+                            _keep_reasoning(stats, thinking)
                         token = delta.get("content")
                         if token:
                             wrote = True
-                            safe, pending = _safe_delta(pending, clean_surrogates(token), llm.api_key, previous)
+                            safe, pending = _safe_delta(pending, clean_surrogates(token), llm.api_key)
                             if safe:
-                                previous = safe[-1]
                                 if image_bodies:
                                     image_reply.append(safe)
                                 else:
@@ -839,11 +861,10 @@ async def stream_completion(
         _log.warning("model request failed (%s): %s", llm.model, type(exc).__name__)
         raise LLMError(f"Model endpoint unreachable: {type(exc).__name__}", status=502) from None
     if pending:
-        safe, _ = _safe_delta(pending, "", llm.api_key, previous, final=True)
         if image_bodies:
-            image_reply.append(safe)
+            image_reply.append(pending)
         else:
-            yield safe
+            yield pending
     for call in calls.values():
         _check_reply(call, llm.api_key)
     assembled = [ToolCall(id=c["id"] or f"call_{i}", name=c["name"], arguments=c["arguments"], extra=c["extra"])
@@ -853,6 +874,8 @@ async def stream_completion(
         await asyncio.to_thread(_check_image_echo, text, image_bodies, assembled)
         if text:
             yield text
+    if finish == "length" and stats is not None:
+        stats.cut = True
     if finish == "length" and not wrote and not assembled:
         raise output_limit_error(max_tokens_param, max_tokens)
     if memory is not None:
@@ -1037,20 +1060,34 @@ async def stream_responses(
     if not isinstance(data, dict):
         raise LLMError("Model endpoint answered with something that is not a responses api object", status=502)
     stats.usage = parse_responses_usage(data.get("usage"))
+    stats.reasoning = _count(_sub(data.get("usage") if isinstance(data.get("usage"), dict) else {},
+                                  "output_tokens_details").get("reasoning_tokens"))
+    reason = data.get("incomplete_details") if isinstance(data.get("incomplete_details"), dict) else {}
+    ended = reason.get("reason") if data.get("status") == "incomplete" and reason.get("reason") else data.get("status")
+    stats.finish = clean_surrogates(str(ended)[:FINISH_CHARS]) if isinstance(ended, str) and ended else None
     if data.get("status") == "failed":
         if image_bodies:
             raise LLMError("Model endpoint reported the response failed", status=502)
         error = data.get("error") if isinstance(data.get("error"), dict) else {}
-        _check_reply(error.get("code"), llm.api_key)
+        if is_secret_key(llm.api_key) and _error_echoes_key(str(error.get("code") or ""), llm.api_key):
+            raise LLMError("Model endpoint included a credential in its reply")
         code = clean_surrogates(str(error.get("code") or "unknown")[:100])
         raise LLMError(f"Model endpoint reported the response failed ({code})", status=502)
     output = data.get("output") if isinstance(data.get("output"), list) else []
     _check_reply(output, llm.api_key)
     text, calls = _reply_parts(output)
+    if not image_bodies:
+        for item in output:
+            if isinstance(item, dict) and item.get("type") == "reasoning":
+                for part in item.get("summary") or []:  # the plain summary; never encrypted_content
+                    if isinstance(part, dict) and isinstance(part.get("text"), str):
+                        _keep_reasoning(stats, part["text"])
     if image_bodies:
         await asyncio.to_thread(_check_image_echo, text, image_bodies, calls)
     _check_reply(text, llm.api_key)
     incomplete = data.get("incomplete_details") if isinstance(data.get("incomplete_details"), dict) else {}
+    if data.get("status") == "incomplete" and incomplete.get("reason") == "max_output_tokens" and stats is not None:
+        stats.cut = True
     if (data.get("status") == "incomplete" and incomplete.get("reason") == "max_output_tokens"
             and not text and not calls):
         raise output_limit_error("max_output_tokens", max_tokens)

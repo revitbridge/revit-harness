@@ -65,6 +65,40 @@ USAGE = {"input_tokens": 9668, "input_tokens_details": {"cached_tokens": 9594, "
          "output_tokens": 255, "output_tokens_details": {"reasoning_tokens": 40}, "total_tokens": 9923}
 
 
+def test_responses_short_key_in_text_passes_and_echoed_error_body_is_dropped(provider, runner):
+    """Mutation: reject a short key in successful Responses output or disclose an HTTP error echo of it."""
+    text = "Grid spacing is 600 x 600."
+    provider.replies.extend([{"status": "completed", "output": [
+        {"type": "message", "content": [{"type": "output_text", "text": text}]}]},
+        httpx.Response(400, text="bad value x")])
+
+    async def read():
+        settings = LLMSettings("https://fake.example/v1", "fake-model", "x")
+        return [part async for part in stream_completion(settings, [], api="responses")]
+
+    assert runner.run(read()) == [text]
+    with pytest.raises(llm_module.LLMError) as error:
+        runner.run(read())
+    assert str(error.value) == "Model endpoint returned HTTP 400"
+
+
+@pytest.mark.parametrize("key,code,detail", [
+    ("x", "context_length_exceeded", "Model endpoint reported the response failed (context_length_exceeded)"),
+    ("long-fake-key-for-tests", "bad_long-fake-key-for-tests", "Model endpoint included a credential in its reply"),
+])
+def test_failed_responses_code_uses_registered_key_length(provider, runner, key, code, detail):
+    """Mutation: hide an ordinary failure code for key x, or expose a registered key echoed in that code."""
+    provider.replies.append({"status": "failed", "error": {"code": code}})
+
+    async def read():
+        settings = LLMSettings("https://fake.example/v1", "fake-model", key)
+        return [part async for part in stream_completion(settings, [], api="responses")]
+
+    with pytest.raises(llm_module.LLMError) as error:
+        runner.run(read())
+    assert str(error.value) == detail
+
+
 def test_responses_usage_mapping():
     assert parse_responses_usage(USAGE) == Usage(input=9668, output=255, cache_read=9594, cache_write=71)
     # No cache fields: unknown, never 0; output_tokens already holds the reasoning.
@@ -186,14 +220,14 @@ def test_the_example_file_and_its_commented_examples_are_valid(tmp_path):
 
 
 def test_a_cut_reply_with_text_or_a_call_is_still_a_reply(monkeypatch):
-    """finish_reason length after some text, or with a tool call: as before, not an error."""
+    """Mutation: discard streamed text or tool calls when finish_reason is length."""
     provider = Provider()
     provider.chat.script("planner", {"content": "Half a sen", "finish": "length"},
                          {"content": "", "finish": "length", "tool_calls": [{"name": "list_tools", "arguments": {}}]})
     real_client = httpx.AsyncClient
     monkeypatch.setattr(llm_module.httpx, "AsyncClient",
                         lambda *a, **k: real_client(*a, **{**k, "transport": provider.transport}))
-    llm = LLMSettings(base_url="https://m.example/v1", model="m", api_key="made-up")
+    llm = LLMSettings(base_url="https://m.example/v1", model="m", api_key="made-up-key")
 
     async def run():
         return [item async for item in stream_completion(llm, [{"role": "user", "content": "x"}], stats=CallStats())]
