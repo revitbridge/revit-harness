@@ -1,5 +1,12 @@
 # revit-harness
 
+> **Status: compatibility testing in progress.** The MCP server is being tested
+> with two calling agents, OpenAI Codex and Google Antigravity (`agy`), on the
+> 0.2.0 branch. With Codex, approval forms are shown and a complete task has run
+> on real Revit. With Antigravity, the approval form is not shown to the designer
+> yet, so a write cannot be approved and nothing is written. Other MCP clients
+> are untested.
+
 A standalone Python harness for Revit work with one built-in planner loop, `lean`. Drive the local Revit
 add-in from a terminal, another program, or Python. The harness streams text,
 tool calls, proposed operations and execution reports. It supports
