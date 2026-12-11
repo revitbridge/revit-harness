@@ -675,21 +675,21 @@ wheels = [
 
 [[package]]
 name = "revit-bridge"
-version = "0.14.0"
+version = "0.15.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "mcp" },
     { name = "pydantic" },
     { name = "pyyaml" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/f3/ba/a38eacc2e5f10e9a5dae55a1b87cfe2da7fed8d79f56711d5ebeb3b250c3/revit_bridge-0.14.0.tar.gz", hash = "sha256:d4c7075bb77d1e4605b85ebd3e7370887b89d2148bcdebc7bd4ecd4bbca86958", size = 754200, upload-time = "2026-12-02T15:19:38.992Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/0d/9a/34d3834b6fdd2af6c99e73cade52cda17ce4cfe983838f1d8cc1560cf741/revit_bridge-0.15.0.tar.gz", hash = "sha256:b568326ef3f9a0f568fb7277800a262d55cbd1e784c48b06fd853f49adf09f21", size = 756606, upload-time = "2026-12-11T12:31:31.045Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/6c/7a/6df412c39770897a7fd4a08cb6cacd4d2903b7be075ffe52102d93da3811/revit_bridge-0.14.0-py3-none-any.whl", hash = "sha256:0e4a5c9c6fbad740eaa639391ee3557036f854e6fdb00434cec4fe9d812e7239", size = 613547, upload-time = "2026-12-02T15:19:36.934Z" },
+    { url = "https://files.pythonhosted.org/packages/26/e6/fc044f5766e2e59fc7c64e6586a5ad6d88283c219a004c0e7cc6ccb0350b/revit_bridge-0.15.0-py3-none-any.whl", hash = "sha256:7e44c3ce515b1e96ca90b9c1b0de95543cc519854bbeaf9cb43392c966d64340", size = 614481, upload-time = "2026-12-11T12:31:29.623Z" },
 ]
 
 [[package]]
 name = "revit-harness"
-version = "0.1.3"
+version = "0.2.0"
 source = { editable = "." }
 dependencies = [
     { name = "anyio" },
@@ -716,7 +716,7 @@ requires-dist = [
     { name = "mcp", marker = "extra == 'mcp'", specifier = ">=2,<3" },
     { name = "pydantic", specifier = ">=2" },
     { name = "pyyaml", specifier = ">=6.0.1" },
-    { name = "revit-bridge", specifier = "==0.14.0" },
+    { name = "revit-bridge", specifier = "==0.15.0" },
 ]
 provides-extras = ["mcp"]
 
