@@ -31,7 +31,7 @@ class Policy:
 class ExecutionBudget:
     limit: int
     used: int = 0
-    pending_batch_runs: int = field(default=0, init=False)
+    reserved: int = field(default=0, init=False)
 
     @property
     def exhausted(self):
@@ -44,17 +44,12 @@ class ExecutionBudget:
         if not self.covers(count):
             return False
         self.used += count
+        self.reserved += count
         return True
 
-    def reserve_batch(self, count):
-        if not self.reserve(count):
-            return False
-        self.pending_batch_runs += count
-        return True
-
-    def settle_batch(self, count, spent):
-        self.pending_batch_runs -= count
+    def settle(self, count, spent):
+        self.reserved -= count
         self.used -= count - spent
 
     def renew(self):
-        self.used = self.pending_batch_runs
+        self.used = self.reserved

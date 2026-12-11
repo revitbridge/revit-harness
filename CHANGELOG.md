@@ -28,6 +28,9 @@
   seconds. `--no-planner-code` and `--planner-budget` override these choices.
   The caller receives the planner's answer or full review card without
   intermediate read payloads. Both routes use the same approval rules.
+  `--route delegate` is experimental, has not been run against real calling
+  agents, and relies on instructions alone to prevent unattended takeover of a
+  refused change, decline a replaced card or form, and mark derived values.
   `harness_status` reports `route` and `planner_code`. MCP trace rows identify
   the route. `direct` remains the default. Delegate requests and answers
   report `wrote: false` and include the error when the last tool failed.
@@ -36,8 +39,9 @@
   model proposal and its dismissal. Client mode returns `client_approves`
   for a model proposal so the client can prompt for the agent's replacement
   structured call. Ask mode without an approval UI ends writes with a report
-  to the designer. Pending cards retain standing prompt and validation
-  refusals. Transient confirmation failures name the retry condition.
+  to the designer. Only delegate cards retain standing refusals, including
+  a designer's decline and a removed tool. A failed client prompt can be
+  retried once. Budget held by a running write can be rechecked when it ends.
   Session status accepts the agent review history in its output schema.
   A planning handoff identifies any open
   form and lists up to five other sessions' cards in `pending_cards`, with
@@ -369,6 +373,10 @@
 
 - A corrupt or unwritable pending grant marker hides the project choice.
   Revoking all grants repairs a corrupt marker under the writer lock.
+
+- An MCP confirmation refusal suggests another confirmation mode only when
+  the server's mode caused it: `never`, `lean_needs_person` in auto and client
+  modes, and `auto_budget` in auto mode.
 
 - Requires `revit-bridge==0.15.0`. By-ID activation requires Revit Bridge
   add-in 0.7.0 or later and its `features.activate_view_by_id` capability.

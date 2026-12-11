@@ -1177,7 +1177,7 @@ async def test_a_granted_run_counts_once_it_was_sent_and_not_before(server, revi
         assert failed["state"] == "error" and failed["status"] == 500 and len(ran(revit)) == 1 and len(sent) == 1
         assert host.granted_runs == 1  # it reached Revit, so it counts
         monkeypatch.setattr(port, "run_code", run_code)
-        monkeypatch.setattr(host.service, "budget", NS(reserve=lambda: False, exhausted=False, used=0, limit=0))
+        monkeypatch.setattr(host.service, "budget", NS(reserve=lambda: False, covers=lambda count: True, used=0, limit=0))
         other = {**ARGS, "name": "label_level_count_b", "code": CODE.replace("n * {factor}", "n * {factor} + 0")}
         refused = await call(client, "code", **other)
         assert refused["state"] == "card" and refused["confirm"]["reason"] == "auto_budget"

@@ -170,7 +170,8 @@ CONFIRM_RETRY = {
     "approval_misconfigured": "Confirm after the owner corrects the server's approval identity.",
     "approval_unanswered": CARD_UNANSWERED,
     AGENT_REVIEW: NEXT_REVIEW,
-    "declined": "Report the designer's decline. Confirm again only if the designer asks to reconsider this card.",
+    "client_prompt_failed": "The client could not show the prompt. Retry once with harness_confirm for this card.",
+    "auto_budget_pending": "Wait for the running write, then confirm again with harness_confirm.",
     "card_changed": "Check harness_status for the current card ID. Confirm only the reviewed ID with the approved "
                     "tool still eligible. Otherwise decline the card and report to the designer.",
     "document_changed": "Report the document change to the designer. A new card needs the intended document.",
@@ -178,7 +179,6 @@ CONFIRM_RETRY = {
     "grant_budget": "Confirm after the designer renews the grant or approves the whole batch in a prompt.",
     "not_ready": "Check harness_status. Confirmation needs a ready card in this session.",
     "unknown_session": "Check the session ID. Confirmation needs the live session that issued the card.",
-    "unknown_tool": "Confirm after the server has the approved tool installed again.",
     "revit_unreachable": "Confirm after the connection to the intended Revit document is restored.",
     "snapshot_failed": "Confirm after Revit can read the intended project's state.",
     "turn_in_progress": "Wait for the running turn to finish, then check the card with harness_status.",
@@ -188,6 +188,7 @@ CONFIRM_RETRY = {
     "invalid_approval_reply": "Retry the original call with the current approval form.",
     "invalid_arguments": "Correct the confirmation arguments and use the current session and card IDs.",
     "approval_mode_unanswered": MODE_UNANSWERED,
+    "approval_mode_pending": "Collect the open approval-mode form, then retry the original call.",
     "form_limit": "Collect an existing form with its original call, then retry.",
 }
 ALL_TOOLS = "*"  # the grant for every tool; no tool has this name
@@ -350,6 +351,8 @@ def invocation_key(args):
 
 WINDOW_TITLE = "revit-harness - approve a change in Revit"
 WINDOW_QUESTION = "\n\nClick OK to execute this in Revit.  /  点击 \"确定\" 在 Revit 中执行。"
+# Refusals the server's confirmation mode decides; another mode or the chat can change them.
+MODE_REFUSALS = {"never": ("never",), "auto": ("lean_needs_person", "auto_budget"), "client": ("lean_needs_person",)}
 HOW = {
     "ask": "Calling harness_confirm asks the designer to choose in the MCP client's approval prompt.",
     "auto": "Structured calls use the server execution budget. Model proposals follow the run --yes rule.",
@@ -706,6 +709,7 @@ class MCPHost:
         self.origin = ContextVar("mcp_origin", default=None)   # this call's validated arguments
         approvals = Approvals.mcp(self.mode, self.prompt, self.prompt_available, options.auto_budget)
         self.service = Service(self.h, approvals, run_label=self.label, batch_eligibility=self.batch_eligibility,
+                               delegate=self.route == "delegate",
                                grant_limit=MAX_GRANTED_RUNS if self.mode == "ask" else None)
         self.budget = self.service.budget
         self.server = Server("revit-harness", version=__version__, instructions=instructions_for(self.route),
@@ -841,7 +845,10 @@ class MCPHost:
                 result.update(route=self.route, planner_code=self.h.options.entry.planner_code)
                 keys = configured_keys(getattr(self.h.ports.models, "models", None))
                 self.redactor.add(*keys.values())
-                if notes := short_key_notes(keys):
+                notes = short_key_notes(keys)
+                if self.route == "delegate":
+                    notes.append("--route delegate is experimental.")
+                if notes:
                     result["notes"] = notes
                 async with self.h.bound():
                     try:
@@ -878,13 +885,20 @@ class MCPHost:
     def confirm_error_next(self, result, pending):
         reason = result["code"]
         if pending and pending.reason in BLOCK_REASONS:
-            block = self.report_block(pending.reason)
+            block = self.report_block(pending.reason, pending)
             result.update(block, next=NEXT_DECLINE + " " + block["next"])
         elif reason == "card_changed" and not pending:
             result.update(stop_code="needs_person", next="Report the card change to the designer. "
-                          "Check the intended project before requesting a new card.")
+                          "Check the intended project and plan again with harness_request.")
+        elif reason == "auto_budget" and pending:
+            # A port refused, but the live card's capacity check now permits it.
+            result["next"] = ("Check harness_status for the remaining budget before retrying. "
+                              "If the refusal persists, report it to the designer.")
         elif reason in CONFIRM_RETRY:
             result.setdefault("next", CONFIRM_RETRY[reason])
+            if pending and pending.kind == "card":
+                result["next"] += (" After resolving the cause, check harness_status before retrying. "
+                                   "If the refusal persists, report it to the designer.")
         else:
             result.setdefault("next", "Report the confirmation error to the designer and check harness_status.")
 
@@ -901,7 +915,7 @@ class MCPHost:
             if code == "turn_in_progress":
                 decline = "Wait for the running turn to finish. " + decline
             if not stop or pending.reason != "auto_budget":
-                block = self.report_block(pending.reason)
+                block = self.report_block(pending.reason, pending)
                 result.update(block, next=decline + " " + block["next"])
                 return
             steps.append(decline + " " + self.block_reason(pending.reason).capitalize() + ".")
@@ -962,8 +976,8 @@ class MCPHost:
             return "this change needs a person and this server is running unattended"
         return BLOCK_REASONS[reason]
 
-    def report_block(self, reason):
-        if reason == "lean_needs_person" and self.mode == "client":
+    def report_block(self, reason, pending=None):
+        if reason == "lean_needs_person" and self.mode == "client" and pending and pending.planner_card:
             return {"stop_code": CLIENT_APPROVES, "next": "Make the same change with your own harness_call. "
                     "Your client will ask the designer to approve it. If no eligible listed tool fits, report to the designer."}
         return {"stop_code": reason if reason in DELEGATE_END else "needs_person",
@@ -1201,7 +1215,7 @@ class MCPHost:
                 pending = self.service.pending_decision(sid) if self.route == "delegate" else None
                 result = await self.service.dismiss(sid, allow_form=self.route == "delegate")
                 if pending and pending.reason in BLOCK_REASONS:
-                    result.update(self.report_block(pending.reason))
+                    result.update(self.report_block(pending.reason, pending))
                 ctx.lifespan_context.drop((APPROVAL_KEY, sid))
                 ctx.lifespan_context.drop((FORM_KEY, sid))
             elif question:
@@ -1352,8 +1366,12 @@ class MCPHost:
                 steps.append(NEXT_CONFIRM)
             elif result["card"].get("kind") == "batch":
                 steps.append("Call harness_confirm with this session_id and card_id to execute the batch.")
+            elif self.route == "delegate":
+                steps.append("Call harness_confirm with this session_id and the reviewed card_id.")
         if result.get("code") in ("grant_budget", "auto_budget") and "card" not in result:
             steps.append("Send a smaller batch within the remaining run budget.")
+        if result.get("code") == "auto_budget_pending" and "card" not in result:
+            steps.append("Wait for the running write, then send the same call again.")
         if result.get("repeated_run"):
             steps.append(repeat_advice(attached=self.route != "delegate"))
         elif (result.get("no_tool_fits") or result.get("planner_budget")
@@ -1377,7 +1395,7 @@ class MCPHost:
             confirm = result["card"]["confirm"]
             reason = refusal if deciding and refusal else confirm.get("reason")
             if self.route == "delegate" and reason in BLOCK_REASONS:
-                block = self.report_block(reason)
+                block = self.report_block(reason, self.service.pending_decision(result["session_id"]))
                 result.update(block, next=NEXT_DECLINE + " " + block["next"])
             if reason == "approvals_off":
                 reason = "never"
@@ -1392,7 +1410,7 @@ class MCPHost:
                                         "card_id": result["card"].get("card_id")}
             elif reason != "prompt_unsafe":
                 decision["how"] = HOW[self.mode]
-            if reason == "client_cannot_ask" and self.prompt_error:
+            if reason in ("client_cannot_ask", "client_prompt_failed") and self.prompt_error:
                 decision["detail"] = self.prompt_error
             if reason == "prompt_too_long":
                 decision["detail"] = ("The client cannot show the approval prompt, and this card is too long for "
@@ -1400,9 +1418,11 @@ class MCPHost:
                                       "Use a client that can show the prompt.")
             result["card"]["confirm"] = decision
             if deciding and refusal:
-                result.update(state="card", confirm=decision,
-                              text=f"Confirmation refused ({reason}). The owner can run the same request in "
-                                   "revit-harness chat or start the server with another confirmation mode.")
+                text = f"Confirmation refused ({reason})."
+                if reason in MODE_REFUSALS.get(self.mode, ()):
+                    text += (" The owner can run the same request in revit-harness chat or start the server "
+                             "with another confirmation mode.")
+                result.update(state="card", confirm=decision, text=text)
                 if reason == "approval_unanswered":
                     result.update(code=reason, text="The approval prompt was not answered. The card is still pending.")
         return result
@@ -1567,6 +1587,8 @@ class MCPHost:
                 # Keep the client's own words: "cannot ask" alone hides a fixable incompatibility.
                 self.prompt_error = self.redactor.clean(escape_controls(f"{type(exc).__name__}: {exc}"))[:400]
                 self.output.diagnostic("The client refused the approval prompt: " + self.prompt_error)
+                if self.route == "delegate" and (not window.available() or len(prompt + WINDOW_QUESTION) > window.MAX_TEXT):
+                    return "client_prompt_failed"
                 reply = None
             if reply is not None:
                 return decided(reply.content or {}) if reply.action == "accept" else "declined"

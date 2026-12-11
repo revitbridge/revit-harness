@@ -295,7 +295,7 @@ async def test_interrupt_between_entries_refunds_unstarted_writes_and_skips_thei
     assert [r["status"] for r in done["results"]] == ["done", "not_run", "not_run"]
     row, = Ledger().recent()
     assert row["batch"] == {"card_id": ids["card_id"], "index": 1, "of": 3}
-    assert host.budget.used == 1 and host.budget.pending_batch_runs == 0
+    assert host.budget.used == 1 and host.budget.reserved == 0
     assert sum("Floor.Create(" in r["params"].get("code", "") for r in revit.requests) == 1
 
 

@@ -296,6 +296,26 @@ async def test_lean_default_in_human_prompt(server, model):
     assert "Do not submit the same proposal twice" in system and "no tool to confirm or execute a card" in system
 
 
+def test_app_person_host_rechecks_card_after_invalid_spec(harness, runner, revit, monkeypatch):
+    """Mutation: give the app host the delegate's standing engine refusals."""
+    service = Service(harness(), Approvals.app("person", "test"))
+
+    def invalid(*args):
+        raise ApiError(422, "invalid_spec")
+
+    async def exercise():
+        card = await completed(service.call("create_wall", PARAMS, dry_run=True))
+        sid = card["session_id"]
+        with monkeypatch.context() as patch:
+            patch.setattr("revit_harness.engine._validate_card", invalid)
+            assert (await completed(service.approval_respond(sid, "approve")))["code"] == "invalid_spec"
+        assert (await service.thread_status(sid))["card"]["confirm"] == {"allowed": True}
+        assert (await completed(service.approval_respond(sid, "approve")))["execution"]["success"]
+        assert len(writes(revit)) == 1
+
+    runner.run(exercise())
+
+
 def test_failed_structured_approval_preserves_card_and_budget(harness, runner, revit, monkeypatch):
     h = harness()
     service = Service(h, Approvals("unattended", budget=1))

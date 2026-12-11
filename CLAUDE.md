@@ -238,13 +238,21 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   directs the caller to take over or report to the designer. Before issuing a stop, check the live session's
   ready card and open question. Check a pending card's confirmation reason in the
   current request context. A standing block directs the caller to decline and says
-  why. Keep prompt-time and engine refusals with the proposal that failed.
+  why. Only delegate remembers a standing prompt or engine refusal for the
+  proposal that failed. Direct MCP and the app host retry confirmation.
+  `--route delegate` is experimental, has not been run against real calling
+  agents, and relies on instructions alone to prevent unattended takeover of a
+  refused change, decline a replaced card or form, and mark derived values.
   A transient confirmation refusal says what must change before retrying.
+  On delegate, a prompt error from a client that can ask is transient once per
+  card and connection, and budget held by a running write gives the transient
+  `auto_budget_pending`.
   Auto and never end a model write with a report to the designer, on both the
   card and its decline. In auto mode, "never take over that change" is a text-only
-  rule. The server keeps no memory of declined cards. In client mode,
-  `client_approves` directs the caller to decline the model card and submit its
-  own eligible structured call for the client's permission prompt. In ask mode
+  rule. Dismissing a card clears its remembered refusal. In client mode,
+  `client_approves` directs the caller to decline the planner's card and submit its
+  own eligible structured call for the client's permission prompt. The caller's
+  own code card is never replaced that way. In ask mode
   without a client prompt or an available window, report the approval problem
   for writes. Reads can still run. Only delegate decline can close a form.
   A stop with an open form hands off and identifies the form

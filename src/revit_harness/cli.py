@@ -108,7 +108,10 @@ def _driving_options(commands):
     app.set_defaults(json=False, debug=False)
     mcp = commands.add_parser("mcp", help="serve the harness as MCP tools over stdio")
     mcp.add_argument("--route", choices=("direct", "delegate"), default="direct",
-                     help="choose who drives the task: the calling agent (direct) or the harness planner (delegate)")
+                     help="choose who drives the task: the calling agent (direct) or the harness planner "
+                          "(delegate). --route delegate is experimental, has not been run against real "
+                          "calling agents, and relies on instructions alone to prevent unattended takeover "
+                          "of a refused change, decline a replaced card or form, and mark derived values.")
     mcp.add_argument("--form-wait", type=float, metavar="SECONDS",
                      help="maximum time to wait for a client form (default: 120 seconds, 0 for no limit)")
     mcp.add_argument("--confirm", choices=("ask", "auto", "client", "never"), default="ask",

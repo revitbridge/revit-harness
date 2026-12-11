@@ -1047,6 +1047,9 @@ When delegate planning stops, `stop_code` and `next` say who can proceed.
 On a planning handoff the caller uses `harness_call` or `harness_code` itself.
 It may also use them for a single follow-up check the designer requested.
 Designer approval, grants and careful-card review apply on either route.
+`--route delegate` is experimental, has not been run against real calling
+agents, and relies on instructions alone to prevent unattended takeover of a
+refused change, decline a replaced card or form, and mark derived values.
 
 `harness_status` reports `route` and the owner's `planner_code` setting.
 Use `--no-planner-code` to turn planner code off explicitly. Override either
@@ -1064,11 +1067,14 @@ In auto and never modes a declined model proposal carries the same terminal
 stop as its card. In client mode, `client_approves` directs the caller to
 decline the model card and make the same eligible structured change with
 its own `harness_call`. The client asks the designer for permission.
+A code card the caller submitted itself ends with `needs_person` instead.
 In ask mode, if neither the client nor the harness window can ask, report
 the approval problem for a write. Direct built-in reads remain available.
-A card whose fields cannot be displayed safely or whose prompt exceeds the
-window limit keeps its refusal on subsequent status, request and confirm
-calls. A transient refusal describes what must change before retrying.
+A delegate card remembers a designer's decline, a removed tool and standing
+validation or display refusals on subsequent status, request and confirm calls.
+If a prompt-capable client fails to show the form, confirm can try that client
+once more for this card. A running write's budget reservation also permits a
+retry after the write finishes. Direct MCP and app hosts recheck each confirmation.
 Caller errors give
 retry instructions and a busy session asks the caller to wait.
 

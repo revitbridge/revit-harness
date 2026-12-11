@@ -53,6 +53,8 @@ BLOCK_REASONS = {
     "invalid_args": "the complete card or approval prompt exceeds the display limit",
     "invalid_spec": "the server cannot validate this card for execution",
     "invalid_tool_name": "the card does not name a valid installed tool",
+    "unknown_tool": "the approved tool is no longer installed",
+    "declined": "the designer declined this card",
 }
 
 
@@ -118,6 +120,8 @@ class Proposal:
     structured: bool
     blocked: str | None = None
     blocked_connection: object | None = None
+    failed_prompt_connection: object | None = None
+    caller_code: bool = False
 
 
 @dataclass(frozen=True)
@@ -126,6 +130,7 @@ class PendingDecision:
     ident: str
     task: str = ""
     reason: str | None = None
+    planner_card: bool = False
 
 
 @dataclass
@@ -193,12 +198,13 @@ class Thread:
 
 class Service:
     def __init__(self, harness, approvals=Approvals(), *, run_label=None, on_decision=None,
-                 batch_eligibility=None, grant_limit=None):
+                 batch_eligibility=None, grant_limit=None, delegate=False):
         if isinstance(approvals, str):
             approvals = Approvals(approvals)
         self.on_decision = on_decision
         self.harness = harness
         self.approvals = approvals
+        self.delegate = delegate
         self.run_label = run_label
         self.threads = WeakValueDictionary()
         self.connection = ContextVar("service_connection", default=None)
@@ -313,17 +319,12 @@ class Service:
         if session is None:
             return None
         card = session.ready_card
-        if card is not None and card[0] == self.harness.ports.revit.scope:
+        proposal = self.threads[thread_id].proposal
+        if proposal and card is not None and card[0] == self.harness.ports.revit.scope:
             spec = card[1]
-            proposal = self.threads[thread_id].proposal
-            if proposal:
-                ident = proposal.card["card_id"]
-            else:
-                # The engine can release a card before _drive publishes its proposal.
-                model = BatchSpec.model_validate(spec) if spec.get("kind") == "batch" else stored_spec(spec)
-                ident = model.spec_hash()
             reason = self._reason(self.threads[thread_id], session)
-            return PendingDecision("card", ident, spec.get("task") or "", reason)
+            return PendingDecision("card", proposal.card["card_id"], spec.get("task") or "", reason,
+                                   not proposal.structured and not proposal.caller_code)
         if session.pending_form is not None:
             return PendingDecision("form", session.pending_form["ask_id"])
 
@@ -410,15 +411,13 @@ class Service:
         p = thread.proposal
         if blocked := self._approval_block(session):
             return blocked
-        if self.budget is not None and self.budget.exhausted:
-            return "auto_budget"
-        if p and p.card["spec"].get("kind") == "batch":
-            if reason := self._batch_limit(len(p.card["spec"]["entries"])):
-                return reason
+        count = len(p.card["spec"]["entries"]) if p and p.card["spec"].get("kind") == "batch" else 1
+        if reason := self._budget_limit(count):
+            return reason
         if not p or p.card["spec"] != thread.harness.pending(session) or thread.harness.pending_form(session):
             return "not_ready"
         # Capacity was just rechecked. An overlapping run may have returned its reservation.
-        if p.blocked and p.blocked != "auto_budget" and (
+        if self.delegate and p.blocked and (
                 p.blocked_connection is None or p.blocked_connection is self.connection.get()):
             return p.blocked
         if self.approvals.prompt_available and not self.approvals.prompt_available():
@@ -571,6 +570,13 @@ class Service:
         return self._snapshot(thread, session) | {"text": "Card declined."}
 
     def _refused(self, thread, session, reason):
+        if self.delegate and reason == "client_prompt_failed":
+            proposal = thread.proposal
+            connection = self.connection.get()
+            if proposal.failed_prompt_connection is connection:
+                reason = "client_cannot_ask"
+            else:
+                proposal.failed_prompt_connection = connection
         self._remember_block(thread.proposal, reason)
         result = self._snapshot(thread, session)
         decision = {"allowed": False, "reason": reason}
@@ -587,7 +593,7 @@ class Service:
             raise
 
     def _remember_block(self, proposal, reason):
-        if proposal and reason in BLOCK_REASONS:
+        if self.delegate and proposal and reason in BLOCK_REASONS and reason != "auto_budget":
             proposal.blocked = reason
             client_specific = reason in ("client_cannot_ask", "prompt_too_long")
             proposal.blocked_connection = self.connection.get() if client_specific else None
@@ -605,6 +611,10 @@ class Service:
             spec = batch or stored_spec(p.card["spec"])
             pack = None if batch or isinstance(spec, OpenViewSpec) else h.ports.revit.pack_for(spec)
             reason = await self.approvals.prompt(spec, pack, p.structured)
+            if self.delegate and batch and reason == "card_changed":
+                thread.proposal = session.ready_card = session.spec = None
+                session.model_card = False
+                raise ApiError(409, "card_changed", "An approved batch tool is no longer eligible. Plan again.")
         who = self.approvals.confirmed_by
         named = reason.confirmed_by if isinstance(reason, Approved) else None
         if named is not None:
@@ -620,7 +630,7 @@ class Service:
         if batch and not reason:
             return await self._execute_batch(thread, session, batch, who)
         if not reason and self.budget is not None and not self.budget.reserve():
-            reason = "auto_budget"
+            reason = self._budget_limit(1) or "auto_budget"  # a failed reservation always refuses
         if reason:
             return self._refused(thread, session, reason)
 
@@ -632,11 +642,13 @@ class Service:
             return await self._drive(thread, session, emit, stream)
         finally:
             # An unspent card may still be pending or have been invalidated before the gate.
-            if self.budget is not None and (session.ready_card is not None or session.spec is None):
-                self.budget.used -= 1
+            if self.budget is not None:
+                self.budget.settle(1, int(session.ready_card is None and session.spec is not None))
 
-    def _batch_limit(self, count):
+    def _budget_limit(self, count):
         if self.budget and not self.budget.covers(count):
+            if self.delegate and self.budget.used - self.budget.reserved + count <= self.budget.limit:
+                return "auto_budget_pending"
             return "auto_budget"
 
     async def write_batch(self, calls, task, *, validate_prompt=None):
@@ -653,7 +665,7 @@ class Service:
             raise ApiError(422, "invalid_args", f"A batch card takes at most {write_batch.MAX_WRITES} writes.")
 
         def capacity():
-            if reason := self._batch_limit(len(calls)):
+            if reason := self._budget_limit(len(calls)):
                 raise ApiError(422, reason, "The remaining run budget cannot cover every entry.")
 
         unattended = self.unattended or (not self.approvals.person_present and self.approvals.mode == "person")
@@ -683,8 +695,9 @@ class Service:
         budget = self.budget
         if budget is None and who != CALL_IDENTITY:
             budget = self.grant_budget
-        if budget and not budget.reserve_batch(count):
-            return self._refused(thread, session, "auto_budget" if budget is self.budget else "grant_budget")
+        if budget and not budget.reserve(count):
+            limit = (self._budget_limit(count) or "auto_budget") if budget is self.budget else "grant_budget"
+            return self._refused(thread, session, limit)
         spent = 0
 
         def consumed():
@@ -700,7 +713,7 @@ class Service:
                                                       thread.mark_write_started, consumed, stop)
         finally:
             if budget:
-                budget.settle_batch(count, spent)
+                budget.settle(count, spent)
             if session.ready_card is None:
                 thread.proposal = None
         revit = thread.harness.ports.revit
@@ -832,6 +845,7 @@ class Service:
         stream = thread.harness.prepare_code(session, request, profile=thread.profile)
         result = await self._drive(thread, session, emit, stream)
         if "card" in result and result["state"] == "card":
+            thread.proposal.caller_code = True
             prepared = result["card"]
             result = await self._approve(thread, session, emit)
             result.setdefault("card", prepared)
