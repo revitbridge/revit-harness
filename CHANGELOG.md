@@ -290,10 +290,13 @@
   stderr. Before, it only said `client_cannot_ask`.
 - A last resort the owner switches on with `REVIT_HARNESS_WINDOW=1` (Windows
   only, off by default): in `ask` mode, when the client cannot show the
-  prompt, the server asks in its own window on the designer's desktop, with the
-  same card text, OK and Cancel buttons (Cancel is the default, no keyboard
-  shortcut approves) and a 120-second limit.
-  Approval belongs in the client; this is for a client that cannot ask at all.
+  prompt or answers it without showing it, the server asks in its own window on
+  the designer's desktop. The window shows the whole card prompt, up to the
+  30,000-character prompt cap, in a scrollable read-only box with Execute once
+  and Cancel buttons (Cancel is the default, no keyboard shortcut approves) and
+  a 120-second limit. Where the server's Python has no Tk, a message box asks
+  for prompts up to 6000 characters.
+  Approval belongs in the client; this is for a client that cannot ask.
 - The MCP server starts when no model is configured. `harness_status` then
   reports `model_error` and the steps to fix it, `harness_request` and
   `harness_answer` answer `model_not_configured`, and `harness_call` works.
@@ -415,6 +418,14 @@
   arrives split across streamed pieces.
 - A card too long for the harness window is refused as `prompt_too_long`.
   Before, it was reported as `declined` although nothing had been shown.
+- A client that answers the approval form itself without showing it, with a
+  cancel or a decline within two seconds of the prompt (a later one is the
+  designer's own), no longer counts as the
+  designer's decline. The harness asks in its own window when the owner
+  enabled it, and asks later cards on that connection without the client.
+  Without the window, the result is `client_did_not_show`: it says nothing was
+  written, names `REVIT_HARNESS_WINDOW=1`, and the card stays pending. Before,
+  `harness_code` and `harness_confirm` reported `declined` for such a client.
 
 ## [0.1.3] - 2026-12-08
 

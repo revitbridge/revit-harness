@@ -18,6 +18,13 @@ def _no_approval_window(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _scripted_designers_read_first(monkeypatch):
+    """A scripted client declines a card at once, where a person would have read it first. Tests of
+    the rule that such a fast decline is the client's own reply set the real threshold themselves."""
+    monkeypatch.setattr("revit_harness.mcp_server.UNSHOWN_SECONDS", 0)
+
+
+@pytest.fixture(autouse=True)
 def _fresh_usage_option_memory():
     """Which endpoints refused ``stream_options`` is process state: no test inherits it."""
     llm.reset_usage_option_memory()

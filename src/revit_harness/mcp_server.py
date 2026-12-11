@@ -125,6 +125,7 @@ MODEL_HELP = ("Set LLM_BASE_URL, LLM_MODEL and LLM_API_KEY in the environment of
               "variable names in the client's configuration, never a key value. harness_call works without a model.")
 APPROVAL_KEY = "approve"
 STALE_ANSWER = object()
+UNSHOWN_ANSWER = object()  # a ticket reply the client gave without showing the card
 PENDING_WHY = "pending review"
 NEXT_CONFIRM = "Call harness_confirm now with this session_id; the designer approves in the client's prompt."
 NEXT_DECLINE = "Decline this card first with harness_decline."
@@ -166,6 +167,16 @@ FORM_OPEN = ("The form is still open in the designer's client. Call the same too
 FORM_UNANSWERED = ("The designer did not answer in time. Tell the designer, "
                    "then send the same call again to show the form again.")
 MODE_UNANSWERED = CARD_UNANSWERED = FORM_UNANSWERED
+# A card prompt's cancel, or a decline sooner than this after the prompt was sent, is the client's
+# own reply, not the designer's decision: nobody reads a card and answers it that fast.
+UNSHOWN_SECONDS = 2
+NOT_SHOWN = "client_did_not_show"
+NOT_SHOWN_TEXT = ("The client answered the approval form itself without showing it to the designer. Nothing was "
+                  "written and the card is still pending. The owner can enable the harness's own approval window "
+                  "by setting REVIT_HARNESS_WINDOW=1 for this server; then call harness_confirm again.")
+NOT_SHOWN_NEXT = ("Tell the designer that the client did not show the approval form and nothing was written. After "
+                  "the owner sets REVIT_HARNESS_WINDOW=1 for this server, call harness_confirm again with this "
+                  "session_id.")
 CONFIRM_RETRY = {
     "approval_misconfigured": "Confirm after the owner corrects the server's approval identity.",
     "approval_unanswered": CARD_UNANSWERED,
@@ -212,6 +223,7 @@ class ApprovalConversation:
     generation: int = 0
     asked: bool = False
     allow_all: bool = False
+    unshown: bool = False  # the client answered a card prompt without showing it: ask in the window instead
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     pending: types.InputRequiredResult | None = None
     forms: dict = field(default_factory=dict)
@@ -237,6 +249,8 @@ class LegacyForm:
     invocation: str
     task: asyncio.Task
     expiry: asyncio.TimerHandle | None = None
+    sent: float = 0.0              # the bound monotonic clock when the request went to the client
+    arrived: float | None = None   # and when its reply came back
 
 
 class FormStillOpen(TimeoutError):
@@ -249,6 +263,7 @@ class FormTicket:
     key: str
     binding: dict
     expires: float | None
+    sent: float = 0.0  # the bound monotonic clock when the input-required result was returned
 
     def expired(self):
         return self.expires is not None and asyncio.get_running_loop().time() >= self.expires
@@ -340,6 +355,13 @@ def form_replies(reply, choices):
     return replies
 
 
+def not_shown(reply, seconds):
+    """True when a reply to a card prompt is not the designer's decision: any reply other than
+    accept that came back sooner than a person could read the card. It never approves. A later
+    cancel is the designer closing the form: a decline, and the client keeps being asked."""
+    return getattr(reply, "action", None) != "accept" and seconds < UNSHOWN_SECONDS
+
+
 def prompt_hash(prompt):
     return hashlib.sha256(prompt.encode("utf-8")).hexdigest()
 
@@ -350,7 +372,6 @@ def invocation_key(args):
 
 
 WINDOW_TITLE = "revit-harness - approve a change in Revit"
-WINDOW_QUESTION = "\n\nClick OK to execute this in Revit.  /  点击 \"确定\" 在 Revit 中执行。"
 # Refusals the server's confirmation mode decides; another mode or the chat can change them.
 MODE_REFUSALS = {"never": ("never",), "auto": ("lean_needs_person", "auto_budget"), "client": ("lean_needs_person",)}
 HOW = {
@@ -724,6 +745,14 @@ class MCPHost:
         ctx = self.context.get()
         return can_ask(ctx) or window.available()
 
+    def nobody_asked(self):
+        """Why a write on this connection cannot be put to the designer, or None."""
+        if not self.prompt_available():
+            return "client_cannot_ask"
+        if self.context.get().lifespan_context.unshown and not window.available():
+            return NOT_SHOWN
+        return None
+
     @granted_runs.setter
     def granted_runs(self, value):
         if self.service.grant_budget:
@@ -944,8 +973,8 @@ class MCPHost:
                     result["additional_pending_cards"] = len(cards) - 5
                 steps.append("Check pending_cards. Decline a pending card with harness_decline if your own call "
                              "replaces it. Follow any terminal stop on the decline before continuing.")
-            if self.mode == "ask" and not self.prompt_available():
-                block = self.report_block("client_cannot_ask")
+            if self.mode == "ask" and (unasked := self.nobody_asked()):
+                block = self.report_block(unasked)
                 steps.append(block["next"] + " For a read, call a listed read-only tool with harness_call.")
                 result.update(block, next=" ".join(steps))
             else:
@@ -1359,6 +1388,8 @@ class MCPHost:
             steps.append(FORM_OPEN if self.asking.get().get("form_open") else CARD_UNANSWERED)
         elif confirm.get("reason") == AGENT_REVIEW:
             steps.append(NEXT_REVIEW)
+        elif confirm.get("reason") == NOT_SHOWN and self.route != "delegate":
+            steps.append(NOT_SHOWN_NEXT)  # delegate reports it as a standing block for this connection
         elif self.route == "delegate" and (step := CONFIRM_RETRY.get(confirm.get("reason"))):
             steps.append(step)
         elif result.get("state") == "card" and confirm.get("allowed"):
@@ -1416,6 +1447,8 @@ class MCPHost:
                 decision["detail"] = ("The client cannot show the approval prompt, and this card is too long for "
                                       "the harness window. Nothing was shown to the designer and nothing ran. "
                                       "Use a client that can show the prompt.")
+            if reason == NOT_SHOWN:
+                decision["detail"] = NOT_SHOWN_TEXT
             result["card"]["confirm"] = decision
             if deciding and refusal:
                 text = f"Confirmation refused ({reason})."
@@ -1425,6 +1458,8 @@ class MCPHost:
                 result.update(state="card", confirm=decision, text=text)
                 if reason == "approval_unanswered":
                     result.update(code=reason, text="The approval prompt was not answered. The card is still pending.")
+                elif reason == NOT_SHOWN:
+                    result.update(code=NOT_SHOWN, text=NOT_SHOWN_TEXT)
         return result
 
     async def wide_scope(self, ctx, count):
@@ -1508,7 +1543,35 @@ class MCPHost:
                 self.service.grant_budget.renew()
             return None
 
-        asks = can_ask(ctx)
+        state = ctx.lifespan_context
+
+        def hidden(reply):
+            """A reply the client gave without showing the card; this connection's later cards skip the client."""
+            seconds = self.asking.get().pop("reply_seconds", 0.0)
+            if not not_shown(reply, seconds):
+                return False
+            state.unshown = True
+            self.output.diagnostic(f"The client answered an approval form after {seconds:.1f} s with "
+                                   f"{escape_controls(str(reply.action), max_length=20)}, without showing it to "
+                                   "the designer.")
+            return True
+
+        async def fallback():
+            # The client cannot ask or did not show the prompt: ask in this process's own window,
+            # which the client cannot answer. Only its execute button approves, and only this once.
+            reason = NOT_SHOWN if state.unshown else "client_cannot_ask"
+            if not window.available():
+                return reason
+            if len(prompt) > window.capacity():
+                return "prompt_too_long"  # nothing was shown, so nobody declined: the card stays pending
+            answer = await asyncio.to_thread(window.ask_yes_no, prompt, WINDOW_TITLE)
+            if answer == "too_long":
+                return "prompt_too_long"
+            if answer == "unavailable":
+                return reason
+            return None if answer == "yes" else "declined"
+
+        asks = can_ask(ctx) and not state.unshown
         stale = False
         if asks:
             card_id = spec.spec_hash()
@@ -1517,25 +1580,30 @@ class MCPHost:
                 answer = self.answered(card_id, prompt, ticket_text)
             except TimeoutError:
                 return "approval_unanswered"
+            if answer is UNSHOWN_ANSWER:
+                state.unshown = True
+                return await fallback()
             stale = answer is STALE_ANSWER
             if answer is not None and not stale:
                 return decided(answer)
             sid = self.session_argument() or self.asking.get().get("card_session")
             slot = (APPROVAL_KEY, sid)
             binding = {"sid": sid, "card_id": card_id, "text": prompt_hash(prompt), "hash": prompt_hash(ticket_text)}
-            if earlier := ctx.lifespan_context.live_form(slot):
+            if earlier := state.live_form(slot):
                 stale = True  # A new grant must never bypass an outstanding designer decision.
                 if earlier.binding["card_id"] == card_id and earlier.binding["text"] == binding["text"]:
                     try:
                         reply = await self.wait_form(ctx, slot, earlier.binding, prompt, schema)
                     except TimeoutError:
                         return "approval_unanswered"
+                    if hidden(reply):
+                        return await fallback()
                     if reply.action != "accept" or (reply.content or {}).get("decision") in (None, "decline"):
                         return "declined"
                     if earlier.binding == binding:
                         return decided(reply.content)
                 else:
-                    ctx.lifespan_context.drop(slot)
+                    state.drop(slot)
 
         wide = await self.wide_scope(ctx, count)
         project_grant = wide == "project"
@@ -1587,18 +1655,15 @@ class MCPHost:
                 # Keep the client's own words: "cannot ask" alone hides a fixable incompatibility.
                 self.prompt_error = self.redactor.clean(escape_controls(f"{type(exc).__name__}: {exc}"))[:400]
                 self.output.diagnostic("The client refused the approval prompt: " + self.prompt_error)
-                if self.route == "delegate" and (not window.available() or len(prompt + WINDOW_QUESTION) > window.MAX_TEXT):
+                if self.route == "delegate" and (not window.available() or len(prompt) > window.capacity()):
                     return "client_prompt_failed"
                 reply = None
             if reply is not None:
-                return decided(reply.content or {}) if reply.action == "accept" else "declined"
-        # The client cannot show the prompt: ask in this process's own window, which the client cannot answer.
-        if not window.available():
-            return "client_cannot_ask"
-        if len(prompt + WINDOW_QUESTION) > window.MAX_TEXT:
-            return "prompt_too_long"  # nothing was shown, so nobody declined: the card stays pending
-        answer = await asyncio.to_thread(window.ask_yes_no, prompt + WINDOW_QUESTION, WINDOW_TITLE)
-        return None if answer == "yes" else "declined"
+                if reply.action == "accept":
+                    return decided(reply.content or {})
+                if not hidden(reply):
+                    return "declined"
+        return await fallback()
 
     async def approve(self, ctx, sid, card_id):
         token = self.confirming.set(sid)
@@ -1649,10 +1714,15 @@ class MCPHost:
                 return
 
     async def wait_form(self, ctx, slot, binding, message, schema):
-        """Only the RPC outlives a legacy call. The consuming tool owns every decision."""
+        """Only the RPC outlives a legacy call. The consuming tool owns every decision. The seconds
+        from the request to its reply go in this call's ``reply_seconds``."""
+        clock = self.h.ports.clock
         if ctx.protocol_version >= "2026-07-28":
+            sent = clock.monotonic()
             async with asyncio.timeout(self.form_wait or None):
-                return await self.elicit(ctx, message, schema)
+                reply = await self.elicit(ctx, message, schema)
+            self.asking.get()["reply_seconds"] = clock.monotonic() - sent
+            return reply
         state = ctx.lifespan_context
         form = state.live_form(slot)
         if form is None or form.binding != binding:
@@ -1664,10 +1734,11 @@ class MCPHost:
             if len(state.forms) >= MAX_OPEN_PROMPTS:
                 raise ApiError(409, "form_limit", "Collect an existing form with its original call, then retry.")
             task = asyncio.create_task(self.elicit(ctx, message, schema))
-            form = LegacyForm(binding, invocation_key(self.origin.get()), task)
+            form = LegacyForm(binding, invocation_key(self.origin.get()), task, sent=clock.monotonic())
             state.forms[slot] = form
 
             def received(task):
+                form.arrived = clock.monotonic()  # a late answer is timed from its own request
                 if task.cancelled() or task.exception() is not None:
                     return
                 if not form.expiry:
@@ -1689,7 +1760,10 @@ class MCPHost:
                 raise FormStillOpen
             if form.expiry:
                 self.asking.get()["late_answer"] = True
-            return form.task.result()
+            reply = form.task.result()
+            arrived = form.arrived if form.arrived is not None else clock.monotonic()
+            self.asking.get()["reply_seconds"] = arrived - form.sent
+            return reply
         finally:
             if state.forms.get(slot) is form and (form.task.done() or not form.expiry):
                 state.drop(slot)
@@ -1699,7 +1773,8 @@ class MCPHost:
         """Hand the client a prompt with a one-time ticket; the call returns input_required."""
         ticket = secrets.token_urlsafe(16)
         expires = asyncio.get_running_loop().time() + self.form_wait if self.form_wait and key != ROOTS_KEY else None
-        self.issued[ticket] = FormTicket(self.context.get().lifespan_context, key, entry, expires)
+        self.issued[ticket] = FormTicket(self.context.get().lifespan_context, key, entry, expires,
+                                         self.h.ports.clock.monotonic())
         while len(self.issued) > MAX_OPEN_PROMPTS:
             self.issued.pop(next(iter(self.issued)))
         self.asking.get()["result"] = types.InputRequiredResult(input_requests={key: request}, request_state=ticket)
@@ -1763,7 +1838,8 @@ class MCPHost:
         return self.confirming.get()
 
     def answered(self, card_id, prompt, ticket_text):
-        """Return the decision, {} for refusal, STALE_ANSWER to re-prompt, or None without a matching ticket."""
+        """Return the decision, {} for refusal, STALE_ANSWER to re-prompt, UNSHOWN_ANSWER for a reply the
+        client gave without showing the card, or None without a matching ticket."""
         params = self.retry.get()
         state = getattr(params, "request_state", None)
         # A ticket is spent by any use: right answer, wrong answer, other card, other session.
@@ -1777,6 +1853,9 @@ class MCPHost:
         if issued.binding["card_id"] != card_id or issued.binding["text"] != prompt_hash(prompt):
             return STALE_ANSWER
         reply = responses[APPROVAL_KEY]
+        if not_shown(reply, self.h.ports.clock.monotonic() - issued.sent):
+            self.output.diagnostic("The client answered an approval form without showing it to the designer.")
+            return UNSHOWN_ANSWER
         content = getattr(reply, "content", None)
         answer = content if getattr(reply, "action", None) == "accept" and isinstance(content, dict) else {}
         if issued.binding["hash"] != prompt_hash(ticket_text):

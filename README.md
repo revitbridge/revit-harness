@@ -1143,7 +1143,7 @@ The owner sets the mode when registering the server.
 
 | `--confirm` | Approval for `harness_call` writes and `harness_confirm` proposals |
 | --- | --- |
-| `ask` (default) | The client shows the tool, an indented line per parameter and a labeled task when present. String values appear in double quotes, followed by any unit and server annotation. Choosing **Execute once** or an offered grant executes the change. When the client advertises a prompt and then fails it, the refusal carries the client's error in `confirm.detail`. For a client that cannot ask at all, the owner can set `REVIT_HARNESS_WINDOW=1` (Windows, off by default): the harness then asks in its own window on the designer's desktop: OK and Cancel, Cancel as the default, no keyboard shortcut approves, 120-second limit. A program that controls the desktop could still click it. A decline, cancellation, timeout or unavailable prompt leaves the card pending. |
+| `ask` (default) | The client shows the tool, an indented line per parameter and a labeled task when present. String values appear in double quotes, followed by any unit and server annotation. Choosing **Execute once** or an offered grant executes the change. When the client advertises a prompt and then fails it, the refusal carries the client's error in `confirm.detail`. A cancel, or a decline that comes back within two seconds of the prompt, is the client's own reply and not the designer's: the harness asks that connection's later cards without the client. For such a client, or one that cannot ask at all, the owner can set `REVIT_HARNESS_WINDOW=1` (Windows, off by default): the harness then asks in its own window on the designer's desktop. It shows the whole prompt in a scrollable, read-only box with **Execute once** and **Cancel**, Cancel as the default, no keyboard shortcut that approves, 120-second limit. Without the window, a prompt the client did not show returns `client_did_not_show`, which names the switch. A program that controls the desktop could still click it. A decline, cancellation, timeout or unavailable prompt leaves the card pending. |
 | `auto` | Eligible structured writes with stated values use the server budget. The harness checks types, Revit choices and the exclusion list. Model cards and structured writes with derived values receive `lean_needs_person`. |
 | `client` | The owner configures the client to prompt the designer before every `harness_call` and `harness_confirm`. The harness receives no per-card review from that prompt. Model cards and structured writes with derived values receive `lean_needs_person`. |
 | `never` | The server displays cards and refuses their execution. Direct built-in reads are available. |
@@ -1166,9 +1166,10 @@ The ledger records the execution route in `confirmed_by`.
 | `host:read-only` | Direct read-only pack execution. |
 | `designer` | Default for the Python `Harness.confirm` API. An embedding application can supply its own identity. |
 
-The optional Windows approval window accepts up to 6000 characters for the
-entire prompt and its question. A valid geometry card can exceed that limit.
-The harness returns `prompt_too_long` and keeps the card pending.
+The optional Windows approval window shows the whole approval prompt, up to the
+30,000-character prompt cap. If the server's Python has no Tk, a message box asks
+instead and accepts up to 6000 characters for the prompt and its question. For a
+longer card the harness then returns `prompt_too_long` and keeps the card pending.
 
 The level request below omits the floor plan option, so the prompt shows its default. Sending `null` for that option would show `false (default; the request sent null)`.
 
@@ -1297,8 +1298,8 @@ With **Ask each time**, the ordinary card prompt still offers two kinds of
 grant until the server restarts. One required `decision` offers `decline`
 (default), `once`, and eligible `tool` or `all` choices. The designer makes
 one selection to execute and grant. If the choices change for the same card
-while its approval ticket is open, a decline, cancellation or empty answer
-still stands. Other answers require a fresh prompt with the current choices.
+while its approval ticket is open, a decline, cancellation or empty answer still stands. Other answers require
+a fresh prompt with the current choices.
 If the card or its displayed text changes, any reply to the old ticket shows
 the current prompt again, even if a grant is now available.
 

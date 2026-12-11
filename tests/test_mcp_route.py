@@ -406,7 +406,7 @@ async def test_direct_confirm_rechecks_same_card_and_prompts_again(server, model
         args = {"session_id": initial["session_id"], "card_id": initial["card"]["card_id"]}
         with monkeypatch.context() as patch:
             if window:
-                patch.setattr(mcp_server.window, "MAX_TEXT", 1)
+                patch.setattr(mcp_server.window, "capacity", lambda: 1)
             if reason == "invalid_spec":
                 patch.setattr(engine, "_validate_card", invalid)
             failed = await call(client, "confirm", **args)
@@ -569,7 +569,7 @@ async def test_standing_prompt_failure_belongs_to_that_pending_card(server, mode
             if reason == "prompt_unsafe":
                 patch.setattr(mcp_server, "approval_prompt", lambda *args, **kwargs: None)
             else:
-                patch.setattr(mcp_server.window, "MAX_TEXT", 1)
+                patch.setattr(mcp_server.window, "capacity", lambda: 1)
             refused = await call(client, "confirm", session_id=sid)
             status = await call(client, "status", session_id=sid)
             patch.delenv("LLM_API_KEY")
@@ -818,7 +818,7 @@ def test_every_emitted_error_code_is_classified():
     # Other entry points, the direct-only looker limit, and an intermediate planner tool diagnostic.
     other_operations = {
         "approval_misconfigured", "approvals_off", "auto_budget", "blocked_code", "client_cannot_ask",
-        "code_too_long", "compile_failed", "declined", "duplicate_code", "excluded_tool", "execution_failed",
+        "client_did_not_show", "code_too_long", "compile_failed", "declined", "duplicate_code", "excluded_tool", "execution_failed",
         "grant_budget", "invalid_choice", "invalid_session", "invalid_tool", "invalid_tool_name", "model_call_budget",
         "name_taken", "not_compiled", "not_ready", "prompt_too_long", "prompt_unsafe", "secret_in_code",
         "selection_target", "similar_tools", "unknown_tool", "unsupported_addin", "write_code_off", "unknown_tools",
@@ -1102,7 +1102,7 @@ async def walk_delegate(server, model, revit, monkeypatch, tmp_path, mode, promp
     monkeypatch.setenv("FAKE_FORM_KEY", "fake-original-key")
     if pending == "window":
         monkeypatch.setattr(mcp_server.window, "available", lambda: True)
-        monkeypatch.setattr(mcp_server.window, "MAX_TEXT", 10)
+        monkeypatch.setattr(mcp_server.window, "capacity", lambda: 10)
         monkeypatch.setattr(mcp_server.window, "ask_yes_no", lambda *_: pytest.fail("Opened an oversized window"))
     if pending == "review":
         monkeypatch.setenv("AUTO_RUN_EXCLUDE", "create_grid")

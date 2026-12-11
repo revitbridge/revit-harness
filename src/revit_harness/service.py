@@ -47,6 +47,9 @@ BLOCK_REASONS = {
     "approvals_off": "this server does not run writes",
     "lean_needs_person": "this change needs a person",
     "client_cannot_ask": "this client cannot show an approval form",
+    "client_did_not_show": ("this client answered the approval form itself without showing it, so nothing was "
+                            "written; the owner can set REVIT_HARNESS_WINDOW=1 for this server to approve in the "
+                            "harness's own window"),
     "auto_budget": "the remaining execution budget cannot cover this change",
     "prompt_too_long": "the complete approval prompt does not fit in the harness window",
     "prompt_unsafe": "the server cannot safely display every field of this card",
@@ -595,7 +598,7 @@ class Service:
     def _remember_block(self, proposal, reason):
         if self.delegate and proposal and reason in BLOCK_REASONS and reason != "auto_budget":
             proposal.blocked = reason
-            client_specific = reason in ("client_cannot_ask", "prompt_too_long")
+            client_specific = reason in ("client_cannot_ask", "client_did_not_show", "prompt_too_long")
             proposal.blocked_connection = self.connection.get() if client_specific else None
 
     async def _confirm_proposal(self, thread, session, emit):

@@ -525,8 +525,8 @@ async def test_the_harness_window_asks_when_the_client_cannot(server, model, rev
         assert card["card"]["confirm"]["allowed"] is True
         assert not shown
         done = await call(session, "confirm", session_id=card["session_id"])
-    (text, title), = shown
-    assert "create_wall" in text and "Click OK to execute" in text and title.startswith("revit-harness")
+    (text, title), = shown  # the approval prompt; the window adds its own question and buttons
+    assert "create_wall" in text and "One wall" in text and title.startswith("revit-harness")
     if executed:
         row, = Ledger().recent()
         assert done["execution"]["success"] and row["confirmed_by"] == "designer:mcp" and len(writes(revit)) == 1
@@ -536,15 +536,21 @@ async def test_the_harness_window_asks_when_the_client_cannot(server, model, rev
 
 
 def test_no_window_outside_a_desktop(monkeypatch):
-    """The test run itself must never open one; an oversized text is refused unseen."""
-    assert mcp_server.window.available() is False
+    """The test run itself must never open one; an oversized text is refused unseen. Mutations: build
+    a window without the owner's switch, or show part of a text longer than the prompt cap."""
+    w = mcp_server.window
+    monkeypatch.setattr(w, "_scroll_window", lambda *_: pytest.fail("Built a window"))
+    monkeypatch.setattr(w, "_message_box", lambda *_: pytest.fail("Showed a message box"))
+    assert w.available() is False
+    assert w.ask_yes_no("x", "t") == "unavailable"  # the switch is checked again where the window is built
     monkeypatch.delenv("REVIT_HARNESS_WINDOW")
-    assert mcp_server.window.available() is False  # off unless the owner switches it on
+    assert w.available() is False  # off unless the owner switches it on
     monkeypatch.setenv("REVIT_HARNESS_WINDOW", "1")
-    monkeypatch.setattr(mcp_server.window.sys, "platform", "linux")
-    assert mcp_server.window.available() is False
-    assert mcp_server.window.ask_yes_no("x" * (mcp_server.window.MAX_TEXT + 1), "t") == "no"
-    w = mcp_server.window  # Cancel is the default, no Yes button (it answers to the Y key), no focus grab
+    monkeypatch.setattr(w.sys, "platform", "linux")
+    assert w.available() is False and w.ask_yes_no("x", "t") == "unavailable"
+    assert w.ask_yes_no("x" * (w.PROMPT_CHARS + 1), "t") == "too_long"
+    # The message box, used where Tk cannot build the window: Cancel is the default, no Yes
+    # button (it answers to the Y key), no focus grab.
     assert w.FLAGS & w.MB_DEFBUTTON2 and w.FLAGS & 0xF == w.MB_OKCANCEL and not w.FLAGS & 0x10000
 
 
@@ -922,7 +928,9 @@ async def test_only_an_accepted_offered_execution_choice_approves(server, model,
         sid = await _wall_card(client, model)
         asked = await _confirm(client, sid)
         refused = await _confirm(client, sid, asked.request_state, NOT_YES[shape])
-        assert refused.structured_content["confirm"]["reason"] == "declined"
+        # A cancel after reading is the designer closing the form: a decline.
+        expected = "declined"
+        assert refused.structured_content["confirm"]["reason"] == expected
     assert not writes(revit) and not Ledger().recent()
 
 

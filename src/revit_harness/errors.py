@@ -4,7 +4,7 @@
 # Built-in service refusal and failure codes. An embedding port's ApiError or
 # an owner's approval prompt can supply an additional domain-specific code.
 TURN_ERROR_CODES = frozenset({
-    "approval_misconfigured", "approvals_off", "auto_budget", "card_changed", "client_cannot_ask",
+    "approval_misconfigured", "approvals_off", "auto_budget", "card_changed", "client_cannot_ask", "client_did_not_show",
     "declined", "document_changed", "excluded_tool", "execution_failed", "form_changed", "grant_budget", "images_disabled",
     "invalid_answers", "invalid_args", "invalid_arguments", "invalid_choice", "invalid_message", "invalid_session",
     "invalid_spec", "invalid_tool_name", "lean_needs_person", "lean_unsupported", "model_call_budget",

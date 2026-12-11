@@ -1137,11 +1137,12 @@ def test_known_secrets_include_the_model_files_keys(monkeypatch):
 @pytest.mark.anyio
 async def test_a_card_too_long_for_the_window_is_not_reported_as_declined(server, revit, monkeypatch):
     """Mutation: answer "declined" for a card the window never showed, as if the designer had
-    said no."""
+    said no. Without Tk only the message box can ask, and this card does not fit in it."""
     def never(*args):
         raise AssertionError("a window must not open for text it cannot show whole")
 
     monkeypatch.setattr(mcp_server.window, "available", lambda: True)
+    monkeypatch.setattr(mcp_server.window, "scrollable", lambda: False)
     monkeypatch.setattr(mcp_server.window, "ask_yes_no", never)
     body = [f"var v{i:03} = {i}; // " + "pad " * 11 for i in range(cards.CODE_CARD_LINES - 2)]
     code = "\n".join(["// " + MARK, *body, "return 1;"])

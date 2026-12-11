@@ -310,11 +310,19 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   requires a one-time ticket this server issued for that session. Approval requires the
   same card, exact prompt text and offered decision schema. On an unexpired ticket,
   a change to the card or its text requires a fresh prompt for any reply. If only the
-  choices change, honor a decline, cancellation or missing decision. Show the current
-  prompt for any other decision before applying a grant or routing to agent review. The harness window
-  (`window.py`) is an owner opt-in (`REVIT_HARNESS_WINDOW=1`), ask mode only, used only
-  when the client cannot ask, with Cancel as the default and no keyboard shortcut that
-  approves. A card too long for the window is refused as `prompt_too_long`, never as declined. Tests never open a real window.
+  choices change, honor a decline or missing decision. Show the current
+  prompt for any other decision before applying a grant or routing to agent review.
+  A card prompt's non-accept reply sooner than `UNSHOWN_SECONDS` (2) on
+  the bound monotonic clock after the prompt was sent, is the client's own reply: never the
+  designer's decision, never an approval or grant. Remember it for the connection and ask that
+  connection's later cards without the client. An accept is handled the same at any speed. The harness window
+  (`window.py`) is an owner opt-in (`REVIT_HARNESS_WINDOW=1`), ask mode only, used when the
+  client cannot ask or did not show the prompt. It shows the whole prompt up to the prompt cap,
+  scrollable and read-only, offers only execute once or Cancel, has Cancel as the default and no
+  keyboard shortcut that approves, stays in front, and runs off the event loop. Where Tk cannot
+  build it, the message box asks within its own limit. A card too long for the window is refused as
+  `prompt_too_long`, and a prompt the client did not show, with no window, as `client_did_not_show`:
+  never as declined, and the card stays pending. Tests never open a real window.
 - Once a write starts, let it finish. Retry cancellation of interruptible work
   until the producer exits, including when a stream closes.
 - With `--trace`, append one content-free phase timing row per MCP `harness_call`
