@@ -111,7 +111,8 @@ async def test_coder_uses_same_card_approval_save_and_review(server, models_file
     """Mutations: give the planner write_code, drop referenced reads, bypass approval or save outside review."""
     message = "Count and label the levels in this design."
     model.script("planner", tool_turn(("write_code", ARGS)))
-    async with connect(server(models=models_file(coder=False), planner_code=True)) as client:
+    # Compare the full card, including the approval hint for this route.
+    async with connect(server(models=models_file(coder=False), route=route, planner_code=True)) as client:
         original = (await call(client, "request", message=message))["card"]
 
     trace = tmp_path / "usage.jsonl"

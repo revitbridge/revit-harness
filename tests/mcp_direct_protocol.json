@@ -1,14 +1,668 @@
 {
-  "instructions": "revit-harness runs Revit changes for a designer; each change is a card a person approves. Follow this protocol; the designer does not need to paste any rules.\n1. Routing. harness_tools lists tools and parameters. Use harness_call when you know the tool. Put the names of parameters you worked out in derived; never present a derived value as stated. Batch 1-50 built-in reads with calls and explicit targets. Send reads first. Put up to 20 writes of the same kind in one calls batch. When no tool fits, submit code with harness_code. Use harness_request only for a sentence you cannot map to a tool: it asks the harness's own planner, which is slow. Never send a request again after a result said not to (planner_budget, no_tool_fits, planner_output_cut). harness_status checks the install and the connection. Do not read the package's source, import revit_harness or connect to Revit yourself.\n2. Approval. Only the designer approves a write, in the prompt this server opens in your client. When a card comes back, call harness_confirm at once. Never ask the designer in chat to confirm a change and never ask for a typed confirmation. A grant the designer gives in the prompt covers later runs. When several things fit, the harness asks; do not choose for the designer. Ask in chat only when a form comes back as a tool result, then pass the answer with harness_answer.\n3. agent_review_required. Under the designer's grant, review this card: check that the request calls for exactly this tool, these values and these elements. If so, call harness_confirm with the session_id, the card_id, review \"approve\" and a review_reason; if not, call harness_decline and say why.\n4. Written code. A C# method body with only document and parameters in scope, already inside a transaction, ending with return; every parameter has a default; list the tools you considered. A successful run saves the code as a new tool (new_tools in the result): keep going, do not stop to report it.\n5. End of task. If any result carried new_tools, call harness_review_tools once before your final summary, so the designer chooses which to keep. List every change you approved by review, with its reason.\n6. Results. Report element ids and what the harness returned; do not invent values. Give values in each tool's declared units. Every result that needs a next step says so in its next field.",
+  "instructions": "revit-harness runs Revit changes for a designer; each change is a card a person approves. Follow this protocol; the designer does not need to paste any rules.\n1. Routing. harness_tools lists tools and parameters. Use harness_call when you know the tool. Put the names of parameters you worked out in derived; never present a derived value as stated. Batch 1-50 built-in reads with calls and explicit targets. Send reads first. Put up to 20 writes of the same kind in one calls batch. When no tool fits, submit code with harness_code. Use harness_request only for a sentence you cannot map to a tool: it asks the harness's own planner, which is slow. Never send a request again after a result said not to (planner_budget, no_tool_fits, planner_output_cut). harness_status checks the install and the connection. Do not read the package's source, import revit_harness or connect to Revit yourself.\n2. Approval. Only the designer approves a write. Call harness_confirm at once for a ready card. Only on ask_in_chat, show the full text in chat, offer Execute once or Decline and wait for the designer's reply. For approval call harness_confirm with session_id, card_id and their words in designer_reply, or for refusal call harness_decline. Never answer for the designer. Only the client's form can grant later runs. For a returned question form, ask in chat and pass the answer with harness_answer.\n3. agent_review_required. Under the designer's grant, review this card: check that the request calls for exactly this tool, these values and these elements. If so, call harness_confirm with the session_id, the card_id, review \"approve\" and a review_reason; if not, call harness_decline and say why.\n4. Written code. A C# method body with only document and parameters in scope, already inside a transaction, ending with return; every parameter has a default; list the tools you considered. A successful run saves the code as a new tool (new_tools in the result): keep going, do not stop to report it.\n5. End of task. If any result carried new_tools, call harness_review_tools once before your final summary, so the designer chooses which to keep. List every change you approved by review, with its reason.\n6. Results. Report element ids and what the harness returned; do not invent values. Give values in each tool's declared units. Every result that needs a next step says so in its next field.",
   "descriptions": {
     "harness_call": "Parameter defaults and supplied values take up to 4000 JSON characters each and 16000 in total per call. Call one installed tool or batch 1-50 direct built-in reads with explicit targets in calls. Send reads first. Put several writes of the same kind (up to 20) in one calls batch for one approval. Give values in the tool's declared units. List every parameter you derived. A write follows the server confirmation mode. harness_tools lists each pack's declared parameters. Only the designer approves a write. Call harness_call or harness_confirm only for a change the designer asked for. In harness_call, say which values you derived; never present a derived value as stated.",
     "harness_request": "Send one designer message to the configured planner. Sessions live in this server process's memory. Attach optional raw context items (elements, image, points or text) to this turn. This turn can read Revit and prepare a proposal. It returns assistant text, a card, a form or an error. If you already know the tool, use harness_call; list tools and their parameters with harness_tools; if no tool fits, write code and submit it with harness_code. harness_request asks the harness's own planner model: its model calls are bounded by the planner budget (60 seconds unless the owner changed it), and the reads of Revit around them add to that. A result with planner_budget, no_tool_fits or the code planner_output_cut means the planner did not settle: do not send the same request again, even with more context; use harness_call or harness_code. Only the designer approves a write. Call harness_call or harness_confirm only for a change the designer asked for. In harness_call, say which values you derived; never present a derived value as stated.",
     "harness_answer": "Answer the session's open question form. Returns the next turn, including any proposed card. Only the designer approves a write. Call harness_call or harness_confirm only for a change the designer asked for. In harness_call, say which values you derived; never present a derived value as stated.",
-    "harness_confirm": "Confirm the pending, ready card under the owner's confirmation mode. Returns the execution receipt and report. Only the designer approves a write. Call harness_call or harness_confirm only for a change the designer asked for. In harness_call, say which values you derived; never present a derived value as stated.",
+    "harness_confirm": "Confirm the pending, ready card under the owner's confirmation mode. Returns the execution receipt and report. Only after ask_in_chat, relay the designer's own approval in designer_reply with this session_id and card_id for one execution. Only the designer approves a write. Call harness_call or harness_confirm only for a change the designer asked for. In harness_call, say which values you derived; never present a derived value as stated.",
     "harness_decline": "Dismiss the pending card and return the session state. Dismissing a card does not execute it. Only the designer approves a write. Call harness_call or harness_confirm only for a change the designer asked for. In harness_call, say which values you derived; never present a derived value as stated.",
     "harness_status": "Inspect the owner's model routing, key availability, Revit connection, document changes and confirmation mode. Supply a session ID to see its pending card, questions and total usage. Only the designer approves a write. Call harness_call or harness_confirm only for a change the designer asked for. In harness_call, say which values you derived; never present a derived value as stated.",
     "harness_code": "Parameter defaults and supplied values take up to 4000 JSON characters each and 16000 in total per call. Written C# allows up to 120 lines, 8000 characters and 400 characters per line. Propose C# you wrote when no installed tool can do the designer's request. The harness refuses a duplicate of an installed tool, reviews and compiles the code, and prepares a code card the designer approves under the server confirmation mode. It never runs in the auto, client or never modes. Under the designer's grant for every change, code that passes every check runs without a prompt and is reported. A successful run is saved as the named tool and listed for the designer's review. Rules: the code is a C# method body, already inside a transaction, with only document and parameters in scope, ending with return <object>;. {name} is a placeholder only when name is a declared parameter; all other braces are plain C#. Every parameter needs a default. Code an installed tool already has is refused. A refusal lists every problem it found. Only the designer approves a write. Call harness_call or harness_confirm only for a change the designer asked for. In harness_call, say which values you derived; never present a derived value as stated.",
     "harness_review_tools": "Let the designer choose which newly written tools to keep. Call it when the designer's whole request is finished. A client that can show a form asks the designer there; otherwise the list comes back and a second call passes what the designer said in chat. It never touches Revit. Only the designer approves a write. Call harness_call or harness_confirm only for a change the designer asked for. In harness_call, say which values you derived; never present a derived value as stated.",
     "harness_tools": "Parameter defaults and supplied values take up to 4000 JSON characters each and 16000 in total per call. Written C# allows up to 120 lines, 8000 characters and 400 characters per line. List the installed tools with their declared parameters, to choose one for harness_call or to fill considered for harness_code. No model is asked, Revit is not contacted and nothing is written. Only the designer approves a write. Call harness_call or harness_confirm only for a change the designer asked for. In harness_call, say which values you derived; never present a derived value as stated."
+  },
+  "inputs": {
+    "harness_call": {
+      "$defs": {
+        "BatchCall": {
+          "additionalProperties": false,
+          "properties": {
+            "tool": {
+              "title": "Tool",
+              "type": "string"
+            },
+            "params": {
+              "additionalProperties": true,
+              "title": "Params",
+              "type": "object"
+            },
+            "derived": {
+              "description": "Names of supplied values worked out by the agent.",
+              "items": {
+                "type": "string"
+              },
+              "title": "Derived",
+              "type": "array"
+            }
+          },
+          "required": [
+            "tool",
+            "params"
+          ],
+          "title": "BatchCall",
+          "type": "object"
+        }
+      },
+      "additionalProperties": false,
+      "properties": {
+        "tool": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Installed pack name for a single call.",
+          "title": "Tool"
+        },
+        "params": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Named, typed values for a single call.",
+          "title": "Params"
+        },
+        "task": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional description of the call or batch.",
+          "title": "Task"
+        },
+        "derived": {
+          "description": "Names of supplied values worked out by the agent.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Derived",
+          "type": "array"
+        },
+        "calls": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/BatchCall"
+              },
+              "maxItems": 50,
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Ordered reads or ordered writes. Send reads first.",
+          "title": "Calls"
+        }
+      },
+      "title": "Call",
+      "type": "object"
+    },
+    "harness_request": {
+      "$defs": {
+        "Elements": {
+          "additionalProperties": false,
+          "properties": {
+            "note": {
+              "maxLength": 500,
+              "title": "Note",
+              "type": "string"
+            },
+            "type": {
+              "const": "elements",
+              "title": "Type",
+              "type": "string"
+            },
+            "ids": {
+              "items": {
+                "maximum": 9223372036854775807,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "maxItems": 200,
+              "title": "Ids",
+              "type": "array"
+            }
+          },
+          "required": [
+            "type",
+            "ids"
+          ],
+          "title": "Elements",
+          "type": "object"
+        },
+        "Image": {
+          "additionalProperties": false,
+          "properties": {
+            "note": {
+              "maxLength": 500,
+              "title": "Note",
+              "type": "string"
+            },
+            "type": {
+              "const": "image",
+              "title": "Type",
+              "type": "string"
+            },
+            "media_type": {
+              "enum": [
+                "image/png",
+                "image/jpeg"
+              ],
+              "title": "Media Type",
+              "type": "string"
+            },
+            "data": {
+              "title": "Data",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "media_type",
+            "data"
+          ],
+          "title": "Image",
+          "type": "object"
+        },
+        "Points": {
+          "additionalProperties": false,
+          "properties": {
+            "note": {
+              "maxLength": 500,
+              "title": "Note",
+              "type": "string"
+            },
+            "type": {
+              "const": "points",
+              "title": "Type",
+              "type": "string"
+            },
+            "points": {
+              "items": {
+                "items": {
+                  "anyOf": [
+                    {
+                      "maximum": 1000000000,
+                      "minimum": -1000000000,
+                      "type": "integer"
+                    },
+                    {
+                      "maximum": 1000000000,
+                      "minimum": -1000000000,
+                      "type": "number"
+                    }
+                  ]
+                },
+                "maxItems": 3,
+                "minItems": 2,
+                "type": "array"
+              },
+              "maxItems": 200,
+              "title": "Points",
+              "type": "array"
+            },
+            "unit": {
+              "const": "mm",
+              "title": "Unit",
+              "type": "string"
+            },
+            "view": {
+              "maxLength": 200,
+              "title": "View",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "points",
+            "unit"
+          ],
+          "title": "Points",
+          "type": "object"
+        },
+        "Text": {
+          "additionalProperties": false,
+          "properties": {
+            "note": {
+              "maxLength": 500,
+              "title": "Note",
+              "type": "string"
+            },
+            "type": {
+              "const": "text",
+              "title": "Type",
+              "type": "string"
+            },
+            "text": {
+              "maxLength": 4000,
+              "title": "Text",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "text"
+          ],
+          "title": "Text",
+          "type": "object"
+        }
+      },
+      "additionalProperties": false,
+      "properties": {
+        "message": {
+          "description": "The designer's message in their own words.",
+          "maxLength": 8000,
+          "title": "Message",
+          "type": "string"
+        },
+        "context": {
+          "description": "Raw items attached to this turn.",
+          "items": {
+            "discriminator": {
+              "mapping": {
+                "elements": "#/$defs/Elements",
+                "image": "#/$defs/Image",
+                "points": "#/$defs/Points",
+                "text": "#/$defs/Text"
+              },
+              "propertyName": "type"
+            },
+            "oneOf": [
+              {
+                "$ref": "#/$defs/Elements"
+              },
+              {
+                "$ref": "#/$defs/Image"
+              },
+              {
+                "$ref": "#/$defs/Points"
+              },
+              {
+                "$ref": "#/$defs/Text"
+              }
+            ]
+          },
+          "maxItems": 16,
+          "title": "Context",
+          "type": "array"
+        },
+        "session_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The session_id returned by harness_request. Omit to start a new conversation.",
+          "title": "Session Id"
+        },
+        "profile": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional owner-configured lean profile for this turn.",
+          "title": "Profile"
+        },
+        "language": {
+          "anyOf": [
+            {
+              "enum": [
+                "en",
+                "zh"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional reply language, English or Chinese.",
+          "title": "Language"
+        }
+      },
+      "required": [
+        "message"
+      ],
+      "title": "Request",
+      "type": "object"
+    },
+    "harness_answer": {
+      "additionalProperties": false,
+      "properties": {
+        "session_id": {
+          "description": "The session_id returned by harness_request.",
+          "title": "Session Id",
+          "type": "string"
+        },
+        "answers": {
+          "description": "One reply per question in display order. Use a label or option number, comma-separated choices for multiple selection, or free text where allowed.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Answers",
+          "type": "array"
+        }
+      },
+      "required": [
+        "session_id",
+        "answers"
+      ],
+      "title": "Answer",
+      "type": "object"
+    },
+    "harness_confirm": {
+      "additionalProperties": false,
+      "properties": {
+        "session_id": {
+          "description": "The session_id returned by harness_request.",
+          "title": "Session Id",
+          "type": "string"
+        },
+        "card_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The displayed card ID. A mismatch refuses approval.",
+          "title": "Card Id"
+        },
+        "review": {
+          "anyOf": [
+            {
+              "const": "approve",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Only for a card returned as agent_review_required: \"approve\", after you checked it against the designer's request. Ignored for every other card. Needs card_id.",
+          "title": "Review"
+        },
+        "review_reason": {
+          "anyOf": [
+            {
+              "maxLength": 2000,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "With review: why the designer's request calls for this change, in 20 to 500 characters.",
+          "title": "Review Reason"
+        },
+        "designer_reply": {
+          "description": "The designer's own words approving this card once, only after ask_in_chat. Never use with review.",
+          "maxLength": 400,
+          "minLength": 1,
+          "title": "Designer Reply",
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id"
+      ],
+      "title": "ChatConfirm",
+      "type": "object"
+    },
+    "harness_decline": {
+      "additionalProperties": false,
+      "properties": {
+        "session_id": {
+          "description": "The session_id returned by harness_request.",
+          "title": "Session Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id"
+      ],
+      "title": "Decline",
+      "type": "object"
+    },
+    "harness_status": {
+      "additionalProperties": false,
+      "properties": {
+        "session_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The session_id returned by harness_request. Omit to inspect the server configuration.",
+          "title": "Session Id"
+        }
+      },
+      "title": "Status",
+      "type": "object"
+    },
+    "harness_code": {
+      "additionalProperties": false,
+      "properties": {
+        "task": {
+          "description": "One sentence: what the code does.",
+          "title": "Task",
+          "type": "string"
+        },
+        "code": {
+          "description": "A C# method body: only document and parameters are in scope, a transaction is open, end with return <object>;. Write {name} for a declared parameter: inside an ordinary string literal, or bare for a number or boolean. Written C# allows up to 120 lines, 8000 characters and 400 characters per line.",
+          "title": "Code",
+          "type": "string"
+        },
+        "name": {
+          "description": "snake_case name the tool is saved under: a lowercase letter, then 2 to 63 lowercase letters, digits or _. A name that exists is refused.",
+          "title": "Name",
+          "type": "string"
+        },
+        "description": {
+          "description": "What the tool does, its inputs and what it returns, in at most 500 characters.",
+          "title": "Description",
+          "type": "string"
+        },
+        "considered": {
+          "description": "Installed tools you looked at, each as 'tool_name: reason it does not fit', the reason at least 20 characters. A similar tool that is not listed is refused with its name.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Considered",
+          "type": "array"
+        },
+        "parameters": {
+          "description": "Optional parameter objects {name, type, description, default, unit}. Every parameter needs a default: the first run uses the defaults, so set them to this request's values. Parameter defaults and supplied values take up to 4000 JSON characters each and 16000 in total per call.",
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "title": "Parameters",
+          "type": "array"
+        },
+        "session_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The session_id returned by harness_request. Omit to use a new session.",
+          "title": "Session Id"
+        }
+      },
+      "required": [
+        "task",
+        "code",
+        "name",
+        "description",
+        "considered"
+      ],
+      "title": "Code",
+      "type": "object"
+    },
+    "harness_review_tools": {
+      "additionalProperties": false,
+      "properties": {
+        "keep": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Names the designer keeps. Used only when the client cannot show the form.",
+          "title": "Keep"
+        },
+        "discard": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Names the designer discards. Used only when the client cannot show the form.",
+          "title": "Discard"
+        }
+      },
+      "title": "ReviewTools",
+      "type": "object"
+    },
+    "harness_tools": {
+      "additionalProperties": false,
+      "properties": {
+        "query": {
+          "anyOf": [
+            {
+              "maxLength": 200,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional words to match against tool names and descriptions; the best matches come first. Omit to list tools by name.",
+          "title": "Query"
+        },
+        "limit": {
+          "default": 20,
+          "description": "How many tools to return, 1 to 50. Default 20.",
+          "maximum": 50,
+          "minimum": 1,
+          "title": "Limit",
+          "type": "integer"
+        }
+      },
+      "title": "Tools",
+      "type": "object"
+    }
+  },
+  "confirm_020": {
+    "additionalProperties": false,
+    "properties": {
+      "session_id": {
+        "description": "The session_id returned by harness_request.",
+        "title": "Session Id",
+        "type": "string"
+      },
+      "card_id": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "The displayed card ID. A mismatch refuses approval.",
+        "title": "Card Id"
+      },
+      "review": {
+        "anyOf": [
+          {
+            "const": "approve",
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Only for a card returned as agent_review_required: \"approve\", after you checked it against the designer's request. Ignored for every other card. Needs card_id.",
+        "title": "Review"
+      },
+      "review_reason": {
+        "anyOf": [
+          {
+            "maxLength": 2000,
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "With review: why the designer's request calls for this change, in 20 to 500 characters.",
+        "title": "Review Reason"
+      }
+    },
+    "required": [
+      "session_id"
+    ],
+    "title": "Confirm",
+    "type": "object"
   }
 }

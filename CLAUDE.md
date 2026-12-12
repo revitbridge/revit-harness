@@ -114,8 +114,9 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   with an identity listed in `Approvals.identities`, and the service records that name for that
   one approval: `designer:mcp-grant` or `designer:mcp-call-grant` for a run under the designer's
   conversation grant without a prompt, `designer:mcp-project-grant` or
-  `designer:mcp-call-project-grant` under a project grant, and `agent:mcp-review` for a careful
-  card the calling agent reviewed. The caller never supplies the name; the agent's reason is kept
+  `designer:mcp-call-project-grant` under a project grant, `designer:mcp-chat` for a one-time
+  approval relayed in chat, and `agent:mcp-review` for a careful
+  card the calling agent reviewed. The caller never supplies the name. The agent's reason is kept
   in `MCPHost.agent_reviewed`.
 - Written code (`write_code`, `harness_code`) reaches a card only after the duplicate guard,
   the sandbox review and the add-in's compile check; never skip the check when the add-in
@@ -231,7 +232,7 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   from a snapshot and record its age at dispatch, including on legacy add-ins.
   Mark a reused batch poll with basis `batch`. Omit absent card stamps when serializing.
 - Each route's MCP instructions are the whole operating protocol for the calling agent and stay under
-  2500 characters. Preserve the direct instructions and tool descriptions byte for byte. Delegate
+  2500 characters. Preserve the default direct instructions and tool descriptions byte for byte. Delegate
   returns final text and complete forms and cards. Keep intermediate read results with the planner,
   including on exhaustion and repeats. Delegate reports write execution and the last failed tool run
   independently of model text. Every delegate stop names its `stop_code`. Its `next`
@@ -252,7 +253,7 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   rule. Dismissing a card clears its remembered refusal. In client mode,
   `client_approves` directs the caller to decline the planner's card and submit its
   own eligible structured call for the client's permission prompt. The caller's
-  own code card is never replaced that way. In ask mode
+  own code card is never replaced that way. On delegate in ask mode
   without a client prompt or an available window, report the approval problem
   for writes. Reads can still run. Only delegate decline can close a form.
   A stop with an open form hands off and identifies the form
@@ -288,7 +289,7 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   pending marker withholds all grants. Omit the project option if the marker is
   corrupt or unwritable. Revoke-all replaces a corrupt marker under the writer
   lock and removes the grant rows. Conversation and project grants for everything use the existing
-  careful-card checks and session run limit. Without client forms keep the previous approval
+  careful-card checks and session run limit. Without client forms keep the previous grant
   behavior. Bound client form waits and open form tickets to `FORM_WAIT_SECONDS` (120 by default,
   owner flag `mcp --form-wait`, 0 disables). A timeout leaves the decision pending.
   On legacy clients keep the listener and its answer for up to `FORM_LATE_SECONDS`
@@ -321,8 +322,13 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   scrollable and read-only, offers only execute once or Cancel, has Cancel as the default and no
   keyboard shortcut that approves, stays in front, and runs off the event loop. Where Tk cannot
   build it, the message box asks within its own limit. A card too long for the window is refused as
-  `prompt_too_long`, and a prompt the client did not show, with no window, as `client_did_not_show`:
-  never as declined, and the card stays pending. Tests never open a real window.
+  `prompt_too_long`. Without either fallback, an unseen prompt returns `client_did_not_show`.
+  The card stays pending. Tests never open a real window.
+- Default to `ask_in_chat` in direct MCP ask mode only. Owner opt-out `--no-chat-approval`.
+  Only when the client cannot ask or answered unseen and the window is unavailable.
+  Never on a client that shows forms. Require a later `harness_confirm` and a one-time ticket
+  bound to connection, session, proposal, card and exact prompt. Keep the redacted reply.
+  Execute once as `designer:mcp-chat`. No grants.
 - Once a write starts, let it finish. Retry cancellation of interruptible work
   until the producer exits, including when a stream closes.
 - With `--trace`, append one content-free phase timing row per MCP `harness_call`

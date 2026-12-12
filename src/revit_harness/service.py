@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import aclosing
 from contextvars import ContextVar
 from copy import copy, deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Literal
 from weakref import WeakValueDictionary
 
@@ -34,6 +34,7 @@ from revit_harness.snapshots import batch_snapshots
 
 CANCEL_RETRY_SECONDS = 0.05
 CALL_IDENTITY = "designer:mcp-call"
+CHAT_IDENTITY = "designer:mcp-chat"              # a once-only approval relayed by the calling agent
 GRANT_IDENTITY = "designer:mcp-grant"            # a model card run under the designer's standing grant, unprompted
 CALL_GRANT_IDENTITY = "designer:mcp-call-grant"  # a structured call run under the grant for every change
 PROJECT_GRANT_IDENTITY = "designer:mcp-project-grant"
@@ -104,7 +105,7 @@ class Approvals:
         return cls(policy, "designer:mcp" if mode == "ask" else None, CALL_IDENTITY + suffix,
                    mode == "ask", prompt if mode == "ask" else None, available if mode == "ask" else None, budget,
                    frozenset({GRANT_IDENTITY, CALL_GRANT_IDENTITY, PROJECT_GRANT_IDENTITY, CALL_PROJECT_GRANT_IDENTITY,
-                              AGENT_REVIEW_IDENTITY}) if mode == "ask" else frozenset())
+                              AGENT_REVIEW_IDENTITY, CHAT_IDENTITY}) if mode == "ask" else frozenset())
 
     @classmethod
     def bench(cls, unattended):
@@ -125,6 +126,8 @@ class Proposal:
     blocked_connection: object | None = None
     failed_prompt_connection: object | None = None
     caller_code: bool = False
+    # A reissued identical spec has the same card ID but needs a new decision.
+    instance: object = field(default_factory=object, init=False, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -315,6 +318,16 @@ class Service:
 
     def has_thread(self, thread_id: str) -> bool:
         return self._peek_session(thread_id) is not None
+
+    def proposal_instance(self, thread_id):
+        thread = self.threads.get(thread_id)
+        return thread.proposal.instance if thread and thread.proposal else None
+
+    def invalidate_proposal_tickets(self, thread_id):
+        """Keep the card ready, but invalidate any ticket already taken by a waiting call."""
+        thread = self.threads.get(thread_id)
+        if thread and thread.proposal:
+            thread.proposal.instance = object()
 
     def pending_decision(self, thread_id: str | None) -> PendingDecision | None:
         """Peek at the live question or ready card, even while the thread is busy."""
@@ -696,7 +709,7 @@ class Service:
     async def _execute_batch(self, thread, session, batch, who):
         count = len(batch.entries)
         budget = self.budget
-        if budget is None and who != CALL_IDENTITY:
+        if budget is None and who not in (CALL_IDENTITY, CHAT_IDENTITY):
             budget = self.grant_budget
         if budget and not budget.reserve(count):
             limit = (self._budget_limit(count) or "auto_budget") if budget is self.budget else "grant_budget"

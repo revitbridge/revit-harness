@@ -116,7 +116,7 @@ async def test_list_and_status(server, monkeypatch):
         tools = {tool.name: tool for tool in (await client.list_tools()).tools}
         review = ["review", "review_reason"]
         fields = {"call": ["tool", "params", "task", "derived", "calls"], "request": ["message", "context", "session_id", "profile", "language"], "answer": ["answers", "session_id"],
-                  "confirm": ["session_id", "card_id", *review],
+                  "confirm": ["session_id", "card_id", *review, "designer_reply"],
                   "decline": ["session_id"], "status": ["session_id"]}
         assert tools["harness_confirm"].input_schema["required"] == ["session_id"]
         rule = ("Only the designer approves a write. Call harness_call or harness_confirm only for a change the "
@@ -151,7 +151,7 @@ async def test_unreachable_status(server):
     ("unavailable", None, "client_cannot_ask"), ("error", None, "client_cannot_ask"),
 ])
 async def test_ask_refusals_retain_card(server, model, revit, action, yes, reason):
-    host = server("ask")
+    host = server("ask", no_chat_approval=reason == "client_cannot_ask")
     model.script("planner", tool_turn(("run", {"tool": "create_wall", "params": WALL, "task": "One wall"})))
 
     async def refuse(ctx, params):
@@ -279,6 +279,14 @@ def test_auto_budget_requires_auto_mode(mode, capsys):
 
     assert main(["mcp", "--confirm", mode, "--auto-budget", "2"]) == 2
     assert "--auto-budget requires --confirm auto" in capsys.readouterr().err
+
+
+def test_mcp_rejects_the_removed_chat_opt_in(capsys):
+    from revit_harness.cli import main
+
+    assert main(["mcp", "--chat-approval", "--print-instructions"]) == 2
+    result = capsys.readouterr()
+    assert result.err and not result.out
 
 
 @pytest.mark.parametrize("task", ["", "Do it"])

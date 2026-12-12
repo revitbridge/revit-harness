@@ -3,8 +3,10 @@
 > **Status: compatibility testing in progress.** The MCP server is being tested
 > with two calling agents, OpenAI Codex and Google Antigravity (`agy`).
 > With Codex, approval forms are shown and a complete task has run on real Revit.
-> With Antigravity, the approval form is not shown to the designer yet, so writes
-> end as `client_did_not_show` and nothing is written. Other MCP clients are untested.
+> In the Antigravity test, the client answered the approval form without showing
+> it. Direct ask mode now falls back to [approval in chat](#approval-in-chat)
+> in that situation. This fallback still needs testing with Antigravity.
+> Other MCP clients are untested.
 
 A standalone Python harness for Revit work with one built-in planner loop, `lean`. Drive the local Revit
 add-in from a terminal, another program, or Python. The harness streams text,
@@ -583,7 +585,7 @@ parameter values, display lines and derived marks, must fit in 60,000 JSON chara
 Careful tools, tools targeting the current selection, written code, unkept
 user tools, and dry runs require separate calls.
 
-Call `harness_confirm` once. With per-card approval or a per-tool grant, the
+Call `harness_confirm` for the whole batch and follow `next`. With per-card approval or a per-tool grant, the
 designer sees one prompt with the write count, every tool and its derived
 marks. Long values wrap across indented continuation lines. If the complete
 prompt exceeds 30,000 characters, the harness asks for fewer writes before
@@ -836,8 +838,9 @@ Before any card the harness checks, in this order:
    do the task are looked up with the bridge's `match_tool` and `search` and
    by shared words; any that is not listed in `considered` sends the call back
    with the candidates' names and descriptions.
-3. The harness validates the bridge pack and renders its first run with the
-   declared defaults. If filling string placeholders would exceed the code
+3. The harness treats an empty or whitespace-only parameter `unit` as omitted.
+   It validates the bridge pack and renders its first run with the declared
+   defaults. If filling string placeholders would exceed the code
    limits, the first-run body can read strings from the add-in's argument
    array. The card shows each index, name and full value in declaration order
    after the actual C# body. Read these inputs into ordinary variables.
@@ -1057,7 +1060,11 @@ Designer approval, grants and careful-card review apply on either route.
 agents, and relies on instructions alone to prevent unattended takeover of a
 refused change, decline a replaced card or form, and mark derived values.
 
-`harness_status` reports `route` and the owner's `planner_code` setting.
+`harness_status` reports `route`, `planner_code` and `chat_approval`.
+Direct ask mode uses [approval in chat](#approval-in-chat) by default if
+the client shows no approval form. The calling agent relays the designer's
+reply. The harness cannot verify a person typed it. Owners who want writes
+refused in that case can register `revit-harness mcp --no-chat-approval`.
 Use `--no-planner-code` to turn planner code off explicitly. Override either
 route's time budget with `--planner-budget SECONDS` (`0` for unlimited).
 Delegate returns final text, forms, complete review cards, errors and usage.
@@ -1074,7 +1081,7 @@ stop as its card. In client mode, `client_approves` directs the caller to
 decline the model card and make the same eligible structured change with
 its own `harness_call`. The client asks the designer for permission.
 A code card the caller submitted itself ends with `needs_person` instead.
-In ask mode, if neither the client nor the harness window can ask, report
+On delegate in ask mode, if the approval prompt cannot be shown, report
 the approval problem for a write. Direct built-in reads remain available.
 A delegate card remembers a designer's decline, a removed tool and standing
 validation or display refusals on subsequent status, request and confirm calls.
@@ -1119,15 +1126,15 @@ Set the named variables in the environment that launches the client.
 ```
 
 No opening prompt is needed. The server gives the calling agent its whole
-operating protocol in the MCP `instructions`: which tool to use when, that the
-client's prompt is the approval and nothing is confirmed in chat, how to
-review a card the designer's grant hands to the agent, the rules for written
-code, to call `harness_review_tools` before the final summary, and to report
-only what the harness returned. Every result that needs a next step also says
+operating protocol in the MCP `instructions`. It covers tool choice, designer
+approval, agent review under a grant and the rules for written code. It also
+tells the agent to call `harness_review_tools` before the final summary and
+report only what the harness returned. Every result that needs a next step also says
 it in a one-line `next` field, for a client that drops or shortens the
 instructions. If your client wants the text in its own settings,
 `revit-harness mcp --print-instructions` prints it and exits. Include
-`--route delegate` to print the delegate protocol.
+`--route delegate` for the delegate protocol or `--no-chat-approval` for the
+direct protocol without chat approval.
 
 For Codex, register the stdio server with the CLI. For the default model,
 set `LLM_BASE_URL`, `LLM_MODEL` and `LLM_API_KEY`. To select a model file, append `--models` and the absolute path to your model file to
@@ -1149,7 +1156,7 @@ The owner sets the mode when registering the server.
 
 | `--confirm` | Approval for `harness_call` writes and `harness_confirm` proposals |
 | --- | --- |
-| `ask` (default) | The client shows the tool, an indented line per parameter and a labeled task when present. String values appear in double quotes, followed by any unit and server annotation. Choosing **Execute once** or an offered grant executes the change. When the client advertises a prompt and then fails it, the refusal carries the client's error in `confirm.detail`. A cancel, or a decline that comes back within two seconds of the prompt, is the client's own reply and not the designer's: the harness asks that connection's later cards without the client. For such a client, or one that cannot ask at all, the owner can set `REVIT_HARNESS_WINDOW=1` (Windows, off by default): the harness then asks in its own window on the designer's desktop. It shows the whole prompt in a scrollable, read-only box with **Execute once** and **Cancel**, Cancel as the default, no keyboard shortcut that approves, 120-second limit. Without the window, a prompt the client did not show returns `client_did_not_show`, which names the switch. A program that controls the desktop could still click it. A decline, cancellation, timeout or unavailable prompt leaves the card pending. |
+| `ask` (default) | The client shows the tool, an indented line per parameter and a labeled task when present. String values appear in double quotes, followed by any unit and server annotation. Choosing **Execute once** or an offered grant executes the change. If the client cannot show a form or answers it unseen (a non-accept reply in under two seconds), the direct route defaults to approval in chat. The harness skips later card prompts on that connection after an unseen reply. The calling agent relays approval and the harness cannot verify a person typed it. Use `--no-chat-approval` to refuse writes when no form is shown. A decline, cancellation, timeout or unavailable prompt leaves the card pending. |
 | `auto` | Eligible structured writes with stated values use the server budget. The harness checks types, Revit choices and the exclusion list. Model cards and structured writes with derived values receive `lean_needs_person`. |
 | `client` | The owner configures the client to prompt the designer before every `harness_call` and `harness_confirm`. The harness receives no per-card review from that prompt. Model cards and structured writes with derived values receive `lean_needs_person`. |
 | `never` | The server displays cards and refuses their execution. Direct built-in reads are available. |
@@ -1162,6 +1169,7 @@ The ledger records the execution route in `confirmed_by`.
 | `designer:cli-call` | Structured CLI `call`. |
 | `designer:mcp` | Model proposal approved in the MCP `ask` prompt. |
 | `designer:mcp-call` | Structured MCP call approved in the `ask` prompt. |
+| `designer:mcp-chat` | Designer's one-time approval relayed by the calling agent in chat. |
 | `designer:mcp-grant` | Model proposal run without a prompt under a grant the designer gave. |
 | `designer:mcp-call-grant` | Structured MCP call run without a prompt under the grant for every change. |
 | `designer:mcp-project-grant` | Model or written-code card run under the remembered project grant. |
@@ -1171,11 +1179,6 @@ The ledger records the execution route in `confirmed_by`.
 | `designer:mcp-call-client` | Structured MCP call approved through the owner's client. |
 | `host:read-only` | Direct read-only pack execution. |
 | `designer` | Default for the Python `Harness.confirm` API. An embedding application can supply its own identity. |
-
-The optional Windows approval window shows the whole approval prompt, up to the
-30,000-character prompt cap. If the server's Python has no Tk, a message box asks
-instead and accepts up to 6000 characters for the prompt and its question. For a
-longer card the harness then returns `prompt_too_long` and keeps the card pending.
 
 The level request below omits the floor plan option, so the prompt shows its default. Sending `null` for that option would show `false (default; the request sent null)`.
 
@@ -1208,8 +1211,9 @@ An example exchange with a model containing levels L1 and L2:
 | `harness_answer({"session_id":"...","answers":["L1"]})` | `state: card` includes the proposed tool, parameters, reconciliation and `confirm.how`. The client shows the card to the designer. |
 | `harness_confirm({"session_id":"..."})` | In `ask` mode the designer approves in the client. The result includes the execution receipt, receipt report in `text` and usage for this call. |
 
-`harness_confirm` accepts an optional `card_id`. Passing
-the displayed ID refuses a stale card with `card_changed` before the prompt.
+`harness_confirm` accepts an optional `card_id`. Passing the displayed ID
+refuses a stale card with `card_changed` before the prompt. A chat approval
+requires the ID and asks again if the card or prompt changed.
 
 Reuse the returned session ID for each follow-up. Sessions live in the
 server's memory. `harness_decline` dismisses a card. Only the delegate route
@@ -1222,6 +1226,41 @@ write UTF-8 diagnostics to stderr from a background queue. They drop diagnostics
 when 1000 lines are waiting, drop individual write errors, and allow up to one
 second for the queue to drain at exit. Stdout carries JSON-RPC.
 
+### Approval in chat
+
+With `revit-harness mcp`, approval in chat is the default fallback for
+`--confirm ask --route direct`. It applies only if the client cannot show the
+approval form or answers it without showing it. **The calling agent relays
+approval. The harness cannot verify a person typed it.** Use this fallback
+only with a client and agent you trust to ask the designer.
+
+Owners who want writes refused on clients that show no form can start the
+server with `revit-harness mcp --no-chat-approval`. The card stays pending
+with `client_cannot_ask` or `client_did_not_show`. This option is accepted
+in every mode and route and affects only direct ask mode.
+
+On `ask_in_chat`, show the designer the full `text` in chat and wait for their
+own reply. Offer only **Execute once** or **Decline**. For approval, call
+`harness_confirm` with the same `session_id`, `card_id` and the designer's
+words in `designer_reply` (1 to 400 characters after trimming). Do not combine
+it with `review`. For a refusal,
+call `harness_decline`. Never answer for the designer. Supplying a valid reply
+signals approval, regardless of its wording. The one-time ticket lasts 30
+minutes on that connection and covers only that session, proposal, card and exact prompt.
+The attempt consumes it even on failure. It cannot create, renew or spend a
+grant. `harness_status` reports `chat_approval` as `true` or `false` and lists
+chat approvals with redacted replies in `chat_approved`.
+
+On Windows, owners can optionally set `REVIT_HARNESS_WINDOW=1`. When enabled
+and available, the window takes priority over chat or refusal. It shows the
+whole approval prompt, up to 30,000 characters, in a scrollable, read-only
+box. It offers **Execute once**
+and **Cancel**, defaults to Cancel, has no keyboard shortcut to approve and times
+out after 120 seconds. A program that controls the desktop could still click it.
+If the server's Python has no Tk, a message box asks
+instead and accepts up to 6000 characters for the prompt and its question. For a
+longer card the harness then returns `prompt_too_long` and keeps the card pending.
+
 ### Automatic execution
 
 In `--confirm ask` mode, the first planner request, single structured write or
@@ -1231,8 +1270,8 @@ while it is open. The client's form offers **Ask each time**, **Allow everything
 conversation**, and **Allow everything in this project** when the client supplies
 project folders. Closing or declining selects **Ask each time** and continues the
 request. The conversation remembers that answer. A stored project grant skips
-the question on the next connection. Clients without forms keep their existing
-per-card approval behavior.
+the question on the next connection. Clients without forms skip this setup.
+Chat approval can only approve one card at a time.
 
 The form has one required string enum, `approval_mode`. Clients using
 `input_required` receive `project_roots` for an advertised roots lookup and

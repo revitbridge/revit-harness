@@ -141,7 +141,7 @@ async def test_without_the_window_the_result_says_the_client_did_not_show_the_fo
     client again on that connection, or refuse the card once the window can ask."""
     shown = Window(monkeypatch, "yes", enabled=False)
     designer = answering(reply)
-    async with connect(server("ask"), designer) as session:
+    async with connect(server("ask", no_chat_approval=True), designer) as session:
         sid = await _wall_card(session, model)
         refused = await call(session, "confirm", session_id=sid)
         assert refused["state"] == "card" and refused["code"] == "client_did_not_show"
@@ -149,7 +149,8 @@ async def test_without_the_window_the_result_says_the_client_did_not_show_the_fo
         text = refused["text"]
         assert "answered the approval form itself without showing it to the designer" in text
         assert "Nothing was written" in text and "REVIT_HARNESS_WINDOW=1" in text and "harness_confirm" in text
-        assert "declined" not in text and refused["next"] == mcp_server.NOT_SHOWN_NEXT
+        assert "without --no-chat-approval" in text and "declined" not in text
+        assert "call harness_confirm again" in refused["next"] and "session_id" in refused["next"]
         assert refused["confirm"]["detail"] == text and not writes(revit) and not Ledger().recent()
         status = await call(session, "status", session_id=sid)
         assert status["card"]["confirm"]["allowed"] is True  # still pending and confirmable
@@ -218,10 +219,10 @@ async def test_a_2026_client_reply_given_unseen_goes_to_the_window(
         if enabled:
             assert result["execution"]["success"] and len(shown.shown) == 1 and len(writes(revit)) == 1
             return
-        assert result["code"] == "client_did_not_show" and not writes(revit)
+        assert result["code"] == "ask_in_chat" and not writes(revit)
         again = await _confirm(client, sid)
         assert not isinstance(again, types.InputRequiredResult)
-        assert again.structured_content["code"] == "client_did_not_show" and not shown.shown
+        assert again.structured_content["code"] == "ask_in_chat" and not shown.shown
 
 
 @pytest.mark.anyio

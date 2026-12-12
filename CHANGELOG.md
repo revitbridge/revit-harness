@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+### Added
+
+- Direct MCP ask mode now defaults to approval in the client's chat when the
+  client cannot show an approval form or answers it unseen. Owners can opt out
+  with `--no-chat-approval` to refuse these writes. The calling agent relays
+  the designer's reply for one execution, recorded as `designer:mcp-chat`.
+  The harness cannot verify who typed the reply.
+
+### Fixed
+
+- Written-code parameter declarations now treat empty and whitespace-only
+  units as omitted. Non-empty units still go through pack validation.
+
 ## [0.2.0] - 2026-12-11
 
 ### Added

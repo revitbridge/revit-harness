@@ -80,8 +80,11 @@ def arguments(args) -> dict:
             or not all(isinstance(item, dict) for item in parameters)):
         problems.append(f"parameters must be a list of at most {MAX_PARAMETERS} parameter objects")
     else:
+        parameters = [item.copy() for item in parameters]
         defaults = []
         for number, item in enumerate(parameters, 1):
+            if isinstance(item.get("unit"), str) and not item["unit"].strip():
+                del item["unit"]
             # A name is echoed only when it is a plain identifier; anything else is named by position.
             label = item.get("name") if isinstance(item.get("name"), str) and _IDENTIFIER.fullmatch(item["name"]) else None
             label = f"parameter {label}" if label else f"parameter {number}"

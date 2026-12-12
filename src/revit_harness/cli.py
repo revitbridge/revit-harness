@@ -118,6 +118,8 @@ def _driving_options(commands):
                      help="'ask' prompts the designer (default). 'auto' refuses model cards and runs structured "
                           "calls within the exclusions and budget. 'client' trusts a client prompt. "
                           "'never' disables write approvals.")
+    mcp.add_argument("--no-chat-approval", action="store_true",
+                     help="refuse writes when the client shows no approval form (direct ask mode only)")
     app.add_argument("--planner-code", action="store_true",
                      help="let the planner write code itself when no tool fits (off by default here: "
                           "the calling program writes it)")
@@ -173,6 +175,7 @@ class BuildOptions:
     entry: str = "neutral"
     unattended: bool = False
     route: str = "direct"
+    chat_approval: bool = False
     planner_code: bool | None = None
     planner_budget: float | None = None
 
@@ -186,6 +189,8 @@ class BuildOptions:
             values["entry"] = "terminal"
         elif command == "mcp":
             values["entry"] = "mcp"
+            values["chat_approval"] = (getattr(args, "confirm", None) == "ask" and values["route"] == "direct"
+                                       and not getattr(args, "no_chat_approval", False))
         values["unattended"] = getattr(args, "confirm", None) in ("yes", "auto")
         return cls(**values)
 
@@ -260,7 +265,8 @@ def build(options: BuildOptions, *, output=None, redactor=None, without_model=Fa
         trace.on_error = output.diagnostic
     model_port = ObservedModels(models, allow_http=allow_http, trace=trace)
     ports = Ports(revit, model_port, trace, secrets=lambda: frozenset(redactor.keys))
-    entries = {"terminal": Entry.terminal, "mcp": Entry.mcp, "neutral": Entry.neutral}
+    entries = {"terminal": Entry.terminal, "neutral": Entry.neutral,
+               "mcp": lambda: Entry.mcp(chat_approval=getattr(options, "chat_approval", False))}
     unattended = getattr(options, "unattended", False)
     entry = entries[getattr(options, "entry", "neutral")]()
     delegate = route == "delegate"
@@ -438,7 +444,7 @@ def main(argv: list[str] | None = None, *, reader=None) -> int:
             return 2
         if args.print_instructions:
             from revit_harness.mcp_server import instructions_for
-            print(instructions_for(args.route))
+            print(instructions_for(args.route, BuildOptions.from_cli(args).chat_approval))
             return 0
         # The client reads this server's stderr as UTF-8 and stops reading at the first byte
         # that is not: a locale encoding (cp936 on a Chinese Windows) must never reach it.

@@ -71,6 +71,30 @@ def propose(h, runner, model, args=ARGS, text="Count the levels and label them."
     return session, runner.run(h.collect(h.message, session, text))
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("unit", ["", " \t\n ", None], ids=["empty", "whitespace", "absent"])
+async def test_harness_code_omits_blank_units_and_keeps_valid_units(server, local, unit):
+    async def once(ctx, params):
+        return types.ElicitResult(action="accept", content={"decision": "once"})
+
+    prefix, factor = ARGS["parameters"]
+    params = [dict(prefix, unit=unit) if unit is not None else prefix, dict(factor, unit="mm")]
+    async with connect(server(), once) as client:
+        result = await call(client, "code", **dict(ARGS, parameters=params))
+    assert result.get("execution", {}).get("success"), result["text"]
+    text, number = local.store.load(ARGS["name"]).parameters
+    assert "unit" not in text and number["unit"] == "mm"
+
+
+@pytest.mark.anyio
+async def test_nonempty_unit_on_text_still_fails_pack_validation(server, revit):
+    prefix, factor = ARGS["parameters"]
+    async with connect(server()) as client:
+        result = await call(client, "code", **dict(ARGS, parameters=[dict(prefix, unit="mm"), factor]))
+    assert result["code"] == "invalid_tool" and "unit on a non-numeric parameter" in result["text"]
+    assert not checked(revit) and not ran(revit)
+
+
 # -- the planner route ------------------------------------------------------------------------------
 
 def test_written_code_runs_after_approval_is_saved_and_a_later_run_uses_the_tool(harness, runner, model, revit, local):

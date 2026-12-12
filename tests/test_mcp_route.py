@@ -24,6 +24,8 @@ from tests.test_write_code import ARGS, MARK, call as call_code, checked, compil
 
 DIRECT = Path(__file__).with_name("mcp_direct_protocol.json")
 DIRECT_OUTPUT = Path(__file__).with_name("mcp_direct_output_schemas.json")
+DIRECT_020 = DIRECT.with_name("mcp_direct_protocol_020.json")
+DIRECT_OUTPUT_020 = DIRECT_OUTPUT.with_name("mcp_direct_output_schemas_020.json")
 READ = tool_turn(("query", {"kind": "views"}), content="Intermediate planner text.")
 READ_MARKER = "private-view-"
 
@@ -31,7 +33,7 @@ READ_MARKER = "private-view-"
 @pytest.mark.anyio
 async def test_direct_output_schemas_match_route_fixture_commit(server):
     """Mutation: silently change a direct output property, required list, or tool-to-schema mapping."""
-    baseline = json.loads(DIRECT_OUTPUT.read_text(encoding="utf-8"))
+    baseline = json.loads(DIRECT_OUTPUT_020.read_text(encoding="utf-8"))
     assert baseline["source"] == "ed60751 MCPHost.list_tools(route=direct)"
     schemas = baseline["schemas"]
     status = schemas["status"]
@@ -48,19 +50,33 @@ async def test_direct_output_schemas_match_route_fixture_commit(server):
                        "description": "Delegate planning stopped. Follow next."})
     # The outer status schema owns the agent_reviewed history array.
     del status["oneOf"][1]["properties"]["agent_reviewed"]
-    async with connect(server()) as client:
+    async with connect(server(no_chat_approval=True)) as client:
         tools = (await client.list_tools()).tools
     assert {t.name: t.output_schema for t in tools} == {k: schemas[v] for k, v in baseline["tools"].items()}
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("flags", [[], ["--route", "direct"]])
-async def test_direct_protocol_matches_820badd_byte_for_byte(server, flags, capsys):
-    """Mutation: change any advertised instruction or tool description by even one byte."""
-    baseline = json.loads(DIRECT.read_text(encoding="utf-8"))
-    async with connect(server(**({"route": "direct"} if flags else {}))) as client:
+@pytest.mark.parametrize("opt_out", [False, True])
+async def test_direct_protocol_matches_default_and_020_byte_for_byte(server, flags, capsys, opt_out):
+    """Pin instructions, descriptions and input schemas for both direct protocols."""
+    data = json.loads(DIRECT.read_text(encoding="utf-8"))
+    baseline = json.loads(DIRECT_020.read_text(encoding="utf-8")) if opt_out else data
+    if opt_out:
+        flags = [*flags, "--no-chat-approval"]
+    parser = argparse.ArgumentParser()
+    cli._driving_options(parser.add_subparsers(dest="command"))
+    async with connect(server(**vars(parser.parse_args(["mcp", *flags])))) as client:
         instructions = (await client.initialize()).instructions.encode()
         tools = (await client.list_tools()).tools
+    inputs = data["inputs"]
+    if opt_out:
+        inputs["harness_confirm"] = data["confirm_020"]
+    else:
+        output = json.loads(DIRECT_OUTPUT.read_text(encoding="utf-8"))
+        assert {t.name: t.output_schema for t in tools} == {
+            name: output["schemas"][key] for name, key in output["tools"].items()}
+    assert {t.name: t.input_schema for t in tools} == inputs
     assert instructions == baseline["instructions"].encode()
     assert {t.name: t.description.encode() for t in tools} == {
         name: description.encode() for name, description in baseline["descriptions"].items()}
@@ -74,7 +90,7 @@ async def test_delegate_protocol_routes_first_and_preserves_schemas_and_rule(ser
     async with connect(server(route="delegate")) as client:
         instructions = (await client.initialize()).instructions
         delegated = {t.name: t for t in (await client.list_tools()).tools}
-    async with connect(server()) as client:
+    async with connect(server(no_chat_approval=True)) as client:
         direct = {t.name: t for t in (await client.list_tools()).tools}
     assert cli.main(["mcp", "--print-instructions", "--route", "delegate"]) == 0
     assert capsys.readouterr().out == instructions + "\n"
@@ -380,14 +396,14 @@ async def test_delegate_empty_decline_names_both_items(server, model):
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("reason", ["invalid_spec", "client_cannot_ask", "prompt_too_long"])
+@pytest.mark.parametrize("reason", ["invalid_spec", "ask_in_chat", "client_cannot_ask", "prompt_too_long"])
 async def test_direct_confirm_rechecks_same_card_and_prompts_again(server, model, revit, monkeypatch, reason):
     """Mutation: remember a preflight, elicitation or window refusal on the direct route."""
     prompts = []
 
     async def designer(ctx, form):
         prompts.append(form.message)
-        if reason == "client_cannot_ask" and len(prompts) == 1:
+        if reason in ("ask_in_chat", "client_cannot_ask") and len(prompts) == 1:
             raise ValueError("fake client error")
         return types.ElicitResult(action="accept", content={"decision": "once"})
 
@@ -401,7 +417,8 @@ async def test_direct_confirm_rechecks_same_card_and_prompts_again(server, model
     window = reason == "prompt_too_long"
     monkeypatch.setattr(mcp_server.window, "available", lambda: window)
     monkeypatch.setattr(mcp_server.window, "ask_yes_no", window_answer)
-    async with connect(server(), None if window else designer) as client:
+    host = server(no_chat_approval=reason == "client_cannot_ask")
+    async with connect(host, None if window else designer) as client:
         initial = await grid_card(client, model)
         args = {"session_id": initial["session_id"], "card_id": initial["card"]["card_id"]}
         with monkeypatch.context() as patch:
@@ -427,7 +444,7 @@ async def test_direct_confirm_rechecks_same_card_and_prompts_again(server, model
 async def test_direct_refusal_suggests_another_mode_only_when_the_mode_refused(
         server, model, mode, budget, model_card, reason, suggested):
     """Mutation: suggest another confirmation mode for a refusal the mode did not cause, or drop it where it did."""
-    async with connect(server(mode, auto_budget=budget)) as client:
+    async with connect(server(mode, auto_budget=budget, no_chat_approval=mode == "ask")) as client:
         if model_card:
             card = await grid_card(client, model)
             refused = await call(client, "confirm", session_id=card["session_id"])

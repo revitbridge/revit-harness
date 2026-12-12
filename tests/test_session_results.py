@@ -507,14 +507,17 @@ async def test_a_kept_tool_that_deletes_and_a_tool_pending_review_stay_careful(s
 
 # -- T6: the protocol reaches the agent from the server -------------------------------------------
 
-def test_the_instructions_hold_the_six_rules_and_stay_short():
+@pytest.mark.parametrize("chat", [True, False])
+def test_the_instructions_hold_the_six_rules_and_stay_short(chat):
     """Mutations: drop a rule from the instructions, or let them grow past what clients keep."""
-    text = mcp_server.INSTRUCTIONS
+    text = mcp_server.instructions_for("direct", chat)
+    approval = (("Only on ask_in_chat", "designer_reply", "Never answer for the designer",
+                 "Only the client's form can grant later runs") if chat else
+                ("Never ask the designer in chat to confirm", "typed confirmation", "covers later runs"))
     assert len(text) < 2500
     for phrase in ("harness_tools lists", "Use harness_call", "Batch 1-50", "derived", "submit code with harness_code",
                    "only for a sentence you cannot map", "Never send a request again",          # 1 routing
-                   "Never ask the designer in chat to confirm", "typed confirmation",
-                   "covers later runs",                                                          # 2 approval
+                   *approval,                                                                  # 2 approval
                    "agent_review_required", 'review "approve" and a review_reason', "harness_decline",  # 3 review
                    "C# method body", "saves the code as a new tool", "do not stop to report it",  # 4 code
                    "call harness_review_tools once before your final summary",                   # 5 end of task
@@ -528,7 +531,9 @@ async def test_each_state_that_needs_a_next_step_says_it(server):
     """Mutations: leave the hint off a state, or tell the agent to confirm where it must review."""
     host = server("ask")
     step = host.next_step
-    assert step({"state": "card", "card": {"confirm": {"allowed": True}}}) == mcp_server.NEXT_CONFIRM
+    ready = {"state": "card", "card": {"confirm": {"allowed": True}}}
+    assert step(ready) == "Call harness_confirm now with this session_id and card_id, then follow next."
+    assert server("ask", no_chat_approval=True).next_step(ready) == mcp_server.NEXT_CONFIRM
     review = step({"state": "card", "card": {"confirm": {"allowed": False, "reason": "agent_review_required"}}})
     assert review == mcp_server.NEXT_REVIEW and "card_id" in review
     for state in ({"no_tool_fits": True}, {"planner_budget": True},

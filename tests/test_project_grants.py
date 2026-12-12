@@ -413,7 +413,9 @@ async def test_no_forms_no_project_authority(server):
         assert (await call(client, "call", **LEVEL))["granted"]
     async with designer(server(), uris=[URI]) as client:
         assert (await call(client, "status"))["grant_scope"] == "none"
-        assert (await call(client, "call", **LEVEL))["confirm"]["reason"] == "client_cannot_ask"
+        result = await call(client, "call", **LEVEL)
+        assert result["confirm"]["reason"] == "ask_in_chat"
+        assert "granted" not in result and "execution" not in result
 
 
 async def test_careful_code_budget_and_tool_arguments(server, monkeypatch):
