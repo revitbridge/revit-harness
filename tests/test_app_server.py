@@ -227,6 +227,20 @@ async def test_default_none_and_read_query(pipe, revit):
 
 
 @pytest.mark.anyio
+async def test_json_rpc_normalizes_negative_zero_in_events_and_replies(pipe, revit):
+    payload = {"values": [-0.0], "text": '{"x": -0.0}'}
+    revit.handler = model_handler(walls_after=1, result=payload)
+    async with pipe([]) as peer:
+        await initialize(peer, "none")
+        reply = await peer.request("call", tool="count_by_level", params={"category": "OST_Walls"})
+        receipt, = [e["params"]["data"] for e in peer.events if e["params"].get("event") == "execution"]
+        completed = peer.events[-1]["params"]["outcome"]
+        for execution in (receipt, completed["execution"], reply["result"]["execution"]):
+            assert json.dumps(execution["result"]["values"]) == "[0.0]"
+            assert execution["result"]["text"] == payload["text"]
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("mode", ["none", "person"])
 async def test_structured_calls(pipe, revit, mode, monkeypatch):
     monkeypatch.setenv("AUTO_RUN_EXCLUDE", "create_wall")

@@ -103,7 +103,7 @@ class AppServer:
         self.running = set()
 
     def send(self, **message):
-        self.write(line_json({"jsonrpc": "2.0", **message}, allow_nan=False))
+        self.write(line_json({"jsonrpc": "2.0", **message}, allow_nan=False, normalize_zeros=True))
 
     def error(self, request_id, code, message, data=None):
         error = {"code": code, "message": self.redactor.clean(message)}

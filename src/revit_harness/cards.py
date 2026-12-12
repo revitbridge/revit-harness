@@ -132,8 +132,19 @@ def card_json(value, **options):
     return escaped_prefix(json.dumps(value, ensure_ascii=False, **options))[0]
 
 
-def line_json(value, **options):
+def positive_zeros(value):
+    """Copy a wire result for clients that reject negative zero in JSON numbers."""
+    if isinstance(value, dict):
+        return {key: positive_zeros(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [positive_zeros(item) for item in value]
+    return 0.0 if isinstance(value, float) and value == 0.0 else value
+
+
+def line_json(value, *, normalize_zeros=False, **options):
     # Wire JSON must round-trip spaces and existing JSON escapes as well.
+    if normalize_zeros:
+        value = positive_zeros(value)
     text = json.dumps(value, ensure_ascii=False, **options)
     if text.isprintable():
         return text

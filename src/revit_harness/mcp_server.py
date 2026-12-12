@@ -27,7 +27,7 @@ from revit_harness.document_changes import read_status
 from revit_harness.driver import raise_for_status, repeat_advice
 from revit_harness.cards import (
     CODE_LIMITS, VALUE_LIMITS, CodeSpec, OpenViewSpec, bound_card, bound_prompt, code_deletes, code_lingers,
-    code_opaque, csharp_lines, escape_controls, line_json, wrapped_field,
+    code_opaque, csharp_lines, escape_controls, line_json, positive_zeros, wrapped_field,
 )
 from revit_harness.errors import ApiError
 from revit_harness.events import TOOL_ERROR_TEXT
@@ -42,6 +42,7 @@ from revit_harness.service import (
 from revit_harness.session import MAX_MESSAGE_CHARS
 from revit_harness.trace import Redactor
 from revit_harness.write_batch import BatchSpec
+from revit_harness.written_code import MIN_REASON_CHARS
 
 
 RULE = ("Only the designer approves a write. Call harness_call or harness_confirm only for a change the "
@@ -458,9 +459,11 @@ class Call(Arguments):
     def check_shape(self):
         if "calls" in self.model_fields_set:
             if self.calls is None or self.model_fields_set - {"calls", "task"}:
-                raise ApiError(422, "invalid_args", "A batch accepts calls and an optional task description.")
+                raise ApiError(422, "invalid_args", "A batch accepts calls and an optional task description; "
+                               "put derived inside each entry of calls.")
         elif self.tool is None or self.params is None:
-            raise ApiError(422, "invalid_args", "A single call requires tool and params.")
+            raise ApiError(422, "invalid_args", "A single call requires tool and params; "
+                           "send params as {} when the tool takes no values.")
 
 
 class Code(Arguments):
@@ -714,6 +717,14 @@ def can_ask(ctx):
     return elicitation is not None and (elicitation.form is not None or elicitation.url is None)
 
 
+FIELD_HINTS = {
+    Call: {"derived": "derived is a list of parameter names.",
+           "parameters": "Put the tool's values in params."},
+    Code: {"considered": "considered is a list of strings, each 'tool_name: why it does not fit', "
+                         f"with a reason of at least {MIN_REASON_CHARS} characters."},
+}
+
+
 def argument_error(exc, model):
     """Name the fields that are wrong and the ones the tool takes. Never echo a value."""
     unknown, missing, wrong = [], [], []
@@ -724,10 +735,17 @@ def argument_error(exc, model):
             group.append(name)
     parts = [f"{label}: {', '.join(names[:8])}" for label, names in
              (("unknown field", unknown), ("missing field", missing), ("wrong type or value in", wrong)) if names]
+    return argument_message(model, parts, [*unknown, *wrong])
+
+
+def argument_message(model, parts, fields):
     required = [name for name, field in model.model_fields.items() if field.is_required()]
     optional = [name for name in model.model_fields if name not in required]
     takes = "This tool takes " + ", ".join(required + [name + " (optional)" for name in optional]) + "."
-    return escape_controls("; ".join(parts) + ". " + takes)[:600]
+    hints = [hint for name, hint in FIELD_HINTS.get(model, {}).items() if name in fields]
+    suffix = ". " + " ".join([takes, *hints])
+    limit = 600 - len(suffix) if hints else None
+    return (escape_controls("; ".join(parts), max_length=limit) + suffix)[:600]
 
 
 def error_result(session_id, exc, output):
@@ -896,12 +914,15 @@ class MCPHost:
                     supplied = (params.arguments or {}).get("session_id")
                     if self.service.has_thread(supplied):
                         session_id = supplied
-                detail = argument_error(exc, model)
-                if model is ChatConfirm and "designer_reply" in (params.arguments or {}):
-                    raise ApiError(422, "invalid_args", detail) from None
                 if model is Call and "calls" in (params.arguments or {}):
+                    errors = exc.errors(include_input=False, include_url=False)
+                    fields = {part for issue in errors for part in issue["loc"]}
+                    if fields.intersection(FIELD_HINTS[model]):
+                        # Keep entry paths, without including caller-supplied tool names.
+                        parts = [".".join(map(str, issue["loc"])) + ": " + issue["msg"] for issue in errors]
+                        raise ApiError(422, "invalid_args", argument_message(model, parts, fields)) from None
                     issues = []
-                    for issue in exc.errors(include_input=False, include_url=False):
+                    for issue in errors:
                         loc = issue["loc"]
                         label = ".".join(map(str, loc))
                         if loc[:1] == ("calls",) and len(loc) > 1 and isinstance(loc[1], int):
@@ -914,6 +935,9 @@ class MCPHost:
                             label += " (batch entries: " + ", ".join(names) + ")"
                         issues.append(f"{label}: {issue['msg']}")
                     raise ApiError(422, "invalid_args", "; ".join(issues)) from None
+                detail = argument_error(exc, model)
+                if model is ChatConfirm and "designer_reply" in (params.arguments or {}):
+                    raise ApiError(422, "invalid_args", detail) from None
                 raise ApiError(422, "invalid_arguments", context_error(exc, detail) if model is Request else detail) from None
             call_kind = None
             if isinstance(args, ChatConfirm) and args.designer_reply and "review" in args.model_fields_set:
@@ -992,6 +1016,7 @@ class MCPHost:
                     tickets.pop(next(iter(tickets)))
             if delegate and "last_tool_error" in result:
                 result["last_tool_error"] = result["last_tool_error"][:TOOL_ERROR_TEXT]
+            result = positive_zeros(result)
             return types.CallToolResult(structured_content=result, is_error=result.get("state") == "error",
                                         content=[types.TextContent(text=line_json(result))])
 

@@ -22,6 +22,7 @@ from revit_harness.console import Output
 from revit_harness.llm import LLMError
 from revit_harness.mcp_server import MCPHost
 from revit_harness.trace import Redactor
+from revit_harness.written_code import MIN_REASON_CHARS
 from tests.fake_model import FAKE_KEY, tool_turn
 from tests.fake_revit import WALL, spec_for
 from tests.test_command_line import writes
@@ -107,6 +108,42 @@ async def test_exact_tool_names(server):
             "harness_call", "harness_request", "harness_answer", "harness_confirm", "harness_decline", "harness_status",
             "harness_code", "harness_review_tools", "harness_tools",
         }
+
+
+@pytest.mark.parametrize("batch", [False, True])
+async def test_read_normalizes_only_numeric_negative_zero(server, revit, batch):
+    """Equality alone cannot distinguish -0.0, 0.0, 0 and False."""
+    payload = {"curve": {"Direction": [-3.898e-16, 1.0, -0.0]}, "text": '{"x": -0.0}', "count": 0, "flag": False}
+    original = revit.handler
+
+    def geometry(request):
+        code = request.get("params", {}).get("code", "")
+        if "var ids = new ElementId[]" in code:
+            return revit.code_result(request["id"], {"document_id": "doc-1", "items": [{"id": 101}]})
+        if "string idText =" in code:
+            return revit.code_result(request["id"], payload)
+        return original(request)
+
+    revit.handler = geometry
+    entry = {"tool": "get_element_geometry", "params": {"element_id": 101}}
+    host = server()
+    async with connect(host) as client:
+        response = await client.call_tool("harness_call", {"calls": [entry, entry]} if batch else entry)
+    structured = response.structured_content
+    parsed = json.loads(response.content[0].text)
+    assert not response.is_error and parsed == structured
+    for body in (structured, parsed):
+        rows = body["results"] if batch else [body]
+        assert len(rows) == (2 if batch else 1)
+        for row in rows:
+            result = row["execution"]["result"]
+            assert json.dumps(result["curve"]["Direction"]) == "[-3.898e-16, 1.0, 0.0]"
+            assert result["text"] == payload["text"]
+            assert type(result["count"]) is int and result["count"] == 0 and result["flag"] is False
+    if not batch:
+        assert json.dumps(payload) in structured["text"]
+    session = host.h.find_session(structured["session_id"])
+    assert session.executions[-1]["result"] == json.dumps(payload)
 
 
 async def test_list_and_status(server, monkeypatch):
@@ -621,6 +658,58 @@ async def test_wrong_arguments_are_named(server):
         assert "This tool takes message, context (optional), session_id (optional)" in wrong["text"]
         typed = await call(client, "confirm", session_id=5)
         assert "wrong type or value in: session_id" in typed["text"]
+
+
+@pytest.mark.parametrize("arguments,expected", [
+    ({"tool": "private_tool"},
+     "A single call requires tool and params; send params as {} when the tool takes no values."),
+    ({"params": {"x": "private_value"}},
+     "A single call requires tool and params; send params as {} when the tool takes no values."),
+    ({"calls": [{"tool": "private_tool", "params": {}}], "derived": ["private_name"]},
+     "A batch accepts calls and an optional task description; put derived inside each entry of calls."),
+], ids=["missing-params", "missing-tool", "batch-derived"])
+async def test_call_shape_errors_explain_the_fix(server, arguments, expected):
+    async with connect(server()) as client:
+        result = await call(client, "call", **arguments)
+    assert (result["status"], result["code"]) == (422, "invalid_args")
+    assert result["text"] == expected and "private_" not in str(result)
+
+
+@pytest.mark.parametrize("name,arguments,problem,hint", [
+    ("call", {"tool": "private_tool", "parameters": {"x": "private_value"}},
+     "unknown field: parameters", "Put the tool's values in params."),
+    ("call", {"tool": "private_tool", "params": {}, "derived": "private_name"},
+     "wrong type or value in: derived", "derived is a list of parameter names."),
+    ("code", {"task": "private_task", "name": "private_name", "code": "private_code",
+              "description": "private_description", "considered": "private_reason"},
+     "wrong type or value in: considered", "considered is a list of strings, each 'tool_name: why it does not fit', "
+     f"with a reason of at least {MIN_REASON_CHARS} characters."),
+], ids=["parameters", "derived", "considered"])
+async def test_argument_errors_include_field_hints(server, name, arguments, problem, hint):
+    async with connect(server()) as client:
+        response = await client.call_tool("harness_" + name, arguments)
+    result = response.structured_content
+    assert response.is_error and json.loads(response.content[0].text) == result
+    assert (result["status"], result["code"]) == (422, "invalid_arguments")
+    text = result["text"]
+    assert problem + ". This tool takes " in text and text.endswith(hint)
+    assert text.isascii() and len(text) <= 600 and "private_" not in str(result)
+
+
+@pytest.mark.parametrize("arguments,hint", [
+    ({"calls": [{"tool": "private_tool", "params": {}}], "derived": "private_name"},
+     "derived is a list of parameter names."),
+    ({"calls": [{"tool": "private_tool", "params": {}, "derived": "private_name"}] * 20},
+     "derived is a list of parameter names."),
+    ({"calls": [{"tool": "private_tool", "parameters": {"x": "private_value"}}]},
+     "Put the tool's values in params."),
+], ids=["top-derived", "entry-derived", "entry-parameters"])
+async def test_batch_argument_hints_keep_the_batch_error_code(server, arguments, hint):
+    async with connect(server()) as client:
+        result = await call(client, "call", **arguments)
+    assert (result["status"], result["code"]) == (422, "invalid_args")
+    assert result["text"].endswith(hint) and "This tool takes " in result["text"]
+    assert len(result["text"]) <= 600 and "private_" not in str(result)
 
 
 YES = {"accept-yes": ("accept", {"decision": "once"})}
