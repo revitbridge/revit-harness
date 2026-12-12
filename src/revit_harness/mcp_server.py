@@ -459,8 +459,8 @@ class Call(Arguments):
     def check_shape(self):
         if "calls" in self.model_fields_set:
             if self.calls is None or self.model_fields_set - {"calls", "task"}:
-                raise ApiError(422, "invalid_args", "A batch accepts calls and an optional task description; "
-                               "put derived inside each entry of calls.")
+                hint = "; put derived inside each entry of calls." if "derived" in self.model_fields_set else "."
+                raise ApiError(422, "invalid_args", "A batch accepts calls and an optional task description" + hint)
         elif self.tool is None or self.params is None:
             raise ApiError(422, "invalid_args", "A single call requires tool and params; "
                            "send params as {} when the tool takes no values.")

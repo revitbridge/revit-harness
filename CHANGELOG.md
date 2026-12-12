@@ -14,6 +14,11 @@
 
 - Written-code parameter declarations now treat empty and whitespace-only
   units as omitted. Non-empty units still go through pack validation.
+- MCP tool results and app-server output no longer contain a negative zero
+  (`-0.0`), which some clients refuse as not lossless JSON. Ledger and evidence
+  files keep the values Revit returned.
+- Argument errors for a wrong `harness_call` shape and a wrong `considered`
+  type in `harness_code` now say how to fix the call.
 
 ## [0.2.0] - 2026-12-11
 

@@ -667,7 +667,9 @@ async def test_wrong_arguments_are_named(server):
      "A single call requires tool and params; send params as {} when the tool takes no values."),
     ({"calls": [{"tool": "private_tool", "params": {}}], "derived": ["private_name"]},
      "A batch accepts calls and an optional task description; put derived inside each entry of calls."),
-], ids=["missing-params", "missing-tool", "batch-derived"])
+    ({"calls": [{"tool": "private_tool", "params": {}}], "tool": "private_tool"},
+     "A batch accepts calls and an optional task description."),
+], ids=["missing-params", "missing-tool", "batch-derived", "batch-tool"])
 async def test_call_shape_errors_explain_the_fix(server, arguments, expected):
     async with connect(server()) as client:
         result = await call(client, "call", **arguments)
