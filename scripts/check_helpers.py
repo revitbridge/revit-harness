@@ -115,23 +115,35 @@ if (symbol == null) return new { checkDoc, value = new { skip = "No architectura
 if (!symbol.IsActive) { symbol.Activate(); document.Regenerate(); }
 var kind = (BuiltInCategory)symbol.Category.Id.Value == BuiltInCategory.OST_StructuralColumns
     ? Autodesk.Revit.DB.Structure.StructuralType.Column : Autodesk.Revit.DB.Structure.StructuralType.NonStructural;
+List<XYZ> BasePoints(Element e)
+{
+    var faces = ElementSolids(e, Transform.Identity).SelectMany(s => s.Faces.OfType<PlanarFace>())
+        .Where(f => f.FaceNormal.Z < -0.99999999).ToList();
+    double z = faces.Select(f => f.Origin.Z).DefaultIfEmpty().Min();
+    return faces.Where(f => f.Origin.Z <= z + 1e-6).SelectMany(FaceLoops)
+        .SelectMany(l => l).SelectMany(c => c.Tessellate()).ToList();
+}
 var center = corner.p;
 foreach (var x in new[] { corner.a, corner.b })
 {
     var dir = (x.line.GetEndPoint(1-x.end)-corner.p).Normalize();
     var other = x.wall.Id == corner.a.wall.Id ? corner.b.wall : corner.a.wall;
-    var reach = ElementSolids(other, Transform.Identity).SelectMany(s => s.Faces.OfType<PlanarFace>())
-        .Where(f => f.FaceNormal.Z < -0.99999999).SelectMany(f => FaceLoops(f)).SelectMany(l => l)
-        .Max(c => (double?)(c.GetEndPoint(0)-corner.p).DotProduct(dir))
+    var reach = BasePoints(other).Max(p => (double?)(p-corner.p).DotProduct(dir))
         ?? throw new InvalidOperationException("No horizontal bottom edges on corner wall.");
     center += reach * dir;
 }
 var column = document.Create.NewFamilyInstance(center, symbol, level, kind);
 document.Regenerate();
-var points = ElementSolids(column, Transform.Identity).SelectMany(s => s.Faces.OfType<PlanarFace>())
-    .Where(f => f.FaceNormal.Z < -0.99999999).SelectMany(f => FaceLoops(f)).SelectMany(l => l)
-    .SelectMany(c => c.Tessellate()).ToList();
-if (points.Count == 0) throw new InvalidOperationException("Column has no horizontal bottom edges.");
+var points = BasePoints(column);
+bool columnByBox = points.Count == 0;
+if (columnByBox)
+{
+    var box = column.get_BoundingBox(null);
+    if (box == null) return new { checkDoc, value = new { error = "Column also lacks a plan box." } };
+    var lo = box.Min;
+    var hi = box.Max;
+    points.AddRange(new[] { lo, new XYZ(hi.X,lo.Y,lo.Z), new XYZ(lo.X,hi.Y,lo.Z), hi });
+}
 double retreat(XYZ dir) => points.Max(p => (p-corner.p).DotProduct(dir)) - Ft(2);
 """
 BOUNDARY = """var result = OuterBoundary(document, level, false);
@@ -143,7 +155,8 @@ CASES = {
                          ["OuterBoundary", "LocationCurve"], "shortened"),
     "deleted_wall": (CORNER + "document.Delete(corner.a.wall.Id);\ndocument.Regenerate();\n" + BOUNDARY,
                      ["OuterBoundary", "LocationCurve"], "deleted"),
-    "column_corner": (CORNER + COLUMN + SHORTEN + BOUNDARY.replace("referenceM2,", "referenceM2, columnId = column.Id.Value.ToString(),"),
+    "column_corner": (CORNER + COLUMN + SHORTEN + BOUNDARY.replace(
+        "referenceM2,", "referenceM2, columnId = column.Id.Value.ToString(), columnByBox,"),
                       ["OuterBoundary", "LocationCurve"], "column"),
 }
 CHECKS = {
@@ -301,6 +314,16 @@ def boundary_difference(value, case):
     n = value.get("numbers")
     if not isinstance(n, dict):
         return mismatch("value.numbers", "object", n)
+    for key in ("bottomFaces", "seamEdges", "loopCount"):
+        minimum = 0 if key == "seamEdges" or case == "deleted" else 1
+        if type(n.get(key)) is not int or n[key] < minimum:
+            return mismatch("value.numbers." + key, "positive count" if minimum else "nonnegative count", n.get(key))
+    if status == "enclosed":
+        for key, expected in (("freeEnds", 0), ("gaps", [])):
+            if n.get(key) != expected:
+                return mismatch("value.numbers." + key, expected, n.get(key))
+    if case != "deleted" and n.get("outside") != 0:
+        return mismatch("value.numbers.outside", 0, n.get("outside"))
     if case == "probe":
         if n.get("attempted") != 0:
             return mismatch("value.numbers.attempted", 0, n.get("attempted"))
@@ -310,8 +333,10 @@ def boundary_difference(value, case):
             return mismatch("value.numbers." + key, "number", n.get(key))
     if n["attempted"] != n["done"] + n["skipped"]:
         return mismatch("value.numbers.attempted", n["done"] + n["skipped"], n["attempted"])
-    if value.get("complete") is not (case != "deleted"):
-        return mismatch("value.complete", case != "deleted", value.get("complete"))
+    if status == "enclosed" and n["skipped"] != 0:
+        return mismatch("value.numbers.skipped", 0, n["skipped"])
+    if value.get("complete") is not (status == "enclosed"):
+        return mismatch("value.complete", status == "enclosed", value.get("complete"))
     gaps, bridges = value.get("gaps"), value.get("bridges")
     if not isinstance(gaps, list):
         return mismatch("value.gaps", "list", gaps)
@@ -328,15 +353,14 @@ def boundary_difference(value, case):
     for key in ("roomsM2", "hullM2", "gridDifferencePct"):
         if not number(n.get(key)):
             return mismatch("value.numbers." + key, "number", n.get(key))
-    for key, wanted in (("outside", 0), ("finalStatus", "enclosed")):
-        if n.get(key) != wanted:
-            return mismatch("value.numbers." + key, wanted, n.get(key))
+    if gaps:
+        return mismatch("value.gaps", [], gaps)
     area = n["outerM2"]
+    if n.get("areasM2") != [area]:
+        return mismatch("value.numbers.areasM2", [area], n.get("areasM2"))
     if not n["roomsM2"] < area <= n["hullM2"] + 1e-6:
         return mismatch("value.numbers.outerM2", f"> {n['roomsM2']} and <= {n['hullM2'] + 1e-6}", area)
     if case == "shortened":
-        if n.get("preliminary") != "open":
-            return mismatch("value.numbers.preliminary", "open", n.get("preliminary"))
         if not isinstance(n.get("gaps"), list) or len(n["gaps"]) != 1:
             return mismatch("value.numbers.gaps", "one gap", n.get("gaps"))
         gap = n["gaps"][0]
@@ -348,8 +372,10 @@ def boundary_difference(value, case):
     elif bridges:
         return mismatch("value.bridges", [], bridges)
     if case == "column":
-        if not value.get("columnId") or not isinstance(value.get("used"), list) or value["columnId"] not in value["used"]:
-            return mismatch("value.used", f"includes column {value.get('columnId')}", value.get("used"))
+        column, by_box, used = value.get("columnId"), value.get("columnByBox"), value.get("used")
+        if not column or type(by_box) is not bool or not isinstance(used, list) or not any(
+                isinstance(row, dict) and row.get("id") == column and row.get("byBox") is by_box for row in used):
+            return mismatch("value.used", f"includes column {column} with byBox {by_box}", used)
         return None
     reference = value.get("referenceM2")
     if not number(reference) or reference <= 0:
@@ -474,7 +500,8 @@ def boundary_report(value, reference):
     row = value if isinstance(value, dict) else {}
     numbers = row.get("numbers")
     numbers = numbers if isinstance(numbers, dict) else {}
-    keys = ("attempted", "done", "skipped", "gaps", "outerM2", "gridDifferencePct", "elapsedMs")
+    keys = ("attempted", "done", "skipped", "bottomFaces", "seamEdges", "loopCount",
+            "gaps", "outerM2", "gridDifferencePct", "elapsedMs")
     return {"status": None, "components": None, "gaps": None, "bridges": None,
             "referenceM2": reference["referenceM2"], **row, "numbers": dict.fromkeys(keys) | numbers}
 

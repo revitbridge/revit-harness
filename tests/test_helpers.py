@@ -27,7 +27,7 @@ PINS = {"Ft": 1, "Pt": 1}
 LIBRARY = "trusted library source"
 ORIGINAL = set("ArcOf AreaM2 ById CurveInfo DuplicateType Ft IdOf LevelByName LocationCurve LoopFrom LoopOf "
                "MaterialByName Mm OffsetLoop Pt SetSingleLayer TypeByName WallLines".split())
-VERSION_2 = {"SetSingleLayer", "OffsetLoopEach", "OuterBoundary"}
+VERSIONS = {"SetSingleLayer": 2, "OffsetLoopEach": 2, "UnionStatus": 2, "OuterBoundary": 3}
 ROOM_REFERENCE = dict(referenceM2=100.0, levelId=23, exteriorIds=list(range(101, 115)), width=200 / 304.8)
 
 
@@ -51,7 +51,7 @@ def test_geometry_helpers_have_pinned_v1_bodies_and_rollback_checks():
     for name in names | loops | experimental:
         request = check_helpers.request(name, "doc-1", ROOM_REFERENCE)
         source = helpers.Source(request["code"], helpers.catalogue.resolve(request["uses"]))
-        assert request["probe"] and source.pins[name] == (2 if name in VERSION_2 else 1)
+        assert request["probe"] and source.pins[name] == VERSIONS.get(name, 1)
         assert helpers.pinned(source.pins) == source.functions
         assert sandbox.review(source.code) == (True, [])
         assert not written_code.probe_careful(source) and not written_code._probe_effect(source.code)
@@ -68,11 +68,11 @@ def test_boundary_checks_fit_and_keep_deletion_out_of_caller_probes():
         source = helpers.Source(req["code"], helpers.catalogue.resolve(req["uses"]))
         assert not written_code._too_long(source.body, probe=True)
         assert len(source.code) <= cards.COMBINED_CHARS
-        pins = dict.fromkeys(["ElementSolids", "LinkedElements", "FaceLoops", "Ft", "Mm", "UnionStatus"], 1)
+        pins = dict.fromkeys(["ElementSolids", "LinkedElements", "FaceLoops", "Ft", "Mm", "LoopFrom", "JoinLoop"], 1)
         if name in check_helpers.CASES:
             pins["LocationCurve"] = 1
             assert "var ends = exterior.Where" in source.body
-        assert req["probe"] and source.pins == dict(pins, OuterBoundary=2)
+        assert req["probe"] and source.pins == dict(pins, UnionStatus=2, OuterBoundary=3)
         assert source.body.index('checkDoc != "fixture"') < source.body.index("var outlineIds")
         assert source.body.index("double referenceM2 = 100.0d") < source.body.index("OuterBoundary(")
         assert "exterior.Count != outlineIds.Count" in source.body and "w.Width" in source.body
@@ -88,15 +88,45 @@ def test_boundary_checks_fit_and_keep_deletion_out_of_caller_probes():
     assert helpers.pinned({h.name: h.version for h in helpers.catalogue.resolve([old.name], root=old)})[-1] is old
 
 
-def test_outer_boundary_v2_explains_missing_geometry_and_keeps_v1_pins():
-    old = helpers.catalogue.versions["OuterBoundary", 1]
-    assert hashlib.sha256(old.body.encode()).hexdigest() == (
-        "99f02b90a44c53e8886456493171f9b50d2819d48e292c4d06573b627ebbc4eb")
-    pins = {h.name: h.version for h in helpers.catalogue.resolve([old.name], root=old)}
-    assert helpers.pinned(pins)[-1] is old
-    body = ITEMS["OuterBoundary"].body
+@pytest.mark.parametrize("version,digest", [
+    (1, "99f02b90a44c53e8886456493171f9b50d2819d48e292c4d06573b627ebbc4eb"),
+    (2, "deb55229c3c7625dcbfb8123d4d713a3cdf0d113a112d23ba7ae15504e5fb239"),
+])
+def test_saved_outer_boundary_keeps_its_original_union_probe(version, digest):
+    pins = dict.fromkeys(["ElementSolids", "LinkedElements", "FaceLoops", "Ft", "Mm", "UnionStatus"], 1)
+    source = helpers.Source("", helpers.pinned(dict(pins, OuterBoundary=version)))
+    probe, outer = source.functions[-2:]
+    assert hashlib.sha256(outer.body.encode()).hexdigest() == digest
+    assert hashlib.sha256(probe.body.encode()).hexdigest() == (
+        "f646e42eca948067b37f6c0f7b2e36ab1850c72fd34ad82e758a41878ca5e811")
+    assert not written_code.probe_careful(source) and not written_code._probe_effect(source.code)
+
+
+def test_boundary_reads_all_bottom_faces_and_keeps_one_pre_bridge_status():
+    body = ITEMS["UnionStatus"].body
     assert "No horizontal bottom face" in body and "Bottom face has no edge loops" in body
     assert ".First()" not in body
+    assert "faces.Where(f => f.Origin.Z <= low" in body and "FaceLoops(faces[k])" in body
+    assert "e.face != face" in body and "e.a.DistanceTo(b)" in body and "e.b.DistanceTo(a)" in body
+    assert "JoinLoop(chain," in body and "Tessellate()" in body and "Math.Abs(twice)" in body
+    assert "var plan = outer[0].points" in body and "Crossings(plan,(boxes[i].lo+boxes[i].hi)/2" in body
+    assert body.index("!x.group.All(Inside)") < body.index("main.loop.ToArray()")
+    assert "Crossings(main.points,a-prev*eps,cap.Direction)" in body
+    assert body.index("string status = Read()") < body.index("foreach (var (i,j,a,b,mm) in gaps)") < body.index("!Read()")
+    for key in ("preliminary", "finalStatus", "ring ="):
+        assert key not in body + ITEMS["OuterBoundary"].body
+    assert 'probe.status == "enclosed" && (int)numbers["skipped"] == 0 && probe.remaining.Count == 0' in ITEMS["OuterBoundary"].body
+
+
+def test_column_geometry_and_box_fallback_in_fixture_and_helper():
+    from scripts import check_helpers as checks
+
+    assert "instance.GetInstanceGeometry()" in ITEMS["ElementSolids"].body
+    assert "ElementSolids(e, Transform.Identity)" in checks.COLUMN and "BasePoints(column)" in checks.COLUMN
+    assert "column.get_BoundingBox(null)" in checks.COLUMN
+    assert "Column has no horizontal bottom edges" not in checks.COLUMN
+    assert "byBox = bases.Count == 0 && !(e is Wall)" in ITEMS["UnionStatus"].body
+    assert "parts[i].byBox" in ITEMS["OuterBoundary"].body
 
 
 def test_clean_fixture_uses_unique_wall_level_and_independent_room_outline():
@@ -144,10 +174,12 @@ def test_curve_info_revit_2026_literals_and_original_tolerance():
 def boundary_sample(case):
     shortened, deleted = case == "shortened", case == "deleted"
     status = "open" if shortened or deleted else "enclosed"
-    numbers = dict(attempted=13, done=13, skipped=0, preliminary=status, finalStatus="open" if deleted else "enclosed",
-                   outside=0, roomsM2=80, outerM2=100, hullM2=105, gridDifferencePct=-0.3, elapsedMs=12.5,
-                   gaps=[{"mm": 400}] if shortened else [])
-    return dict(status=status, components=[{"count": 14}], complete=not deleted, skipped=[], columnId="42", used=["42"],
+    numbers = dict(attempted=13, done=13, skipped=0, bottomFaces=3, seamEdges=4, loopCount=2,
+                   outside=0, roomsM2=80, outerM2=100, areasM2=[100], hullM2=105, gridDifferencePct=-0.3, elapsedMs=12.5,
+                   freeEnds=0 if status == "enclosed" else 2,
+                   gaps=[{"mm": 400}] if shortened else [{"mm": 1800}] if deleted else [])
+    return dict(status=status, components=[{"count": 14}], complete=status == "enclosed", skipped=[],
+                columnId="42", columnByBox=False, used=[{"id": "42", "byBox": False}],
                 gaps=[{"lengthMm": 1800}] if deleted else [], bridges=[{"lengthMm": 400}] if shortened else [],
                 referenceM2=100.0, numbers=numbers)
 
@@ -172,7 +204,49 @@ def test_boundary_comparison_identifies_failed_measurement(case):
         assert checks.difference(value, case).startswith("value.used expected")
     else:
         value["numbers"]["outerM2"] = 100.6
+        value["numbers"]["areasM2"] = [100.6]
         assert checks.difference(value, case) == 'value.numbers.outerM2 expected "100.0 +/- 0.5%", actual 100.6'
+
+
+@pytest.mark.parametrize("key,wrong", [
+    ("freeEnds", 7), ("gaps", [{"mm": 2392.3}]), ("outside", 1), ("bottomFaces", 0),
+    ("seamEdges", -1), ("loopCount", None), ("areasM2", [80, 20]),
+])
+def test_enclosed_boundary_rejects_spurious_gaps_or_bad_outline_counts(key, wrong):
+    from scripts import check_helpers as checks
+
+    value = boundary_sample("enclosed")
+    value["numbers"][key] = wrong
+    assert checks.difference(value, "enclosed").startswith(f"value.numbers.{key} expected")
+
+
+def test_bridged_outline_stays_open_and_incomplete_with_original_area_tolerance():
+    from scripts import check_helpers as checks
+
+    value = boundary_sample("shortened")
+    value["numbers"]["gaps"] = [{"mm": 424.264}]
+    assert checks.matches(value, "shortened")
+    assert checks.difference(dict(value, complete=True), "shortened") == "value.complete expected false, actual true"
+    assert checks.difference(dict(value, gaps=[{"lengthMm": 424}]), "shortened").startswith("value.gaps expected")
+    value["numbers"].update(outerM2=101.01, areasM2=[101.01])
+    assert checks.difference(value, "shortened") == 'value.numbers.outerM2 expected "100.0 +/- 1.0%", actual 101.01'
+
+
+def test_column_box_fallback_is_reported_for_the_matching_id():
+    from scripts import check_helpers as checks
+
+    value = dict(boundary_sample("column"), columnByBox=True)
+    assert checks.difference(value, "column").startswith("value.used expected")
+    value["used"] = [{"id": "42", "byBox": True}]
+    assert checks.matches(value, "column")
+
+
+def test_complete_fixture_cannot_hide_a_skipped_union_step():
+    from scripts import check_helpers as checks
+
+    value = boundary_sample("enclosed")
+    value["numbers"].update(done=12, skipped=1)
+    assert checks.difference(value, "enclosed") == "value.numbers.skipped expected 0, actual 1"
 
 
 @pytest.mark.parametrize("mode", ["pass", "fail", "mixed_widths", "rollback_failed"])
@@ -226,6 +300,7 @@ def test_boundary_runner_prints_measurements_or_skip_reason(mode, monkeypatch, r
             row = json.loads(line.split(" ", 2)[2])
             assert {"status", "components", "gaps", "bridges", "referenceM2"} <= row.keys()
             assert {"attempted", "done", "skipped", "gaps", "outerM2", "gridDifferencePct", "elapsedMs"} <= row["numbers"].keys()
+            assert {"bottomFaces", "seamEdges", "loopCount"} <= row["numbers"].keys()
             assert row["referenceM2"] == 100 and row["numbers"]["outerM2"] == 100
             if name == "shortened_corner":
                 assert row["bridges"][0]["lengthMm"] == 400
@@ -334,7 +409,7 @@ def test_each_body_passes_sandbox_and_probe_review(name, version):
     assert bool(cards.careful_code(item.body)) == ((name, version) == ("CircuitLoops", 1))
     assert not written_code.probe_careful(helpers.Source("", (item,))) and not written_code._probe_effect(item.body)
     assert item.revit == 2024 and item.version == version
-    assert ITEMS[name].version == (2 if name in VERSION_2 else 1)
+    assert ITEMS[name].version == VERSIONS.get(name, 1)
 
 
 @pytest.mark.anyio

@@ -1,0 +1,197 @@
+name: OuterBoundary
+version: 2
+status: experimental
+signature: "(string status, List<CurveLoop> outer, List<(CurveLoop loop, double areaM2)> voids, List<string> used, List<string> skipped, List<object> bridges, bool complete, List<object> components, List<object> gaps, Dictionary<string, object> numbers) OuterBoundary(Document d, Level level, bool includeLinks = false, double gapMm = 600)"
+summary: "Experimental: read an outer boundary for a whole slab by solid union with a provisional 600 mm bridge limit pending real data."
+returns: "Pre-bridge status, largest-first outer loops, voids with areas, used and skipped references, bridges, completeness, components, remaining gaps and measurements."
+units: "gapMm and bridge lengths in mm, areas in m2, native curves in feet."
+tags: [outer, boundary, whole, slab, gaps, linked, columns, solid, union, walls, floor]
+applies_when: ["Find a whole slab outer boundary across gaps at linked columns by solid union"]
+not_for: ["mesh outlines"]
+needs: [UnionStatus, FaceLoops, Ft]
+body: |-
+  (string status, List<CurveLoop> outer, List<(CurveLoop loop, double areaM2)> voids, List<string> used, List<string> skipped, List<object> bridges, bool complete, List<object> components, List<object> gaps, Dictionary<string, object> numbers) OuterBoundary(Document d, Level level, bool includeLinks = false, double gapMm = 600)
+  {
+    if (!(gapMm >= 0) || double.IsInfinity(gapMm)) throw new ArgumentException("Invalid bridge limit.");
+    var start = DateTime.UtcNow;
+    var probe = UnionStatus(d, level, includeLinks);
+    var numbers = probe.numbers;
+    var parts = probe.parts;
+    var skipped = probe.skipped;
+    var used = new List<int>();
+    var bridges = new List<object>();
+    var lengths = new List<double>();
+    var gaps = new List<object>();
+    int attempted = 0, done = 0;
+    Solid Unite(Solid a, Solid b, string key)
+    {
+        attempted++;
+        for (int order = 0; order < 2; order++)
+        {
+            try
+            {
+                var result = BooleanOperationsUtils.ExecuteBooleanOperation(order == 0 ? a : b, order == 0 ? b : a, BooleanOperationsType.Union);
+                done++;
+                return result;
+            }
+            catch (Exception ex) { if (order == 1) skipped.Add(key + ": " + ex.Message); }
+        }
+        return null;
+    }
+    var solids = new List<Solid>();
+    var owner = new int[parts.Count];
+    foreach (var group in probe.groups)
+    {
+        if (group.Count > 1 && group.All(i => parts[i].key == parts[group[0]].key))
+        {
+            foreach (int i in group)
+            {
+                owner[i] = solids.Count;
+                solids.Add(parts[i].solid);
+                used.Add(i);
+            }
+            continue;
+        }
+        Solid current = null;
+        foreach (int i in group)
+        {
+            var p = parts[i];
+            var next = current == null ? p.solid : Unite(current, p.solid, p.key);
+            if (next == null) continue;
+            current = next;
+            owner[i] = solids.Count;
+            used.Add(i);
+        }
+        solids.Add(current);
+    }
+    var outer = new List<(CurveLoop loop, double areaM2)>();
+    var holes = new List<(CurveLoop loop, double areaM2)>();
+    double Area(CurveLoop loop) =>
+        Math.Abs(GeometryCreationUtilities.CreateExtrusionGeometry(new[] { loop }, XYZ.BasisZ, 1).Volume) * 0.09290304;
+    bool verified = true;
+    string Read()
+    {
+        verified = true;
+        outer.Clear();
+        holes.Clear();
+        int rings = 0;
+        foreach (var solid in solids.Where(x => x != null))
+        {
+            try
+            {
+                var faces = solid.Faces.OfType<PlanarFace>().Where(f => f.FaceNormal.Z < -0.99999999).OrderBy(f => f.Origin.Z).ToList();
+                if (faces.Count == 0) { skipped.Add("No horizontal bottom face."); verified = false; continue; }
+                var bottom = faces[0];
+                if (faces.Count(f => f.Origin.Z - bottom.Origin.Z < 1e-6) != 1 ||
+                    SolidUtils.SplitVolumes(solid).Count != 1) verified = false;
+                var loops = FaceLoops(bottom).Select(x => (loop: x, areaM2: Area(x))).OrderByDescending(x => x.areaM2).ToList();
+                if (loops.Count == 0) { skipped.Add("Bottom face has no edge loops."); verified = false; continue; }
+                outer.Add(loops[0]);
+                holes.AddRange(loops.Skip(1));
+                if (loops.Count > 1) rings++;
+            }
+            catch (Exception ex) { skipped.Add("Bottom face: " + ex.Message); verified = false; }
+        }
+        outer.Sort((a,b) => b.areaM2.CompareTo(a.areaM2));
+        int count = solids.Count(x => x != null);
+        return count == 0 ? "empty" : rings < count ? "open" : count == 1 ? "enclosed" : "separate";
+    }
+    string status = Read(), finalStatus = status;
+    if (status == "open")
+    {
+        foreach (var id in (string[])numbers["unmatchedEnds"]) gaps.Add(new { a = id, reason = "Unpaired free end" });
+        foreach (var gap in probe.gaps.OrderBy(x => x.mm))
+        {
+            var (i, j, a, b, mm) = gap;
+            var row = new { a = parts[i].key, b = parts[j].key, lengthMm = mm };
+            double baseZ = parts[i].rings[0][0].Z;
+            int u = owner[i], v = owner[j];
+            if (mm > gapMm || mm < 0.01 || Math.Abs(baseZ - parts[j].rings[0][0].Z) > 1e-6 ||
+                !used.Contains(i) || !used.Contains(j)) { gaps.Add(row); continue; }
+            try
+            {
+                var axis = (b - a).Normalize();
+                var side = XYZ.BasisZ.CrossProduct(axis) * Ft(10);
+                var p = a + baseZ * XYZ.BasisZ - axis * Ft(5);
+                var q = b + baseZ * XYZ.BasisZ + axis * Ft(5);
+                var corners = new[] { p-side, q-side, q+side, p+side };
+                var edges = corners.Select((x,k) => (Curve)Line.CreateBound(x, corners[(k+1)%4])).ToList();
+                var bridge = GeometryCreationUtilities.CreateExtrusionGeometry(new[] { CurveLoop.Create(edges) }, XYZ.BasisZ, Ft(50));
+                var result = Unite(solids[u], bridge, "bridge " + row.a);
+                if (result != null && u != v) result = Unite(result, solids[v], "bridge " + row.b);
+                if (result == null || SolidUtils.SplitVolumes(result).Count != 1) { gaps.Add(row); continue; }
+                solids[u] = result;
+                if (u != v)
+                {
+                    solids[v] = null;
+                    for (int k = 0; k < owner.Length; k++) if (owner[k] == v) owner[k] = u;
+                }
+                bridges.Add(row);
+                lengths.Add(mm);
+            }
+            catch (Exception ex) { gaps.Add(row); skipped.Add("Bridge: " + ex.Message); }
+        }
+        if (bridges.Count > 0) finalStatus = Read();
+        if (finalStatus != "enclosed" && gaps.Count == 0) gaps.Add(new { reason = "No closed ring after measured gaps." });
+    }
+    // Convex hull and containment use the actual plan vertices of the used solids.
+    var vertices = used.SelectMany(i => parts[i].rings.SelectMany(x => x)).OrderBy(p => p.X).ThenBy(p => p.Y).ToList();
+    double Cross(XYZ a, XYZ b) => a.X*b.Y - a.Y*b.X;
+    IEnumerable<XYZ> Half(IEnumerable<XYZ> points)
+    {
+        var stack = new XYZ[vertices.Count];
+        int count = 0;
+        foreach (var p in points)
+        {
+            while (count >= 2 && Cross(stack[count-1] - stack[count-2], p - stack[count-1]) <= 0) count--;
+            stack[count++] = p;
+        }
+        return stack.Take(count-1);
+    }
+    var hull = Half(vertices).Concat(Half(vertices.AsEnumerable().Reverse())).ToList();
+    double hullM2 = Math.Abs(hull.Select((p,i) => Cross(p - hull[0], hull[(i+1)%hull.Count] - hull[0])).Sum()) * 0.04645152;
+    var outlines = outer.Select(x => x.loop.SelectMany(c => c.Tessellate().Skip(1)).ToArray()).ToList();
+    bool Inside(XYZ point, XYZ[] poly)
+    {
+        bool inside = false;
+        for (int i = 0; i < poly.Length; i++)
+        {
+            XYZ a = poly[i], b = poly[(i+1)%poly.Length];
+            var v = b-a;
+            var p = new XYZ(point.X, point.Y, a.Z);
+            double len = v.DotProduct(v);
+            if (len > 0 && p.DistanceTo(a + v*Math.Min(1, Math.Max(0, (p-a).DotProduct(v)/len))) <= Ft(1)) return true;
+            if ((a.Y > p.Y) != (b.Y > p.Y) && p.X < a.X + (p.Y-a.Y)*v.X/v.Y) inside = !inside;
+        }
+        return inside;
+    }
+    int outside = used.Where(i => parts[i].rings.SelectMany(r => r).Any(p => !outlines.Any(poly => Inside(p, poly))))
+        .Select(i => parts[i].key).Distinct().Count();
+    double area = outer.Sum(o => o.areaM2);
+    var rooms = new FilteredElementCollector(d).OfCategory(BuiltInCategory.OST_Rooms).OfType<SpatialElement>()
+        .Where(r => r.LevelId == level.Id && r.Area > 0).ToList();
+    double roomM2 = rooms.Sum(r => r.Area) * 0.09290304;
+    numbers["status"] = status;
+    numbers["finalStatus"] = finalStatus;
+    numbers["outerM2"] = area;
+    numbers["areasM2"] = outer.Select(x => x.areaM2).ToArray();
+    numbers["voidsM2"] = holes.Select(x => x.areaM2).ToArray();
+    numbers["hullM2"] = hullM2;
+    numbers["outside"] = outside;
+    numbers["roomsM2"] = roomM2;
+    numbers["bridgeCount"] = bridges.Count;
+    numbers["bridgeTotalMm"] = lengths.Sum();
+    numbers["bridgeLongestMm"] = lengths.DefaultIfEmpty(0).Max();
+    numbers["attempted"] = attempted;
+    numbers["done"] = done;
+    numbers["skipped"] = attempted - done;
+    numbers["gridDifferencePct"] = numbers["gridM2"] is double grid && area > 0 ? 100*(grid-area)/area : (double?)null;
+    numbers["elapsedMs"] = (DateTime.UtcNow - start).TotalMilliseconds;
+    bool complete = verified && finalStatus == "enclosed" && skipped.Count == 0 && gaps.Count == 0 &&
+        outside == 0 && area <= hullM2 + 1e-6 && roomM2 < area;
+    return (status, outer.Select(x => x.loop).ToList(), holes, used.Select(i => parts[i].key).Distinct().ToList(),
+        skipped, bridges, complete, probe.components, gaps, numbers);
+  }
+example: |-
+  var result = OuterBoundary(document, level, true);
+  return new { result.status, result.complete, result.components, result.gaps, result.numbers };
