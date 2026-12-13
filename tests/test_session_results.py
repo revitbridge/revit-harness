@@ -529,6 +529,9 @@ def test_the_instructions_hold_the_six_rules_and_stay_short(chat):
                  "designer's own choice in the client's form or relayed with designer_decision") if chat else
                 ("Never ask the designer in chat to confirm", "typed confirmation", "covers later runs"))
     assert len(text) < 2500
+    report = ("Report the harness's results and checks in text and do not write scripts or render images, "
+              "plots or files to illustrate or re-check them unless the designer asks.")
+    assert (report in text) == chat
     for phrase in ("harness_tools lists", "Use harness_call", "Batch 1-50", "derived", "submit code with harness_code",
                    "only for a sentence you cannot map", "Never send a request again",          # 1 routing
                    *approval,                                                                  # 2 approval
@@ -562,16 +565,20 @@ async def test_each_state_that_needs_a_next_step_says_it(server):
 
 
 @pytest.mark.anyio
-async def test_results_carry_the_next_step(server, model):
+@pytest.mark.parametrize("opt_out", [False, True])
+async def test_results_carry_the_next_step(server, model, opt_out):
     """Mutation: compute the hint and never put it on the result the agent receives."""
     prompts = []
-    host = server("ask")
+    host = server("ask", no_chat_approval=opt_out)
     async with connect(host, accepting(prompts)) as client:
         model.script("planner", tool_turn(("no_tool_fits", {"reason": "Nothing reads roof slopes.", "considered": []})))
         none = await call(client, "request", message="Read the roof slopes.")
         assert none["no_tool_fits"] is True and none["next"] == mcp_server.NEXT_NO_PLANNER
         done = await call(client, "code", **ARGS)
-        assert done["new_tools"] and done["next"] == mcp_server.NEXT_NEW_TOOLS
+        expected = "Keep working; call harness_review_tools once before your final summary."
+        if not opt_out:
+            expected += " Report in text and draw no picture unless asked."
+        assert done["execution"]["success"] and done["new_tools"] and done["next"] == expected
         assert "next" not in await call(client, "status")
         tools = await client.list_tools()
         schema = next(tool for tool in tools.tools if tool.name == "harness_request").output_schema

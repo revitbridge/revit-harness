@@ -71,7 +71,7 @@ CHAT_APPROVAL = (
     "A grant comes only from the designer's own choice in the client's form or relayed with designer_decision. "
     "For a returned question form, ask in chat and pass the answer with harness_answer. " + REPORT_NEXT + "\n"
 )
-INSTRUCTIONS = (
+DIRECT_ROUTING = (
     "revit-harness runs Revit changes for a designer; each change is a card a person approves. Follow this "
     "protocol; the designer does not need to paste any rules.\n"
     "1. Routing. harness_tools lists tools and parameters. Use harness_call when you know the tool. Put the names "
@@ -82,7 +82,8 @@ INSTRUCTIONS = (
     "a request again after a result said not to (planner_budget, no_tool_fits, planner_output_cut). "
     "harness_status checks the install and the connection. Do not read the package's source, import "
     "revit_harness or connect to Revit yourself.\n"
-    + CHAT_APPROVAL +
+)
+DIRECT_REVIEW_AND_CODE = (
     "3. agent_review_required. Under the designer's grant, review this card: check "
     "that the request calls for exactly this tool, these values and these elements. If so, call harness_confirm "
     "with the session_id, the card_id, review \"approve\" and a review_reason; if not, call harness_decline and "
@@ -90,10 +91,19 @@ INSTRUCTIONS = (
     "4. Written code. A C# method body with only document and parameters in scope, already inside a transaction, ending "
     "with return; every parameter has a default; list the tools you considered. A successful run saves the code "
     "as a new tool (new_tools in the result): keep going, do not stop to report it.\n"
+)
+INSTRUCTIONS_020 = DIRECT_ROUTING + DIRECT_APPROVAL + DIRECT_REVIEW_AND_CODE + (
     "5. End of task. If any result carried new_tools, call harness_review_tools once before your final summary, "
     "so the designer chooses which to keep. List every change you approved by review, with its reason.\n"
     "6. Results. Report element ids and what the harness returned; do not invent values. Give values in each "
     "tool's declared units. Every result that needs a next step says so in its next field."
+)
+INSTRUCTIONS = DIRECT_ROUTING + CHAT_APPROVAL + DIRECT_REVIEW_AND_CODE + (
+    "5. End of task. For any new_tools, call harness_review_tools once before your final summary. "
+    "The designer picks what to keep. List each change you approved by review and why. "
+    "Report the harness's results and checks in text and do not write scripts or render images, "
+    "plots or files to illustrate or re-check them unless the designer asks.\n"
+    "6. Results. Report element ids, use declared units and do not invent values. Follow the next field."
 )
 DELEGATE_STOPS = ("planner_budget", "no_tool_fits", "planner_output_cut", "model_calls", "coder_not_configured",
                   "invalid_args", "model_not_configured", "provider_error", "empty_reply", "lean_unsupported",
@@ -142,7 +152,7 @@ DELEGATE_INSTRUCTIONS = (
 def instructions_for(route, chat_approval=True):
     if route == "delegate":
         return DELEGATE_INSTRUCTIONS
-    return INSTRUCTIONS if chat_approval else INSTRUCTIONS.replace(CHAT_APPROVAL, DIRECT_APPROVAL)
+    return INSTRUCTIONS if chat_approval else INSTRUCTIONS_020
 
 
 MODEL_HELP = ("Set LLM_BASE_URL, LLM_MODEL and LLM_API_KEY in the environment of the program that starts this "
@@ -158,7 +168,8 @@ NEXT_REVIEW = ("Check this card against the designer's request, then call harnes
                "the card_id, review \"approve\" and a review_reason, or call harness_decline.")
 NEXT_NO_PLANNER = ("Do not send this request again. Call a listed tool with harness_call, or write the code and "
                    "submit it with harness_code.")
-NEXT_NEW_TOOLS = "Keep working; call harness_review_tools once before your final summary."
+NEXT_NEW_TOOLS_020 = "Keep working; call harness_review_tools once before your final summary."
+NEXT_NEW_TOOLS = NEXT_NEW_TOOLS_020 + " Report in text and draw no picture unless asked."
 TOOLS_LIMIT, TOOLS_MAX = 20, 50  # harness_tools: rows by default and at most
 HELPER_ADVICE = "Base helpers for written code: harness_tools with kind helpers."
 HELPER_DESCRIPTION = ("List base helpers with harness_tools (kind helpers) and call one by putting only "
@@ -2186,7 +2197,7 @@ class MCPHost:
                 or result.get("code") == "planner_output_cut"):
             steps.append(NEXT_NO_PLANNER)
         if result.get("new_tools"):
-            steps.append(NEXT_NEW_TOOLS)
+            steps.append(NEXT_NEW_TOOLS if self.chat_approval else NEXT_NEW_TOOLS_020)
         return " ".join(steps) or None
 
     def refund(self):
