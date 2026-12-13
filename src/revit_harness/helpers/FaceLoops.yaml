@@ -1,0 +1,19 @@
+name: FaceLoops
+version: 1
+signature: "IList<CurveLoop> FaceLoops(Face face)"
+summary: "Read all closed edge loops of a face with native curves and winding, in arbitrary order."
+returns: "CurveLoops including holes. Revit does not promise the outer loop first."
+units: "Native face geometry in feet."
+tags: [face, solid, edge, boundary, loops, opening, floor]
+applies_when: ["Reuse face edges for a profile"]
+not_for: ["room separation lines"]
+needs: []
+body: |-
+  IList<CurveLoop> FaceLoops(Face face)
+  {
+    if (face == null) throw new ArgumentNullException(nameof(face));
+    return face.GetEdgesAsCurveLoops();
+  }
+example: |-
+  var loops = FaceLoops(face);
+  return loops.Select(loop => loop.GetExactLength() * 304.8).ToList();

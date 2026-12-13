@@ -1,0 +1,50 @@
+name: OffsetLoopEach
+version: 1
+signature: "CurveLoop OffsetLoopEach(CurveLoop loop, IList<double> mm)"
+summary: "Offset each edge of a closed horizontal loop in order, positive outward for either winding."
+returns: "A closed loop. Unequal distances require straight edges with unambiguous corners."
+units: "Signed distances in mm, native curves in feet."
+tags: [loop, offset, wall, width, boundary, parallel]
+applies_when: ["Expand an outline by the individual wall widths"]
+not_for: ["sloping loops"]
+needs: [LoopFrom, OffsetLoop, OffsetCurve]
+revit: 2024
+body: |-
+  CurveLoop OffsetLoopEach(CurveLoop loop, IList<double> mm)
+  {
+    if (loop == null || loop.IsOpen() || !loop.HasPlane() ||
+        loop.GetPlane().Normal.CrossProduct(XYZ.BasisZ).GetLength() > 1e-9)
+        throw new ArgumentException("Supply a closed horizontal loop.");
+    var edges = loop.ToList();
+    int count = edges.Count;
+    if (mm == null || count == 0 || count != mm.Count || mm.Any(x => double.IsNaN(x) || double.IsInfinity(x)))
+        throw new ArgumentException("Supply one finite distance in mm per edge in loop order.");
+    if (mm.All(x => x == mm[0])) return OffsetLoop(loop, mm[0]);
+    if (edges.Any(c => !(c is Line)))
+        throw new ArgumentException("Different offsets require straight edges. Keep curved boundaries intact.");
+    XYZ n = loop.IsCounterclockwise(XYZ.BasisZ) ? XYZ.BasisZ : -XYZ.BasisZ;
+    var shifted = edges.Select((edge, i) => OffsetCurve(edge, mm[i], n)).ToList();
+    var corners = new List<XYZ>();
+    for (int i = 0; i < count; ++i)
+    {
+        Curve prev = shifted[(i + count - 1) % count], next = shifted[i];
+        XYZ a = prev.GetEndPoint(1), b = next.GetEndPoint(0);
+        XYZ u = (a - prev.GetEndPoint(0)).Normalize(), v = (next.GetEndPoint(1) - b).Normalize();
+        double cross = u.CrossProduct(v).DotProduct(n);
+        if (a.DistanceTo(b) <= 1e-9) corners.Add(a);
+        else if (Math.Abs(cross) < 1e-9) throw new ArgumentException("Parallel edges cannot meet at corner " + i);
+        else corners.Add(a + ((b - a).CrossProduct(v).DotProduct(n) / cross) * u);
+    }
+    var result = new List<Curve>();
+    for (int i = 0; i < count; ++i)
+    {
+        XYZ a = corners[i], b = corners[(i + 1) % count];
+        if ((b - a).DotProduct(edges[i].GetEndPoint(1) - edges[i].GetEndPoint(0)) <= 0)
+            throw new ArgumentException("Offset collapses edge " + i);
+        result.Add(Line.CreateBound(a, b));
+    }
+    return LoopFrom(result);
+  }
+example: |-
+  var outer = OffsetLoopEach(loop, widthsMm);
+  return outer.GetExactLength();

@@ -1242,11 +1242,13 @@ class MCPHost:
             output = {**output, "properties": {**output["properties"], "notice": {"type": "string"}}}
             props = output["properties"]
             if self.guide_catalogue and model is Tools:
+                helper = {**HELPER_ROW, "properties": {**HELPER_ROW["properties"], "status": {"const": "experimental"}}}
                 for key in ("tools", "nearest"):
                     rows = props[key]
-                    props[key] = {**rows, "items": {"oneOf": [*rows["items"]["oneOf"], GUIDE_ROW]}}
+                    props[key] = {**rows, "items": {"oneOf": [rows["items"]["oneOf"][0], helper, GUIDE_ROW]}}
             if self.guide_catalogue and model is Status:
                 props["guides_read"] = NAMES
+                props["helpers_used"] = {"type": "object", "additionalProperties": {"type": "integer"}}
                 stats = props["monitor"]
                 props["monitor"] = {**stats, "required": [*MONITOR_FIELDS, "trimmed"],
                                     "properties": {**stats["properties"], "trimmed": {"type": "integer"}}}
@@ -1400,6 +1402,7 @@ class MCPHost:
             if isinstance(args, Status) and result.get("state") != "error":
                 result["helpers"] = helpers.catalogue.status
                 result["guides_read"] = sorted(self.guides_read)
+                result["helpers_used"] = dict(self.h.ports.helpers_used)
                 result["monitor"] = await asyncio.to_thread(self.trace.monitor_status)
                 result.update(route=self.route, planner_code=self.h.options.entry.planner_code, client_adapter=adapter.key)
                 result.update(chat_approval=self.chat_approval, chat_grant=self.chat_grant, autonomy_access=self.autonomy())

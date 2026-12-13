@@ -17,6 +17,16 @@ from tests.test_write_code import ARGS, LEVELS_UNCHANGED, call, checked, compili
 GUIDE = guides.catalogue["reference-geometry"]
 
 
+def test_outer_boundary_is_an_optional_separate_guide():
+    outer = guides.catalogue["outer-boundary"]
+    assert GUIDE.version == 2 and outer.version == 1
+    assert {"CircuitLoops", "FaceLoops", "RoomLoops"} <= set(GUIDE.helpers)
+    assert {"OuterBoundary", "UnionStatus", "FaceLoops", "ElementSolids", "LinkedElements"} == set(outer.helpers)
+    assert "OuterBoundary" not in GUIDE.helpers and sum("outer-boundary" in rule for rule in GUIDE.rules) == 1
+    assert set(outer.helpers + GUIDE.helpers) <= helpers.catalogue.latest.keys()
+    assert "Guide outer-boundary" in guides.advice("whole slab gaps linked columns solid union")
+
+
 @pytest.mark.parametrize("bad", [
     {"helpers": ["Missing"]}, {"rules": ["x" * 241]}, {"rules": ["Do this."] * 13},
     {"summary": "x" * 161}, {"summary": "two\nlines"}, {"when": []}, {"when": [""]},
@@ -41,7 +51,8 @@ async def test_guides_are_local_and_status_tracks_full_reads(monitored, model, r
     host = monitored()
     async with connect(host) as client:
         listed = await call(client, "tools", kind="guides")
-        assert listed["tools"] == [GUIDE.row()] and listed["text"] == f"{GUIDE.name} - {GUIDE.summary}"
+        assert listed["tools"] == [g.row() for g in guides.catalogue.values()]
+        assert listed["text"] == "\n".join(f"{g.name} - {g.summary}" for g in guides.catalogue.values())
         assert GUIDE.row() in (await call(client, "tools", kind="all"))["tools"]
         for kind in ("all", "guides"):
             hits = await call(client, "tools", kind=kind, query="offset wall line")

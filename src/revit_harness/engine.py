@@ -237,6 +237,8 @@ async def _run_verified(revit, client, session, spec, pack, on_write_start, exec
             client = CountedCode(client, spec)
         if on_write_start is not None:
             on_write_start()
+        pins = getattr(pack, "uses", {}) if pack is not None else spec.save.uses
+        current().helpers_used.update(iter(pins))
         result = await execute(client=client, **kwargs)
         if isinstance(client, CountedCode):
             result = result.model_copy(update=client.verdict(result.success, result.validation))
@@ -539,6 +541,7 @@ class Harness:
                 return {"error": "no_dry_run"}
             version = current().writes.read_version()
             on_dispatch()
+            current().helpers_used.update(iter(rendered.source.pins))
             reply = await run(rendered.code, rendered.values)
             receipt = {k: reply[k] for k in ("success", "rolled_back", "result", "changes", "evidence_id",
                                              "error", "diagnostics", "failures", "warnings", "hint") if k in reply}

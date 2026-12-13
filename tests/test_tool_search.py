@@ -31,6 +31,7 @@ def before_t53(tools):
             tool.description = tool.description.replace(sentence + " ", "")
         if enabled and tool.name == "harness_status":
             assert props.pop("guides_read") == {"type": "array", "items": {"type": "string"}}
+            assert props.pop("helpers_used") == {"type": "object", "additionalProperties": {"type": "integer"}}
             monitor = props["monitor"]
             assert monitor["required"].pop() == "trimmed"
             assert monitor["properties"].pop("trimmed") == {"type": "integer"}
@@ -43,6 +44,7 @@ def before_t53(tools):
                                    "Use detail full or names for helper source and examples.")
             for key in ("tools", "nearest"):
                 guide = props[key]["items"]["oneOf"].pop()
+                assert props[key]["items"]["oneOf"][1]["properties"].pop("status") == {"const": "experimental"}
                 assert guide["required"] == ["kind", "name", "summary"]
                 assert guide["properties"]["kind"] == {"const": "guide"}
                 assert {"version", "rules", "when", "helpers", "signatures"} <= guide["properties"].keys()

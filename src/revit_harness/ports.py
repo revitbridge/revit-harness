@@ -6,6 +6,7 @@ import os
 import threading
 import time
 import warnings
+from collections import Counter
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -344,6 +345,7 @@ class Ports:
     secrets: Callable[[], Iterable[str]] = tuple
     limit_advice: Callable[[ModelTarget], str] = limit_advice
     writes: WriteCounter = field(default_factory=WriteCounter, repr=False, compare=False)
+    helpers_used: Counter[str] = field(default_factory=Counter, init=False, repr=False, compare=False)
     _warned_key_sets: set[int] = field(default_factory=set, init=False, repr=False, compare=False)
     _warning_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
 

@@ -40,18 +40,63 @@ def test_geometry_helpers_have_pinned_v1_bodies_and_rollback_checks():
 
     names = {"CopyBy", "JoinLoop", "MoveBy", "OffsetCurve", "OffsetLoopEach", "SetLocationCurve",
              "SplitCurve", "TypeOfCategory"}
-    assert set(ITEMS) == ORIGINAL | names == set(check_helpers.CHECKS)
+    loops = {"RoomLoops", "FaceLoops", "CircuitLoops"}
+    experimental = {"ElementSolids", "LinkedElements", "UnionStatus", "OuterBoundary"}
+    assert set(ITEMS) == ORIGINAL | names | loops | experimental == set(check_helpers.CHECKS)
     bodies = "".join(helpers.catalogue.versions[name, 1].body for name in sorted(names))
     assert hashlib.sha256(bodies.encode()).hexdigest() == (
         "7df8b8c491ffaf6143fac5528914479a7fb13eafa460f519689ef3a0c0110d5e")
-    for name in names:
+    for name in names | loops | experimental:
         request = check_helpers.request(name, "doc-1")
         source = helpers.Source(request["code"], helpers.catalogue.resolve(request["uses"]))
-        assert request["probe"] and source.pins[name] == 1
+        assert request["probe"] and source.pins[name] == (2 if name == "OffsetLoopEach" else 1)
         assert helpers.pinned(source.pins) == source.functions
         assert sandbox.review(source.code) == (True, [])
-        assert not cards.careful_code(source.code) and not written_code._probe_effect(source.code)
+        assert not written_code.probe_careful(source) and not written_code._probe_effect(source.code)
         assert not written_code.scene_literals(ITEMS[name].body)
+
+
+def test_boundary_checks_fit_and_keep_deletion_out_of_caller_probes():
+    from scripts import check_helpers
+
+    assert set(check_helpers.CASES) == {"shortened_corner", "deleted_wall", "column_corner"}
+    for name in check_helpers.CASES:
+        req = check_helpers.request(name, "fixture")
+        source = helpers.Source(req["code"], helpers.catalogue.resolve(req["uses"]))
+        assert not written_code._too_long(source.body, probe=True)
+        assert len(source.code) <= cards.COMBINED_CHARS
+        assert req["probe"] and source.pins == dict.fromkeys(
+            ["ElementSolids", "LinkedElements", "FaceLoops", "Ft", "Mm", "UnionStatus", "OuterBoundary", "LocationCurve"], 1)
+        assert helpers.pinned(source.pins) == source.functions
+        assert sandbox.review(source.code) == (True, [])
+        assert not written_code._probe_effect(source.code)
+        assert bool(written_code.probe_careful(source)) == (name == "deleted_wall")
+    assert "BooleanOperationsType.Union" not in ITEMS["UnionStatus"].body
+    assert "BooleanOperationsType.Union" in ITEMS["OuterBoundary"].body
+    old = helpers.catalogue.versions["OffsetLoopEach", 1]
+    assert "straight edges" in old.body and "CreateViaOffset" in ITEMS["OffsetLoopEach"].body
+    assert helpers.pinned({h.name: h.version for h in helpers.catalogue.resolve([old.name], root=old)})[-1] is old
+
+
+@pytest.mark.anyio
+async def test_experimental_rows_and_process_usage(server, compiling, revit):
+    host = server()
+    query = "outer boundary whole slab gaps linked columns solid union"
+    async with connect(host) as client:
+        rows = (await call(client, "tools", kind="helpers", query=query, detail="brief"))["tools"]
+        assert {"OuterBoundary", "UnionStatus"} <= {r["name"] for r in rows}
+        for name, h in ITEMS.items():
+            if name in {"OuterBoundary", "UnionStatus", "ElementSolids", "LinkedElements"}:
+                assert h.row()["status"] == h.row(True)["status"] == "experimental"
+                assert h.summary.startswith("Experimental: ")
+            else:
+                assert "status" not in h.row()
+        assert not (await call(client, "status"))["helpers_used"]
+        for _ in range(2):
+            assert (await call(client, "code", **dict(TITLE, code="return Pt(1, 2).X;", uses=["Pt"])))["rolled_back"]
+        assert (await call(client, "code", **dict(TITLE, code="document.Delete(id);", uses=["Pt"])))["code"] == "probe_refused"
+    async with connect(host) as client:
+        assert (await call(client, "status"))["helpers_used"] == {"Pt": 2, "Ft": 2}
 
 
 def test_only_offset_loop_each_can_extend_a_helper_name(tmp_path):
@@ -63,15 +108,9 @@ def test_only_offset_loop_each_can_extend_a_helper_name(tmp_path):
 
 
 @pytest.mark.anyio
-async def test_temporary_room_cleanup_requires_the_exact_package_pin(server, compiling, revit, monkeypatch):
-    # Exercise the trust boundary independently of topology support in the installed API guidance.
-    statements = "var room = d.Create.NewRoom(level, point); d.Delete(room.Id);"
-    signature = "void CircuitLoops(Document d, Level level, UV point)"
-    helper = helpers.Helper.model_validate(ITEMS["Ft"].model_dump() | dict(
-        name="CircuitLoops", signature=signature, body=signature + " { " + statements + " }",
-        example="CircuitLoops(document, level, point);\nreturn 1;"))
-    monkeypatch.setitem(helpers.catalogue.latest, helper.name, helper)
-    monkeypatch.setitem(helpers.catalogue.versions, (helper.name, 1), helper)
+async def test_temporary_room_cleanup_requires_the_exact_package_pin(server, compiling, revit):
+    helper = ITEMS["CircuitLoops"]
+    statements = helper.body
     assert cards.careful_code(helper.body)
     assert written_code.probe_careful(helpers.Source(helper.body, ()))
     assert written_code.probe_careful(helpers.Source("", (helper.model_copy(update={"version": 2}),)))
@@ -79,7 +118,7 @@ async def test_temporary_room_cleanup_requires_the_exact_package_pin(server, com
     async with connect(server()) as client:
         args = dict(TITLE, uses=["CircuitLoops"])
         assert (await call(client, "code", **args))["rolled_back"]
-        assert dry_runs(revit)[0]["code"].startswith(helper.body)
+        assert helper.body in dry_runs(revit)[0]["code"]
         for body in (statements, "d.Delete(room.Id);", "d.Save();"):
             result = await call(client, "code", **dict(args, code=body + "\nreturn 1;"))
             assert result["code"] == "probe_refused"
@@ -97,6 +136,7 @@ def write(directory, item, *, file=None, **changes):
     {"unknown": 1}, {"name": "5mm"}, {"name": "for"}, {"version": True}, {"version": "1"},
     {"needs": ["Lost"]}, {"needs": ["Ft"]}, {"tags": "length"}, {"example": "Ft(4);"},
     {"summary": "Two. Sentences."}, {"signature": "double\nFt(double mm)"},
+    {"status": "beta"}, {"status": "experimental"}, {"summary": "Experimental: a test."},
     {"body": "double Ft(double mm) { System.IO.File.ReadAllText(path); return mm; }"},
 ])
 def test_bad_library_is_fatal(tmp_path, bad):
@@ -137,9 +177,10 @@ def test_duplicate_cycle_and_files(tmp_path):
 def test_each_body_passes_sandbox_and_probe_review(name, version):
     item = helpers.catalogue.versions[name, version]
     assert sandbox.review(item.body) == (True, [])
-    assert not cards.careful_code(item.body) and not written_code._probe_effect(item.body)
+    assert bool(cards.careful_code(item.body)) == ((name, version) == ("CircuitLoops", 1))
+    assert not written_code.probe_careful(helpers.Source("", (item,))) and not written_code._probe_effect(item.body)
     assert item.revit == 2024 and item.version == version
-    assert ITEMS[name].version == (2 if name == "SetSingleLayer" else 1)
+    assert ITEMS[name].version == (2 if name in ("SetSingleLayer", "OffsetLoopEach") else 1)
 
 
 @pytest.mark.anyio
@@ -198,7 +239,7 @@ async def test_monitor_search_scope(monitored, model):
             assert (ITEMS["WallLines"].row() in catalogue) == (kind != "tools")
             expected = [] if kind == "tools" else [ITEMS["WallLines"].row(True)]
             if kind == "all":
-                expected.append(guides.catalogue["reference-geometry"].row())
+                expected.extend(g.row() for g in guides.catalogue.values())
             assert result["tools"] == expected
             assert all("body" not in entry for entry in catalogue)
 
@@ -285,6 +326,7 @@ async def test_card_hash_saved_pins_upgrade_and_missing(server, level_counts, re
         assert spec.spec_hash() != card["card_id"]
         assert store.render(name, {}) == (combined, [])
         assert (await call(client, "call", tool=name, params={}))["execution"]["success"]
+        assert (await call(client, "status"))["helpers_used"] == {"Pt": 2, "Ft": 2}
         assert combined in ran(revit)[-1]["params"]["code"]
         old.unlink()
         monkeypatch.setattr(helpers, "catalogue", helpers.Catalogue(directory))
@@ -361,9 +403,22 @@ async def test_writer_and_twelve_helper_monitor(monitored, model, level_counts):
     host = monitored()
     host.grants.add("*")
     model.turns.append(reply(**APPROVE))
-    names = sorted(ITEMS, key=lambda n: -len(ITEMS[n].body))[:12]
+    code = "// LabelMarker\nreturn document.Title;"
+    # The twelve largest now exceed the combined limit. Exercise both the refusal
+    # and the largest functions that fit together with their dependencies.
+    largest = sorted(ITEMS, key=lambda n: -len(ITEMS[n].body))
+    names = []
+    for name in largest:
+        candidate = helpers.Source(code, helpers.catalogue.resolve([*names, name]))
+        if len(candidate.code) <= cards.COMBINED_CHARS:
+            names.append(name)
+        if len(names) == 12:
+            break
+    assert len(names) == 12 and "OuterBoundary" in names
     async with connect(host, accepting([])) as client:
-        done = await call(client, "code", **dict(REQUEST, uses=names, code="// LabelMarker\nreturn document.Title;"))
+        too_large = await call(client, "code", **dict(REQUEST, uses=largest[:12], code=code))
+        assert too_large["code"] == "code_too_long" and not model.requests
+        done = await call(client, "code", **dict(REQUEST, uses=names, code=code))
         spec = cards.CodeSpec.model_validate(done["card"]["spec"])
         request = model.requests[0]
         assert sum(len(m["content"]) for m in request["messages"]) <= monitor.MONITOR_BRIEF_CHARS

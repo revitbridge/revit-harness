@@ -1,0 +1,38 @@
+name: RoomLoops
+version: 1
+signature: "(List<CurveLoop> loops, List<List<(ElementId id, ElementId linkElementId)>> sources, bool complete, List<string> reasons) RoomLoops(SpatialElement room, SpatialElementBoundaryLocation location = SpatialElementBoundaryLocation.Finish)"
+summary: "Read closed room or area boundaries with the host and linked element ids of each segment in order."
+returns: "Loops and parallel sources by loop and edge. For a link, id identifies its instance. Missing or broken boundaries give complete=false and reasons."
+units: "Native boundary curves in feet."
+tags: [room, area, space, boundary, walls, finish, center, loops, linked]
+applies_when: ["Read the existing boundary of a spatial element"]
+not_for: ["solid faces"]
+needs: [LoopFrom]
+body: |-
+  (List<CurveLoop> loops, List<List<(ElementId id, ElementId linkElementId)>> sources, bool complete, List<string> reasons) RoomLoops(SpatialElement room, SpatialElementBoundaryLocation location = SpatialElementBoundaryLocation.Finish)
+  {
+    var loops = new List<CurveLoop>();
+    var sources = new List<List<(ElementId, ElementId)>>();
+    var reasons = new List<string>();
+    using (var options = new SpatialElementBoundaryOptions { SpatialElementBoundaryLocation = location })
+    {
+        var regions = room?.GetBoundarySegments(options);
+        if (regions == null || regions.Count == 0) reasons.Add("No boundary: unplaced or unenclosed spatial element.");
+        else foreach (var edges in regions)
+        {
+            try
+            {
+                var loop = LoopFrom(edges.Select(s => s.GetCurve()).ToList());
+                var ids = edges.Select(s => (s.ElementId, s.LinkElementId)).ToList();
+                loops.Add(loop);
+                sources.Add(ids);
+                if (ids.Any(p => p.ElementId == ElementId.InvalidElementId)) reasons.Add("Boundary without a source element.");
+            }
+            catch (Exception ex) { reasons.Add("Invalid boundary: " + ex.Message); }
+        }
+    }
+    return (loops, sources, reasons.Count == 0, reasons);
+  }
+example: |-
+  var result = RoomLoops(room, SpatialElementBoundaryLocation.Center);
+  return new { result.complete, result.reasons, count = result.loops.Count };

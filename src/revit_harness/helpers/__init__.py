@@ -6,7 +6,7 @@ import hashlib
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
@@ -44,6 +44,7 @@ class Helper(BaseModel):
 
     name: str = Field(pattern=r"^[A-Za-z_][A-Za-z_0-9]*$")
     version: int = Field(ge=1)
+    status: Literal["experimental"] | None = None
     signature: Text
     summary: Text
     returns: Text
@@ -58,6 +59,8 @@ class Helper(BaseModel):
 
     @model_validator(mode="after")
     def check(self):
+        if self.summary.startswith("Experimental: ") != (self.status == "experimental"):
+            raise ValueError("Experimental status and summary prefix must agree")
         if self.name in code_literals.KEYWORDS or len(set(self.needs)) != len(self.needs):
             raise ValueError("Reserved identifier or repeated dependency")
         if (_EOL.search(self.signature) or any(ch in self.signature for ch in "{};")
@@ -79,6 +82,8 @@ class Helper(BaseModel):
     def row(self, full=False):
         row = dict(kind="helper", name=self.name, signature=self.signature, summary=self.summary,
                    units=self.units, version=self.version)
+        if self.status:
+            row["status"] = self.status
         if full:
             row.update(body=self.body, example=self.example)
         return row

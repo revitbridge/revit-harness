@@ -1,0 +1,62 @@
+name: CircuitLoops
+version: 1
+signature: "(List<CurveLoop> loops, List<List<(ElementId id, ElementId linkElementId)>> sources, bool complete, List<string> reasons) CircuitLoops(Document d, Level level, SpatialElementBoundaryLocation location = SpatialElementBoundaryLocation.Finish)"
+summary: "Read last-phase level circuits from existing rooms or temporary rooms cleaned up in the caller's transaction, with coverage reasons."
+returns: "Closed loops and per-edge sources. Incomplete for missing circuits, failed boundaries or uncovered walls. Topology may be slow."
+units: "Native boundary curves in feet."
+tags: [level, room, boundary, circuit, plan, loops, walls, coverage]
+applies_when: ["Find enclosed profiles in a modifiable document"]
+not_for: ["read-only documents"]
+needs: [RoomLoops]
+body: |-
+  (List<CurveLoop> loops, List<List<(ElementId id, ElementId linkElementId)>> sources, bool complete, List<string> reasons) CircuitLoops(Document d, Level level, SpatialElementBoundaryLocation location = SpatialElementBoundaryLocation.Finish)
+  {
+    var loops = new List<CurveLoop>();
+    var sources = new List<List<(ElementId, ElementId)>>();
+    var reasons = new List<string>();
+    if (!d.IsModifiable) reasons.Add("Plan topology needs a modifiable document.");
+    else
+    {
+        var circuits = d.get_PlanTopology(level).Circuits.Cast<PlanCircuit>().ToList();
+        if (circuits.Count == 0) reasons.Add("No enclosed plan circuits.");
+        if (circuits.Count > 64) reasons.Add("More than 64 circuits on this level.");
+        foreach (var circuit in circuits.Take(64))
+        {
+            ElementId temporary = null;
+            try
+            {
+                Autodesk.Revit.DB.Architecture.Room room;
+                if (circuit.IsRoomLocated)
+                {
+                    var uv = circuit.GetPointInside();
+                    room = d.GetRoomAtPoint(new XYZ(uv.U, uv.V, level.ProjectElevation + 1));
+                    if (room == null || room.LevelId != level.Id)
+                    {
+                        reasons.Add("Could not resolve the existing room on this level.");
+                        continue;
+                    }
+                }
+                else
+                {
+                    room = d.Create.NewRoom(null, circuit);
+                    temporary = room?.Id;
+                }
+                var result = RoomLoops(room, location);
+                loops.AddRange(result.loops);
+                sources.AddRange(result.sources);
+                reasons.AddRange(result.reasons);
+            }
+            catch (Autodesk.Revit.Exceptions.RegenerationFailedException) { throw; }
+            catch (Exception ex) { reasons.Add("Circuit failed: " + ex.Message); }
+            finally { if (temporary != null) d.Delete(temporary); }
+        }
+        var covered = new HashSet<ElementId>(sources.SelectMany(row => row).Select(pair => pair.Item1));
+        foreach (Wall wall in new FilteredElementCollector(d).OfClass(typeof(Wall)))
+            if (wall.LevelId == level.Id && !covered.Contains(wall.Id))
+                reasons.Add("Wall outside circuit boundaries: " + wall.Id.Value);
+    }
+    return (loops, sources, loops.Count > 0 && reasons.Count == 0, reasons);
+  }
+example: |-
+  var result = CircuitLoops(document, level);
+  return new { result.complete, result.reasons, count = result.loops.Count };
