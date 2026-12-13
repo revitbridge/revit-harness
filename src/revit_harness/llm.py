@@ -412,6 +412,7 @@ class CallStats:
     accepted: bool = False
     asked_usage: bool = False
     retried: bool = False
+    allow_usage_retry: bool = True
     # The reply ended at its output limit: whatever it holds (text, a tool call) may be incomplete.
     cut: bool = False
     # Reasoning tokens as the provider counted them (already part of ``usage.output`` where the
@@ -790,7 +791,7 @@ async def stream_completion(
                                        status=502)
                     if resp.status_code >= 400:
                         body = (await _before(deadline, resp.aread(), limit)).decode("utf-8", "replace")
-                        if ask_usage and _names_usage_option(resp.status_code, body):
+                        if stats.allow_usage_retry and ask_usage and _names_usage_option(resp.status_code, body):
                             # Perhaps the provider does not take the option: once more without
                             # it. Remembered only if that attempt is accepted (below).
                             _log.info("model endpoint answered HTTP %d naming stream_options (%s): "

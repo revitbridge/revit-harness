@@ -411,6 +411,10 @@ async def test_write_in_another_session_invalidates_a_remembered_reader(server, 
         else:
             done = (await call(client, "code", **ARGS, expect=LEVELS_UNCHANGED) if entry == "code" else
                     await call(client, "call", tool="pin_wall", params={}))
+            if entry == "code":
+                assert done["code"] == "agent_review_required"
+                done = await call(client, "confirm", session_id=done["session_id"], card_id=done["card"]["card_id"],
+                                  review="approve", review_reason=REASON)
         if entry == "failed call":
             assert attempted == ["pin_wall"] and done["code"] == "turn_error"
         else:

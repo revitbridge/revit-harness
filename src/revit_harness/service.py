@@ -40,6 +40,7 @@ CALL_GRANT_IDENTITY = "designer:mcp-call-grant"  # a structured call run under t
 PROJECT_GRANT_IDENTITY = "designer:mcp-project-grant"
 CALL_PROJECT_GRANT_IDENTITY = "designer:mcp-call-project-grant"
 AGENT_REVIEW_IDENTITY = "agent:mcp-review"       # a careful change the calling agent reviewed under that grant
+MONITOR_REVIEW_IDENTITY = "monitor:mcp-review"
 logger = logging.getLogger(__name__)
 
 # Standing refusals for one proposal. Capability failures belong to the client
@@ -105,7 +106,7 @@ class Approvals:
         return cls(policy, "designer:mcp" if mode == "ask" else None, CALL_IDENTITY + suffix,
                    mode == "ask", prompt if mode == "ask" else None, available if mode == "ask" else None, budget,
                    frozenset({GRANT_IDENTITY, CALL_GRANT_IDENTITY, PROJECT_GRANT_IDENTITY, CALL_PROJECT_GRANT_IDENTITY,
-                              AGENT_REVIEW_IDENTITY, CHAT_IDENTITY}) if mode == "ask" else frozenset())
+                              AGENT_REVIEW_IDENTITY, MONITOR_REVIEW_IDENTITY, CHAT_IDENTITY}) if mode == "ask" else frozenset())
 
     @classmethod
     def bench(cls, unattended):
@@ -126,6 +127,8 @@ class Proposal:
     blocked_connection: object | None = None
     failed_prompt_connection: object | None = None
     caller_code: bool = False
+    monitor_rejection: str | None = None
+    monitor_unavailable: str | None = None
     # A reissued identical spec has the same card ID but needs a new decision.
     instance: object = field(default_factory=object, init=False, repr=False, compare=False)
 
@@ -324,6 +327,10 @@ class Service:
     def proposal_instance(self, thread_id):
         thread = self.threads.get(thread_id)
         return thread.proposal.instance if thread and thread.proposal else None
+
+    def review_context(self, thread_id):
+        """The current proposal owns review state, even across connections and ticket invalidations."""
+        return self.threads[thread_id].proposal, self._peek_session(thread_id)
 
     def invalidate_proposal_tickets(self, thread_id):
         """Keep the card ready, but invalidate any ticket already taken by a waiting call."""
@@ -743,7 +750,8 @@ class Service:
         completed = sum(r["status"] == "done" for r in rows)
         summary = {"text": f"Completed {completed} of {count} writes."}
         if spent and budget is not None and budget is self.grant_budget:
-            summary["agent_reviewed" if who == AGENT_REVIEW_IDENTITY else "granted"] = True
+            reviewed = {AGENT_REVIEW_IDENTITY: "agent_reviewed", MONITOR_REVIEW_IDENTITY: "monitor_reviewed"}
+            summary[reviewed.get(who, "granted")] = True
         for row in rows:
             receipt = row.get("execution") or row.get("error") or {}
             ids = extract_ids(receipt.get("result"))

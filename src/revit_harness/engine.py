@@ -15,7 +15,7 @@ from revit_bridge.execution import snapshot_document
 from revit_bridge.spec.gate import GateError, confirmation_invalid
 from revit_bridge.spec.rules import validate_spec
 
-from revit_harness import lean, lean_spec, ports, profiles, write_batch, written_code
+from revit_harness import evolution, lean, lean_spec, ports, profiles, write_batch, written_code
 from revit_harness.approval import check_prompt_size
 from revit_harness.cards import CodeSpec, OpenViewSpec, single_card, validate_pack_spec
 from revit_harness.code_checks import CountedCode
@@ -53,7 +53,14 @@ def _validate_card(session, given):
             raise ApiError(409, "card_changed", "This code card has no project identity. Request a new card.")
         if errors := validate_spec(spec, None):  # the sandbox review, again, on the stored code
             raise ApiError(422, "invalid_spec", errors=[e.model_dump() for e in errors])
-        if revit.store.path_of(spec.save.name) is not None:
+        if spec.replacement:
+            try:
+                evolution.recheck(revit, spec)
+            except (OSError, ValueError):
+                session.ready_card = session.spec = None
+                session.model_card = False
+                raise ApiError(409, "card_changed", "The extension target changed. Request a new card.") from None
+        elif revit.store.path_of(spec.save.name) is not None:
             session.ready_card = session.spec = None
             session.model_card = False
             raise ApiError(409, "card_changed", f"A tool named {spec.save.name} exists now. Request a new card.")
@@ -236,6 +243,10 @@ async def _run_confirmed_pack(revit, client, session, spec, pack, token, project
                                  store=store, name=projection["tool"],
                                  params=projection["params"], token=token)
     execution = revit.execution_payload(result)
+    if not execution.get("success") and pack.failure_count == 1 and hasattr(revit, "new_tools"):
+        usage = await asyncio.to_thread(store.usage.get, pack.name)
+        if usage["failure_count"] == 2:
+            revit.new_tools.changes.append({"event": "quarantined", "name": pack.name})
     if execution.get("success"):
         session.ready_card = None
         if selection_writer:
@@ -473,7 +484,7 @@ class Harness:
             return await write_batch.prepare(calls, task, session, eligibility, unattended)
 
     async def prepare_code(self, session, request, *, profile: HarnessProfile | str | None = None):
-        """Check code a client wrote and prepare its card, without resolving a model. The card is
+        """Check code a client wrote and prepare its card. The card is
         a model card: only a person, or the designer's grant for every tool, lets it run."""
         if not self._profile(profile).write_code:
             raise ApiError(403, "write_code_off", "Writing code is turned off for this profile.")
@@ -485,7 +496,8 @@ class Harness:
             session.ready_card = session.spec = session.confirmed_spec = session.pending_form = None
             session.model_card = False
             try:
-                result = await written_code.propose(request, session)
+                result = await written_code.propose(request, session, client_options=self.options,
+                                                    profile=self._profile(profile).name)
             except ValueError as exc:
                 raise ApiError(422, "invalid_args", str(exc)) from None
             if not result.spec_event:

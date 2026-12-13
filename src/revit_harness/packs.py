@@ -204,6 +204,11 @@ class ToolSearch:
     matches: list
     nearest: list
     hidden_unhealthy: int
+    ranked: list
+
+
+def healthy(tool):
+    return tool.failure_count < 2 and not tool.validation_errors
 
 
 def ranked_tools(tools, query: str) -> ToolSearch:
@@ -214,7 +219,7 @@ def ranked_tools(tools, query: str) -> ToolSearch:
     frequency = Counter()
     hidden = 0
     for tool in tools:
-        if (tool.failure_count >= 2 or tool.validation_errors
+        if (not healthy(tool)
                 or any(phrase.casefold() in folded for phrase in tool.not_for or ())):
             hidden += 1
             continue
@@ -222,22 +227,21 @@ def ranked_tools(tools, query: str) -> ToolSearch:
         frequency.update(counts.keys())
         documents.append((tool, counts))
     n = len(documents)
-    if not n or not wanted:
-        return ToolSearch([], [], hidden)
+    if not n:
+        return ToolSearch([], [], hidden, [])
     average = sum(counts.total() for _, counts in documents) / n or 1
     idf = {term: math.log1p((n - frequency[term] + 0.5) / (frequency[term] + 0.5)) for term in sorted(wanted)}
     k1, b = 1.5, 0.75
     scores = []
     for tool, counts in documents:
         hits = len(wanted.intersection(counts))
-        if hits:
-            norm = k1 * (1 - b + b * counts.total() / average)
-            score = sum(weight * (k1 + 1) * tf / (tf + norm)
-                        for term, weight in idf.items() if (tf := counts[term]))
-            scores.append((score, tool, hits))
+        norm = k1 * (1 - b + b * counts.total() / average)
+        score = sum(weight * (k1 + 1) * tf / (tf + norm)
+                    for term, weight in idf.items() if (tf := counts[term]))
+        scores.append((score, tool, hits))
     scores.sort(key=lambda row: (-row[0], row[1].name))
-    return ToolSearch([tool for _, tool, hits in scores if 2 * hits >= len(wanted)],
-                      [tool for _, tool, _ in scores[:3]], hidden)
+    return ToolSearch([tool for _, tool, hits in scores if hits and 2 * hits >= len(wanted)],
+                      [tool for _, tool, hits in scores[:3] if hits], hidden, [tool for _, tool, _ in scores])
 
 
 def list_packs(store: ToolStore, *, catalog: bool = False) -> list[dict]:

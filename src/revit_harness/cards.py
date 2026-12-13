@@ -254,6 +254,8 @@ class CardSpec(TaskSpec):
             fields.pop("snapshot_document_state", None)
         if fields.get("expect") is None:
             fields.pop("expect", None)
+        if fields.get("replacement") is None:
+            fields.pop("replacement", None)
         return fields
 
     @field_validator("task")
@@ -473,10 +475,16 @@ class SavedTool(BaseModel):
     parameters: list[dict] = Field(default_factory=list)
 
 
+class Replacement(BaseModel):
+    version: str
+    file_sha256: str
+
+
 class CodeSpec(CardSpec):
     """A card for code the model wrote: the bridge's ``execute_code`` action plus the tool it is
     saved as. The action's code is the template rendered with the declared defaults."""
     save: SavedTool
+    replacement: Replacement | None = None
     expect: Expectations | None = None
 
     @model_validator(mode="after")
@@ -531,6 +539,8 @@ class CodeSpec(CardSpec):
         if self.lingers():
             fields.append(CODE_LINGERS)
         fields.append(f"Save as tool: {escape_controls(tidy(self.save.name))}")
+        if self.replacement:
+            fields.append(f"Replace version {self.replacement.version}. A previous keep ends with this change.")
         fields.append(f"Description: {escape_controls(tidy(self.save.description))}")
         for entry in self.expect or ():
             fields.extend(wrapped_field("Expect: " + tidy(card_json(entry.model_dump()))))

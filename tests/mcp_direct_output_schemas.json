@@ -152,6 +152,9 @@
               },
               "single_use": {
                 "type": "boolean"
+              },
+              "changed_from": {
+                "type": "string"
               }
             }
           },
@@ -186,6 +189,9 @@
               },
               "single_use": {
                 "type": "boolean"
+              },
+              "changed_from": {
+                "type": "string"
               }
             }
           },
@@ -474,6 +480,9 @@
               },
               "single_use": {
                 "type": "boolean"
+              },
+              "changed_from": {
+                "type": "string"
               }
             }
           },
@@ -508,6 +517,9 @@
               },
               "single_use": {
                 "type": "boolean"
+              },
+              "changed_from": {
+                "type": "string"
               }
             }
           },
@@ -716,6 +728,18 @@
               }
             }
           }
+        },
+        "monitor_reviewed": {
+          "type": "boolean"
+        },
+        "monitor": {
+          "const": "unavailable"
+        },
+        "monitor_cause": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
         }
       }
     },
@@ -892,6 +916,9 @@
                   },
                   "single_use": {
                     "type": "boolean"
+                  },
+                  "changed_from": {
+                    "type": "string"
                   }
                 }
               },
@@ -922,6 +949,9 @@
                   },
                   "single_use": {
                     "type": "boolean"
+                  },
+                  "changed_from": {
+                    "type": "string"
                   }
                 }
               },
@@ -1158,6 +1188,9 @@
               },
               "single_use": {
                 "type": "boolean"
+              },
+              "changed_from": {
+                "type": "string"
               }
             }
           }
@@ -1207,6 +1240,19 @@
                 ]
               }
             }
+          }
+        },
+        "monitor_reviewed": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "tool_changes": {
+          "type": "array",
+          "maxItems": 20,
+          "items": {
+            "type": "object"
           }
         }
       }
@@ -1386,6 +1432,19 @@
         },
         "next": {
           "type": "string"
+        },
+        "picked_by": {
+          "enum": [
+            "monitor",
+            "lexical"
+          ]
+        },
+        "picks": {
+          "type": "array",
+          "maxItems": 3,
+          "items": {
+            "type": "object"
+          }
         }
       }
     },
@@ -1530,6 +1589,9 @@
               },
               "single_use": {
                 "type": "boolean"
+              },
+              "changed_from": {
+                "type": "string"
               }
             }
           },
@@ -1564,6 +1626,9 @@
               },
               "single_use": {
                 "type": "boolean"
+              },
+              "changed_from": {
+                "type": "string"
               }
             }
           },
@@ -1734,6 +1799,18 @@
               }
             }
           }
+        },
+        "monitor_reviewed": {
+          "type": "boolean"
+        },
+        "monitor": {
+          "const": "unavailable"
+        },
+        "monitor_cause": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
         }
       }
     },
@@ -1878,6 +1955,9 @@
               },
               "single_use": {
                 "type": "boolean"
+              },
+              "changed_from": {
+                "type": "string"
               }
             }
           },
@@ -1912,6 +1992,9 @@
               },
               "single_use": {
                 "type": "boolean"
+              },
+              "changed_from": {
+                "type": "string"
               }
             }
           },
@@ -2113,6 +2196,18 @@
               }
             }
           }
+        },
+        "monitor_reviewed": {
+          "type": "boolean"
+        },
+        "monitor": {
+          "const": "unavailable"
+        },
+        "monitor_cause": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
         }
       }
     }

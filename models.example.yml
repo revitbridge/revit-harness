@@ -24,9 +24,14 @@ models:
     base_url: https://api.example.com/v1
     model: some-strong-model
     api_key_env: LLM_API_KEY
+  # flash:
+  #   base_url: https://api.example.com/v1
+  #   model: deepseek-flash
+  #   api_key_env: MONITOR_API_KEY
 
 roles:
   planner: main
+  # monitor: flash
 
 # One planner model:
 #

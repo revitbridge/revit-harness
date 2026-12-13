@@ -29,8 +29,17 @@ def check_t41_fields(tools):
     prior_outputs = {}
     for tool in tools:
         schema = deepcopy(tool.output_schema)
+        props = schema["properties"]
+        if tool.name in ("harness_call", "harness_code", "harness_confirm"):
+            assert props.pop("monitor_reviewed") == {"type": "boolean"}
+            assert props.pop("monitor") == {"const": "unavailable"}
+            assert props.pop("monitor_cause") == props.pop("reason") == {"type": "string"}
+        if tool.name == "harness_status":
+            assert props.pop("monitor_reviewed") == {"type": "array", "items": {"type": "object"}}
+            assert props.pop("tool_changes") == {"type": "array", "maxItems": 20, "items": {"type": "object"}}
         if tool.name == "harness_tools":
-            props = schema["properties"]
+            assert props.pop("picked_by") == {"enum": ["monitor", "lexical"]}
+            assert props.pop("picks") == {"type": "array", "maxItems": 3, "items": {"type": "object"}}
             for name, field in extra["tools"].items():
                 assert props.pop(name) == field
             row = props["tools"]["items"]
@@ -45,6 +54,7 @@ def check_t41_fields(tools):
             for name in ("new_tools", "tools_to_review"):
                 if name in branch["properties"]:
                     fields = branch["properties"][name]["items"]["properties"]
+                    assert fields.pop("changed_from") == {"type": "string"}
                     assert fields.pop("single_use") == extra["review"]["single_use"]
         prior_outputs[tool.name] = schema
     return prior_outputs
@@ -75,6 +85,7 @@ async def test_catalogue_inspection_and_original_listing(server, revit, model):
     host = server()
     async with connect(host) as client:
         listed = await call(client, "tools")
+        assert listed.pop("picked_by") == "lexical"
         # Complete wire text for the bridge 0.15 built-ins on feat/chat-approval before T41.
         assert hashlib.sha256(line_json(listed).encode()).hexdigest() == (
             "3aa777c151a6a10eeac6d638f81fd18ceb7c5dc88989f5492c8a7c3bcf222a42")

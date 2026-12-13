@@ -213,7 +213,7 @@ async def test_limit_and_renewal(server, protocol):
 
 
 @pytest.mark.parametrize("name,key", CLIENTS)
-@pytest.mark.parametrize("kind", ["careful", "derived", "unreadable", "disabled"])
+@pytest.mark.parametrize("kind", ["careful", "derived", "excluded", "unreadable", "disabled"])
 async def test_unavailable_grant_never_turns_into_once(server, protocol, kind, name, key):
     parser = argparse.ArgumentParser()
     cli._driving_options(parser.add_subparsers(dest="command"))
@@ -225,7 +225,17 @@ async def test_unavailable_grant_never_turns_into_once(server, protocol, kind, n
         else:
             if kind == "unreadable":
                 host.excluded = False
+            elif kind == "excluded":
+                host.excluded = {"create_grid"}
             card = await call(client, "call", **GRID_CALL, derived=["start_x"] if kind == "derived" else [])
+        if kind in ("careful", "derived"):
+            ids = question(card, name=name)
+            done = await call(client, "confirm", **ids, **CONVERSATION)
+            assert done["chat_approved"] and identities() == [CHAT] and not host.granted_runs
+            held = await call(client, "call", **GRID_CALL, derived=["start_x"])
+            assert held["code"] == "agent_review_required" and held["monitor"] == "unavailable"
+            assert identities() == [CHAT]
+            return
         ids = question(card, grant=False, name=name)
         refused = await call(client, "confirm", **ids, **CONVERSATION)
         assert question(refused, grant=False, name=name) == ids and refused["text"] == card["text"]
@@ -296,13 +306,17 @@ async def test_batch_uses_the_same_all_option_and_budget(server, revit, derived)
         calls[1]["derived"] = ["width"]
     async with client_for(host, "2026-07-28") as client:
         ids = card_ids(await call(client, "call", calls=calls))
-        assert question(await call(client, "confirm", **ids), grant=not derived) == ids
+        assert question(await call(client, "confirm", **ids)) == ids
         result = await call(client, "confirm", **ids, **CONVERSATION)
-        if derived:
-            assert question(result, grant=False) == ids and not identities()
-            return
         assert result["chat_approved"] and host.granted_runs == 0 and identities() == [CHAT, CHAT]
-        other = card_ids(await call(client, "call", calls=calls))
+        later = await call(client, "call", calls=calls)
+        other = card_ids(later)
+        if derived:
+            assert later["code"] == "agent_review_required" and not host.granted_runs
+            reviewed = await call(client, "confirm", **other, review="approve", review_reason=REASON)
+            assert reviewed["agent_reviewed"] and host.granted_runs == 2
+            assert identities() == ["agent:mcp-review", "agent:mcp-review", CHAT, CHAT]
+            return
         assert (await call(client, "confirm", **other))["granted"] and host.granted_runs == 2
     assert identities() == [CALL_GRANT, CALL_GRANT, CHAT, CHAT]
 

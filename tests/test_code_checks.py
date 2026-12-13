@@ -125,8 +125,11 @@ async def test_conversation_requires_expect_before_code_or_review(server, compil
                               review="approve", review_reason="The designer asked to remove this specific item.")
         assert reviewed["agent_reviewed"] and reviewed["execution"]["success"]
         observed.clear()
-        done = await call(client, "code", **ARGS, expect=EXPECT)
-        assert done["granted"] and done["execution"]["success"] and not prompts
+        held = await call(client, "code", **ARGS, expect=EXPECT)
+        assert held["code"] == "agent_review_required" and held["monitor_cause"] == "not_configured"
+        done = await call(client, "confirm", session_id=held["session_id"], card_id=held["card"]["card_id"],
+                          review="approve", review_reason="This code uses the requested levels and label.")
+        assert done["agent_reviewed"] and done["execution"]["success"] and not prompts
         assert host.granted_runs == 2
 
 

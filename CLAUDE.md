@@ -12,9 +12,9 @@ uv run revit-harness check --models models.example.yml --harness harness.example
 
 ## Layout
 
-- `written_code.py` checks code the model wrote (duplicate guard, pack validation, sandbox review, compile check), builds its card and saves it after a successful run. `new_tools.py` stores pending reviews and kept template digests.
+- `written_code.py` checks code the model wrote (duplicate guard, pack validation, sandbox review, compile check), builds its card and saves it after a successful run. `evolution.py` verifies and archives replacements. `new_tools.py` stores pending reviews, kept template digests and the process's recent tool changes.
 - `engine.py` owns session locking, pending cards, confirmation tokens and execution. `lean.py` runs the planner, meters model calls and reports execution receipts. `lean_context.py` builds the pack index, reads live project facts and remembers execution results. `lean_spec.py` binds typed parameters and Revit choices for model cards and structured calls.
-- `models.py` resolves the planner and named model entries. `profiles.py` loads lean variants and budgets. `llm.py` implements the model transport. `trace.py` records usage and optional redacted request bodies.
+- `models.py` resolves the configured roles. `monitor.py` requests a single structured assessment for review, tool selection or duplicate classification. `profiles.py` loads lean variants and budgets. `llm.py` implements the model transport. `trace.py` records usage and optional redacted request bodies.
 - `ports.py` binds dependencies to the consuming task. `local.py` implements the Revit port, `packs.py` adapts bridge pack data and `direct_reads.py` executes built-in read-only packs. Tests use a private TCP fake in `tests/fake_revit.py`.
 - `session.py` holds bounded conversation state. `questions.py` verifies form answers. `entry.py` supplies client approval hints. `events.py` serializes events and `driver.py` composes form replies and turn outcomes.
 - `clients.py` matches MCP client names to approval fallback adapters.
@@ -59,13 +59,28 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   that may delete, that calls by name, id or parsed text at run time, or
   that keeps running after the run through an event subscription of any name, a registration,
   an updater, a timer, a thread, asynchronous dispatch or a continuation) never runs unseen.
-  To execute it under that grant, first return `agent_review_required`, then require
-  `harness_confirm` with the session id, the card id, `review` and a reason.
-  `harness_call` and `harness_code` take no review.
+  In direct ask mode under a conversation or project grant for every change,
+  send every `harness_code` card and every careful card to the separate
+  `roles.monitor` model. Include derived writes and review the whole marked
+  batch as one card. Skip ordinary built-in calls. The monitor receives only
+  bounded, redacted data. It has no actions and cannot change code or values.
+  Accept only a single structured monitor response with an approve or reject
+  verdict and a 20-300 character reason. No model can infer permission or a
+  grant from text. An approve permits the exact card under the existing grant
+  after rechecking scope and capacity. A reject returns `monitor_rejected`.
+  That proposal then requires the designer's own once decision in the form,
+  window or chat. Agent review cannot override it.
+  If the monitor is absent, late, cut, malformed or fails, report
+  `monitor: "unavailable"` and `monitor_cause`. Require a separate agent review.
+  Return `agent_review_required`, then require `harness_confirm` with the
+  session id, card id, `review` and reason. Delegate keeps its existing agent
+  review path. `harness_call` and `harness_code` take no review. Never retry
+  a monitor request internally. Each request has its own 20 second deadline
+  (owner flag `mcp --monitor-budget`). Label usage and timing with `monitor`.
   A structured write with a derived value shows `source: agent` and `agent:derived`
   on the card and in the approval prompt. With a per-tool grant or no grant, the
   designer approves each structured write in ask mode. Conversation and project
-  grants require agent review for derived writes. Without a wide grant, `review`
+  grants require review for derived writes. Without a wide grant, `review`
   changes nothing. Only built-in packs qualify for read-only handling. Auto and
   client modes refuse a derived write with `lean_needs_person` before contacting
   Revit or recording evidence. A reserved run that is refused before it is sent
@@ -90,13 +105,13 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Apply the strictest entry's single-call approval rule once, with no per-tool
   grant option. Check the current project grant when preparing a batch. Its
   card prompt is the only designer decision for the set. A marked entry under
-  a wide grant requires agent review of the entire card when the grant can
+  a wide grant requires review of the entire card when the grant can
   cover every entry. Otherwise prompt the designer. Show the entry count in
   the form title. Show every value, entry, tool and derived mark in the
   approval prompt. If the complete card or its 30,000-character prompt
   cannot fit, refuse the batch and ask for fewer writes.
   Reserve the entire batch before execution in auto mode or when a grant
-  or agent review approved it. Charge only spent tokens. A designer's
+  or review under a grant approved it. Charge only spent tokens. A designer's
   once or all answer consumes no grant capacity for that batch. Refuse an
   unaffordable auto batch before issuing a card.
   Compare the card's starting fingerprint before the first write, even when
@@ -116,9 +131,10 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   one approval: `designer:mcp-grant` or `designer:mcp-call-grant` for a run under the designer's
   conversation grant without a prompt, `designer:mcp-project-grant` or
   `designer:mcp-call-project-grant` under a project grant, `designer:mcp-chat` for a one-time
-  approval relayed in chat, and `agent:mcp-review` for a careful
-  card the calling agent reviewed. The caller never supplies the name. The agent's reason is kept
-  in `MCPHost.agent_reviewed`.
+  approval relayed in chat, `agent:mcp-review` for a card the calling agent
+  reviewed and `monitor:mcp-review` for one the monitor reviewed. The caller
+  never supplies the name. Keep reasons in `MCPHost.agent_reviewed` and
+  `MCPHost.monitor_reviewed` respectively.
 - Written code (`write_code`, `harness_code`) reaches a card only after the duplicate guard,
   the sandbox review and the add-in's compile check; never skip the check when the add-in
   lacks it. A code card uses the bridge's `execute_code` action, is a model card, is never
@@ -126,7 +142,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   designer's grant for every change, code that passes every check runs and is reported. A code
   card shows the whole executed body, up to 120 lines, 8000 characters and 400
   characters per code line. For `harness_code`, require `expect` before a card under
-  a conversation grant for every change. It is optional for personal approval.
+  a conversation grant for every change and for every replacement. It is
+  optional for personal approval of a new tool.
   Show 1-5 expected category changes (`added`, `deleted` or `unchanged: true`)
   after the summary and before the code on both surfaces. Run the bridge's
   `count_delta` reads around the guarded write. Report signed expected and actual
@@ -167,7 +184,7 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   is off, the planner can call `no_tool_fits` and the caller submits code. With planner code on
   and `roles.coder` configured, that function hands the designer's request, planner brief and
   bounded host facts to the coder. Only the coder receives `write_code` and its repair
-  diagnostics. Redact known keys in message text at the shared planner, coder and looker
+  diagnostics. Redact known keys in message text at the shared planner, coder, monitor and looker
   request boundary. Accept model keys and bridge tokens of any length at their endpoints.
   Only register keys of eight or more characters for redaction, including host-supplied keys.
   For shorter values, commands that load models name the variable on stderr at startup.
@@ -186,14 +203,36 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   MCP direct and `app-server`, 300 s under MCP delegate, owner flag `--planner-budget`, never a client argument): at the budget
   the call is cancelled, its stream closed, and the turn ends as a `planner_stopped` event, not an
   error. Never put a `yield` inside the deadline in `Turn.completion`.
-- `harness_tools` reads only local pack and review metadata. It never calls a
-  model, Revit, a session or the ledger. List by name without a query. Inspect
+- `harness_tools` reads local pack and review metadata. It never touches
+  Revit, sessions or the ledger. Only a supplied `task` (up to 600 characters
+  in any language) and a configured monitor allow a model request. Send the
+  healthy brief catalogue, using the top 80 by lexical rank when it exceeds
+  40,000 characters. Return up to three installed picks in full with
+  `picked_by: "monitor"`. Without a task or usable monitor return the lexical
+  result with `picked_by: "lexical"`. List by name without a query. Inspect
   one exact name or 1-20 ordered `names` in full, flag single-use packs and
   return unknown names. For word queries rank eligible packs with BM25 over
   English words, CJK characters and bigrams. Require half the distinct terms,
   skip single-use packs and count unhealthy and `not_for` exclusions. Offer
   `detail: brief` for scanning and suggest it above 20,000 JSON characters.
   On `none_fit`, give up to three brief `nearest` alternatives for `considered`.
+- Keep `harness_code` tool and parameter descriptions in English. Require at
+  least 90 percent ASCII letters among letters. Save the designer's original
+  task in `source_query`. Never translate requests in harness code.
+  Accept `replaces` for an installed user tool. Without it, ask a configured
+  monitor to compare similar user tools' parameter tables and bodies.
+  `same` points to the installed tool, `new` accounts for the compared user
+  tools in `considered`, and `extension` goes through the same structural
+  gate as explicit replacement. Reject built-ins, unhealthy and single-use
+  targets, renamed tools, missing or retyped parameters, unit changes and
+  additions without defaults. Bind the prior version and file digest to the
+  card. Recheck before execution and publication. Only after a successful
+  run passing `expect`, archive the old bytes under
+  `tool_versions/<name>@<version>.yaml` in the harness data directory and
+  atomically install the minor version with reset usage. Keep five versions
+  per tool. End the old keep, report it and show the prior version at review.
+  Report the last 20 saves, replacements, single-use tools and quarantines
+  of this process in `harness_status.tool_changes`.
 - Discard deletes a pack only while it
   is still the user tool that was saved, and never hides a built-in. On a client that shows
   forms, only the designer's own form answer discards a tool.
@@ -354,7 +393,11 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   `designer_reply`, redacted. Reply text never decides. Execute as `designer:mcp-chat`.
   Only `designer_decision` selects `once` (default) or `conversation`. The latter also
   grants every change on this connection, subject to the usual review and run limits.
-  Require the conversation choice on the original ticket and recheck the form's `all`
+  Offer the conversation choice and the form's `all` even on a first card
+  requiring review, including a derived batch a renewed grant can cover.
+  Excluded tools stay ineligible. The designer personally approves that
+  card once. Review applies to later runs. Require the conversation choice
+  on the original ticket and recheck the form's `all`
   eligibility. Refuse an unavailable grant, keep the card pending and ask again.
   Never grant a project through chat.
 - Once a write starts, let it finish. Retry cancellation of interruptible work

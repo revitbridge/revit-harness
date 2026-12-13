@@ -612,12 +612,24 @@
           "minItems": 1,
           "title": "Expect",
           "type": "array"
+        },
+        "replaces": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Extend this installed user tool in place. Omit name or use the same name. Preserve old parameters and default new ones. Use English descriptions.",
+          "title": "Replaces"
         }
       },
       "required": [
         "task",
         "code",
-        "name",
         "description",
         "considered"
       ],
@@ -708,6 +720,20 @@
           ],
           "title": "Detail",
           "type": "string"
+        },
+        "task": {
+          "anyOf": [
+            {
+              "maxLength": 600,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Designer request in any language. A configured monitor can pick up to three installed tools.",
+          "title": "Task"
         }
       },
       "title": "Tools",

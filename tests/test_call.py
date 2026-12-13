@@ -580,11 +580,11 @@ def test_full_batch_evidence_replaces_image_bytes_with_metadata(tmp_path):
 
 @pytest.mark.anyio
 async def test_derived_input_sources_survive_choice_resolution_and_ask_prompt(server, revit):
-    """MX2: offer an all-tools grant for a derived write, hide its origin, or label it designer-stated."""
+    """The grant offer must preserve derived marks through choice resolution."""
     prompts = []
 
     async def decline(ctx, params):
-        assert approval_options(params) == {"decline", "once"}
+        assert approval_options(params) == {"decline", "once", "all"}
         prompts.append(params.message)
         return types.ElicitResult(action="decline")
 

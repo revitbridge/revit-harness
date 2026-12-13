@@ -42,6 +42,8 @@ def model_report(models_file, allow_http, harness_file=None, *, keys=None):
         report["error"] = "The planner's API key is not set in the environment."
     elif roles.get("coder", {}).get("key") == "missing":
         report.update(ok=False, error="The coder's API key is not set in the environment.")
+    elif roles.get("monitor", {}).get("key") == "missing":
+        report.update(ok=False, error="The monitor's API key is not set in the environment.")
     return report
 
 
@@ -95,6 +97,8 @@ def next_steps(models, revit):
                      "(revit-harness call, MCP harness_call) still work.")
     if models.get("roles", {}).get("coder", {}).get("key") == "missing":
         steps.append("Set the environment variable named by the coder entry's api_key_env to enable code handoffs.")
+    if models.get("roles", {}).get("monitor", {}).get("key") == "missing":
+        steps.append("Set the environment variable named by the monitor entry's api_key_env to enable the monitor.")
     if revit.get("settings_error"):
         steps.append(f"Fix the Revit connection settings (REVIT_BRIDGE_HOST, REVIT_BRIDGE_PORT, "
                      f"REVIT_BRIDGE_TIMEOUT or --port): {revit['error']}")

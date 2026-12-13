@@ -12,7 +12,8 @@ from pathlib import Path
 from revit_harness import __version__
 from revit_harness.config_file import ConfigError, entry_label
 from revit_harness.models import (
-    CODER, LOOKER, ENV_ENTRY, ModelsFile, configured_keys, load_models, resolve, resolve_entry, short_key_notes,
+    CODER, LOOKER, MONITOR, MONITOR_SECONDS, ENV_ENTRY, ModelsFile, configured_keys, load_models, resolve, resolve_entry,
+    short_key_notes,
 )
 from revit_harness.profiles import BUILTINS, Harness, load_harness
 
@@ -73,7 +74,7 @@ def routing(models, allow_http, model=None):
         raise ConfigError("The profile's model entry is not configured.")
     entry = models.entries[target.entry].label if models else target.entry
     rows = {"planner": {"entry": entry, "model": target.model, "key": "set" if target.api_key else "missing"}}
-    for role in (LOOKER, CODER):
+    for role in (LOOKER, CODER, MONITOR):
         if models and role in models.roles:
             target = resolve(role, models, allow_http=allow_http)
             rows[role] = {"entry": models.entry(role).label, "model": target.model,
@@ -135,6 +136,8 @@ def _driving_options(commands):
     mcp.add_argument("--print-instructions", action="store_true",
                      help="print the instructions this server gives the calling agent and exit, for a client "
                           "whose settings need them pasted once")
+    mcp.add_argument("--monitor-budget", type=float, metavar="SECONDS", default=MONITOR_SECONDS,
+                     help=f"deadline per monitor request (default: {MONITOR_SECONDS} seconds)")
     mcp.add_argument("--auto-budget", type=int, metavar="N",
                      help="unattended executions per server process (auto mode only, default: AUTO_RUN_MAX_STEPS)")
     mcp.set_defaults(json=False, debug=False)
@@ -181,6 +184,7 @@ class BuildOptions:
     chat_grant: bool = False
     planner_code: bool | None = None
     planner_budget: float | None = None
+    monitor_budget: float = MONITOR_SECONDS
 
     @classmethod
     def from_cli(cls, args):
@@ -286,7 +290,8 @@ def build(options: BuildOptions, *, output=None, redactor=None, without_model=Fa
         if budget < 0 or budget != budget:
             raise ConfigError("--planner-budget must be 0 (no budget) or a positive number of seconds.")
         budget = budget or None
-    turn = TurnOptions(entry=entry, unattended=unattended, planner_budget=budget, delegate=delegate)
+    turn = TurnOptions(entry=entry, unattended=unattended, planner_budget=budget, delegate=delegate,
+                       monitor_budget=getattr(options, "monitor_budget", MONITOR_SECONDS))
     harness = Driver(ports, harness=registry, profile=profile, language=options.lang, options=turn)
     return harness, redactor, trace
 
@@ -363,6 +368,8 @@ def main(argv: list[str] | None = None, *, reader=None) -> int:
         parser.error("subcommand not available in this version")
     try:
         args = parser.parse_args(argv)
+        if args.command == "mcp" and (not math.isfinite(args.monitor_budget) or args.monitor_budget <= 0):
+            raise _UsageError("--monitor-budget must be a positive finite number of seconds.")
         if args.command == "mcp" and args.form_wait is not None:
             if not math.isfinite(args.form_wait) or args.form_wait < 0:
                 raise _UsageError("--form-wait must be 0 (no limit) or a positive finite number of seconds.")

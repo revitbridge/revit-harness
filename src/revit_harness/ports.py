@@ -42,6 +42,7 @@ class TurnOptions:
     # owner where a calling agent waits on the turn. A client never sets it.
     planner_budget: float | None = None
     delegate: bool = False  # return the planner's conclusions and cards without intermediate read payloads
+    monitor_budget: float = models.MONITOR_SECONDS
 
     def __post_init__(self):
         if self.direct_run_limit < 0:
@@ -76,8 +77,12 @@ class FileModels:
     def coder_configured(self) -> bool:
         return self.models is not None and models.CODER in self.models.roles
 
+    @property
+    def monitor_configured(self) -> bool:
+        return self.models is not None and models.MONITOR in self.models.roles
+
     async def resolve(self, role: str) -> ModelTarget | None:
-        if role in (models.LOOKER, models.CODER) and (not self.models or role not in self.models.roles):
+        if role in (models.LOOKER, models.CODER, models.MONITOR) and (not self.models or role not in self.models.roles):
             return None
         if role not in models.ROLES:
             raise llm.LLMError("Unknown model role", 400)

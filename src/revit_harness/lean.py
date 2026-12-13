@@ -66,12 +66,12 @@ def tool_error_text(result) -> str | None:
     return text[:TOOL_ERROR_TEXT]
 
 
-def parse_arguments(raw: str) -> dict | None:
+def parse_arguments(raw: str, *, object_pairs_hook=None) -> dict | None:
     """The call's arguments as a dict; None when the text is not a JSON object."""
     if not raw or not raw.strip():
         return {}
     try:
-        value = json.loads(raw)
+        value = json.loads(raw, object_pairs_hook=object_pairs_hook)
     except ValueError:
         return None
     if not isinstance(value, dict):
@@ -973,6 +973,10 @@ def report(receipt, session):
                          f"New tool: saved as tool {tool}, pending your review")
         else:
             lines.append(f"新工具: 已保存为工具 {tool}" if zh else f"New tool: saved as tool {tool}")
+        if saved.get("replaced"):
+            lines.append(f"{tool} changed from version {saved['changed_from']} to {saved['version']}.")
+        if saved.get("keep_ended"):
+            lines.append("The designer's keep ended with this change. Review the new version before keeping it.")
     if native_view:
         if success is True and (view := receipt.get("view_name")):
             action = spec["action"]

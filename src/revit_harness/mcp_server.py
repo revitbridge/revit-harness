@@ -17,7 +17,7 @@ from mcp.server.stdio import stdio_server
 from mcp.shared.exceptions import NoBackChannelError
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
-from revit_harness import __version__, cli, new_tools, window
+from revit_harness import __version__, cli, monitor, new_tools, window
 from revit_harness.approval import _prompt_field, _prompt_redact, approval_prompt
 from revit_harness.call_timing import call_times, entry_timing, phase, timed
 from revit_harness.clients import ClientAdapter, adapter_for
@@ -28,7 +28,7 @@ from revit_harness.document_changes import read_status
 from revit_harness.driver import raise_for_status, repeat_advice
 from revit_harness.cards import (
     CODE_LIMITS, EXPECT_HELP, VALUE_LIMITS, CodeSpec, Expectations, OpenViewSpec, bound_card, bound_prompt,
-    code_deletes, code_lingers, code_opaque, csharp_lines, escape_controls, line_json, positive_zeros, wrapped_field,
+    code_deletes, code_lingers, code_opaque, compact, csharp_lines, escape_controls, line_json, positive_zeros, wrapped_field,
 )
 from revit_harness.errors import ApiError
 from revit_harness.events import TOOL_ERROR_TEXT
@@ -38,7 +38,7 @@ from revit_harness.packs import ranked_tools, tool_row
 from revit_harness.project_grants import GrantChanged, Project, ProjectGrants, project_from_roots
 from revit_harness.service import (
     AGENT_REVIEW_IDENTITY, BLOCK_REASONS, CALL_GRANT_IDENTITY, CALL_PROJECT_GRANT_IDENTITY, CHAT_IDENTITY,
-    GRANT_IDENTITY, PROJECT_GRANT_IDENTITY, Approvals, Approved, Service,
+    GRANT_IDENTITY, MONITOR_REVIEW_IDENTITY, PROJECT_GRANT_IDENTITY, Approvals, Approved, Service,
 )
 from revit_harness.session import MAX_MESSAGE_CHARS
 from revit_harness.trace import Redactor
@@ -162,6 +162,7 @@ DERIVED_REASON = "values worked out by the agent"
 MAX_REVIEW_TOOLS = 20  # new tools in one review form
 REVIEW_REASON_CHARS = (20, 500)
 AGENT_REVIEW = "agent_review_required"
+MONITOR_REJECTED = "monitor_rejected"
 AGENT_REVIEW_HOW = (
     "The designer granted every change. Review this card before execution. Check "
     "that the designer's request calls for exactly this. If it does, call harness_confirm with this session_id, this "
@@ -202,6 +203,8 @@ CONFIRM_RETRY = {
     "approval_misconfigured": "Confirm after the owner corrects the server's approval identity.",
     "approval_unanswered": CARD_UNANSWERED,
     AGENT_REVIEW: NEXT_REVIEW,
+    MONITOR_REJECTED: ("Correct the card in your own loop or ask the designer. To request personal approval once, "
+                       "call harness_confirm with session_id and card_id without review. Never override a rejection."),
     "client_prompt_failed": "The client could not show the prompt. Retry once with harness_confirm for this card.",
     "auto_budget_pending": "Wait for the running write, then confirm again with harness_confirm.",
     "card_changed": "Check harness_status for the current card ID. Confirm only the reviewed ID with the approved "
@@ -485,7 +488,7 @@ class Code(Arguments):
     code: str = Field(description="A C# method body: only document and parameters are in scope, a transaction is "
                                   "open, end with return <object>;. Write {name} for a declared parameter: "
                                   "inside an ordinary string literal, or bare for a number or boolean. " + CODE_LIMITS)
-    name: str = Field(description="snake_case name the tool is saved under: a lowercase letter, then 2 to 63 "
+    name: str = Field(default_factory=str, description="snake_case name the tool is saved under: a lowercase letter, then 2 to 63 "
                                   "lowercase letters, digits or _. A name that exists is refused.")
     description: str = Field(description="What the tool does, its inputs and what it returns, in at most 500 characters.")
     considered: list[str] = Field(description="Installed tools you looked at, each as 'tool_name: reason it does "
@@ -497,6 +500,8 @@ class Code(Arguments):
     session_id: str | None = Field(None, description=SESSION_ID + " Omit to use a new session.")
     expect: Expectations = Field(default_factory=list, description="Required under a grant for every change in this "
                                  "conversation. The harness checks signed category count changes. " + EXPECT_HELP)
+    replaces: str | None = Field(None, description="Extend this installed user tool in place. Omit name or use the "
+                                 "same name. Preserve old parameters and default new ones. Use English descriptions.")
 
 
 class Tools(Arguments):
@@ -512,6 +517,8 @@ class Tools(Arguments):
         description="Inspect these names in order with full parameters. Omit query. Unknown names appear in unknown.")
     detail: Literal["brief", "full"] = Field("full", description="Use brief to scan parameter names. Exact names "
                                             "and names always return full parameters.")
+    task: str | None = Field(None, max_length=600, description="Designer request in any language. A configured "
+                             "monitor can pick up to three installed tools.")
 
 
 class ReviewTools(Arguments):
@@ -584,7 +591,8 @@ DELEGATE_DESCRIPTIONS = {
 }
 TOOL_ROWS = {"type": "array", "items": {"type": "object", "required": ["name", "description"],
                                         "properties": {"name": {"type": "string"}, "description": {"type": "string"},
-                                                       "single_use": {"type": "boolean"}}}}
+                                                       "single_use": {"type": "boolean"},
+                                                       "changed_from": {"type": "string"}}}}
 COUNT_CHECKS = {"type": "array", "maxItems": 5, "items": {
     "type": "object", "required": ["category", "expected", "actual", "passed"],
     "properties": {"category": {"type": "string"}, "expected": {"type": "integer"},
@@ -619,6 +627,8 @@ TOOLS_RESULT = {
                            "kept": {"type": "boolean", "description": "The current user template matches its kept digest."},
                            "parameters": PARAMETER_ROWS, **BRIEF_FIELDS, "single_use": {"type": "boolean"}}}},
         "unknown": NAMES, "hidden_unhealthy": {"type": "integer"}, "none_fit": {"type": "boolean"},
+        "picked_by": {"enum": ["monitor", "lexical"]},
+        "picks": {"type": "array", "maxItems": 3, "items": {"type": "object"}},
         "nearest": {"type": "array", "maxItems": 3, "items": {
             "type": "object", "required": ["name", "description", "writes", "careful", "params"],
             "properties": {"name": {"type": "string"}, "description": {"type": "string"},
@@ -738,6 +748,8 @@ STATUS_RESULT = {
         "auto": {"type": "object", "required": ["budget", "used"],
                  "properties": {"budget": {"type": "integer"}, "used": {"type": "integer"}}},
         "tools_to_review": TOOL_ROWS,
+        "monitor_reviewed": {"type": "array", "items": {"type": "object"}},
+        "tool_changes": {"type": "array", "maxItems": 20, "items": {"type": "object"}},
         "grant_scope": {"enum": ["none", "conversation", "project"]},
         "project_label": {"type": ["string", "null"], "description": "Client project folder name(s), when available."},
         "agent_reviewed": {"type": "array", "items": {"type": "object"},
@@ -806,6 +818,7 @@ class MCPHost:
         self.grants = set()  # tools the designer told this server, in a prompt, to stop asking about
         self.project_grants = ProjectGrants()
         self.agent_reviewed = []  # careful changes run on the calling agent's review, this process only
+        self.monitor_reviewed = []
         self.chat_approved = []
         self.chat_connections = WeakSet()  # a decline affects every connection without retaining closed ones
         self.excluded = None
@@ -925,6 +938,10 @@ class MCPHost:
                           "designer_reply": {"type": "string", "maxLength": 400}}}
             if model in (Code, Confirm, ChatConfirm):
                 output = {**output, "properties": {**output["properties"], "checks": COUNT_CHECKS}}
+            if model in (Call, Code, Confirm, ChatConfirm):
+                output = {**output, "properties": {**output["properties"], "monitor_reviewed": {"type": "boolean"},
+                          "monitor": {"const": "unavailable"}, "monitor_cause": {"type": "string"},
+                          "reason": {"type": "string"}}}
             if self.chat_approval and model in (Call, Code, ChatConfirm):
                 properties = {**output["properties"], "ask_options": ASK_OPTIONS}
                 if adapter.question_tool:
@@ -1058,6 +1075,9 @@ class MCPHost:
                     result["tools_to_review"] = [new_tools.review_summary(row) for row in pending]
                 if self.agent_reviewed:
                     result["agent_reviewed"] = list(self.agent_reviewed)
+                if self.monitor_reviewed:
+                    result["monitor_reviewed"] = list(self.monitor_reviewed)
+                result["tool_changes"] = list(self.h.ports.revit.new_tools.changes)
         except Exception as exc:
             result = error_result(session_id, exc, self.output)
             if result["code"] in ("invalid_approval_reply", "approval_mode_pending", "approval_mode_unanswered", "form_limit"):
@@ -1386,12 +1406,14 @@ class MCPHost:
                 status["model_error"] = "The planner's API key is not set in this server's environment. " + MODEL_HELP
             elif rows.get("coder", {}).get("key") == "missing":
                 status["model_error"] = "Set the coder entry's api_key_env in this server's environment to use the coder."
+            elif rows.get("monitor", {}).get("key") == "missing":
+                status["model_error"] = "Set the monitor entry's api_key_env in this server's environment."
             if "coder" in rows and not (self.h.options.entry.planner_code and self.h.profile.write_code):
                 rows["coder"]["status"] = "unused (planner code disabled)"
             return status
 
         if isinstance(args, Tools):
-            return await asyncio.to_thread(self.tools, args)
+            return await self.select_tools(args)
         if isinstance(args, ReviewTools):
             async with ctx.lifespan_context.review_lock:
                 try:
@@ -1449,8 +1471,14 @@ class MCPHost:
                         result["task"] = card["task"]
                     if (card["confirm"]["allowed"] and any(e["derived"] for e in card["entries"])
                             and await self.wide_scope(ctx, len(card["entries"]))):
-                        self.asking.get()["review"] = self.batch_review(card)
-                        result.update(confirm={"allowed": False}, refusal=AGENT_REVIEW)
+                        if self.route == "direct":
+                            result = await self.approve(ctx, result["session_id"], card["card_id"])
+                            result.setdefault("card", card)
+                            if args.task is not None:
+                                result["task"] = card["task"]
+                        else:
+                            self.asking.get()["review"] = self.batch_review(card)
+                            result.update(confirm={"allowed": False}, refusal=AGENT_REVIEW)
             elif isinstance(args, Code):
                 if not args.expect and await self.wide_scope(ctx, 1) == "conversation":
                     raise ApiError(422, "expect_required", "The conversation grant requires an expected count change.")
@@ -1502,15 +1530,18 @@ class MCPHost:
                 result["text"] = (result.get("text") or "") + NO_TOOL_HOW
             if step := self.next_step(result):
                 result["next"] = step
-            ran = "execution" in result or result.get("agent_reviewed") or result.get("granted")
+            ran = ("execution" in result or result.get("agent_reviewed")
+                   or result.get("monitor_reviewed") or result.get("granted"))
             if self.asking.get().get("granted") and ran:
                 result["granted"] = True
             if ran or "results" in result:
                 success = (result["execution"].get("success") is True if "execution" in result
                            else result["state"] == "answered")
                 if ran and (entry := self.asking.get().get("reviewed")):
-                    result["agent_reviewed"] = True
-                    self.agent_reviewed.append({**entry, "session_id": sid, "success": success})
+                    by_monitor = self.asking.get().get("monitor_approved")
+                    result["monitor_reviewed" if by_monitor else "agent_reviewed"] = True
+                    history = self.monitor_reviewed if by_monitor else self.agent_reviewed
+                    history.append({**entry, "session_id": sid, "success": success})
                 if entry := self.asking.get().get("chat_approved"):
                     result.update(chat_approved=True, designer_reply=entry["reply"])
                     if entry["decision"] == "conversation":
@@ -1538,22 +1569,47 @@ class MCPHost:
                 result["next"] = step
             if isinstance(args, Call) and result["code"] in ("invalid_args", "unknown_tool", "invalid_tool_name"):
                 result["text"] += " " + CALL_HELP
+        if cause := self.asking.get().get("monitor_unavailable"):
+            result.update(monitor="unavailable", monitor_cause=cause)
         result["usage"] = self.trace.totals(sid, after_turn=before if not isinstance(args, Status) else 0) if sid else []
         return result
 
-    def tools(self, args):
-        """The installed tools as a calling agent needs them. Reads pack files only."""
+    async def select_tools(self, args):
         if args.names and args.query is not None:
             raise ApiError(422, "invalid_arguments", "Use names or query, not both.")
+        if args.task and getattr(self.h.ports.models, "monitor_configured", False):
+            catalogue = await asyncio.to_thread(self.tools, args, catalogue=True)
+            async with self.h.bound():
+                answer, _ = await monitor.ask("select", {"task": args.task, "catalogue": catalogue},
+                                              budget=self.h.options.monitor_budget, profile=self.h.profile.name,
+                                              label=self.label)
+            if answer is not None:
+                eligible = {row["name"] for row in catalogue}
+                picks = {p.name: p.why for p in answer.picks if p.name in eligible}
+                result = await asyncio.to_thread(self.tools, args, picks=picks)
+                result.update(picked_by="monitor", none_fit=not result["tools"],
+                              picks=[{"name": t["name"], "why": picks[t["name"]]} for t in result["tools"]])
+                return result
+        result = await asyncio.to_thread(self.tools, args)
+        result["picked_by"] = "lexical"
+        return result
+
+    def tools(self, args, *, catalogue=False, picks=None):
+        """The installed tools as a calling agent needs them. Reads pack files only."""
         revit = self.h.ports.revit
         installed = revit.store.list_tools()
         single = new_tools.single_use_names(getattr(revit, "new_tools", None), revit.store, installed)
-        query = " ".join((args.query or "").split())
+        query = " ".join((args.query or (args.task if not args.names else "") or "").split())
         by_name = {tool.name.casefold(): tool for tool in installed}
         exact = by_name.get(query.casefold().replace(" ", "_"))
         search = None
         extra = {}
-        if args.names:
+        if catalogue or picks is not None:
+            visible = [tool for tool in installed if tool.name not in single]
+            ranked = ranked_tools(visible, args.task).ranked
+            eligible = {t.name: t for t in ranked}
+            matched = ranked if catalogue else [eligible[name] for name in picks if name in eligible]
+        elif args.names:
             matched = [by_name[name.casefold()] for name in args.names if name.casefold() in by_name]
             extra["unknown"] = [name for name in args.names if name.casefold() not in by_name]
         elif exact:
@@ -1601,8 +1657,11 @@ class MCPHost:
                 row["pending_review"] = True
             return row
 
-        brief = args.detail == "brief" and not (args.names or exact)
-        rows = [listing(tool, brief) for tool in (matched if args.names else matched[:args.limit])]
+        if catalogue:
+            rows = [listing(tool, True) for tool in matched]
+            return rows[:80] if len(compact(rows)) > 40_000 else rows
+        brief = args.detail == "brief" and not (args.names or exact) and picks is None
+        rows = [listing(tool, brief) for tool in (matched if args.names or picks is not None else matched[:args.limit])]
         kind = "matching" if query or args.names else "installed"
         shown = f"{len(rows)} of {len(matched)} {kind} tools"
         text = (f"{shown}. {VALUE_LIMITS} {CODE_LIMITS} Call one with harness_call and its declared parameters. "
@@ -1621,6 +1680,10 @@ class MCPHost:
         same rules are in the server instructions; a client may not show those."""
         if result.get("code") == "expect_required":
             return EXPECT_HELP
+        if result.get("code") == "not_an_extension":
+            return "Submit the tool under a new name without replaces."
+        if result.get("code") == MONITOR_REJECTED:
+            return CONFIRM_RETRY[MONITOR_REJECTED]
         if result.get("code") in ("expect_mismatch", "expect_unverified"):
             return ("The model was changed. The run was not undone and the tool was NOT saved. "
                     "Inspect the model and the checks, then correct the change in your own loop.")
@@ -1715,6 +1778,9 @@ class MCPHost:
                     result.update(code=reason, text="The approval prompt was not answered. The card is still pending.")
                 elif reason == ASK_IN_CHAT:
                     result.update(code=reason, **self.asking.get()["chat_prompt"])
+                elif reason == MONITOR_REJECTED and self.route == "direct":
+                    detail = self.asking.get()["monitor_rejection"]
+                    result.update(code=reason, reason=detail, text=f"Monitor rejected the card. {detail}")
                 elif reason == "client_cannot_ask" and self.chat_opt_out:
                     result["text"] += " " + OPT_OUT_RETRY
                 elif reason == NOT_SHOWN:
@@ -1778,6 +1844,14 @@ class MCPHost:
     @timed("approval")
     async def prompt(self, spec, pack, structured):
         ctx = self.context.get()
+        box = self.asking.get()
+        sid = self.session_argument() or box.get("card_session")
+        proposal, session = self.service.review_context(sid)
+        rejected = proposal.monitor_rejection
+        origin = self.origin.get()
+        if rejected and isinstance(origin, Confirm) and origin.review is not None:
+            box["monitor_rejection"] = rejected
+            return MONITOR_REJECTED
         batch = isinstance(spec, BatchSpec)
         count = len(spec.entries) if batch else 1
         if batch:
@@ -1787,7 +1861,7 @@ class MCPHost:
             prompt = self.batch_prompt(spec)
             grantable = False
             careful = DERIVED_REASON if any(e.derived for e in spec.entries) else None
-            grantable_all = not careful and self.grantable(None, None)
+            grantable_all = self.grantable(None, None) and count <= self.service.grant_budget.limit
         else:
             prompt = approval_prompt(spec, pack, self.redactor, structured=structured)
             if prompt is None:
@@ -1804,7 +1878,12 @@ class MCPHost:
             if derived_write:
                 careful = DERIVED_REASON if not careful else f"{DERIVED_REASON}; {careful}"
             grantable = user_reason is None and self.grantable(spec, tool, structured)
-            grantable_all = careful is None and self.grantable(None, tool)
+            grantable_all = self.grantable(None, tool)
+            if self.route == "direct" and proposal.caller_code:
+                careful = careful or "written code"
+        if rejected:
+            # A rejected proposal can only be answered by the designer, once.
+            grantable = grantable_all = False
         options = [{"const": "decline", "title": "Decline"}, {"const": "once", "title": "Execute once"}]
         if grantable:
             options.append({"const": "tool", "title": f"Execute and grant eligible calls to {escape_controls(tool)} "
@@ -1857,11 +1936,11 @@ class MCPHost:
         # If the client loses form support, only a grant relayed in chat can skip the fallback.
         if self.chat_approval and not capable and not window.available() and state.conversation_grant != "chat":
             return await fallback()
-        stale = False
+        stale = bool(rejected)
         asks = capable and not state.unshown
         if asks:
             card_id = spec.spec_hash()
-            ticket_text = prompt + line_json(schema)
+            ticket_text = prompt + line_json(schema) + line_json(careful)
             try:
                 answer = self.answered(card_id, prompt, ticket_text)
             except TimeoutError:
@@ -1869,10 +1948,9 @@ class MCPHost:
             if answer is UNSHOWN_ANSWER:
                 state.unshown = True
                 return await fallback()
-            stale = answer is STALE_ANSWER
-            if answer is not None and not stale:
+            stale = stale or answer is STALE_ANSWER
+            if answer is not None and answer is not STALE_ANSWER:
                 return decided(answer)
-            sid = self.session_argument() or self.asking.get().get("card_session")
             slot = (APPROVAL_KEY, sid)
             binding = {"sid": sid, "card_id": card_id, "text": prompt_hash(prompt), "hash": prompt_hash(ticket_text)}
             if earlier := state.live_form(slot):
@@ -1892,7 +1970,6 @@ class MCPHost:
                     state.drop(slot)
 
         # A new grant must not answer a chat question or turn a pre-answer into an execution.
-        origin = self.origin.get()
         if isinstance(origin, ChatConfirm) and (origin.has_reply or self.asking.get().get("chat_ticket")):
             stale = True
         wide = await self.wide_scope(ctx, count)
@@ -1903,12 +1980,33 @@ class MCPHost:
                 stale = True
         project_grant = wide == "project"
         in_force = self.service.grant_budget.covers(count)
-        box = self.asking.get()
         if not stale and careful and in_force and wide and self.grantable(None, None):
-            # Under the grant for every change a careful card is not shown to the designer: the
-            # calling agent reviews it, and the run is recorded under the agent's own identity.
-            reason = self.agent_review()
             facts = self.batch_review(spec.card()) if batch else self.review_facts(spec, tool, careful)
+            identity = AGENT_REVIEW_IDENTITY
+            reason = None
+            if self.route == "direct" and not proposal.monitor_unavailable:
+                brief = monitor.review_brief(spec, tool, careful, session,
+                                             planner=not structured and not proposal.caller_code)
+                answer, cause = await monitor.ask(
+                    "review", brief, budget=self.h.options.monitor_budget, session_id=sid,
+                    turn=session.turns + int(isinstance(origin, Confirm)), profile=self.h.profile.name, label=self.label)
+                if answer is None:
+                    # Never use a pre-supplied agent review when a monitor request fails.
+                    proposal.monitor_unavailable = cause
+                elif answer.verdict == "reject":
+                    box["monitor_rejection"] = proposal.monitor_rejection = answer.reason
+                    return MONITOR_REJECTED
+                else:
+                    # Another session may have spent the budget or revoked the grant during the request.
+                    if await self.wide_scope(ctx, count) != wide:
+                        return "grant_budget"
+                    identity = MONITOR_REVIEW_IDENTITY
+                    box["monitor_approved"] = True
+                    reason = answer.reason
+            else:
+                reason = self.agent_review()
+            if proposal.monitor_unavailable:
+                box["monitor_unavailable"] = proposal.monitor_unavailable
             if reason is None:
                 box["review"] = facts
                 return AGENT_REVIEW
@@ -1917,9 +2015,10 @@ class MCPHost:
                 box["spent"] = True
             box["reviewed"] = {**facts, "reason": reason,
                                "time": datetime.now(timezone.utc).isoformat(timespec="seconds")}
-            self.output.diagnostic(f"Executed on the calling agent's review: {escape_controls(tool)}.")
-            return Approved(AGENT_REVIEW_IDENTITY)
-        granted = (grantable and tool.casefold() in self.grants) or (grantable_all and wide)
+            reviewer = "monitor" if identity == MONITOR_REVIEW_IDENTITY else "calling agent"
+            self.output.diagnostic(f"Executed on the {reviewer}'s review: {escape_controls(tool)}.")
+            return Approved(identity)
+        granted = (grantable and tool.casefold() in self.grants) or (grantable_all and wide and not careful)
         if not stale and granted and in_force:
             if not batch:  # A batch reserves its whole budget atomically in the service.
                 self.granted_runs += 1
@@ -2338,6 +2437,7 @@ class MCPHost:
         keys = {f"t{number}": row["name"] for number, row in enumerate(shown, 1)}
         options = [{"const": key, "title": escape_controls(
             _prompt_redact(f"{row['name']} - " + ("(single use) " if row.get("single_use") else "")
+                           + (f"(changed from version {row['changed_from']}) " if row.get("changed_from") else "")
                            + row["description"], self.redactor), max_length=200)}
                    for key, row in zip(keys, shown)]
         schema = {"type": "object", "required": ["keep"], "properties": {"keep": {

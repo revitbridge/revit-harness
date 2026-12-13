@@ -4,6 +4,22 @@
 
 ### Added
 
+- An optional `monitor` model reviews submitted code and careful cards
+  under wide grants in direct ask mode. A rejection leaves the card for
+  personal approval only. An unavailable monitor returns the cause and
+  requires agent review. The owner can set `mcp --monitor-budget`.
+- `harness_tools` accepts the designer's `task` in any language and reports
+  whether the monitor or lexical search selected the tools.
+- `harness_code` can extend an installed user tool with `replaces`. The
+  monitor can also identify an extension. Passing the structural checks
+  and the expected count changes publishes a minor version, archives the
+  previous version and ends the previous keep. `harness_status` reports
+  recent tool changes and monitor reviews.
+- `harness_code` requires English tool and parameter descriptions and
+  preserves the designer's task in the saved tool's `source_query`.
+- A first derived or careful card can offer a conversation grant in chat
+  or the client form. The designer approves the first card personally.
+  Later writes remain subject to review and the grant limit.
 - `harness_tools` can inspect up to 20 names in order. An exact name returns
   one full parameter table. Word searches rank pack metadata with BM25,
   support Chinese queries and offer `detail: brief` for scanning. When no

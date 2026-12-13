@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -13,7 +14,7 @@ from revit_bridge.paths import data_root
 from revit_harness.packs import pack_origin, tool_name_problem
 
 FILE_NAME = "new_tools.json"
-FIELDS = ("name", "description", "task", "created", "code_sha256", "single_use")
+FIELDS = ("name", "description", "task", "created", "code_sha256", "single_use", "changed_from")
 
 
 def default_path() -> Path:
@@ -26,7 +27,7 @@ def code_digest(code: str) -> str:
 
 
 def review_summary(row):
-    return {key: row[key] for key in ("name", "description", "single_use") if key in row}
+    return {key: row[key] for key in ("name", "description", "single_use", "changed_from") if key in row}
 
 
 def single_use_names(registry, store, tools):
@@ -70,6 +71,7 @@ def discard(store, row: dict) -> str | None:
 
 class NewTools:
     def __init__(self, path: Path | str | None = None):
+        self.changes = deque(maxlen=20)
         self.file = LockedJsonFile(path if path is not None else default_path())
         self.kept_file = LockedJsonFile(self.file.path.with_name("kept_tools.json"))
         self.single_use_file = LockedJsonFile(self.file.path.with_name("single_use_tools.json"))
@@ -192,15 +194,21 @@ class NewTools:
             raise ValueError(problem)
         return self._update_kept(name, None)
 
-    def add(self, *, name: str, description: str, task: str, code: str, single_use=False) -> dict:
+    def add(self, **fields) -> dict:
+        with self.file.locked():
+            return self.add_locked(**fields)
+
+    def add_locked(self, *, name: str, description: str, task: str, code: str, single_use=False, changed_from=None):
+        """Replace the pending row while holding the same lock as a designer's keep or discard."""
         row = {"name": name, "description": description, "task": task,
                "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                "code_sha256": code_digest(code)}
         if single_use:
             row["single_use"] = True
-        with self.file.locked():
-            rows = [r for r in self._rows(self.file.read_for_update()) if r["name"].casefold() != name.casefold()]
-            self.file.write({"tools": [*rows, row]})
+        if changed_from:
+            row["changed_from"] = changed_from
+        rows = [r for r in self._rows(self.file.read_for_update()) if r["name"].casefold() != name.casefold()]
+        self.file.write({"tools": [*rows, row]})
         return row
 
     def remove(self, names) -> None:

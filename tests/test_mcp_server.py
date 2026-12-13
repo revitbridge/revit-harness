@@ -927,7 +927,7 @@ async def test_stale_once_on_a_newly_careful_card_prompts_before_agent_review(se
 
     async with Client(host.server, mode="2026-07-28", elicitation_callback=ask_each_then(answer)) as client:
         done = await call(client, "call", tool=name, params={})
-    assert options == [{"decline", "once", "all"}, {"decline", "once"}]
+    assert options == [{"decline", "once", "all"}] * 2  # the review policy changed even with the same choices
     assert done["execution"]["success"] and host.granted_runs == 0
     row, = Ledger().recent()
     assert row["confirmed_by"] == "designer:mcp-call"

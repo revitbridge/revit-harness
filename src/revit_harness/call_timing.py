@@ -18,12 +18,18 @@ _entry = ContextVar("timing_entry", default=None)
 class CallPhases:
     totals: dict = field(default_factory=lambda: dict.fromkeys(PHASES, 0.))
     entries: dict = field(default_factory=dict)
+    role: str | None = None
 
     def row(self):
         def ms(times):
             return {name: round(seconds * 1000, 3) for name, seconds in times.items()}
-        return {"event": "harness_call", "ms": ms(self.totals),
+        return {"event": "harness_call", "ms": ms(self.totals), **({"role": self.role} if self.role else {}),
                 "entries": [{"index": i, **ms(times)} for i, times in sorted(self.entries.items())]}
+
+
+def model_used(role):
+    if active := _active.get():
+        active[0].role = role
 
 
 @contextmanager

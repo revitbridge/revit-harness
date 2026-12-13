@@ -116,7 +116,7 @@ async def test_strictest_entry_controls_entire_batch_approval(server, revit, sco
         if not wide:
             prompt, = prompts
             assert "2 writes" in prompt.requested_schema["properties"]["decision"]["title"]
-            assert approval_options(prompt) == ({"decline", "once"} if derived else {"decline", "once", "all"})
+            assert approval_options(prompt) == {"decline", "once", "all"}
             assert "1. Tool: create_floor" in prompt.message and "2. Tool: create_floor" in prompt.message
             assert ("agent:derived" in prompt.message) == derived
             who = "designer:mcp-call"

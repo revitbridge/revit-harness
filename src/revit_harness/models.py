@@ -24,7 +24,9 @@ from revit_harness.llm import (
 PLANNER = "planner"
 LOOKER = "looker"
 CODER = "coder"
-ROLES = (PLANNER, LOOKER, CODER)
+MONITOR = "monitor"
+MONITOR_SECONDS = 20
+ROLES = (PLANNER, LOOKER, CODER, MONITOR)
 _UNUSED_ROLES = {"supervisor", "analyst", "reviewer", "scout", "optimizer"}
 
 ENV_ENTRY = "environment"

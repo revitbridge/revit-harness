@@ -19,6 +19,7 @@ from revit_bridge.capabilities.template import CODE, PLACEHOLDER_RE, STRING, Lex
 from revit_bridge.revit import sandbox
 from revit_bridge.spec.rules import validate_spec
 
+from revit_harness import evolution, monitor
 from revit_harness.approval import check_prompt_size
 from revit_harness.cards import (
     CODE_CARD_CHARS, DESCRIPTION_LIMIT, EXPECT_HELP, TASK_LIMIT, CodeSpec, Expectations, code_too_long,
@@ -27,7 +28,7 @@ from revit_harness.cards import (
 from revit_harness.errors import ApiError
 from revit_harness.lean_spec import ToolOutcome
 from revit_harness.new_tools import single_use_names
-from revit_harness.packs import STOP_WORDS, ranked_tools, tool_row
+from revit_harness.packs import STOP_WORDS, pack_origin, ranked_tools, tool_row
 from revit_harness.ports import code_checker, current, writes_code
 from revit_harness.snapshots import project_snapshot
 from revit_harness.trace import readings
@@ -54,14 +55,21 @@ def refused(code: str, message: str, **extra) -> ToolOutcome:
     return ToolOutcome({"error": code, "message": message, **extra})
 
 
-def arguments(args) -> dict:
+def _english(text):
+    letters = sum(ch.isalpha() for ch in text)
+    return 10 * sum(ch.isascii() and ch.isalpha() for ch in text) >= 9 * letters
+
+
+def arguments(args, *, client=False, infer=False) -> dict:
     """The request with its shapes checked. ValueError names everything that is wrong at once,
     never a value, so one refusal is enough to fix the call."""
     if not isinstance(args, dict):
         raise ValueError("arguments must be a JSON object")
     problems = []
-    unknown = [key for key in args if key not in FIELDS]
-    missing = [key for key in REQUIRED if key not in args]
+    replaces = args.get("replaces") if client else None
+    extending = replaces is not None or infer
+    unknown = [key for key in args if key not in FIELDS and not (client and key == "replaces")]
+    missing = [key for key in REQUIRED if key not in args and not (key == "name" and extending)]
     if unknown or missing:
         problems.append(f"write_code takes {', '.join(FIELDS)} (parameters and expect are optional). "
                         f"Unknown: {', '.join(map(str, unknown[:8])) or 'none'}. Missing: {', '.join(missing) or 'none'}")
@@ -77,6 +85,9 @@ def arguments(args) -> dict:
                                   or not 0 < len(" ".join(description.split())) <= DESCRIPTION_LIMIT):
         problems.append("description must say what the tool does, its inputs and what it returns, "
                         f"in at most {DESCRIPTION_LIMIT} characters")
+    elif client and isinstance(description, str) and not _english(description):
+        problems.append("Write description in English (at least 90% of letters must be ASCII). "
+                        "Keep the designer's original words in task")
     parameters = args.get("parameters")
     parameters = [] if parameters is None else parameters
     if (not isinstance(parameters, list) or len(parameters) > MAX_PARAMETERS
@@ -91,8 +102,11 @@ def arguments(args) -> dict:
             # A name is echoed only when it is a plain identifier; anything else is named by position.
             label = item.get("name") if isinstance(item.get("name"), str) and _IDENTIFIER.fullmatch(item["name"]) else None
             label = f"parameter {label}" if label else f"parameter {number}"
+            if client and isinstance(item.get("description"), str) and not _english(item["description"]):
+                problems.append(f"Write the description of {label} in English (at least 90% of letters must be ASCII)")
             if "default" not in item or item["default"] is None:
-                problems.append(f"{label} needs a default: the first run uses the defaults")
+                if not extending:
+                    problems.append(f"{label} needs a default: the first run uses the defaults")
                 continue
             defaults.append((f"the default of {label}", item["default"]))
         problems.extend(value_size_problems(defaults))
@@ -137,7 +151,7 @@ def similar_tools(store: ToolStore, tools, request: dict) -> list:
     and nothing when two tools score alike. ``search`` matches only a whole phrase, so it is
     asked for the name. The word overlap below covers the cases both leave out: a tool that
     shares at least two words and most of the task's words is a candidate."""
-    spaced = request["name"].replace("_", " ")
+    spaced = (request["name"] or "").replace("_", " ")
     eligible = {tool.name for tool in tools}
     found = {}
     for text in (request["task"], request["description"]):
@@ -289,23 +303,60 @@ def _too_long(code: str) -> ToolOutcome | None:
     return refused("code_too_long", f"A code card shows the whole code: {problem}.")
 
 
-def _guard(revit, request: dict) -> ToolOutcome | None:
+def _candidates(revit, request):
+    tools = _reusable(revit, revit.store.list_tools())
+    similar = similar_tools(revit.store, tools, request)
+    candidates = [t for t in tools if t.name == request["name"]]
+    return {t.name: t for t in [*candidates, *similar] if pack_origin(revit.store, t.name)[0] == "user"}
+
+
+async def _relation(revit, request, session, budget, profile):
+    candidates = await asyncio.to_thread(_candidates, revit, request)
+    if not candidates:
+        return None, set(), None
+    brief = {"submitted": {key: request[key] for key in ("name", "description", "task", "parameters", "code")},
+             "candidates": [{"name": t.name, "description": t.description, "parameters": t.parameters,
+                             "code": t.code_template} for t in candidates.values()]}
+    answer, _ = await monitor.ask("relation", brief, session_id=session.session_id, turn=session.turns,
+                                  budget=budget, profile=profile)
+    if answer is not None:
+        if answer.relation == "new" and answer.tool is None:
+            return None, set(candidates), None
+        if answer.relation == "extension":
+            if answer.tool in candidates:
+                return answer.tool, set(), None
+            return None, set(), refused("not_an_extension", "The target is not one of the compared user tools. "
+                                        "Submit under a new name instead.")
+        if answer.relation == "same" and answer.tool in candidates:
+            tool = candidates[answer.tool]
+            return None, set(), refused("duplicate_code", f"Use the installed tool {tool.name}. {answer.why}",
+                                        candidates=[tool_row(tool)])
+    return None, set(), None
+
+
+def _guard(revit, request: dict, *, replacement=False, considered=()) -> ToolOutcome | None:
     """Refuse a name that exists, code an installed tool already has, and any likely duplicate
     the caller did not list in ``considered``."""
     name = request["name"]
     store = revit.store
     tools = store.list_tools()
-    if store.path_of(name) is not None or any(tool.name.casefold() == name.casefold() for tool in tools):
+    if not replacement and (store.path_of(name) is not None or
+                            any(tool.name.casefold() == name.casefold() for tool in tools)):
         return refused("name_taken", f"A tool named {name} exists. Use run with it if it does the task, "
                                      "or call write_code again with another name.")
     tools = _reusable(revit, tools)
     wanted = same_code(request.get("template") or request["code"])
     for tool in tools:
+        if replacement and tool.name == name:
+            continue
         if same_code(tool.code_template or "") == wanted:
             return refused("duplicate_code", f"The installed tool {tool.name} has exactly this code. "
                                              "Use run with it; nothing new is saved.",
                            candidates=[{"name": tool.name, "description": one_line(tool.description, 300)}])
+    if replacement:
+        return None
     listed = {item.partition(":")[0].strip().casefold() for item in request["considered"]}
+    listed.update(name.casefold() for name in considered)
     unseen = [tool for tool in similar_tools(store, tools, request) if tool.name.casefold() not in listed]
     if unseen:
         return refused(
@@ -580,9 +631,12 @@ def _diagnostics(check: dict) -> list[str]:
             for d in rows[:MAX_DIAGNOSTICS]]
 
 
-async def propose(args, session, *, fingerprint=None, document_id=None, stamp=None) -> ToolOutcome:
+async def propose(args, session, *, fingerprint=None, document_id=None, stamp=None, client_options=None,
+                  profile=None) -> ToolOutcome:
     """Run the guard and the checks. A refusal is a tool result; success carries the card's event."""
-    request = arguments(args)
+    client = client_options is not None
+    infer = client and getattr(current().models, "monitor_configured", False)
+    request = arguments(args, client=client, infer=infer)
     if secret_in(args, current().known_secrets()):
         return refused("secret_in_code", "The request contains a configured key value. Nothing was proposed. "
                                          "Never put a key in code, a task, a name, a description, a default or a "
@@ -594,10 +648,29 @@ async def propose(args, session, *, fingerprint=None, document_id=None, stamp=No
     if unkept:
         return refused("invalid_tool", one_line("; ".join(unkept), 1200))
     revit = current().revit
+    target = args.get("replaces") if client else None
+    replacement, considered = None, set()
+    if target is None and infer:
+        target, considered, refusal = await _relation(revit, request, session, client_options.monitor_budget, profile)
+        if refusal:
+            return refusal
+    if target is not None:
+        try:
+            replacement, _, _ = await asyncio.to_thread(evolution.extension_target, revit, target, request["name"],
+                                                        request["parameters"])
+        except (ValueError, OSError) as exc:
+            return refused("not_an_extension", one_line(exc, 300) + " Submit under a new name instead.")
+        request["name"] = target
+        if not request["expect"]:
+            return refused("expect_required", "Replacing a tool requires an expected count change.")
+    if not request["name"]:
+        raise ValueError("Give name for a new tool or replaces for an extension.")
+    if any(p.get("default") is None for p in request["parameters"]):
+        raise ValueError("Every parameter needs a default: the first run uses the defaults.")
     revit.require_tool_name(request["name"])
     if not await writes_code(revit):
         return refused("unsupported_addin", CANNOT_COMPILE)
-    if duplicate := await asyncio.to_thread(_guard, revit, request):
+    if duplicate := await asyncio.to_thread(_guard, revit, request, replacement=bool(replacement), considered=considered):
         return duplicate
     code, inline, parameters, values, problems = await asyncio.to_thread(_render, request)
     if problems or code is None:
@@ -611,7 +684,7 @@ async def propose(args, session, *, fingerprint=None, document_id=None, stamp=No
         safe, warnings = await asyncio.to_thread(sandbox.review, body)
         if not safe:
             return refused("blocked_code", "The sandbox review refused this code: " + one_line("; ".join(warnings), 600))
-    spec = CodeSpec(task=request["task"], parameters=[], card_hint=session.entry.card_hint,
+    spec = CodeSpec(task=request["task"], parameters=[], card_hint=session.entry.card_hint, replacement=replacement,
                     action={"kind": "execute_code", "code": code, "code_parameters": values},
                     save={"name": request["name"], "description": request["description"],
                           "code_template": request["template"], "parameters": parameters},
@@ -666,9 +739,12 @@ async def save(revit, spec: CodeSpec) -> dict:
 
     def write():
         store = revit.store
+        single_use = hard_coded_targets(spec.action.code, saved.parameters)
+        if spec.replacement:
+            evolution.replace_tool(revit, spec, result, single_use=single_use)
+            return
         if store.path_of(saved.name) is not None:
             raise ValueError(f"a tool named {saved.name} exists now")
-        single_use = hard_coded_targets(spec.action.code, saved.parameters)
         if registry is not None:
             registry.untrust(saved.name)  # a fresh pack must not inherit an old keep of the same template
             registry.mark_single_use(saved.name, saved.code_template if single_use else None)
@@ -676,17 +752,21 @@ async def save(revit, spec: CodeSpec) -> dict:
                        parameters=deepcopy(saved.parameters), source_query=spec.task)
         if single_use:
             result["single_use"] = True
+        result["saved"] = True
+        if registry is not None:
+            registry.add(name=saved.name, description=saved.description, task=spec.task,
+                         code=saved.code_template, single_use=single_use)
+            result["review"] = "pending"
 
     try:
         await asyncio.to_thread(write)
     except Exception as exc:
-        return {**result, "error": _failure(exc)}
-    result["saved"] = True
+        if not result["saved"]:
+            return {**result, "error": _failure(exc)}
+        result["review_error"] = _failure(exc)
     if registry is not None:
-        try:
-            await asyncio.to_thread(registry.add, name=saved.name, description=saved.description,
-                                    task=spec.task, code=saved.code_template, single_use=result.get("single_use", False))
-            result["review"] = "pending"
-        except Exception as exc:
-            result["review_error"] = _failure(exc)
+        event = "replaced" if spec.replacement else "single_use" if result.get("single_use") else "saved"
+        registry.changes.append({"event": event, "name": saved.name,
+                                 **{k: result[k] for k in ("version", "changed_from", "keep_ended", "single_use")
+                                    if k in result}})
     return result

@@ -454,7 +454,7 @@ async def test_unkept_pack_cannot_use_an_existing_per_tool_grant(server, model):
         card = await call(client, "request", message="Run owner pack")
         done = await call(client, "confirm", session_id=card["session_id"])
         assert done["execution"]["success"] and "granted" not in done
-    assert len(prompts) == 1 and approval_options(prompts[0]) == {"decline", "once"}
+    assert len(prompts) == 1 and approval_options(prompts[0]) == {"decline", "once", "all"}
 
 
 async def test_failed_atomic_replace_preserves_other_kept_records(server, monkeypatch):

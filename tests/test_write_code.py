@@ -50,6 +50,13 @@ async def call(client, tool, /, **arguments):
     return result
 
 
+async def reviewed_code(client, **args):
+    held = await call(client, "code", **args)
+    assert held["code"] == "agent_review_required" and held["monitor"] == "unavailable"
+    return await call(client, "confirm", session_id=held["session_id"], card_id=held["card"]["card_id"],
+                      review="approve", review_reason="The submitted code counts and labels levels as requested.")
+
+
 def ran(revit, marker=MARK):
     return [r for r in revit.requests if r.get("method") == "send_code_to_revit" and marker in r["params"]["code"]]
 
@@ -167,7 +174,7 @@ async def test_newly_saved_code_stays_careful_when_pending_write_fails(server, m
     monkeypatch.setattr(revit.new_tools, "add", unavailable)
     host.grants = {"*"}
     async with connect(host, accepting([])) as client:
-        done = await call(client, "code", **ARGS, expect=LEVELS_UNCHANGED)
+        done = await reviewed_code(client, **ARGS, expect=LEVELS_UNCHANGED)
         saved = done["execution"]["saved_tool"]
         assert saved["saved"] and "simulated pending write failure" in saved["review_error"]
         assert not revit.new_tools.pending() and not revit.new_tools.kept()
@@ -820,12 +827,12 @@ async def test_the_code_and_review_tools_have_flat_schemas_and_name_wrong_argume
             assert schema["type"] == "object" and schema["additionalProperties"] is False
             assert tool.annotations.destructive_hint is True and tool.annotations.read_only_hint is False
         assert list(code.input_schema["properties"]) == ["task", "code", "name", "description", "considered",
-                                                         "parameters", "session_id", "expect"]
-        assert code.input_schema["required"] == ["task", "code", "name", "description", "considered"]
+                                                         "parameters", "session_id", "expect", "replaces"]
+        assert code.input_schema["required"] == ["task", "code", "description", "considered"]
         assert list(review.input_schema["properties"]) == ["keep", "discard"]
         wrong = await call(client, "code", task="secret words", snippet="x")
         assert wrong["code"] == "invalid_arguments" and "secret words" not in str(wrong)
-        assert "unknown field: snippet" in wrong["text"] and "missing field: code, name" in wrong["text"]
+        assert "unknown field: snippet" in wrong["text"] and "missing field: code, description, considered" in wrong["text"]
         typed = await call(client, "review_tools", keep="label_level_count")
         assert "wrong type or value in: keep" in typed["text"]
         assert (await call(client, "code", **{**ARGS, "session_id": "nope"}))["code"] == "unknown_session"
@@ -855,10 +862,10 @@ async def test_only_the_grant_for_everything_covers_clean_written_code(server, r
         twice = await call(client, "code", **second)  # the saved tool already does this
         assert twice["code"] == "similar_tools" and twice["errors"][0]["candidates"][0]["name"] == "label_level_count"
         second["considered"] = [*ARGS["considered"], "label_level_count: kept to compare the two results"]
-        done = await call(client, "code", **second)
-        assert done["execution"]["success"] and len(prompts) == 1 and done["granted"] is True
+        done = await reviewed_code(client, **second)
+        assert done["execution"]["success"] and len(prompts) == 1 and done["agent_reviewed"] is True
         assert done["new_tools"][0]["name"] == "label_level_count_two" and host.granted_runs == 1
-    assert [row["confirmed_by"] for row in Ledger().recent()] == ["designer:mcp-grant", "designer:mcp"]
+    assert [row["confirmed_by"] for row in Ledger().recent()] == ["agent:mcp-review", "designer:mcp"]
 
 
 @pytest.mark.anyio
@@ -908,7 +915,7 @@ async def test_without_the_wide_grant_a_review_changes_nothing(server, revit):
         held = await call(client, "code", **DELETING)
         assert held["confirm"]["reason"] == "declined" and held["state"] == "card" and len(prompts) == 1
         assert "This code deletes" in prompts[0].message.splitlines()
-        assert approval_options(prompts[0]) == {"decline", "once"}  # no grant is offered on a deletion
+        assert approval_options(prompts[0]) == {"decline", "once", "all"}
         again = await call(client, "confirm", session_id=held["session_id"], card_id=held["card"]["card_id"],
                            review="approve", review_reason=reason)
         assert again["confirm"]["reason"] == "declined" and len(prompts) == 2
@@ -917,7 +924,7 @@ async def test_without_the_wide_grant_a_review_changes_nothing(server, revit):
     async with connect(host, accepting(prompts, {"decision": "once"})) as client:
         done = await call(client, "confirm", session_id=held["session_id"], review="approve", review_reason=reason)
         assert done["execution"]["success"] and len(prompts) == 3 and "agent_reviewed" not in done
-    assert host.grants == {"drop_marked"}  # "everything" was not offered, so taking it grants nothing
+    assert host.grants == {"drop_marked"}  # only once was chosen
     row, = Ledger().recent()
     assert row["confirmed_by"] == "designer:mcp"
 
@@ -950,7 +957,7 @@ HIDDEN = {**DELETING, "name": "tidy_marked", "task": "Tidy the marked group",
 ])
 async def test_code_that_can_hide_a_deletion_never_runs_unseen(body, why, line, server, revit, level_counts):
     """Mutations: judge code only by the deletes words, so a call by name runs under the wide
-    grant; leave ungroup out of those words; or offer the wide grant on such a card."""
+    grant or leave ungroup out of those words."""
     prompts = []
     host = server("ask")
     host.grants = {mcp_server.ALL_TOOLS}
@@ -961,12 +968,12 @@ async def test_code_that_can_hide_a_deletion_never_runs_unseen(body, why, line, 
         assert held["confirm"]["reason"] == "agent_review_required" and held["review"]["why"] == why
         assert line in held["card"]["card"].splitlines() and held["review"]["lines"]
         assert not ran(revit) and not prompts and not Ledger().recent() and host.granted_runs == 0
-        # Without the grant the designer is asked, sees the line and is offered no grant.
+        # Without the grant the designer is asked, sees the line and can grant future changes.
         host.grants = set()
         done = await call(client, "confirm", session_id=held["session_id"])
         assert done["execution"]["success"] and len(prompts) == 1 and "granted" not in done
         assert line in prompts[0].message.splitlines()
-        assert approval_options(prompts[0]) == {"decline", "once"} and not host.grants
+        assert approval_options(prompts[0]) == {"decline", "once", "all"} and not host.grants
     assert [row["confirmed_by"] for row in Ledger().recent()] == ["designer:mcp"]
 
 
@@ -1035,13 +1042,16 @@ async def test_a_granted_run_that_is_never_sent_is_not_counted(server, revit, le
         assert held["confirm"]["reason"] == "declined"
         host.grants = {mcp_server.ALL_TOOLS}
         host.h.ports.revit.store.solidify(name=ARGS["name"], code="return 1;", description="Someone else's tool.")
-        changed = await call(client, "confirm", session_id=held["session_id"])
+        review = await call(client, "confirm", session_id=held["session_id"])
+        assert review["code"] == "agent_review_required"
+        changed = await call(client, "confirm", session_id=held["session_id"], card_id=held["card"]["card_id"],
+                             review="approve", review_reason="This code labels the level count as requested.")
         assert changed["code"] == "card_changed" and host.granted_runs == 0 and not ran(revit)
         other = {**ARGS, "name": "label_level_count_b",
                  "considered": [*ARGS["considered"], "label_level_count: someone else's tool, it only returns 1"]}
-        done = await call(client, "code", **other, expect=LEVELS_UNCHANGED)
-        assert done["execution"]["success"] and done["granted"] is True and host.granted_runs == 1
-    assert [row["confirmed_by"] for row in Ledger().recent()] == ["designer:mcp-grant"]
+        done = await reviewed_code(client, **other, expect=LEVELS_UNCHANGED)
+        assert done["execution"]["success"] and done["agent_reviewed"] is True and host.granted_runs == 1
+    assert [row["confirmed_by"] for row in Ledger().recent()] == ["agent:mcp-review"]
 
 
 # -- second review round: commands by id, lingering code, escaped keys, the window, the run count ------
@@ -1100,7 +1110,7 @@ async def test_commands_by_id_and_lingering_code_never_run_unseen(body, why, lin
         done = await call(client, "confirm", session_id=held["session_id"])
         assert done["execution"]["success"] and len(prompts) == 1 and "granted" not in done
         assert line in prompts[0].message.splitlines()
-        assert approval_options(prompts[0]) == {"decline", "once"} and not host.grants
+        assert approval_options(prompts[0]) == {"decline", "once", "all"} and not host.grants
     assert [row["confirmed_by"] for row in Ledger().recent()] == ["designer:mcp"]
 
 
@@ -1214,12 +1224,12 @@ async def test_a_granted_run_counts_once_it_was_sent_and_not_before(server, revi
 
     async with connect(host, accepting([])) as client:
         monkeypatch.setattr(port, "run_code", fails_after_sending)
-        failed = await call(client, "code", **ARGS, expect=LEVELS_UNCHANGED)
+        failed = await reviewed_code(client, **ARGS, expect=LEVELS_UNCHANGED)
         assert failed["state"] == "error" and failed["status"] == 500 and len(ran(revit)) == 1 and len(sent) == 1
         assert host.granted_runs == 1  # it reached Revit, so it counts
         monkeypatch.setattr(port, "run_code", run_code)
         monkeypatch.setattr(host.service, "budget", NS(reserve=lambda: False, covers=lambda count: True, used=0, limit=0))
         other = {**ARGS, "name": "label_level_count_b", "code": CODE.replace("n * {factor}", "n * {factor} + 0")}
-        refused = await call(client, "code", **other, expect=LEVELS_UNCHANGED)
+        refused = await reviewed_code(client, **other, expect=LEVELS_UNCHANGED)
         assert refused["state"] == "card" and refused["confirm"]["reason"] == "auto_budget"
         assert host.granted_runs == 1 and len(ran(revit)) == 1  # refused before it was sent: not counted
