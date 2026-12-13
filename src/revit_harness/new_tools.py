@@ -38,7 +38,7 @@ def single_use_names(registry, store, tools):
         marked = registry.single_use()
     except (ValueError, OSError, RecursionError):
         marked = {r["name"].casefold(): r.get("code_sha256") for r in registry.pending() if r.get("single_use")}
-    return {tool.name for tool in tools if tool.name.casefold() in marked and not tool.parameters
+    return {tool.name for tool in tools if tool.name.casefold() in marked
             and marked[tool.name.casefold()] == code_digest(tool.code_template)
             and pack_origin(store, tool.name)[0] == "user"}
 

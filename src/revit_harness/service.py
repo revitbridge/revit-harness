@@ -37,6 +37,7 @@ PROBE_RESULT_CHARS = 20_000
 PROBE_ADVICE = "Use harness_code with probe: true to read exact Revit API facts before writing a change."
 CALL_IDENTITY = "designer:mcp-call"
 CHAT_IDENTITY = "designer:mcp-chat"              # a once-only approval relayed by the calling agent
+AUTONOMY_IDENTITY = "agent:mcp-autonomy"
 GRANT_IDENTITY = "designer:mcp-grant"            # a model card run under the designer's standing grant, unprompted
 CALL_GRANT_IDENTITY = "designer:mcp-call-grant"  # a structured call run under the grant for every change
 PROJECT_GRANT_IDENTITY = "designer:mcp-project-grant"
@@ -76,6 +77,7 @@ class Approved:
     """A prompt's acceptance that names, for the ledger, how this one approval was given.
     The name must be one the owner's ``Approvals.identities`` lists."""
     confirmed_by: str
+    fresh_autonomy: bool = False  # Like the first chat approval, this card precedes the renewed budget.
 
 
 @dataclass(frozen=True)
@@ -114,7 +116,8 @@ class Approvals:
         return cls(policy, "designer:mcp" if mode == "ask" else None, CALL_IDENTITY + suffix,
                    mode == "ask", prompt if mode == "ask" else None, available if mode == "ask" else None, budget,
                    frozenset({GRANT_IDENTITY, CALL_GRANT_IDENTITY, PROJECT_GRANT_IDENTITY, CALL_PROJECT_GRANT_IDENTITY,
-                              AGENT_REVIEW_IDENTITY, MONITOR_REVIEW_IDENTITY, CHAT_IDENTITY}) if mode == "ask" else frozenset())
+                              AGENT_REVIEW_IDENTITY, MONITOR_REVIEW_IDENTITY, AUTONOMY_IDENTITY,
+                              CHAT_IDENTITY}) if mode == "ask" else frozenset())
 
     @classmethod
     def bench(cls, unattended):
@@ -137,6 +140,7 @@ class Proposal:
     caller_code: bool = False
     monitor_rejection: str | None = None
     monitor_unavailable: str | None = None
+    autonomy_blocked: bool = False  # Only a personal decision can release this card, even on another connection.
     # A reissued identical spec has the same card ID but needs a new decision.
     instance: object = field(default_factory=object, init=False, repr=False, compare=False)
 
@@ -649,7 +653,8 @@ class Service:
                 session.model_card = False
                 raise ApiError(409, "card_changed", "An approved batch tool is no longer eligible. Plan again.")
         who = self.approvals.confirmed_by
-        named = reason.confirmed_by if isinstance(reason, Approved) else None
+        approval = reason if isinstance(reason, Approved) else None
+        named = approval.confirmed_by if approval else None
         if named is not None:
             reason = None
             if named not in self.approvals.identities:
@@ -661,7 +666,8 @@ class Service:
         elif not reason and (not who or not who.strip()):
             raise ApiError(500, "approval_misconfigured", "Model card approval requires a person label.")
         if batch and not reason:
-            return await self._execute_batch(thread, session, batch, who)
+            fresh = who == AUTONOMY_IDENTITY and approval and approval.fresh_autonomy
+            return await self._execute_batch(thread, session, batch, who, fresh_autonomy=fresh)
         if not reason and self.budget is not None and not self.budget.reserve():
             reason = self._budget_limit(1) or "auto_budget"  # a failed reservation always refuses
         if reason:
@@ -723,10 +729,10 @@ class Service:
         session.ready_card = (thread.harness.ports.revit.scope, deepcopy(given))
         return self._publish(thread, session, Proposal({"spec": given, "card_id": batch.spec_hash()}, session.language, True))
 
-    async def _execute_batch(self, thread, session, batch, who):
+    async def _execute_batch(self, thread, session, batch, who, *, fresh_autonomy=False):
         count = len(batch.entries)
         budget = self.budget
-        if budget is None and who not in (CALL_IDENTITY, CHAT_IDENTITY):
+        if budget is None and who not in (CALL_IDENTITY, CHAT_IDENTITY) and not fresh_autonomy:
             budget = self.grant_budget
         if budget and not budget.reserve(count):
             limit = (self._budget_limit(count) or "auto_budget") if budget is self.budget else "grant_budget"
@@ -757,7 +763,9 @@ class Service:
         rows = redactor.clean(batch_data(rows))
         completed = sum(r["status"] == "done" for r in rows)
         summary = {"text": f"Completed {completed} of {count} writes."}
-        if spent and budget is not None and budget is self.grant_budget:
+        if spent and who == AUTONOMY_IDENTITY:
+            summary["autonomous"] = True
+        elif spent and budget is not None and budget is self.grant_budget:
             reviewed = {AGENT_REVIEW_IDENTITY: "agent_reviewed", MONITOR_REVIEW_IDENTITY: "monitor_reviewed"}
             summary[reviewed.get(who, "granted")] = True
         for row in rows:

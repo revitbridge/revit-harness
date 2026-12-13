@@ -257,7 +257,7 @@ async def _run_confirmed_pack(revit, client, session, spec, pack, token, project
 
 
 async def _run_confirmed_code(revit, client, session, spec, token, projection, on_write_start):
-    """Run approved code through the bridge (sandbox review, gate, ledger), then save it as a tool."""
+    """Run approved code through the bridge (sandbox review, gate, ledger)."""
     run_code = code_runner(revit)
     if run_code is None:
         return {"success": False, "error": "unsupported_addin", "message": written_code.CANNOT_COMPILE}
@@ -268,7 +268,6 @@ async def _run_confirmed_code(revit, client, session, spec, token, projection, o
         execution["checks"] = result.validation.after["checks"]
     if execution.get("success") is True:
         session.ready_card = None
-        execution["saved_tool"] = await written_code.save(revit, spec)
     return execution
 
 
@@ -582,6 +581,11 @@ class Harness:
             single_card(spec, {})
             check_prompt_size(spec, pack, self.ports.known_secrets(), structured=not session.model_card)
             execution, read_version, _ = await self._execute(session, spec, pack, card[0], confirmed_by, on_write_start)
+            if isinstance(spec, CodeSpec) and execution.get("success") is True:
+                # Release the write token and observe the post-write document before the optional monitor request.
+                execution["saved_tool"] = await written_code.save(
+                    self.ports.revit, spec, session_id=session.session_id, turn=session.turns + 1,
+                    budget=self.options.monitor_budget, profile=self.profile.name)
             session.confirmed_spec = spec.model_dump(mode="json")
             stream = self._report_turn(session, execution, language or self.language or session.language, read_version)
             async with aclosing(stream):

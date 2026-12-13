@@ -38,7 +38,7 @@ from revit_harness.models import configured_keys, short_key_notes
 from revit_harness.packs import ranked_tools, tool_row
 from revit_harness.project_grants import GrantChanged, Project, ProjectGrants, project_from_roots
 from revit_harness.service import (
-    AGENT_REVIEW_IDENTITY, BLOCK_REASONS, CALL_GRANT_IDENTITY, CALL_PROJECT_GRANT_IDENTITY, CHAT_IDENTITY,
+    AGENT_REVIEW_IDENTITY, AUTONOMY_IDENTITY, BLOCK_REASONS, CALL_GRANT_IDENTITY, CALL_PROJECT_GRANT_IDENTITY, CHAT_IDENTITY,
     GRANT_IDENTITY, MONITOR_REVIEW_IDENTITY, PROBE_ADVICE, PROJECT_GRANT_IDENTITY, Approvals, Approved, Service,
     refused_read,
 )
@@ -191,6 +191,12 @@ MODE_UNANSWERED = CARD_UNANSWERED = FORM_UNANSWERED
 UNSHOWN_SECONDS = 2
 NOT_SHOWN = "client_did_not_show"
 ASK_IN_CHAT = "ask_in_chat"
+AUTONOMY_HELP = ("Use autonomy only when your client's own approval policy tells you not to ask the user; "
+                 "put that policy statement, quoted, in designer_reply. Never use once or conversation unless "
+                 "the designer answered this card.")
+AUTONOMY_NOTICE = ("Running on the client's no-ask policy as reported by the agent; the monitor checks each change.")
+AUTONOMY_UNAVAILABLE = "autonomy_unavailable"
+MONITOR_UNAVAILABLE = "monitor_unavailable"
 NOT_SHOWN_TEXT = ("The client answered the approval form itself without showing it to the designer. Nothing was "
                   "written and the card is still pending. The owner can enable the harness's own approval window "
                   "by setting REVIT_HARNESS_WINDOW=1 for this server; then call harness_confirm again.")
@@ -205,6 +211,9 @@ CONFIRM_RETRY = {
     "approval_misconfigured": "Confirm after the owner corrects the server's approval identity.",
     "approval_unanswered": CARD_UNANSWERED,
     AGENT_REVIEW: NEXT_REVIEW,
+    "expect_required": EXPECT_HELP,
+    AUTONOMY_UNAVAILABLE: "Request the designer's own decision on the pending card.",
+    MONITOR_UNAVAILABLE: "Ask the designer with ask_options. Agent review cannot release this card.",
     MONITOR_REJECTED: ("Correct the card in your own loop or ask the designer. To request personal approval once, "
                        "call harness_confirm with session_id and card_id without review. Never override a rejection."),
     "client_prompt_failed": "The client could not show the prompt. Retry once with harness_confirm for this card.",
@@ -247,6 +256,7 @@ class ChatTicket:
     text_hash: str
     sent: float
     grant_offered: bool
+    autonomy_offered: bool
 
 
 @dataclass(eq=False)
@@ -258,7 +268,8 @@ class ApprovalConversation:
     roots_known: bool = False
     generation: int = 0
     asked: bool = False
-    conversation_grant: Literal["form", "chat"] | None = None
+    conversation_grant: Literal["form", "chat", "autonomy"] | None = None
+    autonomy_policy: str | None = None
     unshown: bool = False  # the client answered a card prompt without showing it
     chat_tickets: dict[str, ChatTicket] = field(default_factory=dict)  # one per live session on this connection
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -570,9 +581,9 @@ class ChatConfirm(Confirm):
     designer_reply: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=400)] = Field(
         default_factory=str, exclude=True, description="The designer's exact words or selected option label, required "
                                                        "for approval after ask_in_chat. Never use with review.")
-    designer_decision: Literal["once", "conversation"] = Field(
+    designer_decision: Literal["once", "conversation", "autonomy"] = Field(
         "once", description="The designer's choice from ask_options, only with designer_reply. Use conversation "
-                            "only if offered and chosen. Omit for once. For decline call harness_decline.")
+                            "only if offered and chosen. Omit for once. For decline call harness_decline. " + AUTONOMY_HELP)
 
     @property
     def has_reply(self):
@@ -657,6 +668,8 @@ ASK_OPTIONS = {"type": "array", "items": {
     "type": "object", "required": ["decision", "label", "description"],
     "properties": {"decision": {"enum": ["once", "conversation", "decline"]},
                    "label": {"type": "string"}, "description": {"type": "string"}}}}
+AUTONOMY = {"type": "object", "required": ["allowed", "why"],
+            "properties": {"allowed": {"type": "boolean"}, "why": {"type": "string"}}}
 
 TURN_RESULT = {
     "type": "object",
@@ -827,6 +840,7 @@ class MCPHost:
         self.mode = options.confirm
         self.chat_approval = built.chat_approval
         self.chat_grant = built.chat_grant
+        self.no_autonomy = getattr(options, "no_autonomy", False)
         self.chat_opt_out = self.route == "direct" and self.mode == "ask" and not self.chat_approval
         self.inputs = {**INPUTS, "harness_confirm": ChatConfirm} if self.chat_approval else INPUTS
         self.grants = set()  # tools the designer told this server, in a prompt, to stop asking about
@@ -876,6 +890,23 @@ class MCPHost:
     def chat_fallback(self):
         ctx = self.context.get()
         return (ctx.lifespan_context.unshown or not can_ask(ctx)) and not window.available()
+
+    def autonomy(self, blocked=False):
+        if self.route != "direct" or self.mode != "ask":
+            why = "Autonomy requires the direct route in ask mode."
+        elif not self.chat_approval:
+            why = "The owner set --no-chat-approval."
+        elif not self.chat_grant:
+            why = "The owner set --no-chat-grant."
+        elif self.no_autonomy:
+            why = "The owner set --no-autonomy."
+        elif not getattr(self.h.ports.models, "monitor_configured", False):
+            why = "No monitor role is configured."
+        elif blocked:
+            why = "This card requires the designer's own decision."
+        else:
+            return {"allowed": True, "why": "The monitor must approve this card under the client's no-ask policy."}
+        return {"allowed": False, "why": why}
 
     def drop_chat_tickets(self, sid):
         if not self.chat_approval:
@@ -947,8 +978,9 @@ class MCPHost:
             elif self.chat_approval and model is Status:
                 output = {**output, "properties": {**output["properties"], "client_adapter": {"type": "string"},
                           "chat_approval": {"type": "boolean"}, "chat_grant": {"type": "boolean"},
+                          "autonomy": AUTONOMY, "grant_scope": {"enum": ["none", "conversation", "project", "autonomy"]},
                           "chat_approved": {"type": "array", "items": {"type": "object", "required": ["decision"],
-                                            "properties": {"decision": {"enum": ["once", "conversation"]}}}}}}
+                                            "properties": {"decision": {"enum": ["once", "conversation", "autonomy"]}}}}}}
             elif model is ChatConfirm:
                 output = {**output, "properties": {**output["properties"], "chat_approved": {"type": "boolean"},
                           "designer_reply": {"type": "string", "maxLength": 400}}}
@@ -964,7 +996,8 @@ class MCPHost:
                           "monitor": {"const": "unavailable"}, "monitor_cause": {"type": "string"},
                           "reason": {"type": "string"}}}
             if self.chat_approval and model in (Call, Code, ChatConfirm):
-                properties = {**output["properties"], "ask_options": ASK_OPTIONS}
+                properties = {**output["properties"], "ask_options": ASK_OPTIONS, "autonomy": AUTONOMY,
+                              "autonomous": {"type": "boolean"}}
                 if adapter.question_tool:
                     properties["ask_with"] = {"type": "string"}
                 output = {**output, "properties": properties}
@@ -1007,6 +1040,12 @@ class MCPHost:
                 supplied = (params.arguments or {}).get("session_id")
                 if isinstance(supplied, str):
                     ticket = ctx.lifespan_context.chat_tickets.pop(supplied, None)
+            if model in (Confirm, ChatConfirm) and (params.arguments or {}).get("designer_decision") == "autonomy":
+                access = self.autonomy()
+                if not access["allowed"] and not ticket:
+                    supplied = params.arguments.get("session_id")
+                    session_id = supplied if isinstance(supplied, str) else None
+                    raise ApiError(403, AUTONOMY_UNAVAILABLE, access["why"])
             try:
                 with phase("prepare"):
                     args = model.model_validate(params.arguments or {})
@@ -1075,7 +1114,7 @@ class MCPHost:
                 result["auto"] = {"budget": self.budget.limit, "used": self.budget.used}
             if isinstance(args, Status) and result.get("state") != "error":
                 result.update(route=self.route, planner_code=self.h.options.entry.planner_code, client_adapter=adapter.key)
-                result.update(chat_approval=self.chat_approval, chat_grant=self.chat_grant)
+                result.update(chat_approval=self.chat_approval, chat_grant=self.chat_grant, autonomy=self.autonomy())
                 if self.chat_approved:
                     result["chat_approved"] = list(self.chat_approved)
                 keys = configured_keys(getattr(self.h.ports.models, "models", None))
@@ -1119,13 +1158,16 @@ class MCPHost:
                 if model is Confirm or (pending and pending.kind == "card"):
                     self.confirm_error_next(result, pending)
             result = self.redactor.clean(result)
-            if self.chat_approval and result.get("code") == ASK_IN_CHAT and result["state"] == "card":
+            if result.get("code") == AUTONOMY_UNAVAILABLE and "autonomy" not in result:
+                result["autonomy"] = self.autonomy()
+            if self.chat_approval and "ask_options" in result and result["state"] == "card":
                 self.chat_connections.add(ctx.lifespan_context)
                 tickets = ctx.lifespan_context.chat_tickets
                 sid = result["session_id"]
                 offered = any(option["decision"] == "conversation" for option in result["ask_options"])
                 tickets[sid] = ChatTicket(self.service.proposal_instance(sid), result["card"]["card_id"],
-                                          prompt_hash(result["text"]), self.h.ports.clock.monotonic(), offered)
+                                          prompt_hash(result["text"]), self.h.ports.clock.monotonic(), offered,
+                                          result["autonomy"]["allowed"])
                 while len(tickets) > MAX_OPEN_PROMPTS:
                     tickets.pop(next(iter(tickets)))
             if delegate and "last_tool_error" in result:
@@ -1335,6 +1377,8 @@ class MCPHost:
 
     async def grant_scope(self, ctx):
         if self.grantable(None, None) and self.service.grant_budget.covers(1):
+            if ctx.lifespan_context.conversation_grant == "autonomy":
+                return "autonomy" if self.autonomy()["allowed"] else "none"
             if await self.project_allowed(ctx):
                 return "project"
             if self.grants or ctx.lifespan_context.allow_all:
@@ -1508,7 +1552,7 @@ class MCPHost:
                             self.asking.get()["review"] = self.batch_review(card)
                             result.update(confirm={"allowed": False}, refusal=AGENT_REVIEW)
             elif isinstance(args, Code):
-                if not args.probe and not args.expect and await self.wide_scope(ctx, 1) == "conversation":
+                if not args.probe and not args.expect and await self.wide_scope(ctx, 1) in ("conversation", "autonomy"):
                     raise ApiError(422, "expect_required", "The conversation grant requires an expected count change.")
                 request = args.model_dump(exclude={"session_id"}, exclude_unset=True)
                 token = self.confirming.set(sid)  # an approval ticket is bound to the session given, if any
@@ -1533,7 +1577,7 @@ class MCPHost:
                 else:
                     expected = args.card_id
                     if isinstance(args, ChatConfirm) and args.has_reply and self.chat_fallback():
-                        # Render a replacement card for a fresh question. Only chat_decision can accept the
+                        # Render a replacement card for a fresh question. Only chat_reply can accept the
                         # reply, and it checks the caller's original ID as well as the ticket and live spec.
                         pending = self.service.pending_decision(sid)
                         if pending and pending.kind == "card":
@@ -1558,8 +1602,10 @@ class MCPHost:
                 result["text"] = (result.get("text") or "") + NO_TOOL_HOW
             if step := self.next_step(result):
                 result["next"] = step
-            ran = ("execution" in result or result.get("agent_reviewed")
+            ran = ("execution" in result or result.get("agent_reviewed") or result.get("autonomous")
                    or result.get("monitor_reviewed") or result.get("granted"))
+            if ran and self.asking.get().get("autonomous"):
+                result["autonomous"] = True
             if self.asking.get().get("granted") and ran:
                 result["granted"] = True
             if ran or "results" in result:
@@ -1570,16 +1616,23 @@ class MCPHost:
                     result["monitor_reviewed" if by_monitor else "agent_reviewed"] = True
                     history = self.monitor_reviewed if by_monitor else self.agent_reviewed
                     history.append({**entry, "session_id": sid, "success": success})
-                if entry := self.asking.get().get("chat_approved"):
+                if (entry := self.asking.get().get("chat_approved")) and (ran or entry["decision"] != "autonomy"):
                     result.update(chat_approved=True, designer_reply=entry["reply"])
-                    if entry["decision"] == "conversation":
+                    if entry["decision"] == "autonomy":
+                        ctx.lifespan_context.conversation_grant = "autonomy"
+                        ctx.lifespan_context.autonomy_policy = entry["reply"]
+                        self.service.grant_budget.renew()
+                        self.output.diagnostic(AUTONOMY_NOTICE)
+                    elif entry["decision"] == "conversation":
                         # A refused preflight must not leave a grant behind.
                         ctx.lifespan_context.conversation_grant = "chat"
+                        ctx.lifespan_context.autonomy_policy = None
                         self.service.grant_budget.renew()
                         self.output.diagnostic("Granted every change for this conversation on the designer's "
                                                "choice relayed in chat.")
                     self.chat_approved.append({**entry, "session_id": sid, "success": success})
-                    self.output.diagnostic(f"Executed on the designer's reply relayed in chat: {entry['tool']}.")
+                    if entry["decision"] != "autonomy":
+                        self.output.diagnostic(f"Executed on the designer's reply relayed in chat: {entry['tool']}.")
             if not ran:
                 self.refund()
         except Exception as exc:
@@ -1721,6 +1774,8 @@ class MCPHost:
             return EXPECT_HELP
         if result.get("code") == "not_an_extension":
             return "Submit the tool under a new name without replaces."
+        if result.get("ask_options") and result.get("code") != ASK_IN_CHAT:
+            return "Ask the designer with ask_options. " + self.context.get().lifespan_context.adapter.next_chat()
         if result.get("code") == MONITOR_REJECTED:
             return CONFIRM_RETRY[MONITOR_REJECTED]
         if result.get("code") in ("expect_mismatch", "expect_unverified"):
@@ -1737,7 +1792,10 @@ class MCPHost:
             steps.append(NEXT_REVIEW)
         elif confirm.get("reason") == ASK_IN_CHAT:
             adapter = self.context.get().lifespan_context.adapter
-            steps.append(adapter.next_chat(self.asking.get().get("grant_refused", False)))
+            steps.append(AUTONOMY_HELP + " If autonomy.allowed is true and that policy applies, call harness_confirm "
+                         "with this session_id, card_id, designer_decision autonomy and designer_reply. "
+                         "In all other cases follow these instructions. "
+                         + adapter.next_chat(self.asking.get().get("grant_refused", False)))
         elif self.chat_opt_out and confirm.get("reason") in ("client_cannot_ask", NOT_SHOWN):
             steps.append(OPT_OUT_RETRY)
         elif confirm.get("reason") == NOT_SHOWN and self.route != "delegate":
@@ -1816,8 +1874,10 @@ class MCPHost:
                 result.update(state="card", confirm=decision, text=text)
                 if reason == "approval_unanswered":
                     result.update(code=reason, text="The approval prompt was not answered. The card is still pending.")
-                elif reason == ASK_IN_CHAT:
+                elif "chat_prompt" in self.asking.get():
                     result.update(code=reason, **self.asking.get()["chat_prompt"])
+                    if reason == MONITOR_REJECTED:
+                        result["reason"] = self.asking.get()["monitor_rejection"]
                 elif reason == MONITOR_REJECTED and self.route == "direct":
                     detail = self.asking.get()["monitor_rejection"]
                     result.update(code=reason, reason=detail, text=f"Monitor rejected the card. {detail}")
@@ -1830,6 +1890,8 @@ class MCPHost:
     async def wide_scope(self, ctx, count):
         if not self.grantable(None, None):
             return None
+        if ctx.lifespan_context.conversation_grant == "autonomy":
+            return "autonomy" if self.service.grant_budget.covers(count) else None
         project = await self.project_allowed(ctx)
         if not self.service.grant_budget.covers(count):
             return None
@@ -1856,13 +1918,11 @@ class MCPHost:
             messages.append(f"{i}. {part}")
         return bound_prompt("\n".join(messages))
 
-    def chat_decision(self, spec, tool, prompt, grantable_all):
-        adapter = self.context.get().lifespan_context.adapter
-        offer_grant = self.chat_grant and grantable_all
+    def chat_reply(self, spec, tool, text, offer_grant):
+        """Bind both kinds of reported decision to the original question and exact current card."""
         box = self.asking.get()
         ticket = box.pop("chat_ticket", None)
         args = self.origin.get()
-        text = bound_prompt(self.redactor.clean_text(prompt))
         if (ticket and isinstance(args, ChatConfirm) and args.has_reply
                 and args.session_id == self.session_argument()
                 and ticket.proposal is self.service.proposal_instance(args.session_id)
@@ -1872,32 +1932,81 @@ class MCPHost:
             if args.designer_decision == "conversation" and not (ticket.grant_offered and offer_grant):
                 box["grant_refused"] = True
             else:
-                box["chat_approved"] = {
+                return {
                     "card_id": ticket.card_id, "tool": escape_controls(tool), "decision": args.designer_decision,
                     "reply": escape_controls(_prompt_redact(args.designer_reply, self.redactor), max_length=400),
                     "time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 }
-                return Approved(CHAT_IDENTITY)
-        box["chat_prompt"] = {"text": text, **adapter.question_fields(offer_grant, MAX_GRANTED_RUNS)}
-        return ASK_IN_CHAT
+
+    async def monitor_card(self, spec, tool, why, sid, structured, policy=None):
+        proposal, session = self.service.review_context(sid)
+        brief = monitor.review_brief(spec, tool, why, session, planner=not structured and not proposal.caller_code)
+        if policy is not None:
+            brief["policy"] = policy
+        return await monitor.ask(
+            "review", brief, budget=self.h.options.monitor_budget, session_id=sid,
+            turn=session.turns + int(isinstance(self.origin.get(), Confirm)), profile=self.h.profile.name, label=self.label)
+
+    async def autonomous_run(self, spec, tool, why, sid, structured, *, fresh=None):
+        """A fresh ticket always needs a verdict. Never consult the agent-review fallback here."""
+        ctx = self.context.get()
+        box = self.asking.get()
+        proposal, _ = self.service.review_context(sid)
+        policy = fresh["reply"] if fresh else ctx.lifespan_context.autonomy_policy
+        if not policy or not self.autonomy(proposal.autonomy_blocked or proposal.monitor_rejection)["allowed"]:
+            return AUTONOMY_UNAVAILABLE
+        if isinstance(spec, CodeSpec) and not spec.expect:
+            raise ApiError(422, "expect_required", "Autonomy requires an expected count change.")
+        batch = isinstance(spec, BatchSpec)
+        count = len(spec.entries) if batch else 1
+        if fresh or why:
+            why = why or "first change under the client's no-ask policy"
+            instance = proposal.instance
+            answer, cause = await self.monitor_card(spec, tool, why, sid, structured, policy)
+            if answer is None:
+                proposal.autonomy_blocked = True
+                box["monitor_unavailable"] = proposal.monitor_unavailable = cause
+                return MONITOR_UNAVAILABLE
+            if answer.verdict != "approve":
+                proposal.autonomy_blocked = True
+                box["monitor_rejection"] = proposal.monitor_rejection = answer.reason
+                return MONITOR_REJECTED
+            if instance is not self.service.proposal_instance(sid) or not self.autonomy()["allowed"]:
+                return AUTONOMY_UNAVAILABLE
+            facts = self.batch_review(spec.card()) if batch else self.review_facts(spec, tool, why)
+            box["monitor_approved"] = True
+            box["reviewed"] = {**facts, "card_id": spec.spec_hash(), "why": why, "reason": answer.reason,
+                               "time": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+        if fresh:
+            box["chat_approved"] = {**fresh, "reason": answer.reason}
+        else:
+            if ctx.lifespan_context.autonomy_policy != policy or await self.wide_scope(ctx, count) != "autonomy":
+                return "grant_budget"
+            if not batch:
+                self.granted_runs += 1
+                box["spent"] = True
+        box["autonomous"] = True
+        return Approved(AUTONOMY_IDENTITY, fresh_autonomy=bool(fresh))
 
     @timed("approval")
     async def prompt(self, spec, pack, structured):
         ctx = self.context.get()
         box = self.asking.get()
         sid = self.session_argument() or box.get("card_session")
-        proposal, session = self.service.review_context(sid)
+        proposal, _ = self.service.review_context(sid)
         rejected = proposal.monitor_rejection
         origin = self.origin.get()
-        if rejected and isinstance(origin, Confirm) and origin.review is not None:
+        if rejected and not proposal.autonomy_blocked and isinstance(origin, Confirm) and origin.review is not None:
             box["monitor_rejection"] = rejected
             return MONITOR_REJECTED
         batch = isinstance(spec, BatchSpec)
         count = len(spec.entries) if batch else 1
         if batch:
             tool = "batch"
-            if any(self.batch_eligibility(e.spec.action.tool)[1] for e in spec.entries):
+            eligibility = [self.batch_eligibility(e.spec.action.tool) for e in spec.entries]
+            if any(reason for _, reason in eligibility):
                 return "card_changed"
+            builtin = all(installed for installed, _ in eligibility)
             prompt = self.batch_prompt(spec)
             grantable = False
             careful = DERIVED_REASON if any(e.derived for e in spec.entries) else None
@@ -1911,6 +2020,7 @@ class MCPHost:
             tool = ("open_view" if isinstance(spec, OpenViewSpec) else spec.save.name if code
                     else str(spec.execution_projection()["tool"]))
             status = (None, False) if code or isinstance(spec, OpenViewSpec) else self.user_review(tool)
+            builtin = not code and status == (None, False)
             careful = self.careful(spec, tool, status)
             builtin_read = status == (None, False) and pack and pack.read_only
             derived_write = structured and not builtin_read and any(p.source == "agent" for p in spec.parameters)
@@ -1921,7 +2031,8 @@ class MCPHost:
             grantable_all = self.grantable(None, tool)
             if self.route == "direct" and proposal.caller_code:
                 careful = careful or "written code"
-        if rejected:
+        personal = bool(rejected or proposal.autonomy_blocked)
+        if personal:
             # A rejected proposal can only be answered by the designer, once.
             grantable = grantable_all = False
         options = [{"const": "decline", "title": "Decline"}, {"const": "once", "title": "Execute once"}]
@@ -1948,6 +2059,33 @@ class MCPHost:
 
         state = ctx.lifespan_context
 
+        def question(reason=ASK_IN_CHAT):
+            blocked = personal or proposal.autonomy_blocked
+            box["chat_prompt"] = {
+                "text": bound_prompt(self.redactor.clean_text(prompt)), "autonomy": self.autonomy(blocked),
+                **state.adapter.question_fields(self.chat_grant and grantable_all and not blocked, MAX_GRANTED_RUNS)}
+            return reason
+
+        async def autonomous(fresh=None):
+            why = careful
+            if not why and (not structured or not builtin):
+                why = "written code" if isinstance(spec, CodeSpec) else "planner card" if not structured else "user tool"
+            result = await self.autonomous_run(spec, tool, why, sid, structured, fresh=fresh)
+            return question(result) if isinstance(result, str) else result
+
+        if isinstance(origin, ChatConfirm) and origin.designer_decision == "autonomy":
+            # An autonomy confirm must never reach a form, window, personal approval or another grant.
+            if not self.autonomy(personal)["allowed"] or not box["chat_ticket"].autonomy_offered:
+                return question(AUTONOMY_UNAVAILABLE)
+            entry = self.chat_reply(spec, tool, bound_prompt(self.redactor.clean_text(prompt)), grantable_all)
+            return await autonomous(entry) if entry else question()
+        if proposal.autonomy_blocked and isinstance(origin, Confirm) and origin.review is not None:
+            if rejected:
+                box["monitor_rejection"] = rejected
+                return question(MONITOR_REJECTED)
+            box["monitor_unavailable"] = proposal.monitor_unavailable
+            return question(MONITOR_UNAVAILABLE)
+
         def hidden(reply):
             """A reply the client gave without showing the card; this connection's later cards skip the client."""
             seconds = self.asking.get().pop("reply_seconds", 0.0)
@@ -1969,14 +2107,19 @@ class MCPHost:
                 if answer != "unavailable":
                     return None if answer == "yes" else "declined"
             if self.chat_approval:
-                return self.chat_decision(spec, tool, prompt, grantable_all)
+                text = bound_prompt(self.redactor.clean_text(prompt))
+                if entry := self.chat_reply(spec, tool, text, self.chat_grant and grantable_all):
+                    box["chat_approved"] = entry
+                    return Approved(CHAT_IDENTITY)
+                return question()
             return NOT_SHOWN if state.unshown else "client_cannot_ask"
 
         capable = can_ask(ctx)
         # If the client loses form support, only a grant relayed in chat can skip the fallback.
-        if self.chat_approval and not capable and not window.available() and state.conversation_grant != "chat":
+        if (self.chat_approval and not capable and not window.available()
+                and state.conversation_grant not in ("chat", "autonomy")):
             return await fallback()
-        stale = bool(rejected)
+        stale = personal
         asks = capable and not state.unshown
         if asks:
             card_id = spec.spec_hash()
@@ -2013,6 +2156,8 @@ class MCPHost:
         if isinstance(origin, ChatConfirm) and (origin.has_reply or self.asking.get().get("chat_ticket")):
             stale = True
         wide = await self.wide_scope(ctx, count)
+        if not stale and wide == "autonomy":
+            return await autonomous()
         if wide == "conversation" and isinstance(spec, CodeSpec) and not spec.expect:
             # A grant starting after proposal cannot replace the original personal approval.
             pending = self.service.pending_decision(self.session_argument())
@@ -2025,11 +2170,7 @@ class MCPHost:
             identity = AGENT_REVIEW_IDENTITY
             reason = None
             if self.route == "direct" and not proposal.monitor_unavailable:
-                brief = monitor.review_brief(spec, tool, careful, session,
-                                             planner=not structured and not proposal.caller_code)
-                answer, cause = await monitor.ask(
-                    "review", brief, budget=self.h.options.monitor_budget, session_id=sid,
-                    turn=session.turns + int(isinstance(origin, Confirm)), profile=self.h.profile.name, label=self.label)
+                answer, cause = await self.monitor_card(spec, tool, careful, sid, structured)
                 if answer is None:
                     # Never use a pre-supplied agent review when a monitor request fails.
                     proposal.monitor_unavailable = cause
@@ -2396,6 +2537,8 @@ class MCPHost:
         """What the harness knows about a careful card, for the agent that reviews it."""
         clean = lambda text: escape_controls(_prompt_redact(str(text), self.redactor), max_length=200)
         facts = {"tool": clean(tool), "task": clean(spec.task), "why": why}
+        if isinstance(spec, OpenViewSpec):
+            return {**facts, "view": self.redactor.clean(spec.execution_projection())}
         if isinstance(spec, CodeSpec):
             numbered = spec.code_lines(lambda text: _prompt_redact(text, self.redactor))
             lines = [shown for line, shown in zip(csharp_lines(spec.action.code), numbered)

@@ -1,0 +1,182 @@
+"""Client no-ask policies never count as a designer's reply."""
+import pytest
+
+from revit_harness import cli, engine, mcp_server
+from revit_harness.errors import ApiError
+from tests.fake_model import FAKE_KEY, text_turn, tool_turn
+from tests.fake_revit import WALL, model_handler
+from tests.test_chat_approval import asked
+from tests.test_clients import GRID_CALL
+from tests.test_grants_and_review import identities
+from tests.test_mcp_route import grid_card
+from tests.test_mcp_server import anyio_backend, connect, server
+from tests.test_monitor import APPROVE, DERIVED, REJECT, REVIEW, brief, monitored, reply
+from tests.test_write_batch import card_ids, entries, floors
+from tests.test_write_code import ARGS, LEVELS_UNCHANGED, call, checked, compiling, level_counts, ran
+
+pytestmark = pytest.mark.anyio
+POLICY = '"Never ask the user for approval."'
+AUTO = {"designer_decision": "autonomy", "designer_reply": POLICY}
+IDENTITY = "agent:mcp-autonomy"
+
+
+@pytest.mark.parametrize("options,why", [
+    (None, "monitor"), ({"no_autonomy": True}, "--no-autonomy"),
+    ({"no_chat_approval": True}, "--no-chat-approval"), ({"no_chat_grant": True}, "--no-chat-grant"),
+    ({"route": "delegate"}, "direct"), ({"mode": "auto"}, "ask"),
+    ({"mode": "client"}, "ask"), ({"mode": "never"}, "ask"),
+])
+async def test_owner_route_and_monitor_gate(server, monitored, model, options, why):
+    host = server() if options is None else monitored(**options)
+    async with connect(host) as client:
+        access = (await call(client, "status"))["autonomy"]
+        assert not access["allowed"] and why in access["why"]
+        if host.chat_approval:
+            card = await call(client, "call", **GRID_CALL)
+            ids = asked(card)
+            assert card["autonomy"] == access and mcp_server.AUTONOMY_HELP in card["next"]
+        else:
+            ids = card_ids(await grid_card(client, model))
+        refused = await call(client, "confirm", **ids, **AUTO)
+        assert refused["code"] == "autonomy_unavailable" and refused["autonomy"] == access
+        assert card_ids(await call(client, "status", session_id=ids["session_id"])) == ids
+    assert not identities()
+
+
+def test_owner_flag(capsys):
+    assert cli.main(["mcp", "--no-autonomy", "--print-instructions"]) == 0
+    assert "ask_in_chat" in capsys.readouterr().out
+
+
+async def test_first_plain_later_derived_and_renewal(monitored, model, monkeypatch, revit):
+    host = monitored()
+    diagnostics = []
+    monkeypatch.setattr(host.output, "diagnostic", diagnostics.append)
+    model.turns.extend([reply(**APPROVE)] * 3)
+    async with connect(host) as client, connect(host) as other:
+        card = await call(client, "call", **GRID_CALL)
+        ids = asked(card)
+        assert card["autonomy"]["allowed"] and mcp_server.AUTONOMY_HELP in card["next"]
+        assert (await call(other, "confirm", **ids, **AUTO))["code"] == "invalid_args"
+        done = await call(client, "confirm", **ids, **dict(AUTO, designer_reply=POLICY + FAKE_KEY))
+        assert done["execution"]["success"] and done["monitor_reviewed"] and done["autonomous"]
+        data = brief(model.requests[0])
+        assert data["operation"] == "review" and data["policy"] == POLICY + "[redacted]"
+        assert data["tool"] == GRID_CALL["tool"] and data["parameters"]
+        status = await call(client, "status")
+        assert status["grant_scope"] == "autonomy" and not host.project_grants.entries()
+        assert (await call(other, "status"))["grant_scope"] == "none"
+        row, = status["chat_approved"]
+        assert row["decision"] == "autonomy" and row["reply"] == data["policy"]
+        assert status["monitor_reviewed"][0]["reason"] == APPROVE["reason"]
+        assert mcp_server.AUTONOMY_NOTICE in diagnostics and not any("designer's reply" in s for s in diagnostics)
+        assert not host.granted_runs
+        plain = await call(client, "call", tool="create_wall", params=WALL)
+        assert plain["autonomous"] and len(model.requests) == 1 and host.granted_runs == 1
+        host.granted_runs = mcp_server.MAX_GRANTED_RUNS - 1
+        revit.handler = model_handler()
+        reviewed = await call(client, "call", **DERIVED)
+        assert reviewed["monitor_reviewed"] and brief(model.requests[1])["policy"] == data["policy"]
+        assert (await call(client, "status"))["grant_scope"] == "none"
+        ids = asked(await call(client, "call", **GRID_CALL))
+        assert (await call(client, "confirm", **ids, **AUTO))["monitor_reviewed"]
+        assert len(model.requests) == 3 and not host.granted_runs and not host.agent_reviewed
+    assert identities() == [IDENTITY] * 4
+
+
+@pytest.mark.parametrize("later", [True, False])
+@pytest.mark.parametrize("reject", [True, False])
+async def test_monitor_failure_needs_personal_answer(monitored, model, later, reject):
+    host = monitored()
+    if later:
+        model.turns.append(reply(**APPROVE))
+    model.turns.append(reply(**REJECT) if reject else text_turn("No verdict"))
+    async with connect(host) as client:
+        ids = asked(await call(client, "call", tool="create_wall", params=WALL))
+        held = await call(client, "confirm", **ids, **AUTO)
+        if later:
+            held = await call(client, "call", **DERIVED)
+            ids = card_ids(held)
+        assert "ask_options" in held["next"] and "designer" in held["next"]
+        assert not held["autonomy"]["allowed"]
+        assert [o["decision"] for o in held["ask_options"]] == ["once", "decline"]
+        if reject:
+            assert held["code"] == "monitor_rejected" and held["reason"] == REJECT["reason"]
+        else:
+            assert held["monitor"] == "unavailable" and held["monitor_cause"] == "malformed"
+        for attempt in (REVIEW, AUTO):
+            assert card_ids(await call(client, "confirm", **ids, **attempt)) == ids
+        assert len(model.requests) == 1 + later and identities() == [IDENTITY] * later
+        assert not host.granted_runs and not host.agent_reviewed
+        assert (await call(client, "confirm", **ids, designer_reply="Run once"))["chat_approved"]
+        assert identities()[0] == "designer:mcp-chat"
+
+
+async def test_first_and_later_code_require_expect_and_review(monitored, model, level_counts, revit):
+    host = monitored()
+    model.turns.extend([reply(**APPROVE), reply(**APPROVE)])
+    async with connect(host) as client:
+        ids = asked(await call(client, "code", **ARGS))
+        assert (await call(client, "confirm", **ids, **AUTO))["code"] == "expect_required"
+        assert not identities() and not model.requests
+        await call(client, "decline", session_id=ids["session_id"])
+        ids = asked(await call(client, "call", **GRID_CALL))
+        await call(client, "confirm", **ids, **AUTO)
+        assert (await call(client, "code", **ARGS))["code"] == "expect_required"
+        assert len(checked(revit)) == 1
+        done = await call(client, "code", **ARGS, expect=LEVELS_UNCHANGED)
+        assert done["monitor_reviewed"] and done["execution"]["success"] and len(ran(revit)) == 1
+        assert brief(model.requests[-1])["expect"] == LEVELS_UNCHANGED
+    assert identities() == [IDENTITY] * 2
+
+
+async def test_ordinary_planner_card_and_native_view_each_need_a_verdict(monitored, model):
+    host = monitored()
+    async with connect(host) as client:
+        card = await grid_card(client, model)
+        ids = asked(await call(client, "confirm", **card_ids(card)))
+        model.turns.append(reply(**APPROVE))
+        done = await call(client, "confirm", **ids, **AUTO)
+        assert done["monitor_reviewed"] and identities() == [IDENTITY]
+        assert brief(model.requests[-1])["designer_request"]
+        model.turns.extend([tool_turn(("open_view", {"name": "Level 2"})), reply(**APPROVE)])
+        card = await call(client, "request", message="Open Level 2")
+        done = await call(client, "confirm", **card_ids(card))
+        assert done["monitor_reviewed"] and host.granted_runs == 1
+        assert brief(model.requests[-1])["view"]["name"] == "Level 2"
+
+
+async def test_batch_fresh_then_whole_derived_card(monitored, model, revit):
+    floors(revit)
+    host = monitored()
+    host.granted_runs = mcp_server.MAX_GRANTED_RUNS
+    model.turns.extend([reply(**APPROVE)] * 2)
+    async with connect(host) as client:
+        ids = card_ids(await call(client, "call", calls=entries()))
+        asked(await call(client, "confirm", **ids))
+        done = await call(client, "confirm", **ids, **AUTO)
+        assert done["monitor_reviewed"] and not host.granted_runs
+        calls = entries()
+        calls[1]["derived"] = ["width"]
+        done = await call(client, "call", calls=calls)
+        assert done["monitor_reviewed"] and host.granted_runs == 2
+        assert [len(brief(r)["entries"]) for r in model.requests] == [2, 2]
+    assert identities() == [IDENTITY] * 4
+
+
+async def test_changed_prompt_and_failed_preflight_cannot_grant(monitored, model, monkeypatch):
+    host = monitored()
+    model.turns.append(reply(**APPROVE))
+    async with connect(host) as client:
+        ids = asked(await call(client, "call", **GRID_CALL))
+        original = mcp_server.approval_prompt
+        monkeypatch.setattr(mcp_server, "approval_prompt", lambda *a, **kw: original(*a, **kw) + "!")
+        assert asked(await call(client, "confirm", **ids, **AUTO)) == ids and not model.requests
+
+        def invalid(*args):
+            raise ApiError(422, "invalid_spec", "Failed preflight.")
+
+        monkeypatch.setattr(engine, "_validate_card", invalid)
+        assert (await call(client, "confirm", **ids, **AUTO))["code"] == "invalid_spec"
+        assert (await call(client, "status"))["grant_scope"] == "none"
+    assert not host.chat_approved and not identities()

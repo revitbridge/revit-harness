@@ -6,7 +6,9 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from revit_harness.call_timing import model_used
-from revit_harness.cards import CARD_CHARS, CodeSpec, code_deletes, code_lingers, code_opaque, compact, csharp_lines
+from revit_harness.cards import (
+    CARD_CHARS, CodeSpec, OpenViewSpec, code_deletes, code_lingers, code_opaque, compact, csharp_lines,
+)
 from revit_harness.lean_context import shown_execution
 from revit_harness.llm import CallStats, OutputLimitError
 from revit_harness.models import MONITOR, MONITOR_SECONDS
@@ -39,6 +41,19 @@ class Relation(Reply):
     why: str = Field(min_length=1, max_length=500)
 
 
+class Parameter(Reply):
+    name: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")
+    type: Literal["int", "double", "string", "bool"]
+    unit: Literal["mm", "m", "feet", ""]
+    description: str = Field(min_length=1, max_length=500)
+    candidates: list[int] = Field(min_length=1)
+
+
+class Parameterization(Reply):
+    parameters: list[Parameter]
+    leave: list[int]
+
+
 REQUESTS = {
     "review": (Review, "Check that the task calls for exactly these actions, targets, values and expected changes. "
                        "Reject unsafe code or unsupported assumptions. Give a reason of 20-300 characters."),
@@ -46,6 +61,11 @@ REQUESTS = {
                           "tools in order of fit. Return no picks and none_fit true if none fits."),
     "relation": (Relation, "Compare the submitted parameters and body to the candidates. Identify the existing "
                            "tool if this is the same operation or an extension of it. Use null for a new operation."),
+    "parameterize": (Parameterization, "Name reusable inputs in English. Prefer type name, level name, thickness, "
+                     "counts and offsets. Use at most remaining new parameters. Leave raw coordinate lists if they "
+                     "would exceed that limit. Use each index exactly once in candidates or leave. Group only equal "
+                     "values of the same type with the same meaning. Use unique non-keyword identifiers, English "
+                     "descriptions, and an empty unit unless the number is a length. Never supply code or defaults."),
 }
 
 
@@ -106,9 +126,11 @@ async def ask(operation, brief, *, budget=MONITOR_SECONDS, session_id=None, turn
                 parsed.reason = redactor.clean_text(parsed.reason)
             elif isinstance(parsed, Relation):
                 parsed.why = redactor.clean_text(parsed.why)
-            else:
+            elif isinstance(parsed, Selection):
                 for pick in parsed.picks:
                     pick.why = redactor.clean_text(pick.why)
+            elif redactor.clean(parsed.model_dump()) != parsed.model_dump():
+                return None, "malformed"
             if isinstance(parsed, Selection) and parsed.none_fit == bool(parsed.picks):
                 return None, "malformed"
             if (deadline.expired() or asyncio.get_running_loop().time() >= deadline.when()
@@ -152,7 +174,9 @@ def _card_facts(spec, tool, why, session, *, planner=False):
     if getattr(spec, "kind", None) == "batch":
         result["entries"] = [_card_facts(e.spec, e.spec.action.tool, e.derived, session) for e in spec.entries]
         return result
-    if isinstance(spec, CodeSpec):
+    if isinstance(spec, OpenViewSpec):
+        result["view"] = spec.execution_projection()
+    elif isinstance(spec, CodeSpec):
         numbered = spec.code_lines()
         flagged = []
         for i, line in enumerate(csharp_lines(spec.action.code), 1):

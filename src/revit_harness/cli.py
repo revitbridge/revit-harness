@@ -123,6 +123,8 @@ def _driving_options(commands):
                      help="refuse writes when the client shows no approval form (direct ask mode only)")
     mcp.add_argument("--no-chat-grant", action="store_true",
                      help="limit chat approval to one execution per card (direct ask mode only)")
+    mcp.add_argument("--no-autonomy", action="store_true",
+                     help="disable execution under a client's no-ask policy (direct ask mode only)")
     app.add_argument("--planner-code", action="store_true",
                      help="let the planner write code itself when no tool fits (off by default here: "
                           "the calling program writes it)")

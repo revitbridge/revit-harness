@@ -740,6 +740,24 @@
         },
         "reason": {
           "type": "string"
+        },
+        "autonomy": {
+          "type": "object",
+          "required": [
+            "allowed",
+            "why"
+          ],
+          "properties": {
+            "allowed": {
+              "type": "boolean"
+            },
+            "why": {
+              "type": "string"
+            }
+          }
+        },
+        "autonomous": {
+          "type": "boolean"
         }
       }
     },
@@ -1199,7 +1217,8 @@
           "enum": [
             "none",
             "conversation",
-            "project"
+            "project",
+            "autonomy"
           ]
         },
         "project_label": {
@@ -1236,7 +1255,8 @@
               "decision": {
                 "enum": [
                   "once",
-                  "conversation"
+                  "conversation",
+                  "autonomy"
                 ]
               }
             }
@@ -1253,6 +1273,21 @@
           "maxItems": 20,
           "items": {
             "type": "object"
+          }
+        },
+        "autonomy": {
+          "type": "object",
+          "required": [
+            "allowed",
+            "why"
+          ],
+          "properties": {
+            "allowed": {
+              "type": "boolean"
+            },
+            "why": {
+              "type": "string"
+            }
           }
         }
       }
@@ -1811,6 +1846,24 @@
         },
         "reason": {
           "type": "string"
+        },
+        "autonomy": {
+          "type": "object",
+          "required": [
+            "allowed",
+            "why"
+          ],
+          "properties": {
+            "allowed": {
+              "type": "boolean"
+            },
+            "why": {
+              "type": "string"
+            }
+          }
+        },
+        "autonomous": {
+          "type": "boolean"
         }
       }
     },
@@ -2246,6 +2299,24 @@
               ]
             }
           }
+        },
+        "autonomy": {
+          "type": "object",
+          "required": [
+            "allowed",
+            "why"
+          ],
+          "properties": {
+            "allowed": {
+              "type": "boolean"
+            },
+            "why": {
+              "type": "string"
+            }
+          }
+        },
+        "autonomous": {
+          "type": "boolean"
         }
       }
     }

@@ -20,7 +20,7 @@ from revit_bridge.capabilities.template import CODE, PLACEHOLDER_RE, STRING, Lex
 from revit_bridge.revit import sandbox
 from revit_bridge.spec.rules import validate_spec
 
-from revit_harness import evolution, monitor
+from revit_harness import code_literals, evolution, monitor
 from revit_harness.approval import check_prompt_size
 from revit_harness.cards import (
     CODE_CARD_CHARS, DESCRIPTION_LIMIT, EXPECT_HELP, TASK_LIMIT, CodeSpec, Expectations, code_too_long,
@@ -408,16 +408,23 @@ def _literal_element_id(words, literals, opening):
 
 def hard_coded_targets(code, parameters):
     """Identify fixed IDs or groups of large coordinates in an unparameterized body."""
-    if parameters:
-        return False
-    words, literals = _code_words(code, Lexer(code).tokens())
+    return not parameters and bool(_target_sites(code))
+
+
+def _target_sites(code, declared=()):
+    """Remember all originally flagged positions so a partially mapped group stays single-use."""
+    tokens = [t for t in code_literals.tokens(code) if t.context == CODE or t.context.endswith("literal")]
+    words = [code[t.start:t.end] for t in tokens]
+    literals = {i: token for i, token in enumerate(tokens) if token.context != CODE}
     groups = []
-    coordinates = 0
+    targets, coordinates = set(), set()
     for i, word in enumerate(words):
         previous = words[i - 1] if i else ""
         if word == "(":
             if i and _literal_element_id(words, literals, i):
-                return True
+                arg = i + 1 + (words[i + 1] in ("+", "-"))
+                if arg not in literals or not any(m[1] in declared for m in PLACEHOLDER_RE.finditer(words[arg])):
+                    targets.add(tokens[arg].start)
             groups.append(previous == "XYZ" or bool(groups and groups[-1]))
         elif word == "{":
             # new[] {...}, new double[,] {...}, double[] a = {...}, nested rows.
@@ -430,10 +437,10 @@ def hard_coded_targets(code, parameters):
                 groups.pop()
         elif groups and groups[-1] and previous != "." and re.fullmatch(
                 r"\d{4,}(?:\.\d+)?(?:[eE][+-]?\d+)?[fFdDmMuUlL]*", word.replace("_", "")):
-            coordinates += 1
-            if coordinates >= 3:
-                return True
-    return False
+            coordinates.add(tokens[i].start)
+    if len(coordinates) >= 3:
+        targets.update(coordinates)
+    return targets
 
 
 def _constant_literals(template, tokens):
@@ -781,32 +788,115 @@ def _failure(exc: Exception) -> str:
     return one_line(f"{type(exc).__name__}: {detail}", 240)
 
 
-async def save(revit, spec: CodeSpec) -> dict:
+def _substitute(saved, sites, answer):
+    """Validate the whole partition before editing. Only lexer offsets and original values enter the template."""
+    parameters = list(saved.parameters)
+    names = {p["name"] for p in parameters}
+    if not answer.parameters or len(parameters) + len(answer.parameters) > MAX_PARAMETERS:
+        raise ValueError("No additions or too many parameters")
+    indices = [*answer.leave, *(i for p in answer.parameters for i in p.candidates)]
+    if sorted(indices) != list(range(1, len(sites) + 1)):
+        raise ValueError("Missing, repeated or unknown literal")
+    template = saved.code_template
+    fixed = _target_sites(template, names)
+    replacements = {}
+    for param in answer.parameters:
+        name = param.name
+        if (not _IDENTIFIER.fullmatch(name) or name in names or name in code_literals.KEYWORDS
+                or not _english(param.description)):
+            raise ValueError("Invalid parameter name or description")
+        names.add(name)
+        value = sites[param.candidates[0] - 1].value
+        declaration = {"name": name, "type": param.type, "description": param.description, "default": value}
+        if param.unit:
+            declaration["unit"] = param.unit
+        parameters.append(declaration)
+        for index in param.candidates:
+            site = sites[index - 1]
+            if site.kind != param.type or site.value != value:
+                raise ValueError("Incompatible literals")
+            slot = "{" + name + "}"
+            if param.type == "string":
+                slot = '"' + slot + '"'
+            elif template[site.start] == "+":
+                slot = "+" + slot  # The bridge omits explicit unary plus on a positive default.
+            replacements[index] = slot
+            fixed.difference_update(range(site.start, site.end))
+    if value_size_problems((p["name"], p["default"]) for p in parameters):
+        raise ValueError("Parameter defaults exceed the limit")
+    parts = []
+    cursor = 0
+    for index, site in enumerate(sites, 1):
+        if index in replacements:
+            parts.extend((template[cursor:site.start], replacements[index]))
+            cursor = site.end
+    return "".join(parts) + template[cursor:], parameters, bool(fixed)
+
+
+async def _parameterize(revit, spec, **options):
+    saved = spec.save
+    remaining = MAX_PARAMETERS - len(saved.parameters)
+    if remaining <= 0 or not getattr(current().models, "monitor_configured", False):
+        return None
+    sites = await asyncio.to_thread(code_literals.candidates, saved.code_template, saved.parameters)
+    if not sites:
+        return None
+    brief = {"task": spec.task, "description": saved.description, "code": spec.code_lines(),
+             "declared": [p["name"] for p in saved.parameters], "remaining": remaining,
+             "candidates": [site.brief for site in sites]}
+    answer, _ = await monitor.ask("parameterize", brief, **options)
+    if answer is None:
+        return None
+    template, parameters, single_use = _substitute(saved, sites, answer)
+    request = {"name": saved.name, "code": template, "template": template, "parameters": parameters}
+    if secret_in(request, current().known_secrets()):
+        return None
+    rendered = await _review(request)
+    if isinstance(rendered, ToolOutcome) or not code_literals.same_tokens(spec.action.code, rendered.code):
+        return None
+    if await _compile(rendered):
+        return None
+    # Never mutate the approved card, its hash or the recorded execution.
+    updated = saved.model_copy(update={"code_template": template, "parameters": rendered.parameters})
+    candidate = spec.model_copy(update={"save": updated})
+    if candidate.replacement:
+        await asyncio.to_thread(evolution.recheck, revit, candidate)
+    return candidate, single_use, {"added": [p.name for p in answer.parameters], "left": len(answer.leave)}
+
+
+async def save(revit, spec: CodeSpec, **options) -> dict:
     """Save code that ran as a user tool and list it for the designer's review. Never raises:
     the execution report stands whatever happens here."""
+    try:
+        mapped = await _parameterize(revit, spec, **options)
+    except Exception:
+        # Optional enrichment must never lose the already checked tool or the execution receipt.
+        mapped = None
+    if mapped:
+        spec, single_use, details = mapped
     saved = spec.save
     registry = getattr(revit, "new_tools", None)
     result = {"name": saved.name, "description": saved.description, "saved": False}
 
     def write():
         store = revit.store
-        single_use = hard_coded_targets(spec.action.code, saved.parameters)
+        fixed = single_use if mapped else hard_coded_targets(spec.action.code, saved.parameters)
         if spec.replacement:
-            evolution.replace_tool(revit, spec, result, single_use=single_use)
+            evolution.replace_tool(revit, spec, result, single_use=fixed)
             return
         if store.path_of(saved.name) is not None:
             raise ValueError(f"a tool named {saved.name} exists now")
         if registry is not None:
             registry.untrust(saved.name)  # a fresh pack must not inherit an old keep of the same template
-            registry.mark_single_use(saved.name, saved.code_template if single_use else None)
+            registry.mark_single_use(saved.name, saved.code_template if fixed else None)
         store.solidify(name=saved.name, code=saved.code_template, description=saved.description,
                        parameters=deepcopy(saved.parameters), source_query=spec.task)
-        if single_use:
+        if fixed:
             result["single_use"] = True
         result["saved"] = True
         if registry is not None:
             registry.add(name=saved.name, description=saved.description, task=spec.task,
-                         code=saved.code_template, single_use=single_use)
+                         code=saved.code_template, single_use=fixed)
             result["review"] = "pending"
 
     try:
@@ -815,9 +905,13 @@ async def save(revit, spec: CodeSpec) -> dict:
         if not result["saved"]:
             return {**result, "error": _failure(exc)}
         result["review_error"] = _failure(exc)
+    if mapped:
+        result["parameterized"] = details
     if registry is not None:
         event = "replaced" if spec.replacement else "single_use" if result.get("single_use") else "saved"
         registry.changes.append({"event": event, "name": saved.name,
                                  **{k: result[k] for k in ("version", "changed_from", "keep_ended", "single_use")
                                     if k in result}})
+        if mapped:
+            registry.changes.append({"event": "parameterized", "name": saved.name, **details})
     return result

@@ -14,7 +14,7 @@ uv run revit-harness check --models models.example.yml --harness harness.example
 
 - `written_code.py` checks code the model wrote (duplicate guard, pack validation, sandbox review, compile check), builds its card and saves it after a successful run. `evolution.py` verifies and archives replacements. `new_tools.py` stores pending reviews, kept template digests and the process's recent tool changes.
 - `engine.py` owns session locking, pending cards, confirmation tokens and execution. `lean.py` runs the planner, meters model calls and reports execution receipts. `lean_context.py` builds the pack index, reads live project facts and remembers execution results. `lean_spec.py` binds typed parameters and Revit choices for model cards and structured calls.
-- `models.py` resolves the configured roles. `monitor.py` requests a single structured assessment for review, tool selection or duplicate classification. `profiles.py` loads lean variants and budgets. `llm.py` implements the model transport. `trace.py` records usage and optional redacted request bodies.
+- `models.py` resolves the configured roles. `monitor.py` requests a single structured assessment for review, tool selection, duplicate classification or parameterization. `profiles.py` loads lean variants and budgets. `llm.py` implements the model transport. `trace.py` records usage and optional redacted request bodies.
 - `ports.py` binds dependencies to the consuming task. `local.py` implements the Revit port, `packs.py` adapts bridge pack data and `direct_reads.py` executes built-in read-only packs. Tests use a private TCP fake in `tests/fake_revit.py`.
 - `session.py` holds bounded conversation state. `questions.py` verifies form answers. `entry.py` supplies client approval hints. `events.py` serializes events and `driver.py` composes form replies and turn outcomes.
 - `clients.py` matches MCP client names to approval fallback adapters.
@@ -45,8 +45,9 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   `Harness.collect()`. A yielding generator must never own a port binding.
 
 - Keep FastAPI and Starlette out of core modules. Keep the CLI usable without a web host.
-- Keep MCP SDK imports inside `mcp_server.py`. Only the designer approves a
-  write. Request and answer may read Revit and prepare a card. A lean model card
+- Keep MCP SDK imports inside `mcp_server.py`. Except for the monitored client
+  policy described below, the designer approves writes in ask mode.
+  Request and answer may read Revit and prepare a card. A lean model card
   requires a human prompt, or the designer's standing grant for that tool given in a prompt
   (ask mode, this process only, never an excluded tool, never a structured call or written
   code, only a card whose every value is the tool's declared default or the designer's own
@@ -159,6 +160,11 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   three coordinates of four or more digits in XYZ calls or array initializers
   as `single_use` in its review row. Keep its
   digest in `single_use_tools.json` and omit it from duplicate candidates.
+  After a successful write, the monitor can name and group literal inputs for
+  a new or replacement tool. The harness substitutes placeholders, proves
+  token equality with the executed body at the literal defaults, repeats the
+  sandbox and compile checks and keeps `single_use` for any remaining flagged
+  target. On failure save as before, and never parameterize probes.
   Parameter defaults and supplied values take up to
   4000 JSON characters each and 16000 in total per call, including each batch entry.
   Show the full values on the card and in the approval form. When placeholder
@@ -393,13 +399,22 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
 - Default to `ask_in_chat` in direct MCP ask mode only, when the client cannot ask
   or answered unseen and the window is unavailable. The owner can disable chat approval
   with `--no-chat-approval` or limit it to one execution with `--no-chat-grant`.
-  On any client, show the full text in chat and ask the designer to choose from
+  Only an agent whose client explicitly says not to ask may use
+  `designer_decision: "autonomy"` after `ask_in_chat`. Quote that policy in
+  `designer_reply`. Require chat grants, a configured monitor and no
+  `--no-autonomy`. The monitor must approve the exact first card and each
+  renewal, then all further cards except ordinary built-in structured calls
+  without derived values. Require `expect` for code. A rejection or unavailable
+  monitor requires a personal answer, never agent review. Record these runs
+  as `agent:mcp-autonomy`, never as the designer. This policy lasts only on
+  that connection for up to `MAX_GRANTED_RUNS` later runs.
+  Otherwise show the full text in chat and ask the designer to choose from
   `ask_options` using a client question tool (on dsh, `ask_user_question`) or plain chat.
   Never answer for the designer. Use `harness_decline` for decline. Approval requires
   a later `harness_confirm` with a one-time ticket bound to the connection, session,
   proposal, card and exact prompt. Keep the designer's words or selected label in
   `designer_reply`, redacted. Reply text never decides. Execute as `designer:mcp-chat`.
-  Only `designer_decision` selects `once` (default) or `conversation`. The latter also
+  Only use `once` (default) or `conversation` when the designer answered this card. The latter also
   grants every change on this connection, subject to the usual review and run limits.
   Offer the conversation choice and the form's `all` even on a first card
   requiring review, including a derived batch a renewed grant can cover.

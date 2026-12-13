@@ -436,10 +436,11 @@
         },
         "designer_decision": {
           "default": "once",
-          "description": "The designer's choice from ask_options, only with designer_reply. Use conversation only if offered and chosen. Omit for once. For decline call harness_decline.",
+          "description": "The designer's choice from ask_options, only with designer_reply. Use conversation only if offered and chosen. Omit for once. For decline call harness_decline. Use autonomy only when your client's own approval policy tells you not to ask the user; put that policy statement, quoted, in designer_reply. Never use once or conversation unless the designer answered this card.",
           "enum": [
             "once",
-            "conversation"
+            "conversation",
+            "autonomy"
           ],
           "title": "Designer Decision",
           "type": "string"
