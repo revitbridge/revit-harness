@@ -18,6 +18,41 @@ def fixture(name):
     return json.loads(Path(__file__).with_name(name).read_text(encoding="utf-8"))
 
 
+def before_t45(tools):
+    """Pin the new optional fields separately so older protocol snapshots remain byte-for-byte intact."""
+    prior = deepcopy(tools)
+    for tool in prior:
+        inputs = tool.input_schema["properties"]
+        props = tool.output_schema["properties"]
+        if tool.name in ("harness_code", "harness_call"):
+            assert inputs.pop("on_generalizing")["anyOf"][0]["const"] == "proceed"
+            assert props["state"]["enum"].pop() == "choice"
+        if tool.name in ("harness_code", "harness_confirm"):
+            assert props.pop("generalizing") == {"type": "string"}
+        if tool.name == "harness_review_tools":
+            assert inputs.pop("accept_generalized")["anyOf"][0]["type"] == "array"
+        if tool.name == "harness_tools":
+            wait = inputs.pop("wait_s")["anyOf"][0]
+            assert (wait["minimum"], wait["maximum"]) == (1, 30)
+            assert props.pop("state") == {"const": "choice"}
+            assert props.pop("code") == {"const": "tool_generalizing"}
+            row = props["tools"]["items"]["properties"]
+            assert row.pop("state") == {"enum": ["stored", "generalizing"]}
+            assert row.pop("version") == {"type": "string"}
+        if tool.name in ("harness_code", "harness_call", "harness_tools"):
+            for key, kind in dict(progress="object", options="object", tool="string", usable_now="boolean",
+                                  elapsed_s="number").items():
+                assert props.pop(key) == {"type": kind}
+        for branch in [tool.output_schema, *tool.output_schema.get("oneOf", [])]:
+            for name in ("new_tools", "tools_to_review"):
+                if name in branch["properties"]:
+                    fields = branch["properties"][name]["items"]["properties"]
+                    assert fields.pop("generalized") == {"type": "boolean"}
+                    assert fields.pop("limits") == {"type": "string"}
+                    assert fields.pop("proposal") == {"type": "object"}
+    return prior
+
+
 def check_t41_fields(tools):
     """Verify the extensions and return the remaining output schemas for the 0.2.0 comparison."""
     extra = fixture("mcp_direct_t41.json")
@@ -76,7 +111,7 @@ async def test_t41_extends_the_frozen_protocol(server, opt_out):
         baseline = fixture("mcp_direct_protocol_020.json")
     async with connect(server(no_chat_approval=opt_out)) as client:
         assert (await client.initialize()).instructions == baseline["instructions"]
-        tools = (await client.list_tools()).tools
+        tools = before_t45((await client.list_tools()).tools)
     assert {t.name: t.description for t in tools} == baseline["descriptions"]
     assert {t.name: t.input_schema for t in tools} == inputs
     check_t41_fields(tools)
@@ -142,7 +177,7 @@ async def test_catalogue_floor_nearest_health_and_brief(server, monkeypatch):
     monkeypatch.setattr(store, "list_tools", lambda: [first, *broken, pack("copper"), pack("iron"), pack("gold")])
     async with connect(host) as client:
         brief = {"name": "joint", "description": "Seam weld", "params": ["width", "height", "level?", "label?"],
-                 "writes": True, "careful": True, "runs": 9, "failures": 1}
+                 "writes": True, "careful": True, "runs": 9, "failures": 1, "state": "stored", "version": "0.0.0"}
         for query in ("seam weld copper iron", "seam weld copper iron copper copper"):
             result = await call(client, "tools", query=query, detail="brief")
             assert result["tools"] == [brief] and result["hidden_unhealthy"] == 3

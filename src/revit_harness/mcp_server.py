@@ -11,13 +11,14 @@ from dataclasses import dataclass, field
 from typing import Annotated, Literal
 from weakref import WeakSet
 
+from anyio import CancelScope
 from mcp import types
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.shared.exceptions import NoBackChannelError
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
-from revit_harness import __version__, cli, monitor, new_tools, window
+from revit_harness import __version__, cli, generalize, generalize_store, monitor, new_tools, window, written_code
 from revit_harness.approval import _prompt_field, _prompt_redact, approval_prompt
 from revit_harness.call_timing import call_times, entry_timing, phase, timed
 from revit_harness.clients import ClientAdapter, adapter_for
@@ -99,6 +100,7 @@ DELEGATE_HOST_FAILURES = frozenset({
     "turn_error", "views_read_failed",
 })
 DELEGATE_RETRY = frozenset({
+    "tool_changed", "tool_generalizing",
     "approval_mode_pending", "approval_mode_unanswered", "card_changed", "document_changed", "form_changed",
     "expect_required", "form_limit", "images_disabled", "invalid_answers", "invalid_approval_reply", "invalid_arguments",
     "invalid_message", "invalid_spec", "lean_needs_person", "no_open_form", "selection_changed",
@@ -208,6 +210,7 @@ OPT_OUT_RETRY = ("Nothing was written and the card is still pending. The owner c
                  "in the harness window. Then call harness_confirm again with this session_id.")
 OPT_OUT_NOT_SHOWN = "The client answered the approval form itself without showing it to the designer. " + OPT_OUT_RETRY
 CONFIRM_RETRY = {
+    "tool_changed": "The published version changed. Call the tool again.",
     "approval_misconfigured": "Confirm after the owner corrects the server's approval identity.",
     "approval_unanswered": CARD_UNANSWERED,
     AGENT_REVIEW: NEXT_REVIEW,
@@ -261,6 +264,9 @@ class ChatTicket:
 
 @dataclass(eq=False)
 class ApprovalConversation:
+    jobs: set = field(default_factory=set)
+    choices: set = field(default_factory=set)
+    matches: dict = field(default_factory=dict)
     connection_id: object = field(default_factory=object, init=False, repr=False)
     adapter: ClientAdapter | None = None
     project: Project | None = None
@@ -330,7 +336,23 @@ async def approval_conversation(server):
         tasks = [form.task for form in state.forms.values()]
         for slot in list(state.forms):
             state.drop(slot)
-        await asyncio.gather(*tasks, return_exceptions=True)
+        with CancelScope(shield=True):
+            await generalize.shutdown(state)
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def sampling_writer(ctx):
+    # SDK 2.3 marks create_message deprecated as of 2026-07-28 (SEP-2577).
+    send = getattr(ctx.session, "create_message", None)
+    if not send or getattr(send, "__deprecated__", None) or not getattr(ctx.session.client_capabilities, "sampling", None):
+        return None
+
+    async def sample(messages):
+        user = types.SamplingMessage(role="user", content=types.TextContent(text=messages[1]["content"]))
+        result = await send(messages=[user], system_prompt=messages[0]["content"], include_context="none",
+                            max_tokens=8192)
+        return result.content.text
+    return sample
 
 
 async def roots_changed(ctx, params):
@@ -475,10 +497,11 @@ class Call(Arguments):
     derived: list[str] = Field(default_factory=list, description="Names of supplied values worked out by the agent.")
     calls: list[BatchCall] | None = Field(None, min_length=1, max_length=50,
                                          description="Ordered reads or ordered writes. Send reads first.")
+    on_generalizing: Literal["proceed"] | None = Field(None, description="Run the current published version now.")
 
     def check_shape(self):
         if "calls" in self.model_fields_set:
-            if self.calls is None or self.model_fields_set - {"calls", "task"}:
+            if self.calls is None or self.model_fields_set - {"calls", "task", "on_generalizing"}:
                 hint = "; put derived inside each entry of calls." if "derived" in self.model_fields_set else "."
                 raise ApiError(422, "invalid_args", "A batch accepts calls and an optional task description" + hint)
         elif self.tool is None or self.params is None:
@@ -518,6 +541,7 @@ class Code(Arguments):
     probe: bool = Field(False, description="Set true to run this code as a read: it is compiled, run and always "
                         "rolled back, needs no approval and saves nothing. Use it to read exact facts the built-in "
                         "reads do not return (curve kind and radius, face geometry, type layers) before writing a change.")
+    on_generalizing: Literal["proceed"] | None = Field(None, description="Proceed while this tool is being generalized.")
 
 
 class Probe(Code):
@@ -544,6 +568,7 @@ class Tools(Arguments):
                                             "and names always return full parameters.")
     task: str | None = Field(None, max_length=600, description="Designer request in any language. A configured "
                              "monitor can pick up to three installed tools.")
+    wait_s: int | None = Field(None, ge=1, le=30, description="With names, wait up to 30 seconds for generalization.")
 
 
 class ReviewTools(Arguments):
@@ -553,6 +578,8 @@ class ReviewTools(Arguments):
 
     keep: list[str] | None = Field(None, description="Names the designer keeps. Used only when the client cannot show the form.")
     discard: list[str] | None = Field(None, description="Names the designer discards. Used only when the client cannot show the form.")
+    accept_generalized: list[str] | None = Field(None, description="Generalized proposals the designer accepts. "
+                                                 "Used only when the client cannot show the form.")
 
 
 class Existing(Arguments):
@@ -617,6 +644,8 @@ DELEGATE_DESCRIPTIONS = {
 TOOL_ROWS = {"type": "array", "items": {"type": "object", "required": ["name", "description"],
                                         "properties": {"name": {"type": "string"}, "description": {"type": "string"},
                                                        "single_use": {"type": "boolean"},
+                                                       "generalized": {"type": "boolean"}, "limits": {"type": "string"},
+                                                       "proposal": {"type": "object"},
                                                        "changed_from": {"type": "string"}}}}
 COUNT_CHECKS = {"type": "array", "maxItems": 5, "items": {
     "type": "object", "required": ["category", "expected", "actual", "passed"],
@@ -650,6 +679,7 @@ TOOLS_RESULT = {
                            "pending_review": {"type": "boolean", "description": "A newly written tool the designer "
                                               "has not yet kept or discarded."},
                            "kept": {"type": "boolean", "description": "The current user template matches its kept digest."},
+                           "state": {"enum": ["stored", "generalizing"]}, "version": {"type": "string"},
                            "parameters": PARAMETER_ROWS, **BRIEF_FIELDS, "single_use": {"type": "boolean"}}}},
         "unknown": NAMES, "hidden_unhealthy": {"type": "integer"}, "none_fit": {"type": "boolean"},
         "picked_by": {"enum": ["monitor", "lexical"]},
@@ -841,6 +871,7 @@ class MCPHost:
         self.chat_approval = built.chat_approval
         self.chat_grant = built.chat_grant
         self.no_autonomy = getattr(options, "no_autonomy", False)
+        self.generalize = not getattr(options, "no_generalize", False)
         self.chat_opt_out = self.route == "direct" and self.mode == "ask" and not self.chat_approval
         self.inputs = {**INPUTS, "harness_confirm": ChatConfirm} if self.chat_approval else INPUTS
         self.grants = set()  # tools the designer told this server, in a prompt, to stop asking about
@@ -995,6 +1026,17 @@ class MCPHost:
                 output = {**output, "properties": {**output["properties"], "monitor_reviewed": {"type": "boolean"},
                           "monitor": {"const": "unavailable"}, "monitor_cause": {"type": "string"},
                           "reason": {"type": "string"}}}
+            if model in (Call, Code, Tools):
+                props = {**output["properties"], "tool": {"type": "string"}, "progress": {"type": "object"},
+                         "options": {"type": "object"}, "usable_now": {"type": "boolean"},
+                         "elapsed_s": {"type": "number"}}
+                if model is Tools:
+                    props.update(state={"const": "choice"}, code={"const": "tool_generalizing"})
+                else:
+                    props["state"] = {"enum": [*props["state"]["enum"], "choice"]}
+                output = {**output, "properties": props}
+            if model in (Code, Confirm, ChatConfirm):
+                output = {**output, "properties": {**output["properties"], "generalizing": {"type": "string"}}}
             if self.chat_approval and model in (Call, Code, ChatConfirm):
                 properties = {**output["properties"], "ask_options": ASK_OPTIONS, "autonomy": AUTONOMY,
                               "autonomous": {"type": "boolean"}}
@@ -1008,6 +1050,10 @@ class MCPHost:
         return types.ListToolsResult(tools=tools)
 
     async def call_tool(self, ctx, params):
+        with generalize.Request(self, ctx.lifespan_context, sampling_writer(ctx)).bound():
+            return await self._timed_call(ctx, params)
+
+    async def _timed_call(self, ctx, params):
         token = self.context.set(ctx)  # Approval availability also applies to validation errors and next.
         connection = self.service.connection.set(ctx.lifespan_context.connection_id)
         times = None
@@ -1096,11 +1142,14 @@ class MCPHost:
             retry, asking = self.retry.set(params), self.asking.set({"delegate_request": delegate, "chat_ticket": ticket})
             origin = self.origin.set(args)
             try:
-                if pending := await self.prepare_approval(ctx, args, call_kind):
+                if choice := await self.generalizing_choice(args, params):
+                    result = choice
+                elif pending := await self.prepare_approval(ctx, args, call_kind):
                     return pending
-                if not isinstance(args, Probe):
-                    self.resume_legacy(ctx, args)
-                result = await self.dispatch(ctx, args, call_kind)
+                else:
+                    if not isinstance(args, Probe):
+                        self.resume_legacy(ctx, args)
+                    result = await self.dispatch(ctx, args, call_kind)
                 if (ask := self.asking.get().get("result")) is not None:
                     if isinstance(args, (Call, Code)) and APPROVAL_KEY in ask.input_requests:
                         self.issued[ask.request_state].binding.update(
@@ -1140,12 +1189,19 @@ class MCPHost:
                     result["agent_reviewed"] = list(self.agent_reviewed)
                 if self.monitor_reviewed:
                     result["monitor_reviewed"] = list(self.monitor_reviewed)
-                result["tool_changes"] = list(self.h.ports.revit.new_tools.changes)
+                result["tool_changes"] = generalize.changes(self.h.ports.revit.new_tools)
         except Exception as exc:
             result = error_result(session_id, exc, self.output)
             if result["code"] in ("invalid_approval_reply", "approval_mode_pending", "approval_mode_unanswered", "form_limit"):
                 result["next"] = result["text"]
         with phase("response_build"):
+            if (result.get("code") == "tool_generalizing" and result.get("errors")
+                    and "choice" in result["errors"][0]):
+                result = result["errors"][0]["choice"]
+            if name := (result.get("execution") or {}).get("generalizing"):
+                result["generalizing"] = name
+                if generalize.RAN not in result.get("text", ""):
+                    result["text"] += "\n" + generalize.RAN
             if model is Probe:
                 result["probe"] = True
                 if ignored := [k for k in PROBE_IGNORED if k in params.arguments]:
@@ -1175,6 +1231,34 @@ class MCPHost:
             result = positive_zeros(result)
             return types.CallToolResult(structured_content=result, is_error=result.get("state") == "error",
                                         content=[types.TextContent(text=line_json(result))])
+
+    async def generalizing_choice(self, args, params):
+        if not isinstance(args, (Call, Code)) or isinstance(args, Probe):
+            return
+        work = written_code.generalization.get()
+        work.proceed = args.on_generalizing == "proceed"
+        ticket = self.issued.get(params.request_state)
+        if ticket and "arguments" in ticket.binding:
+            return  # A continuation is bound to the original card and checked by prepare_approval.
+        if isinstance(args, Call):
+            names = dict.fromkeys(entry.tool for entry in args.calls) if args.calls else [args.tool]
+        else:
+            work.sid = args.session_id
+            work.signature = prompt_hash(args.model_dump_json(exclude={"on_generalizing"}))
+            match = work.state.matches.pop(work.signature, None)
+            if not match:
+                async with self.h.bound():
+                    match = await asyncio.to_thread(written_code.lineage_match, work, args.model_dump())
+            if not match:
+                return
+            names = [match]
+        for name in names:
+            if data := await asyncio.to_thread(work.active, name):
+                if isinstance(args, Code):
+                    work.lineage = name
+                    work.lineage_token = data["token"]
+                if choice := work.choice(name, data):
+                    return choice
 
     def confirm_error_next(self, result, pending):
         reason = result["code"]
@@ -1485,7 +1569,19 @@ class MCPHost:
             return status
 
         if isinstance(args, Tools):
-            return await self.select_tools(args)
+            if args.wait_s is not None:
+                if not args.names or args.query is not None:
+                    raise ApiError(422, "invalid_arguments", "Use wait_s with names only.")
+                await generalize.wait_for_tools(self.h.ports.revit.store, args.names, args.wait_s)
+                return await self.select_tools(args.model_copy(update={"task": None}))
+            result = await self.select_tools(args)
+            work = written_code.generalization.get()
+            for row in result["tools"]:
+                if row.get("state") == "generalizing" and (data := await asyncio.to_thread(work.active, row["name"])):
+                    if choice := work.choice(row["name"], data):
+                        result.update(choice)
+                        break
+            return result
         if isinstance(args, ReviewTools):
             async with ctx.lifespan_context.review_lock:
                 try:
@@ -1554,7 +1650,7 @@ class MCPHost:
             elif isinstance(args, Code):
                 if not args.probe and not args.expect and await self.wide_scope(ctx, 1) in ("conversation", "autonomy"):
                     raise ApiError(422, "expect_required", "The conversation grant requires an expected count change.")
-                request = args.model_dump(exclude={"session_id"}, exclude_unset=True)
+                request = args.model_dump(exclude={"session_id", "on_generalizing"}, exclude_unset=True)
                 token = self.confirming.set(sid)  # an approval ticket is bound to the session given, if any
                 try:
                     result = await self.consume(ctx, self.service.code(request, sid))
@@ -1715,6 +1811,11 @@ class MCPHost:
             why = self.careful(None, tool.name, status)
             builtin = status == (None, False)  # Only built-ins need neither a keep nor additional review.
             row = {**tool_row(tool), "writes": not (builtin and tool.read_only), "careful": why is not None}
+            if not builtin:
+                state = "generalizing" if generalize_store.active(revit.store, tool.name) else "stored"
+                row.update(state=state, version=tool.version)
+            elif args.wait_s:
+                row.update(state="stored", version=tool.version)
             if brief:
                 params = sorted(row.pop("parameters"), key=lambda p: not p["required"])
                 row["params"] = [p["name"] + ("" if p["required"] else "?") for p in params]
@@ -1761,6 +1862,8 @@ class MCPHost:
     def next_step(self, result):
         """What the calling agent does next, in one line, for a result that needs a next step. The
         same rules are in the server instructions; a client may not show those."""
+        if result.get("code") == "tool_changed":
+            return "The published version changed. Call the tool again."
         if result.get("code") == "dry_run_not_rolled_back":
             return "Stop and report to the designer at once. Revit did not confirm rollback. Do not retry."
         if result.get("code") == "probe_unavailable":
@@ -2591,10 +2694,14 @@ class MCPHost:
                     "discarded": list(discarded), "still_pending": left, **extra, "usage": []}
 
         keep, discard = (list(dict.fromkeys(given or [])) for given in (args.keep, args.discard))
+        accept = set(args.accept_generalized or ())
+        proposals = {row["name"]: row for row in pending if row.get("proposal")}
+        if accept and (not accept <= proposals.keys() or accept.intersection(keep + discard)):
+            raise ApiError(422, "invalid_arguments", "Accept only pending proposals, separately from keep or discard.")
         earlier = ctx.lifespan_context.forms.get((REVIEW_KEY, None))
         if earlier and earlier.invocation == invocation_key(args) and earlier.binding["rows"] != pending[:MAX_REVIEW_TOOLS]:
-            keep, discard = [], []  # The original call's relayed names belong to the previous review.
-        relayed = bool(keep or discard)
+            keep, discard, accept = [], [], set()  # Relayed names belong to the previous review.
+        relayed = bool(keep or discard or accept)
         asks = can_ask(ctx)
         if relayed:
             unknown = [name for name in (*keep, *discard) if name not in names]
@@ -2604,12 +2711,14 @@ class MCPHost:
             if both := [name for name in keep if name in discard]:
                 raise ApiError(422, "invalid_arguments", "Both kept and discarded: " + ", ".join(both[:20]))
             if not asks:
-                return await self.apply_review(pending, keep, discard, result)
+                return await self.apply_review(pending, keep, discard, result, accept=accept)
         if not pending:
             ctx.lifespan_context.drop((REVIEW_KEY, None))
             return result("There are no new tools to review.")
         waiting = (f"{len(names)} new tool(s) await the designer's review. Ask the designer which to keep, then call "
                    "harness_review_tools with keep and discard.")
+        if proposals:
+            waiting += " Use accept_generalized for proposals the designer chooses to publish for fresh review."
         if not asks:
             return result(waiting, tools_to_review=listed)
         # A client that can show a form asks the designer there, whatever the agent passed: keep and
@@ -2619,12 +2728,21 @@ class MCPHost:
         options = [{"const": key, "title": escape_controls(
             _prompt_redact(f"{row['name']} - " + ("(single use) " if row.get("single_use") else "")
                            + (f"(changed from version {row['changed_from']}) " if row.get("changed_from") else "")
-                           + row["description"], self.redactor), max_length=200)}
+                           + ("(generalized) " + row["limits"] + " " if row.get("generalized") else "")
+                           + row["description"], self.redactor), max_length=1150 if row.get("generalized") else 200)}
                    for key, row in zip(keys, shown)]
         schema = {"type": "object", "required": ["keep"], "properties": {"keep": {
             "type": "array", "title": "Keep these tools", "items": {"anyOf": options}, "default": list(keys)}}}
         message = (f"revit-harness saved {len(shown)} new tool(s) while it worked. "
                    "Unselect a tool to discard it.")
+        candidates = {key: proposals[name]["proposal"] for key, name in keys.items() if name in proposals}
+        if candidates:
+            message += " Choosing a generalized version overrides keep or discard and leaves it pending fresh review."
+            schema["properties"]["generalize"] = {
+                "type": "array", "title": "Publish these generalized proposals", "default": [],
+                "items": {"anyOf": [{"const": key, "title": escape_controls(_prompt_redact(
+                    f"{keys[key]} - {p['save']['description']} Limits: {p['limits']}", self.redactor), max_length=1150)}
+                                     for key, p in candidates.items()]}}
         if rest := len(pending) - len(shown):
             message += f" {rest} more remain for the next review."
         message = self.redactor.clean(message)
@@ -2666,34 +2784,42 @@ class MCPHost:
                 return result(failed + waiting, tools_to_review=listed)
         content = getattr(reply, "content", None)
         selected = content.get("keep") if isinstance(content, dict) else None
+        publish = content.get("generalize", []) if isinstance(content, dict) else []
         if (getattr(reply, "action", None) != "accept" or not isinstance(selected, list)
-                or (ctx.protocol_version < "2026-07-28" and content.keys() != {"keep"})
+                or (ctx.protocol_version < "2026-07-28" and content.keys() - schema["properties"].keys())
+                or not isinstance(publish, list) or any(not isinstance(key, str) or key not in candidates for key in publish)
                 or any(not isinstance(key, str) or key not in keys for key in selected)):
             return result("The designer did not choose. Nothing changed.", tools_to_review=listed)
         note = "The designer chose in the form; keep and discard from the call were not used." if relayed else None
-        return await self.apply_review(pending, [name for key, name in keys.items() if key in selected],
-                                       [name for key, name in keys.items() if key not in selected], result,
-                                       designer_form=True, note=note)
+        return await self.apply_review(pending, [n for k, n in keys.items() if k in selected and k not in publish],
+                                       [n for k, n in keys.items() if k not in selected and k not in publish], result,
+                                       designer_form=True, note=note, accept={keys[k] for k in publish})
 
-    async def apply_review(self, pending, keep, discard, result, *, designer_form=False, note=None, **extra):
+    async def apply_review(self, pending, keep, discard, result, *, designer_form=False, note=None, accept=(), **extra):
         """Drop the reviewed rows. A discarded tool's pack is deleted only while it is still the
         tool that was saved; a pack someone replaced, or a built-in of that name, is left alone."""
         revit = self.h.ports.revit
         rows = {row["name"]: row for row in pending}
 
         def work():
-            if designer_form:
+            if designer_form and not accept:
                 return revit.new_tools.review_selection(revit.store, pending[:MAX_REVIEW_TOOLS], keep,
                                                        late=late, limit=MAX_REVIEW_TOOLS)
-            left = {}
-            for name in keep:
-                revit.new_tools.untrust(name)
-            for name in discard:
-                revit.new_tools.untrust(name)
-                if (why := new_tools.discard(revit.store, rows[name])) is not None:
-                    left[name] = why
-            revit.new_tools.remove([*keep, *discard])
-            return left, {}
+            if late and revit.new_tools.pending(strict=True)[:MAX_REVIEW_TOOLS] != pending[:MAX_REVIEW_TOOLS]:
+                raise new_tools.ReviewChanged
+            selected = [rows[name] for name in (*keep, *discard)]
+            left, refused = revit.new_tools.review_selection(revit.store, selected, keep,
+                                                            late=False, limit=MAX_REVIEW_TOOLS,
+                                                            relayed=not designer_form)
+            if accept:
+                extra["generalized"] = []
+                for name in sorted(accept):
+                    try:
+                        generalize_store.accept(revit, rows[name])
+                        extra["generalized"].append(name)
+                    except (ValueError, OSError):
+                        refused[name] = "The proposal changed or could not be published. Review the tool again."
+            return left, refused
 
         late = self.asking.get().pop("late_answer", False)
         left, not_kept = await asyncio.to_thread(work)
@@ -2702,6 +2828,8 @@ class MCPHost:
             keep = [name for name in keep if name not in not_kept]
         gone = [name for name in discard if name not in left]
         parts = [label + ": " + ", ".join(names) for label, names in (("Kept", keep), ("Discarded", gone)) if names]
+        if extra.get("generalized"):
+            parts.append("Published for fresh review: " + ", ".join(extra["generalized"]))
         parts += [f"{name}: {why}" for name, why in (left | not_kept).items()]
         text = ". ".join(parts) + "." if parts else "Nothing changed."
         return result(f"{note} {text}" if note else text, kept=keep, discarded=gone, not_deleted=left, **extra)

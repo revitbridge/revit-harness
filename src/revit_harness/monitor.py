@@ -76,7 +76,7 @@ def _unique(pairs):
     return values
 
 
-async def ask(operation, brief, *, budget=MONITOR_SECONDS, session_id=None, turn=1, profile=None, label=None):
+async def ask(operation, brief, *, budget=MONITOR_SECONDS, session_id=None, turn=1, profile=None, label=None, kind=None):
     """Return a typed answer or a content-free cause. No session or provider memory is needed."""
     from revit_harness.lean import parse_arguments, provider_messages
 
@@ -150,6 +150,8 @@ async def ask(operation, brief, *, budget=MONITOR_SECONDS, session_id=None, turn
         if target is not None:
             log = ports.call_log
             details = {"failed": answer is None} if getattr(log, "include_failed", False) else {}
+            if kind:
+                details["kind"] = kind
             if getattr(log, "include_details", False):
                 details.update(reasoning=stats.reasoning, finish=stats.finish, cut=stats.cut)
             await asyncio.to_thread(log.record_call, session_id=session_id, turn=turn,

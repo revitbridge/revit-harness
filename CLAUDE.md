@@ -159,7 +159,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   for review. Mark parameterless code with literal element IDs or at least
   three coordinates of four or more digits in XYZ calls or array initializers
   as `single_use` in its review row. Keep its
-  digest in `single_use_tools.json` and omit it from duplicate candidates.
+  digest in `single_use_tools.json` and omit it from duplicate candidates
+  except for the lineage check during generalization.
   After a successful write, the monitor can name and group literal inputs for
   a new or replacement tool. The harness substitutes placeholders, proves
   token equality with the executed body at the literal defaults, repeats the
@@ -216,8 +217,54 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   MCP direct and `app-server`, 300 s under MCP delegate, owner flag `--planner-budget`, never a client argument): at the budget
   the call is cancelled, its stream closed, and the turn ends as a `planner_stopped` event, not an
   error. Never put a `yield` inside the deadline in `Turn.completion`.
+- A saved tool serves a need across scenes. Finish parameterization inline
+  before the first atomic publication. After a successful written run with
+  passing `expect`, queue a rewrite only if scene literals still make the
+  user tool single-use and a writer is available. Exclude probes and built-ins.
+  The owner can disable this with `mcp --no-generalize`. Start model work
+  after the reply, outside turn budgets. Allow one running job and three
+  waiting per process. Drop the oldest excess job and report it. Cancel a
+  connection's jobs on shutdown. Claim `<name>.generalizing` exclusively
+  with PID, start and file digest. Reclaim dead or 360-second-old markers.
+  Remove only the owning job's marker on exit.
+  Use client sampling only if declared and supported without deprecation
+  on this protocol, with no context or tools. Otherwise use the configured
+  coder, then planner. Never use the monitor to write. Allow 120 seconds
+  per writer request. In `generalize_checks.messages`, build exactly one
+  system and one user message from the task, description, executed body,
+  parameter table, flagged lines, recent session probes labelled as Revit
+  host data (or explicit absence), result and expectations. Include only
+  body and result for a second scene. Exclude histories, reasons, prior
+  failures and unrelated tools. Allow one compile repair with the same
+  brief plus candidate code and diagnostics. Record role `coder` or
+  `monitor`, kind `generalize` and report the writer route in `via`.
+  Derive scene data through the Revit API. For floors bounded by walls,
+  find closed regions, offset to the chosen face and retain arcs. Keep
+  real inputs, original defaults and return shape. Require the structural
+  extension gate, no flagged literals, sandbox approval, non-careful code
+  and add-in compilation. Give foreground writes priority and abandon a
+  busy document after 30 seconds. Require the original document and a
+  successful rollback-only dry run with defaults. Compare known change
+  counts against the original run and check signed category deltas inside
+  the rollback group. Disclose a changes-only comparison when in-group
+  counts are unavailable. Require monitor approval or, without a monitor,
+  store a proposal for explicit designer acceptance at tool review.
+  Both paths recheck the published digest under the sibling pack lock,
+  use the replacement archive and leave the new tool pending review.
+  A discard or intervening replacement supersedes the job.
+  Keep the published version available while `generalizing`. Bind user
+  calls to its version and file digest and refuse stale cards with
+  `tool_changed`. On first touch offer the agent a choice to reorder work
+  or proceed. A repeat or `on_generalizing: "proceed"` proceeds. Only an
+  explicit `harness_tools` request with `names` and `wait_s` waits (1–30
+  seconds), without session or Revit locks. For a matching need run the
+  approved submission once without saving another tool. Include a different
+  scene before dispatch or queue one follow-up with both examples. Show
+  stage, elapsed time, a measured remaining range and process success rate
+  in choices and `tool_changes`. Estimate from `planned_lines`, structured
+  output rate and measured stage durations without another model call.
 - `harness_tools` reads local pack and review metadata. It never touches
-  Revit, sessions or the ledger. Only a supplied `task` (up to 600 characters
+  Revit, session history or the ledger. Only a supplied `task` (up to 600 characters
   in any language) and a configured monitor allow a model request. Send the
   healthy brief catalogue, using the top 80 by lexical rank when it exceeds
   40,000 characters. Return up to three installed picks in full with
@@ -236,8 +283,9 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   monitor to compare similar user tools' parameter tables and bodies.
   `same` points to the installed tool, `new` accounts for the compared user
   tools in `considered`, and `extension` goes through the same structural
-  gate as explicit replacement. Reject built-ins, unhealthy and single-use
-  targets, renamed tools, missing or retyped parameters, unit changes and
+  gate as explicit replacement. Reject built-ins, unhealthy targets and
+  single-use targets outside an active rewrite. Reject renamed tools,
+  missing or retyped parameters, unit changes and
   additions without defaults. Bind the prior version and file digest to the
   card. Recheck before execution and publication. Only after a successful
   run passing `expect`, archive the old bytes under

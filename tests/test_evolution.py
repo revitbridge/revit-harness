@@ -146,7 +146,7 @@ async def test_prune_only_this_tool(server, level_counts):
 
 
 async def test_replacement_with_fixed_targets_becomes_single_use(server, level_counts):
-    host = server()
+    host = server(no_generalize=True)
     port = host.h.ports.revit
     port.store.solidify(name=NAME, code="return 1;", description="Returns one.")
     args = dict(DELETING, name=NAME, replaces=NAME, expect=LEVEL_DELETED)
@@ -209,7 +209,7 @@ async def test_english_threshold_and_source_query(server, compiling, revit):
         done = await call(client, "code", **dict(ARGS, task=TASK, description="abcdefghi墙"))
         assert done["execution"]["saved_tool"]["saved"]
         assert host.h.ports.revit.store.load(NAME).source_query == TASK
-        assert (await call(client, "status"))["tool_changes"] == [{"event": "saved", "name": NAME}]
+        assert (await call(client, "status"))["tool_changes"] == [{"event": "saved", "name": NAME, "state": "stored"}]
 
 
 async def test_change_history_records_quarantine_and_single_use(server, compiling, revit):

@@ -1,0 +1,215 @@
+"""Cross-process ownership and compare-and-swap for one published user pack."""
+import hashlib
+import json
+import os
+import time
+
+from revit_bridge.jsonfile import LockedJsonFile
+
+from revit_harness import evolution, written_code
+from revit_harness.cards import Replacement, SavedTool, compact
+from revit_harness.generalize_checks import Failed, GENERALIZE_SECONDS
+from revit_harness.new_tools import pack_lock
+from revit_harness.packs import pack_origin, tool_name_problem
+
+
+def alive(pid):
+    if type(pid) is not int or pid <= 0 or pid > 0x7fffffff:
+        return False
+    if pid == os.getpid():
+        return True
+    if os.name == "nt":
+        # os.kill(pid, 0) can terminate a Windows process. Query a wait handle instead.
+        import ctypes
+        from ctypes import wintypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        handle = kernel.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+        if not handle:
+            return ctypes.get_last_error() == 5  # Access denied is not proof of death.
+        try:
+            return kernel.WaitForSingleObject(wintypes.HANDLE(handle), 0) != 0
+        finally:
+            kernel.CloseHandle(wintypes.HANDLE(handle))
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except ProcessLookupError:
+        return False
+
+
+def marker(store, name):
+    return LockedJsonFile(store.user_dir / f"{name}.generalizing")
+
+
+def live(data):
+    start = data.get("start")
+    return (isinstance(start, (float, int)) and time.time() - start < GENERALIZE_SECONDS * 3
+            and alive(data.get("pid")))
+
+
+def active(store, name):
+    if tool_name_problem(name):
+        return None
+    data = marker(store, name).read()
+    if not live(data):
+        return None
+    origin, path = pack_origin(store, name)
+    try:
+        if origin == "user" and path and hashlib.sha256(path.read_bytes()).hexdigest() == data.get("digest"):
+            return data
+    except OSError:
+        pass
+
+
+def scene(code):
+    sites = written_code._target_sites(code)
+    tokens = [code[t.start:t.end] for t in written_code.code_literals.tokens(code) if t.start in sites]
+    return hashlib.sha256(compact(tokens).encode()).hexdigest()
+
+
+def contribute(store, name, token, code, document, result):
+    with pack_lock(store, name):
+        data = active(store, name)
+        if (not data or data["token"] != token or data.get("second")
+                or (data["document"] == document and data["scene"] == scene(code))):
+            return
+        data["second"] = {"code": code, "result": result}
+        marker(store, name).write(data)
+
+
+def pending(rows, name):
+    return next((row for row in rows if row["name"] == name), None)
+
+
+def claim(job):
+    registry = job.revit.new_tools
+    store = job.revit.store
+    with registry.file.locked(required=True), pack_lock(store, job.name):
+        rows = registry.pending(strict=True)
+        row = pending(rows, job.name)
+        origin, path = pack_origin(store, job.name)
+        if (origin != "user" or not path or not row or not row.get("single_use")
+                or path.is_symlink() or evolution.file_stamp(path, job.stamp.version) != job.stamp):
+            return False
+        file = marker(store, job.name)
+        if live(file.read()):
+            return False
+        file.path.unlink(missing_ok=True)
+        data = {"pid": os.getpid(), "start": time.time(), "digest": job.stamp.file_sha256, "token": job.token,
+                "document": job.spec.snapshot_document_id, "scene": scene(job.spec.action.code),
+                "progress": job.progress.snapshot(), "via": job.writer.via}
+        out = file.path.open("x", encoding="utf-8")
+        try:
+            with out:
+                json.dump(data, out)
+            row.update(state="generalizing", job=job.token, file_sha256=job.stamp.file_sha256)
+            registry.file.write({"tools": rows})
+        except BaseException:
+            file.path.unlink(missing_ok=True)
+            raise
+        return True
+
+
+def update_stage(job, stage):
+    store = job.revit.store
+    with pack_lock(store, job.name):
+        data = active(store, job.name)
+        if not data or data.get("token") != job.token:
+            raise Failed("superseded")
+        if stage == "writing":
+            job.example = data.get("second")
+        data["progress"] = job.progress.snapshot()
+        marker(store, job.name).write(data)
+
+
+class Proposal:
+    """Only the fields consumed by T42. Never persist an approval, card, session or writer context."""
+
+    def __init__(self, row, proposal):
+        self.task = row["task"]
+        self.save = SavedTool.model_validate(proposal["save"])
+        self.replacement = Replacement.model_validate(proposal["replacement"])
+        self.expect = proposal["expect"]
+        if self.save.name != row["name"] or not self.expect:
+            raise ValueError("Invalid proposal.")
+
+
+def publish(revit, row, proposal, check=None):
+    """Caller holds the review lock. T42 rechecks the digest under the sibling pack lock."""
+    result = {}
+    evolution.replace_tool(revit, Proposal(row, proposal), result, single_use=False, locked=True,
+                           limits=proposal["limits"], before_publish=check)
+    return {"event": "generalized", "state": "stored", "name": row["name"], "generalized": True,
+            "limits": proposal["limits"], "via": proposal["via"],
+            **{k: result[k] for k in ("version", "changed_from", "keep_ended") if k in result}}
+
+
+def accept(revit, shown):
+    registry = revit.new_tools
+    with registry.file.locked(required=True), pack_lock(revit.store, shown["name"]):
+        row = pending(registry.pending(strict=True), shown["name"])
+        if row != shown or not row.get("proposal"):
+            raise ValueError("Proposal changed. Review the tool again.")
+        change = publish(revit, row, row["proposal"])
+        registry.changes.append(change)
+        return change
+
+
+def finish(job, outcome, failure):
+    """Always release our own marker, including after a discard or another process's takeover."""
+    registry = job.revit.new_tools
+    store = job.revit.store
+    file = marker(store, job.name)
+    follow = False
+
+    def check():
+        if job.cancelled:
+            raise Failed(job.cancelled)
+        data = active(store, job.name)
+        if not data or data["token"] != job.token:
+            raise Failed("superseded")
+
+    try:
+        with registry.file.locked(required=True), pack_lock(store, job.name):
+            rows = registry.pending(strict=True)
+            row = pending(rows, job.name)
+            if not row or row.get("job") != job.token:
+                return {"event": "generalize_superseded"}
+            try:
+                check()
+                if (file.read().get("second") and job.example is None and job.sent and not job.followup
+                        and failure != "dry_run_not_rolled_back"):
+                    # A new scene arrived after dispatch. Keep D until both examples have been checked.
+                    follow = True
+                    return {"event": "generalize_superseded", "state": "generalizing",
+                            "reason": "second_example", "followup": True}
+                if failure:
+                    raise Failed(failure)
+                saved, limits = outcome
+                proposal = {"save": saved.model_dump(), "replacement": job.stamp.model_dump(),
+                            "expect": [entry.model_dump() for entry in job.spec.expect],
+                            "limits": limits, "via": job.writer.via}
+                if job.progress.monitor:
+                    return publish(job.revit, row, proposal, check)
+                check()
+                row["proposal"] = proposal
+                return {"event": "needs_designer", "limits": limits}
+            except Failed as exc:
+                if str(exc) == "superseded":
+                    return {"event": "generalize_superseded"}
+                return {"event": "generalize_failed", "check": str(exc)}
+            finally:
+                current = pending(registry.pending(strict=True), job.name)
+                if not follow and current and current.get("job") == job.token:
+                    row.pop("job", None)
+                    row.pop("file_sha256", None)
+                    row["state"] = "stored"
+                    registry.file.write({"tools": rows})
+    finally:
+        if not follow:
+            with pack_lock(store, job.name):
+                if file.read().get("token") == job.token:
+                    file.path.unlink(missing_ok=True)

@@ -1,6 +1,7 @@
 """Check an extension against the installed file and publish a verified replacement."""
 import hashlib
 import tempfile
+from contextlib import nullcontext
 from pathlib import Path
 
 import yaml
@@ -8,11 +9,15 @@ from revit_bridge.capabilities.schema import SEMVER_RE, validate_pack
 from revit_bridge.capabilities.store import PACK_FIELDS, normalize_pack
 
 from revit_harness.cards import Replacement
-from revit_harness.new_tools import code_digest, single_use_names
+from revit_harness.new_tools import code_digest, pack_lock, single_use_names
 from revit_harness.packs import healthy, pack_origin, tool_name_problem
 
 
-def extension_target(revit, name, submitted, parameters):
+def file_stamp(path, version):
+    return Replacement(version=version, file_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+
+
+def extension_target(revit, name, submitted, parameters, *, allow_single=False, preserve_defaults=False):
     """The same structural checks for explicit and monitor-suggested targets."""
     store = revit.store
     if tool_name_problem(name):
@@ -29,7 +34,7 @@ def extension_target(revit, name, submitted, parameters):
         raise ValueError("The target is unhealthy or unreadable.")
     if not getattr(revit, "new_tools", None):
         raise ValueError("The user tool review store is unavailable.")
-    if old.name in single_use_names(revit.new_tools, store, [old]):
+    if not allow_single and old.name in single_use_names(revit.new_tools, store, [old]):
         raise ValueError("A single-use tool cannot be extended.")
     if submitted is not None and submitted != name:
         raise ValueError("The submitted name must match the target name or be omitted.")
@@ -42,7 +47,7 @@ def extension_target(revit, name, submitted, parameters):
         if key not in added:
             raise ValueError(f"Missing original parameter {key}.")
         new = added.pop(key)
-        for field in ("type", "unit"):
+        for field in (("type", "unit", "default") if preserve_defaults else ("type", "unit")):
             if param.get(field) != new.get(field):
                 raise ValueError(f"Parameter {key} changed {field}.")
     for key, param in added.items():
@@ -54,9 +59,11 @@ def extension_target(revit, name, submitted, parameters):
     return stamp, path, original
 
 
-def recheck(revit, spec):
+def recheck(revit, spec, *, generalized=False):
     saved = spec.save
-    stamp, path, original = extension_target(revit, saved.name, saved.name, saved.parameters)
+    stamp, path, original = extension_target(revit, saved.name, saved.name, saved.parameters,
+                                             allow_single=generalized or spec.active_replacement,
+                                             preserve_defaults=generalized)
     if stamp != spec.replacement or not spec.expect:
         raise ValueError("The extension target changed or the expected checks are missing.")
     return path, original
@@ -83,14 +90,16 @@ def _prune(folder, name):
         file.unlink()
 
 
-def replace_tool(revit, spec, result, *, single_use):
+def replace_tool(revit, spec, result, *, single_use, limits=None, locked=False, before_publish=None):
     """Archive the exact previous bytes before atomically switching the live file."""
     registry = revit.new_tools
     saved = spec.save
     name = saved.name
     folder = registry.file.path.parent / "tool_versions"
-    with registry.file.locked(required=True):
-        path, original = recheck(revit, spec)
+    # A proposal is selected under both locks. Normal replacements take them here, in the same order.
+    with (nullcontext() if locked else registry.file.locked(required=True)), (
+            nullcontext() if locked else pack_lock(revit.store, name)):
+        path, original = recheck(revit, spec, generalized=limits is not None)
         data = normalize_pack(yaml.safe_load(original), fallback_name=name)
         previous = data["version"]
         major, minor, _ = map(int, previous.split("."))
@@ -106,21 +115,30 @@ def replace_tool(revit, spec, result, *, single_use):
         folder.mkdir(parents=True, exist_ok=True)
         if path.read_bytes() != original:
             raise ValueError("The target changed before replacement.")
+        if before_publish:
+            before_publish()
         _publish(folder / f"{name}@{previous}.yaml", original)
-        registry.mark_single_use(name, saved.code_template if single_use else None)
-        if digest == code_digest(saved.code_template):
+        if digest:
             registry.untrust(name)  # Even a return to an earlier trusted template needs a fresh keep.
+        if single_use:
+            registry.mark_single_use(name, saved.code_template)
+        if before_publish:
+            before_publish()
         _publish(path, content)
+        stamp = Replacement(version=version, file_sha256=hashlib.sha256(content).hexdigest())
         result.update(changed_from=previous, version=version, replaced=True, saved=True)
         if single_use:
             result["single_use"] = True
         if kept:
             result["keep_ended"] = True
         try:
+            if not single_use:
+                registry.mark_single_use(name, None)
             revit.store.usage.forget(name)
             _prune(folder, name)
         except OSError:
             result["warning"] = "Check the tool usage counters and version archive."
         registry.add_locked(name=name, description=saved.description, task=spec.task, code=saved.code_template,
-                            single_use=single_use, changed_from=previous)
+                            single_use=single_use, changed_from=previous, limits=limits)
         result["review"] = "pending"
+        return stamp

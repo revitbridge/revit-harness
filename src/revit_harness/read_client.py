@@ -1,16 +1,19 @@
 """Collect the bridge's direct-read probes in the same add-in callback as the reader."""
 import asyncio
 import json
+from contextvars import ContextVar
 from dataclasses import replace
 
 from revit_bridge.execution import DOCUMENT_PROBE
 from revit_bridge.revit import RevitResponse
-from revit_bridge.revit.capabilities import CAPABILITIES_METHOD
+from revit_bridge.revit.capabilities import CAPABILITIES_METHOD, DRY_RUN_METHOD
 from revit_bridge.snapshot.query import CATEGORY_RE, LEVELS_CODE, element_id_or_none
 from revit_bridge.validators import BUILTIN_VALIDATORS, ValidatorError, get_validator
 
 from revit_harness.ports import bound_writes
 from revit_harness.call_timing import ExecutionTiming, timed
+
+before_background_dry_run = ContextVar("before_background_dry_run", default=None)
 
 
 def observe(document_id):
@@ -50,6 +53,9 @@ class ObservedClient(ClientAdapter):
         return await self._request(self.client.send_code, *args, **kwargs)
 
     async def send_command(self, *args, **kwargs):
+        if (args[0] if args else kwargs.get("method")) == DRY_RUN_METHOD:
+            if wait := before_background_dry_run.get():
+                await wait()
         reply = await self._request(self.client.send_command, *args, **kwargs)
         if (args[0] if args else kwargs.get("method")) == CAPABILITIES_METHOD and reply.success:
             features = reply.result.get("features") if isinstance(reply.result, dict) else None
@@ -84,7 +90,7 @@ def element_guard(parameter, value, snapshot):
     return f"var element = document.GetElement(new ElementId({value}));\nreturn {condition};"
 
 
-def callback(code, *, expected=None, count=None, guards=()):
+def callback(code, *, expected=None, count=None, guards=(), counts=()):
     """Stamp the observation. A document switch exits before any pack code sees the new model."""
     parts = ["// revit-harness: document read", "object HarnessValue() {", code, "}",
              "var harnessDoc = document.GetHashCode().ToString();"]
@@ -94,7 +100,13 @@ def callback(code, *, expected=None, count=None, guards=()):
     for i, guard in enumerate(guards):
         parts += [f"bool HarnessChoice{i}() {{", guard, "}", f"if (!HarnessChoice{i}())",
                   "    return new { HarnessDocument = harnessDoc, InvalidChoice = true };"]
-    if count is not None:
+    if counts:
+        for i, query in enumerate(counts):
+            parts += [f"int HarnessCount{i}() {{", query, "}"]
+        sample = "new int[] { " + ", ".join(f"HarnessCount{i}()" for i in range(len(counts))) + " }"
+        parts += [f"var before = {sample};", "var value = HarnessValue();", f"var after = {sample};",
+                  "return new { HarnessDocument = harnessDoc, Value = value, Before = before, After = after };"]
+    elif count is not None:
         parts += ["int HarnessCount() {", count, "}", "var before = HarnessCount();",
                   "var value = HarnessValue();", "var after = HarnessCount();",
                   "return new { HarnessDocument = harnessDoc, Value = value, Before = before, After = after };"]
@@ -140,6 +152,14 @@ class _CountQuery:
         raise _CaptureCount(code)
 
 
+async def count_query(spec, cfg):
+    try:
+        await get_validator("count_delta").before(_CountQuery(), spec, cfg)
+    except _CaptureCount as requested:
+        return requested.args[0]
+    raise ValidatorError("Missing count_delta query.")
+
+
 class _CountSample:
     def __init__(self, query, count):
         self.query = query
@@ -159,12 +179,8 @@ class InlineCountDelta:
     async def before(self, client, spec, cfg):
         if not isinstance(client, DirectReadClient):
             raise ValidatorError("Inline counts require the built-in direct reader.")
-        try:
-            await get_validator("count_delta").before(_CountQuery(), spec, cfg)
-        except _CaptureCount as requested:
-            client.count_query, = requested.args
-            return {}
-        raise ValidatorError("Missing count_delta query.")
+        client.count_query = await count_query(spec, cfg)
+        return {}
 
     @timed("validate")
     async def after(self, client, spec, cfg, before, result):

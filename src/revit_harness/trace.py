@@ -229,7 +229,8 @@ class CallTrace(ports.MemoryCallLog):
                 self.rows[-1]["cut"] = True
             if failed:
                 self.rows[-1]["failed"] = True
-                self._failed_rounds[fields["session_id"]].add((fields["turn"], fields["round"]))
+                if not fields.get("kind"):
+                    self._failed_rounds[fields["session_id"]].add((fields["turn"], fields["round"]))
             if not self.path:
                 return
             row = self.rows[-1].copy()
@@ -240,6 +241,10 @@ class CallTrace(ports.MemoryCallLog):
             try:
                 with self.path.open("a", encoding="utf-8") as out:
                     out.write(json.dumps(self.redactor.clean(row), ensure_ascii=False) + "\n")
+                    if row.get("kind") == "generalize":
+                        timing = {"event": "timing", "kind": "generalize", "role": row["role"],
+                                  "ms": {"total": row["ms"]}, "route": self.route}
+                        out.write(json.dumps(timing) + "\n")
             except OSError as exc:
                 self._unwritten(exc)
 

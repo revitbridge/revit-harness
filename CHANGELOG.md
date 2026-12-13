@@ -4,6 +4,12 @@
 
 ### Added
 
+- MCP can generalize a saved single-use tool in the background. The writer
+  derives scene values from the open Revit document. The harness verifies
+  the rewrite in a rollback-only dry run and requires monitor approval or
+  explicit designer acceptance. Check progress in `harness_status.tool_changes`,
+  proceed with the published version or wait with `harness_tools`. The owner
+  can disable jobs with `mcp --no-generalize`.
 - `harness_code` accepts `probe: true` to read exact Revit API facts such as
   arc radii, face geometry and type layers. The harness checks and compiles
   the code, refuses careful code and requires confirmed rollback. Probes

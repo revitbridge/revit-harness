@@ -27,7 +27,18 @@ def code_digest(code: str) -> str:
 
 
 def review_summary(row):
-    return {key: row[key] for key in ("name", "description", "single_use", "changed_from") if key in row}
+    result = {key: row[key] for key in ("name", "description", "single_use", "changed_from",
+                                        "generalized", "limits") if key in row}
+    if proposal := row.get("proposal"):
+        result["proposal"] = {"description": proposal["save"]["description"], "limits": proposal["limits"],
+                              "generalized": True, "status": "needs_designer"}
+    return result
+
+
+def pack_lock(store, name):
+    if problem := tool_name_problem(name):
+        raise ValueError(problem)
+    return LockedJsonFile(store.user_dir / f"{name}.yaml").locked(required=True)
 
 
 def single_use_names(registry, store, tools):
@@ -54,6 +65,14 @@ def discard(store, row: dict) -> str | None:
     """Delete the pack a pending row names, only when it is still the tool that was saved: a user
     pack whose code has the recorded digest. Returns None when it was deleted, else why not.
     A built-in pack is never deleted or hidden: next to one, only the user file is removed."""
+    name = row["name"]
+    if tool_name_problem(name):
+        return NOT_DELETED
+    with pack_lock(store, name):
+        return _discard_locked(store, row)
+
+
+def _discard_locked(store, row):
     name = row["name"]
     origin, path = pack_origin(store, name)
     if origin != "user" or path is None:
@@ -161,7 +180,7 @@ class NewTools:
         if refused:
             raise ValueError(refused[name])
 
-    def review_selection(self, store, shown, keep, *, late, limit):
+    def review_selection(self, store, shown, keep, *, late, limit, relayed=False):
         not_deleted, not_kept = {}, {}
         with self.file.locked(required=True):
             rows = self.pending(strict=True)
@@ -174,6 +193,10 @@ class NewTools:
                     continue
                 if name in keep:
                     try:
+                        if relayed:
+                            self.untrust(name)
+                            rows.remove(row)
+                            continue
                         digest = self._template_digest(store, name)
                         if digest != row.get("code_sha256"):
                             raise ValueError("Template changed since the tool was saved.")
@@ -194,15 +217,20 @@ class NewTools:
             raise ValueError(problem)
         return self._update_kept(name, None)
 
-    def add(self, **fields) -> dict:
+    def add(self, *, locked=False, **fields) -> dict:
+        if locked:
+            return self.add_locked(**fields)
         with self.file.locked():
             return self.add_locked(**fields)
 
-    def add_locked(self, *, name: str, description: str, task: str, code: str, single_use=False, changed_from=None):
+    def add_locked(self, *, name: str, description: str, task: str, code: str, single_use=False, changed_from=None,
+                   limits=None):
         """Replace the pending row while holding the same lock as a designer's keep or discard."""
         row = {"name": name, "description": description, "task": task,
                "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-               "code_sha256": code_digest(code)}
+               "code_sha256": code_digest(code), "state": "stored"}
+        if limits is not None:
+            row.update(generalized=True, limits=limits)
         if single_use:
             row["single_use"] = True
         if changed_from:

@@ -125,6 +125,8 @@ def _driving_options(commands):
                      help="limit chat approval to one execution per card (direct ask mode only)")
     mcp.add_argument("--no-autonomy", action="store_true",
                      help="disable execution under a client's no-ask policy (direct ask mode only)")
+    mcp.add_argument("--no-generalize", action="store_true",
+                     help="leave saved single-use tools unchanged after execution")
     app.add_argument("--planner-code", action="store_true",
                      help="let the planner write code itself when no tool fits (off by default here: "
                           "the calling program writes it)")

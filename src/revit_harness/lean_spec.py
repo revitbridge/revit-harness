@@ -1,4 +1,5 @@
 """Bind plain planner arguments to bridge specs and host-owned evidence."""
+import hashlib
 import re
 from dataclasses import dataclass
 from decimal import Decimal
@@ -9,6 +10,7 @@ from revit_bridge.spec.models import ParamBinding, Source
 from revit_bridge.spec.rules import reconcile
 
 from revit_harness.approval import check_prompt_size
+from revit_harness.evolution import file_stamp
 from revit_harness.cards import (
     TASK_LIMIT, AgentBinding, CardSpec, SelectionSpec, one_line, single_card, stored_spec, validate_pack_spec,
     value_size_problems,
@@ -211,11 +213,19 @@ async def prepare_pack(tool, params, task, session, *, reads=None, direct=False,
                        unattended=False, allow_selection=False):
     """Build and validate the same pack spec for model proposals and structured calls."""
     revit = current().revit
-    pack = load_pack(tool)
+    origin, path = revit.pack_origin(revit.require_tool_name(tool))
+    try:
+        before = hashlib.sha256(path.read_bytes()).hexdigest() if origin == "user" and path else None
+        pack = load_pack(tool)
+        stamp = file_stamp(path, pack.version) if before is not None else None
+        if revit.pack_origin(pack.name) != (origin, path) or stamp and stamp.file_sha256 != before:
+            raise ApiError(409, "tool_changed", "The published tool changed. Call the tool again.")
+    except OSError:
+        raise ApiError(409, "tool_changed", "The published tool changed. Call the tool again.") from None
     if not isinstance(params, dict) or not isinstance(task, str) or not one_line(task, TASK_LIMIT):
         raise ValueError("run requires a params object and nonempty task text")
     name = pack.name
-    builtin = revit.pack_origin(name)[0] == "builtin"
+    builtin = origin == "builtin"
     target = selection_parameter(name, pack.parameters, params, builtin=builtin)
     reader = name if direct_reader(pack, builtin, target) else None
     if read_only and reader is None:
@@ -299,7 +309,7 @@ async def prepare_pack(tool, params, task, session, *, reads=None, direct=False,
         elif not direct and (label := binding_label(binding, session.chinese)):
             binding.display = f"{compact(binding.value)}{(' ' + binding.unit) if binding.unit else ''} ({label})"
         bindings.append(binding)
-    spec = CardSpec(task=task, action={"kind": "run_tool", "tool": name}, parameters=bindings,
+    spec = CardSpec(task=task, action={"kind": "run_tool", "tool": name}, parameters=bindings, published=stamp,
                     omitted_defaults=omitted_defaults(pack, bindings), card_hint="" if direct else session.entry.card_hint,
                     language=session.language or "en")
     if not reader:

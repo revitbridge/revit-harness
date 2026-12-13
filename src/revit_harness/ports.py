@@ -200,11 +200,13 @@ async def writes_code(revit: RevitPort) -> bool:
 
 class CallLog(Protocol):
     def record_call(self, *, session_id: str, turn: int, round: int, role: str, model: str | None,
-                    usage: dict, ms: int, run_label: str | None = None, mode: str | None = None) -> None: ...
+                    usage: dict, ms: int, run_label: str | None = None, mode: str | None = None,
+                    kind: str | None = None) -> None: ...
 
 class NullCallLog:
     def record_call(self, *, session_id: str, turn: int, round: int, role: str, model: str | None,
-                    usage: dict, ms: int, run_label: str | None = None, mode: str | None = None) -> None:
+                    usage: dict, ms: int, run_label: str | None = None, mode: str | None = None,
+                    kind: str | None = None) -> None:
         pass
 
 class MemoryCallLog:
@@ -214,11 +216,14 @@ class MemoryCallLog:
         self._lock = threading.Lock()
 
     def record_call(self, *, session_id: str, turn: int, round: int, role: str, model: str | None,
-                    usage: dict, ms: int, run_label: str | None = None, mode: str | None = None) -> None:
+                    usage: dict, ms: int, run_label: str | None = None, mode: str | None = None,
+                    kind: str | None = None) -> None:
         counts = {key: llm._count(usage.get(key)) for key in ("input", "output", "cache_read", "cache_write")}
         row = {"session_id": session_id, "turn": turn, "round": round, "role": role,
                "model": (model or "")[:models.MAX_MODEL_NAME] or None, **counts,
                "ms": llm._count(ms) or 0, "run_label": run_label, "mode": mode}
+        if kind:
+            row["kind"] = kind
         with self._lock:
             self.rows.append(row)
 
@@ -235,6 +240,7 @@ class WriteCounter:
     def __init__(self):
         self._count = 0
         self._active = 0
+        self._executing = 0
         self._lock = threading.Lock()
         self.snapshot = None
         self.history = ChangeHistory()
@@ -256,6 +262,11 @@ class WriteCounter:
                 if self._document_id is not None and self._document_id != document_id:
                     self._forget()
                 self._document_id = document_id
+
+    @property
+    def last_document(self):
+        with self._lock:
+            return self._document_id
 
     def snapshot_state(self, connection):
         with self._lock:
@@ -285,6 +296,21 @@ class WriteCounter:
     def read_version(self):
         with self._lock:
             return self._count if not self._active else None
+
+    def idle_version(self):
+        """Observe without reserving. A native command or a batch can be between bridge attempts."""
+        with self._lock:
+            return self._count if not self._active and not self._executing else None
+
+    @contextmanager
+    def executing(self):
+        with self._lock:
+            self._executing += 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._executing -= 1
 
     @contextmanager
     def attempt(self, read_only):

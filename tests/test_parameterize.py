@@ -90,7 +90,8 @@ async def test_rendered_defaults_are_the_only_executed_body(monitored, model, re
         assert not errors and 'level = "Roof"' in edited and "XYZ(22," in edited and "structural = false" in edited
         status = await call(client, "status")
         assert not status["tools_to_review"][0].get("single_use")
-        assert status["tool_changes"][-1] == {"event": "parameterized", "name": NAME, "added": names, "left": 0}
+        assert status["tool_changes"][-1] == {"event": "parameterized", "name": NAME, "added": names, "left": 0,
+                                              "state": "stored"}
 
 
 @pytest.mark.anyio

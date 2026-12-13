@@ -23,6 +23,7 @@ from revit_harness.driver import message_language, form_reply, outcome
 from revit_harness.engine import Harness
 from revit_harness.entry import Entry
 from revit_harness.errors import ApiError, turn_in_progress
+from revit_harness.code_checks import change_counts
 from revit_harness.events import Event
 from revit_harness.lean_spec import (
     check_batch_entry, load_pack, require_stated_write, stored_spec, targets_current_selection,
@@ -904,12 +905,7 @@ class Service:
                 self.budget.settle(1, int(spent))
 
         rolled_back = receipt.get("rolled_back") is True
-        raw = receipt.get("changes") or {}
-        changes = {}
-        for kind in ("added", "modified", "deleted"):
-            part = raw.get(kind)
-            count = part.get("count") if isinstance(part, dict) else part
-            changes[kind] = count if type(count) is int else None
+        changes = change_counts(receipt.get("changes"))
         receipt["changes"] = changes
         result = {"session_id": session.session_id, "probe": True, "rolled_back": rolled_back,
                   "changes": changes, "execution": receipt}

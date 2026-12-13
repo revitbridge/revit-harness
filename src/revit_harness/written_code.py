@@ -10,6 +10,8 @@ import bisect
 import re
 import secrets
 from copy import deepcopy
+from contextlib import nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass
 
 from pydantic import TypeAdapter, ValidationError
@@ -28,7 +30,7 @@ from revit_harness.cards import (
 )
 from revit_harness.errors import ApiError
 from revit_harness.lean_spec import ToolOutcome
-from revit_harness.new_tools import single_use_names
+from revit_harness.new_tools import pack_lock, single_use_names
 from revit_harness.packs import STOP_WORDS, pack_origin, ranked_tools, tool_row
 from revit_harness.ports import code_checker, current, writes_code
 from revit_harness.snapshots import project_snapshot
@@ -41,6 +43,7 @@ MAX_PARAMETERS = 20
 MAX_CONSIDERED = 20
 MAX_CANDIDATES = 5
 MAX_DIAGNOSTICS = 8
+generalization = ContextVar("generalization", default=None)
 _EXPECT = TypeAdapter(Expectations)
 FIELDS = ("task", "code", "parameters", "name", "description", "considered", "expect")
 REQUIRED = ("task", "code", "name", "description", "considered")
@@ -309,7 +312,10 @@ def _too_long(code: str) -> ToolOutcome | None:
 
 
 def _candidates(revit, request):
-    tools = _reusable(revit, revit.store.list_tools())
+    installed = revit.store.list_tools()
+    tools = _reusable(revit, installed)
+    if work := generalization.get():
+        tools.extend(t for t in installed if t not in tools and work.active(t.name))
     similar = similar_tools(revit.store, tools, request)
     candidates = [t for t in tools if t.name == request["name"]]
     return {t.name: t for t in [*candidates, *similar] if pack_origin(revit.store, t.name)[0] == "user"}
@@ -333,19 +339,21 @@ async def _relation(revit, request, session, budget, profile):
             return None, set(), refused("not_an_extension", "The target is not one of the compared user tools. "
                                         "Submit under a new name instead.")
         if answer.relation == "same" and answer.tool in candidates:
+            if (work := generalization.get()) and work.active(answer.tool):
+                return answer.tool, set(), None
             tool = candidates[answer.tool]
             return None, set(), refused("duplicate_code", f"Use the installed tool {tool.name}. {answer.why}",
                                         candidates=[tool_row(tool)])
     return None, set(), None
 
 
-def _guard(revit, request: dict, *, replacement=False, considered=()) -> ToolOutcome | None:
+def _guard(revit, request: dict, *, replacement=False, considered=(), lineage=None) -> ToolOutcome | None:
     """Refuse a name that exists, code an installed tool already has, and any likely duplicate
     the caller did not list in ``considered``."""
     name = request["name"]
     store = revit.store
     tools = store.list_tools()
-    if not replacement and (store.path_of(name) is not None or
+    if not replacement and name != lineage and (store.path_of(name) is not None or
                             any(tool.name.casefold() == name.casefold() for tool in tools)):
         return refused("name_taken", f"A tool named {name} exists. Use run with it if it does the task, "
                                      "or call write_code again with another name.")
@@ -441,6 +449,34 @@ def _target_sites(code, declared=()):
     if len(coordinates) >= 3:
         targets.update(coordinates)
     return targets
+
+
+def scene_pattern(code):
+    sites = _target_sites(code)
+    return tuple("#" if t.start in sites else code[t.start:t.end] for t in code_literals.tokens(code)
+                 if t.context == CODE or t.context.endswith("literal"))
+
+
+def lineage_match(work, args):
+    """Exact name or the same operation with different fixed scene targets."""
+    name = args.get("replaces") or args.get("name")
+    if name and work.active(name):
+        return name
+    if args.get("replaces"):
+        return None
+    store = current().revit.store
+    pattern = None
+    for path in store.user_dir.glob("*.generalizing"):
+        if not work.active(path.stem):
+            continue
+        tool = store.load(path.stem)
+        if tool is None:
+            continue
+        if tool.source_query == args.get("task") and tool.description == args.get("description"):
+            return tool.name
+        pattern = pattern or scene_pattern(args["code"])
+        if pattern == scene_pattern(tool.code_template):
+            return tool.name
 
 
 def _constant_literals(template, tokens):
@@ -725,15 +761,25 @@ async def propose(args, session, *, fingerprint=None, document_id=None, stamp=No
         return refused("invalid_tool", one_line("; ".join(unkept), 1200))
     revit = current().revit
     target = args.get("replaces") if client else None
+    work = generalization.get()
+    lineage = work.lineage if work and client and not target else None
+    active_replacement = bool(target and work and work.active(target))
     replacement, considered = None, set()
-    if target is None and infer:
+    if target is None and infer and not lineage:
         target, considered, refusal = await _relation(revit, request, session, client_options.monitor_budget, profile)
         if refusal:
             return refusal
+        if target and work and (active := work.active(target)):
+            if choice := work.choice(target, active):
+                return refused("tool_generalizing", choice["text"], choice=choice)
+            lineage, target = target, None
+            work.lineage_token = active["token"]
+    if lineage:
+        request["name"] = request["name"] or lineage
     if target is not None:
         try:
             replacement, _, _ = await asyncio.to_thread(evolution.extension_target, revit, target, request["name"],
-                                                        request["parameters"])
+                                                        request["parameters"], allow_single=active_replacement)
         except (ValueError, OSError) as exc:
             return refused("not_an_extension", one_line(exc, 300) + " Submit under a new name instead.")
         request["name"] = target
@@ -746,12 +792,15 @@ async def propose(args, session, *, fingerprint=None, document_id=None, stamp=No
     revit.require_tool_name(request["name"])
     if not await writes_code(revit):
         return refused("unsupported_addin", CANNOT_COMPILE)
-    if duplicate := await asyncio.to_thread(_guard, revit, request, replacement=bool(replacement), considered=considered):
+    if duplicate := await asyncio.to_thread(_guard, revit, request, replacement=bool(replacement), considered=considered,
+                                           lineage=lineage):
         return duplicate
     rendered = await _review(request)
     if isinstance(rendered, ToolOutcome):
         return rendered
     spec = CodeSpec(task=request["task"], parameters=[], card_hint=session.entry.card_hint, replacement=replacement,
+                    generalizing=lineage, active_replacement=active_replacement,
+                    lineage_token=work.lineage_token if lineage else None,
                     action={"kind": "execute_code", "code": rendered.code, "code_parameters": rendered.values},
                     save={"name": request["name"], "description": request["description"],
                           "code_template": request["template"], "parameters": rendered.parameters},
@@ -864,7 +913,7 @@ async def _parameterize(revit, spec, **options):
     return candidate, single_use, {"added": [p.name for p in answer.parameters], "left": len(answer.leave)}
 
 
-async def save(revit, spec: CodeSpec, **options) -> dict:
+async def save(revit, spec: CodeSpec, *, execution=None, probes=(), **options) -> dict:
     """Save code that ran as a user tool and list it for the designer's review. Never raises:
     the execution report stands whatever happens here."""
     try:
@@ -882,8 +931,11 @@ async def save(revit, spec: CodeSpec, **options) -> dict:
         store = revit.store
         fixed = single_use if mapped else hard_coded_targets(spec.action.code, saved.parameters)
         if spec.replacement:
-            evolution.replace_tool(revit, spec, result, single_use=fixed)
-            return
+            return evolution.replace_tool(revit, spec, result, single_use=fixed)
+        with (registry.file.locked(required=True) if registry else nullcontext()), pack_lock(store, saved.name):
+            return install(store, fixed)
+
+    def install(store, fixed):
         if store.path_of(saved.name) is not None:
             raise ValueError(f"a tool named {saved.name} exists now")
         if registry is not None:
@@ -896,11 +948,14 @@ async def save(revit, spec: CodeSpec, **options) -> dict:
         result["saved"] = True
         if registry is not None:
             registry.add(name=saved.name, description=saved.description, task=spec.task,
-                         code=saved.code_template, single_use=fixed)
+                         code=saved.code_template, single_use=fixed, locked=True)
             result["review"] = "pending"
+            if fixed:
+                return evolution.file_stamp(store.path_of(saved.name), "1.0.0")
 
+    stamp = None
     try:
-        await asyncio.to_thread(write)
+        stamp = await asyncio.to_thread(write)
     except Exception as exc:
         if not result["saved"]:
             return {**result, "error": _failure(exc)}
@@ -909,9 +964,17 @@ async def save(revit, spec: CodeSpec, **options) -> dict:
         result["parameterized"] = details
     if registry is not None:
         event = "replaced" if spec.replacement else "single_use" if result.get("single_use") else "saved"
-        registry.changes.append({"event": event, "name": saved.name,
+        registry.changes.append({"event": event, "name": saved.name, "state": "stored",
                                  **{k: result[k] for k in ("version", "changed_from", "keep_ended", "single_use")
                                     if k in result}})
         if mapped:
-            registry.changes.append({"event": "parameterized", "name": saved.name, **details})
+            registry.changes.append({"event": "parameterized", "name": saved.name, "state": "stored", **details})
+        if result.get("single_use") and execution and (work := generalization.get()):
+            try:
+                if await work.submit(spec, stamp, execution, probes, options):
+                    from revit_harness.generalize import SAVED
+                    result.update(state="generalizing", message=SAVED)
+            except Exception:
+                registry.changes.append({"event": "generalize_failed", "name": saved.name,
+                                         "state": "stored", "check": "queue"})
     return result

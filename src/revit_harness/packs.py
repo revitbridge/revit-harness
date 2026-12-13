@@ -1,6 +1,7 @@
 """Pack lookups, snapshot validation and execution results shared by Revit ports."""
 import math
 import re
+import tempfile
 from collections import Counter
 from copy import deepcopy
 from dataclasses import dataclass
@@ -42,6 +43,17 @@ class LocalToolStore(ToolStore):
     @timed("usage")
     def record_usage(self, name, success=True):
         return super().record_usage(name, success=success)
+
+    def solidify(self, name, *args, **kwargs):
+        # The bridge writes the YAML directly. Expose only the complete, validated file.
+        self.user_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=self.user_dir) as staging:
+            temporary = ToolStore(user_dir=Path(staging), builtin_dir=self.builtin_dir)
+            tool = temporary.solidify(name, *args, **kwargs)
+            path = temporary.path_of(name)
+            path.replace(self.user_dir / path.name)
+        self.enable(name)
+        return tool
 
     def _read_pack(self, path):
         if path.parent == self.builtin_dir:

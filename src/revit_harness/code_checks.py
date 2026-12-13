@@ -5,17 +5,27 @@ from revit_harness.cards import Added, Deleted
 from revit_harness.read_client import ClientAdapter
 
 
+def expected_counts(spec):
+    return [{"category": item.category, "expected": item.added if isinstance(item, Added)
+             else -item.deleted if isinstance(item, Deleted) else 0} for item in spec.expect]
+
+
+def change_counts(raw):
+    result = {}
+    for key in ("added", "modified", "deleted"):
+        part = raw.get(key) if isinstance(raw, dict) else None
+        count = part.get("count") if isinstance(part, dict) else part
+        result[key] = count if type(count) is int and count >= 0 else None
+    return result
+
+
 class CountedCode(ClientAdapter):
     """Wrap only the approved dispatch. Probes use the same verified client as the body."""
 
     def __init__(self, client, spec):
         super().__init__(client)
         self.spec = spec
-        self.configs = [
-            {"category": item.category, "expected": item.added if isinstance(item, Added)
-             else -item.deleted if isinstance(item, Deleted) else 0}
-            for item in spec.expect
-        ]
+        self.configs = expected_counts(spec)
         self.report = None
         self.error = None
 

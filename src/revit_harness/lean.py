@@ -977,6 +977,8 @@ def report(receipt, session):
             lines.append(f"{tool} changed from version {saved['changed_from']} to {saved['version']}.")
         if saved.get("keep_ended"):
             lines.append("The designer's keep ended with this change. Review the new version before keeping it.")
+        if saved.get("message"):
+            lines.append(saved["message"])
     if native_view:
         if success is True and (view := receipt.get("view_name")):
             action = spec["action"]

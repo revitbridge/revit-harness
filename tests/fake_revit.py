@@ -316,6 +316,15 @@ def model_handler(walls_before: int = 1, walls_after: int = 2, result=None, *, v
             code = request["params"]["code"]
             added = int("Wall.Create(" in code or "Floor.Create(" in code)
             value = "Project1" if code == "return document.Title;" else result
+            if code.startswith("// revit-harness: document read\n"):
+                expected = re.search(r'^if \(harnessDoc != (.+)\)$', code, re.M)
+                if expected and json.loads(expected[1]) != document_id:
+                    value, added = {"HarnessDocument": document_id, "Changed": True}, 0
+                else:
+                    samples = re.findall(r"int HarnessCount\d+\(\) \{", code)
+                    count = walls_after if state["ran"] else walls_before
+                    value = {"HarnessDocument": document_id, "Value": value, "Before": [count] * len(samples),
+                             "After": [count + added] * len(samples)}
             changes = {"added": {"count": added}, "modified": {"count": 0}, "deleted": {"count": 0}}
             return FakeRevit.ok(rid, {"success": True, "rolled_back": True, "result": json.dumps(value),
                                       "changes": changes, "diagnostics": [], "failures": []})

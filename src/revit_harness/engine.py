@@ -40,7 +40,7 @@ MAX_EXECUTION_CHARS = 4_194_304
 SELECTION_WRITERS = {"select_elements", "select_in_box", "select_by_filter", "clear_selection"}
 
 
-def _validate_card(session, given):
+def _validate_card(session, given, approved_hash=None):
     revit = ports.current().revit
     try:
         spec = lean_spec.stored_spec(given)
@@ -61,24 +61,46 @@ def _validate_card(session, given):
             except (OSError, ValueError):
                 session.ready_card = session.spec = None
                 session.model_card = False
+                pack = revit.store.load(spec.save.name)
+                if pack and pack.version != spec.replacement.version:
+                    raise ApiError(409, "tool_changed", "The published tool changed. Call the tool again.") from None
                 raise ApiError(409, "card_changed", "The extension target changed. Request a new card.") from None
-        elif revit.store.path_of(spec.save.name) is not None:
+        elif not spec.generalizing and revit.store.path_of(spec.save.name) is not None:
             session.ready_card = session.spec = None
             session.model_card = False
             raise ApiError(409, "card_changed", f"A tool named {spec.save.name} exists now. Request a new card.")
         return spec, None
     pack = revit.pack_for(spec)
+    if spec.published and (not pack or pack.version != spec.published.version):
+        _verify_published(revit, session, spec, pack)
     if pack is None or pack.name != spec.action.tool:
         raise ApiError(404, "unknown_tool", f"Tool '{spec.action.tool}' not found", tool=spec.action.tool)
+    if approved_hash is not None and pack_hash(pack) != approved_hash:
+        raise ApiError(409, "card_changed", f"The approved pack {pack.name} changed.")
     supplied = [p for p in spec.parameters if p.source != "default"]
     if not lean_spec.same_json(lean_spec.omitted_defaults(pack, supplied), spec.applied_defaults()):
         session.ready_card = session.spec = None
         session.model_card = False
         raise ApiError(409, "card_changed", "Pack defaults changed. Request a new card.")
+    if spec.published:
+        _verify_published(revit, session, spec, pack)
     errors = validate_pack_spec(spec, pack)
     if errors:
         raise ApiError(422, "invalid_spec", errors=[e.model_dump() for e in errors])
     return spec, pack
+
+
+def _verify_published(revit, session, spec, pack):
+    try:
+        origin, path = revit.pack_origin(spec.action.tool)
+        if (origin == "user" and path and pack
+                and evolution.file_stamp(path, pack.version) == spec.published):
+            return
+    except OSError:
+        pass
+    session.ready_card = session.spec = None
+    session.model_card = False
+    raise ApiError(409, "tool_changed", "The published tool changed. Call the tool again.")
 
 
 @timed("gate")
@@ -235,7 +257,9 @@ def _compare_project(spec, snapshot):
 
 
 async def _run_confirmed_pack(revit, client, session, spec, pack, token, projection, on_write_start, batch):
-    store = ApprovedPackStore(revit.store, pack) if batch else revit.store
+    if spec.published:
+        _verify_published(revit, session, spec, pack)
+    store = ApprovedPackStore(revit.store, pack) if batch or spec.published else revit.store
     selection_writer = (not pack.read_only and pack.name in SELECTION_WRITERS
                         and revit.pack_origin(pack.name)[0] == "builtin")
     if selection_writer and not batch:
@@ -248,7 +272,7 @@ async def _run_confirmed_pack(revit, client, session, spec, pack, token, project
     if not execution.get("success") and pack.failure_count == 1 and hasattr(revit, "new_tools"):
         usage = await asyncio.to_thread(store.usage.get, pack.name)
         if usage["failure_count"] == 2:
-            revit.new_tools.changes.append({"event": "quarantined", "name": pack.name})
+            revit.new_tools.changes.append({"event": "quarantined", "name": pack.name, "state": "stored"})
     if execution.get("success"):
         session.ready_card = None
         if selection_writer:
@@ -523,6 +547,7 @@ class Harness:
             if not session.language:
                 session.chinese = _prefers_chinese(self.language or "en")
                 session.language = "zh" if session.chinese else "en"
+            previous = (session.ready_card, session.spec, session.confirmed_spec, session.pending_form, session.model_card)
             session.ready_card = session.spec = session.confirmed_spec = session.pending_form = None
             session.model_card = False
             try:
@@ -532,6 +557,9 @@ class Harness:
                 raise ApiError(422, "invalid_args", str(exc)) from None
             if not result.spec_event:
                 refusal = dict(result.result)
+                if refusal.get("error") == "tool_generalizing":
+                    (session.ready_card, session.spec, session.confirmed_spec,
+                     session.pending_form, session.model_card) = previous
                 raise ApiError(422, refusal.pop("error"), refusal.pop("message", None), **refusal)
             card = result.spec_event
             _store_card(session, card)
@@ -580,12 +608,23 @@ class Harness:
                 raise ApiError(409, "card_changed", "A different card is pending.")
             single_card(spec, {})
             check_prompt_size(spec, pack, self.ports.known_secrets(), structured=not session.model_card)
-            execution, read_version, _ = await self._execute(session, spec, pack, card[0], confirmed_by, on_write_start)
+            with self.ports.writes.executing():
+                execution, read_version, _ = await self._execute(session, spec, pack, card[0], confirmed_by, on_write_start)
             if isinstance(spec, CodeSpec) and execution.get("success") is True:
                 # Release the write token and observe the post-write document before the optional monitor request.
-                execution["saved_tool"] = await written_code.save(
-                    self.ports.revit, spec, session_id=session.session_id, turn=session.turns + 1,
-                    budget=self.options.monitor_budget, profile=self.profile.name)
+                if spec.generalizing:
+                    from revit_harness.generalize import RAN
+                    execution.update(generalizing=spec.generalizing, message=RAN)
+                    if work := written_code.generalization.get():
+                        try:
+                            await work.contribute(spec, execution)
+                        except OSError:
+                            execution["warnings"].append("The second example could not be recorded.")
+                else:
+                    execution["saved_tool"] = await written_code.save(
+                        self.ports.revit, spec, session_id=session.session_id, turn=session.turns + 1,
+                        budget=self.options.monitor_budget, profile=self.profile.name, execution=execution,
+                        probes=[r["result"] for r in session.executions if r.get("probe") and r.get("success")])
             session.confirmed_spec = spec.model_dump(mode="json")
             stream = self._report_turn(session, execution, language or self.language or session.language, read_version)
             async with aclosing(stream):
@@ -653,7 +692,7 @@ class Harness:
         return execution, read_version, after
 
     async def execute_batch(self, session, expected, confirmed_by, eligibility, on_write_start, on_spent, stop):
-        with self._turn(session):
+        with self._turn(session), self.ports.writes.executing():
             pending = self.pending(session)
             if not pending or pending.get("kind") != "batch":
                 raise ApiError(422, "not_ready", "There is no ready batch card.")
@@ -676,9 +715,7 @@ class Harness:
                 try:
                     check_writer(name, entry.params, entry.derived, eligibility)
                     given = entry.spec.model_dump(mode="json")
-                    spec, pack = _validate_card(session, given)
-                    if pack_hash(pack) != entry.pack_hash:
-                        raise ApiError(409, "card_changed", f"The approved pack {name} changed.")
+                    spec, pack = _validate_card(session, given, entry.pack_hash)
                     receipt, version, previous_after = await self._execute(
                         session, spec, pack, self.ports.revit.scope, confirmed_by, on_write_start,
                         batch=mark, on_spent=on_spent, previous_after=previous_after)

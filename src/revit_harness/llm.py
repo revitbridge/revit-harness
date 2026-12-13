@@ -7,7 +7,7 @@ import ipaddress
 import json
 import logging
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from urllib.parse import unquote
 
@@ -429,6 +429,7 @@ class CallStats:
     request_bodies: list[dict] | None = field(default=None, repr=False)
     # Shared only by calls in one turn. Each image URL maps to its full base64 body.
     image_marker_cache: dict[str, str] | None = field(default=None, repr=False)
+    argument_delta: Callable[[str], None] | None = field(default=None, repr=False)
 
 
 FINISH_CHARS = 40             # a finish reason is a short word
@@ -854,6 +855,10 @@ async def stream_completion(
                                     yield safe
                         for fragment in delta.get("tool_calls") or []:
                             _merge_tool_call(calls, fragment)
+                            if stats.argument_delta and isinstance(fragment, dict):
+                                fn = fragment.get("function")
+                                if isinstance(fn, dict) and isinstance(fn.get("arguments"), str):
+                                    stats.argument_delta(fn["arguments"])
                 break
     except httpx.InvalidURL:
         raise LLMError("Model endpoint URL is not a valid URL", status=400) from None

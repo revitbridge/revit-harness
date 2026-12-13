@@ -237,7 +237,13 @@ def validate_pack_spec(spec, pack):
     return validate_spec(spec, pack)
 
 
+class Replacement(BaseModel):
+    version: str
+    file_sha256: str
+
+
 class CardSpec(TaskSpec):
+    published: Replacement | None = None
     snapshot_document_id: str | None = None
     snapshot_document_state: DocumentStamp | None = None
     parameters: list[ParamBinding | AgentBinding]
@@ -256,6 +262,9 @@ class CardSpec(TaskSpec):
             fields.pop("expect", None)
         if fields.get("replacement") is None:
             fields.pop("replacement", None)
+        for key in ("published", "generalizing", "lineage_token", "active_replacement"):
+            if not fields.get(key):
+                fields.pop(key, None)
         return fields
 
     @field_validator("task")
@@ -482,16 +491,14 @@ class SavedTool(BaseModel):
     parameters: list[dict] = Field(default_factory=list)
 
 
-class Replacement(BaseModel):
-    version: str
-    file_sha256: str
-
-
 class CodeSpec(CardSpec):
     """A card for code the model wrote: the bridge's ``execute_code`` action plus the tool it is
     saved as. The action's code is the template rendered with the declared defaults."""
     save: SavedTool
     replacement: Replacement | None = None
+    generalizing: str | None = None
+    lineage_token: str | None = None
+    active_replacement: bool = False
     expect: Expectations | None = None
 
     @model_validator(mode="after")
@@ -545,7 +552,10 @@ class CodeSpec(CardSpec):
             fields.append(CODE_OPAQUE)
         if self.lingers():
             fields.append(CODE_LINGERS)
-        fields.append(f"Save as tool: {escape_controls(tidy(self.save.name))}")
+        if self.generalizing:
+            fields.append(f"Run once while {escape_controls(tidy(self.generalizing))} is being generalized.")
+        else:
+            fields.append(f"Save as tool: {escape_controls(tidy(self.save.name))}")
         if self.replacement:
             fields.append(f"Replace version {self.replacement.version}. A previous keep ends with this change.")
         fields.append(f"Description: {escape_controls(tidy(self.save.description))}")
