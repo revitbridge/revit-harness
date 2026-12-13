@@ -18,6 +18,7 @@ from revit_bridge.spec.rules import validate_spec
 from revit_harness import lean, lean_spec, ports, profiles, write_batch, written_code
 from revit_harness.approval import check_prompt_size
 from revit_harness.cards import CodeSpec, OpenViewSpec, single_card, validate_pack_spec
+from revit_harness.code_checks import CountedCode
 from revit_harness.context import parse_context
 from revit_harness.direct_reads import BuiltinStore, retire_token
 from revit_harness.document_changes import UNSUPPORTED, append_batch_record, document_state, state_evidence
@@ -193,9 +194,13 @@ async def _run_verified(revit, client, session, spec, pack, on_write_start, exec
                         raise ProjectCheckError(409, "card_changed", ProjectCheckError.DOCUMENT_CHANGED)
                 else:
                     _compare_project(spec, snapshot)
+        if isinstance(spec, CodeSpec) and spec.expect:
+            client = CountedCode(client, spec)
         if on_write_start is not None:
             on_write_start()
         result = await execute(client=client, **kwargs)
+        if isinstance(client, CountedCode):
+            result = result.model_copy(update=client.verdict(result.success))
         if checked and checked.verification_error:
             raise checked.verification_error
         # A post-write validator can also see a switch. Preserve its failed
@@ -246,6 +251,8 @@ async def _run_confirmed_code(revit, client, session, spec, token, projection, o
     result = await _run_verified(revit, client, session, spec, None, on_write_start,
                                  run_code, code=projection["code"], parameters=projection["parameters"], token=token)
     execution = revit.execution_payload(result)
+    if spec.expect and result.validation is not None:
+        execution["checks"] = result.validation.after["checks"]
     if execution.get("success") is True:
         session.ready_card = None
         execution["saved_tool"] = await written_code.save(revit, spec)

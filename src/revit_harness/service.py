@@ -308,6 +308,8 @@ class Service:
                 session.service_turn = False
         if refusal := result.get("refusal"):
             result["code"] = refusal
+        elif (receipt := result.get("execution")) and receipt.get("error") in ("expect_mismatch", "expect_unverified"):
+            result.update(state="error", code=receipt["error"])
         elif "execution" in result and not execution_ok(result["execution"]):
             result["code"] = "execution_failed"
         yield {"thread_id": thread_id, "event": "turn_completed", "data": deepcopy(result)}

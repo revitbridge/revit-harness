@@ -13,6 +13,7 @@ import tempfile
 from copy import deepcopy
 from pathlib import Path
 
+from pydantic import TypeAdapter, ValidationError
 from revit_bridge.capabilities import ToolStore, escape_param_value
 from revit_bridge.capabilities.template import CODE, PLACEHOLDER_RE, STRING, Lexer
 from revit_bridge.revit import sandbox
@@ -20,11 +21,12 @@ from revit_bridge.spec.rules import validate_spec
 
 from revit_harness.approval import check_prompt_size
 from revit_harness.cards import (
-    CODE_CARD_CHARS, DESCRIPTION_LIMIT, TASK_LIMIT, CodeSpec, code_too_long, one_line, single_card,
-    value_size_problems,
+    CODE_CARD_CHARS, DESCRIPTION_LIMIT, EXPECT_HELP, TASK_LIMIT, CodeSpec, Expectations, code_too_long,
+    one_line, single_card, value_size_problems,
 )
 from revit_harness.errors import ApiError
 from revit_harness.lean_spec import ToolOutcome
+from revit_harness.new_tools import single_use_names
 from revit_harness.packs import STOP_WORDS, ranked_tools, tool_row
 from revit_harness.ports import code_checker, current, writes_code
 from revit_harness.snapshots import project_snapshot
@@ -37,7 +39,8 @@ MAX_PARAMETERS = 20
 MAX_CONSIDERED = 20
 MAX_CANDIDATES = 5
 MAX_DIAGNOSTICS = 8
-FIELDS = ("task", "code", "parameters", "name", "description", "considered")
+_EXPECT = TypeAdapter(Expectations)
+FIELDS = ("task", "code", "parameters", "name", "description", "considered", "expect")
 REQUIRED = ("task", "code", "name", "description", "considered")
 TOOL_NAME = re.compile(r"[a-z][a-z0-9_]{2,63}")
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
@@ -60,7 +63,7 @@ def arguments(args) -> dict:
     unknown = [key for key in args if key not in FIELDS]
     missing = [key for key in REQUIRED if key not in args]
     if unknown or missing:
-        problems.append(f"write_code takes {', '.join(FIELDS)} (parameters is optional). "
+        problems.append(f"write_code takes {', '.join(FIELDS)} (parameters and expect are optional). "
                         f"Unknown: {', '.join(map(str, unknown[:8])) or 'none'}. Missing: {', '.join(missing) or 'none'}")
     task, code, name, description = (args.get(key) for key in ("task", "code", "name", "description"))
     if "task" in args and (not isinstance(task, str) or not one_line(task, TASK_LIMIT)):
@@ -93,6 +96,12 @@ def arguments(args) -> dict:
                 continue
             defaults.append((f"the default of {label}", item["default"]))
         problems.extend(value_size_problems(defaults))
+    expect = None
+    if "expect" in args:
+        try:
+            expect = _EXPECT.validate_python(args["expect"], strict=True)
+        except ValidationError:
+            problems.append(EXPECT_HELP.rstrip("."))
     considered = args.get("considered")
     if "considered" in args:
         if (not isinstance(considered, list) or len(considered) > MAX_CONSIDERED
@@ -113,7 +122,8 @@ def arguments(args) -> dict:
             raise ValueError(problems[0] + ".")
         raise ValueError(f"{len(problems)} problems. " + " ".join(f"({n}) {text}." for n, text in enumerate(problems, 1)))
     return {"task": one_line(task, TASK_LIMIT), "code": code, "name": name,
-            "description": " ".join(description.split()), "parameters": parameters, "considered": considered}
+            "description": " ".join(description.split()), "parameters": parameters, "considered": considered,
+            "expect": expect}
 
 
 def _words(text: str) -> set[str]:
@@ -128,10 +138,11 @@ def similar_tools(store: ToolStore, tools, request: dict) -> list:
     asked for the name. The word overlap below covers the cases both leave out: a tool that
     shares at least two words and most of the task's words is a candidate."""
     spaced = request["name"].replace("_", " ")
+    eligible = {tool.name for tool in tools}
     found = {}
     for text in (request["task"], request["description"]):
         tool = store.match_tool(text) if text else None
-        if tool is not None:
+        if tool is not None and tool.name in eligible:
             found.setdefault(tool.name, tool)
     wanted = _words(request["task"] + " " + spaced)
     ranked = []
@@ -143,14 +154,21 @@ def similar_tools(store: ToolStore, tools, request: dict) -> list:
         found.setdefault(tool.name, tool)
     for query in (request["name"], spaced) if request["name"] else ():
         for tool in store.search(query):
-            found.setdefault(tool.name, tool)
+            if tool.name in eligible:
+                found.setdefault(tool.name, tool)
     return list(found.values())[:MAX_CANDIDATES]
 
 
-def nearest_tools(store: ToolStore, request_text: str, reason: str, named) -> list[dict]:
+def _reusable(revit, tools):
+    single = single_use_names(getattr(revit, "new_tools", None), revit.store, tools)
+    return [tool for tool in tools if tool.name not in single]
+
+
+def nearest_tools(revit, request_text: str, reason: str, named) -> list[dict]:
     """The installed tools closest to a request no tool can do: the ones the planner named,
     then the ones the duplicate guard would raise. A calling agent lists them in ``considered``."""
-    tools = store.list_tools()
+    store = revit.store
+    tools = _reusable(revit, store.list_tools())
     by_name = {tool.name.casefold(): tool for tool in tools}
     found = {}
     for name in named:
@@ -159,7 +177,8 @@ def nearest_tools(store: ToolStore, request_text: str, reason: str, named) -> li
             found.setdefault(tool.name, tool)
     for tool in similar_tools(store, tools, {"task": request_text or "", "description": reason, "name": ""}):
         found.setdefault(tool.name, tool)
-    for tool in ranked_tools(tools, (request_text or "") + " " + reason):  # fill up with the tools that share most words
+    search = ranked_tools(tools, (request_text or "") + " " + reason)
+    for tool in search.matches or search.nearest:
         found.setdefault(tool.name, tool)
     return [tool_row(tool) for tool in list(found.values())[:MAX_CANDIDATES]]
 
@@ -270,14 +289,16 @@ def _too_long(code: str) -> ToolOutcome | None:
     return refused("code_too_long", f"A code card shows the whole code: {problem}.")
 
 
-def _guard(store: ToolStore, request: dict) -> ToolOutcome | None:
+def _guard(revit, request: dict) -> ToolOutcome | None:
     """Refuse a name that exists, code an installed tool already has, and any likely duplicate
     the caller did not list in ``considered``."""
     name = request["name"]
+    store = revit.store
     tools = store.list_tools()
     if store.path_of(name) is not None or any(tool.name.casefold() == name.casefold() for tool in tools):
         return refused("name_taken", f"A tool named {name} exists. Use run with it if it does the task, "
                                      "or call write_code again with another name.")
+    tools = _reusable(revit, tools)
     wanted = same_code(request.get("template") or request["code"])
     for tool in tools:
         if same_code(tool.code_template or "") == wanted:
@@ -295,15 +316,73 @@ def _guard(store: ToolStore, request: dict) -> ToolOutcome | None:
     return None
 
 
-def _constant_literals(template, tokens):
-    """Locate literals that cannot read the argument array. Ignore comment and literal contents."""
+def _code_words(template, tokens):
+    """Split only the lexer's code spans. Keep each opaque literal as a single token."""
     words, literals = [], {}
     for token in tokens:
         if token.context == CODE:
-            words.extend(re.findall(r"@?\w+|::|=>|==|!=|\?\?|\?\.|\S", template[token.start:token.end]))
+            words.extend(re.findall(r"[0-9][0-9_]*\.[0-9_]+(?:[eE][+-]?\d+)?[fFdDmM]?|@?\w+|::|=>|==|!=|\?\?|\?\.|\S",
+                                    template[token.start:token.end]))
         elif token.context.endswith("literal"):
             literals[len(words)] = token
             words.append('""')
+    return words, literals
+
+
+def _literal_element_id(words, literals, opening):
+    method = words[opening - 1]
+    if method == "ElementId":
+        start = opening - 2
+        while start >= 2 and words[start] in (".", "::"):
+            start -= 2  # qualified name
+        if start < 0 or words[start] != "new":
+            return False
+    elif method != "GetElement":
+        return False
+    arg = opening + 1
+    if arg < len(words) and words[arg] in ("+", "-"):
+        arg += 1
+    if arg + 1 >= len(words) or words[arg + 1] != ")":
+        return False
+    if arg in literals:
+        # GetElement also accepts a unique ID string. Interpolation may contain a variable.
+        return method == "GetElement" and literals[arg].context in (STRING, "verbatim string literal", "raw string literal")
+    return bool(re.fullmatch(r"(?:\d[\d_]*|0[xX][0-9a-fA-F_]+|0[bB][01_]+)[uUlL]*", words[arg]))
+
+
+def hard_coded_targets(code, parameters):
+    """Identify fixed IDs or groups of large coordinates in an unparameterized body."""
+    if parameters:
+        return False
+    words, literals = _code_words(code, Lexer(code).tokens())
+    groups = []
+    coordinates = 0
+    for i, word in enumerate(words):
+        previous = words[i - 1] if i else ""
+        if word == "(":
+            if i and _literal_element_id(words, literals, i):
+                return True
+            groups.append(previous == "XYZ" or bool(groups and groups[-1]))
+        elif word == "{":
+            # new[] {...}, new double[,] {...}, double[] a = {...}, nested rows.
+            groups.append(previous == "]" or (previous == "=" and i >= 3 and words[i - 3] == "]")
+                          or bool(groups and groups[-1] and previous in ("{", ",")))
+        elif word == "[":
+            groups.append(False)
+        elif word in (")", "]", "}"):
+            if groups:
+                groups.pop()
+        elif groups and groups[-1] and previous != "." and re.fullmatch(
+                r"\d{4,}(?:\.\d+)?(?:[eE][+-]?\d+)?[fFdDmMuUlL]*", word.replace("_", "")):
+            coordinates += 1
+            if coordinates >= 3:
+                return True
+    return False
+
+
+def _constant_literals(template, tokens):
+    """Locate literals that cannot read the argument array. Ignore comment and literal contents."""
+    words, literals = _code_words(template, tokens)
 
     # Matching groups let a delimiter inside a nested expression stay local to it.
     stack, ends, parent = [], {}, {}
@@ -518,7 +597,7 @@ async def propose(args, session, *, fingerprint=None, document_id=None, stamp=No
     revit.require_tool_name(request["name"])
     if not await writes_code(revit):
         return refused("unsupported_addin", CANNOT_COMPILE)
-    if duplicate := await asyncio.to_thread(_guard, revit.store, request):
+    if duplicate := await asyncio.to_thread(_guard, revit, request):
         return duplicate
     code, inline, parameters, values, problems = await asyncio.to_thread(_render, request)
     if problems or code is None:
@@ -537,7 +616,7 @@ async def propose(args, session, *, fingerprint=None, document_id=None, stamp=No
                     save={"name": request["name"], "description": request["description"],
                           "code_template": request["template"], "parameters": parameters},
                     snapshot_fingerprint=fingerprint, snapshot_document_id=document_id, snapshot_document_state=stamp,
-                    language=session.language or "en")
+                    language=session.language or "en", expect=request["expect"])
     try:
         check_prompt_size(spec, None, current().known_secrets())
         event = single_card(spec, {"errors": [], "reconcile": {"ready": True},
@@ -589,10 +668,14 @@ async def save(revit, spec: CodeSpec) -> dict:
         store = revit.store
         if store.path_of(saved.name) is not None:
             raise ValueError(f"a tool named {saved.name} exists now")
+        single_use = hard_coded_targets(spec.action.code, saved.parameters)
         if registry is not None:
             registry.untrust(saved.name)  # a fresh pack must not inherit an old keep of the same template
+            registry.mark_single_use(saved.name, saved.code_template if single_use else None)
         store.solidify(name=saved.name, code=saved.code_template, description=saved.description,
                        parameters=deepcopy(saved.parameters), source_query=spec.task)
+        if single_use:
+            result["single_use"] = True
 
     try:
         await asyncio.to_thread(write)
@@ -602,7 +685,7 @@ async def save(revit, spec: CodeSpec) -> dict:
     if registry is not None:
         try:
             await asyncio.to_thread(registry.add, name=saved.name, description=saved.description,
-                                    task=spec.task, code=saved.code_template)
+                                    task=spec.task, code=saved.code_template, single_use=result.get("single_use", False))
             result["review"] = "pending"
         except Exception as exc:
             result["review_error"] = _failure(exc)

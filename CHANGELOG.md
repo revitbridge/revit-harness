@@ -4,6 +4,17 @@
 
 ### Added
 
+- `harness_tools` can inspect up to 20 names in order. An exact name returns
+  one full parameter table. Word searches rank pack metadata with BM25,
+  support Chinese queries and offer `detail: brief` for scanning. When no
+  tool matches, `none_fit` and `nearest` help the caller decide what to try next.
+- `harness_code` accepts expected category count changes in `expect` and requires
+  them under a conversation grant for every change. The card and approval
+  prompt show the checks. A mismatch reports the actual changes and leaves
+  the write in place without saving the tool or queuing a review.
+- Parameterless tools with fixed element IDs or large literal coordinates are
+  marked `single_use` for review. They remain available by name and stay out
+  of catalogue results and duplicate suggestions.
 - Direct MCP ask mode supports approval on any client when the client cannot
   show an approval form or answers it unseen and the harness window is unavailable.
   The agent shows the card in chat and asks the designer to choose from

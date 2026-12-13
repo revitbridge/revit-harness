@@ -13,7 +13,7 @@ from revit_bridge.paths import data_root
 from revit_harness.packs import pack_origin, tool_name_problem
 
 FILE_NAME = "new_tools.json"
-FIELDS = ("name", "description", "task", "created", "code_sha256")
+FIELDS = ("name", "description", "task", "created", "code_sha256", "single_use")
 
 
 def default_path() -> Path:
@@ -23,6 +23,23 @@ def default_path() -> Path:
 
 def code_digest(code: str) -> str:
     return hashlib.sha256(code.encode("utf-8", errors="surrogatepass")).hexdigest()
+
+
+def review_summary(row):
+    return {key: row[key] for key in ("name", "description", "single_use") if key in row}
+
+
+def single_use_names(registry, store, tools):
+    """A keep removes the pending row. Only the same user template stays single-use."""
+    if registry is None:
+        return set()
+    try:
+        marked = registry.single_use()
+    except (ValueError, OSError, RecursionError):
+        marked = {r["name"].casefold(): r.get("code_sha256") for r in registry.pending() if r.get("single_use")}
+    return {tool.name for tool in tools if tool.name.casefold() in marked and not tool.parameters
+            and marked[tool.name.casefold()] == code_digest(tool.code_template)
+            and pack_origin(store, tool.name)[0] == "user"}
 
 
 NOT_DELETED = "changed since it was saved; not deleted"
@@ -55,6 +72,7 @@ class NewTools:
     def __init__(self, path: Path | str | None = None):
         self.file = LockedJsonFile(path if path is not None else default_path())
         self.kept_file = LockedJsonFile(self.file.path.with_name("kept_tools.json"))
+        self.single_use_file = LockedJsonFile(self.file.path.with_name("single_use_tools.json"))
 
     @staticmethod
     def _rows(document: dict) -> list[dict]:
@@ -96,10 +114,20 @@ class NewTools:
     def kept(self):
         return self._digests(self._read(self.kept_file, {}))
 
+    def single_use(self):
+        return self._digests(self._read(self.single_use_file, {}))
+
+    def mark_single_use(self, name, code):
+        if code is not None or self.single_use_file.path.exists():
+            self._update_digest(self.single_use_file, name, code_digest(code) if code is not None else None)
+
     def _update_kept(self, name, digest):
-        with self.kept_file.locked(required=True):
+        return self._update_digest(self.kept_file, name, digest)
+
+    def _update_digest(self, file, name, digest):
+        with file.locked(required=True):
             try:
-                rows = self._digests(self.kept_file.read_for_update())
+                rows = self._digests(file.read_for_update())
             except ValueError:
                 rows = {}  # no entry from a malformed document carries forward
             name = name.casefold()
@@ -109,7 +137,7 @@ class NewTools:
                 del rows[name]
             else:
                 rows[name] = digest
-            self.kept_file.write(rows)
+            file.write(rows)
             return True
 
     def _template_digest(self, store, name):
@@ -164,10 +192,12 @@ class NewTools:
             raise ValueError(problem)
         return self._update_kept(name, None)
 
-    def add(self, *, name: str, description: str, task: str, code: str) -> dict:
+    def add(self, *, name: str, description: str, task: str, code: str, single_use=False) -> dict:
         row = {"name": name, "description": description, "task": task,
                "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                "code_sha256": code_digest(code)}
+        if single_use:
+            row["single_use"] = True
         with self.file.locked():
             rows = [r for r in self._rows(self.file.read_for_update()) if r["name"].casefold() != name.casefold()]
             self.file.write({"tools": [*rows, row]})

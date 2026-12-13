@@ -211,7 +211,8 @@ async def test_harness_tools_lists_tools_and_parameters_without_a_model(server, 
     assert host.model_error
     async with connect(host) as client:
         tool = {tool.name: tool for tool in (await client.list_tools()).tools}["harness_tools"]
-        assert list(tool.input_schema["properties"]) == ["query", "limit"] and "required" not in tool.input_schema
+        assert list(tool.input_schema["properties"]) == ["query", "limit", "names", "detail"]
+        assert "required" not in tool.input_schema
         assert tool.annotations.read_only_hint is True and tool.annotations.destructive_hint is False
         assert "No model is asked" in tool.description
         assert tool.output_schema["required"] == ["tools", "total", "matched", "text"]

@@ -125,7 +125,17 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   `traceable` and never runs in the auto, client or never modes or with `run --yes`; under the
   designer's grant for every change, code that passes every check runs and is reported. A code
   card shows the whole executed body, up to 120 lines, 8000 characters and 400
-  characters per code line. Parameter defaults and supplied values take up to
+  characters per code line. For `harness_code`, require `expect` before a card under
+  a conversation grant for every change. It is optional for personal approval.
+  Show 1-5 expected category changes (`added`, `deleted` or `unchanged: true`)
+  after the summary and before the code on both surfaces. Run the bridge's
+  `count_delta` reads around the guarded write. Report signed expected and actual
+  changes. On `expect_mismatch` the write stands. Never retry, save or queue it
+  for review. Mark parameterless code with literal element IDs or at least
+  three coordinates of four or more digits in XYZ calls or array initializers
+  as `single_use` in its review row. Keep its
+  digest in `single_use_tools.json` and omit it from duplicate candidates.
+  Parameter defaults and supplied values take up to
   4000 JSON characters each and 16000 in total per call, including each batch entry.
   Show the full values on the card and in the approval form. When placeholder
   expansion would exceed the code limits, bind strings through the existing
@@ -175,8 +185,16 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   resend it. `TurnOptions.planner_budget` bounds their combined model-call time per turn (60 s under
   MCP direct and `app-server`, 300 s under MCP delegate, owner flag `--planner-budget`, never a client argument): at the budget
   the call is cancelled, its stream closed, and the turn ends as a `planner_stopped` event, not an
-  error. Never put a `yield` inside the deadline in `Turn.completion`. `harness_tools` reads pack
-  files only: no model, no Revit, no session, no ledger. Discard deletes a pack only while it
+  error. Never put a `yield` inside the deadline in `Turn.completion`.
+- `harness_tools` reads only local pack and review metadata. It never calls a
+  model, Revit, a session or the ledger. List by name without a query. Inspect
+  one exact name or 1-20 ordered `names` in full, flag single-use packs and
+  return unknown names. For word queries rank eligible packs with BM25 over
+  English words, CJK characters and bigrams. Require half the distinct terms,
+  skip single-use packs and count unhealthy and `not_for` exclusions. Offer
+  `detail: brief` for scanning and suggest it above 20,000 JSON characters.
+  On `none_fit`, give up to three brief `nearest` alternatives for `considered`.
+- Discard deletes a pack only while it
   is still the user tool that was saved, and never hides a built-in. On a client that shows
   forms, only the designer's own form answer discards a tool.
   One required multi-select shows up to 20 pending tools, all selected. An accepted

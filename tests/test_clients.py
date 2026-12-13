@@ -18,7 +18,7 @@ from tests.test_mcp_server import anyio_backend, ask_each_then, server
 from tests.test_project_grants import URI, choose, designer
 from tests.test_unshown_prompts import Window, answering, counting, threshold
 from tests.test_write_batch import card_ids, entries, floors
-from tests.test_write_code import DELETING, call, compiling, ran
+from tests.test_write_code import DELETING, LEVEL_DELETED, call, compiling, ran
 
 
 pytestmark = pytest.mark.anyio
@@ -154,7 +154,8 @@ async def test_offered_decision_grants_on_any_client(server, protocol, name, key
         assert (await call(client, "confirm", **ids, **CONVERSATION))["code"] == "invalid_args"
         direct = await call(client, "call", tool="create_wall", params=WALL)
         assert direct["granted"] and direct["execution"]["success"] and "ask_options" not in direct
-        for held in (await call(client, "code", **DELETING), await call(client, "call", **GRID_CALL, derived=["start_x"])):
+        for held in (await call(client, "code", **DELETING, expect=LEVEL_DELETED),
+                     await call(client, "call", **GRID_CALL, derived=["start_x"])):
             assert held["confirm"]["reason"] == "agent_review_required" and "execution" not in held
     assert identities() == [CALL_GRANT, CHAT] and not host.project_grants.entries()
 
@@ -182,7 +183,7 @@ async def test_grant_is_connection_local_and_reuses_review_and_identities(server
         assert direct["execution"]["success"] and direct["granted"] and "ask_with" not in direct
         model_card = await grid_card(client, model, name="D3")
         assert (await call(client, "confirm", **card_ids(model_card)))["granted"]
-        careful = await call(client, "code", **DELETING)
+        careful = await call(client, "code", **DELETING, expect=LEVEL_DELETED)
         derived = await call(client, "call", **GRID_CALL, derived=["start_x"])
         for held in (careful, derived):
             assert held["confirm"]["reason"] == "agent_review_required"

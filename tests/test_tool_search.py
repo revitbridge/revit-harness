@@ -1,0 +1,156 @@
+"""Pack-only catalogue and exact inspection via a real MCP client."""
+import hashlib
+import json
+from copy import deepcopy
+from pathlib import Path
+
+import pytest
+from revit_bridge.capabilities.store import SolidifiedTool
+from revit_bridge.evidence.ledger import Ledger
+
+from revit_harness.cards import line_json
+from revit_harness.packs import ranked_tools, tool_words
+from tests.test_mcp_server import anyio_backend, connect, server
+from tests.test_write_code import call
+
+
+def fixture(name):
+    return json.loads(Path(__file__).with_name(name).read_text(encoding="utf-8"))
+
+
+def check_t41_fields(tools):
+    """Verify the extensions and return the remaining output schemas for the 0.2.0 comparison."""
+    extra = fixture("mcp_direct_t41.json")
+    inputs = {tool.name: tool.input_schema["properties"] for tool in tools}
+    assert extra["inputs"] == {
+        "harness_code": {"properties": {"expect": inputs["harness_code"]["expect"]}},
+        "harness_tools": {"properties": {k: inputs["harness_tools"][k] for k in ("names", "detail")}},
+    }
+    prior_outputs = {}
+    for tool in tools:
+        schema = deepcopy(tool.output_schema)
+        if tool.name == "harness_tools":
+            props = schema["properties"]
+            for name, field in extra["tools"].items():
+                assert props.pop(name) == field
+            row = props["tools"]["items"]
+            assert row.pop("oneOf") == extra["row"]["oneOf"]
+            assert row["required"] == extra["row"]["required"]
+            row["required"].append("parameters")
+            for name, field in extra["row"]["properties"].items():
+                assert row["properties"].pop(name) == field
+        if tool.name in ("harness_code", "harness_confirm"):
+            assert schema["properties"].pop("checks") == extra["checks"]
+        for branch in [schema, *schema.get("oneOf", [])]:
+            for name in ("new_tools", "tools_to_review"):
+                if name in branch["properties"]:
+                    fields = branch["properties"][name]["items"]["properties"]
+                    assert fields.pop("single_use") == extra["review"]["single_use"]
+        prior_outputs[tool.name] = schema
+    return prior_outputs
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("opt_out", [False, True])
+async def test_t41_extends_the_frozen_protocol(server, opt_out):
+    baseline = fixture("mcp_direct_protocol.json")
+    inputs = baseline["inputs"]
+    if opt_out:
+        inputs["harness_confirm"] = baseline["confirm_020"]
+        baseline = fixture("mcp_direct_protocol_020.json")
+    async with connect(server(no_chat_approval=opt_out)) as client:
+        assert (await client.initialize()).instructions == baseline["instructions"]
+        tools = (await client.list_tools()).tools
+    assert {t.name: t.description for t in tools} == baseline["descriptions"]
+    assert {t.name: t.input_schema for t in tools} == inputs
+    check_t41_fields(tools)
+    output = fixture("mcp_direct_output_schemas.json")
+    for tool in tools:
+        if not opt_out or tool.name == "harness_tools":
+            assert tool.output_schema == output["schemas"][output["tools"][tool.name]]
+
+
+@pytest.mark.anyio
+async def test_catalogue_inspection_and_original_listing(server, revit, model):
+    host = server()
+    async with connect(host) as client:
+        listed = await call(client, "tools")
+        # Complete wire text for the bridge 0.15 built-ins on feat/chat-approval before T41.
+        assert hashlib.sha256(line_json(listed).encode()).hexdigest() == (
+            "3aa777c151a6a10eeac6d638f81fd18ceb7c5dc88989f5492c8a7c3bcf222a42")
+        assert (await call(client, "tools", limit=3))["tools"] == listed["tools"][:3]
+        for query in ("create_floor_by_points", "  CREATE floor   BY_points "):
+            exact = await call(client, "tools", query=query, detail="brief")
+            assert exact["matched"] == 1 and len(exact["tools"]) == 1
+            floor, = exact["tools"]
+            assert floor["name"] == "create_floor_by_points" and floor["parameters"]
+            assert "next" not in exact
+        names = ["create_wall", "missing_name", floor["name"], "create_wall", "unknown_name"]
+        inspect = await call(client, "tools", names=names, detail="brief", limit=1)
+        wall = (await call(client, "tools", query=names[0]))["tools"][0]
+        assert inspect["tools"] == [wall, floor, wall] and inspect["matched"] == 3
+        assert inspect["unknown"] == ["missing_name", "unknown_name"]
+        for bad in ({"names": names, "query": ""}, {"names": []}, {"names": ["t"] * 21}, {"names": [5]},
+                    {"names": ["  "]}, {"names": "create_wall"}, {"detail": "low"}):
+            assert (await call(client, "tools", **bad))["code"] == "invalid_arguments"
+    assert not revit.requests and not model.requests and not Ledger().recent() and not host.service.threads
+
+
+def pack(name, **kwargs):
+    return SolidifiedTool(name=name, display_name="", description=kwargs.pop("description", ""),
+                          code_template="return 0;", parameters=[], **kwargs)
+
+
+def test_bm25_frequency_length_and_cjk():
+    assert list(tool_words("create_floor 地板面 线")) == ["create", "floor", "地", "板", "面", "地板", "板面", "线"]
+    tools = [pack("a", description="quartz"), pack("b", description="quartz " + "other " * 40),
+             pack("c", applies_when=["quartz"]), pack("d", tags=["石材"]), pack("e", source_query="独特")]
+    assert [t.name for t in ranked_tools(tools, "quartz").matches] == ["c", "a", "b"]
+    assert ranked_tools(tools, "石材").matches == [tools[3]]
+    assert ranked_tools(tools, "独特").matches == [tools[4]]
+    # A rare term wins over a common one. The query counts each term once.
+    assert ranked_tools(tools, "quartz quartz quartz d").matches[0].name == "d"
+
+
+@pytest.mark.anyio
+async def test_catalogue_floor_nearest_health_and_brief(server, monkeypatch):
+    host = server()
+    store = host.h.ports.revit.store
+    first = pack("joint", description="  Seam\n   weld  ", applies_when=["填充区域"], execution_count=9, failure_count=1)
+    first.parameters = [{"name": "level", "default": "L1"}, {"name": "width", "type": "int"},
+                        {"name": "label", "required": False}, {"name": "height", "type": "int"}]
+    broken = [pack("broken", description="seam weld", failure_count=2),
+              pack("invalid", tags=["seam"], validation_errors=["bad slot"]),
+              pack("excluded", source_query="seam weld", not_for=["SEAM weld"])]
+    monkeypatch.setattr(store, "list_tools", lambda: [first, *broken, pack("copper"), pack("iron"), pack("gold")])
+    async with connect(host) as client:
+        brief = {"name": "joint", "description": "Seam weld", "params": ["width", "height", "level?", "label?"],
+                 "writes": True, "careful": True, "runs": 9, "failures": 1}
+        for query in ("seam weld copper iron", "seam weld copper iron copper copper"):
+            result = await call(client, "tools", query=query, detail="brief")
+            assert result["tools"] == [brief] and result["hidden_unhealthy"] == 3
+            assert "none_fit" not in result and "next" not in result
+        assert (await call(client, "tools", query="填充区域", detail="brief"))["tools"] == [brief]
+        miss = await call(client, "tools", query="seam weld copper iron gold")
+        assert miss["tools"] == [] and miss["matched"] == 0 and miss["none_fit"]
+        assert len(miss["nearest"]) == 3 and miss["hidden_unhealthy"] == 3
+        assert all(row["name"] in {"joint", "copper", "iron", "gold"} and "params" in row
+                   and "parameters" not in row for row in miss["nearest"])
+        assert all(word in miss["next"] for word in ("No installed tool", "nearest", "harness_code", "considered"))
+        nothing = await call(client, "tools", query="zxyzzzz")
+        assert nothing["none_fit"] and not nothing["tools"] and nothing["nearest"] == []
+        assert len((await call(client, "tools", names=[t.name for t in broken]))["tools"]) == 3
+
+
+@pytest.mark.anyio
+async def test_size_hint_only_for_large_catalogue(server):
+    async with connect(server()) as client:
+        full = await call(client, "tools", query="create", limit=50)
+        assert len(line_json(full)) > 20_000
+        assert full["next"] == "Use detail brief to scan and names to read full parameters."
+        assert "next" not in await call(client, "tools", query="create", limit=1)
+        assert "next" not in await call(client, "tools", limit=50)
+        brief = await call(client, "tools", query="create", limit=50, detail="brief")
+        assert "next" not in brief and len(line_json(brief)) < 20_000
+        assert all(set(row) == {"name", "description", "params", "writes", "careful"} for row in brief["tools"])
+        assert [r["name"] for r in brief["tools"]] == [r["name"] for r in full["tools"]]

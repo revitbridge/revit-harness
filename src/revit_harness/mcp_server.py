@@ -27,8 +27,8 @@ from revit_harness.context import RawContext, context_error
 from revit_harness.document_changes import read_status
 from revit_harness.driver import raise_for_status, repeat_advice
 from revit_harness.cards import (
-    CODE_LIMITS, VALUE_LIMITS, CodeSpec, OpenViewSpec, bound_card, bound_prompt, code_deletes, code_lingers,
-    code_opaque, csharp_lines, escape_controls, line_json, positive_zeros, wrapped_field,
+    CODE_LIMITS, EXPECT_HELP, VALUE_LIMITS, CodeSpec, Expectations, OpenViewSpec, bound_card, bound_prompt,
+    code_deletes, code_lingers, code_opaque, csharp_lines, escape_controls, line_json, positive_zeros, wrapped_field,
 )
 from revit_harness.errors import ApiError
 from revit_harness.events import TOOL_ERROR_TEXT
@@ -98,7 +98,7 @@ DELEGATE_HOST_FAILURES = frozenset({
 })
 DELEGATE_RETRY = frozenset({
     "approval_mode_pending", "approval_mode_unanswered", "card_changed", "document_changed", "form_changed",
-    "form_limit", "images_disabled", "invalid_answers", "invalid_approval_reply", "invalid_arguments",
+    "expect_required", "form_limit", "images_disabled", "invalid_answers", "invalid_approval_reply", "invalid_arguments",
     "invalid_message", "invalid_spec", "lean_needs_person", "no_open_form", "selection_changed",
     "sessions_full", "turn_in_progress", "turn_interrupted", "unknown_element", "unknown_profile", "unknown_session",
 })
@@ -495,6 +495,8 @@ class Code(Arguments):
                                    "description, default, unit}. Every parameter needs a default: the first run "
                                    "uses the defaults, so set them to this request's values. " + VALUE_LIMITS)
     session_id: str | None = Field(None, description=SESSION_ID + " Omit to use a new session.")
+    expect: Expectations = Field(default_factory=list, description="Required under a grant for every change in this "
+                                 "conversation. The harness checks signed category count changes. " + EXPECT_HELP)
 
 
 class Tools(Arguments):
@@ -505,6 +507,11 @@ class Tools(Arguments):
                               "descriptions; the best matches come first. Omit to list tools by name.")
     limit: int = Field(TOOLS_LIMIT, ge=1, le=TOOLS_MAX, description=f"How many tools to return, 1 to {TOOLS_MAX}. "
                                                                     f"Default {TOOLS_LIMIT}.")
+    names: list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]] = Field(
+        default_factory=list, min_length=1, max_length=20,
+        description="Inspect these names in order with full parameters. Omit query. Unknown names appear in unknown.")
+    detail: Literal["brief", "full"] = Field("full", description="Use brief to scan parameter names. Exact names "
+                                            "and names always return full parameters.")
 
 
 class ReviewTools(Arguments):
@@ -576,7 +583,13 @@ DELEGATE_DESCRIPTIONS = {
           "The harness reviews and compiles the code. A successful run saves the tool for designer review.",
 }
 TOOL_ROWS = {"type": "array", "items": {"type": "object", "required": ["name", "description"],
-                                        "properties": {"name": {"type": "string"}, "description": {"type": "string"}}}}
+                                        "properties": {"name": {"type": "string"}, "description": {"type": "string"},
+                                                       "single_use": {"type": "boolean"}}}}
+COUNT_CHECKS = {"type": "array", "maxItems": 5, "items": {
+    "type": "object", "required": ["category", "expected", "actual", "passed"],
+    "properties": {"category": {"type": "string"}, "expected": {"type": "integer"},
+                   "actual": {"type": ["integer", "null"]}, "passed": {"type": "boolean"}}},
+    "description": "Signed category count changes. A missing final count is null."}
 PARAMETER_ROWS = {"type": "array", "description": "The tool's declared parameters.", "items": {
     "type": "object", "required": ["name", "type", "required"],
     "properties": {"name": {"type": "string"}, "type": {"type": "string"}, "unit": {"type": "string"},
@@ -585,12 +598,15 @@ PARAMETER_ROWS = {"type": "array", "description": "The tool's declared parameter
 NEAREST_ROWS = {"type": "array", "items": {"type": "object", "required": ["name", "description", "parameters"],
                                            "properties": {"name": {"type": "string"}, "description": {"type": "string"},
                                                           "parameters": PARAMETER_ROWS}}}
+NAMES = {"type": "array", "items": {"type": "string"}}
+BRIEF_FIELDS = {"params": NAMES, "runs": {"type": "integer"}, "failures": {"type": "integer"}}
 TOOLS_RESULT = {
     "type": "object",
     "required": ["tools", "total", "matched", "text"],
     "properties": {
         "tools": {"type": "array", "items": {
-            "type": "object", "required": ["name", "description", "writes", "careful", "parameters"],
+            "type": "object", "required": ["name", "description", "writes", "careful"],
+            "oneOf": [{"required": ["parameters"]}, {"required": ["params"]}],
             "properties": {"name": {"type": "string"}, "description": {"type": "string"},
                            "writes": {"type": "boolean", "description": "False for a tool that only reads."},
                            "careful": {"type": "boolean", "description": "A write that is hard to undo: under the "
@@ -601,13 +617,18 @@ TOOLS_RESULT = {
                            "pending_review": {"type": "boolean", "description": "A newly written tool the designer "
                                               "has not yet kept or discarded."},
                            "kept": {"type": "boolean", "description": "The current user template matches its kept digest."},
-                           "parameters": PARAMETER_ROWS}}},
+                           "parameters": PARAMETER_ROWS, **BRIEF_FIELDS, "single_use": {"type": "boolean"}}}},
+        "unknown": NAMES, "hidden_unhealthy": {"type": "integer"}, "none_fit": {"type": "boolean"},
+        "nearest": {"type": "array", "maxItems": 3, "items": {
+            "type": "object", "required": ["name", "description", "writes", "careful", "params"],
+            "properties": {"name": {"type": "string"}, "description": {"type": "string"},
+                           "writes": {"type": "boolean"}, "careful": {"type": "boolean"}, **BRIEF_FIELDS}}},
+        "next": {"type": "string"},
         "total": {"type": "integer", "description": "Installed tools."},
         "matched": {"type": "integer", "description": "Tools that matched the query; total without a query."},
         "text": {"type": "string"},
     },
 }
-NAMES = {"type": "array", "items": {"type": "string"}}
 ASK_OPTIONS = {"type": "array", "items": {
     "type": "object", "required": ["decision", "label", "description"],
     "properties": {"decision": {"enum": ["once", "conversation", "decline"]},
@@ -736,7 +757,7 @@ FIELD_HINTS = {
     Call: {"derived": "derived is a list of parameter names.",
            "parameters": "Put the tool's values in params."},
     Code: {"considered": "considered is a list of strings, each 'tool_name: why it does not fit', "
-                         f"with a reason of at least {MIN_REASON_CHARS} characters."},
+                         f"with a reason of at least {MIN_REASON_CHARS} characters.", "expect": EXPECT_HELP},
 }
 
 
@@ -878,6 +899,10 @@ class MCPHost:
             # One flat object: clients that turn the schema into their own tool declaration
             # dropped every field outside an allOf, so their model never saw "message".
             schema = model.model_json_schema()
+            if model is Code:
+                # Keep the three count shapes inside the optional field for flat-schema clients.
+                shapes = schema.pop("$defs")
+                schema["properties"]["expect"]["items"] = {"oneOf": list(shapes.values())}
             description = " ".join(schema.pop("description").split())
             if self.route == "delegate":
                 description = DELEGATE_DESCRIPTIONS.get(model, description)
@@ -898,6 +923,8 @@ class MCPHost:
             elif model is ChatConfirm:
                 output = {**output, "properties": {**output["properties"], "chat_approved": {"type": "boolean"},
                           "designer_reply": {"type": "string", "maxLength": 400}}}
+            if model in (Code, Confirm, ChatConfirm):
+                output = {**output, "properties": {**output["properties"], "checks": COUNT_CHECKS}}
             if self.chat_approval and model in (Call, Code, ChatConfirm):
                 properties = {**output["properties"], "ask_options": ASK_OPTIONS}
                 if adapter.question_tool:
@@ -1028,7 +1055,7 @@ class MCPHost:
                 project = ctx.lifespan_context.project
                 result["project_label"] = project.label if project else None
                 if pending := await self.pending_tools():
-                    result["tools_to_review"] = [{"name": row["name"], "description": row["description"]} for row in pending]
+                    result["tools_to_review"] = [new_tools.review_summary(row) for row in pending]
                 if self.agent_reviewed:
                     result["agent_reviewed"] = list(self.agent_reviewed)
         except Exception as exc:
@@ -1425,7 +1452,9 @@ class MCPHost:
                         self.asking.get()["review"] = self.batch_review(card)
                         result.update(confirm={"allowed": False}, refusal=AGENT_REVIEW)
             elif isinstance(args, Code):
-                request = args.model_dump(exclude={"session_id"})
+                if not args.expect and await self.wide_scope(ctx, 1) == "conversation":
+                    raise ApiError(422, "expect_required", "The conversation grant requires an expected count change.")
+                request = args.model_dump(exclude={"session_id"}, exclude_unset=True)
                 token = self.confirming.set(sid)  # an approval ticket is bound to the session given, if any
                 try:
                     result = await self.consume(ctx, self.service.code(request, sid))
@@ -1460,6 +1489,8 @@ class MCPHost:
             if isinstance(args, Decline) or result.get("refusal") == "declined":
                 self.drop_chat_tickets(sid)
             result = self.present(result)
+            if checks := (result.get("execution") or {}).get("checks"):
+                result["checks"] = checks
             if card := result.get("card"):
                 try:
                     bound_card(card, clean=self.redactor.clean)
@@ -1512,18 +1543,47 @@ class MCPHost:
 
     def tools(self, args):
         """The installed tools as a calling agent needs them. Reads pack files only."""
-        installed = self.h.ports.revit.store.list_tools()
+        if args.names and args.query is not None:
+            raise ApiError(422, "invalid_arguments", "Use names or query, not both.")
+        revit = self.h.ports.revit
+        installed = revit.store.list_tools()
+        single = new_tools.single_use_names(getattr(revit, "new_tools", None), revit.store, installed)
         query = " ".join((args.query or "").split())
-        matched = ranked_tools(installed, query) if query else sorted(installed, key=lambda tool: tool.name)
+        by_name = {tool.name.casefold(): tool for tool in installed}
+        exact = by_name.get(query.casefold().replace(" ", "_"))
+        search = None
+        extra = {}
+        if args.names:
+            matched = [by_name[name.casefold()] for name in args.names if name.casefold() in by_name]
+            extra["unknown"] = [name for name in args.names if name.casefold() not in by_name]
+        elif exact:
+            matched = [exact]
+        else:
+            visible = [tool for tool in installed if tool.name not in single]
+            if query:
+                search = ranked_tools(visible, query)
+                matched = search.matches
+                extra["hidden_unhealthy"] = search.hidden_unhealthy
+            else:
+                matched = sorted(visible, key=lambda tool: tool.name)
+
         excluded = self.exclusions() or ()
         records = self.review_records()
         pending, _ = records
-        rows = []
-        for tool in matched[:args.limit]:
+
+        def listing(tool, brief):
             status = self.user_review(tool.name, records)
             why = self.careful(None, tool.name, status)
             builtin = status == (None, False)  # Only built-ins need neither a keep nor additional review.
             row = {**tool_row(tool), "writes": not (builtin and tool.read_only), "careful": why is not None}
+            if brief:
+                params = sorted(row.pop("parameters"), key=lambda p: not p["required"])
+                row["params"] = [p["name"] + ("" if p["required"] else "?") for p in params]
+                if not builtin:
+                    row.update(runs=tool.execution_count, failures=tool.failure_count)
+                return row
+            if tool.name in single:
+                row["single_use"] = True
             if tool.name == "get_element_geometry" and builtin:
                 for param in row["parameters"]:
                     if param["name"] == "element_id":
@@ -1539,15 +1599,31 @@ class MCPHost:
                 row["careful_reason"] = why
             if pending and tool.name.casefold() in pending:
                 row["pending_review"] = True
-            rows.append(row)
-        shown = f"{len(rows)} of {len(matched)} matching tools" if query else f"{len(rows)} of {len(installed)} installed tools"
+            return row
+
+        brief = args.detail == "brief" and not (args.names or exact)
+        rows = [listing(tool, brief) for tool in (matched if args.names else matched[:args.limit])]
+        kind = "matching" if query or args.names else "installed"
+        shown = f"{len(rows)} of {len(matched)} {kind} tools"
         text = (f"{shown}. {VALUE_LIMITS} {CODE_LIMITS} Call one with harness_call and its declared parameters. "
                 "If none fits, write the code and submit it with harness_code.")
-        return {"tools": rows, "total": len(installed), "matched": len(matched), "text": text}
+        result = {"tools": rows, "total": len(installed), "matched": len(matched), "text": text, **extra}
+        if search and not matched:
+            result.update(none_fit=True, nearest=[listing(tool, True) for tool in search.nearest],
+                          next="No installed tool matches these words. Check nearest. If none fits, write the code "
+                               "with harness_code and list those tools in considered.")
+        elif search and len(line_json(result)) > 20_000:
+            result["next"] = "Use detail brief to scan and names to read full parameters."
+        return result
 
     def next_step(self, result):
         """What the calling agent does next, in one line, for a result that needs a next step. The
         same rules are in the server instructions; a client may not show those."""
+        if result.get("code") == "expect_required":
+            return EXPECT_HELP
+        if result.get("code") in ("expect_mismatch", "expect_unverified"):
+            return ("The model was changed. The run was not undone and the tool was NOT saved. "
+                    "Inspect the model and the checks, then correct the change in your own loop.")
         if result.get("stop_code") in (*DELEGATE_END, CLIENT_APPROVES):
             return result["next"]
         steps = []
@@ -1820,6 +1896,11 @@ class MCPHost:
         if isinstance(origin, ChatConfirm) and (origin.has_reply or self.asking.get().get("chat_ticket")):
             stale = True
         wide = await self.wide_scope(ctx, count)
+        if wide == "conversation" and isinstance(spec, CodeSpec) and not spec.expect:
+            # A grant starting after proposal cannot replace the original personal approval.
+            pending = self.service.pending_decision(self.session_argument())
+            if not pending or not pending.planner_card:
+                stale = True
         project_grant = wide == "project"
         in_force = self.service.grant_budget.covers(count)
         box = self.asking.get()
@@ -2219,7 +2300,7 @@ class MCPHost:
         """The designer keeps or discards newly written tools. Revit is never contacted."""
         pending = await self.pending_tools()
         names = [row["name"] for row in pending]
-        listed = [{"name": row["name"], "description": row["description"]} for row in pending]
+        listed = [new_tools.review_summary(row) for row in pending]
 
         def result(text, kept=(), discarded=(), not_deleted=None, **extra):
             settled = {*kept, *discarded, *(not_deleted or {})}
@@ -2256,7 +2337,8 @@ class MCPHost:
         shown = pending[:MAX_REVIEW_TOOLS]
         keys = {f"t{number}": row["name"] for number, row in enumerate(shown, 1)}
         options = [{"const": key, "title": escape_controls(
-            _prompt_redact(f"{row['name']} - {row['description']}", self.redactor), max_length=200)}
+            _prompt_redact(f"{row['name']} - " + ("(single use) " if row.get("single_use") else "")
+                           + row["description"], self.redactor), max_length=200)}
                    for key, row in zip(keys, shown)]
         schema = {"type": "object", "required": ["keep"], "properties": {"keep": {
             "type": "array", "title": "Keep these tools", "items": {"anyOf": options}, "default": list(keys)}}}

@@ -6,7 +6,7 @@
     "harness_confirm": "confirm",
     "harness_decline": "turn",
     "harness_status": "status",
-    "harness_code": "chat",
+    "harness_code": "code",
     "harness_review_tools": "turn",
     "harness_tools": "tools"
   },
@@ -149,6 +149,9 @@
               },
               "description": {
                 "type": "string"
+              },
+              "single_use": {
+                "type": "boolean"
               }
             }
           },
@@ -180,6 +183,9 @@
               },
               "description": {
                 "type": "string"
+              },
+              "single_use": {
+                "type": "boolean"
               }
             }
           },
@@ -465,6 +471,9 @@
               },
               "description": {
                 "type": "string"
+              },
+              "single_use": {
+                "type": "boolean"
               }
             }
           },
@@ -496,6 +505,9 @@
               },
               "description": {
                 "type": "string"
+              },
+              "single_use": {
+                "type": "boolean"
               }
             }
           },
@@ -647,6 +659,37 @@
         "designer_reply": {
           "type": "string",
           "maxLength": 400
+        },
+        "checks": {
+          "type": "array",
+          "maxItems": 5,
+          "items": {
+            "type": "object",
+            "required": [
+              "category",
+              "expected",
+              "actual",
+              "passed"
+            ],
+            "properties": {
+              "category": {
+                "type": "string"
+              },
+              "expected": {
+                "type": "integer"
+              },
+              "actual": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "passed": {
+                "type": "boolean"
+              }
+            }
+          },
+          "description": "Signed category count changes. A missing final count is null."
         },
         "ask_options": {
           "type": "array",
@@ -846,6 +889,9 @@
                   },
                   "description": {
                     "type": "string"
+                  },
+                  "single_use": {
+                    "type": "boolean"
                   }
                 }
               },
@@ -873,6 +919,9 @@
                   },
                   "description": {
                     "type": "string"
+                  },
+                  "single_use": {
+                    "type": "boolean"
                   }
                 }
               },
@@ -1106,6 +1155,9 @@
               },
               "description": {
                 "type": "string"
+              },
+              "single_use": {
+                "type": "boolean"
               }
             }
           }
@@ -1176,8 +1228,7 @@
               "name",
               "description",
               "writes",
-              "careful",
-              "parameters"
+              "careful"
             ],
             "properties": {
               "name": {
@@ -1239,8 +1290,35 @@
                     }
                   }
                 }
+              },
+              "params": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "runs": {
+                "type": "integer"
+              },
+              "failures": {
+                "type": "integer"
+              },
+              "single_use": {
+                "type": "boolean"
               }
-            }
+            },
+            "oneOf": [
+              {
+                "required": [
+                  "parameters"
+                ]
+              },
+              {
+                "required": [
+                  "params"
+                ]
+              }
+            ]
           }
         },
         "total": {
@@ -1252,6 +1330,61 @@
           "description": "Tools that matched the query; total without a query."
         },
         "text": {
+          "type": "string"
+        },
+        "unknown": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "hidden_unhealthy": {
+          "type": "integer"
+        },
+        "none_fit": {
+          "type": "boolean"
+        },
+        "nearest": {
+          "type": "array",
+          "maxItems": 3,
+          "items": {
+            "type": "object",
+            "required": [
+              "name",
+              "description",
+              "writes",
+              "careful",
+              "params"
+            ],
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "description": {
+                "type": "string"
+              },
+              "writes": {
+                "type": "boolean"
+              },
+              "careful": {
+                "type": "boolean"
+              },
+              "params": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "runs": {
+                "type": "integer"
+              },
+              "failures": {
+                "type": "integer"
+              }
+            }
+          }
+        },
+        "next": {
           "type": "string"
         }
       }
@@ -1394,6 +1527,9 @@
               },
               "description": {
                 "type": "string"
+              },
+              "single_use": {
+                "type": "boolean"
               }
             }
           },
@@ -1425,6 +1561,9 @@
               },
               "description": {
                 "type": "string"
+              },
+              "single_use": {
+                "type": "boolean"
               }
             }
           },
@@ -1569,6 +1708,385 @@
             "type": "object"
           },
           "description": "Calls, tokens and milliseconds grouped by role and model. Session totals on status."
+        },
+        "ask_options": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "decision",
+              "label",
+              "description"
+            ],
+            "properties": {
+              "decision": {
+                "enum": [
+                  "once",
+                  "conversation",
+                  "decline"
+                ]
+              },
+              "label": {
+                "type": "string"
+              },
+              "description": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    },
+    "code": {
+      "type": "object",
+      "required": [
+        "session_id",
+        "state",
+        "text",
+        "usage"
+      ],
+      "properties": {
+        "session_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Use this ID for follow-up calls."
+        },
+        "state": {
+          "enum": [
+            "answered",
+            "card",
+            "form",
+            "error",
+            "partial"
+          ]
+        },
+        "text": {
+          "type": "string",
+          "description": "Assistant reply, execution report or error detail."
+        },
+        "card": {
+          "type": "object",
+          "description": "Engine spec, displayed card, reconciliation and confirmation policy."
+        },
+        "form": {
+          "type": "object",
+          "description": "Open questions, option labels and IDs."
+        },
+        "execution": {
+          "type": "object",
+          "description": "Revit execution receipt."
+        },
+        "last_tool_error": {
+          "type": "string",
+          "description": "Bounded error from the last tool run if it failed."
+        },
+        "stop_code": {
+          "enum": [
+            "planner_budget",
+            "no_tool_fits",
+            "planner_output_cut",
+            "model_calls",
+            "coder_not_configured",
+            "invalid_args",
+            "model_not_configured",
+            "provider_error",
+            "empty_reply",
+            "lean_unsupported",
+            "turn_budget",
+            "no_vision_model",
+            "request_failed"
+          ],
+          "description": "Delegate planning stopped. Follow next."
+        },
+        "results": {
+          "type": "array",
+          "description": "Ordered batch receipts or errors. Writes stop at the first failure.",
+          "items": {
+            "type": "object",
+            "required": [
+              "tool"
+            ],
+            "anyOf": [
+              {
+                "required": [
+                  "params"
+                ]
+              },
+              {
+                "required": [
+                  "cut",
+                  "preview"
+                ]
+              }
+            ],
+            "properties": {
+              "tool": {
+                "type": "string"
+              },
+              "params": {
+                "type": "object"
+              },
+              "index": {
+                "type": "integer"
+              },
+              "status": {
+                "enum": [
+                  "done",
+                  "failed",
+                  "not_run"
+                ]
+              },
+              "cut": {
+                "const": true
+              },
+              "preview": {
+                "type": "string",
+                "description": "Bounded JSON of the full entry."
+              },
+              "evidence_warning": {
+                "type": "string"
+              },
+              "execution": {
+                "type": "object"
+              },
+              "error": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "confirm": {
+          "type": "object",
+          "description": "On refusal, the decision and its reason code."
+        },
+        "new_tools": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "name",
+              "description"
+            ],
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "description": {
+                "type": "string"
+              },
+              "single_use": {
+                "type": "boolean"
+              }
+            }
+          },
+          "description": "Tools written and saved in this turn, pending the designer's review."
+        },
+        "review": {
+          "type": "object",
+          "description": "With agent_review_required: the tool, its parameters, counts where known and why the card needs your review."
+        },
+        "agent_reviewed": {
+          "type": "boolean",
+          "description": "This change ran on the calling agent's review."
+        },
+        "granted": {
+          "type": "boolean",
+          "description": "This change ran under the designer's standing grant."
+        },
+        "tools_to_review": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "name",
+              "description"
+            ],
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "description": {
+                "type": "string"
+              },
+              "single_use": {
+                "type": "boolean"
+              }
+            }
+          },
+          "description": "New tools awaiting the designer's keep-or-discard choice."
+        },
+        "kept": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "discarded": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "still_pending": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "no_tool_fits": {
+          "type": "boolean",
+          "description": "No installed tool can do the request: write the code and submit it with harness_code."
+        },
+        "nearest_tools": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "name",
+              "description",
+              "parameters"
+            ],
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "description": {
+                "type": "string"
+              },
+              "parameters": {
+                "type": "array",
+                "description": "The tool's declared parameters.",
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "name",
+                    "type",
+                    "required"
+                  ],
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "type": {
+                      "type": "string"
+                    },
+                    "unit": {
+                      "type": "string"
+                    },
+                    "required": {
+                      "type": "boolean",
+                      "description": "False when the default is used if omitted."
+                    },
+                    "default": {},
+                    "description": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "description": "When the planner did not settle (no_tool_fits, planner_budget, planner_output_cut, the model-call limit): the closest installed tools with their parameters, for harness_call or for considered."
+        },
+        "no_tool_reason": {
+          "type": "string"
+        },
+        "next": {
+          "type": "string",
+          "description": "What to do next, in one line, when the result needs a next step."
+        },
+        "repeated_run": {
+          "type": "boolean",
+          "description": "The planner only asked again for a tool that already ran in this session; earlier_result holds its result."
+        },
+        "earlier_result": {
+          "type": "object",
+          "description": "With repeated_run: the tool, its parameters and the result of the earlier execution."
+        },
+        "planner_budget": {
+          "type": "boolean",
+          "description": "The planner was stopped at its time budget. Do not send the request again: use harness_call or harness_code."
+        },
+        "budget_s": {
+          "type": "number",
+          "description": "With planner_budget: the budget in seconds."
+        },
+        "ran_tools": {
+          "type": "array",
+          "description": "Reads that ran in this turn before the planner was stopped, with their results as JSON text.",
+          "items": {
+            "type": "object",
+            "required": [
+              "tool",
+              "result"
+            ],
+            "properties": {
+              "tool": {
+                "type": "string"
+              },
+              "result": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "code": {
+          "type": "string",
+          "description": "Machine-readable reason for an error, refusal or stopped planner."
+        },
+        "not_deleted": {
+          "type": "object",
+          "description": "Discarded names whose pack was left alone, with the reason."
+        },
+        "not_kept": {
+          "type": "object",
+          "description": "Tools still pending review, with the reason each keep failed."
+        },
+        "errors": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "usage": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          },
+          "description": "Calls, tokens and milliseconds grouped by role and model. Session totals on status."
+        },
+        "checks": {
+          "type": "array",
+          "maxItems": 5,
+          "items": {
+            "type": "object",
+            "required": [
+              "category",
+              "expected",
+              "actual",
+              "passed"
+            ],
+            "properties": {
+              "category": {
+                "type": "string"
+              },
+              "expected": {
+                "type": "integer"
+              },
+              "actual": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "passed": {
+                "type": "boolean"
+              }
+            }
+          },
+          "description": "Signed category count changes. A missing final count is null."
         },
         "ask_options": {
           "type": "array",

@@ -19,6 +19,7 @@ from tests.test_mcp_server import LEVEL_FORM, anyio_backend, call, connect, serv
 from tests.test_planner_budget import stall
 from tests.test_project_grants import designer as designer_client
 from tests.test_session_results import declared_reader, run_turn
+from tests.test_tool_search import check_t41_fields
 from tests.test_write_code import ARGS, MARK, call as call_code, checked, compiling, ran, tool_names
 
 
@@ -52,7 +53,7 @@ async def test_direct_output_schemas_match_route_fixture_commit(server):
     del status["oneOf"][1]["properties"]["agent_reviewed"]
     async with connect(server(no_chat_approval=True)) as client:
         tools = (await client.list_tools()).tools
-    assert {t.name: t.output_schema for t in tools} == {k: schemas[v] for k, v in baseline["tools"].items()}
+    assert check_t41_fields(tools) == {k: schemas[v] for k, v in baseline["tools"].items()}
 
 
 @pytest.mark.anyio

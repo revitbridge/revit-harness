@@ -12,6 +12,7 @@ from revit_bridge.spec.models import TaskSpec
 
 from revit_harness import packs, views
 from revit_harness.call_timing import ExecutionTiming, timed
+from revit_harness.code_checks import CountedCode, CountedLedger
 from revit_harness.errors import ApiError, revit_unreachable
 from revit_harness.document_changes import execution_ledger
 from revit_harness.new_tools import NewTools
@@ -81,7 +82,10 @@ class LocalRevit:
         return await checking.check_code(await self.client(), code, parameters)
 
     async def run_code(self, *, client: RevitClient, code: str, parameters: list, token: str):
-        return await run_code(gate=self.gate, ledger=execution_ledger(self.ledger), client=client, code=code, parameters=parameters,
+        ledger = execution_ledger(self.ledger)
+        if isinstance(client, CountedCode):
+            ledger = CountedLedger(ledger, client)
+        return await run_code(gate=self.gate, ledger=ledger, client=client, code=code, parameters=parameters,
                               token=token, host=self.host, scope=self.scope)
 
     async def disconnect(self):

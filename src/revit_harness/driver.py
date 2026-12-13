@@ -2,6 +2,7 @@
 import re
 
 from revit_harness.errors import ApiError
+from revit_harness.new_tools import review_summary
 from revit_harness.session import MAX_MESSAGE_CHARS
 
 
@@ -74,7 +75,7 @@ def outcome(harness, session, turn_events, *, redactor) -> dict:
             result[event.name] = event.data
             saved = event.data.get("saved_tool") if isinstance(event.data, dict) else None
             if isinstance(saved, dict) and saved.get("saved") is True:
-                result["new_tools"] = [{"name": saved["name"], "description": saved["description"]}]
+                result["new_tools"] = [review_summary(saved)]
         elif event.name == "no_tool_fits":
             result.update(no_tool_fits=True, nearest_tools=event.data["nearest_tools"],
                           no_tool_reason=event.data["reason"])

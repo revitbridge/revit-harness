@@ -1,6 +1,9 @@
 """Pack lookups, snapshot validation and execution results shared by Revit ports."""
+import math
 import re
+from collections import Counter
 from copy import deepcopy
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
@@ -145,7 +148,7 @@ def tool_listing(tool, store: ToolStore, *, catalog: bool = False) -> dict:
 
 
 DESCRIPTION_CHARS = 300
-_WORD = re.compile(r"[a-z0-9]+|[\u3400-\u9fff]")
+_WORD = re.compile(r"[a-z0-9]+|[\u3400-\u9fff]+")
 
 
 def _trimmed(text: object, limit: int) -> str:
@@ -179,23 +182,62 @@ STOP_WORDS = frozenset("a an the of on in to with and or for by at from into bet
                        "is are be it its as given new revit model element elements".split())
 
 
-def tool_words(text: str) -> set[str]:
-    return set(_WORD.findall(str(text).casefold())) - STOP_WORDS
+def tool_words(text: str):
+    """Keep repetitions for BM25. Bigrams never span punctuation or field boundaries."""
+    for word in _WORD.findall(text.casefold()):
+        if not word.isascii():
+            yield from word
+            for left, right in zip(word, word[1:]):
+                yield left + right
+        elif word not in STOP_WORDS:
+            yield word
 
 
-def ranked_tools(tools, query: str) -> list:
-    """The tools that share a word with ``query``, most shared words first, then by name. A tool
-    whose name contains the whole query comes before the rest."""
-    wanted = tool_words(query)
-    whole = "_".join(str(query).casefold().split())
-    scored = []
+def _frequencies(tool):
+    double = " ".join([tool.name, *(tool.applies_when or ())])
+    normal = " ".join([tool.display_name or "", tool.description or "", *(tool.tags or ()), tool.source_query or ""])
+    return Counter(tool_words(f"{double} {double} {normal}"))
+
+
+@dataclass
+class ToolSearch:
+    matches: list
+    nearest: list
+    hidden_unhealthy: int
+
+
+def ranked_tools(tools, query: str) -> ToolSearch:
+    """BM25 over the eligible packs, breaking ties by name. Only positive scores are suggestions."""
+    wanted = set(tool_words(query))
+    folded = query.casefold()
+    documents = []
+    frequency = Counter()
+    hidden = 0
     for tool in tools:
-        hits = len(wanted & tool_words(" ".join([tool.name, tool.display_name or "", tool.description or "",
-                                                 *(tool.applies_when or ())])))
-        named = bool(whole) and whole in tool.name.casefold()
-        if hits or named:
-            scored.append((not named, -hits, tool.name, tool))
-    return [row[-1] for row in sorted(scored, key=lambda row: row[:3])]
+        if (tool.failure_count >= 2 or tool.validation_errors
+                or any(phrase.casefold() in folded for phrase in tool.not_for or ())):
+            hidden += 1
+            continue
+        counts = _frequencies(tool)
+        frequency.update(counts.keys())
+        documents.append((tool, counts))
+    n = len(documents)
+    if not n or not wanted:
+        return ToolSearch([], [], hidden)
+    average = sum(counts.total() for _, counts in documents) / n or 1
+    idf = {term: math.log1p((n - frequency[term] + 0.5) / (frequency[term] + 0.5)) for term in sorted(wanted)}
+    k1, b = 1.5, 0.75
+    scores = []
+    for tool, counts in documents:
+        hits = len(wanted.intersection(counts))
+        if hits:
+            norm = k1 * (1 - b + b * counts.total() / average)
+            score = sum(weight * (k1 + 1) * tf / (tf + norm)
+                        for term, weight in idf.items() if (tf := counts[term]))
+            scores.append((score, tool, hits))
+    scores.sort(key=lambda row: (-row[0], row[1].name))
+    return ToolSearch([tool for _, tool, hits in scores if 2 * hits >= len(wanted)],
+                      [tool for _, tool, _ in scores[:3]], hidden)
 
 
 def list_packs(store: ToolStore, *, catalog: bool = False) -> list[dict]:

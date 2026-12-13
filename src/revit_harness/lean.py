@@ -248,7 +248,7 @@ class Turn:
         if not self.agent:
             return {}
         try:
-            rows = await asyncio.to_thread(written_code.nearest_tools, current().revit.store,
+            rows = await asyncio.to_thread(written_code.nearest_tools, current().revit,
                                            self.session.request_text, "", [])
         except Exception:
             rows = []
@@ -506,7 +506,7 @@ async def _no_tool_fits(args, session, fact_sources=None):
             raise ValueError(f"facts must name at most {CODER_FACTS} available host sources.")
     else:
         reason = one_line(reason, 300)
-    nearest = await asyncio.to_thread(written_code.nearest_tools, current().revit.store, session.request_text,
+    nearest = await asyncio.to_thread(written_code.nearest_tools, current().revit, session.request_text,
                                       reason, considered[:written_code.MAX_CONSIDERED])
     found = {"reason": reason, "nearest_tools": nearest}
     if fact_sources is not None:

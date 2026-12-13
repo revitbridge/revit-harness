@@ -1,0 +1,203 @@
+"""Expectations on submitted code, checked against the private TCP fake."""
+import json
+
+import pytest
+from revit_bridge.evidence.ledger import Ledger
+
+from revit_harness import mcp_server
+from revit_harness.written_code import hard_coded_targets
+from tests.fake_revit import FakeRevit
+from tests.test_mcp_server import anyio_backend, connect, server
+from tests.test_write_code import ARGS, DELETING, MARK, accepting, call, checked, compiling, ran
+
+
+EXPECT = [{"category": "OST_Walls", "added": 2}, {"category": "OST_Doors", "deleted": 1},
+          {"category": "OST_Floors", "unchanged": True}]
+
+
+def live_counts(revit, *, fail=None):
+    counts = {"OST_Walls": (5, 7), "OST_Doors": (6, 5), "OST_Floors": (1, 1)}
+    original, observations = revit.handler, []
+
+    def handler(request):
+        code = request.get("params", {}).get("code", "")
+        if request["method"] == "send_code_to_revit":
+            if MARK in code:
+                observations.append("write")
+            if "GetElementCount" in code and "Enum.Parse(typeof(BuiltInCategory)" in code:
+                category, = [cat for cat in counts if cat in code]
+                after = "write" in observations
+                observations.append(category)
+                if fail == ("after" if after else "before"):
+                    return FakeRevit.code_result(request["id"], None, success=False, error="sample failed")
+                return FakeRevit.code_result(request["id"], counts[category][after])
+        return original(request)
+
+    revit.handler = handler
+    return observations
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mismatch", [False, True])
+async def test_expect_surrounds_one_approved_write(server, compiling, revit, mismatch):
+    host, prompts = server(), []
+    observed = live_counts(revit)
+    expect = [dict(row) for row in EXPECT]
+    if mismatch:
+        expect[1]["deleted"] = 3
+    async with connect(host, accepting(prompts)) as client:
+        result = await call(client, "code", **ARGS, expect=expect)
+        assert "execution" in result, result
+        assert result["card"]["spec"]["expect"] == expect
+        for text in (result["card"]["card"], prompts[0].message):
+            for entry in expect:
+                assert text.index("Description:") < text.index(json.dumps(entry)) < text.index("Code sha256:")
+        categories = [entry["category"] for entry in expect]
+        assert observed == [*categories, "write", *categories]
+        assert len(ran(revit)) == len(checked(revit)) == 1
+        probes = [r["params"]["code"] for r in revit.requests if r["method"] == "send_code_to_revit"
+                  and "WhereElementIsNotElementType().GetElementCount();" in r["params"]["code"]]
+        assert len(probes) == 6 and all("if (harnessDoc !=" in code for code in probes)
+        assert result["checks"] == result["execution"]["checks"] == [
+            {"category": category, "expected": wanted, "actual": actual, "passed": wanted == actual}
+            for category, wanted, actual in zip(categories, [2, -3 if mismatch else -1, 0], [2, -1, 0])]
+        receipt = result["execution"]
+        row, = Ledger().recent()
+        assert row["validation"] == receipt["validation"]
+        assert row["success"] == receipt["success"] == receipt["validation"]["passed"] == (not mismatch)
+        port = host.h.ports.revit
+        if mismatch:
+            assert result["state"] == "error" and result["code"] == row["error"] == "expect_mismatch"
+            assert all(word in result["next"] for word in ("model was changed", "not undone", "NOT saved", "Inspect"))
+            assert "saved_tool" not in receipt and "new_tools" not in result
+            assert not port.new_tools.pending() and port.store.load(ARGS["name"]) is None
+            retry = await call(client, "confirm", session_id=result["session_id"])
+            assert retry["code"] == "not_ready" and len(ran(revit)) == 1
+        else:
+            assert result["state"] == "answered" and "passed" in result["text"] and "no check" not in result["text"]
+            assert receipt["saved_tool"]["saved"] and port.store.load(ARGS["name"])
+            assert port.new_tools.pending()[0]["name"] == ARGS["name"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("fail", ["before", "after"])
+async def test_unavailable_counts_never_save(server, compiling, revit, fail):
+    host = server()
+    live_counts(revit, fail=fail)
+    async with connect(host, accepting([])) as client:
+        result = await call(client, "code", **ARGS, expect=EXPECT[:1])
+    assert not result["execution"]["success"] and not host.h.ports.revit.new_tools.pending()
+    assert len(ran(revit)) == (fail == "after")
+    if fail == "after":
+        assert result["code"] == "expect_unverified" and result["checks"][0]["actual"] is None
+    else:
+        assert result["execution"]["error"] == "validator_before_failed"
+
+
+@pytest.mark.anyio
+async def test_bad_expect_is_refused_before_any_card(server, compiling, revit):
+    host, prompts = server(), []
+    async with connect(host, accepting(prompts)) as client:
+        for invalid in (None, [], EXPECT * 2, "OST_Walls", [{}], [{"added": 2}],
+                        [dict(EXPECT[0], category="Walls")], [dict(EXPECT[0], category="OST_Walls\n")],
+                        [dict(EXPECT[0], added=-1)], [dict(EXPECT[0], added=True)], [dict(EXPECT[0], added="2")],
+                        [dict(EXPECT[0], deleted=0)], [dict(EXPECT[0], extra=True)], [dict(EXPECT[1], deleted=1.0)],
+                        [dict(EXPECT[2], unchanged=False)], [dict(EXPECT[2], unchanged=1)]):
+            result = await call(client, "code", **ARGS, expect=invalid)
+            assert result["code"] == "invalid_arguments" and "expect" in result["text"], invalid
+    assert not prompts and not revit.requests
+
+
+@pytest.mark.anyio
+async def test_conversation_requires_expect_before_code_or_review(server, compiling, revit):
+    host, prompts = server(), []
+    host.grants = {mcp_server.ALL_TOOLS}
+    observed = live_counts(revit)
+    async with connect(host, accepting(prompts)) as client:
+        for args in (ARGS, DELETING):
+            refused = await call(client, "code", **args)
+            assert refused["state"] == "error" and refused["code"] == "expect_required"
+            assert "card" not in refused and all(k in refused["next"] for k in ("added", "deleted", "unchanged"))
+        assert not revit.requests and not prompts and not host.granted_runs
+        held = await call(client, "code", **DELETING, expect=EXPECT)
+        assert held["code"] == "agent_review_required" and not ran(revit)
+        reviewed = await call(client, "confirm", session_id=held["session_id"], card_id=held["card"]["card_id"],
+                              review="approve", review_reason="The designer asked to remove this specific item.")
+        assert reviewed["agent_reviewed"] and reviewed["execution"]["success"]
+        observed.clear()
+        done = await call(client, "code", **ARGS, expect=EXPECT)
+        assert done["granted"] and done["execution"]["success"] and not prompts
+        assert host.granted_runs == 2
+
+
+@pytest.mark.anyio
+async def test_chat_once_optional_then_chat_grant_requires_expect(server, compiling, revit):
+    async with connect(server()) as client:
+        pending = await call(client, "code", **ARGS)
+        assert pending["code"] == "ask_in_chat" and "expect" not in pending["card"]["spec"]
+        done = await call(client, "confirm", session_id=pending["session_id"], card_id=pending["card"]["card_id"],
+                          designer_reply="Approve this and future changes", designer_decision="conversation")
+        assert done["execution"]["success"] and "no check was defined" in done["text"]
+        assert (await call(client, "code", **DELETING))["code"] == "expect_required"
+        assert len(checked(revit)) == 1
+
+
+@pytest.mark.anyio
+async def test_chat_confirmation_reports_mismatch(server, compiling, revit):
+    live_counts(revit)
+    async with connect(server()) as client:
+        pending = await call(client, "code", **ARGS, expect=[dict(EXPECT[0], added=0)])
+        assert '"added": 0' in pending["text"] and not ran(revit)
+        failed = await call(client, "confirm", session_id=pending["session_id"], card_id=pending["card"]["card_id"],
+                            designer_reply="Once")
+        assert failed["state"] == "error" and failed["code"] == "expect_mismatch" and failed["chat_approved"]
+        assert failed["checks"][0]["actual"] == 2 and "NOT saved" in failed["next"]
+
+
+@pytest.mark.parametrize("body", [
+    "new ElementId(7L)", "new Autodesk.Revit.DB.ElementId(/* here */ 1234)",
+    "document.GetElement(123)", 'document.GetElement("unique-id")',
+    "new XYZ(1234, -2_000.5, 3000d)", "XYZ(1000,0,0); XYZ(1001,1002,0)",
+    "new[] {1234, 5678, 9012}", "double[,] a = {{ 1234, 5678 }, { 9012, 0 }}",
+])
+def test_single_use_literals_only_without_parameters(body):
+    assert hard_coded_targets(body, [])
+    assert not hard_coded_targets(body, ARGS["parameters"])
+
+
+@pytest.mark.parametrize("body", [
+    "/* new ElementId(4) */ return 1;", "// XYZ(1111,2222,3333)\nreturn 1;",
+    'return "new ElementId(7) GetElement(99) XYZ(1234,5678,9012)";',
+    "document.GetElement(id); new ElementId(someId);", "new XYZ(0.1234, 2222, 3333)",
+    "Other(1111,2222,3333);", "var a = 1000; var b = 2000; return 3000;",
+])
+def test_no_fixed_targets(body):
+    assert not hard_coded_targets(body, [])
+
+
+@pytest.mark.anyio
+async def test_single_use_review_inspection_keep_and_duplicate_guard(server, compiling, revit):
+    host = server()
+    args = dict(DELETING, name="aaa_fixed_target", task="Isolate a proprietary fixture",
+                description="Isolates a proprietary fixture.", code="// LabelMarker\nreturn document.GetElement(new ElementId(42));")
+    async with connect(host, accepting([])) as client:
+        done = await call(client, "code", **args)
+        assert done["execution"]["success"] and done["new_tools"][0]["single_use"] is True
+    port = host.h.ports.revit
+    row, = port.new_tools.pending()
+    assert row["single_use"] is True and port.new_tools.single_use()[args["name"]] == row["code_sha256"]
+    async with connect(server()) as client:
+        assert (await call(client, "review_tools"))["tools_to_review"][0]["single_use"] is True
+        assert (await call(client, "review_tools", keep=[args["name"]]))["kept"] == [args["name"]]
+        for query in ({}, {"query": "proprietary fixture"}):
+            result = await call(client, "tools", **query)
+            assert args["name"] not in [r["name"] for r in result["tools"] + result.get("nearest", [])]
+        inspected = await call(client, "tools", names=[args["name"]])
+        assert inspected["tools"][0]["single_use"] is True
+        for code in (args["code"], args["code"].replace("42", "43")):
+            proposed = await call(client, "code", **dict(args, name="aaa_other_target", code=code))
+            assert proposed["code"] == "ask_in_chat", proposed
+        assert (await call(client, "code", **args))["code"] == "name_taken"
+        port.store.solidify(name=args["name"], code="return 1;", description="A fresh template.")
+        fresh = await call(client, "tools", names=[args["name"]])
+        assert "single_use" not in fresh["tools"][0]

@@ -3,13 +3,14 @@ import hashlib
 import json
 import re
 import unicodedata
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator
 from revit_bridge.capabilities.template import CODE, Lexer
 from revit_bridge.snapshot.selection import MAX_SELECTION
 from revit_bridge.spec.models import ParamBinding, Source, TaskSpec
 from revit_bridge.spec.rules import validate_spec
+from revit_bridge.validators.builtin import CATEGORY_RE
 
 from revit_harness.document_changes import DocumentStamp
 from revit_harness.errors import ApiError
@@ -251,6 +252,8 @@ class CardSpec(TaskSpec):
             fields.pop("snapshot_document_id", None)  # Preserve historical card hashes.
         if self.snapshot_document_state is None:
             fields.pop("snapshot_document_state", None)
+        if fields.get("expect") is None:
+            fields.pop("expect", None)
         return fields
 
     @field_validator("task")
@@ -432,6 +435,35 @@ def code_too_long(code):
     return None
 
 
+class _Category(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    category: str = Field(pattern=CATEGORY_RE.pattern)
+
+
+class Added(_Category):
+    added: int = Field(ge=0)
+
+
+class Deleted(_Category):
+    deleted: int = Field(ge=0)
+
+
+class Unchanged(_Category):
+    unchanged: Literal[True]
+
+    @field_validator("unchanged", mode="before")
+    @classmethod
+    def only_true(cls, value):
+        if value is not True:
+            raise ValueError("unchanged must be true")
+        return value
+
+
+Expectations = Annotated[list[Added | Deleted | Unchanged], Field(min_length=1, max_length=5)]
+EXPECT_HELP = ('Give expect 1-5 entries such as [{"category":"OST_Walls","added":2}]. '
+               'Use exactly one of added, deleted (nonnegative integers), or unchanged (true) per entry.')
+
+
 class SavedTool(BaseModel):
     """What a successful run of written code is saved as: the bridge's pack fields."""
     model_config = ConfigDict(extra="forbid")
@@ -445,6 +477,7 @@ class CodeSpec(CardSpec):
     """A card for code the model wrote: the bridge's ``execute_code`` action plus the tool it is
     saved as. The action's code is the template rendered with the declared defaults."""
     save: SavedTool
+    expect: Expectations | None = None
 
     @model_validator(mode="after")
     def check_defaults(self):
@@ -499,6 +532,8 @@ class CodeSpec(CardSpec):
             fields.append(CODE_LINGERS)
         fields.append(f"Save as tool: {escape_controls(tidy(self.save.name))}")
         fields.append(f"Description: {escape_controls(tidy(self.save.description))}")
+        for entry in self.expect or ():
+            fields.extend(wrapped_field("Expect: " + tidy(card_json(entry.model_dump()))))
         code = self.action.code
         digest = hashlib.sha256(code.encode("utf-8", errors="surrogatepass")).hexdigest()[:16]
         fields.append(f"Code sha256: {digest}")

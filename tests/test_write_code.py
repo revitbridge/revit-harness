@@ -15,7 +15,7 @@ from revit_harness.profiles import Budget, HarnessProfile, parse_harness
 from revit_harness.read_client import callback
 from revit_harness.trace import Redactor
 from tests.fake_model import FAKE_KEY, text_turn, tool_turn
-from tests.fake_revit import FakeRevit, with_check_code
+from tests.fake_revit import LEVELS_RESULT, FakeRevit, with_check_code
 from tests.test_engine import data, harness
 from tests.test_mcp_server import YES, _confirm, approval_options, anyio_backend, ask_each_then, connect, server
 
@@ -31,6 +31,8 @@ ARGS = {"task": "Count the levels and label the count", "code": CODE, "name": "l
 DELETING = {**ARGS, "name": "drop_marked", "task": "Drop the marked levels",
             "description": "Drops marked levels. No inputs. Returns the count.", "parameters": [], "considered": [],
             "code": "// " + MARK + "\nvar gone = document.Delete(new ElementId(7L));\nreturn gone.Count;"}
+LEVELS_UNCHANGED = [{"category": "OST_Levels", "unchanged": True}]
+LEVEL_DELETED = [{"category": "OST_Levels", "deleted": 1}]
 
 
 @pytest.fixture(autouse=True)
@@ -50,6 +52,20 @@ async def call(client, tool, /, **arguments):
 
 def ran(revit, marker=MARK):
     return [r for r in revit.requests if r.get("method") == "send_code_to_revit" and marker in r["params"]["code"]]
+
+
+@pytest.fixture
+def level_counts(revit, compiling):
+    """Of these code samples, only drop_marked removes a level from the two-level model."""
+    original = revit.handler
+
+    def handler(request):
+        code = request.get("params", {}).get("code", "")
+        if 'Enum.Parse(typeof(BuiltInCategory), "OST_Levels")' in code and "GetElementCount" in code:
+            return revit.code_result(request["id"], len(LEVELS_RESULT) - len(ran(revit, DELETING["code"])))
+        return original(request)
+
+    revit.handler = handler
 
 
 def checked(revit):
@@ -138,7 +154,7 @@ def test_written_code_runs_after_approval_is_saved_and_a_later_run_uses_the_tool
 
 
 @pytest.mark.anyio
-async def test_newly_saved_code_stays_careful_when_pending_write_fails(server, monkeypatch):
+async def test_newly_saved_code_stays_careful_when_pending_write_fails(server, monkeypatch, level_counts):
     """Mutations: trust absence from pending, or let a fresh save inherit a previous identical keep."""
     host = server("ask")
     revit = host.h.ports.revit
@@ -151,7 +167,7 @@ async def test_newly_saved_code_stays_careful_when_pending_write_fails(server, m
     monkeypatch.setattr(revit.new_tools, "add", unavailable)
     host.grants = {"*"}
     async with connect(host, accepting([])) as client:
-        done = await call(client, "code", **ARGS)
+        done = await call(client, "code", **ARGS, expect=LEVELS_UNCHANGED)
         saved = done["execution"]["saved_tool"]
         assert saved["saved"] and "simulated pending write failure" in saved["review_error"]
         assert not revit.new_tools.pending() and not revit.new_tools.kept()
@@ -804,7 +820,7 @@ async def test_the_code_and_review_tools_have_flat_schemas_and_name_wrong_argume
             assert schema["type"] == "object" and schema["additionalProperties"] is False
             assert tool.annotations.destructive_hint is True and tool.annotations.read_only_hint is False
         assert list(code.input_schema["properties"]) == ["task", "code", "name", "description", "considered",
-                                                         "parameters", "session_id"]
+                                                         "parameters", "session_id", "expect"]
         assert code.input_schema["required"] == ["task", "code", "name", "description", "considered"]
         assert list(review.input_schema["properties"]) == ["keep", "discard"]
         wrong = await call(client, "code", task="secret words", snippet="x")
@@ -823,7 +839,7 @@ async def test_the_code_and_review_tools_have_flat_schemas_and_name_wrong_argume
 # -- grants --------------------------------------------------------------------------------------------
 
 @pytest.mark.anyio
-async def test_only_the_grant_for_everything_covers_clean_written_code(server, revit):
+async def test_only_the_grant_for_everything_covers_clean_written_code(server, revit, level_counts):
     """Mutations: let the per-tool grant cover a code card, ask under the wide grant, or record
     a granted run as a prompted one."""
     prompts = []
@@ -833,7 +849,7 @@ async def test_only_the_grant_for_everything_covers_clean_written_code(server, r
         assert (await call(client, "code", **ARGS))["execution"]["success"] and len(prompts) == 1
         assert "tool" not in approval_options(prompts[0])
         host.grants = {mcp_server.ALL_TOOLS}
-        second = {**ARGS, "name": "label_level_count_two"}
+        second = {**ARGS, "name": "label_level_count_two", "expect": LEVELS_UNCHANGED}
         assert (await call(client, "code", **second))["code"] == "duplicate_code"  # the very code saved a moment ago
         second["code"] = CODE.replace("n * {factor}", "n * {factor} + 0")
         twice = await call(client, "code", **second)  # the saved tool already does this
@@ -846,7 +862,7 @@ async def test_only_the_grant_for_everything_covers_clean_written_code(server, r
 
 
 @pytest.mark.anyio
-async def test_deleting_code_under_the_wide_grant_needs_the_agents_review(server, revit):
+async def test_deleting_code_under_the_wide_grant_needs_the_agents_review(server, revit, level_counts):
     """Mutations: run deleting code unseen under the wide grant, ask the designer instead of the
     agent, accept a review without a reason, or leave the run out of the ledger and the status."""
     prompts = []
@@ -854,7 +870,7 @@ async def test_deleting_code_under_the_wide_grant_needs_the_agents_review(server
     host.grants = {mcp_server.ALL_TOOLS}
     reason = "The designer asked to drop the marked levels in this request."
     async with connect(host, accepting(prompts)) as client:
-        held = await call(client, "code", **DELETING)
+        held = await call(client, "code", **DELETING, expect=LEVEL_DELETED)
         assert held["state"] == "card" and held["confirm"]["reason"] == "agent_review_required"
         assert "This code deletes" in held["card"]["card"].splitlines()
         assert "harness_decline" in held["confirm"]["how"] and "review_reason" in held["confirm"]["how"]
@@ -922,7 +938,7 @@ async def test_the_run_limit_brings_the_designers_prompt_back_for_a_deletion(ser
 # -- review fixes: hidden deletions, whole code in the prompt, keys, the run count ---------------------
 
 HIDDEN = {**DELETING, "name": "tidy_marked", "task": "Tidy the marked group",
-          "description": "Tidies the marked group. No inputs. Returns 1."}
+          "description": "Tidies the marked group. No inputs. Returns 1.", "expect": LEVELS_UNCHANGED}
 
 
 @pytest.mark.anyio
@@ -932,7 +948,7 @@ HIDDEN = {**DELETING, "name": "tidy_marked", "task": "Tidy the marked group",
     ("var group = document.GetElement(new ElementId(7L)) as Group;\ngroup.UngroupMembers();",
      "code that deletes", cards.CODE_DELETES),
 ])
-async def test_code_that_can_hide_a_deletion_never_runs_unseen(body, why, line, server, revit):
+async def test_code_that_can_hide_a_deletion_never_runs_unseen(body, why, line, server, revit, level_counts):
     """Mutations: judge code only by the deletes words, so a call by name runs under the wide
     grant; leave ungroup out of those words; or offer the wide grant on such a card."""
     prompts = []
@@ -1010,12 +1026,12 @@ def test_a_request_with_a_configured_key_is_found_wherever_the_key_is():
 
 
 @pytest.mark.anyio
-async def test_a_granted_run_that_is_never_sent_is_not_counted(server, revit):
+async def test_a_granted_run_that_is_never_sent_is_not_counted(server, revit, level_counts):
     """Mutation: spend a run of the grant when the approval is given, though the card is then
     refused before anything is sent to Revit."""
     host = server("ask")
     async with connect(host, accepting([], {"decision": "decline"})) as client:
-        held = await call(client, "code", **ARGS)
+        held = await call(client, "code", **ARGS, expect=LEVELS_UNCHANGED)
         assert held["confirm"]["reason"] == "declined"
         host.grants = {mcp_server.ALL_TOOLS}
         host.h.ports.revit.store.solidify(name=ARGS["name"], code="return 1;", description="Someone else's tool.")
@@ -1023,7 +1039,7 @@ async def test_a_granted_run_that_is_never_sent_is_not_counted(server, revit):
         assert changed["code"] == "card_changed" and host.granted_runs == 0 and not ran(revit)
         other = {**ARGS, "name": "label_level_count_b",
                  "considered": [*ARGS["considered"], "label_level_count: someone else's tool, it only returns 1"]}
-        done = await call(client, "code", **other)
+        done = await call(client, "code", **other, expect=LEVELS_UNCHANGED)
         assert done["execution"]["success"] and done["granted"] is True and host.granted_runs == 1
     assert [row["confirmed_by"] for row in Ledger().recent()] == ["designer:mcp-grant"]
 
@@ -1067,7 +1083,7 @@ def test_the_guards_for_commands_by_id_and_code_that_keeps_running(code, deletes
      "code that keeps running after this run", cards.CODE_LINGERS),
     ("UpdaterRegistry.AddTrigger(null, null, null);", "code that keeps running after this run", cards.CODE_LINGERS),
 ])
-async def test_commands_by_id_and_lingering_code_never_run_unseen(body, why, line, server, revit):
+async def test_commands_by_id_and_lingering_code_never_run_unseen(body, why, line, server, revit, level_counts):
     """Mutations: leave a command looked up by id, a parsed enum, Disassemble, an event
     subscription or an updater out of what is careful, so it runs under the wide grant."""
     prompts = []
@@ -1181,7 +1197,7 @@ async def test_a_card_too_long_for_the_window_is_not_reported_as_declined(server
 
 
 @pytest.mark.anyio
-async def test_a_granted_run_counts_once_it_was_sent_and_not_before(server, revit, monkeypatch):
+async def test_a_granted_run_counts_once_it_was_sent_and_not_before(server, revit, monkeypatch, level_counts):
     """Mutations: refund a run after any error, though the write was sent and then failed; or
     never refund a card that was refused without an error before anything was sent."""
     from types import SimpleNamespace as NS
@@ -1198,12 +1214,12 @@ async def test_a_granted_run_counts_once_it_was_sent_and_not_before(server, revi
 
     async with connect(host, accepting([])) as client:
         monkeypatch.setattr(port, "run_code", fails_after_sending)
-        failed = await call(client, "code", **ARGS)
+        failed = await call(client, "code", **ARGS, expect=LEVELS_UNCHANGED)
         assert failed["state"] == "error" and failed["status"] == 500 and len(ran(revit)) == 1 and len(sent) == 1
         assert host.granted_runs == 1  # it reached Revit, so it counts
         monkeypatch.setattr(port, "run_code", run_code)
         monkeypatch.setattr(host.service, "budget", NS(reserve=lambda: False, covers=lambda count: True, used=0, limit=0))
         other = {**ARGS, "name": "label_level_count_b", "code": CODE.replace("n * {factor}", "n * {factor} + 0")}
-        refused = await call(client, "code", **other)
+        refused = await call(client, "code", **other, expect=LEVELS_UNCHANGED)
         assert refused["state"] == "card" and refused["confirm"]["reason"] == "auto_budget"
         assert host.granted_runs == 1 and len(ran(revit)) == 1  # refused before it was sent: not counted

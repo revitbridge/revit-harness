@@ -538,6 +538,80 @@
           "default": null,
           "description": "The session_id returned by harness_request. Omit to use a new session.",
           "title": "Session Id"
+        },
+        "expect": {
+          "description": "Required under a grant for every change in this conversation. The harness checks signed category count changes. Give expect 1-5 entries such as [{\"category\":\"OST_Walls\",\"added\":2}]. Use exactly one of added, deleted (nonnegative integers), or unchanged (true) per entry.",
+          "items": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "category": {
+                    "pattern": "^OST_[A-Za-z]+$",
+                    "title": "Category",
+                    "type": "string"
+                  },
+                  "added": {
+                    "minimum": 0,
+                    "title": "Added",
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "category",
+                  "added"
+                ],
+                "title": "Added",
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "category": {
+                    "pattern": "^OST_[A-Za-z]+$",
+                    "title": "Category",
+                    "type": "string"
+                  },
+                  "deleted": {
+                    "minimum": 0,
+                    "title": "Deleted",
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "category",
+                  "deleted"
+                ],
+                "title": "Deleted",
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "category": {
+                    "pattern": "^OST_[A-Za-z]+$",
+                    "title": "Category",
+                    "type": "string"
+                  },
+                  "unchanged": {
+                    "const": true,
+                    "title": "Unchanged",
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "category",
+                  "unchanged"
+                ],
+                "title": "Unchanged",
+                "type": "object"
+              }
+            ]
+          },
+          "maxItems": 5,
+          "minItems": 1,
+          "title": "Expect",
+          "type": "array"
         }
       },
       "required": [
@@ -613,6 +687,27 @@
           "minimum": 1,
           "title": "Limit",
           "type": "integer"
+        },
+        "names": {
+          "description": "Inspect these names in order with full parameters. Omit query. Unknown names appear in unknown.",
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 20,
+          "minItems": 1,
+          "title": "Names",
+          "type": "array"
+        },
+        "detail": {
+          "default": "full",
+          "description": "Use brief to scan parameter names. Exact names and names always return full parameters.",
+          "enum": [
+            "brief",
+            "full"
+          ],
+          "title": "Detail",
+          "type": "string"
         }
       },
       "title": "Tools",

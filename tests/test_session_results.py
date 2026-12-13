@@ -19,7 +19,7 @@ from tests.fake_model import FAKE_KEY, text_turn, tool_turn
 from tests.test_engine import data, harness
 from tests.test_grants_and_review import REASON, STAR, accepting, identities, seed
 from tests.test_mcp_server import anyio_backend, connect, server
-from tests.test_write_code import ARGS, call, compiling
+from tests.test_write_code import ARGS, LEVELS_UNCHANGED, call, compiling
 
 READER = "var rows = new FilteredElementCollector(document).OfClass(typeof(Wall)).GetElementCount();\nreturn rows;"
 WRITER = "// PinMarker\nwall.Pinned = true;\nreturn 1;"
@@ -409,7 +409,7 @@ async def test_write_in_another_session_invalidates_a_remembered_reader(server, 
                               review="approve", review_reason=REASON)
             assert done["agent_reviewed"]
         else:
-            done = (await call(client, "code", **ARGS) if entry == "code" else
+            done = (await call(client, "code", **ARGS, expect=LEVELS_UNCHANGED) if entry == "code" else
                     await call(client, "call", tool="pin_wall", params={}))
         if entry == "failed call":
             assert attempted == ["pin_wall"] and done["code"] == "turn_error"
@@ -496,9 +496,16 @@ async def test_a_kept_tool_that_deletes_and_a_tool_pending_review_stay_careful(s
             held = await call(client, "confirm", session_id=card["session_id"])
             assert held["confirm"]["reason"] == "agent_review_required" and held["review"]["why"] == why
             assert "review_reason" in held["next"] and "execution" not in held
-        rows = {row["name"]: row for row in (await call(client, "tools", limit=50, query="kept fresh tool"))["tools"]}
-        assert rows["kept_deleter"]["careful_reason"] == "code that deletes"
+        found = await call(client, "tools", limit=50, query="kept fresh tool")
+        rows = {row["name"]: row for row in found["tools"]}
+        assert "kept_deleter" not in rows and "none_fit" not in found
         assert rows["fresh_tool"]["careful_reason"] == "pending review" and rows["fresh_tool"]["pending_review"] is True
+        deleter, = (await call(client, "tools", query="kept deleter"))["tools"]
+        assert deleter["name"] == "kept_deleter" and deleter["careful_reason"] == "code that deletes"
+        # One of three distinct terms is enough for a suggestion, but below the match floor.
+        miss = await call(client, "tools", query="deleter fresh zircon")
+        assert miss["tools"] == [] and miss["matched"] == 0 and miss["none_fit"] is True
+        assert {row["name"] for row in miss["nearest"]} == {"kept_deleter", "fresh_tool"}
         done = await call(client, "confirm", session_id=card["session_id"], card_id=card["card"]["card_id"],
                           review="approve", review_reason=REASON)
         assert done["agent_reviewed"] is True
