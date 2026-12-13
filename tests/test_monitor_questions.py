@@ -5,7 +5,7 @@ from datetime import datetime
 import pytest
 from revit_bridge.evidence.ledger import Ledger
 
-from revit_harness import mcp_server, monitor
+from revit_harness import cards, mcp_server, monitor
 from tests.fake_model import FAKE_KEY, text_turn
 from tests.test_autonomy import AUTO, IDENTITY, POLICY
 from tests.test_clients import CONVERSATION, GRID_CALL
@@ -230,9 +230,18 @@ async def test_later_autonomy_code_answer_with_checks_and_redacted_note(monitore
         assert held["code"] == "monitor_question" and not host.granted_runs and not ran(revit)
         assert "context" not in held["next"]
         assert held["card"]["spec"]["context"] == brief(model.requests[-1])[monitor.ACCOUNT] == ACCOUNT
-        assert brief(model.requests[-1])["template"] == ARGS["code"]
+        first = brief(model.requests[-1])
+        assert first["code"] == cards.numbered_code(ARGS["code"])
         done = await call(client, "confirm", **card_ids(held), monitor_answer="Confirmed")
         assert done.get("autonomous"), (done.get("code"), done.get("monitor_cause"), len(model.requests))
+        second = brief(model.requests[-1])
+        for key in ("code", "parameters", "rendered_sha256", "flagged"):
+            assert first[key] == second[key]
+        for request in model.requests[-2:]:
+            system = request["messages"][0]["content"]
+            assert "Code is shown as its template: a name in braces is a declared parameter" in system
+            assert "A parameter's default is not hard-coding." in system
+            assert "flagged lists literals the host found in the template that look like scene values." in system
         assert host.granted_runs == 1 and len(ran(revit)) == 1
         status = await call(client, "status")
         row = status["unattended_report"]["runs"][-1]
@@ -312,6 +321,7 @@ async def test_reusable_coordinates_rejection_cap_and_designer_override(monitore
                 assert held["grounds"] == "unsafe_code"
                 data = brief(model.requests[-1])
                 assert data[monitor.ACCOUNT] == ACCOUNT and data["saving_as_tool"]
+                assert data["flagged"] == [{"line": 2, "literals": [str(1200 + i), "2200", "3300"]}]
         assert len(model.requests) == 3 and "designer must decide" in held["next"] and "ask_options" in held["next"]
         assert [o["decision"] for o in held["ask_options"]] == ["once", "decline"]
         model.turns.append(reply(parameters=[], leave=[1, 2, 3]))

@@ -469,6 +469,20 @@ def _target_sites(code, declared=()):
     return targets
 
 
+def scene_literals(code, declared=()):
+    """Group the detector's exact tokens by one-based C# line, in source order."""
+    sites = _target_sites(code, declared)
+    if not sites:
+        return {}
+    starts = [0, *(m.end() for m in re.finditer(r"\r\n|[\r\n\x85\u2028\u2029]", code))]
+    lines = {}
+    for token in code_literals.tokens(code):
+        if token.start in sites:
+            number = bisect.bisect_right(starts, token.start)
+            lines.setdefault(number, []).append(code[token.start:token.end])
+    return lines
+
+
 def scene_pattern(code):
     sites = _target_sites(code)
     return tuple("#" if t.start in sites else code[t.start:t.end] for t in code_literals.tokens(code)
@@ -1026,7 +1040,7 @@ async def _parameterize(revit, spec, **options):
     sites = await asyncio.to_thread(code_literals.candidates, saved.code_template, saved.parameters)
     if not sites:
         return None
-    brief = {"task": spec.task, "description": saved.description, "code": spec.code_lines(),
+    brief = {"task": spec.task, "description": saved.description, **monitor.code_facts(saved, spec.source()),
              "declared": [p["name"] for p in saved.parameters], "remaining": remaining,
              "candidates": [site.brief for site in sites], **helpers.library(saved.uses)}
     answer, _ = await monitor.ask("parameterize", brief, **options)

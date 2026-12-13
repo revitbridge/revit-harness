@@ -1,7 +1,9 @@
 """The monitor groups literal sites. Only the harness may edit and compile the saved template."""
+import hashlib
+
 import pytest
 
-from revit_harness import code_literals, written_code
+from revit_harness import cards, code_literals, written_code
 from tests.fake_model import FAKE_KEY, text_turn, tool_turn
 from tests.fake_revit import FakeRevit
 from tests.test_autonomy import AUTO
@@ -240,7 +242,11 @@ async def test_planner_save_reuses_existing_argument_binding(monitored, model, c
         first, saved = (r["params"] for r in checked(revit))
         assert first["code"] == saved["code"] and "(string)parameters[0]" in saved["code"]
         assert saved["parameters"] == [outline, 42] and first["parameters"] == [outline]
-        assert len(ran(revit)) == 1 and brief(model.requests[-1])["declared"] == ["prefix"]
+        data = brief(model.requests[-1])
+        assert len(ran(revit)) == 1 and data["declared"] == ["prefix"]
+        assert data["code"] == cards.numbered_code(args["code"]) and data["candidates"][0]["text"] == "42"
+        assert data["parameters"][0]["value"] == data["parameters"][0]["default"] == outline
+        assert data["rendered_sha256"] == hashlib.sha256(first["code"].encode()).hexdigest()
 
 
 @pytest.mark.anyio

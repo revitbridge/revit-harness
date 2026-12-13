@@ -1,5 +1,6 @@
 """Generalization through an MCP connection, a scripted HTTP model and the private TCP bridge."""
 import asyncio
+import hashlib
 import json
 import time
 from types import SimpleNamespace
@@ -9,7 +10,7 @@ from revit_bridge import dry_run
 from revit_bridge.evidence.ledger import Ledger
 
 from revit_harness import generalize, generalize_checks as checks, generalize_store as disk, helpers, mcp_server
-from revit_harness.cards import compact
+from revit_harness.cards import compact, numbered_code
 from revit_harness.generalize_progress import History, Progress
 from revit_harness.llm import LLMSettings, ModelTarget
 from tests.fake_model import FAKE_KEY, tool_turn
@@ -104,7 +105,9 @@ async def test_success_after_response_with_host_probes_and_repair(monitored, mod
                                            {"role": "user", "content": compact(data)}]
             assert "PRIVATE_" not in json.dumps(request) and request["model"] == "planner"
         review = brief(model.requests[3])
-        assert review["operation"] == "review" and review["old_body"] == BODY and review["new_body"] == NEW
+        assert review["operation"] == "review" and review["old_body"] == numbered_code(BODY)
+        assert review["new_body"] == numbered_code(NEW) and review["saving_as_tool"]
+        assert review["old_flagged"] == [{"line": 2, "literals": ["7001"]}] and not review["flagged"]
         assert review["old_result"] == execution["result"] and review["new_result"]["rolled_back"]
         status = await call(client, "status")
         changes = status["tool_changes"]
@@ -225,6 +228,15 @@ async def test_partial_parameterization_precedes_coder_and_default_dry_run(monit
         dry, = dry_runs(revit)
         assert '"Concrete"' in dry["code"] and '"Interior"' in dry["code"]
         assert len(model.requests) == 3
+        review = brief(model.requests[-1])
+        assert review["old_body"] == numbered_code(original.replace('"Concrete"', '"{floorType}"'))
+        assert review["new_body"] == numbered_code(code)
+        assert review["old_parameters"] == review["parameters"][:1]
+        assert [(p["default"], p["value"], p["source"]) for p in review["parameters"]] == [
+            ("Concrete", "Concrete", "default"), ("Interior", "Interior", "default")]
+        assert review["old_rendered_sha256"] == hashlib.sha256(original.encode()).hexdigest()
+        rendered = code.replace("{floorType}", "Concrete").replace("{face}", "Interior")
+        assert rendered in dry["code"] and review["rendered_sha256"] == hashlib.sha256(rendered.encode()).hexdigest()
 
 
 async def test_progress_rate_window_lines_and_history():

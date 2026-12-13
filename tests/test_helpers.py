@@ -281,7 +281,10 @@ async def test_generalization_changes_library(monitored, model, level_counts, re
         writer = json.loads(model.requests[1]["messages"][1]["content"])
         assert writer["code"] == old and [h["name"] for h in writer[LIBRARY]] == ["ById"]
         review = brief(model.requests[-1])
-        assert review["new_body"] == new and review[LIBRARY]["new"][0]["body"] == ITEMS["IdOf"].body
+        assert review["new_body"] == cards.numbered_code(new)
+        assert review[LIBRARY]["new"][0]["body"] == ITEMS["IdOf"].body
+        combined = ITEMS["IdOf"].body + "\n" + new
+        assert review["rendered_sha256"] == hashlib.sha256(combined.encode()).hexdigest()
         assert ITEMS["IdOf"].body in dry_runs(revit)[-1]["code"]
         store = host.h.ports.revit.store
         assert store.load(name).uses == {"IdOf": 1}

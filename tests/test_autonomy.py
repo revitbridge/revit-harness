@@ -278,7 +278,8 @@ async def test_dsh_parameterless_user_tool_one_confirm(monitored, model, level_c
         assert done["autonomous"] and "chat_approved" not in done and "designer_reply" not in done
         data = brief(model.requests[0])
         assert data["description"] == description and data["expect"] == LEVELS_UNCHANGED
-        assert data["declared_parameters"] == data["parameters"] == []
+        assert data["parameters"] == [] and "declared_parameters" not in data
+        assert data["flagged"] == [{"line": 2, "literals": ["42"]}]
         assert data["code"] == ["  1: // LabelMarker", '  2: ' + body.splitlines()[1]]
         assert POLICY not in str(model.requests)
         assert (await call(client, "call", **args))["code"] == "expect_required"

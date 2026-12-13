@@ -1,5 +1,6 @@
 """The monitor only supplies structured judgements. All writes still pass the MCP approval gate."""
 import asyncio
+import hashlib
 import json
 from dataclasses import replace
 from statistics import median
@@ -10,7 +11,8 @@ import pytest
 from mcp import types
 from revit_bridge.evidence.ledger import Ledger
 
-from revit_harness import cli, doctor, monitor
+from revit_harness import cards, cli, doctor, monitor
+from revit_harness.read_client import callback
 from tests.fake_model import FAKE_KEY, text_turn, tool_turn
 from tests.fake_revit import WALL, model_handler
 from tests.test_clients import CONVERSATION, GRID_CALL
@@ -19,7 +21,7 @@ from tests.test_mcp_server import anyio_backend, connect, server
 from tests.test_project_grants import URI, choose, designer
 from tests.test_tool_search import pack
 from tests.test_write_batch import card_ids, entries, floors
-from tests.test_write_code import ARGS, DELETING, LEVELS_UNCHANGED, call, compiling, level_counts, ran
+from tests.test_write_code import ARGS, DELETING, LEVELS_UNCHANGED, call, checked, compiling, level_counts, ran
 
 pytestmark = pytest.mark.anyio
 APPROVE = {"verdict": "approve", "reason": REASON}
@@ -98,7 +100,7 @@ async def test_roles_budget_first_derived_and_plain_write(monitored, model, tmp_
 
 
 @pytest.mark.parametrize("args", [ARGS, DELETING])
-async def test_review_whole_code(monitored, model, level_counts, args):
+async def test_review_whole_code(monitored, model, level_counts, revit, args):
     host = monitored()
     host.grants.add("*")
     model.turns.append(reply(**APPROVE))
@@ -106,12 +108,54 @@ async def test_review_whole_code(monitored, model, level_counts, args):
         done = await call(client, "code", **args, expect=LEVELS_UNCHANGED)
         assert done["monitor_reviewed"] and identities() == [IDENTITY]
         data = brief(model.requests[0])
-        assert data["code"][-1].startswith("  3: return") and len(data["code"]) == 3
+        assert data["code"] == cards.numbered_code(args["code"]) and "template" not in data
+        rendered = checked(revit)[0]["params"]["code"]
+        assert ran(revit)[0]["params"]["code"] == callback(rendered, expected="doc-1")
+        assert data["rendered_sha256"] == hashlib.sha256(rendered.encode()).hexdigest()
         assert data["expect"] == LEVELS_UNCHANGED and data["tool"] == args["name"]
         if args == DELETING:
-            assert data["flagged"] == [{"line": 2, "why": ["deletes"]}]
+            assert data["flagged"] == [{"line": 2, "literals": ["7L"]}]
+            assert data["careful_lines"] == [{"line": 2, "why": ["deletes"]}]
         else:
-            assert data["parameters"][0]["source"] == "default"
+            assert data["parameters"] == [dict(p, unit=None, source="default", value=p["default"])
+                                          for p in args["parameters"]]
+            assert 'prefix = "L", count = n * 2' in rendered and not data["flagged"]
+
+
+async def test_planner_floor_template_and_helper_digest(monitored, model, level_counts, revit):
+    from tests.test_autonomy import AUTO
+
+    host = monitored(planner_code=True)
+    walls = {"east": 1663925, "north": 1665800, "west": 1665740, "south": 1665601, "return": 1665678}
+    code = "\n".join([
+        'Level lvl = LevelByName(document, "{level_name}");',
+        'FloorType ft = TypeByName<FloorType>(document, "{type_name}");',
+        *(f"Curve c{name[0].upper()} = (ById(document, {{{name}_wall_id}}).Location as LocationCurve).Curve;"
+          for name in walls),
+        'return new { lvl, ft, cE, cN, cW, cS, cR, offset = Ft({offset_mm}) };'])
+    parameters = [dict(name="level_name", type="string", default="L1", description="Level name"),
+                  dict(name="type_name", type="string", default="floor-150mm", description="Floor type"),
+                  dict(name="offset_mm", type="int", unit="mm", default=100, description="Offset"),
+                  *(dict(name=name + "_wall_id", type="int", default=value, description=name + " wall ID")
+                    for name, value in walls.items())]
+    args = dict(name="survey_slab_edges", task="Survey five slab edges and their offset", considered=[],
+                code=code, parameters=parameters, description="Find the five boundary curves and slab inputs.",
+                uses=["LevelByName", "TypeByName", "ById", "Ft"], expect=LEVELS_UNCHANGED)
+    model.turns.extend([tool_turn(("write_code", args)), reply(**APPROVE)])
+    async with connect(host) as client:
+        card = await call(client, "request", message=args["task"])
+        proposed = await call(client, "confirm", **card_ids(card))
+        done = await call(client, "confirm", **card_ids(proposed), **AUTO)
+        assert done["monitor_reviewed"]
+        data = brief(model.requests[1])
+        assert data["designer_request"] == args["task"]
+        assert data["code"] == cards.numbered_code(code) and not data["flagged"]
+        assert data["parameters"] == [dict(p, unit=p.get("unit"), source="default", value=p["default"])
+                                      for p in parameters]
+        rendered = checked(revit)[0]["params"]["code"]
+        assert 'ById(document, 1663925)' in rendered and 'LevelByName(document, "L1")' in rendered
+        assert data["rendered_sha256"] == hashlib.sha256(rendered.encode()).hexdigest()
+        assert ran(revit, "Curve cE")[0]["params"]["code"] == callback(rendered, expected="doc-1")
 
 
 @pytest.mark.parametrize("chat", [True, False])
@@ -366,7 +410,7 @@ async def test_large_selection_uses_top_80(monitored, monkeypatch, model):
 
 
 @pytest.mark.parametrize("route", ["single", "batch", "planner"])
-async def test_review_renders_saved_tool_and_inputs(monitored, model, level_counts, route):
+async def test_review_renders_saved_tool_and_inputs(monitored, model, level_counts, revit, route):
     from tests.test_evolution import NAME, install
 
     host = monitored()
@@ -397,10 +441,43 @@ async def test_review_renders_saved_tool_and_inputs(monitored, model, level_coun
         else:
             assert data["expect"] == LEVELS_UNCHANGED and done["checks"][0]["passed"]
         assert data["description"] == ARGS["description"]
-        assert data["declared_parameters"] == port.store.load(NAME).parameters
-        assert data["parameters"][0]["value"] == "Z"
-        assert data["code"][-1].startswith('  3: return new { prefix = "Z", count = n * 2')
+        assert "declared_parameters" not in data and "omitted_defaults" not in data
+        assert data["code"] == cards.numbered_code(ARGS["code"])
+        prefix, factor = data["parameters"]
+        assert (prefix["name"], prefix["type"], prefix["unit"], prefix["default"], prefix["value"]) == (
+            "prefix", "string", None, "L", "Z")
+        assert prefix["source"] == {"single": "designer", "batch": "agent", "planner": "preference"}[route]
+        if route == "batch":
+            assert prefix["evidence"] == "agent:derived"
+        assert factor["default"] == factor["value"] == 2 and factor["source"] == "default"
+        rendered, errors = port.store.render(NAME, args["params"])
+        assert not errors and 'prefix = "Z", count = n * 2' in rendered
+        assert data["rendered_sha256"] == hashlib.sha256(rendered.encode()).hexdigest()
+        assert ran(revit)[0]["params"]["code"] == callback(rendered, expected="doc-1")
         assert "owner allows" not in model.requests[-1]["messages"][0]["content"]
+
+
+async def test_installed_template_distinguishes_literal_id_from_inputs(monitored, model, level_counts):
+    host = monitored()
+    host.grants.add("*")
+    port = host.h.ports.revit
+    name = "survey_wall_pair"
+    code = ('var first = document.GetElement(new ElementId({wall_id}));\r\n'
+            'var other = document.GetElement("{unique_id}");\u2028'
+            'return document.GetElement(new ElementId(1665800));')
+    port.store.solidify(name=name, code=code, description="Find the walls.", parameters=[
+        dict(name="wall_id", type="int", description="First wall"),
+        dict(name="unique_id", type="string", source="designer", default="abc", description="Other wall")])
+    model.turns.append(reply(**REJECT))
+    async with connect(host, accepting([])) as client:
+        held = await call(client, "call", tool=name, params={"wall_id": 1663925}, expect=LEVELS_UNCHANGED)
+        assert held["code"] == "monitor_rejected"
+        data = brief(model.requests[0])
+        assert data["code"] == cards.numbered_code(code)
+        assert data["flagged"] == [{"line": 3, "literals": ["1665800"]}]
+        assert "omitted_defaults" not in data
+        assert [(p["default"], p["value"], p["source"]) for p in data["parameters"]] == [
+            (None, 1663925, "designer"), ("abc", "abc", "default")]
 
 
 async def test_repeat_rejection_uses_first_reason_per_connection(monitored, model, monkeypatch):
@@ -593,6 +670,37 @@ async def test_batch_expect_cannot_be_bypassed_on_fresh_autonomy_or_later_grant(
         host.grants.add("*")
         assert (await call(client, "confirm", **card_ids(card)))["code"] == "expect_required"
     assert not identities() and not model.requests
+
+
+async def test_full_size_code_card_keeps_complete_template_and_values(monitored, model, level_counts, revit):
+    from tests.test_autonomy import AUTO
+
+    host = monitored()
+    template = ("//" + "a" * 63 + "\n") * 119 + 'return "{p0}{p1}{p2}";'
+    parameters = [dict(name=f"p{i}", type="string", default="x" * 3600, description="Label") for i in range(3)]
+    args = dict(ARGS, code=template, parameters=parameters, expect=LEVELS_UNCHANGED)
+
+    def size(card):
+        return len(cards.line_json({k: v for k, v in card.items() if k != "confirm"}))
+
+    async with connect(host) as client:
+        proposed = await call(client, "code", **args, context="x")
+        # Fill the remaining wire capacity with a caller account, measured once in the spec.
+        room = cards.CARD_CHARS - size(proposed["card"])
+        assert 0 < room < 1500
+        await call(client, "decline", session_id=proposed["session_id"])
+        full = await call(client, "code", **args, context="x" * (1 + room))
+        assert size(full["card"]) == cards.CARD_CHARS
+        model.turns.append(reply(**APPROVE))
+        done = await call(client, "confirm", **card_ids(full), **AUTO)
+        assert done["monitor_reviewed"]
+        request, = model.requests
+        assert sum(len(m["content"]) for m in request["messages"]) < monitor.MONITOR_BRIEF_CHARS
+        data = brief(request)
+        assert data["code"] == cards.numbered_code(template) and len(data["code"]) == cards.CODE_CARD_LINES
+        assert [p["value"] for p in data["parameters"]] == [p["default"] for p in parameters]
+        bound = checked(revit)[-1]["params"]["code"]
+        assert "(string)parameters[2]" in bound and data["rendered_sha256"] == hashlib.sha256(bound.encode()).hexdigest()
 
 
 async def test_largest_card_and_kept_probes_fit_by_construction(monitored, model):

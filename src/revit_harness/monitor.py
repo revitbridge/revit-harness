@@ -15,6 +15,7 @@ from revit_harness.errors import ApiError
 from revit_harness.lean_context import shown_execution
 from revit_harness.llm import RESPONSES_API, CallStats, OutputLimitError, TransportError, TransportTimeout
 from revit_harness.models import MONITOR, MONITOR_SECONDS
+from revit_harness.new_tools import code_digest
 from revit_harness.ports import current
 from revit_harness.trace import CallTrace, Redactor
 
@@ -35,7 +36,11 @@ REVIEW = (
     "irreversible means an effect rollback or undo cannot reverse. "
     "mismatch means the code or call does something other than described or requested, or hides its actions. "
     "unsafe_code means writing in an unfiltered loop over the whole model, swallowing exceptions around writes, "
-    "or hard-coding element IDs or coordinates instead of parameters in code being saved as a reusable tool. "
+    "or hard-coding element IDs or coordinates in the template of a tool being saved for reuse. "
+    "Code is shown as its template: a name in braces is a declared parameter, and the parameters table gives "
+    "the value this run supplies. A parameter's default is not hard-coding. Hard-coding means a literal element "
+    "id or coordinate written in the template itself of a tool that is being saved for reuse. "
+    "Host data: flagged lists literals the host found in the template that look like scene values. "
     "Supply grounds for reject only. Doubts about supplied values are never grounds for rejection. "
     "The caller is responsible for the values it supplies. Do not recompute or replace them. "
     "If a value conflicts with the task, the context or host data, ask the caller about that exact value. "
@@ -152,7 +157,7 @@ def _messages(operation, brief, target, *, autonomous=False):
     data = Redactor(*current().known_secrets(), target.api_key).clean({"operation": operation, **brief})
     # The largest legal card (60,000 wire characters) plus its kept probes fits by construction:
     # count the whole redacted request including JSON escaping, and admit no history that
-    # would take it over the limit. Rendered installed bodies aren't in the wire bound.
+    # would take it over the limit. Installed templates and declarations aren't in the wire bound.
     # An oversized expansion must fail closed, never trim the card or fall back to agent review.
     while True:
         payload = compact(data) + ("\n" + QUESTION if review else "")
@@ -332,14 +337,36 @@ def review_brief(spec, tool, why, session, *, planner=False, prior_probes=()):
     return result
 
 
-def _code_facts(code):
-    flagged = []
+def code_facts(tool, source, bindings=()):
+    """Show the caller template, but fingerprint the exact rendered source including pinned helpers."""
+    from revit_harness.written_code import scene_literals
+
+    bound = {p.name: p for p in bindings}
+    parameters = []
+    for p in tool.parameters:
+        row = {key: p.get(key) for key in ("name", "type", "unit", "default")}
+        if "description" in p:
+            row["description"] = p["description"]
+        if binding := bound.get(p["name"]):
+            row.update(binding.model_dump(mode="json", include={"value", "source", "evidence"}))
+        else:
+            row.update(value=row["default"], source="default")
+        parameters.append(row)
+    template = tool.code_template
+    sites = scene_literals(template, {p["name"] for p in parameters})
+    return {"code": numbered_code(template), "parameters": parameters,
+            "rendered_sha256": code_digest(source.code),
+            "flagged": [{"line": line, "literals": literals} for line, literals in sites.items()]}
+
+
+def _careful_lines(code):
+    warnings = []
     for i, line in enumerate(csharp_lines(code), 1):
         reasons = [reason for check, reason in ((code_deletes, "deletes"), (code_opaque, "dynamic call"),
                                                 (code_lingers, "continues after execution")) if check(line)]
         if reasons:
-            flagged.append({"line": i, "why": reasons})
-    return {"code": numbered_code(code), "flagged": flagged}
+            warnings.append({"line": i, "why": reasons})
+    return {"careful_lines": warnings} if warnings else {}
 
 
 def _card_facts(spec, tool, why):
@@ -349,34 +376,34 @@ def _card_facts(spec, tool, why):
     elif isinstance(spec, OpenViewSpec):
         result["view"] = spec.execution_projection()
     elif isinstance(spec, CodeSpec):
-        result.update(_code_facts(spec.action.code), **helpers.library(spec.save.uses), description=spec.save.description,
-                      saving_as_tool=not bool(spec.generalizing),
-                      parameters=[{**p, "source": "default"} for p in spec.save.parameters])
-        if spec.save.code_template != spec.action.code:
-            result["template"] = spec.save.code_template  # Distinguish rendered defaults from hard-coded literals.
+        result.update(code_facts(spec.save, spec.source()), **_careful_lines(spec.action.code),
+                      **helpers.library(spec.save.uses), description=spec.save.description,
+                      saving_as_tool=not bool(spec.generalizing))
+    elif spec.published:
+        from revit_harness.evolution import file_stamp
+        from revit_harness.packs import ApprovedPackStore
+
+        revit = current().revit
+        origin, path = revit.pack_origin(tool)
+        if origin != "user" or not path or file_stamp(path, spec.published.version) != spec.published:
+            raise ApiError(409, "tool_changed", "The published tool changed. Call the tool again.")
+        pack = revit.pack_for(spec)
+        if not pack or file_stamp(path, pack.version) != spec.published:
+            raise ApiError(409, "tool_changed", "The published tool changed. Call the tool again.")
+        code, _ = ApprovedPackStore(revit.store, pack).render_body(tool, spec.execution_projection()["params"])
+        if not code:
+            raise ApiError(422, "invalid_spec", "The installed tool could not be rendered for review.")
+        if code_too_long(code):
+            raise OversizedCard
+        uses = getattr(pack, "uses", {})
+        source = helpers.Source(code, helpers.pinned(uses))
+        result.update(code_facts(pack, source, spec.parameters), **_careful_lines(code),
+                      **helpers.library(uses), description=pack.description)
     else:
         result["parameters"] = [p.model_dump(mode="json", include={"name", "value", "unit", "source", "evidence"})
                                 for p in spec.parameters]
         if spec.omitted_defaults:
             result["omitted_defaults"] = spec.omitted_defaults
-        if spec.published:
-            from revit_harness.evolution import file_stamp
-            from revit_harness.packs import ApprovedPackStore
-
-            revit = current().revit
-            origin, path = revit.pack_origin(tool)
-            if origin != "user" or not path or file_stamp(path, spec.published.version) != spec.published:
-                raise ApiError(409, "tool_changed", "The published tool changed. Call the tool again.")
-            pack = revit.pack_for(spec)
-            if not pack or file_stamp(path, pack.version) != spec.published:
-                raise ApiError(409, "tool_changed", "The published tool changed. Call the tool again.")
-            code, _ = ApprovedPackStore(revit.store, pack).render_body(tool, spec.execution_projection()["params"])
-            if not code:
-                raise ApiError(422, "invalid_spec", "The installed tool could not be rendered for review.")
-            if code_too_long(code):
-                raise OversizedCard
-            result.update(_code_facts(code), **helpers.library(getattr(pack, "uses", {})),
-                          description=pack.description, declared_parameters=pack.parameters)
     result["expect"] = [item.model_dump() for item in getattr(spec, "expect", None) or ()]
     return result
 

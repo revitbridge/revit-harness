@@ -1,6 +1,5 @@
 """The isolated rewrite request and the proof required before a version may be offered."""
 import asyncio
-import re
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
 
@@ -73,10 +72,8 @@ async def choose_writer(models, sampling=None):
 
 
 def flagged(code):
-    sites = written_code._target_sites(code)
     lines = csharp_lines(code)
-    numbers = {1 + len(re.findall(r"\r\n|[\r\n\x85\u2028\u2029]", code[:site])) for site in sites}
-    return [{"line": n, "text": lines[n - 1]} for n in sorted(numbers)]
+    return [{"line": n, "text": lines[n - 1]} for n in written_code.scene_literals(code)]
 
 
 def messages(spec, result, probes, *, example=None, repair=None):
@@ -311,8 +308,11 @@ async def verify(job):
     if job.progress.monitor:
         job.check = "monitor"
         await job.enter("reviewing")
-        brief = {"task": job.spec.task, "old_body": job.spec.action.code, "old_result": job.result,
-                 "new_body": rendered.source.body, "new_result": dry, "parameters": saved.parameters,
+        old = monitor.code_facts(job.spec.save, job.spec.source())
+        new = monitor.code_facts(saved, rendered.source)
+        brief = {"task": job.spec.task, "old_body": old.pop("code"),
+                 **{f"old_{key}": value for key, value in old.items()}, "old_result": job.result,
+                 "new_body": new.pop("code"), **new, "new_result": dry, "saving_as_tool": True,
                  "limits": answer.limits, "expect": [item.model_dump() for item in job.spec.expect]}
         if job.spec.save.uses or saved.uses:
             brief["trusted library source"] = {
