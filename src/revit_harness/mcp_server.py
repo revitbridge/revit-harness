@@ -4,6 +4,7 @@ import hashlib
 import json
 import secrets
 import warnings
+from collections import deque
 from datetime import datetime, timezone
 from contextlib import aclosing, asynccontextmanager
 from contextvars import ContextVar
@@ -26,13 +27,14 @@ from revit_harness.clients import MONITOR_REVIEW, ClientAdapter, adapter_for
 from revit_harness.config_file import ConfigError
 from revit_harness.console import Output
 from revit_harness.context import RawContext, context_error
-from revit_harness.document_changes import read_status
+from revit_harness.document_changes import DocumentStamp, read_status
+from revit_harness.code_checks import change_counts
 from revit_harness.driver import raise_for_status, repeat_advice
 from revit_harness.cards import (
     CODE_CARD_LINES, CODE_LIMITS, CODE_PROBE_LINES, EXPECT_HELP, VALUE_LIMITS, CodeSpec, Expectations, OpenViewSpec,
     bound_card, bound_prompt,
     careful_code, code_deletes, code_lingers, code_opaque, compact, csharp_lines, escape_controls, line_json,
-    positive_zeros, wrapped_field,
+    one_line, positive_zeros, wrapped_field,
 )
 from revit_harness.errors import ApiError
 from revit_harness.events import TOOL_ERROR_TEXT
@@ -43,7 +45,7 @@ from revit_harness.project_grants import GrantChanged, Project, ProjectGrants, p
 from revit_harness.service import (
     AGENT_REVIEW_IDENTITY, AUTONOMY_IDENTITY, BLOCK_REASONS, CALL_GRANT_IDENTITY, CALL_PROJECT_GRANT_IDENTITY, CHAT_IDENTITY,
     GRANT_IDENTITY, MONITOR_REVIEW_IDENTITY, PROBE_ADVICE, PROJECT_GRANT_IDENTITY, Approvals, Approved, AutonomyRetry,
-    Connection, Service, refused_read,
+    Connection, MonitorQuestion, Service, refused_read,
 )
 from revit_harness.session import MAX_MESSAGE_CHARS
 from revit_harness.trace import Redactor
@@ -60,13 +62,14 @@ DIRECT_APPROVAL = (
     "things fit, the harness asks; do not choose for the designer. Ask in chat only when a form comes back as a "
     "tool result, then pass the answer with harness_answer.\n"
 )
+REPORT_NEXT = "At the end of the task, show the designer harness_status.unattended_report."
 CHAT_APPROVAL = (
-    "2. Approval. Only the designer approves a write. Call harness_confirm at once for a ready card. "
+    "2. Approval. Call harness_confirm for a ready card. "
     "Only on ask_in_chat, show the full text in chat, offer ask_options and wait. Never answer for the designer. "
-    "For approval call harness_confirm with session_id, card_id, their words or selection in designer_reply and "
-    "their choice in designer_decision. For decline call harness_decline. "
+    "Call harness_confirm with session_id, card_id, their words in designer_reply and choice in designer_decision. "
+    "Decline with harness_decline. "
     "A grant comes only from the designer's own choice in the client's form or relayed with designer_decision. "
-    "For a returned question form, ask in chat and pass the answer with harness_answer.\n"
+    "For a returned question form, ask in chat and pass the answer with harness_answer. " + REPORT_NEXT + "\n"
 )
 INSTRUCTIONS = (
     "revit-harness runs Revit changes for a designer; each change is a card a person approves. Follow this "
@@ -132,7 +135,7 @@ DELEGATE_INSTRUCTIONS = (
     "review_reason only for an exact match. Otherwise call harness_decline and say why. If any result has "
     "new_tools, call harness_review_tools once before the final summary. " + DELEGATE_REPORT
     + " Report the result, element IDs and values in the tool's declared units. List each change you approved "
-    "by review and why."
+    "by review and why. " + REPORT_NEXT
 )
 
 
@@ -175,6 +178,16 @@ MAX_REVIEW_TOOLS = 20  # new tools in one review form
 REVIEW_REASON_CHARS = (20, 500)
 AGENT_REVIEW = "agent_review_required"
 MONITOR_REJECTED = "monitor_rejected"
+MONITOR_QUESTION = "monitor_question"
+ANSWER_NEXT = ("Answer with harness_confirm: session_id, card_id, monitor_answer (<= 800 characters). "
+               "If the answer is a fact about the model, run a probe first and name it; probe results reach "
+               "the monitor as host data. Use this session for the probe. Confirm the value with monitor_answer "
+               "or submit a corrected card instead, which dismisses this one.")
+CONTEXT_NEXT = "Include context on writing cards to describe the request, chat decisions and sources of values."
+NAME_LIMIT = "The monitor rejected three cards for this tool name. The designer must decide."
+REPORT_LIMIT = 50
+UNATTENDED = {AUTONOMY_IDENTITY, MONITOR_REVIEW_IDENTITY, AGENT_REVIEW_IDENTITY, GRANT_IDENTITY,
+              CALL_GRANT_IDENTITY, PROJECT_GRANT_IDENTITY, CALL_PROJECT_GRANT_IDENTITY}
 AGENT_REVIEW_HOW = (
     "The designer granted every change. Review this card before execution. Check "
     "that the designer's request calls for exactly this. If it does, call harness_confirm with this session_id, this "
@@ -226,6 +239,7 @@ CONFIRM_RETRY = {
     "expect_required": EXPECT_HELP,
     AUTONOMY_UNAVAILABLE: "Request the designer's own decision on the pending card.",
     MONITOR_UNAVAILABLE: "Ask the designer with ask_options. Agent review cannot release this card.",
+    MONITOR_QUESTION: ANSWER_NEXT,
     MONITOR_REJECTED: ("Correct the card in your own loop or ask the designer. To request personal approval once, "
                        "call harness_confirm with session_id and card_id without review. Never override a rejection."),
     "client_prompt_failed": "The client could not show the prompt. Retry once with harness_confirm for this card.",
@@ -262,6 +276,14 @@ MODE_MESSAGE = ("How should revit-harness approve changes? Allowing everything i
 
 
 @dataclass(frozen=True)
+class HostBlock:
+    """Host refusals do not invent a model ground or count as a model rejection."""
+    reason: str
+    verdict = "reject"
+    grounds = None
+
+
+@dataclass(frozen=True)
 class ChatTicket:
     proposal: object
     card_id: str
@@ -278,7 +300,12 @@ class ApprovalConversation:
     choices: set = field(default_factory=set)
     matches: dict = field(default_factory=dict)
     connection_id: Connection = field(default_factory=Connection, init=False, repr=False)
-    rejections: dict[str, monitor.Review] = field(default_factory=dict)
+    rejections: dict[str, monitor.Review | HostBlock] = field(default_factory=dict)
+    code_rejections: dict[str, int] = field(default_factory=dict)
+    executed_cards: int = 0
+    questions: deque = field(default_factory=deque)
+    unattended: deque = field(default_factory=lambda: deque(maxlen=REPORT_LIMIT))
+    unattended_count: int = 0
     adapter: ClientAdapter | None = None
     project: Project | None = None
     roots_digest: str | None = None
@@ -287,6 +314,7 @@ class ApprovalConversation:
     asked: bool = False
     conversation_grant: Literal["form", "chat", "autonomy"] | None = None
     autonomy_policy: str | None = None
+    autonomy_runs: list = field(default_factory=list)
     unshown: bool = False  # the client answered a card prompt without showing it
     chat_tickets: dict[str, ChatTicket] = field(default_factory=dict)  # one per live session on this connection
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -297,6 +325,22 @@ class ApprovalConversation:
     @property
     def allow_all(self):
         return self.conversation_grant is not None
+
+    def take_question(self):
+        while self.questions and self.executed_cards - self.questions[0] >= 20:
+            self.questions.popleft()
+        if len(self.questions) >= 5:
+            return False
+        self.questions.append(self.executed_cards)
+        return True
+
+    def report(self, history):
+        runs = []
+        for row, interval in self.unattended:
+            if interval and (counts := history.counts(*interval)):
+                row["changes"] = counts
+            runs.append(row)
+        return {"runs": runs, "older": self.unattended_count - len(runs)}
 
     def drop(self, slot):
         if form := self.forms.pop(slot, None):
@@ -498,6 +542,11 @@ class BatchCall(Arguments):
                                  "conversation or project grants and autonomy. " + EXPECT_HELP)
 
 
+CallerContext = Annotated[str, Field(max_length=1500, description=(
+    "The designer's request in your words, decisions in chat and the probes or reads behind your values. "
+    "Unverified. Changing it on confirm issues a new card ID."))]
+
+
 class Call(Arguments):
     """Call one installed tool or batch 1-50 direct built-in reads with explicit targets in calls.
     Send reads first. Put several writes of the same kind (up to 20) in one calls batch for one approval.
@@ -507,6 +556,7 @@ class Call(Arguments):
     tool: str | None = Field(None, description="Installed pack name for a single call.")
     params: dict | None = Field(None, description="Named, typed values for a single call.")
     task: str | None = Field(None, description="Optional description of the call or batch.")
+    context: CallerContext = Field(default_factory=str)
     derived: list[str] = Field(default_factory=list, description="Names of supplied values worked out by the agent.")
     expect: Expectations = Field(default_factory=list, description="For a single writing user tool. Required under "
                                  "conversation or project grants and autonomy. " + EXPECT_HELP)
@@ -516,7 +566,7 @@ class Call(Arguments):
 
     def check_shape(self):
         if "calls" in self.model_fields_set:
-            if self.calls is None or self.model_fields_set - {"calls", "task", "on_generalizing"}:
+            if self.calls is None or self.model_fields_set - {"calls", "task", "context", "on_generalizing"}:
                 hint = "; put derived inside each entry of calls." if "derived" in self.model_fields_set else "."
                 if "expect" in self.model_fields_set:
                     hint = "; put expect inside each writing user tool entry of calls."
@@ -538,6 +588,7 @@ class Code(Arguments):
     already has is refused. A refusal lists every problem it found."""
 
     task: str = Field(description="One sentence: what the code does.")
+    context: CallerContext = Field(default_factory=str)
     code: str = Field(description="A C# method body: only document and parameters are in scope, a transaction is "
                                   "open, end with return <object>;. Write {name} for a declared parameter: "
                                   "inside an ordinary string literal, or bare for a number or boolean. " + CODE_LIMITS)
@@ -618,6 +669,9 @@ class Confirm(Existing):
     """Confirm the pending, ready card under the owner's confirmation mode. Returns the execution receipt and report."""
 
     card_id: str | None = Field(None, description="The displayed card ID. A mismatch refuses approval.")
+    context: CallerContext = Field(default_factory=str)
+    monitor_answer: str = Field(default_factory=str, min_length=1, max_length=800,
+                                description="Only for monitor_question on this session and card. Name any probe.")
     review: Literal["approve"] | None = Field(None, description=REVIEW_HELP + " Needs card_id.")
     review_reason: str | None = Field(None, max_length=2000, description=REASON_HELP)
 
@@ -818,13 +872,18 @@ def status_branch(turn):
     return {**turn, "properties": {k: v for k, v in turn["properties"].items() if k != "agent_reviewed"}}
 
 
-MONITOR_FIELDS = ["calls", "approvals", "rejections", "timeouts", "reasks", "median_ms", "max_ms"]
+MONITOR_FIELDS = ["calls", "approvals", "rejections", "questions", "timeouts", "reasks", "median_ms", "max_ms"]
+MONITOR_NOTES = {"type": "array", "maxItems": 3, "items": {"type": "string", "maxLength": 200}}
 STATUS_RESULT = {
     "type": "object",
     "oneOf": [CONFIG_RESULT, status_branch(TURN_RESULT)],
     "properties": {
         "monitor": {"type": "object", "required": MONITOR_FIELDS,
                     "properties": {k: {"type": "number" if k == "median_ms" else "integer"} for k in MONITOR_FIELDS}},
+        "unattended_report": {"type": "object", "required": ["runs", "older"], "properties": {
+            "runs": {"type": "array", "maxItems": REPORT_LIMIT, "items": {"type": "object", "required": [
+                "time", "tool", "task", "confirmed_by", "monitor_reason", "monitor_notes", "checks", "changes"]}},
+            "older": {"type": "integer", "minimum": 0}}},
         "helpers": {"type": "object", "required": ["count", "set"],
                     "properties": {"count": {"type": "integer"}, "set": {"type": "string"}}},
         "notes": {"type": "array", "items": {"type": "string"}},
@@ -922,7 +981,6 @@ class MCPHost:
         self.agent_reviewed = []  # careful changes run on the calling agent's review, this process only
         self.monitor_reviewed = []
         self.chat_approved = []
-        self.autonomy_history = []
         self.chat_connections = WeakSet()  # a decline affects every connection without retaining closed ones
         self.excluded = None
         self.issued = {}
@@ -946,7 +1004,7 @@ class MCPHost:
         self.origin = ContextVar("mcp_origin", default=None)   # this call's validated arguments
         approvals = Approvals.mcp(self.mode, self.prompt, self.prompt_available, options.auto_budget)
         self.service = Service(self.h, approvals, run_label=self.label, batch_eligibility=self.batch_eligibility,
-                               delegate=self.route == "delegate",
+                               delegate=self.route == "delegate", on_run=self.record_run,
                                grant_limit=MAX_GRANTED_RUNS if self.mode == "ask" else None)
         self.budget = self.service.budget
         self.server = Server("revit-harness", version=__version__,
@@ -957,6 +1015,26 @@ class MCPHost:
     @property
     def granted_runs(self):
         return self.service.grant_budget.used if self.service.grant_budget else 0
+
+    def record_run(self, spec, who, receipt, audit, before, after, batch):
+        """Called only for spent tokens, before any batch receipt can be shortened."""
+        state = self.context.get().lifespan_context
+        if not batch or batch["index"] == 1:
+            state.executed_cards += 1
+        if who not in UNATTENDED:
+            return
+        box = self.asking.get()
+        tool = spec.save.name if isinstance(spec, CodeSpec) else spec.execution_projection().get("tool", "open_view")
+        row = {"time": datetime.now(timezone.utc).isoformat(timespec="seconds"), "tool": tool,
+               "task": one_line(audit.task or spec.task, 600), "confirmed_by": who,
+               "monitor_reason": box["reviewed"]["reason"] if box.get("monitor_approved") else None,
+               "monitor_notes": list(audit.notes), "checks": receipt.get("checks", []),
+               "changes": change_counts(receipt.get("changes")), "success": receipt.get("success") is True}
+        if batch:
+            row["batch"] = batch
+        interval = self.h.ports.writes.history.interval(before, after) if isinstance(before, DocumentStamp) else None
+        state.unattended.append((self.redactor.clean(row), interval))
+        state.unattended_count += 1
 
     def prompt_available(self):
         ctx = self.context.get()
@@ -1069,8 +1147,9 @@ class MCPHost:
                           "chat_approval": {"type": "boolean"}, "chat_grant": {"type": "boolean"},
                           "autonomy_access": AUTONOMY,
                           "autonomy_runs": {"type": "array", "items": {"type": "object",
-                              "required": ["autonomy_policy", "monitor_reason"],
-                              "properties": {"autonomy_policy": {"type": "string"}, "monitor_reason": {"type": "string"}}}},
+                              "required": ["autonomy_policy", "monitor_reason", "monitor_notes"],
+                              "properties": {"autonomy_policy": {"type": "string"}, "monitor_reason": {"type": "string"},
+                                             "monitor_notes": MONITOR_NOTES}}},
                           "grant_scope": {"enum": ["none", "conversation", "project", "autonomy"]},
                           "chat_approved": {"type": "array", "items": {"type": "object", "required": ["decision"],
                                             "properties": {"decision": {"enum": ["once", "conversation"]}}}}}}
@@ -1086,6 +1165,8 @@ class MCPHost:
                               k: {"type": ["integer", "null"]} for k in ("added", "modified", "deleted")}}}}
             if model in (Call, Code, Confirm, ChatConfirm):
                 output = {**output, "properties": {**output["properties"], "monitor_reviewed": {"type": "boolean"},
+                          "monitor_notes": MONITOR_NOTES, "grounds": {"enum": list(monitor.GROUNDS)},
+                          "question": {"type": "string", "maxLength": 300},
                           "monitor": {"const": "unavailable"}, "monitor_cause": {"type": "string"},
                           "reason": {"type": "string"}}}
             if model in (Call, Code, Tools):
@@ -1193,6 +1274,22 @@ class MCPHost:
                     raise ApiError(422, "invalid_args", detail) from None
                 raise ApiError(422, "invalid_arguments", context_error(exc, detail) if model is Request else detail) from None
             call_kind = "read" if isinstance(args, Probe) else None
+            if isinstance(args, (Call, Code, Confirm)) and args.model_fields_set.intersection({"context", "monitor_answer"}):
+                self.redactor.add(*self.h.ports.known_secrets())
+            if isinstance(args, (Call, Code, Confirm)) and args.context:
+                args.context = self.redactor.clean_text(args.context.strip())[:1500]
+            exchange = None
+            if isinstance(args, Confirm) and "monitor_answer" in args.model_fields_set:
+                pending = self.service.pending_decision(args.session_id)
+                exchange = (self.service.review_context(args.session_id)[0].monitor_question
+                            if pending and pending.kind == "card" else None)
+                decisions = {"review", "review_reason", "designer_reply", "designer_decision"}
+                if (not exchange or exchange.answer is not None or not args.monitor_answer.strip()
+                        or args.card_id != pending.ident or exchange.connection is not ctx.lifespan_context.connection_id
+                        or args.model_fields_set.intersection(decisions)):
+                    raise ApiError(422, "invalid_args", "Use monitor_answer only for this connection's pending "
+                                   "monitor_question with session_id and card_id, separately from approval.")
+                args.monitor_answer = self.redactor.clean_text(args.monitor_answer)[:800]
             if isinstance(args, ChatConfirm):
                 if "designer_decision" in args.model_fields_set and (not args.has_reply or ticket is None):
                     raise ApiError(422, "invalid_args", "Use designer_decision only with designer_reply after "
@@ -1206,7 +1303,8 @@ class MCPHost:
                 elif self.mode == "ask" and can_ask(ctx) and self.service.read_only_pack(args.tool, args.params):
                     call_kind = "read"
             session_id = getattr(args, "session_id", None)
-            retry, asking = self.retry.set(params), self.asking.set({"delegate_request": delegate, "chat_ticket": ticket})
+            retry, asking = self.retry.set(params), self.asking.set({
+                "delegate_request": delegate, "chat_ticket": ticket, "answering": exchange})
             origin = self.origin.set(args)
             try:
                 if choice := await self.generalizing_choice(args, params):
@@ -1240,8 +1338,8 @@ class MCPHost:
                 result["monitor"] = await asyncio.to_thread(self.trace.monitor_status)
                 result.update(route=self.route, planner_code=self.h.options.entry.planner_code, client_adapter=adapter.key)
                 result.update(chat_approval=self.chat_approval, chat_grant=self.chat_grant, autonomy_access=self.autonomy())
-                if self.autonomy_history:
-                    result["autonomy_runs"] = list(self.autonomy_history)
+                if ctx.lifespan_context.autonomy_runs:
+                    result["autonomy_runs"] = list(ctx.lifespan_context.autonomy_runs)
                 if self.chat_approved:
                     result["chat_approved"] = list(self.chat_approved)
                 keys = configured_keys(getattr(self.h.ports.models, "models", None))
@@ -1259,6 +1357,7 @@ class MCPHost:
                     except ApiError:
                         pass
                 result["grant_scope"] = await self.grant_scope(ctx)
+                result["unattended_report"] = ctx.lifespan_context.report(self.h.ports.writes.history)
                 project = ctx.lifespan_context.project
                 result["project_label"] = project.label if project else None
                 if pending := await self.pending_tools():
@@ -1687,6 +1786,11 @@ class MCPHost:
                     question = None
             if isinstance(args, Status):
                 result = await self.service.thread_status(sid)
+                if "card" in result:
+                    exchange = self.service.review_context(sid)[0].monitor_question
+                    if exchange and exchange.answer is None and exchange.connection is ctx.lifespan_context.connection_id:
+                        self.asking.get()["monitor_question"] = exchange.question
+                        result.update(confirm={"allowed": False}, refusal=MONITOR_QUESTION)
             elif isinstance(args, Decline):
                 pending = self.service.pending_decision(sid) if self.route == "delegate" else None
                 result = await self.service.dismiss(sid, allow_form=self.route == "delegate")
@@ -1721,18 +1825,22 @@ class MCPHost:
                         if wide and origin == "user" and path and not entry.expect:
                             raise ApiError(422, "expect_required", f"Entry {index} ({entry.tool}) requires expect.")
                     stream = (self.service.read_batch(args.calls) if call_kind == "read" else
-                              self.service.write_batch(args.calls, args.task, validate_prompt=self.batch_prompt))
+                              self.service.write_batch(args.calls, args.task, validate_prompt=self.batch_prompt,
+                                                       context=args.context or None))
                 else:
                     require_expect = not args.expect and call_kind != "read" and bool(await self.wide_scope(ctx, 1))
                     stream = self.service.call(args.tool, args.params, args.task, derived=args.derived,
                                                read_only=call_kind == "read", expect=args.expect or None,
-                                               require_expect=require_expect)
+                                               require_expect=require_expect, context=args.context or None)
                 result = await self.consume(ctx, stream)
                 card = result.get("card") or {}
                 if card.get("kind") == "batch":
+                    await self.dismiss_replaced(result["session_id"])
                     if args.task is not None:
                         result["task"] = card["task"]
                     wide = await self.wide_scope(ctx, len(card["entries"]))
+                    if wide and not card.get("context"):
+                        self.asking.get()["suggest_context"] = True
                     # A batch normally waits for confirm. If chat is the only prompt, issue the
                     # same bound ticket now without advancing a grant-covered batch to execution.
                     chat = self.chat_approval and self.chat_fallback() and not wide
@@ -1776,7 +1884,8 @@ class MCPHost:
                         pending = self.service.pending_decision(sid)
                         if pending and pending.kind == "card":
                             expected = pending.ident
-                    result = await self.approve(ctx, sid, expected)
+                    result = await self.approve(ctx, sid, expected,
+                                                context=args.context if expected == args.card_id else None)
                 if not isinstance(args, Confirm):
                     result = await self.follow(ctx, result)
             sid = result["session_id"]
@@ -1786,6 +1895,8 @@ class MCPHost:
             if checks := (result.get("execution") or {}).get("checks"):
                 result["checks"] = checks
             if card := result.get("card"):
+                if isinstance(args, (Request, Answer)) and await self.wide_scope(ctx, 1):
+                    self.asking.get()["suggest_context"] = True
                 try:
                     bound_card(card, clean=self.redactor.clean)
                 except ApiError:
@@ -1803,6 +1914,7 @@ class MCPHost:
                 result["autonomy_policy"] = self.asking.get()["autonomy_policy"]
                 if review := self.asking.get().get("reviewed"):
                     result["monitor_reason"] = review["reason"]
+                result["next"] = " ".join(filter(None, (result.get("next"), REPORT_NEXT)))
             if self.asking.get().get("granted") and ran:
                 result["granted"] = True
             if ran or "results" in result:
@@ -1813,12 +1925,18 @@ class MCPHost:
                     result["monitor_reviewed" if by_monitor else "agent_reviewed"] = True
                     history = self.monitor_reviewed if by_monitor else self.agent_reviewed
                     history.append({**entry, "session_id": sid, "success": success})
+                    if by_monitor:
+                        result.update(monitor_reason=entry["reason"], monitor_notes=entry["monitor_notes"])
                 if ran and (entry := self.asking.get().get("autonomy")):
                     ctx.lifespan_context.conversation_grant = "autonomy"
                     ctx.lifespan_context.autonomy_policy = entry["autonomy_policy"]
                     self.service.grant_budget.renew()
-                    self.autonomy_history.append({**entry, "session_id": sid, "success": success})
                     self.output.diagnostic(AUTONOMY_NOTICE)
+                if ran and result.get("autonomous"):
+                    ctx.lifespan_context.autonomy_runs.append({
+                        **self.asking.get()["run"], "session_id": sid, "success": success,
+                        "autonomy_policy": result["autonomy_policy"], "monitor_reason": result.get("monitor_reason", ""),
+                        "monitor_notes": result.get("monitor_notes", [])})
                 if entry := self.asking.get().get("chat_approved"):
                     result.update(chat_approved=True, designer_reply=entry["reply"])
                     if entry["decision"] == "conversation":
@@ -1850,6 +1968,10 @@ class MCPHost:
                 result["text"] += " " + CALL_HELP
         if cause := self.asking.get().get("monitor_unavailable"):
             result.update(monitor="unavailable", monitor_cause=cause)
+        if notes := self.asking.get().get("monitor_notes"):
+            result["monitor_notes"] = notes
+        if self.asking.get().get("suggest_context"):
+            result["next"] = " ".join(filter(None, (result.get("next"), CONTEXT_NEXT)))
         result["usage"] = self.trace.totals(sid, after_turn=before if not isinstance(args, Status) else 0) if sid else []
         return result
 
@@ -1981,6 +2103,11 @@ class MCPHost:
     def next_step(self, result):
         """What the calling agent does next, in one line, for a result that needs a next step. The
         same rules are in the server instructions; a client may not show those."""
+        if result.get("code") == MONITOR_QUESTION and "question" in result:
+            return CONFIRM_RETRY[MONITOR_QUESTION]
+        if result.get("code") == MONITOR_REJECTED and result.get("reason") == NAME_LIMIT:
+            return (NAME_LIMIT + " Ask with ask_options if shown. Otherwise call harness_confirm with session_id "
+                    "and card_id for the designer's own decision.")
         if result.get("code") == "tool_changed":
             return "The published version changed. Call the tool again."
         if result.get("code") == "dry_run_not_rolled_back":
@@ -2083,7 +2210,9 @@ class MCPHost:
             decision = {"allowed": reason is None}
             if reason:
                 decision["reason"] = reason
-            if reason == AGENT_REVIEW:
+            if reason == MONITOR_QUESTION:
+                decision["how"] = ANSWER_NEXT
+            elif reason == AGENT_REVIEW:
                 decision["how"] = AGENT_REVIEW_HOW
                 if deciding and (facts := self.asking.get().get("review")):
                     # The review is bound to this card: only harness_confirm with these two ids approves it.
@@ -2110,7 +2239,10 @@ class MCPHost:
                     text += (" The owner can run the same request in revit-harness chat or start the server "
                              "with another confirmation mode.")
                 result.update(state="card", confirm=decision, text=text)
-                if reason == "approval_unanswered":
+                if reason == MONITOR_QUESTION:
+                    question = self.asking.get()["monitor_question"]
+                    result.update(code=reason, question=question, text=question)
+                elif reason == "approval_unanswered":
                     result.update(code=reason, text="The approval prompt was not answered. The card is still pending.")
                 elif "chat_prompt" in self.asking.get():
                     result.update(code=reason, **self.asking.get()["chat_prompt"])
@@ -2123,6 +2255,8 @@ class MCPHost:
                     result["text"] += " " + OPT_OUT_RETRY
                 elif reason == NOT_SHOWN:
                     result.update(code=NOT_SHOWN, text=decision["detail"])
+                if reason == MONITOR_REJECTED and (grounds := self.asking.get().get("grounds")):
+                    result["grounds"] = grounds
         return result
 
     async def wide_scope(self, ctx, count):
@@ -2195,28 +2329,78 @@ class MCPHost:
             return any(e.spec.published and not e.spec.expect for e in spec.entries)
         return (isinstance(spec, CodeSpec) or spec.published) and not spec.expect
 
-    async def monitor_card(self, spec, tool, why, sid, structured, *, autonomous=False):
-        rejected = self.context.get().lifespan_context.rejections
+    async def dismiss_replaced(self, sid):
+        """A new structured call gets a new session. Retire only a matching, unanswered proposal."""
+        state = self.context.get().lifespan_context
+
+        def target(proposal):
+            spec = proposal.card["spec"]
+            entries = [e["spec"] for e in spec["entries"]] if spec.get("kind") == "batch" else [spec]
+            return (entries[0].get("snapshot_document_id"), spec.get("kind"), spec.get("save", {}).get("name"),
+                    spec.get("task"),
+                    tuple(e["action"].get("tool") for e in entries))
+
+        current, _ = self.service.review_context(sid)
+        for old_sid, thread in list(self.service.threads.items()):
+            prior = thread.proposal
+            exchange = prior and prior.monitor_question
+            if (old_sid != sid and exchange and exchange.connection is state.connection_id
+                    and not exchange.answer and prior.instance is exchange.instance and target(prior) == target(current)
+                    and self.service.pending_decision(old_sid)):
+                await self.service.dismiss(old_sid)
+                self.drop_chat_tickets(old_sid)
+
+    async def monitor_card(self, spec, tool, why, sid, structured, *, scope, fresh=None):
+        state = self.context.get().lifespan_context
+        rejected = state.rejections
         key = self.rejection_key(spec)
+        limited = isinstance(spec, CodeSpec) and state.code_rejections.get(tool, 0) >= 3
+        if limited:
+            return HostBlock(NAME_LIMIT), None
         if key in rejected:
             return rejected[key], None
         proposal, session = self.service.review_context(sid)
+        exchange = proposal.monitor_question
+        instance = proposal.instance
+        project = state.project
+        autonomous = scope == "autonomy"
+        box = self.asking.get()
+        if exchange and exchange.answer is None:
+            exchange.answer = self.origin.get().monitor_answer
         try:
-            brief = await asyncio.to_thread(monitor.review_brief, spec, tool, why, session,
+            brief = await asyncio.to_thread(monitor.review_brief, spec, tool, exchange.why if exchange else why, session,
+                                            prior_probes=exchange.probes if exchange else (),
                                             planner=not structured and not proposal.caller_code)
         except monitor.OversizedCard:
-            answer, cause = monitor.Review(verdict="reject", reason=monitor.TOO_LARGE), None
+            answer, cause = HostBlock(monitor.TOO_LARGE), None
         else:
+            if exchange:
+                brief.update({"question": exchange.question, monitor.ANSWER: exchange.answer})
             answer, cause = await monitor.ask(
                 "review", brief, budget=self.h.options.monitor_budget, session_id=sid, autonomous=autonomous,
                 turn=session.turns + int(isinstance(self.origin.get(), Confirm)), profile=self.h.profile.name,
-                label=self.label)
+                label=self.label, take_question=state.take_question)
+            if cause == "brief_too_large":
+                answer, cause = HostBlock(monitor.TOO_LARGE), None
+        if instance is not self.service.proposal_instance(sid) or project != state.project:
+            raise ApiError(409, "card_changed", "The proposal changed during review.")
+        if isinstance(answer, monitor.Review):
+            box["monitor_notes"] = answer.notes
         if answer and answer.verdict == "reject":
+            if isinstance(spec, CodeSpec) and answer.grounds:
+                state.code_rejections[tool] = state.code_rejections.get(tool, 0) + 1
             rejected.setdefault(key, answer)
             if len(rejected) > MAX_REJECTIONS:
                 rejected.pop(next(iter(rejected)))
         if key in rejected:  # An overlapping review must also respect the first rejection.
             return rejected[key], None
+        if answer and answer.verdict == "ask":
+            proposal.monitor_question = MonitorQuestion(
+                connection=state.connection_id, instance=instance, card_id=spec.spec_hash(), text_hash=box["prompt_hash"],
+                sent=fresh["sent"] if fresh else self.h.ports.clock.monotonic(), question=answer.question,
+                probes=tuple(r for r in session.executions if r.get("probe")), why=why, scope=scope,
+                project=project, policy=fresh["reply"] if fresh else state.autonomy_policy, fresh=fresh)
+            box["monitor_question"] = answer.question
         return answer, cause
 
     async def autonomous_run(self, spec, tool, why, sid, structured, *, fresh=None, retry=False):
@@ -2233,17 +2417,20 @@ class MCPHost:
         if self.missing_expect(spec):
             raise ApiError(422, "expect_required", "Autonomy requires an expected count change.")
         count = len(spec.entries) if batch else 1
-        if fresh or why or retry:
+        if fresh or why or retry or proposal.monitor_question:
             why = why or "first change"
             instance = proposal.instance
-            answer, cause = await self.monitor_card(spec, tool, why, sid, structured, autonomous=True)
+            answer, cause = await self.monitor_card(spec, tool, why, sid, structured, scope="autonomy", fresh=fresh)
             if answer is None:
                 proposal.autonomy_blocked = True
                 box["monitor_unavailable"] = proposal.monitor_unavailable = cause
                 return MONITOR_UNAVAILABLE
+            if answer.verdict == "ask":
+                return MONITOR_QUESTION
             proposal.autonomy_retry = None
             if answer.verdict != "approve":
                 proposal.autonomy_blocked = True
+                box["grounds"] = answer.grounds
                 box["monitor_rejection"] = proposal.monitor_rejection = answer.reason
                 return MONITOR_REJECTED
             if instance is not self.service.proposal_instance(sid) or not self.autonomy(tool=grant_tool)["allowed"]:
@@ -2251,7 +2438,10 @@ class MCPHost:
             facts = self.batch_review(spec.card()) if batch else self.review_facts(spec, tool, why)
             box["monitor_approved"] = True
             box["reviewed"] = {**facts, "card_id": spec.spec_hash(), "why": why, "reason": answer.reason,
+                               "monitor_notes": answer.notes,
                                "time": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+        box["run"] = {"card_id": spec.spec_hash(), "tool": tool,
+                      "time": datetime.now(timezone.utc).isoformat(timespec="seconds")}
         if fresh:
             box["autonomy"] = {"card_id": fresh["card_id"], "tool": fresh["tool"], "time": fresh["time"],
                                "autonomy_policy": policy, "monitor_reason": answer.reason}
@@ -2263,7 +2453,8 @@ class MCPHost:
                 box["spent"] = True
         box["autonomous"] = True
         box["autonomy_policy"] = policy
-        return Approved(AUTONOMY_IDENTITY, fresh_autonomy=bool(fresh))
+        return Approved(AUTONOMY_IDENTITY, fresh_autonomy=bool(fresh),
+                        monitor_notes=tuple(box.get("reviewed", {}).get("monitor_notes", ())))
 
     @timed("approval")
     async def prompt(self, spec, pack, structured):
@@ -2273,6 +2464,8 @@ class MCPHost:
         proposal, _ = self.service.review_context(sid)
         rejected = proposal.monitor_rejection
         origin = self.origin.get()
+        if isinstance(origin, (Call, Code)) and not isinstance(spec, BatchSpec) and not box.get("resume_card"):
+            await self.dismiss_replaced(sid)
         if rejected and not proposal.autonomy_blocked and isinstance(origin, Confirm) and origin.review is not None:
             box["monitor_rejection"] = rejected
             return MONITOR_REJECTED
@@ -2308,7 +2501,10 @@ class MCPHost:
             grantable_all = self.grantable(None, tool)
             if self.route == "direct" and proposal.caller_code:
                 careful = careful or "written code"
-        personal = bool(rejected or proposal.autonomy_blocked)
+        box["prompt_hash"] = prompt_hash(self.redactor.clean_text(prompt))
+        name_limited = (isinstance(spec, CodeSpec) and ctx.lifespan_context.code_rejections.get(tool, 0) >= 3
+                        and isinstance(origin, Code) and not box.get("resume_card"))
+        personal = bool(rejected or proposal.autonomy_blocked or name_limited)
         if personal:
             # A rejected proposal can only be answered by the designer, once.
             grantable = grantable_all = False
@@ -2355,15 +2551,43 @@ class MCPHost:
             return reason
 
         async def autonomous(fresh=None, *, retry=False):
-            policy = origin.designer_reply if fresh else state.autonomy_policy
             why = careful
             if not why and (not structured or not builtin):
                 why = "written code" if isinstance(spec, CodeSpec) else "planner card" if not structured else "user tool"
             result = await self.autonomous_run(spec, tool, why, sid, structured, fresh=fresh, retry=retry)
+            if result == MONITOR_QUESTION:
+                return result
             if result == MONITOR_UNAVAILABLE and not retry:
-                proposal.autonomy_retry = AutonomyRetry(state.connection_id, prompt_hash(self.redactor.clean_text(prompt)),
-                                                        prompt_hash(policy), bool(fresh))
+                policy_hash = fresh["policy_hash"] if fresh else prompt_hash(state.autonomy_policy)
+                proposal.autonomy_retry = AutonomyRetry(state.connection_id, box["prompt_hash"], policy_hash, bool(fresh))
             return question(result) if isinstance(result, str) else result
+
+        if name_limited:
+            proposal.monitor_rejection = box["monitor_rejection"] = NAME_LIMIT
+            if not spec.context and await self.wide_scope(ctx, count):
+                box["suggest_context"] = True
+            return question(MONITOR_REJECTED) if self.chat_fallback() else MONITOR_REJECTED
+
+        exchange = proposal.monitor_question
+        answering = box.get("answering")
+        if answering and (exchange is not answering or exchange.answer is not None):
+            raise ApiError(422, "invalid_args", "There is no pending monitor question for this card.")
+        if exchange and exchange.answer is None:
+            if not answering:
+                box["monitor_question"] = exchange.question
+                return MONITOR_QUESTION
+            if (exchange.connection is not state.connection_id or exchange.instance is not proposal.instance
+                    or origin.card_id != exchange.card_id or exchange.card_id != spec.spec_hash()
+                    or exchange.text_hash != box["prompt_hash"] or exchange.project != state.project
+                    or exchange.fresh and not 0 <= self.h.ports.clock.monotonic() - exchange.sent <= FORM_LATE_SECONDS):
+                raise ApiError(422, "invalid_args", "The monitor question no longer matches this card or ticket.")
+            if not exchange.fresh and (await self.wide_scope(ctx, count) != exchange.scope
+                                       or state.autonomy_policy != exchange.policy):
+                return "grant_budget"
+            if exchange.scope == "autonomy":
+                if not spec.context:
+                    box["suggest_context"] = True
+                return await autonomous(exchange.fresh, retry=bool(proposal.autonomy_retry))
 
         if isinstance(origin, ChatConfirm) and origin.designer_decision == "autonomy":
             # An autonomy confirm must never reach a form, window, personal approval or another grant.
@@ -2371,9 +2595,11 @@ class MCPHost:
             blocked = personal and not can_repeat(text)
             if not self.autonomy(blocked, tool=None if batch else tool)["allowed"] or not box["chat_ticket"].autonomy_offered:
                 return question(AUTONOMY_UNAVAILABLE)
+            sent = box["chat_ticket"].sent
             entry = self.chat_reply(spec, tool, text, grantable_all)
             if not entry:
                 return question()
+            entry.update(sent=sent, policy_hash=prompt_hash(origin.designer_reply))
             if personal:
                 retry = proposal.autonomy_retry
                 policy = origin.designer_reply if retry.fresh else entry["reply"]
@@ -2384,6 +2610,8 @@ class MCPHost:
                 retry.remaining -= 1
                 # Retrying a later card spends the existing grant and cannot renew it.
                 return await autonomous(entry if retry.fresh else None, retry=True)
+            if not spec.context:
+                box["suggest_context"] = True
             return await autonomous(entry)
         if proposal.autonomy_blocked and isinstance(origin, Confirm) and origin.review is not None:
             if rejected:
@@ -2462,10 +2690,15 @@ class MCPHost:
         if isinstance(origin, ChatConfirm) and (origin.has_reply or self.asking.get().get("chat_ticket")):
             stale = True
         # A designer answering an outstanding prompt takes precedence over another card's rejection.
+        wide = await self.wide_scope(ctx, count)
+        if wide and not spec.context:
+            box["suggest_context"] = True
         if not stale and (cached := state.rejections.get(self.rejection_key(spec))):
             proposal.monitor_rejection = box["monitor_rejection"] = cached.reason
+            box["grounds"] = cached.grounds
             return MONITOR_REJECTED
-        wide = await self.wide_scope(ctx, count)
+        if answering and (stale or wide != exchange.scope or not careful):
+            return "grant_budget"
         if not stale and wide == "autonomy":
             return await autonomous()
         if wide and self.missing_expect(spec):
@@ -2480,12 +2713,18 @@ class MCPHost:
             identity = AGENT_REVIEW_IDENTITY
             reason = None
             if self.route == "direct" and self.chat_approval and not proposal.monitor_unavailable:
-                answer, cause = await self.monitor_card(spec, tool, careful, sid, structured)
+                answer, cause = await self.monitor_card(spec, tool, careful, sid, structured, scope=wide)
                 if answer is None:
                     # Never use a pre-supplied agent review when a monitor request fails.
                     proposal.monitor_unavailable = cause
+                elif answer.verdict == "ask":
+                    return MONITOR_QUESTION
                 elif answer.verdict == "reject":
+                    box["grounds"] = answer.grounds
                     box["monitor_rejection"] = proposal.monitor_rejection = answer.reason
+                    if answer.reason == NAME_LIMIT and self.chat_fallback():
+                        personal = True
+                        return question(MONITOR_REJECTED)
                     return MONITOR_REJECTED
                 else:
                     # Another session may have spent the budget or revoked the grant during the request.
@@ -2506,9 +2745,11 @@ class MCPHost:
                 box["spent"] = True
             box["reviewed"] = {**facts, "reason": reason,
                                "time": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+            if box.get("monitor_approved"):
+                box["reviewed"]["monitor_notes"] = box["monitor_notes"]
             reviewer = "monitor" if identity == MONITOR_REVIEW_IDENTITY else "calling agent"
             self.output.diagnostic(f"Executed on the {reviewer}'s review: {escape_controls(tool)}.")
-            return Approved(identity)
+            return Approved(identity, monitor_notes=tuple(box.get("monitor_notes", ())))
         granted = (grantable and tool.casefold() in self.grants) or (grantable_all and wide and not careful)
         if not stale and granted and in_force:
             if not batch:  # A batch reserves its whole budget atomically in the service.
@@ -2550,10 +2791,11 @@ class MCPHost:
                     return "declined"
         return await fallback()
 
-    async def approve(self, ctx, sid, card_id):
+    async def approve(self, ctx, sid, card_id, *, context=None):
         token = self.confirming.set(sid)
         try:
-            return await self.consume(ctx, self.service.approval_respond(sid, "approve", expected=card_id))
+            return await self.consume(ctx, self.service.approval_respond(sid, "approve", expected=card_id,
+                                                                          context=context))
         finally:
             self.confirming.reset(token)
 

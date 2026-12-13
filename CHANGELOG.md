@@ -2,8 +2,29 @@
 
 ## [Unreleased]
 
+### Changed
+
+- The monitor checks safety and consistency. The caller owns input values
+  and can correct or confirm them before execution. Rejections require
+  `destructive`, `out_of_scope`, `irreversible`, `mismatch` or `unsafe_code`.
+  After three rejections for the same code tool name on a connection,
+  the designer decides further submissions.
+- Reviews and save-time parameterization now get three times the monitor
+  budget (60 seconds by default) at every brief size. Both can extend an
+  active stream once and retry a timeout or transient transport failure once.
+
 ### Added
 
+- Supply up to 1,500 characters of `context` with `harness_call`,
+  `harness_code` or `harness_confirm`. The redacted account is bound to
+  the card ID. A `monitor_question` pauses the card without spending a run.
+  Submit a correction or send `monitor_answer` with the session and card
+  IDs. The monitor sees new probes and can ask once per card, up to five
+  times per connection per 20 executed cards.
+- Approvals carry `monitor_notes` through the result, ledger and status.
+  `harness_status.monitor` counts questions. Show the designer
+  `harness_status.unattended_report` at task end for the last 50 runs
+  on this connection, including count checks and changed-element counts.
 - Search 18 versioned C# base helpers with `harness_tools` using `kind: helpers`
   or `all`. Name helpers in `harness_code.uses` for a probe or change. Cards
   show the versions, saved tools pin them, and the monitor sees their source.
@@ -79,7 +100,7 @@
   changes under wide grants use the agent review promised by the form.
 - Grant budgets now apply per connection. The monitor never receives
   the client's policy quote. `harness_status` uses `autonomy_access`
-  for availability and `autonomy_runs` for first runs and renewals.
+  for availability and `autonomy_runs` for first runs, renewals and later runs.
 - Discard can restore the last kept bytes even after a single-use
   replacement was generalized. A form discard can restore the prior keep.
   A relayed discard leaves the restored tool pending review.

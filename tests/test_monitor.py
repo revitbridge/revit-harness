@@ -23,7 +23,7 @@ from tests.test_write_code import ARGS, DELETING, LEVELS_UNCHANGED, call, compil
 
 pytestmark = pytest.mark.anyio
 APPROVE = {"verdict": "approve", "reason": REASON}
-REJECT = {"verdict": "reject", "reason": "The dimensions do not match the designer's request."}
+REJECT = {"verdict": "reject", "grounds": "mismatch", "reason": "The operation differs from the described task."}
 DERIVED = {**GRID_CALL, "derived": ["start_x"]}
 REVIEW = {"review": "approve", "review_reason": REASON}
 IDENTITY = "monitor:mcp-review"
@@ -175,12 +175,12 @@ async def test_unavailable_needs_separate_review(monitored, model, bad, cause):
         assert held["usage"][0]["calls"] == attempts
 
 
-async def test_review_deadline_measures_sent_characters_and_scales_only_review(monitored, model):
+async def test_review_and_parameterize_deadlines_do_not_depend_on_brief_size(monitored, model):
     host = monitored()
-    assert monitor.deadline_seconds("review", 5999, 20) == 20
-    assert monitor.deadline_seconds("review", 6000, 20) == 60
-    assert monitor.deadline_seconds("review", 60_000, 3) == 9
-    for operation in ("select", "relation", "parameterize"):
+    for operation in ("review", "parameterize"):
+        assert monitor.deadline_seconds(operation, 1252, 20) == 60
+        assert monitor.deadline_seconds(operation, 60_000, 3) == 9
+    for operation in ("select", "relation"):
         assert monitor.deadline_seconds(operation, 60_000, 3) == 3
     now = 0
     host.h.ports = replace(host.h.ports, clock=SimpleNamespace(monotonic=lambda: now))
@@ -190,17 +190,14 @@ async def test_review_deadline_measures_sent_characters_and_scales_only_review(m
         now += 5
         return reply(**APPROVE)
 
-    model.turns.extend([slow] * 3)
+    model.turns.extend([slow] * 2)
     async with host.h.bound():
         target = await host.h.ports.models.resolve("monitor")
         overhead = sum(len(m["content"]) for m in monitor._messages("review", {"task": ""}, target))
         for size in (5999, 6000):
             answer, cause = await monitor.ask("review", {"task": "墙" * (size - overhead)}, budget=2)
-            if size < 6000:
-                assert cause == "timeout"
-            else:
-                assert answer.verdict == "approve"
-    assert [r["brief_chars"] for r in host.trace.rows] == [5999, 5999, 6000]
+            assert not cause and answer.verdict == "approve"
+    assert [r["brief_chars"] for r in host.trace.rows] == [5999, 6000]
 
 
 @pytest.mark.parametrize("delta,when,end,approved", [
@@ -211,7 +208,8 @@ async def test_review_deadline_measures_sent_characters_and_scales_only_review(m
     ({"role": "assistant"}, 19, 21, False),
     ({"reasoning_content": "thinking"}, 19, 31, False),
 ])
-async def test_only_recent_streamed_tokens_extend_once(monitored, model, delta, when, end, approved):
+@pytest.mark.parametrize("operation", ["review", "parameterize"])
+async def test_only_recent_streamed_tokens_extend_once(monitored, model, delta, when, end, approved, operation):
     host = monitored()
     now = 0
     host.h.ports = replace(host.h.ports, clock=SimpleNamespace(monotonic=lambda: now))
@@ -223,13 +221,15 @@ async def test_only_recent_streamed_tokens_extend_once(monitored, model, delta, 
             now = start + t
             yield ('data: ' + json.dumps({"choices": [{"delta": delta}]}) + '\n\n').encode()
         now = start + end
-        yield model._stream(reply(**APPROVE), True).encode()
+        answer = reply(**APPROVE) if operation == "review" else reply(parameters=[], leave=[])
+        yield model._stream(answer, True).encode()
 
     model.transport = httpx.MockTransport(lambda _: httpx.Response(200, content=chunks()))
     async with host.h.bound():
-        answer, cause = await monitor.ask("review", {"task": "check"})
+        answer, cause = await monitor.ask(operation, {"task": "check"}, budget=20 / 3)
     if approved:
-        assert answer.verdict == "approve" and not cause and len(host.trace.rows) == 1
+        assert (answer.verdict == "approve" if operation == "review" else answer.parameters == [])
+        assert not cause and len(host.trace.rows) == 1
     else:
         assert cause == "timeout" and len(host.trace.rows) == 2
 
@@ -250,7 +250,7 @@ async def test_reask_has_own_usage_and_one_execution(monitored, model, tmp_path,
     model.turns.extend([fail, reply(**APPROVE), reply(**REJECT)])
     async with connect(host, accepting([])) as client, connect(host) as other:
         assert (await call(client, "status"))["monitor"] == dict.fromkeys(
-            ["calls", "approvals", "rejections", "timeouts", "reasks", "median_ms", "max_ms"], 0)
+            ["calls", "approvals", "rejections", "questions", "timeouts", "reasks", "median_ms", "max_ms"], 0)
         done = await call(client, "call", **DERIVED)
         assert done["monitor_reviewed"] and done["execution"]["success"]
         assert done["usage"][0]["calls"] == 2 and done["usage"][0]["output"] is None
@@ -264,7 +264,7 @@ async def test_reask_has_own_usage_and_one_execution(monitored, model, tmp_path,
         assert (await call(client, "call", **DERIVED))["code"] == "monitor_rejected"
         assert len(model.requests) == 3 and identities() == [IDENTITY]
         times = [r["ms"] for r in host.trace.rows]
-        expected = dict(calls=3, approvals=1, rejections=1, timeouts=int(failure == "timeout"), reasks=1,
+        expected = dict(calls=3, approvals=1, rejections=1, questions=0, timeouts=int(failure == "timeout"), reasks=1,
                         median_ms=median(times), max_ms=max(times))
         assert (await call(other, "status"))["monitor"] == expected
         assert (await call(client, "status", session_id=done["session_id"]))["monitor"] == expected
@@ -283,7 +283,7 @@ async def test_live_chat_stream_reschedules_the_asyncio_timeout(monitored, model
 
     model.transport = httpx.MockTransport(lambda _: httpx.Response(200, content=thinking()))
     async with host.h.bound():
-        answer, cause = await monitor.ask("review", {"task": "check"}, budget=.5)
+        answer, cause = await monitor.ask("review", {"task": "check"}, budget=.5 / 3)
     assert not cause and answer.verdict == "approve" and len(host.trace.rows) == 1
 
 
@@ -301,16 +301,17 @@ async def test_approval_usage_includes_timed_out_save_mapping(monitored, model, 
         now += 20
         raise httpx.ReadTimeout("No usage chunk")
 
-    model.turns.extend([delayed, delayed])
+    model.turns.extend([delayed, delayed, delayed])
     async with connect(host, accepting([])) as client:
         done = await call(client, "code", **dict(ARGS, parameters=[], code="// LabelMarker\nreturn 150;"),
                           expect=LEVELS_UNCHANGED)
         assert done["monitor_reviewed"] and len(ran(revit)) == 1
         grouped, = done["usage"]
-        assert grouped["calls"] == 2 and grouped["ms"] == 26_000 and grouped["output"] is None
+        assert grouped["calls"] == 3 and grouped["ms"] == 46_000 and grouped["output"] is None
         assert [(r["operation"], r["outcome"], r["output"]) for r in host.trace.rows] == [
-            ("review", "approve", 20), ("parameterize", "timeout", None)]
-        assert (await call(client, "status"))["monitor"]["reasks"] == 0
+            ("review", "approve", 20), ("parameterize", "timeout", None), ("parameterize", "timeout", None)]
+        assert model.requests[1] == model.requests[2]
+        assert (await call(client, "status"))["monitor"]["reasks"] == 1
 
 
 async def test_project_review_batch_and_no_http_retry(monitored, model, revit):

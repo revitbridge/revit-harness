@@ -25,6 +25,15 @@ def before_t45(tools):
         inputs = tool.input_schema["properties"]
         props = tool.output_schema["properties"]
         assert props.pop("notice") == {"type": "string"}
+        if tool.name in ("harness_call", "harness_code", "harness_confirm"):
+            assert inputs.pop("context")["maxLength"] == 1500
+            assert props.pop("question") == {"type": "string", "maxLength": 300}
+            assert props.pop("monitor_notes") == {"type": "array", "maxItems": 3,
+                                                  "items": {"type": "string", "maxLength": 200}}
+            assert props.pop("grounds")["enum"] == [
+                "destructive", "out_of_scope", "irreversible", "mismatch", "unsafe_code"]
+        if tool.name == "harness_confirm":
+            assert inputs.pop("monitor_answer")["maxLength"] == 800
         if tool.name == "harness_code":
             uses = inputs.pop("uses")
             assert uses["maxItems"] == 12 and uses["items"] == {"type": "string"}
@@ -37,7 +46,9 @@ def before_t45(tools):
         if tool.name == "harness_status":
             assert props.pop("helpers")["required"] == ["count", "set"]
             monitor = props.pop("monitor")
-            keys = ["calls", "approvals", "rejections", "timeouts", "reasks", "median_ms", "max_ms"]
+            report = props.pop("unattended_report")
+            assert report["required"] == ["runs", "older"] and report["properties"]["runs"]["maxItems"] == 50
+            keys = ["calls", "approvals", "rejections", "questions", "timeouts", "reasks", "median_ms", "max_ms"]
             assert monitor == {"type": "object", "required": keys, "properties": {
                 key: {"type": "number" if key == "median_ms" else "integer"} for key in keys}}
         if tool.name == "harness_tools":

@@ -18,9 +18,9 @@ from revit_harness import auto, helpers, write_batch
 from revit_harness.call_timing import entry_timing, phase, timed
 from revit_harness.write_batch import BatchSpec, execution_ok
 from revit_harness.batch_results import batch_data, batch_response, json_preview
-from revit_harness.cards import OpenViewSpec, bound_card, line_json
+from revit_harness.cards import OpenViewSpec, bound_card, line_json, single_card
 from revit_harness.driver import message_language, form_reply, outcome
-from revit_harness.engine import Harness
+from revit_harness.engine import Harness, RunAudit
 from revit_harness.entry import Entry
 from revit_harness.errors import ApiError, turn_in_progress
 from revit_harness.code_checks import change_counts
@@ -79,6 +79,7 @@ class Approved:
     The name must be one the owner's ``Approvals.identities`` lists."""
     confirmed_by: str
     fresh_autonomy: bool = False  # Like the first chat approval, this card precedes the renewed budget.
+    monitor_notes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -140,6 +141,23 @@ class AutonomyRetry:
 
 
 @dataclass
+class MonitorQuestion:
+    connection: object
+    instance: object
+    card_id: str
+    text_hash: str
+    sent: float
+    question: str
+    probes: tuple[dict, ...]
+    why: str
+    scope: str
+    project: object
+    policy: str | None
+    fresh: dict | None
+    answer: str | None = None
+
+
+@dataclass
 class Proposal:
     card: dict
     language: str | None
@@ -150,6 +168,7 @@ class Proposal:
     caller_code: bool = False
     monitor_rejection: str | None = None
     monitor_unavailable: str | None = None
+    monitor_question: MonitorQuestion | None = None
     autonomy_blocked: bool = False  # Withhold grants and agent review, even on another connection.
     autonomy_retry: AutonomyRetry | None = None
     # A reissued identical spec has the same card ID but needs a new decision.
@@ -235,10 +254,11 @@ class Connection:
 
 class Service:
     def __init__(self, harness, approvals=Approvals(), *, run_label=None, on_decision=None,
-                 batch_eligibility=None, grant_limit=None, delegate=False):
+                 batch_eligibility=None, grant_limit=None, delegate=False, on_run=None):
         if isinstance(approvals, str):
             approvals = Approvals(approvals)
         self.on_decision = on_decision
+        self.on_run = on_run
         self.harness = harness
         self.approvals = approvals
         self.delegate = delegate
@@ -531,7 +551,22 @@ class Service:
     def turn_count(self, thread_id):
         return self._thread(thread_id)[1].turns
 
-    async def _drive(self, thread, session, emit, stream, *, structured=False):
+    @staticmethod
+    def _with_context(session, card, context):
+        """Bind the account to the full spec only. Execution projections stay unchanged."""
+        given = {**card["spec"], "context": context}
+        if given.get("kind") == "batch":
+            batch = BatchSpec.model_validate(given)
+            bound_card(batch.card())
+            card = {"spec": given, "card_id": batch.spec_hash()}
+        else:
+            card = single_card(stored_spec(given), card)
+        session.spec = card["spec"]
+        if session.ready_card:
+            session.ready_card = (session.ready_card[0], deepcopy(session.spec))
+        return card
+
+    async def _drive(self, thread, session, emit, stream, *, structured=False, context=None):
         events = []
         previous = thread.proposal
         previous_card = session.ready_card
@@ -539,6 +574,13 @@ class Service:
         try:
             async with aclosing(stream):
                 async for event in stream:
+                    if context and event.name == "spec":
+                        try:
+                            event = Event("spec", self._with_context(session, event.data, context))
+                        except ApiError:
+                            session.ready_card = session.spec = None
+                            session.model_card = False
+                            raise
                     events.append(event)
                     await emit(event)
         finally:
@@ -600,12 +642,12 @@ class Service:
         stream = thread.harness.report(session, receipt)
         return await self._drive(thread, session, emit, stream)
 
-    async def approval_respond(self, thread_id, decision, expected=None):
-        async with aclosing(self._stream(thread_id, self._respond, decision, expected)) as frames:
+    async def approval_respond(self, thread_id, decision, expected=None, *, context=None):
+        async with aclosing(self._stream(thread_id, self._respond, decision, expected, context)) as frames:
             async for frame in frames:
                 yield frame
 
-    async def _respond(self, thread, session, emit, decision, expected):
+    async def _respond(self, thread, session, emit, decision, expected, context=None):
         if decision not in ("approve", "decline"):
             raise ApiError(422, "invalid_args", "Expected approve or decline.")
         if expected is not None:
@@ -618,6 +660,13 @@ class Service:
             return await self._dismiss(thread, session)
         if self.approvals.mode == "none":
             return self._refused(thread, session, "approvals_off")
+        p = thread.proposal
+        if context and p and context != p.card["spec"].get("context"):
+            if not expected or p.monitor_question or p.autonomy_retry:
+                raise ApiError(422, "invalid_args", "Bind context with the card ID before the monitor question or retry.")
+            p.card = self._with_context(session, p.card, context)
+            p.instance = object()  # Prior tickets and reviews cannot be applied to the new ID.
+            return self._snapshot(thread, session)
         return await self._approve(thread, session, emit)
 
     async def dismiss(self, thread_id, *, allow_form=False):
@@ -696,9 +745,10 @@ class Service:
             who = self.approvals.call_confirmed_by or who or "designer"
         elif not reason and (not who or not who.strip()):
             raise ApiError(500, "approval_misconfigured", "Model card approval requires a person label.")
+        audit = RunAudit(self.on_run, approval.monitor_notes if approval else (), p.card["spec"].get("task"))
         if batch and not reason:
             fresh = who == AUTONOMY_IDENTITY and approval and approval.fresh_autonomy
-            return await self._execute_batch(thread, session, batch, who, fresh_autonomy=fresh)
+            return await self._execute_batch(thread, session, batch, who, fresh_autonomy=fresh, audit=audit)
         if not reason and self.budget is not None and not self.budget.reserve():
             reason = self._budget_limit(1) or "auto_budget"  # a failed reservation always refuses
         if reason:
@@ -706,7 +756,7 @@ class Service:
 
         if self.on_decision:
             self.on_decision("confirm", who)
-        stream = h.confirm(session, confirmed_by=who, expected=p.card["card_id"], language=p.language,
+        stream = h.confirm(session, confirmed_by=who, expected=p.card["card_id"], language=p.language, audit=audit,
                            unattended=self.unattended, on_write_start=thread.mark_write_started, run_label=self.run_label)
         try:
             return await self._drive(thread, session, emit, stream)
@@ -721,14 +771,14 @@ class Service:
                 return "auto_budget_pending"
             return "auto_budget"
 
-    async def write_batch(self, calls, task, *, validate_prompt=None):
+    async def write_batch(self, calls, task, *, validate_prompt=None, context=None):
         sid = (await self.thread_start(profile="lean"))["thread_id"]
-        async with aclosing(self._stream(sid, self._write_batch, calls, task, validate_prompt)) as stream:
+        async with aclosing(self._stream(sid, self._write_batch, calls, task, validate_prompt, context)) as stream:
             async for frame in stream:
                 yield frame
 
     @timed("prepare")
-    async def _write_batch(self, thread, session, emit, calls, task, validate_prompt):
+    async def _write_batch(self, thread, session, emit, calls, task, validate_prompt, context):
         if not self.batch_eligibility:
             raise ApiError(422, "invalid_args", "This host does not support write batches.")
         if not 1 <= len(calls) <= write_batch.MAX_WRITES:
@@ -751,6 +801,7 @@ class Service:
                 raise ApiError(403, "excluded_tool", "Excluded from unattended execution: " + ", ".join(excluded))
         capacity()
         batch = await thread.harness.prepare_batch(session, calls, task, self.batch_eligibility, unattended)
+        batch.context = context
         capacity()  # Other sessions can spend the budget during live choice resolution.
         given = batch.model_dump(mode="json")
         bound_card(batch.card())
@@ -760,7 +811,7 @@ class Service:
         session.ready_card = (thread.harness.ports.revit.scope, deepcopy(given))
         return self._publish(thread, session, Proposal({"spec": given, "card_id": batch.spec_hash()}, session.language, True))
 
-    async def _execute_batch(self, thread, session, batch, who, *, fresh_autonomy=False):
+    async def _execute_batch(self, thread, session, batch, who, *, fresh_autonomy=False, audit=None):
         count = len(batch.entries)
         budget = self.budget
         if budget is None and who not in (CALL_IDENTITY, CHAT_IDENTITY) and not fresh_autonomy:
@@ -780,7 +831,7 @@ class Service:
             if self.on_decision:
                 self.on_decision("confirm", who)
             rows = await thread.harness.execute_batch(session, card_id, who, self.batch_eligibility,
-                                                      thread.mark_write_started, consumed, stop)
+                                                      thread.mark_write_started, consumed, stop, audit)
         finally:
             if budget:
                 budget.settle(count, spent)
@@ -883,14 +934,15 @@ class Service:
         return await asyncio.to_thread(batch_response, session.session_id, results, revit.ledger, summary=summary)
 
     async def call(self, tool, params, task=None, dry_run=False, *, derived=(), read_only=False,
-                   expect=None, require_expect=False):
+                   expect=None, require_expect=False, context=None):
         sid = (await self.thread_start(profile="lean"))["thread_id"]
         async with aclosing(self._stream(sid, self._call, tool, params, task, dry_run, derived, read_only,
-                                    expect, require_expect)) as stream:
+                                    expect, require_expect, context)) as stream:
             async for frame in stream:
                 yield frame
 
-    async def _call(self, thread, session, emit, tool, params, task, dry_run, derived, read_only, expect, require_expect):
+    async def _call(self, thread, session, emit, tool, params, task, dry_run, derived, read_only, expect, require_expect,
+                    context):
         if self.approvals.mode == "unattended" and tool.casefold() in self.policy.excluded:
             if derived:
                 require_stated_write(derived, builtin_read=self.read_only_pack(tool))
@@ -902,7 +954,7 @@ class Service:
                                              read_only=read_only, allow_selection=allow_selection,
                                              expect=expect, require_expect=require_expect)
         with entry_timing(1):
-            result = await self._drive(thread, session, emit, stream, structured=True)
+            result = await self._drive(thread, session, emit, stream, structured=True, context=context)
         if "card" in result and not dry_run:
             prepared = result["card"]
             with entry_timing(1):
@@ -965,8 +1017,9 @@ class Service:
         return result
 
     async def _code(self, thread, session, emit, request):
+        context = request.pop("context", None)
         stream = thread.harness.prepare_code(session, request, profile=thread.profile, run_label=self.run_label)
-        result = await self._drive(thread, session, emit, stream)
+        result = await self._drive(thread, session, emit, stream, context=context)
         if "card" in result and result["state"] == "card":
             thread.proposal.caller_code = True
             prepared = result["card"]

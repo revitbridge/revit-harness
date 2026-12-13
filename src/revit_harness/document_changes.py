@@ -124,6 +124,19 @@ class ChangeHistory:
                 summary["truncated_events"] = truncated
             return self.total, summary
 
+    def interval(self, before, after):
+        """Identify this dispatch's slice of the journal even across document switches."""
+        with self._lock:
+            if (after and after.same_document(before) and after.same_project(self.latest)
+                    and after.change_seq >= before.change_seq):
+                return self.total - (after.change_seq - before.change_seq), self.total
+
+    def counts(self, start, end):
+        with self._lock:
+            rows = [row for index, row in self.recent if start < index <= end]
+            if len(rows) == end - start and not any(row["truncated"] for row in rows):
+                return {key: sum(row["counts"][key] for row in rows) for key in ("added", "modified", "deleted")}
+
 
 UNSUPPORTED = object()
 
@@ -210,14 +223,14 @@ _evidence = ContextVar("document_state_evidence", default=None)
 
 
 @contextmanager
-def state_evidence(state, basis, *, snapshot_age=None, batch=None):
+def state_evidence(state, basis, *, snapshot_age=None, batch=None, notes=()):
     meta = {}
     if isinstance(state, DocumentStamp):
         meta["document_state"] = dict(watch_id=state.watch_id, document_id=state.document_id,
                                       change_seq=state.change_seq, basis=basis)
     if snapshot_age is not None:
         meta["document_basis"] = {"source": "snapshot", "age_seconds": snapshot_age}
-    token = _evidence.set((meta, batch))
+    token = _evidence.set((meta, batch, notes))
     try:
         yield
     finally:
@@ -225,20 +238,24 @@ def state_evidence(state, basis, *, snapshot_age=None, batch=None):
 
 
 @timed("ledger")
-def append_batch_record(ledger, record, batch):
+def append_batch_record(ledger, record, batch, notes=()):
     # Bridge 0.15 filters top-level fields in Ledger.append. Keep its JSONL
     # layout and evidence IDs and append the extended row in a single write.
     from revit_harness.batch_results import batch_data
     from revit_harness.ports import current
     from revit_harness.trace import Redactor
 
+    if batch:
+        record = {**record, "batch": batch}
+    if notes:
+        record = {**record, "monitor_notes": list(notes)}
     record = Redactor(*current().known_secrets()).clean(batch_data(record))
     if not isinstance(ledger, Ledger) or type(ledger).append is not Ledger.append:
-        return ledger.append({**record, "batch": batch})
+        return ledger.append(record)
     now = datetime.now(timezone.utc)
     ident = new_id(now)
     row = dict.fromkeys(RECORD_FIELDS)
-    row.update(record, batch=batch, id=ident, ts=now.isoformat(timespec="seconds").replace("+00:00", "Z"))
+    row.update(record, id=ident, ts=now.isoformat(timespec="seconds").replace("+00:00", "Z"))
     ledger.directory.mkdir(parents=True, exist_ok=True)
     with (ledger.directory / f"{now:%Y-%m}.jsonl").open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(row, ensure_ascii=False) + "\n")
@@ -246,17 +263,18 @@ def append_batch_record(ledger, record, batch):
 
 
 class _DocumentLedger:
-    def __init__(self, ledger, meta, batch):
+    def __init__(self, ledger, meta, batch, notes):
         self.ledger = ledger
         self.meta = meta
         self.batch = batch
+        self.notes = notes
 
     @timed("ledger")
     def append(self, record):
         if self.meta:
             record = {**record, "document": {**(record.get("document") or {}), **self.meta}}
-        if self.batch:
-            return append_batch_record(self.ledger, record, self.batch)
+        if self.batch or self.notes:
+            return append_batch_record(self.ledger, record, self.batch, self.notes)
         return self.ledger.append(record)
 
 

@@ -102,10 +102,42 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   body is a rejection (`monitor_rejected`). Never fall back to agent
   review for an oversized card. The monitor has no actions and cannot
   change code or values.
-  Accept only a single structured monitor response with an approve or reject
-  verdict and a 20-300 character reason. No model can infer permission or a
-  grant from text. An approve permits the exact card under the existing grant
-  after rechecking scope and capacity. A reject returns `monitor_rejected`.
+  The calling agent owns the supplied values. The monitor checks safety
+  and consistency. Neither the monitor nor a code writer should rederive
+  or replace those values. Accept one structured verdict (`approve`,
+  `ask` or `reject`) and a 20-300 character reason. Reject only for
+  `destructive` (deleting or overwriting beyond the named task),
+  `out_of_scope` (unnamed elements, documents, files or settings),
+  `irreversible` (effects undo or rollback cannot reverse), `mismatch`
+  (hidden or misdescribed actions), or `unsafe_code` (unfiltered writes
+  across the model, swallowing write exceptions or fixed element IDs or
+  coordinates in reusable code without parameters). Missing or unknown
+  rejection grounds make the reply malformed. After three monitor
+  rejections for a code tool name on this connection, require a designer
+  decision for further cards under that name. Do not group built-in calls
+  by target.
+  `harness_call`, `harness_code` and `harness_confirm` accept optional
+  `context` of up to 1,500 characters describing intent, chat decisions
+  and sources. Bind the redacted text to the card ID. Changing the account
+  at confirmation issues a new ID and requires fresh confirmation. Put
+  it after host facts as `caller's account (not verified)`. Neither it
+  nor an answer authorizes a write, overrides host facts or grants access.
+  Under autonomy or a wide grant suggest adding missing context.
+  On a missing fact or a value conflict, ask once before execution.
+  Give the actual value, conflict and discrepancy in a question of at most
+  300 characters. Return `monitor_question` without spending capacity.
+  Submit a corrected card to dismiss the old one, or use `harness_confirm`
+  with the same session and card IDs and `monitor_answer` (1-800 characters).
+  Probe model facts in that session first. Recheck the original proposal,
+  connection, prompt and approval scope. Send the same brief with new host
+  probes, the question and `caller's answer (not verified)`. Allow at most
+  five questions per connection in a sliding window of 20 executed cards.
+  A second or over-limit ask without a blocking ground becomes approval
+  with the question in notes. Keep remaining doubts in `monitor_notes`
+  (up to three notes of 200 characters each) in the result, ledger,
+  review and autonomy histories and unattended report. Notes allow execution.
+  An approve permits the exact card under the existing grant after
+  rechecking scope and capacity. A reject returns `monitor_rejected`.
   That proposal then requires the designer's own once decision in the form,
   window or chat. Agent review cannot override it. Remember the first
   rejection for each of the last 64 distinct rejected executions per
@@ -122,13 +154,13 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   `--no-chat-approval` use agent review for these cards even with a
   configured monitor. Other monitor operations remain available.
   `harness_call` and `harness_code` take no review. The base monitor deadline
-  is 20 seconds (owner flag `mcp --monitor-budget`). Triple it for a review
-  with at least 6,000 characters across the final redacted messages.
-  Extend a streaming review once by half its deadline for a reply delta in
-  the final quarter, capped at the last two seconds. Repeat only a review
-  after timeout or transient transport failure, once with the same request
-  and budget. Keep selection, relation and parameterization at one base
-  deadline each. Label usage and timing with `monitor`. Log each attempt
+  is 20 seconds (owner flag `mcp --monitor-budget`). Triple it for every
+  review and parameterization regardless of brief size. Extend either
+  stream once by half its deadline for a reply delta in the final quarter,
+  capped at the last two seconds. After timeout or transient transport
+  failure, repeat either operation once with the same request and budget.
+  Keep selection and relation at one base deadline each. Label usage
+  and timing with `monitor`. Log each attempt
   separately and report the brief length in timeout diagnostics. MCP usage
   sums time by role and model. A missing count makes that total unknown.
   A structured write with a derived value shows `source: agent` and `agent:derived`
@@ -585,12 +617,19 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   one. Both include `grant_scope`, `project_label`, `autonomy_access`
   (`allowed`, `why`), `helpers` (`count`, `set`) and `tool_changes`.
   Both include process-wide `monitor` statistics for all attempts
-  (`calls`, `approvals`, `rejections`, `timeouts`, automatic `reasks`,
+  (`calls`, `approvals`, `rejections`, `questions`, `timeouts`, automatic `reasks`,
   `median_ms` and `max_ms`).
   When present, `agent_reviewed`, `monitor_reviewed`, `chat_approved`
   and `autonomy_runs` are history arrays. Chat rows contain designer
-  decisions (`once` or `conversation`). Autonomy rows record first runs
-  and renewals with `autonomy_policy` and `monitor_reason`. Reserve the
+  decisions (`once` or `conversation`). Autonomy rows record initial,
+  renewed and subsequent runs with `autonomy_policy`, `monitor_reason`
+  and `monitor_notes`. At task end show the designer `unattended_report`.
+  Its `runs` contain this connection's last 50 executions under autonomy,
+  monitor review or grants, including agent review under a grant. Count
+  omitted runs in `older`. Each spent batch entry has its own row. Include
+  time, identity, tool or saved code name, one-line task, reason, notes,
+  expectation checks and added, modified and deleted counts. Keep unknown
+  counts null when complete document history is unavailable. Reserve the
   `autonomy` access object for call, code and confirm results. On those
   results `autonomous` marks execution under the client policy, and
   `agent_reviewed`, `monitor_reviewed` and `chat_approved` are booleans.

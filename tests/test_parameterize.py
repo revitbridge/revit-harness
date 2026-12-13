@@ -95,6 +95,18 @@ async def test_rendered_defaults_are_the_only_executed_body(monitored, model, re
 
 
 @pytest.mark.anyio
+async def test_save_mapping_recovers_on_one_retry_without_replaying_write(monitored, model, compiling, revit):
+    host = monitored(monitor_budget=.1)
+    model.turns.extend([{"hang": True}, reply(parameters=PARAMS, leave=[])])
+    async with connect(host, accepting([])) as client:
+        done = await call(client, "code", **REQUEST)
+        assert done["execution"]["saved_tool"]["parameterized"]["left"] == 0
+        assert len(ran(revit)) == 1 and len(model.requests) == 2
+        assert model.requests[0] == model.requests[1]
+        assert [r["outcome"] for r in host.trace.rows] == ["timeout", "ok"]
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("kind", ["mixed", "keyword", "duplicate", "bad_name", "wrong_type", "duplicate_index",
                                   "bad_index", "missing", "non_english", "secret", "unavailable", "compile",
                                   "token_change", "sandbox", "over_limit", "timeout"])
@@ -140,13 +152,14 @@ async def test_invalid_mapping_is_discarded_whole(monitored, model, compiling, r
     turn = reply(parameters=params, leave=[])
     if kind == "timeout":
         turn["hang"] = True
-    model.turns.append(text_turn("No mapping") if kind == "unavailable" else turn)
+    model.turns.extend([text_turn("No mapping") if kind == "unavailable" else turn] * (2 if kind == "timeout" else 1))
     async with connect(host, accepting([])) as client:
         done = await call(client, "code", **REQUEST)
         saved = done["execution"]["saved_tool"]
         assert saved["saved"] and saved["single_use"] and "parameterized" not in saved
         assert len(checked(revit)) == (2 if kind == "compile" else 1)
-        assert len(model.requests) == len(ran(revit)) == 1
+        assert len(model.requests) == (2 if kind == "timeout" else 1)
+        assert len(ran(revit)) == 1
         tool = host.h.ports.revit.store.load(NAME)
         assert tool.code_template == BODY and not tool.parameters
         assert [r["event"] for r in (await call(client, "status"))["tool_changes"]] == ["single_use"]

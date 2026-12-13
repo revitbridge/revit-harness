@@ -7,7 +7,7 @@ import re
 from collections.abc import AsyncIterator, Callable
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager, contextmanager
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 from pydantic import ValidationError
 from revit_bridge.revit.capabilities import MethodUnavailable
@@ -38,6 +38,14 @@ from revit_harness.views import active_document_id, matching_views, view_candida
 
 MAX_EXECUTION_CHARS = 4_194_304
 SELECTION_WRITERS = {"select_elements", "select_in_box", "select_by_filter", "clear_selection"}
+
+
+@dataclass(frozen=True)
+class RunAudit:
+    """One card's host-only annotations, outside the executable spec."""
+    on_run: Callable | None = None
+    notes: tuple[str, ...] = ()
+    task: str | None = None
 
 
 def _validate_card(session, given, approved_hash=None):
@@ -606,7 +614,7 @@ class Harness:
 
     async def confirm(self, session: Session, *, confirmed_by: str = "designer", expected: str | None = None,
                       language: str | None = None, unattended: bool | None = None,
-                      on_write_start: Callable[[], None] | None = None, run_label=None) -> AsyncIterator[Event]:
+                      on_write_start: Callable[[], None] | None = None, run_label=None, audit=RunAudit()) -> AsyncIterator[Event]:
         with self._turn(session):
             card = session.ready_card
             if not card or card[0] != self.ports.revit.scope:
@@ -619,7 +627,8 @@ class Harness:
             single_card(spec, {})
             check_prompt_size(spec, pack, self.ports.known_secrets(), structured=not session.model_card)
             with self.ports.writes.executing():
-                execution, read_version, _ = await self._execute(session, spec, pack, card[0], confirmed_by, on_write_start)
+                execution, read_version, _ = await self._execute(session, spec, pack, card[0], confirmed_by,
+                                                                 on_write_start, audit=audit)
             if isinstance(spec, CodeSpec) and execution.get("success") is True:
                 # Release the write token and observe the post-write document before the optional monitor request.
                 if spec.generalizing:
@@ -642,12 +651,27 @@ class Harness:
                     yield event
 
     async def _execute(self, session, spec, pack, scope, confirmed_by, on_write_start, *,
-                       batch=None, on_spent=None, previous_after=None):
+                       batch=None, on_spent=None, previous_after=None, audit=RunAudit()):
         """One gate token, document check, bridge execution and post-write observation."""
         revit = self.ports.revit
         projection = spec.execution_projection()
-        approval = _confirmation_token(revit, session, spec, projection, scope, confirmed_by, on_spent)
+        spent = False
+        state = after = None
+        execution = {}
+
+        def consumed():
+            nonlocal spent
+            spent = True
+            if on_spent:
+                on_spent()
+
+        def report():
+            if spent and audit.on_run:
+                audit.on_run(spec, confirmed_by, execution, audit, state, after, batch)
+
+        approval = _confirmation_token(revit, session, spec, projection, scope, confirmed_by, consumed)
         async with AsyncExitStack() as stack:
+            stack.callback(report)  # After token retirement, including interrupted or failed runs.
             token = None
             native = isinstance(spec, OpenViewSpec)
             legacy_selection = isinstance(spec, lean_spec.SelectionSpec) and spec.snapshot_document_state is None
@@ -681,7 +705,7 @@ class Harness:
                 read_version = stack.enter_context(self.ports.writes.attempt(False))
                 if not native:
                     token = await stack.enter_async_context(approval)
-            with state_evidence(state, basis, batch=batch):
+            with state_evidence(state, basis, batch=batch, notes=audit.notes):
                 if native:
                     watched_spec = spec if state is not UNSUPPORTED and spec.snapshot_document_state else None
                     execution = await _open_confirmed_view(revit, session, approval, projection, scope,
@@ -691,7 +715,6 @@ class Harness:
                 else:
                     execution = await _run_confirmed_pack(revit, client, session, spec, pack, token, projection,
                                                           on_write_start, batch)
-            after = None
             if execution.get("success") and state is not UNSUPPORTED:
                 after = await document_state(client, self.ports.writes)
                 if after is None and batch and batch["index"] < batch["of"]:
@@ -701,7 +724,8 @@ class Harness:
                 self.ports.writes.after_write(after)
         return execution, read_version, after
 
-    async def execute_batch(self, session, expected, confirmed_by, eligibility, on_write_start, on_spent, stop):
+    async def execute_batch(self, session, expected, confirmed_by, eligibility, on_write_start, on_spent, stop,
+                            audit=RunAudit()):
         with self._turn(session), self.ports.writes.executing():
             pending = self.pending(session)
             if not pending or pending.get("kind") != "batch":
@@ -728,7 +752,7 @@ class Harness:
                     spec, pack = _validate_card(session, given, entry.pack_hash)
                     receipt, version, previous_after = await self._execute(
                         session, spec, pack, self.ports.revit.scope, confirmed_by, on_write_start,
-                        batch=mark, on_spent=on_spent, previous_after=previous_after)
+                        batch=mark, on_spent=on_spent, previous_after=previous_after, audit=audit)
                     session.confirmed_spec = given
                     remember_execution(session, receipt, version, spec=given)
                 except ApiError as exc:
@@ -747,7 +771,8 @@ class Harness:
                                   tool=name, params=entry.params, confirmed_by=confirmed_by, success=False,
                                   error=receipt.get("error"), warnings=[], preconditions_failed=[], duration_ms=0)
                     try:
-                        receipt["evidence_id"] = await asyncio.to_thread(append_batch_record, revit.ledger, record, mark)
+                        receipt["evidence_id"] = await asyncio.to_thread(append_batch_record, revit.ledger, record,
+                                                                         mark, audit.notes)
                     except OSError:
                         receipt.setdefault("warnings", []).append("Evidence could not be recorded.")
                 row.update(status="failed" if failed else "done")

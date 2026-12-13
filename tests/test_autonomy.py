@@ -140,7 +140,7 @@ async def test_identical_autonomy_repeat_can_recover_without_renewing_a_later_gr
         done = await call(client, "confirm", **ids, **AUTO)
         assert done["autonomous"] and done["monitor_reviewed"] and done["execution"]["success"]
         assert model.requests[-1] == model.requests[-2] and POLICY not in str(model.requests)
-        assert len(host.autonomy_history) == 1 and host.granted_runs == int(later)
+        assert len((await call(client, "status"))["autonomy_runs"]) == 1 + later and host.granted_runs == int(later)
         assert identities() == [IDENTITY] * (1 + later)
 
 

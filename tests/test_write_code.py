@@ -827,7 +827,7 @@ async def test_the_code_and_review_tools_have_flat_schemas_and_name_wrong_argume
             assert not {"allOf", "anyOf", "oneOf", "unevaluatedProperties", "$defs"} & set(schema)
             assert schema["type"] == "object" and schema["additionalProperties"] is False
             assert tool.annotations.destructive_hint is True and tool.annotations.read_only_hint is False
-        assert list(code.input_schema["properties"]) == ["task", "code", "name", "description", "considered",
+        assert list(code.input_schema["properties"]) == ["task", "context", "code", "name", "description", "considered",
                                                          "parameters", "session_id", "expect", "replaces", "probe",
                                                          "on_generalizing", "uses"]
         assert code.input_schema["required"] == ["task", "code"]

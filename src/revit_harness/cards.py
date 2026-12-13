@@ -276,6 +276,7 @@ EXPECT_HELP = ('Give expect 1-5 entries such as [{"category":"OST_Walls","added"
 
 
 class CardSpec(TaskSpec):
+    context: str | None = Field(None, max_length=1500)
     expect: Expectations | None = None
     published: Replacement | None = None
     snapshot_document_id: str | None = None
@@ -296,7 +297,7 @@ class CardSpec(TaskSpec):
             fields.pop("expect", None)
         if fields.get("replacement") is None:
             fields.pop("replacement", None)
-        for key in ("published", "generalizing", "lineage_token", "active_replacement"):
+        for key in ("published", "generalizing", "lineage_token", "active_replacement", "context"):
             if not fields.get(key):
                 fields.pop(key, None)
         return fields

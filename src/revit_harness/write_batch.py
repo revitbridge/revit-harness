@@ -40,6 +40,7 @@ class BatchSpec(BaseModel):
     kind: Literal["batch"] = "batch"
     entries: list[BatchEntry] = Field(min_length=1, max_length=MAX_WRITES)
     task: str | None = None
+    context: str | None = Field(None, max_length=1500, exclude_if=lambda v: not v)
 
     def spec_hash(self):
         return projection_hash(self.model_dump(mode="json"))
@@ -52,6 +53,8 @@ class BatchSpec(BaseModel):
             card["snapshot_document_state"] = first.snapshot_document_state.model_dump()
         if self.task is not None:
             card["task"] = self.task
+        if self.context:
+            card["context"] = self.context
         for index, entry in enumerate(self.entries, 1):
             card["entries"].append({"index": index, "tool": entry.spec.action.tool, "params": entry.params,
                                     "derived": entry.derived, "lines": entry.spec.card(confirmation=False).splitlines()})

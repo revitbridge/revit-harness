@@ -275,6 +275,7 @@ class CallTrace(ports.MemoryCallLog):
             rows = [row for row in self.rows if row["role"] == "monitor"]
         times = [row["ms"] for row in rows]
         return {"calls": len(rows), "approvals": sum(r.get("outcome") == "approve" for r in rows),
+                "questions": sum(r.get("outcome") == "ask" for r in rows),
                 "rejections": sum(r.get("outcome") == "reject" for r in rows),
                 "timeouts": sum(r.get("outcome") == "timeout" for r in rows),
                 "reasks": sum(r.get("attempt") == 2 for r in rows),
