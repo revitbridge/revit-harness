@@ -210,6 +210,30 @@ async def test_context_rebind_and_confirm_keep_projection_and_require_fresh_tick
         assert brief(model.requests[0])[monitor.ACCOUNT] == ACCOUNT
 
 
+async def test_context_changes_and_stale_chat_decision_explain_the_next_call(monitored, model):
+    model.turns.append(reply(**APPROVE))
+    async with connect(monitored()) as client:
+        first = await call(client, "call", **DERIVED)
+        assert first["code"] == "ask_in_chat"
+        revised = await call(client, "confirm", **card_ids(first), **AUTO, context=ACCOUNT)
+        correction = ACCOUNT + " Updated after the probe."
+        refused = await call(client, "confirm", **card_ids(revised), **AUTO, context=correction)
+        assert refused["code"] == "invalid_args"
+        assert refused["text"] == ("Call harness_confirm on this connection with only session_id and the current card_id, "
+                                   "then send designer_decision with designer_reply only after a fresh ask_in_chat.")
+        second = await call(client, "confirm", **card_ids(revised), context=correction)
+        for card in (revised, second):
+            assert card["state"] == "card" and "code" not in card
+            assert card["text"] == card["next"] == (
+                "Context changed the card ID, so call harness_confirm with only this session_id and the new "
+                "card_id, omitting context, designer_decision and designer_reply.")
+        assert len({card_ids(c)["card_id"] for c in (first, revised, second)}) == 3
+        fresh = await call(client, "confirm", **card_ids(second))
+        assert fresh["code"] == "ask_in_chat" and not model.requests and not identities()
+        done = await call(client, "confirm", **card_ids(fresh), **AUTO)
+        assert done["autonomous"] and identities() == [IDENTITY]
+
+
 @pytest.mark.parametrize("change", ["prompt", "proposal", "grant"])
 async def test_changed_binding_never_releases_an_answer(monitored, model, monkeypatch, change):
     host = monitored()

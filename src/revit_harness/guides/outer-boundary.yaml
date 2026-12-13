@@ -1,11 +1,12 @@
 name: outer-boundary
-version: 1
+version: 2
 summary: Consider a solid union for one whole slab when rooms or plan circuits leave gaps at linked columns or split the level at separation lines.
 when: [outer boundary, whole slab, gaps at columns, linked columns, solid union, incomplete circuits, room separation lines, building perimeter]
 rules:
   - When rooms or circuits miss a level's perimeter, you may probe UnionStatus first. Other options include asking the designer, another calculation or a plan image as evidence. Pixels supply no geometry.
   - For walls and columns with a common base, you may consider OuterBoundary. Stepped bases, multiple buildings, ambiguous ends or internal partitions can make a single outline unreliable.
-  - You may compare the preliminary contact groups and gaps with actual bottom loops. Defaults of 1 mm for contact and 600 mm for bridging are provisional pending measurements.
+  - Walls are read by their top footprint so doors and windows do not open the outline, while a full-height opening remains a real gap.
+  - You may compare the preliminary contact groups and gaps with the union's bottom loops. Defaults of 1 mm for contact and 600 mm for bridging are provisional pending measurements.
   - Before a write, consider returning status, components, used and skipped references, remaining gaps, completeness, elapsed milliseconds and union steps attempted, done and skipped.
   - You may check that outer area is at most the plan convex hull area, no used element lies outside and any room area sum is smaller. Consider returning these values and the independent 100 mm flood-fill difference in percent.
   - Consider reporting bridge references and lengths, count, total and longest in mm. An enclosed level would have zero bridges. Separate buildings may need a designer's choice.

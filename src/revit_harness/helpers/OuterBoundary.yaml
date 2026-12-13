@@ -1,9 +1,9 @@
 name: OuterBoundary
-version: 3
+version: 4
 status: experimental
 signature: "(string status, List<CurveLoop> outer, List<(CurveLoop loop, double areaM2)> voids, List<object> used, List<string> skipped, List<object> bridges, bool complete, List<object> components, List<object> gaps, Dictionary<string, object> numbers) OuterBoundary(Document d, Level level, bool includeLinks = false, double gapMm = 600)"
-summary: "Experimental: read an outer boundary for a whole slab by solid union with a provisional 600 mm bridge limit pending real data."
-returns: "Pre-bridge status, largest-first outer loops, voids with areas, used references (id, byBox) and skipped references, bridges, completeness, components, remaining gaps and measurements."
+summary: "Experimental: unite thin top footprints for a whole slab outer boundary with a provisional 600 mm bridge limit."
+returns: "Pre-bridge status, largest-first outer loops, voids with areas, used references (id, footprint, byBox, cutAtBottom) and skipped references, bridges, completeness, components, remaining gaps and measurements."
 units: "gapMm and bridge lengths in mm, areas in m2, native curves in feet."
 tags: [outer, boundary, whole, slab, gaps, linked, columns, solid, union, walls, floor]
 applies_when: ["Find a whole slab outer boundary across gaps at linked columns by solid union"]
@@ -45,7 +45,7 @@ body: |-
     numbers["roomsM2"] = roomM2;
     numbers["elapsedMs"] = (DateTime.UtcNow-start).TotalMilliseconds;
     bool complete = probe.status == "enclosed" && (int)numbers["skipped"] == 0 && probe.remaining.Count == 0;
-    var refs = used.Select(i => new { id = parts[i].key, parts[i].byBox }).Distinct().Cast<object>().ToList();
+    var refs = used.Select(i => new { id = parts[i].key, parts[i].byBox, parts[i].footprint, parts[i].cutAtBottom }).Distinct().Cast<object>().ToList();
     return (probe.status,probe.outer,probe.voids,refs,probe.skipped,probe.bridges,complete,probe.components,probe.remaining,numbers);
   }
 example: |-

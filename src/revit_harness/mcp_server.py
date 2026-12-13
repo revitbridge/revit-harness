@@ -177,6 +177,10 @@ STALE_ANSWER = object()
 UNSHOWN_ANSWER = object()  # a ticket reply the client gave without showing the card
 PENDING_WHY = "pending review"
 NEXT_CONFIRM = "Call harness_confirm now with this session_id; the designer approves in the client's prompt."
+REBOUND_CONFIRM = ("Context changed the card ID, so call harness_confirm with only this session_id and the new "
+                   "card_id, omitting context, designer_decision and designer_reply.")
+FRESH_CHAT_CONFIRM = ("Call harness_confirm on this connection with only session_id and the current card_id, "
+                      "then send designer_decision with designer_reply only after a fresh ask_in_chat.")
 NEXT_DECLINE = "Decline this card first with harness_decline."
 NEXT_REVIEW = ("Check this card against the designer's request, then call harness_confirm with this session_id, "
                "the card_id, review \"approve\" and a review_reason, or call harness_decline.")
@@ -1358,8 +1362,7 @@ class MCPHost:
                 args.monitor_answer = self.redactor.clean_text(args.monitor_answer)[:800]
             if isinstance(args, ChatConfirm):
                 if "designer_decision" in args.model_fields_set and (not args.has_reply or ticket is None):
-                    raise ApiError(422, "invalid_args", "Use designer_decision only with designer_reply after "
-                                   "ask_in_chat for this session on this connection.")
+                    raise ApiError(422, "invalid_args", FRESH_CHAT_CONFIRM)
                 if args.has_reply and "review" in args.model_fields_set:
                     raise ApiError(422, "invalid_args", "Do not combine designer_reply with review.")
             if isinstance(args, Call):
@@ -1984,6 +1987,9 @@ class MCPHost:
                 result["text"] = (result.get("text") or "") + NO_TOOL_HOW
             if step := self.next_step(result):
                 result["next"] = step
+            if (isinstance(args, ChatConfirm) and args.context and result.get("state") == "card"
+                    and card and card["confirm"]["allowed"] and card["card_id"] != args.card_id):
+                result["text"] = result["next"] = REBOUND_CONFIRM
             ran = ("execution" in result or result.get("agent_reviewed") or result.get("autonomous")
                    or result.get("monitor_reviewed") or result.get("granted"))
             if ran and self.asking.get().get("autonomous"):
@@ -3254,7 +3260,9 @@ class MCPHost:
         accept = set(args.accept_generalized or ())
         proposals = {row["name"]: row for row in pending if row.get("proposal")}
         if accept and (not accept <= proposals.keys() or accept.intersection(keep + discard)):
-            raise ApiError(422, "invalid_arguments", "Accept only pending proposals, separately from keep or discard.")
+            raise ApiError(422, "invalid_arguments", "Call harness_review_tools with accept_generalized for pending "
+                           "proposals first, then after the designer reviews the new versions call harness_review_tools "
+                           "again with keep or discard.")
         earlier = ctx.lifespan_context.forms.get((REVIEW_KEY, None))
         if earlier and earlier.invocation == invocation_key(args) and earlier.binding["rows"] != pending[:MAX_REVIEW_TOOLS]:
             keep, discard, accept = [], [], set()  # Relayed names belong to the previous review.

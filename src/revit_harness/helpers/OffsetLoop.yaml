@@ -1,7 +1,7 @@
 name: OffsetLoop
 version: 1
 signature: "CurveLoop OffsetLoop(CurveLoop loop, double mm)"
-summary: "Offset a closed horizontal loop with positive distances outward for either clockwise or counter-clockwise winding."
+summary: "Offset a horizontal loop outward for positive mm in either winding, using OffsetLoopOn for other planes."
 returns: "The offset CurveLoop."
 units: "Signed offset in mm, native curves in feet."
 tags: [offset, boundary, outward, inward, polygon]

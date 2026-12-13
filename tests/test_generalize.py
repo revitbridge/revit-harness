@@ -189,6 +189,12 @@ async def test_proposal_needs_explicit_acceptance(server, model, level_counts, f
         else:
             proposal = (await call(client, "review_tools"))["tools_to_review"][0]["proposal"]
             assert proposal["limits"] == LIMITS and proposal["generalized"]
+            refused = await call(client, "review_tools", accept_generalized=[NAME], keep=[NAME])
+            assert refused["code"] == "invalid_arguments"
+            assert refused["text"] == ("Call harness_review_tools with accept_generalized for pending proposals first, "
+                                       "then after the designer reviews the new versions call harness_review_tools "
+                                       "again with keep or discard.")
+            assert port.store.load(NAME).version == "1.0.0" and not port.new_tools.kept()
             result = await call(client, "review_tools", accept_generalized=[NAME])
         assert result["generalized"] == result["still_pending"] == [NAME]
         assert port.store.load(NAME).version == "1.1.0" and port.new_tools.pending()[0]["generalized"]

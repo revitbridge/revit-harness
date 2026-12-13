@@ -782,11 +782,9 @@ def probe_careful(source):
     Keep caller text (including pasted library source) and all dependencies under
     the usual check. The sandbox and external-effect lexer still see every line.
     """
-    trusted = helpers.catalogue.versions.get(("CircuitLoops", 1))
-    if trusted is None or not any(h is trusted and h.name == "CircuitLoops" and h.version == 1
-                                  for h in source.functions):
-        return careful_code(source.code)
-    rest = tuple(h for h in source.functions if h is not trusted)
+    rest = tuple(h for h in source.functions if not (
+        h.name == "CircuitLoops" and h.version in (1, 2)
+        and h is helpers.catalogue.versions.get(("CircuitLoops", h.version))))
     return careful_code(helpers.Source(source.body, rest).code)
 
 

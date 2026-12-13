@@ -1,7 +1,7 @@
 name: OffsetLoopEach
 version: 2
 signature: "CurveLoop OffsetLoopEach(CurveLoop loop, IList<double> mm)"
-summary: "Offset each edge of a horizontal loop including arcs by its own distance, positive outward for either winding."
+summary: "Offset horizontal edges including arcs by individual distances, positive outward for either winding, using OffsetLoopEachOn for other planes."
 returns: "A closed CurveLoop where Revit can trim the offset curves to meet."
 units: "Signed distances in mm, native curves in feet."
 tags: [loop, offset, wall, width, boundary, parallel]

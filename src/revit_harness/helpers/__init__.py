@@ -132,8 +132,11 @@ class Catalogue:
         for name in names:
             for i in range(1, len(name)):
                 prefix = name[:i]
-                # Calls and declarations use whole tokens. Only these two names may share a prefix.
-                if prefix in self.latest and (prefix, name) != ("OffsetLoop", "OffsetLoopEach"):
+                # Only the published offset family shares prefixes. Match whole identifiers.
+                if prefix in self.latest and (prefix, name) not in {
+                    ("OffsetLoop", "OffsetLoopEach"), ("OffsetLoop", "OffsetLoopOn"),
+                    ("OffsetLoop", "OffsetLoopEachOn"), ("OffsetLoopEach", "OffsetLoopEachOn"),
+                }:
                     raise ValueError(f"Helper name {prefix} is a prefix of {name}")
         pairs = "\n".join(f"{h.name}@{h.version}" for h in self.latest.values())
         self.status = {"count": len(names), "set": hashlib.sha256(pairs.encode()).hexdigest()}

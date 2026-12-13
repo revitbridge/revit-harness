@@ -19,12 +19,22 @@ GUIDE = guides.catalogue["reference-geometry"]
 
 def test_outer_boundary_is_an_optional_separate_guide():
     outer = guides.catalogue["outer-boundary"]
-    assert GUIDE.version == 2 and outer.version == 1
+    assert GUIDE.version == 3 and outer.version == 2
+    assert any("top footprint" in r and "full-height opening" in r for r in outer.rules)
     assert {"CircuitLoops", "FaceLoops", "RoomLoops"} <= set(GUIDE.helpers)
     assert {"OuterBoundary", "UnionStatus", "FaceLoops", "ElementSolids", "LinkedElements"} == set(outer.helpers)
     assert "OuterBoundary" not in GUIDE.helpers and sum("outer-boundary" in rule for rule in GUIDE.rules) == 1
     assert set(outer.helpers + GUIDE.helpers) <= helpers.catalogue.latest.keys()
     assert "Guide outer-boundary" in guides.advice("whole slab gaps linked columns solid union")
+
+
+def test_geometry_guide_distinguishes_circuits_from_wall_figures():
+    assert len(GUIDE.rules) <= 12 and all(len(r) <= 240 for r in GUIDE.rules)
+    assert {"OffsetLoopOn", "OffsetLoopEachOn", "BoundaryOffsetsMm"} <= set(GUIDE.helpers)
+    for phrase in ("room separation lines", "segment's source", "mergeAcrossSeparation", "inner face",
+                   "centre line", "outer face", "BoundaryOffsetsMm", "OffsetLoopEach", "wall's width",
+                   "winding", "plane normal", "8 circuits", "7 wall figures", "boundary location", "areas"):
+        assert phrase in " ".join(GUIDE.rules)
 
 
 @pytest.mark.parametrize("bad", [

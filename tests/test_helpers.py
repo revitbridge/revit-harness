@@ -27,7 +27,7 @@ PINS = {"Ft": 1, "Pt": 1}
 LIBRARY = "trusted library source"
 ORIGINAL = set("ArcOf AreaM2 ById CurveInfo DuplicateType Ft IdOf LevelByName LocationCurve LoopFrom LoopOf "
                "MaterialByName Mm OffsetLoop Pt SetSingleLayer TypeByName WallLines".split())
-VERSIONS = {"SetSingleLayer": 2, "OffsetLoopEach": 2, "UnionStatus": 2, "OuterBoundary": 3}
+VERSIONS = {"SetSingleLayer": 2, "OffsetLoopEach": 2, "UnionStatus": 3, "OuterBoundary": 4, "CircuitLoops": 2}
 ROOM_REFERENCE = dict(referenceM2=100.0, levelId=23, exteriorIds=list(range(101, 115)), width=200 / 304.8)
 
 
@@ -42,8 +42,8 @@ def test_geometry_helpers_have_pinned_v1_bodies_and_rollback_checks():
 
     names = {"CopyBy", "JoinLoop", "MoveBy", "OffsetCurve", "OffsetLoopEach", "SetLocationCurve",
              "SplitCurve", "TypeOfCategory"}
-    loops = {"RoomLoops", "FaceLoops", "CircuitLoops"}
-    experimental = {"ElementSolids", "LinkedElements", "UnionStatus", "OuterBoundary"}
+    loops = {"RoomLoops", "FaceLoops", "CircuitLoops", "OffsetLoopOn", "OffsetLoopEachOn", "BoundaryOffsetsMm"}
+    experimental = {"ElementSolids", "LinkedElements", "UnionStatus", "OuterBoundary", "PlanFootprint"}
     assert set(ITEMS) == ORIGINAL | names | loops | experimental == set(check_helpers.CHECKS)
     bodies = "".join(helpers.catalogue.versions[name, 1].body for name in sorted(names))
     assert hashlib.sha256(bodies.encode()).hexdigest() == (
@@ -52,6 +52,7 @@ def test_geometry_helpers_have_pinned_v1_bodies_and_rollback_checks():
         request = check_helpers.request(name, "doc-1", ROOM_REFERENCE)
         source = helpers.Source(request["code"], helpers.catalogue.resolve(request["uses"]))
         assert request["probe"] and source.pins[name] == VERSIONS.get(name, 1)
+        assert not written_code._too_long(source.body, probe=True) and len(source.code) <= cards.COMBINED_CHARS
         assert helpers.pinned(source.pins) == source.functions
         assert sandbox.review(source.code) == (True, [])
         assert not written_code.probe_careful(source) and not written_code._probe_effect(source.code)
@@ -72,7 +73,7 @@ def test_boundary_checks_fit_and_keep_deletion_out_of_caller_probes():
         if name in check_helpers.CASES:
             pins["LocationCurve"] = 1
             assert "var ends = exterior.Where" in source.body
-        assert req["probe"] and source.pins == dict(pins, UnionStatus=2, OuterBoundary=3)
+        assert req["probe"] and source.pins == dict(pins, PlanFootprint=1, UnionStatus=3, OuterBoundary=4)
         assert source.body.index('checkDoc != "fixture"') < source.body.index("var outlineIds")
         assert source.body.index("double referenceM2 = 100.0d") < source.body.index("OuterBoundary(")
         assert "exterior.Count != outlineIds.Count" in source.body and "w.Width" in source.body
@@ -102,11 +103,71 @@ def test_saved_outer_boundary_keeps_its_original_union_probe(version, digest):
     assert not written_code.probe_careful(source) and not written_code._probe_effect(source.code)
 
 
+def test_previous_topology_helpers_remain_pinned():
+    pins = dict.fromkeys(["ElementSolids", "LinkedElements", "FaceLoops", "Ft", "Mm", "LoopFrom", "JoinLoop"], 1)
+    source = helpers.Source("", helpers.pinned(dict(pins, UnionStatus=2, OuterBoundary=3)))
+    probe, outer = source.functions[-2:]
+    assert hashlib.sha256(probe.body.encode()).hexdigest() == (
+        "5cb90630f2336bc17279a5498539f44fed6a7c99129eb0d00442ce10a4148ada")
+    assert hashlib.sha256(outer.body.encode()).hexdigest() == (
+        "8df59729572c02bcaf3eb2a276508f362246cdde82b91484cb3acd9b433c4b27")
+
+
+def test_circuit_sources_survive_reordering_and_describe_original_separators():
+    from scripts import check_helpers as checks
+
+    body = ITEMS["CircuitLoops"].body
+    assert "bool mergeAcrossSeparation = false" in body
+    for word in ("OST_RoomSeparationLines", "RevitLinkInstance", "linkElementId", "linkInstanceId", "category",
+                 "CoreBoundary", "CoreCenter", "Finish", "Center", "locationText", "sourceCounts"):
+        assert word in body
+    assert body.index("bool complete =") < body.index("bool wallsOnly =") < body.index("if (mergeAcrossSeparation)")
+    assert "Same(a.curve,edges[j].curve)" in body and "Evaluate(0.5,true)" in body
+    assert body.index("!shared.Contains(k)") < body.index("JoinLoop(rim.") < body.index("joined.Select(")
+    assert "sources[first] = ordered" in body and "merges.Add(" in body
+    probe = checks.request("BoundaryOffsetsMm", "fixture")["code"]
+    assert "mergeAcrossSeparation: true" in probe and "SpatialElementBoundaryLocation.Center" in probe
+    assert "OffsetLoopEach(loop, mm)" in probe and "slab.Volume" in probe
+
+
+def test_wall_figure_check_requires_merge_provenance_and_all_seven_areas():
+    from scripts import check_helpers as checks
+
+    value = dict(complete=True, wallsOnly=False, separationSegments=2, count=7, location="Center",
+                 locationText="loops are at the wall centre line", to="outer", warnings=[],
+                 lineIds=[123], merged=[[2, 4]], reasons=["2 loops share a room separation line 123."],
+                 areasM2=[32.86, 14.26, 16.64, 42.16, 16.64, 17.82, 68.92])
+    assert checks.matches(value, "wall_figures")
+    assert checks.matches(dict(value, areasM2=value["areasM2"][::-1]), "wall_figures")
+    for key, bad in [("complete", False), ("wallsOnly", True), ("separationSegments", 0), ("location", "Finish"),
+                     ("count", 8), ("merged", [[2, 2]]), ("lineIds", []), ("reasons", []),
+                     ("reasons", ["2 loops share a room separation line 1234."]), ("warnings", ["unresolved"]),
+                     ("areasM2", value["areasM2"][:-1]), ("areasM2", value["areasM2"][:-1] + [68.92 * 1.0051])]:
+        assert checks.difference(dict(value, **{key: bad}), "wall_figures").startswith("value." + key)
+
+
+def test_any_plane_offsets_follow_winding_and_widths_come_from_the_right_document():
+    from scripts import check_helpers as checks
+
+    for name in ("OffsetLoopOn", "OffsetLoopEachOn"):
+        body = ITEMS[name].body
+        for fragment in ("loop.IsOpen()", "loop.HasPlane()", "normal ?? axis", "normal.IsZeroLength()",
+                         "normal.CrossProduct(axis)", "loop.IsCounterclockwise(normal)", "CurveLoop.CreateViaOffset"):
+            assert fragment in body
+        assert name in ITEMS[name[:-2]].summary
+        assert "parallel" in checks.CHECKS[name][0] and ".Flip()" in checks.CHECKS[name][0]
+    body = ITEMS["BoundaryOffsetsMm"].body
+    assert "GetLinkDocument()?.GetElement(linked)" in body and "warnings?.Add" in body
+    assert '"outer" => 1, "centre" => 0, "inner" => -1' in body and "sign * Mm(wall.Width) / 2 : 0" in body
+    assert "face.FaceNormal" in checks.CHECKS["OffsetLoopOn"][0]
+    assert "OfType<Arc>()" in checks.CHECKS["OffsetLoopEachOn"][0]
+
+
 def test_boundary_reads_all_bottom_faces_and_keeps_one_pre_bridge_status():
     body = ITEMS["UnionStatus"].body
     assert "No horizontal bottom face" in body and "Bottom face has no edge loops" in body
     assert ".First()" not in body
-    assert "faces.Where(f => f.Origin.Z <= low" in body and "FaceLoops(faces[k])" in body
+    assert "Math.Abs(f.Origin.Z-z) < 1e-6" in body and "FaceLoops(faces[k])" in body
     assert "e.face != face" in body and "e.a.DistanceTo(b)" in body and "e.b.DistanceTo(a)" in body
     assert "JoinLoop(chain," in body and "Tessellate()" in body and "Math.Abs(twice)" in body
     assert "var plan = outer[0].points" in body and "Crossings(plan,(boxes[i].lo+boxes[i].hi)/2" in body
@@ -122,10 +183,19 @@ def test_column_geometry_and_box_fallback_in_fixture_and_helper():
     from scripts import check_helpers as checks
 
     assert "instance.GetInstanceGeometry()" in ITEMS["ElementSolids"].body
-    assert "ElementSolids(e, Transform.Identity)" in checks.COLUMN and "BasePoints(column)" in checks.COLUMN
-    assert "column.get_BoundingBox(null)" in checks.COLUMN
-    assert "Column has no horizontal bottom edges" not in checks.COLUMN
-    assert "byBox = bases.Count == 0 && !(e is Wall)" in ITEMS["UnionStatus"].body
+    assert "PlanFootprint(column, Transform.Identity, elevation)" in checks.COLUMN
+    assert 'plan.footprint == "box"' in checks.COLUMN
+    body = ITEMS["PlanFootprint"].body
+    assert "ElementSolids(e,t)" in body and "FaceLoops(f)" in body
+    assert "Math.Abs(f.Origin.Z-hi)" in body and "Math.Abs(f.Origin.Z-lo)" in body
+    assert "CurveLoop.CreateViaTransform" in body and "Transform.CreateTranslation(up*(z-f.Origin.Z))" in body
+    assert body.index("Project(top)") < body.index("CutWithHalfSpace") < body.index("e.get_BoundingBox")
+    assert "area > best" in body and "bottom + Ft(1)*Ft(1) < top.Sum" in body
+    probe = ITEMS["UnionStatus"].body
+    assert "PlanFootprint(e,t,z)" in probe and "foreach (var s in slabs)" in probe
+    assert "mm > gapMm || row.a == row.b" in probe
+    assert 'footprints.Count(p => p.cutAtBottom)' in probe
+    assert 'footprint == "box"' in probe and "parts[i].cutAtBottom" in ITEMS["OuterBoundary"].body
     assert "parts[i].byBox" in ITEMS["OuterBoundary"].body
 
 
@@ -140,8 +210,8 @@ def test_clean_fixture_uses_unique_wall_level_and_independent_room_outline():
         assert "typeof(Floor)" not in code and ".Single(" not in code and ".First(" not in code
     req = checks.request("room_reference", "fixture")
     source = helpers.Source(req["code"], helpers.catalogue.resolve(req["uses"]))
-    assert req["probe"] and source.pins == dict.fromkeys(
-        ["LoopFrom", "RoomLoops", "CircuitLoops", "FaceLoops", "Ft", "OffsetLoop", "Mm"], 1)
+    assert req["probe"] and source.pins == dict(dict.fromkeys(
+        ["LoopFrom", "RoomLoops", "JoinLoop", "FaceLoops", "Ft", "OffsetLoop", "Mm"], 1), CircuitLoops=2)
     assert not written_code._too_long(source.body, probe=True) and len(source.code) <= cards.COMBINED_CHARS
     assert sandbox.review(source.code) == (True, [])
     assert not written_code.probe_careful(source) and not written_code._probe_effect(source.code)
@@ -175,6 +245,7 @@ def boundary_sample(case):
     shortened, deleted = case == "shortened", case == "deleted"
     status = "open" if shortened or deleted else "enclosed"
     numbers = dict(attempted=13, done=13, skipped=0, bottomFaces=3, seamEdges=4, loopCount=2,
+                   footprints=[dict(id="42", footprint="top", cutAtBottom=True, byBox=False)], elementsCutAtBottom=1,
                    outside=0, roomsM2=80, outerM2=100, areasM2=[100], hullM2=105, gridDifferencePct=-0.3, elapsedMs=12.5,
                    freeEnds=0 if status == "enclosed" else 2,
                    gaps=[{"mm": 400}] if shortened else [{"mm": 1800}] if deleted else [])
@@ -210,7 +281,7 @@ def test_boundary_comparison_identifies_failed_measurement(case):
 
 @pytest.mark.parametrize("key,wrong", [
     ("freeEnds", 7), ("gaps", [{"mm": 2392.3}]), ("outside", 1), ("bottomFaces", 0),
-    ("seamEdges", -1), ("loopCount", None), ("areasM2", [80, 20]),
+    ("elementsCutAtBottom", 2), ("footprints", []), ("seamEdges", -1), ("loopCount", None), ("areasM2", [80, 20]),
 ])
 def test_enclosed_boundary_rejects_spurious_gaps_or_bad_outline_counts(key, wrong):
     from scripts import check_helpers as checks
@@ -300,7 +371,7 @@ def test_boundary_runner_prints_measurements_or_skip_reason(mode, monkeypatch, r
             row = json.loads(line.split(" ", 2)[2])
             assert {"status", "components", "gaps", "bridges", "referenceM2"} <= row.keys()
             assert {"attempted", "done", "skipped", "gaps", "outerM2", "gridDifferencePct", "elapsedMs"} <= row["numbers"].keys()
-            assert {"bottomFaces", "seamEdges", "loopCount"} <= row["numbers"].keys()
+            assert {"bottomFaces", "seamEdges", "loopCount", "footprints", "elementsCutAtBottom"} <= row["numbers"].keys()
             assert row["referenceM2"] == 100 and row["numbers"]["outerM2"] == 100
             if name == "shortened_corner":
                 assert row["bridges"][0]["lengthMm"] == 400
@@ -315,7 +386,7 @@ async def test_experimental_rows_and_process_usage(server, compiling, revit):
         rows = (await call(client, "tools", kind="helpers", query=query, detail="brief"))["tools"]
         assert {"OuterBoundary", "UnionStatus"} <= {r["name"] for r in rows}
         for name, h in ITEMS.items():
-            if name in {"OuterBoundary", "UnionStatus", "ElementSolids", "LinkedElements"}:
+            if name in {"OuterBoundary", "UnionStatus", "ElementSolids", "LinkedElements", "PlanFootprint"}:
                 assert h.row()["status"] == h.row(True)["status"] == "experimental"
                 assert h.summary.startswith("Experimental: ")
             else:
@@ -328,7 +399,11 @@ async def test_experimental_rows_and_process_usage(server, compiling, revit):
         assert (await call(client, "status"))["helpers_used"] == {"Pt": 2, "Ft": 2}
 
 
-def test_only_offset_loop_each_can_extend_a_helper_name(tmp_path):
+def test_only_offset_family_can_extend_a_helper_name(tmp_path):
+    names = {"OffsetLoop", "OffsetLoopEach", "OffsetLoopOn", "OffsetLoopEachOn"}
+    assert helpers.identifiers(" ".join(f"{n}();" for n in names)) == (names, set())
+    for name in names:
+        assert helpers.identifiers(f"return {name}();") == ({name}, set())
     write(tmp_path, "Ft")
     write(tmp_path, "Ft", name="FtExtra", file="FtExtra.yaml", signature="double FtExtra(double mm)",
           body="double FtExtra(double mm) => mm;", example="var x = FtExtra(0);\nreturn x;")
@@ -339,10 +414,16 @@ def test_only_offset_loop_each_can_extend_a_helper_name(tmp_path):
 @pytest.mark.anyio
 async def test_temporary_room_cleanup_requires_the_exact_package_pin(server, compiling, revit):
     helper = ITEMS["CircuitLoops"]
-    statements = helper.body
+    # Wrap the tuple signature as a caller would so the line limit cannot mask the deletion check.
+    statements = helper.body.replace(helper.signature, helper.signature.replace(", ", ",\n"), 1)
+    assert not written_code._too_long(statements, probe=True)
     assert cards.careful_code(helper.body)
     assert written_code.probe_careful(helpers.Source(helper.body, ()))
-    assert written_code.probe_careful(helpers.Source("", (helper.model_copy(update={"version": 2}),)))
+    old = helpers.pinned(dict(LoopFrom=1, RoomLoops=1, CircuitLoops=1))[-1]
+    assert hashlib.sha256(old.body.encode()).hexdigest() == (
+        "95e361818ea3cd4383f033e84805e5c30dfa5242e4db06f637ea8045acea3c4f")
+    assert written_code.probe_careful(helpers.Source("", (helper.model_copy(update={"version": 1}),)))
+    assert written_code.probe_careful(helpers.Source("", (old.model_copy(update={"version": 2}),)))
     assert written_code.probe_careful(helpers.Source("", (helper.model_copy(update={"body": helper.body + " "}),)))
     async with connect(server()) as client:
         args = dict(TITLE, uses=["CircuitLoops"])
@@ -406,7 +487,7 @@ def test_duplicate_cycle_and_files(tmp_path):
 def test_each_body_passes_sandbox_and_probe_review(name, version):
     item = helpers.catalogue.versions[name, version]
     assert sandbox.review(item.body) == (True, [])
-    assert bool(cards.careful_code(item.body)) == ((name, version) == ("CircuitLoops", 1))
+    assert bool(cards.careful_code(item.body)) == (name == "CircuitLoops" and version in (1, 2))
     assert not written_code.probe_careful(helpers.Source("", (item,))) and not written_code._probe_effect(item.body)
     assert item.revit == 2024 and item.version == version
     assert ITEMS[name].version == VERSIONS.get(name, 1)
@@ -449,6 +530,10 @@ async def test_mcp_catalogue_and_status(server, model, revit):
         assert (await call(client, "tools", kind="helpers"))["tools"] == listed["tools"][:20]
         hits = await call(client, "tools", query="wall lines", kind="helpers", detail="full")
         assert hits["tools"][0] == ITEMS["WallLines"].row(True)
+        for query, name in [("offset loop clockwise normal any plane", "OffsetLoopOn"),
+                            ("outer face wall width offsets", "BoundaryOffsetsMm")]:
+            hits = await call(client, "tools", query=query, kind="helpers", detail="full")
+            assert hits["tools"][0] == ITEMS[name].row(True)
         both = await call(client, "tools", names=["create_wall", "Ft", "unknown"], kind="all", detail="brief")
         assert both["tools"][1] == ITEMS["Ft"].row(True) and both["unknown"] == ["unknown"]
         assert not model.requests and not revit.requests
