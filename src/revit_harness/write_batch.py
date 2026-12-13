@@ -55,6 +55,8 @@ class BatchSpec(BaseModel):
         for index, entry in enumerate(self.entries, 1):
             card["entries"].append({"index": index, "tool": entry.spec.action.tool, "params": entry.params,
                                     "derived": entry.derived, "lines": entry.spec.card(confirmation=False).splitlines()})
+            if entry.spec.expect:
+                card["entries"][-1]["expect"] = [item.model_dump() for item in entry.spec.expect]
         return card
 
 
@@ -91,7 +93,8 @@ async def prepare(calls, task, session, eligibility, unattended):
         try:
             with entry_timing(index):
                 prepared = await lean_spec.prepare_pack(call.tool, call.params, call.tool, session, reads=reads,
-                                                        direct=True, derived=call.derived, unattended=unattended)
+                                                        direct=True, derived=call.derived, unattended=unattended,
+                                                        expect=call.expect or None)
             if not prepared.spec_event or prepared.read_tool:
                 raise ValueError(json.dumps(prepared.result, ensure_ascii=False))
             spec = CardSpec.model_validate(prepared.spec_event["spec"])

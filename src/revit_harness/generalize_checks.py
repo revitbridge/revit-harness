@@ -107,6 +107,7 @@ async def write(job, repair):
     model = "sampling" if job.writer.sample else target.model
     start = bound.clock.monotonic()
     answer = None
+    job.check_cancelled()
     try:
         if job.writer.sample:
             raw = await job.writer.sample(Redactor(*bound.known_secrets()).clean(request))
@@ -162,14 +163,16 @@ async def candidate(job, answer):
     # Check the exact saved template, including ordinary C# braces escaped for the bridge.
     job.check = "sandbox"
     request.update(code=template, template=template)
-    rendered = await written_code._review(request)
+    rendered = await written_code._review(request, probe=True)
     if isinstance(rendered, written_code.ToolOutcome):
-        raise Failed("sandbox" if rendered.result["error"] == "blocked_code" else "invalid_tool")
+        raise Failed({"blocked_code": "sandbox", "probe_refused": "probe_refused"}.get(
+            rendered.result["error"], "invalid_tool"))
     if written_code._target_sites(rendered.source.body):
         raise Failed("scene_literal")
-    if careful_code(rendered.code) or careful_code(template):
-        raise Failed("careful")
+    if careful_code(template) or written_code._probe_effect(template):
+        raise Failed("probe_refused")
     job.check = "compile"
+    job.check_cancelled()
     failure = await written_code._compile(rendered)
     if failure:
         if failure.result["error"] == "compile_failed" and not failure.result.get("in_helper"):
@@ -189,6 +192,13 @@ def ledger_counts(revit, evidence_id):
 
 
 def compare(reply, document_id, original, expected, details):
+    # The bridge returns no evidence for pre-dispatch refusals. A lost reply has a rollback
+    # warning even if the ledger could not be written. Never treat it as a capability failure.
+    error = reply.get("error")
+    if (reply.get("rolled_back") is None and not reply.get("evidence_id") and not reply.get("success")
+            and error and error != "dry_run_not_rolled_back"
+            and (error in ("no_dry_run", "no_dry_run_include", "blocked") or not reply.get("hint"))):
+        raise Failed("dry_run_unavailable")
     if reply.get("rolled_back") is not True:
         raise Failed("dry_run_not_rolled_back")
     if reply.get("success") is not True:
@@ -224,10 +234,11 @@ def compare(reply, document_id, original, expected, details):
 
 
 async def dry_run(job, rendered):
+    job.check_cancelled()
     bound = ports.current()
     run = ports.code_prober(bound.revit)
     if not run:
-        raise Failed("dry_run")
+        raise Failed("dry_run_unavailable")
     expected = expected_counts(job.spec)
     queries = [await count_query(job.spec, item) for item in expected]
     document = job.spec.snapshot_document_id
@@ -242,26 +253,36 @@ async def dry_run(job, rendered):
 
     async def idle():
         nonlocal expired
+        job.check_cancelled()
         while (version := bound.writes.idle_version()) is None:
             if loop.time() >= deadline:
                 expired = True
                 raise Failed("document_busy")
             await asyncio.sleep(min(.05, max(0, deadline - loop.time())))
+        job.check_cancelled()
         return version
 
     while True:
         if loop.time() >= deadline:
             raise Failed("document_busy")
         version = await idle()
-        if await active_document_id(await bound.revit.client()) != document:
+        client = await bound.revit.client()
+        job.check_cancelled()
+        if await active_document_id(client) != document:
             raise Failed("document_changed")
         if bound.writes.idle_version() == version:
             break
     # The bridge can yield during discovery. Check again at the actual dry-run RPC.
-    token = before_background_dry_run.set(idle)
+    async def dispatch():
+        await idle()
+        job.dispatched = True  # A sent request must finish so we can account for its rollback.
+
+    job.check_cancelled()
+    token = before_background_dry_run.set(dispatch)
     try:
         reply = await run(code, rendered.values)
     finally:
+        job.dispatched = False
         before_background_dry_run.reset(token)
     if expired:  # The bridge translates dispatch exceptions into failure receipts.
         raise Failed("document_busy")
@@ -273,6 +294,7 @@ async def verify(job):
     for attempt in range(2):
         job.check = "writer"
         await job.enter("repairing" if attempt else "writing")
+        job.check_cancelled()
         async with asyncio.timeout(GENERALIZE_SECONDS):
             answer = await write(job, repair)
         await job.enter("checking")
@@ -284,6 +306,7 @@ async def verify(job):
         raise Failed("compile")
     job.check = "dry_run"
     dry = await dry_run(job, rendered)
+    job.check_cancelled()
     if job.progress.monitor:
         job.check = "monitor"
         await job.enter("reviewing")
@@ -294,6 +317,7 @@ async def verify(job):
             brief["trusted library source"] = {
                 "old": helpers.library(job.spec.save.uses).get("trusted library source", []),
                 "new": helpers.library(saved.uses).get("trusted library source", [])}
+        job.check_cancelled()
         review, _ = await monitor.ask("review", brief, session_id=job.sid, turn=job.turn, budget=job.budget,
                                       profile=job.profile, label=job.label, kind="generalize")
         if review is None or review.verdict != "approve":

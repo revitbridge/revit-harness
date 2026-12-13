@@ -84,7 +84,7 @@ class ReviewChanged(Exception):
     """The displayed set changed before a late choice could be applied."""
 
 
-def discard(store, row: dict, *, registry=None) -> str | None:
+def discard(store, row: dict, *, registry=None, relayed=False) -> str | None:
     """Discard the pack a pending row names, only when it is still the tool that was saved: a user
     pack whose code has the recorded digest. Restore a kept predecessor when recorded.
     A built-in pack is never deleted or hidden: next to one, only the user file is removed."""
@@ -92,10 +92,10 @@ def discard(store, row: dict, *, registry=None) -> str | None:
     if tool_name_problem(name):
         return NOT_DELETED
     with pack_lock(store, name):
-        return _discard_locked(store, row, registry)
+        return _discard_locked(store, row, registry, relayed)
 
 
-def _discard_locked(store, row, registry):
+def _discard_locked(store, row, registry, relayed):
     name = row["name"]
     origin, path = pack_origin(store, name)
     if origin != "user" or path is None:
@@ -123,7 +123,16 @@ def _discard_locked(store, row, registry):
         restored = store.load(name)
         registry.mark_single_use(name, restored.code_template if restore["single_use"] else None,
                                  uses=getattr(restored, "uses", None))
-        registry._update_kept(name, restore["code_sha256"])
+        if relayed:
+            # Replace the pending row under both locks. The replacement's proposal and lineage end here.
+            row.clear()
+            row.update(name=name, description=restored.description, task=restored.source_query or "",
+                       created=datetime.now(timezone.utc).isoformat(timespec="seconds"), state="stored",
+                       code_sha256=restore["code_sha256"], file_sha256=restore["file_sha256"])
+            if restore["single_use"]:
+                row["single_use"] = True
+        else:
+            registry._update_kept(name, restore["code_sha256"])
         return None
     if tool_name_problem(name) is None and (Path(store.builtin_dir) / f"{name}.yaml").exists():
         path.unlink()  # ToolStore.delete would leave a .disabled marker that hides the built-in
@@ -252,11 +261,16 @@ class NewTools:
                         not_kept[name] = str(exc)
                         continue
                 else:
-                    self.untrust(name)
-                    if why := discard(store, row, registry=self):
+                    restore_pending = relayed and row.get("restore")
+                    if not restore_pending:
+                        self.untrust(name)
+                    current = rows[rows.index(row)]
+                    if why := discard(store, current, registry=self, relayed=relayed):
                         not_deleted[name] = why
                         if row.get("restore"):
                             continue
+                    elif restore_pending:
+                        continue
                 rows.remove(row)
             self.file.write({"tools": rows})
         return not_deleted, not_kept

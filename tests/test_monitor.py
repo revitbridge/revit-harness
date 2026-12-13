@@ -2,6 +2,7 @@
 import json
 
 import pytest
+from mcp import types
 from revit_bridge.evidence.ledger import Ledger
 
 from revit_harness import cli, doctor
@@ -239,13 +240,14 @@ async def test_review_renders_saved_tool_and_inputs(monitored, model, level_coun
         else:
             model.turns.append(reply(**APPROVE))
             if route == "batch":
-                done = await call(client, "call", calls=[{"tool": NAME, "params": args["params"], "derived": ["prefix"]}])
+                done = await call(client, "call", calls=[{**args, "derived": ["prefix"]}])
             else:
                 done = await call(client, "call", **args)
         assert done.get("monitor_reviewed"), done
         data = brief(model.requests[-1])
         if route == "batch":
             data, = data["entries"]
+            assert data["expect"] == LEVELS_UNCHANGED and done["results"][0]["execution"]["checks"][0]["passed"]
         else:
             assert data["expect"] == LEVELS_UNCHANGED and done["checks"][0]["passed"]
         assert data["description"] == ARGS["description"]
@@ -272,6 +274,10 @@ async def test_repeat_rejection_uses_first_reason_per_connection(monitored, mode
         assert not identities() and len(model.requests) == 1
         for task in ("second", "third"):
             assert (await call(client, "call", **DERIVED, task=task))["code"] == "monitor_rejected"
+        assert len(model.requests) == 1
+        for x in (100, 200):
+            changed = {**DERIVED, "params": {**DERIVED["params"], "start_x": x}}
+            assert (await call(client, "call", **changed))["code"] == "monitor_rejected"
         assert (await call(other, "call", **DERIVED, task="third"))["monitor_reviewed"]
         assert len(model.requests) == 4
         model.turns.append(reply(**REJECT))
@@ -291,6 +297,156 @@ async def test_oversized_card_is_a_rejection_not_agent_review(monitored, model, 
         assert refused["reason"] == "The card is too large for the monitor to review."
         assert (await call(client, "confirm", **card_ids(refused), **REVIEW))["code"] == "monitor_rejected"
     assert not model.requests and not identities()
+
+
+async def test_no_chat_approval_keeps_agent_review_with_configured_monitor(monitored, model):
+    host = monitored(no_chat_approval=True)
+    host.grants.add("*")
+    model.turns.append(reply(**APPROVE))
+    async with connect(host, accepting([])) as client:
+        held = await call(client, "call", **DERIVED)
+        assert held["code"] == "agent_review_required" and "monitor" not in held
+        done = await call(client, "confirm", **card_ids(held), **REVIEW)
+        assert done["agent_reviewed"] and identities() == ["agent:mcp-review"]
+        assert not model.requests
+
+
+@pytest.mark.parametrize("decision", ["once", "conversation"])
+async def test_outstanding_chat_answer_survives_another_rejection(monitored, model, decision):
+    from tests.test_autonomy import AUTO
+
+    host = monitored()
+    model.turns.append(reply(**REJECT))
+    async with connect(host) as client:
+        original = await call(client, "call", **DERIVED)
+        other = await call(client, "call", **DERIVED)
+        assert (await call(client, "confirm", **card_ids(other), **AUTO))["code"] == "monitor_rejected"
+        done = await call(client, "confirm", **card_ids(original), designer_decision=decision, designer_reply="Yes")
+        assert done["chat_approved"] and done["execution"]["success"]
+        assert identities() == ["designer:mcp-chat"] and len(model.requests) == 1
+
+
+async def test_outstanding_form_answer_survives_another_rejection(monitored, model):
+    from revit_harness import mcp_server
+
+    host = monitored()
+    model.turns.append(reply(**REJECT))
+    async with designer(host, accepting([]), protocol="2026-07-28") as client:
+        async def submit(ticket=None, **responses):
+            return await client.session.call_tool("harness_call", DERIVED, allow_input_required=True,
+                                                  request_state=ticket.request_state if ticket else None,
+                                                  input_responses=responses or None)
+
+        form = await submit(await submit(), approval_mode=types.ElicitResult(
+            action="accept", content={mcp_server.MODE_KEY: mcp_server.ASK_EACH}))
+        assert "approve" in form.input_requests
+        host.grants.add("*")
+        assert (await call(client, "call", **DERIVED))["code"] == "monitor_rejected"
+        done = await submit(form, approve=types.ElicitResult(action="accept", content={"decision": "once"}))
+        assert done.structured_content["execution"]["success"]
+        assert identities() == ["designer:mcp-call"] and len(model.requests) == 1
+
+
+async def test_rejection_projection_ignores_snapshots_but_binds_document_and_expect(monitored, model, level_counts):
+    from revit_harness.cards import CodeSpec, Deleted
+
+    host = monitored()
+    host.grants.add("*")
+    model.turns.append(reply(**REJECT))
+    async with connect(host, accepting([])) as client:
+        first = await call(client, "code", **ARGS, expect=LEVELS_UNCHANGED)
+        spec = CodeSpec.model_validate(first["card"]["spec"])
+        key = host.rejection_key(spec)
+        assert host.rejection_key(spec.model_copy(update={"task": "A new description", "snapshot_fingerprint": "new",
+                                                          "snapshot_document_state": None})) == key
+        assert host.rejection_key(spec.model_copy(update={"snapshot_document_id": "other"})) != key
+        assert host.rejection_key(spec.model_copy(update={"expect": [Deleted(category="OST_Levels", deleted=1)]})) != key
+        again = await call(client, "code", **dict(ARGS, task=ARGS["task"] + " please"), expect=LEVELS_UNCHANGED)
+        assert again["code"] == "monitor_rejected" and len(model.requests) == 1
+
+
+@pytest.mark.parametrize("scope", ["conversation", "project", "autonomy"])
+async def test_missing_batch_expect_refuses_all_before_reads(monitored, model, revit, scope):
+    from revit_harness.project_grants import project_from_roots
+    from tests.test_autonomy import AUTO
+    from tests.test_evolution import NAME, install
+
+    host = monitored()
+    port, _, _ = install(host)
+    port.new_tools.trust(port.store, NAME)
+    if scope == "conversation":
+        host.grants.add("*")
+    elif scope == "project":
+        host.project_grants.allow(project_from_roots([URI], str), "Fake designer")
+    handler = None if scope == "autonomy" else accepting([])
+    async with designer(host, handler, uris=[URI]) as client:
+        if scope == "autonomy":
+            model.turns.append(reply(**APPROVE))
+            card = await call(client, "call", **GRID_CALL)
+            assert (await call(client, "confirm", **card_ids(card), **AUTO))["autonomous"]
+        before = identities()
+        revit.requests.clear()
+        result = await call(client, "call", calls=[GRID_CALL, {"tool": NAME, "params": {}}])
+        assert result.get("code") == "expect_required" and "card" not in result, result
+        assert not revit.requests and identities() == before and len(model.requests) == (scope == "autonomy")
+
+
+@pytest.mark.parametrize("scope", ["personal", "conversation", "autonomy"])
+async def test_batch_counts_around_each_dispatch_and_stops_on_mismatch(monitored, model, level_counts, revit, scope):
+    from tests.test_autonomy import AUTO
+    from tests.test_evolution import NAME, install
+    from tests.test_write_code import LEVEL_DELETED, MARK
+
+    host = monitored()
+    port, _, _ = install(host)
+    port.new_tools.trust(port.store, NAME)
+    if scope == "conversation":
+        host.grants.add("*")
+    prompts = []
+    entry = {"tool": NAME, "params": {}, "expect": LEVELS_UNCHANGED}
+    calls = [entry, {**entry, "expect": LEVEL_DELETED}, entry]
+    async with connect(host, None if scope == "autonomy" else accepting(prompts)) as client:
+        proposal = await call(client, "call", calls=calls)
+        for shown, original in zip(proposal["card"]["entries"], calls, strict=True):
+            assert shown["expect"] == original["expect"] and "Expect: " in str(shown["lines"])
+        if scope == "autonomy":
+            model.turns.append(reply(**APPROVE))
+        done = await call(client, "confirm", **card_ids(proposal), **(AUTO if scope == "autonomy" else {}))
+        assert [r["status"] for r in done["results"]] == ["done", "failed", "not_run"], done
+        assert done["results"][0]["execution"]["checks"][0]["passed"]
+        failure = done["results"][1]["error"]
+        assert failure["error"] == "expect_mismatch" and failure["checks"][0]["actual"] == 0
+        assert "Do not repeat" in done["next"]
+        if scope == "personal":
+            assert prompts[0].message.count("Expect: ") == 3
+        if scope == "autonomy":
+            assert [e["expect"] for e in brief(model.requests[0])["entries"]] == [e["expect"] for e in calls]
+        bodies = [r["params"]["code"] for r in revit.requests if r["method"] == "send_code_to_revit"]
+        assert [MARK in b for b in bodies if MARK in b or 'Enum.Parse(typeof(BuiltInCategory), "OST_Levels")' in b
+                ] == [False, True, False] * 2
+        assert [r["validation"]["after"]["checks"][0]["expected"] for r in Ledger().recent()] == [-1, 0]
+
+
+async def test_batch_expect_cannot_be_bypassed_on_fresh_autonomy_or_later_grant(monitored, model):
+    from tests.test_autonomy import AUTO
+    from tests.test_evolution import NAME, install
+
+    host = monitored()
+    port, _, _ = install(host)
+    port.new_tools.trust(port.store, NAME)
+    calls = [{"tool": NAME, "params": {}}]
+    async with connect(host) as client:
+        first = await call(client, "call", calls=calls)
+        assert (await call(client, "confirm", **card_ids(first), **AUTO))["code"] == "expect_required"
+        for args in ({"calls": calls, "expect": LEVELS_UNCHANGED}, {"calls": [dict(calls[0], expect=[])]},
+                     {"calls": [dict(GRID_CALL, expect=LEVELS_UNCHANGED)]},
+                     {"calls": [{"tool": "query_levels", "params": {}, "expect": LEVELS_UNCHANGED}]}):
+            assert (await call(client, "call", **args))["code"] == "invalid_args"
+    async with connect(host, accepting([])) as client:
+        card = await call(client, "call", calls=calls)
+        host.grants.add("*")
+        assert (await call(client, "confirm", **card_ids(card)))["code"] == "expect_required"
+    assert not identities() and not model.requests
 
 
 async def test_largest_card_and_kept_probes_fit_by_construction(monitored, model):
@@ -357,7 +513,7 @@ async def test_expanded_batch_that_cannot_fit_is_rejected(monitored, model):
         port.store.solidify(name=name, code=code, description="Report the supplied label.",
                             parameters=[{"name": "label", "type": "string", "description": "Label to report"}])
         port.new_tools.trust(port.store, name)
-        calls.append({"tool": name, "params": {"label": "Tag"}, "derived": ["label"]})
+        calls.append({"tool": name, "params": {"label": "Tag"}, "derived": ["label"], "expect": LEVELS_UNCHANGED})
     async with connect(host, accepting([])) as client:
         result = await call(client, "call", calls=calls)
         assert result["code"] == "monitor_rejected" and "monitor_cause" not in result

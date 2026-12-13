@@ -737,14 +737,15 @@ class _ProbeLexer(Lexer):
 _EXTERNAL_CALLS = frozenset("""
 Save SaveAs SaveAsCloudModel SaveCloudModel OpenDocumentFile OpenAndActivateDocument Close Print SubmitPrint
 PostCommand SynchronizeWithCentral ReloadLatest RelinquishOwnership NewProjectDocument NewFamilyDocument
-NewConceptualMassDocument WriteJournalComment LoadAddIn SaveToCentral
+NewConceptualMassDocument WriteJournalComment LoadAddIn SaveToCentral CopyModel WriteTransmissionData
+CheckoutElements CheckoutWorksets LoadFamily LoadFamilySymbol LoadFrom
 """.split())
 _EXTERNAL_TYPES = frozenset("""
 File FileInfo FileStream FileSystem Directory DirectoryInfo FileSystemInfo FileSystemWatcher StreamReader
 StreamWriter DriveInfo BinaryReader BinaryWriter ZipFile Process ProcessStartInfo
 """.split())
 _APPLICATIONS = {"Application", "UIApplication"}
-_ASSIGNMENTS = {"=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=", "??=", "++", "--"}
+_ASSIGNMENTS = {"=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=", ">>>=", "??=", "++", "--"}
 
 
 def _probe_effect(code):
@@ -766,18 +767,31 @@ def _probe_effect(code):
 
     aliases = _APPLICATIONS | {"app", "uiapp", "uiApp", "application", "uiApplication"}
     assigned = set()
+    targets = []
     application = prefix = False
     for i, word in enumerate(words):
         if word == ";":
             assigned.clear()
+            targets.clear()
             application = prefix = False
             continue
         previous = words[i - 1] if i else ""
         following = words[i + 1]
         if word in _EXTERNAL_TYPES or word == "GetTempFileName" or (word == "IO" and previous in (".", "::")):
             return "file or process APIs"
-        if previous in (".", "?.", "::") and (word in _EXTERNAL_CALLS or word.startswith("Export")):
-            return "an operation outside the rollback transaction"
+        if previous in (".", "?.", "::"):
+            if (word in _EXTERNAL_CALLS or word.startswith(("Export", "Reload"))
+                    or words[i - 2] == "ModelPathUtils" and word.startswith(
+                        ("Write", "Save", "Copy", "Move", "Delete", "Create", "Set", "Rename", "Replace", "Upload"))):
+                return "an operation outside the rollback transaction"
+        # A parenthesized lvalue or tuple may contain the target at any depth.
+        if word == "(":
+            targets.append(False)
+        elif word == ")" and targets and targets.pop():
+            if following in _ASSIGNMENTS:
+                return "an application setting change"
+            if targets:
+                targets[-1] = True
         if word in _APPLICATIONS and following.isidentifier():
             aliases.add(following)  # typed locals and function arguments
         if word == "=" and previous.isidentifier():
@@ -789,6 +803,8 @@ def _probe_effect(code):
         if word in ("++", "--"):
             prefix = True
         if application and previous in (".", "?.", "{", ","):
+            if targets and word.isidentifier():
+                targets[-1] = True
             setter = following == "(" and word.startswith(("set_", "Set"))
             if following in _ASSIGNMENTS or setter or prefix:
                 return "an application setting change"
@@ -815,8 +831,8 @@ async def _review(request, *, probe=False) -> RenderedCode | ToolOutcome:
         safe, warnings = await asyncio.to_thread(sandbox.review, body)
         if not safe:
             return refused("blocked_code", "The sandbox review refused this code: " + one_line("; ".join(warnings), 600))
-    if probe and (why := _probe_effect(combined)):
-        return refused("probe_refused", f"A probe is for reading. It cannot run {why}.", reason=why)
+        if probe and (why := _probe_effect(body)):
+            return refused("probe_refused", f"A probe is for reading. It cannot run {why}.", reason=why)
     return RenderedCode(source, parameters, values)
 
 

@@ -94,14 +94,15 @@ class Progress:
         times = self.history.seconds
         seconds = 0
         basis = "default"
-        for stage, fallback in (("checking", 3), ("reviewing", 6)):
-            if ((stage == "reviewing" and not self.monitor) or (stage == "checking" and self.stage == "reviewing")):
-                continue
+        writing = self.stage in ("queued", "writing", "repairing")
+        ahead = [("checking", 3)] if writing else []
+        if self.monitor and (writing or self.stage == "checking"):
+            ahead.append(("reviewing", 6))
+        for stage, fallback in ahead:
             if times[stage]:
                 basis = "history"
-            duration = median(times[stage]) if times[stage] else fallback
-            seconds += max(0, duration - (now - self.since if stage == self.stage else 0))
-        if self.stage in ("queued", "writing", "repairing"):
+            seconds += median(times[stage]) if times[stage] else fallback
+        if writing:
             rate, basis = self._rate(now)
             duration = max(0, self.expected - self.received) / rate
             if not self.streaming and self.stage != "queued":

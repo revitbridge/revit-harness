@@ -72,7 +72,8 @@ async def test_first_plain_later_derived_and_renewal(monitored, model, monkeypat
         assert status["grant_scope"] == "autonomy" and not host.project_grants.entries()
         assert (await call(other, "status"))["grant_scope"] == "none"
         assert "chat_approved" not in status
-        row, = status["autonomy"]
+        assert "autonomy" not in status and status["autonomy_access"]["allowed"]
+        row, = status["autonomy_runs"]
         assert row["autonomy_policy"] == done["autonomy_policy"] and row["monitor_reason"] == done["monitor_reason"]
         assert status["monitor_reviewed"][0]["reason"] == APPROVE["reason"]
         assert mcp_server.AUTONOMY_NOTICE in diagnostics and not any("designer's reply" in s for s in diagnostics)
@@ -246,6 +247,18 @@ async def test_autonomy_renewal_cannot_refill_another_connection(monitored, mode
         assert (await call(agent, "status"))["grant_scope"] == "autonomy"
         assert (await call(personal, "status"))["grant_scope"] == "none"
         asked(await call(personal, "call", **GRID_CALL))
+
+
+def test_approval_and_background_contracts_are_documented():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    for name in ("CLAUDE.md", "CHANGELOG.md"):
+        text = (root / name).read_text(encoding="utf-8").split("## [0.2.0]", 1)[0]
+        for term in ("harness_call", "expect", "autonomy_access", "autonomy_runs", "monitor_rejected",
+                     "generalize_dry_run", "probe_refused", "dry_run_unavailable", "per connection",
+                     "policy quote", "restore", "--no-chat-approval"):
+            assert term in " ".join(text.split()), (name, term)
 
 
 def test_owner_controls_and_save_checks_are_documented():

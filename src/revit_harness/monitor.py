@@ -213,7 +213,6 @@ def review_brief(spec, tool, why, session, *, planner=False):
     if planner and session.request_text:
         result["designer_request"] = session.request_text
     result.update(_card_facts(spec, tool, why))
-    result["expect"] = [e.model_dump() for e in getattr(spec, "expect", None) or ()]
     for record in reversed(session.executions):
         if not record.get("probe") and record["tool"] == tool:
             result["last_result"] = shown_execution(record)
@@ -266,6 +265,7 @@ def _card_facts(spec, tool, why):
                 raise OversizedCard
             result.update(_code_facts(code), **helpers.library(getattr(pack, "uses", {})),
                           description=pack.description, declared_parameters=pack.parameters)
+    result["expect"] = [item.model_dump() for item in getattr(spec, "expect", None) or ()]
     return result
 
 

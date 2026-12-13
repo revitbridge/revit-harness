@@ -24,6 +24,7 @@ def before_t45(tools):
     for tool in prior:
         inputs = tool.input_schema["properties"]
         props = tool.output_schema["properties"]
+        assert props.pop("notice") == {"type": "string"}
         if tool.name == "harness_code":
             uses = inputs.pop("uses")
             assert uses["maxItems"] == 12 and uses["items"] == {"type": "string"}
@@ -45,9 +46,11 @@ def before_t45(tools):
             original = fixture("mcp_direct_t41.json")["inputs"]["harness_code"]["properties"]["expect"]
             assert expect == {**original, "description": "For a single writing user tool. Required under "
                               "conversation or project grants and autonomy. " + EXPECT_HELP}
+            entry = tool.input_schema["$defs"]["BatchCall"]["properties"].pop("expect")
+            assert entry == {**expect, "description": expect["description"].replace("a single", "this")}
             assert props.pop("checks") == fixture("mcp_direct_t41.json")["checks"]
         if tool.name == "harness_status" and "autonomy_access" in props:
-            assert props.pop("autonomy")["type"] == "array"
+            assert "autonomy" not in props and props.pop("autonomy_runs")["type"] == "array"
             props["autonomy"] = props.pop("autonomy_access")
             decisions = props["chat_approved"]["items"]["properties"]["decision"]["enum"]
             assert decisions == ["once", "conversation"]

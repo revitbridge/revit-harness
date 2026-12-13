@@ -809,6 +809,10 @@ class Service:
                       "Re-sending the same entry will be refused until the cause is resolved.")
             summary.update(state="partial", next=f"Entry {failed} did not run; see results[{failed - 1}].error "
                            f"(zero-based index). {kept}{remaining}{advice}")
+        elif failed and failure["error"].get("error") in ("expect_mismatch", "expect_unverified"):
+            remaining = " " + entry_outcome(failed + 1, count, "not run") if failed < count else ""
+            summary.update(state="partial", next=f"Entry {failed} ran. Check the category counts with the designer "
+                           f"before correcting the change. Do not repeat the write.{remaining}")
         elif failed:
             remaining = " " + entry_outcome(failed + 1, count, "not run") if failed < count else ""
             summary.update(state="partial", next=f"Inspect the failure at entry {failed} before retrying.{remaining} "

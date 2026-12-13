@@ -6,8 +6,8 @@ import time
 
 from revit_bridge.jsonfile import LockedJsonFile
 
-from revit_harness import evolution, written_code
-from revit_harness.cards import Replacement, SavedTool, compact
+from revit_harness import evolution, helpers, written_code
+from revit_harness.cards import Replacement, SavedTool, careful_code, compact
 from revit_harness.generalize_checks import Failed, GENERALIZE_SECONDS
 from revit_harness.new_tools import pack_lock
 from revit_harness.packs import pack_origin, tool_name_problem
@@ -45,8 +45,8 @@ def marker(store, name):
 
 
 def live(data):
-    start = data.get("start")
-    return (isinstance(start, (float, int)) and time.time() - start < GENERALIZE_SECONDS * 3
+    beat = data.get("beat", data.get("start"))  # Older servers wrote only start.
+    return (isinstance(beat, (float, int)) and time.time() - beat < GENERALIZE_SECONDS * 3
             and alive(data.get("pid")))
 
 
@@ -98,14 +98,15 @@ def claim(job):
         if live(file.read()):
             return False
         file.path.unlink(missing_ok=True)
-        data = {"pid": os.getpid(), "start": time.time(), "digest": job.stamp.file_sha256, "token": job.token,
+        now = time.time()
+        data = {"pid": os.getpid(), "start": now, "beat": now, "digest": job.stamp.file_sha256, "token": job.token,
                 "document": job.spec.snapshot_document_id, "scene": scene(job.spec.action.code),
                 "progress": job.progress.snapshot(), "via": job.writer.via}
         out = file.path.open("x", encoding="utf-8")
         try:
             with out:
                 json.dump(data, out)
-            row.update(state="generalizing", job=job.token, file_sha256=job.stamp.file_sha256)
+            row.update(state="generalizing", job=job.token, claimed_sha256=job.stamp.file_sha256)
             registry.file.write({"tools": rows})
         except BaseException:
             file.path.unlink(missing_ok=True)
@@ -113,7 +114,7 @@ def claim(job):
         return True
 
 
-def update_stage(job, stage):
+def update_stage(job, stage=None):
     store = job.revit.store
     with pack_lock(store, job.name):
         data = active(store, job.name)
@@ -121,7 +122,9 @@ def update_stage(job, stage):
             raise Failed("superseded")
         if stage == "writing":
             job.example = data.get("second")
-        data["progress"] = job.progress.snapshot()
+        data["beat"] = time.time()
+        if stage is not None:
+            data["progress"] = job.progress.snapshot()
         marker(store, job.name).write(data)
 
 
@@ -139,8 +142,20 @@ class Proposal:
 
 def publish(revit, row, proposal, check=None):
     """Caller holds the review lock. T42 rechecks the digest under the sibling pack lock."""
+    spec = Proposal(row, proposal)
+    # Also guard proposals from disk, including ones written before the probe rules changed.
+    saved = spec.save
+    functions = helpers.pinned(saved.uses)
+    code, inline, _, _, problems = written_code._render(
+        dict(name=saved.name, code=saved.code_template, template=saved.code_template, parameters=saved.parameters))
+    if problems or code is None:
+        raise ValueError("Invalid generalized template.")
+    for body in dict.fromkeys((saved.code_template, inline, code)):
+        combined = helpers.Source(body, functions).code
+        if careful_code(combined) or written_code._probe_effect(combined):
+            raise Failed("probe_refused")
     result = {}
-    evolution.replace_tool(revit, Proposal(row, proposal), result, single_use=False, locked=True,
+    evolution.replace_tool(revit, spec, result, single_use=False, locked=True,
                            limits=proposal["limits"], before_publish=check)
     return {"event": "generalized", "state": "stored", "name": row["name"], "generalized": True,
             "limits": proposal["limits"], "via": proposal["via"],
@@ -153,7 +168,10 @@ def accept(revit, shown):
         row = pending(registry.pending(strict=True), shown["name"])
         if row != shown or not row.get("proposal"):
             raise ValueError("Proposal changed. Review the tool again.")
-        change = publish(revit, row, row["proposal"])
+        try:
+            change = publish(revit, row, row["proposal"])
+        except Failed as exc:
+            raise ValueError(str(exc)) from exc
         registry.changes.append(change)
         return change
 
@@ -180,9 +198,12 @@ def finish(job, outcome, failure):
                 return {"event": "generalize_superseded"}
             try:
                 check()
-                if (file.read().get("second") and job.example is None and job.sent and not job.followup
+                data = file.read()
+                if (data.get("second") and job.example is None and job.sent and not job.followup
                         and failure != "dry_run_not_rolled_back"):
                     # A new scene arrived after dispatch. Keep D until both examples have been checked.
+                    data["beat"] = time.time()
+                    file.write(data)
                     follow = True
                     return {"event": "generalize_superseded", "state": "generalizing",
                             "reason": "second_example", "followup": True}
@@ -205,7 +226,7 @@ def finish(job, outcome, failure):
                 current = pending(registry.pending(strict=True), job.name)
                 if not follow and current and current.get("job") == job.token:
                     row.pop("job", None)
-                    row.pop("file_sha256", None)
+                    row.pop("claimed_sha256", None)
                     row["state"] = "stored"
                     registry.file.write({"tools": rows})
     finally:

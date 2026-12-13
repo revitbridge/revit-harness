@@ -28,7 +28,7 @@
   need no approval and save no tool. The planner and review monitor receive
   recent probe results from the same session.
 - An optional `monitor` model reviews submitted code and careful cards
-  under wide grants in direct ask mode. A rejection leaves the card for
+  under wide grants in direct ask mode with chat approval enabled. A rejection leaves the card for
   personal approval only. An unavailable monitor returns the cause and
   requires agent review. The owner can set `mcp --monitor-budget`.
 - `harness_tools` accepts the designer's `task` in any language and reports
@@ -47,8 +47,9 @@
   one full parameter table. Word searches rank pack metadata with BM25,
   support Chinese queries and offer `detail: brief` for scanning. When no
   tool matches, `none_fit` and `nearest` help the caller decide what to try next.
-- `harness_code` accepts expected category count changes in `expect` and requires
-  them under a conversation grant for every change. The card and approval
+- `harness_code` and writing user tools on `harness_call` accept category count
+  changes in `expect`. Conversation and project grants for every change
+  and autonomy require them, as does every replacement. The card and approval
   prompt show the checks. A mismatch reports the actual changes and leaves
   the write in place without saving the tool or queuing a review.
 - Parameterless tools with fixed element IDs or large literal coordinates are
@@ -68,6 +69,29 @@
 
 ### Fixed
 
+- Each writing user tool in a `harness_call` batch accepts its own `expect`.
+  Missing required checks reject the entire batch before execution.
+  The card and monitor show each entry's checks and the harness verifies
+  them around that entry's dispatch.
+- Oversized monitor briefs return `monitor_rejected`. The connection
+  remembers rejections across task and snapshot changes. A valid designer
+  decision can still run the card. With `--no-chat-approval`, careful
+  changes under wide grants use the agent review promised by the form.
+- Grant budgets now apply per connection. The monitor never receives
+  the client's policy quote. `harness_status` uses `autonomy_access`
+  for availability and `autonomy_runs` for first runs and renewals.
+- Discard can restore the last kept bytes even after a single-use
+  replacement was generalized. A form discard can restore the prior keep.
+  A relayed discard leaves the restored tool pending review.
+- Probes and background rewrites return `probe_refused` for side effects
+  that can survive rollback, including application settings, file writes,
+  worksharing and link operations. Checks include pinned helper bodies.
+- Background checks use ledger action `generalize_dry_run`. A bridge refusal
+  before dispatch reports `dry_run_unavailable`. An unconfirmed rollback
+  stops all rewrite jobs, logs a diagnostic and sends a one-time notice
+  on the affected connection.
+- Rewrite markers refresh while waiting and running. Finished rows show
+  zero remaining time. Cancellation prevents further model and Revit calls.
 - Written-code parameter declarations now treat empty and whitespace-only
   units as omitted. Non-empty units still go through pack validation.
 - MCP tool results and app-server output no longer contain a negative zero

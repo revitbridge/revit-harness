@@ -17,8 +17,16 @@ from revit_harness.errors import ApiError, revit_unreachable
 from revit_harness.document_changes import execution_ledger
 from revit_harness.new_tools import NewTools
 from revit_harness.ports import bound_writes
-from revit_harness.read_client import ObservedClient
+from revit_harness.read_client import ObservedClient, before_background_dry_run
 from revit_harness.confirm_reads import ConfirmReads
+
+
+class _GeneralizeLedger:
+    def __init__(self, ledger):
+        self.ledger = ledger
+
+    def append(self, record):
+        return self.ledger.append({**record, "action": "generalize_dry_run"})
 
 
 class LocalRevit:
@@ -85,7 +93,8 @@ class LocalRevit:
         return await checking.check_code(await self.client(), code, parameters)
 
     async def dry_run_code(self, code: str, parameters: list) -> dict:
-        return await dry_run.dry_run_code(await self.client(), code, parameters, ledger=self.ledger,
+        ledger = _GeneralizeLedger(self.ledger) if before_background_dry_run.get() else self.ledger
+        return await dry_run.dry_run_code(await self.client(), code, parameters, ledger=ledger,
                                           host=self.host, scope=self.scope)
 
     async def run_code(self, *, client: RevitClient, code: str, parameters: list, token: str):

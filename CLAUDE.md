@@ -89,22 +89,36 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   that may delete, that calls by name, id or parsed text at run time, or
   that keeps running after the run through an event subscription of any name, a registration,
   an updater, a timer, a thread, asynchronous dispatch or a continuation) never runs unseen.
-  In direct ask mode under a conversation or project grant for every change,
+  In direct ask mode with chat approval enabled and a conversation or
+  project grant for every change,
   send every `harness_code` card and every careful card to the separate
   `roles.monitor` model. Include derived writes and review the whole marked
   batch as one card. Skip ordinary built-in calls. The monitor receives only
-  bounded, redacted data. It has no actions and cannot change code or values.
+  bounded, redacted data. Remove optional history first to fit the
+  160,000-character brief. An oversized required brief or installed
+  body is a rejection (`monitor_rejected`). Never fall back to agent
+  review for an oversized card. The monitor has no actions and cannot
+  change code or values.
   Accept only a single structured monitor response with an approve or reject
   verdict and a 20-300 character reason. No model can infer permission or a
   grant from text. An approve permits the exact card under the existing grant
   after rechecking scope and capacity. A reject returns `monitor_rejected`.
   That proposal then requires the designer's own once decision in the form,
-  window or chat. Agent review cannot override it.
+  window or chat. Agent review cannot override it. Remember the first
+  rejection for each of the last 64 distinct rejected executions per
+  connection, even across dismissal and resubmission. Hash ordered
+  execution projections including the tool or combined code, parameter
+  values, `expect` and document ID. Ignore task wording and snapshot
+  revisions. Bind tickets to the full spec as before. Apply the designer's
+  own valid form or chat answer even if another matching proposal was
+  rejected while the question was open.
   If the monitor is absent, late, cut, malformed or fails, report
   `monitor: "unavailable"` and `monitor_cause`. Require a separate agent review.
   Return `agent_review_required`, then require `harness_confirm` with the
-  session id, card id, `review` and reason. Delegate keeps its existing agent
-  review path. `harness_call` and `harness_code` take no review. Never retry
+  session id, card id, `review` and reason. Delegate and direct
+  `--no-chat-approval` use agent review for these cards even with a
+  configured monitor. Other monitor operations remain available.
+  `harness_call` and `harness_code` take no review. Never retry
   a monitor request internally. Each request has its own 20 second deadline
   (owner flag `mcp --monitor-budget`). Label usage and timing with `monitor`.
   A structured write with a derived value shows `source: agent` and `agent:derived`
@@ -114,9 +128,12 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   changes nothing. Of installed packs, only built-ins qualify for read-only handling. Auto and
   client modes refuse a derived write with `lean_needs_person` before contacting
   Revit or recording evidence. A reserved run that is refused before it is sent
-  does not count. Both grants end after `MAX_GRANTED_RUNS` runs until renewed
-  in a prompt. Structured calls honour the unattended exclusions before contacting Revit
-  and share the MCP server's process-wide unattended execution budget.
+  does not count. Track the ask-mode grant budget per connection.
+  Per-tool grants, conversation grants, project grants and autonomy
+  share `MAX_GRANTED_RUNS` there. Spending or renewing a grant on one
+  connection leaves the others' budgets unchanged. Structured calls
+  honour the unattended exclusions before contacting Revit. The auto
+  mode execution budget remains process-wide.
   A read-only `calls` batch takes 1-50 direct built-in reads. Validate all entries before
   contacting Revit, reject selection targets, and recheck direct-read eligibility
   at execution. Return one ordered receipt or error per entry and continue after
@@ -132,6 +149,15 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Refuse mixed reads and writes, careful tools, selection targets, unkept user
   tools, code and dry runs. Keep complete supplied params and derived marks
   and complete display lines on a proposal of at most 60,000 JSON characters.
+  Put optional `expect` inside each writing user tool entry of
+  `harness_call.calls`. Refuse a top-level batch `expect` and checks on
+  built-ins. Under a wide conversation or project grant or autonomy,
+  reject the whole batch with `expect_required` before any entry runs
+  if a user tool lacks checks. Recheck at confirmation, including the
+  first autonomy decision. Show each expectation on the card, in the
+  prompt and in the monitor brief. Measure counts around each entry's
+  own dispatch. A failed check stops the batch and leaves that write
+  and earlier writes in place.
   Apply the strictest entry's single-call approval rule once, with no per-tool
   grant option. Check the current project grant when preparing a batch. Its
   card prompt is the only designer decision for the set. A marked entry under
@@ -169,7 +195,16 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   the sandbox review and the add-in's compile check; never skip the check when the add-in
   lacks it. Reads through written code use `harness_code` with `probe: true` and only
   the bridge's `dry_run_code` through the bound port. Require the same secret, size,
-  sandbox and compile checks. Refuse careful code before dispatch. Success requires
+  sandbox and compile checks. Refuse careful code before dispatch.
+  Apply the lexer-based side-effect check to combined source including
+  pinned helpers. Return `probe_refused` for operations that can outlive
+  rollback, including file and process APIs, saving, exporting, printing,
+  opening, creating, closing or copying documents, posted commands,
+  application property writes (including aliases and tuple targets),
+  transmission or model path writes, worksharing checkout, synchronization,
+  reloads and loading families or links from files. Check executable
+  interpolation expressions and ignore ordinary string and comment text.
+  Success requires
   the bridge to confirm both success and rollback. A probe never makes a card,
   asks for approval, spends a grant, or saves or replaces a tool. Charge the
   unattended execution budget and keep the write counter unchanged. Share bounded,
@@ -178,13 +213,17 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   `traceable` and never runs in the auto, client or never modes or with `run --yes`; under the
   designer's grant for every change, code that passes every check runs and is reported. A code
   card shows the whole caller body, up to 120 lines, 8000 characters and 400
-  characters per code line. For `harness_code`, require `expect` before a card under
-  a conversation grant for every change and for every replacement. It is
-  optional for personal approval of a new tool.
+  characters per code line. Require `expect` for `harness_code` and for
+  writing user tools on `harness_call` under conversation or project
+  grants for every change and under autonomy. Require it for every
+  replacement. It is optional for personal approval of a new tool or a
+  user tool call. A per-tool grant alone does not require it.
   Show 1-5 expected category changes (`added`, `deleted` or `unchanged: true`)
   after the summary and before the code on both surfaces. Run the bridge's
   `count_delta` reads around the guarded write. Report signed expected and actual
-  changes. On `expect_mismatch` the write stands. Never retry, save or queue it
+  changes. Preserve the installed pack validator alongside these checks
+  in the receipt and ledger. On `expect_mismatch` or `expect_unverified`
+  the write stands. Never retry, save or queue it
   for review. Mark parameterless code with literal element IDs or at least
   three coordinates of four or more digits in XYZ calls or array initializers
   as `single_use` in its review row. Keep its
@@ -255,8 +294,12 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   after the reply, outside turn budgets. Allow one running job and three
   waiting per process. Drop the oldest excess job and report it. Cancel a
   connection's jobs on shutdown. Claim `<name>.generalizing` exclusively
-  with PID, start and file digest. Reclaim dead or 360-second-old markers.
-  Remove only the owning job's marker on exit.
+  with PID, original `start`, `beat` and file digest. Refresh `beat` at
+  stage changes and at least every 30 seconds, including while queued.
+  Reclaim a dead owner's marker or a heartbeat 360 seconds old.
+  Remove only the owning job's marker and `claimed_sha256` on exit.
+  Preserve the replacement's `file_sha256` and restore metadata.
+  Check cancellation at every stage and before model or Revit calls.
   Use client sampling only if declared and supported without deprecation
   on this protocol, with no context or tools. Otherwise use the configured
   coder, then planner. Never use the monitor to write. Allow 120 seconds
@@ -272,9 +315,17 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   find closed regions, offset to the chosen face and retain arcs. Keep
   real inputs, original defaults and return shape. Require the structural
   extension gate, no flagged literals, sandbox approval, non-careful code
-  and add-in compilation. Give foreground writes priority and abandon a
+  and add-in compilation. Apply probe refusals to both writer attempts
+  before compile or dry run, and to the final publication including
+  designer-accepted proposals. Give foreground writes priority and abandon a
   busy document after 30 seconds. Require the original document and a
-  successful rollback-only dry run with defaults. Compare known change
+  successful rollback-only dry run with defaults. Use ledger action
+  `generalize_dry_run` for these checks and `dry_run` for agent probes.
+  A bridge refusal before dispatch is `dry_run_unavailable` and allows
+  the normal follow-up for a second scene. An unconfirmed rollback is
+  `dry_run_not_rolled_back`. Record it in `tool_changes`, log a diagnostic,
+  attach a one-time `notice` to the next tool result on that connection
+  and stop all further rewrite jobs in the process. Compare known change
   counts against the original run and check signed category deltas inside
   the rollback group. Disclose a changes-only comparison when in-group
   counts are unavailable. Require monitor approval or, without a monitor,
@@ -292,7 +343,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   scene before dispatch or queue one follow-up with both examples. Show
   stage, elapsed time, a measured remaining range and process success rate
   in choices and `tool_changes`. Estimate from `planned_lines`, structured
-  output rate and measured stage durations without another model call.
+  output rate and measured durations of stages still ahead. Mark both
+  queued and outcome rows `finished` with zero remaining time on completion.
 - `harness_tools` reads local pack and review metadata. It never touches
   Revit, session history or the ledger. Only a supplied `task` (up to 600 characters
   in any language) and a configured monitor allow a model request. Send the
@@ -322,15 +374,22 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   `tool_versions/<name>@<version>.yaml` in the harness data directory and
   atomically install the minor version with reset usage. Keep five versions
   per tool. End the old keep, report it and show the prior version at review.
-  Report the last 20 saves, replacements, single-use tools and quarantines
-  of this process in `harness_status.tool_changes`.
-- Discard deletes a pack only while it
-  is still the user tool that was saved, and never hides a built-in. On a client that shows
+  Report the last 20 tool changes, including rewrite events and quarantines,
+  in `harness_status.tool_changes`.
+- Discard requires the saved template digest and, for replacements, the
+  exact saved file digest. Restore the last kept version from its
+  verified archive across any unreviewed replacements. If the recorded
+  archive is missing or changed, leave the replacement pending. Without
+  a kept predecessor delete only the saved user pack and never hide a
+  built-in. On a client that shows
   forms, only the designer's own form answer discards a tool.
   One required multi-select shows up to 20 pending tools, all selected. An accepted
   selection keeps those tools and discards the other displayed tools. An expired
   review ticket leaves them pending until an explicit retry.
-  Only a keep selected in the client form or the owner's `tools --trust NAME` records trust.
+  Only a keep selected in the client form or the owner's `tools --trust NAME` records new trust.
+  A client-form discard may restore trust in the exact bytes the designer
+  previously kept. A relayed discard restores those bytes pending fresh
+  review, without restoring trust.
   A form keep must match the pending row and its saved template digest. A mismatch
   leaves the row pending and reports the reason under `not_kept`. The owner trusts the current file.
   Atomically store casefolded names and template SHA-256 digests in `kept_tools.json` next to
@@ -440,7 +499,7 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   pending marker withholds all grants. Omit the project option if the marker is
   corrupt or unwritable. Revoke-all replaces a corrupt marker under the writer
   lock and removes the grant rows. Conversation and project grants for everything use the existing
-  careful-card checks and session run limit. Bound client form waits and open form
+  careful-card checks and per-connection run limit. Bound client form waits and open form
   tickets to `FORM_WAIT_SECONDS` (120 by default,
   owner flag `mcp --form-wait`, 0 disables). A timeout leaves the decision pending.
   On legacy clients keep the listener and its answer for up to `FORM_LATE_SECONDS`
@@ -481,9 +540,12 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Only an agent whose client explicitly says not to ask may use
   `designer_decision: "autonomy"` after `ask_in_chat`. Quote that policy in
   `designer_reply`. Require chat grants, a configured monitor and no
-  `--no-autonomy`. The monitor must approve the exact first card and each
+  `--no-autonomy`. Keep the redacted policy quote in the result and
+  history. The monitor receives a fixed instruction to judge the change
+  and never receives the policy quote. It must approve the exact first card and each
   renewal, then all further cards except ordinary built-in structured calls
-  without derived values. Require `expect` for code. A rejection or unavailable
+  without derived values. Require `expect` for code and writing user tools,
+  including each such batch entry. A rejection or unavailable
   monitor requires a personal answer, never agent review. Record these runs
   as `agent:mcp-autonomy`, never as the designer. This policy lasts only on
   that connection for up to `MAX_GRANTED_RUNS` later runs.
@@ -502,6 +564,17 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   on the original ticket and recheck the form's `all`
   eligibility. Refuse an unavailable grant, keep the card pending and ask again.
   Never grant a project through chat.
+- `harness_status` returns configuration and reachability without a
+  session ID, or the session's turn and pending card or question with
+  one. Both include `grant_scope`, `project_label`, `autonomy_access`
+  (`allowed`, `why`), `helpers` (`count`, `set`) and `tool_changes`.
+  When present, `agent_reviewed`, `monitor_reviewed`, `chat_approved`
+  and `autonomy_runs` are history arrays. Chat rows contain designer
+  decisions (`once` or `conversation`). Autonomy rows record first runs
+  and renewals with `autonomy_policy` and `monitor_reason`. Reserve the
+  `autonomy` access object for call, code and confirm results. On those
+  results `autonomous` marks execution under the client policy, and
+  `agent_reviewed`, `monitor_reviewed` and `chat_approved` are booleans.
 - Once a write starts, let it finish. Retry cancellation of interruptible work
   until the producer exits, including when a stream closes.
 - With `--trace`, append one content-free phase timing row per MCP `harness_call`

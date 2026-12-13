@@ -5,6 +5,8 @@ import time
 from types import SimpleNamespace
 
 import pytest
+from revit_bridge import dry_run
+from revit_bridge.evidence.ledger import Ledger
 
 from revit_harness import generalize, generalize_checks as checks, generalize_store as disk, helpers, mcp_server
 from revit_harness.cards import compact
@@ -120,14 +122,15 @@ async def test_success_after_response_with_host_probes_and_repair(monitored, mod
             "coder", "coder", "monitor"]
 
 
-@pytest.mark.parametrize("failure", ["structural", "scene_literal", "sandbox", "careful", "compile",
+@pytest.mark.parametrize("failure", ["structural", "scene_literal", "sandbox", "probe_refused", "compile",
                                      "dry_run_not_rolled_back", "changes", "expect", "document_changed", "monitor"])
 async def test_failed_checks_never_replace(failure, monitored, model, level_counts, revit, monkeypatch):
+    monkeypatch.setattr(generalize, "QUEUE", generalize.Queue())
     host = monitored()
     port = host.h.ports.revit
     old = []
     bodies = {"scene_literal": BODY, "sandbox": 'return System.IO.File.ReadAllText("x");',
-              "careful": "return document.Delete(document.ActiveView.Id);", "compile": "return undefined_name;"}
+              "probe_refused": "return document.Delete(document.ActiveView.Id);", "compile": "return undefined_name;"}
 
     def writer(request):
         old.append(port.store.path_of(NAME).read_bytes())
@@ -238,7 +241,7 @@ async def test_progress_rate_window_lines_and_history():
     assert p.snapshot()["basis"] == "stream"
     assert p.snapshot()["remaining_s"] == {"low": 13.3, "high": 30.4}
     p.enter("checking")
-    assert p.snapshot()["remaining_s"]["low"] == 6.3
+    assert p.snapshot()["remaining_s"]["low"] == 4.2
     t[0] += 5
     p.enter("repairing")
     assert p.snapshot()["basis"] == "history"
@@ -247,7 +250,9 @@ async def test_progress_rate_window_lines_and_history():
     p.delta("2,".ljust(200))
     assert p.snapshot()["remaining_s"] == {"low": 32.62, "high": 74.56}
     p.enter("reviewing")
-    assert p.snapshot()["remaining_s"]["high"] == 9.6
+    assert p.snapshot()["remaining_s"]["high"] == 0
+    p.enter("finished")
+    assert p.snapshot()["remaining_s"] == {"low": 0, "high": 0}
     history.finish(True)
     history.finish(False)
     assert p.snapshot()["success_rate"] is None
@@ -535,6 +540,202 @@ async def test_monitor_includes_hidden_lineage_before_execution(monitored, model
 async def test_changes_only_and_signed_in_group_comparisons(server):
     async with server().h.bound():
         compare_counts()
+
+
+@pytest.mark.parametrize("repair", [False, True])
+@pytest.mark.parametrize("effect", ["document.Save();", "document.Export(dir, name, opts);",
+                                    'document.Application.SharedParametersFilename = "x";'])
+async def test_external_effect_in_either_candidate_stops_before_compile(server, model, level_counts, revit, repair,
+                                                                      effect):
+    host = server()
+    if repair:
+        model.turns.append(rewrite(code="return undefined_name;"))
+    model.turns.append(rewrite(code=effect + " " + NEW, uses=["Pt"]))
+    async with connect(host, accepting([])) as client:
+        await call(client, "code", **ARGS)
+        assert (await wait(client))["single_use"]
+        assert (await call(client, "status"))["tool_changes"][-1]["check"] == "probe_refused"
+        assert len(checked(revit)) == 1 + repair and not dry_runs(revit)
+        assert not host.h.ports.revit.new_tools.pending()[0].get("proposal")
+
+
+@pytest.mark.parametrize("stage", ["probe", "writer", "publish"])
+async def test_refuse_effect_in_pinned_dependency(server, model, level_counts, revit, monkeypatch, stage):
+    host = server()
+    port = host.h.ports.revit
+    async with connect(host, accepting([])) as client:
+        if stage == "publish":
+            model.turns.append(rewrite(uses=["Pt"]))
+            await call(client, "code", **ARGS)
+            await wait(client)
+            assert port.new_tools.pending()[0]["proposal"]["save"]["uses"]["Ft"] == 1
+        helper = helpers.catalogue.latest["Ft"]
+        unsafe = helper.model_copy(update={"body": helper.signature + " { document.Save(); return 1; }"})
+        monkeypatch.setitem(helpers.catalogue.latest, "Ft", unsafe)
+        monkeypatch.setitem(helpers.catalogue.versions, ("Ft", 1), unsafe)
+        if stage == "probe":
+            result = await call(client, "code", task="Read", code=NEW, uses=["Pt"], probe=True)
+            assert result["code"] == "probe_refused" and not revit.requests
+        elif stage == "writer":
+            model.turns.append(rewrite(uses=["Pt"]))
+            await call(client, "code", **ARGS)
+            await wait(client)
+            assert (await call(client, "status"))["tool_changes"][-1]["check"] == "probe_refused"
+            assert not dry_runs(revit)
+        else:
+            with pytest.raises(ValueError, match="probe_refused"):
+                disk.accept(port, port.new_tools.pending()[0])
+            assert port.store.load(NAME).version == "1.0.0"
+
+
+@pytest.mark.parametrize("relayed", [True, False])
+async def test_single_use_replacement_proposal_preserves_kept_restore(server, model, level_counts, monkeypatch, relayed):
+    host = server()
+    port = host.h.ports.revit
+    port.store.solidify(name=NAME, code="return document.Title;", description="Report the title.")
+    port.new_tools.trust(port.store, NAME)
+    path = port.store.path_of(NAME)
+    first = path.read_bytes()
+    entered, release = pause(monkeypatch)
+    model.turns.append(rewrite())
+    async with connect(host, accepting([])) as client:
+        result = await call(client, "code", **ARGS, replaces=NAME)
+        assert result["execution"]["saved_tool"]["single_use"]
+        await asyncio.wait_for(entered.wait(), 3)
+        claimed, = port.new_tools.pending()
+        assert claimed["file_sha256"] == claimed["claimed_sha256"] and claimed["changed_from"] == "1.0.0"
+        release.set()
+        await wait(client)
+        pending, = port.new_tools.pending()
+        assert "claimed_sha256" not in pending and pending["file_sha256"] == claimed["file_sha256"]
+        assert (await call(client, "status"))["tool_changes"][-1]["event"] == "needs_designer"
+    async with connect(host) as client:
+        assert (await call(client, "review_tools", accept_generalized=[NAME]))["generalized"] == [NAME]
+        assert port.store.load(NAME).version == "1.2.0"
+        assert port.new_tools.pending()[0]["restore"]["version"] == "1.0.0"
+    async with connect(host, None if relayed else accepting([], {"keep": []})) as client:
+        result = await call(client, "review_tools", **({"discard": [NAME]} if relayed else {}))
+        assert result["discarded"] == [NAME] and path.read_bytes() == first
+        assert port.store.load(NAME).version == "1.0.0"
+        assert host.user_review(NAME)[1] is not relayed
+        if relayed:
+            assert result["still_pending"] == [NAME] and not port.new_tools.kept()
+            row, = port.new_tools.pending()
+            assert row["code_sha256"] == claimed["restore"]["code_sha256"] and "restore" not in row
+            assert row["description"] == "Report the title."
+        else:
+            assert not port.new_tools.pending()
+
+
+async def test_heartbeat_keeps_waiting_and_writing_claims_live(server, model, level_counts, monkeypatch):
+    assert 0 < generalize.HEARTBEAT_SECONDS <= 30
+    host = server()
+    store = host.h.ports.revit.store
+    entered, release = pause(monkeypatch)
+    monkeypatch.setattr(generalize, "HEARTBEAT_SECONDS", .03)
+    now = [time.time()]
+    monkeypatch.setattr(disk, "time", SimpleNamespace(time=lambda: now[0]))
+    model.turns.extend([rewrite(), rewrite()])
+    async with connect(host, accepting([])) as client:
+        await call(client, "code", **ARGS)
+        await asyncio.wait_for(entered.wait(), 3)
+        await call(client, "code", **distinct(2))
+        start = now[0]
+        for _ in range(2):
+            now[0] += 200
+            for name in (NAME, "unique_2"):
+                async with asyncio.timeout(3):
+                    while disk.marker(store, name).read().get("beat") != now[0]:
+                        await asyncio.sleep(.01)
+                marker = disk.active(store, name)
+                assert marker["start"] == start and marker["beat"] == now[0]
+                assert not disk.live(dict(marker, beat=now[0] - 361, start=now[0]))
+        release.set()
+        await wait(client, "unique_2")
+        assert len(model.requests) == 2
+
+
+@pytest.mark.parametrize("error", ["no_dry_run", "blocked", "timeout: capabilities unavailable"])
+async def test_predispatch_refusal_allows_second_scene(server, model, level_counts, monkeypatch, error):
+    host = server()
+    port = host.h.ports.revit
+    entered, release = pause(monkeypatch)
+    model.turns.extend([rewrite(), rewrite()])
+
+    async def refused(*args):
+        return dry_run.reply(error=error)
+
+    monkeypatch.setattr(port, "dry_run_code", refused)
+    async with connect(host, accepting([])) as client:
+        await call(client, "code", **ARGS)
+        await asyncio.wait_for(entered.wait(), 3)
+        job = generalize.QUEUE.running
+        disk.contribute(port.store, NAME, job.token, BODY.replace("7001", "9001"), "doc", None)
+        release.set()
+        await wait(client)
+        status = await call(client, "status")
+        assert len(model.requests) == 2 and "notice" not in status and not generalize.QUEUE.halted
+        assert status["tool_changes"][-1]["check"] == "dry_run_unavailable"
+        for row in status["tool_changes"][1:]:
+            assert row["state"] == row["progress"]["stage"] == "finished"
+            assert row["progress"]["remaining_s"] == {"low": 0, "high": 0}
+
+
+async def test_unconfirmed_rollback_warns_once_and_stops_all_jobs(server, model, level_counts, revit, monkeypatch):
+    monkeypatch.setattr(generalize, "QUEUE", generalize.Queue())
+    host, other = server(), server()
+    port = host.h.ports.revit
+    diagnostics = []
+    monkeypatch.setattr(host.output, "diagnostic", diagnostics.append)
+    entered, release = pause(monkeypatch)
+    model.turns.append(rewrite())
+    run = port.dry_run_code
+
+    async def uncertain(*args):
+        receipt = await run(*args)
+        return dry_run.reply(error="timeout", evidence_id=receipt["evidence_id"], hint=dry_run.NO_REPLY_HINT)
+
+    async with connect(host, accepting([])) as client, connect(other, accepting([])) as second:
+        await call(client, "code", task="Title", code="return document.Title;", probe=True)
+        monkeypatch.setattr(port, "dry_run_code", uncertain)
+        await call(client, "code", **ARGS)
+        await asyncio.wait_for(entered.wait(), 3)
+        await call(second, "code", **distinct(1))
+        job = generalize.QUEUE.running
+        disk.contribute(port.store, NAME, job.token, BODY.replace("7001", "9001"), "doc", None)
+        queued, = generalize.QUEUE.waiting
+        release.set()
+        await asyncio.wait_for(job.task, 4)
+        await asyncio.wait_for(queued.task, 4)
+        assert "notice" not in await call(second, "status")
+        notice = f"A background check may have left changes in the model: {NAME}. Tell the designer."
+        status = await call(client, "status")
+        assert status["notice"] == notice and diagnostics.count(notice) == 1
+        assert status["tool_changes"][-1]["check"] == "dry_run_not_rolled_back"
+        assert "notice" not in await call(client, "tools", names=[NAME])
+        assert (await call(second, "code", **distinct(2)))["execution"]["saved_tool"]["single_use"]
+        assert generalize.QUEUE.halted and not generalize.QUEUE.jobs and len(model.requests) == 1
+        assert len(dry_runs(revit)) == 2
+        assert [r["action"] for r in Ledger().recent() if "dry_run" in r["action"]] == [
+            "generalize_dry_run", "dry_run"]
+
+
+async def test_stop_between_ready_and_writing_sends_nothing(server, model, level_counts, revit, monkeypatch):
+    host = server()
+    enter = generalize.Job.enter
+
+    async def stop_on_entry(job, stage):
+        assert stage == "writing" and job.progress.stage == "queued"
+        job.stop("cancelled")
+        await enter(job, stage)
+
+    monkeypatch.setattr(generalize.Job, "enter", stop_on_entry)
+    model.turns.append(rewrite())
+    async with connect(host, accepting([])) as client:
+        await call(client, "code", **ARGS)
+        await wait(client)
+        assert (await call(client, "status"))["tool_changes"][-1]["check"] == "cancelled"
+        assert not model.requests and len(checked(revit)) == 1 and not dry_runs(revit)
 
 
 def compare_counts():

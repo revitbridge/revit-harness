@@ -17,6 +17,7 @@ from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.shared.exceptions import NoBackChannelError
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
+from revit_bridge.spec.models import projection_hash
 
 from revit_harness import __version__, cli, generalize, generalize_store, helpers, monitor, new_tools, window, written_code
 from revit_harness.approval import _prompt_field, _prompt_redact, approval_prompt
@@ -269,6 +270,7 @@ class ChatTicket:
 @dataclass(eq=False)
 class ApprovalConversation:
     jobs: set = field(default_factory=set)
+    background_notice: str | None = None
     choices: set = field(default_factory=set)
     matches: dict = field(default_factory=dict)
     connection_id: Connection = field(default_factory=Connection, init=False, repr=False)
@@ -488,6 +490,8 @@ class BatchCall(Arguments):
     tool: str
     params: dict
     derived: list[str] = Field(default_factory=list, description="Names of supplied values worked out by the agent.")
+    expect: Expectations = Field(default_factory=list, description="For this writing user tool. Required under "
+                                 "conversation or project grants and autonomy. " + EXPECT_HELP)
 
 
 class Call(Arguments):
@@ -510,6 +514,8 @@ class Call(Arguments):
         if "calls" in self.model_fields_set:
             if self.calls is None or self.model_fields_set - {"calls", "task", "on_generalizing"}:
                 hint = "; put derived inside each entry of calls." if "derived" in self.model_fields_set else "."
+                if "expect" in self.model_fields_set:
+                    hint = "; put expect inside each writing user tool entry of calls."
                 raise ApiError(422, "invalid_args", "A batch accepts calls and an optional task description" + hint)
         elif self.tool is None or self.params is None:
             raise ApiError(422, "invalid_args", "A single call requires tool and params; "
@@ -1029,6 +1035,8 @@ class MCPHost:
                 shapes = schema["$defs"]
                 schema["properties"]["expect"]["items"] = {"oneOf": [shapes.pop(k) for k in
                                                                         ("Added", "Deleted", "Unchanged")]}
+                if model is Call:
+                    shapes["BatchCall"]["properties"]["expect"]["items"] = schema["properties"]["expect"]["items"]
                 if not shapes:
                     del schema["$defs"]
             description = " ".join(schema.pop("description").split())
@@ -1049,7 +1057,7 @@ class MCPHost:
                 output = {**output, "properties": {**output["properties"], "client_adapter": {"type": "string"},
                           "chat_approval": {"type": "boolean"}, "chat_grant": {"type": "boolean"},
                           "autonomy_access": AUTONOMY,
-                          "autonomy": {"type": "array", "items": {"type": "object",
+                          "autonomy_runs": {"type": "array", "items": {"type": "object",
                               "required": ["autonomy_policy", "monitor_reason"],
                               "properties": {"autonomy_policy": {"type": "string"}, "monitor_reason": {"type": "string"}}}},
                           "grant_scope": {"enum": ["none", "conversation", "project", "autonomy"]},
@@ -1087,6 +1095,7 @@ class MCPHost:
                 if adapter.question_tool:
                     properties["ask_with"] = {"type": "string"}
                 output = {**output, "properties": properties}
+            output = {**output, "properties": {**output["properties"], "notice": {"type": "string"}}}
             hints = types.ToolAnnotations(read_only_hint=model in (Status, Tools),
                                           destructive_hint=issubclass(model, (Confirm, Call, Code, ReviewTools)))
             tools.append(types.Tool(name=name, description=description, input_schema=schema,
@@ -1217,7 +1226,7 @@ class MCPHost:
                 result.update(route=self.route, planner_code=self.h.options.entry.planner_code, client_adapter=adapter.key)
                 result.update(chat_approval=self.chat_approval, chat_grant=self.chat_grant, autonomy_access=self.autonomy())
                 if self.autonomy_history:
-                    result["autonomy"] = list(self.autonomy_history)
+                    result["autonomy_runs"] = list(self.autonomy_history)
                 if self.chat_approved:
                     result["chat_approved"] = list(self.chat_approved)
                 keys = configured_keys(getattr(self.h.ports.models, "models", None))
@@ -1282,6 +1291,9 @@ class MCPHost:
                     tickets.pop(next(iter(tickets)))
             if delegate and "last_tool_error" in result:
                 result["last_tool_error"] = result["last_tool_error"][:TOOL_ERROR_TEXT]
+            if notice := ctx.lifespan_context.background_notice:
+                result["notice"] = self.redactor.clean_text(notice)
+                ctx.lifespan_context.background_notice = None
             result = positive_zeros(result)
             return types.CallToolResult(structured_content=result, is_error=result.get("state") == "error",
                                         content=[types.TextContent(text=line_json(result))])
@@ -1682,6 +1694,15 @@ class MCPHost:
                     result["state"] = "error"
             elif isinstance(args, Call):
                 if args.calls:
+                    wide = call_kind == "write" and await self.wide_scope(ctx, 1)
+                    for index, entry in enumerate(args.calls, 1):
+                        if not (wide or entry.expect):
+                            continue
+                        origin, path = self.h.ports.revit.pack_origin(entry.tool)
+                        if entry.expect and origin == "builtin":
+                            raise ApiError(422, "invalid_args", f"{index} ({entry.tool}): expect is for user tools.")
+                        if wide and origin == "user" and path and not entry.expect:
+                            raise ApiError(422, "expect_required", f"Entry {index} ({entry.tool}) requires expect.")
                     stream = (self.service.read_batch(args.calls) if call_kind == "read" else
                               self.service.write_batch(args.calls, args.task, validate_prompt=self.batch_prompt))
                 else:
@@ -1979,9 +2000,13 @@ class MCPHost:
         elif confirm.get("reason") == ASK_IN_CHAT:
             adapter = self.context.get().lifespan_context.adapter
             spec = result["card"].get("spec", {})
-            action = ("resubmit this change with expect on harness_call or harness_code before using autonomy. "
-                      if (spec.get("published") or spec.get("save")) and not spec.get("expect") else
-                      "call harness_confirm once with this session_id, card_id, designer_decision autonomy and designer_reply. ")
+            if any(not e.get("expect") and self.h.ports.revit.pack_origin(e["tool"])[0] == "user"
+                   for e in result["card"].get("entries", ())):
+                action = "resubmit the batch with expect on each writing user tool entry before using autonomy. "
+            elif (spec.get("published") or spec.get("save")) and not spec.get("expect"):
+                action = "resubmit this change with expect on harness_call or harness_code before using autonomy. "
+            else:
+                action = "call harness_confirm once with this session_id, card_id, designer_decision autonomy and designer_reply. "
             steps.append(AUTONOMY_HELP + " If autonomy.allowed is true and that policy applies, " + action +
                          "In all other cases follow these instructions. "
                          + adapter.next_chat(self.asking.get().get("grant_refused", False)))
@@ -2092,7 +2117,8 @@ class MCPHost:
     @staticmethod
     def batch_review(card):
         return {"tool": "batch", "card_id": card["card_id"], "why": DERIVED_REASON,
-                "entries": [{"index": e["index"], "tool": e["tool"], "derived": e["derived"]} for e in card["entries"]]}
+                "entries": [{k: e[k] for k in ("index", "tool", "derived", "expect") if k in e}
+                            for e in card["entries"]]}
 
     def batch_prompt(self, batch):
         header = f"Batch {batch.spec_hash()} ({len(batch.entries)} writes)"
@@ -2127,7 +2153,29 @@ class MCPHost:
                     "time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 }
 
+    @staticmethod
+    def rejection_key(spec):
+        entries = [e.spec for e in spec.entries] if isinstance(spec, BatchSpec) else [spec]
+        actions = []
+        for entry in entries:
+            action = entry.execution_projection()
+            if entry.omitted_defaults:
+                action["params"] = entry.omitted_defaults | action["params"]
+            actions.append({"action": action, "document": entry.snapshot_document_id,
+                            "expect": [item.model_dump() for item in entry.expect or ()]})
+        return projection_hash(actions)
+
+    @staticmethod
+    def missing_expect(spec):
+        if isinstance(spec, BatchSpec):
+            return any(e.spec.published and not e.spec.expect for e in spec.entries)
+        return (isinstance(spec, CodeSpec) or spec.published) and not spec.expect
+
     async def monitor_card(self, spec, tool, why, sid, structured, *, autonomous=False):
+        rejected = self.context.get().lifespan_context.rejections
+        key = self.rejection_key(spec)
+        if key in rejected:
+            return rejected[key], None
         proposal, session = self.service.review_context(sid)
         try:
             brief = await asyncio.to_thread(monitor.review_brief, spec, tool, why, session,
@@ -2139,8 +2187,6 @@ class MCPHost:
                 "review", brief, budget=self.h.options.monitor_budget, session_id=sid, autonomous=autonomous,
                 turn=session.turns + int(isinstance(self.origin.get(), Confirm)), profile=self.h.profile.name,
                 label=self.label)
-        rejected = self.context.get().lifespan_context.rejections
-        key = spec.spec_hash()
         if answer and answer.verdict == "reject":
             rejected.setdefault(key, answer)
             if len(rejected) > MAX_REJECTIONS:
@@ -2160,7 +2206,7 @@ class MCPHost:
         if not policy or not self.autonomy(proposal.autonomy_blocked or proposal.monitor_rejection,
                                            tool=grant_tool)["allowed"]:
             return AUTONOMY_UNAVAILABLE
-        if not batch and (isinstance(spec, CodeSpec) or spec.published) and not spec.expect:
+        if self.missing_expect(spec):
             raise ApiError(422, "expect_required", "Autonomy requires an expected count change.")
         count = len(spec.entries) if batch else 1
         if fresh or why:
@@ -2202,9 +2248,6 @@ class MCPHost:
         proposal, _ = self.service.review_context(sid)
         rejected = proposal.monitor_rejection
         origin = self.origin.get()
-        if not rejected and (cached := ctx.lifespan_context.rejections.get(spec.spec_hash())):
-            proposal.monitor_rejection = box["monitor_rejection"] = cached.reason
-            return MONITOR_REJECTED
         if rejected and not proposal.autonomy_blocked and isinstance(origin, Confirm) and origin.review is not None:
             box["monitor_rejection"] = rejected
             return MONITOR_REJECTED
@@ -2369,12 +2412,16 @@ class MCPHost:
         # A new grant must not answer a chat question or turn a pre-answer into an execution.
         if isinstance(origin, ChatConfirm) and (origin.has_reply or self.asking.get().get("chat_ticket")):
             stale = True
+        # A designer answering an outstanding prompt takes precedence over another card's rejection.
+        if not stale and (cached := state.rejections.get(self.rejection_key(spec))):
+            proposal.monitor_rejection = box["monitor_rejection"] = cached.reason
+            return MONITOR_REJECTED
         wide = await self.wide_scope(ctx, count)
         if not stale and wide == "autonomy":
             return await autonomous()
-        if wide and not batch and (code or spec.published) and not spec.expect:
+        if wide and self.missing_expect(spec):
             # A grant starting after proposal cannot replace the original personal approval.
-            if not stale and not structured and not proposal.caller_code:
+            if not stale and (batch or not structured and not proposal.caller_code):
                 raise ApiError(422, "expect_required", "The grant requires expected count changes.")
             stale = True
         project_grant = wide == "project"
@@ -2383,7 +2430,7 @@ class MCPHost:
             facts = self.batch_review(spec.card()) if batch else self.review_facts(spec, tool, careful)
             identity = AGENT_REVIEW_IDENTITY
             reason = None
-            if self.route == "direct" and not proposal.monitor_unavailable:
+            if self.route == "direct" and self.chat_approval and not proposal.monitor_unavailable:
                 answer, cause = await self.monitor_card(spec, tool, careful, sid, structured)
                 if answer is None:
                     # Never use a pre-supplied agent review when a monitor request fails.
@@ -2799,8 +2846,9 @@ class MCPHost:
         names = [row["name"] for row in pending]
         listed = [new_tools.review_summary(row) for row in pending]
 
-        def result(text, kept=(), discarded=(), not_deleted=None, **extra):
+        def result(text, kept=(), discarded=(), not_deleted=None, restored=(), **extra):
             settled = {*kept, *discarded, *(not_deleted or {})}
+            settled.difference_update(restored)
             left = [name for name in names if name not in settled]
             if not_deleted:
                 extra["not_deleted"] = not_deleted
@@ -2942,12 +2990,16 @@ class MCPHost:
             extra["not_kept"] = not_kept
             keep = [name for name in keep if name not in not_kept]
         gone = [name for name in discard if name not in left]
+        restored = [name for name in gone if not designer_form and rows[name].get("restore")]
         parts = [label + ": " + ", ".join(names) for label, names in (("Kept", keep), ("Discarded", gone)) if names]
+        if restored:
+            parts.append("Restored for fresh review: " + ", ".join(restored))
         if extra.get("generalized"):
             parts.append("Published for fresh review: " + ", ".join(extra["generalized"]))
         parts += [f"{name}: {why}" for name, why in (left | not_kept).items()]
         text = ". ".join(parts) + "." if parts else "Nothing changed."
-        return result(f"{note} {text}" if note else text, kept=keep, discarded=gone, not_deleted=left, **extra)
+        return result(f"{note} {text}" if note else text, kept=keep, discarded=gone, not_deleted=left,
+                      restored=restored, **extra)
 
     async def consume(self, ctx, stream):
         progress = 0

@@ -22,6 +22,7 @@ OPTIONS = {
                "as described in point 5.",
 }
 NEXT = "Decide from your own plan: reorder and wait if other work is independent of this tool, otherwise proceed."
+HEARTBEAT_SECONDS = 25
 
 
 class Queue:
@@ -30,19 +31,29 @@ class Queue:
         self.running = None
         self.waiting = deque()
         self.jobs = {}
+        self.halted = False
 
     def enqueue(self, job):
         self.jobs[job.token] = job
         self.waiting.append(job)
         job.queued = job.record(event="generalize_queued", state="generalizing")
+        job.heartbeat = asyncio.create_task(job.keep_alive(), context=contextvars.Context())
+        if self.halted:
+            job.stop("generalization_stopped")
+            return
         self.advance()
         if len(self.waiting) > 3:
             self.waiting[0].stop("queue_limit")
 
     def advance(self):
-        if self.running is None and self.waiting:
+        if not self.halted and self.running is None and self.waiting:
             self.running = self.waiting.popleft()
             self.running.task = asyncio.create_task(self.running.run(), context=contextvars.Context())
+
+    def halt(self):
+        self.halted = True
+        for job in tuple(self.waiting):
+            job.stop("generalization_stopped")
 
     def finished(self, job):
         self.jobs.pop(job.token, None)
@@ -58,6 +69,7 @@ QUEUE = Queue()
 class Job:
     def __init__(self, request, writer, spec, stamp, execution, probes, options):
         self.owner = request.state
+        self.output = request.host.output
         self.h = request.host.h
         self.revit = self.h.ports.revit
         self.writer = writer
@@ -71,6 +83,7 @@ class Job:
         self.token = secrets.token_hex(16)
         self.ready = request.returned
         self.followup = self.finishing = self.sent = False
+        self.dispatched = False
         self.example = self.task = self.cancelled = None
         self.check = "writer"
         self.details = {}
@@ -89,10 +102,25 @@ class Job:
         self.revit.new_tools.changes.append(row)
         return row
 
+    async def keep_alive(self):
+        while True:
+            await asyncio.sleep(HEARTBEAT_SECONDS)
+            try:
+                await asyncio.to_thread(disk.update_stage, self)
+            except (Failed, OSError):
+                self.stop("superseded")
+                return
+
+    def check_cancelled(self):
+        if self.cancelled:
+            raise asyncio.CancelledError
+
     async def enter(self, stage):
+        self.check_cancelled()
         self.progress.enter(stage)
         self.queued["progress"] = self.progress.snapshot()
         await asyncio.to_thread(disk.update_stage, self, stage)
+        self.check_cancelled()
         if stage == "writing":
             self.sent = True
 
@@ -106,7 +134,7 @@ class Job:
         elif not self.finishing:
             # Also handles cancellation before the task first gets control.
             self.ready.set()
-            if self.sent or self.progress.stage != "queued":
+            if not self.dispatched and (self.sent or self.progress.stage != "queued"):
                 self.task.cancel()
 
     async def run(self):
@@ -124,19 +152,28 @@ class Job:
             failure = str(exc)
         except Exception:
             failure = self.check
+        if failure == "dry_run_not_rolled_back":
+            QUEUE.halt()
+            self.owner.background_notice = (f"A background check may have left changes in the model: {self.name}. "
+                                            "Tell the designer.")
+            self.output.diagnostic(self.owner.background_notice)
+            self.cancelled = None  # Preserve the safety failure even if shutdown overlapped dispatch.
         await self.complete(outcome, self.cancelled or failure)
 
     async def complete(self, outcome, failure):
         self.finishing = True
+        self.heartbeat.cancel()
+        await asyncio.gather(self.heartbeat, return_exceptions=True)
         try:
             fields = await asyncio.to_thread(disk.finish, self, outcome, failure)
         except Exception:
             fields = {"event": "generalize_failed", "check": "publication"}
         follow = fields.pop("followup", False)
         self.progress.history.finish(fields["event"] == "generalized")
-        self.queued["progress"] = self.progress.snapshot()
-        self.record(**fields, **self.details)
         self.progress.enter("finished")
+        self.queued.update(state="finished", progress=self.progress.snapshot())
+        fields["state"] = "finished"
+        self.record(**fields, **self.details)
         QUEUE.finished(self)
         if follow:
             self.followup, self.sent, self.finishing = True, False, False
@@ -197,17 +234,17 @@ class Request:
                 "usable_now": doc == data["document"], "options": OPTIONS, "next": NEXT}
 
     async def submit(self, spec, stamp, execution, probes, options):
-        if not self.host.generalize or not spec.expect or not stamp:
+        if QUEUE.halted or not self.host.generalize or not spec.expect or not stamp:
             return False
         writer = await choose_writer(self.host.h.ports.models, self.sampling)
-        if not writer:
+        if not writer or QUEUE.halted:
             return False
         job = Job(self, writer, spec, stamp, execution, probes, options)
         if not await asyncio.to_thread(disk.claim, job):
             return False
         self.state.jobs.add(job)
         QUEUE.enqueue(job)
-        return True
+        return not QUEUE.halted
 
     async def contribute(self, spec, execution):
         name = spec.generalizing
@@ -225,7 +262,10 @@ def changes(registry):
 async def wait_for_tools(store, names, seconds):
     loop = asyncio.get_running_loop()
     deadline = loop.time() + seconds
-    while await asyncio.to_thread(lambda: any(disk.active(store, name.casefold()) for name in names)):
+    names = {name.casefold() for name in names}
+    # Publication can invalidate the marker before the worker has recorded the final status.
+    while (any(job.name in names and job.revit.store.user_dir == store.user_dir for job in QUEUE.jobs.values())
+           or await asyncio.to_thread(lambda: any(disk.active(store, name) for name in names))):
         remaining = deadline - loop.time()
         if remaining <= 0:
             break

@@ -295,6 +295,15 @@ async def test_only_refused_built_in_reads_suggest_probing(server, revit, prefix
     'var msg = $"{document.Close(false)}";', "File /* comment */ . WriteAllText(path, text);",
     "new FileInfo(path).CopyTo(dst);", "Process /* comment */ . Start(cmd);",
     "System . IO . Path.GetTempFileName();", "document.PrintManager.SubmitPrint();",
+    '(app.SharedParametersFilename, _) = ("x", 0);', '(app.SharedParametersFilename) = "x";',
+    'var a = document.Application; (_, ((a.SharedParametersFilename), _)) = (0, ("x", 1));',
+    "document.Application.CopyModel(src, dst, true);", "TransmissionData.WriteTransmissionData(path, data);",
+    "WorksharingUtils.CheckoutElements(document, ids);", "WorksharingUtils.CheckoutWorksets(document, ids);",
+    "document.SynchronizeWithCentral(opts, sync);", "document.ReloadLatest(opts);",
+    "document.SaveAsCloudModel(account, project, folder, name);", 'document.LoadFamily("family.rfa");',
+    "document.Application.NewProjectDocument(template);", "document.Application.NewFamilyDocument(template);",
+    "ModelPathUtils.WriteModelPath(path);", "ModelPathUtils.CopyModel(src, dst);",
+    "link.Reload();", "link.ReloadFrom(path);", "link.LoadFrom(path, opts);",
 ])
 async def test_no_external_effects_even_when_a_transaction_rolls_back(server, compiling, revit, body):
     async with connect(server()) as client:
