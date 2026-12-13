@@ -1,5 +1,5 @@
 name: OuterBoundary
-version: 1
+version: 2
 status: experimental
 signature: "(string status, List<CurveLoop> outer, List<(CurveLoop loop, double areaM2)> voids, List<string> used, List<string> skipped, List<object> bridges, bool complete, List<object> components, List<object> gaps, Dictionary<string, object> numbers) OuterBoundary(Document d, Level level, bool includeLinks = false, double gapMm = 600)"
 summary: "Experimental: read an outer boundary for a whole slab by solid union with a provisional 600 mm bridge limit pending real data."
@@ -80,11 +80,13 @@ body: |-
             try
             {
                 var faces = solid.Faces.OfType<PlanarFace>().Where(f => f.FaceNormal.Z < -0.99999999).OrderBy(f => f.Origin.Z).ToList();
-                var bottom = faces.First();
+                if (faces.Count == 0) { skipped.Add("No horizontal bottom face."); verified = false; continue; }
+                var bottom = faces[0];
                 if (faces.Count(f => f.Origin.Z - bottom.Origin.Z < 1e-6) != 1 ||
                     SolidUtils.SplitVolumes(solid).Count != 1) verified = false;
                 var loops = FaceLoops(bottom).Select(x => (loop: x, areaM2: Area(x))).OrderByDescending(x => x.areaM2).ToList();
-                outer.Add(loops.First());
+                if (loops.Count == 0) { skipped.Add("Bottom face has no edge loops."); verified = false; continue; }
+                outer.Add(loops[0]);
                 holes.AddRange(loops.Skip(1));
                 if (loops.Count > 1) rings++;
             }

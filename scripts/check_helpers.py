@@ -1,8 +1,8 @@
 """Run with uv run scripts/check_helpers.py on an open small Revit test project.
 
 Include a movable basic wall with a location curve and computed area, a floor type in OST_Floors,
-a level and a material. Boundary cases expect one level with seven slabs and an enclosed
-straight wall corner. Each check runs alone inside a rollback-only probe. Ctrl+C stops it.
+a level and a material. Boundary cases expect enclosed rooms and a straight exterior corner
+on the level with the most basic walls. Each probe rolls back. Ctrl+C stops the run.
 """
 import asyncio
 import json
@@ -14,46 +14,88 @@ from revit_harness.service import Service
 
 
 WALLS = """var wall = new FilteredElementCollector(document).OfClass(typeof(Wall))
-    .Cast<Wall>().First(w => w.WallType.Kind == WallKind.Basic && """
-WALL = WALLS + "w.Location is Autodesk.Revit.DB.LocationCurve);\n"
+    .Cast<Wall>().FirstOrDefault(w => w.WallType.Kind == WallKind.Basic && """
+WALL = WALLS + """w.Location is Autodesk.Revit.DB.LocationCurve)
+    ?? throw new InvalidOperationException("Need a basic wall with a location curve.");
+"""
 BASIC = """var basic = new FilteredElementCollector(document).OfClass(typeof(WallType))
-    .Cast<WallType>().First(t => t.Kind == WallKind.Basic);
+    .Cast<WallType>().FirstOrDefault(t => t.Kind == WallKind.Basic)
+    ?? throw new InvalidOperationException("No basic wall type loaded.");
 """
 COPIES = BASIC + """var floorType = new FilteredElementCollector(document).OfCategory(BuiltInCategory.OST_Floors).OfClass(typeof(FloorType))
-    .Cast<FloorType>().First(t => t.GetCompoundStructure() != null);
+    .Cast<FloorType>().FirstOrDefault(t => t.GetCompoundStructure() != null)
+    ?? throw new InvalidOperationException("Need a floor type with a compound structure.");
 var label = "Probe " + Guid.NewGuid().ToString("N");
 var wallCopy = DuplicateType(basic, label + " wall");
 var floorCopy = DuplicateType(floorType, label + " floor");
 """
-MATERIAL = "var mat = (Material)new FilteredElementCollector(document).OfClass(typeof(Material)).FirstElement();\n"
+MATERIAL = """var mat = (Material)new FilteredElementCollector(document).OfClass(typeof(Material)).FirstElement()
+    ?? throw new InvalidOperationException("No material in the project.");
+"""
 POINTS = """var a = XYZ.Zero;
 var b = XYZ.BasisX;
 var c = XYZ.BasisY;
 """
 RECT = "0, 0, 2000, 0, 2000, 1000, 0, 1000"
-# The fixture identifies the level by its seven slabs. Refuse ambiguous projects.
-FIXTURE_LEVEL = """var slabs = new FilteredElementCollector(document).OfClass(typeof(Floor)).Cast<Floor>()
-    .GroupBy(f => f.LevelId).Single(g => g.Count() == 7);
-var level = (Level)document.GetElement(slabs.Key);
+FIXTURE_LEVEL = """var groups = new FilteredElementCollector(document).OfClass(typeof(Wall)).Cast<Wall>()
+    .Where(w => w.WallType.Kind == WallKind.Basic && w.LevelId != ElementId.InvalidElementId)
+    .GroupBy(w => w.LevelId).OrderByDescending(g => g.Count()).Take(2).ToArray();
+if (groups.Length == 0) throw new InvalidOperationException("No level with basic walls.");
+if (groups.Length == 2 && groups[0].Count() == groups[1].Count())
+    throw new InvalidOperationException("Tie for most basic walls on a level.");
+var walls = groups[0];
+var level = (Level)document.GetElement(walls.Key);
 """
-SLABS = FIXTURE_LEVEL + """var slab = slabs.SelectMany(f => ElementSolids(f, Transform.Identity))
-    .Aggregate((a, b) => BooleanOperationsUtils.ExecuteBooleanOperation(a, b, BooleanOperationsType.Union));
-var tops = slab.Faces.OfType<PlanarFace>().Where(f => f.FaceNormal.Z > 0.99999999).ToList();
-double referenceM2 = tops.Sum(f => f.Area) * 0.09290304;
+# Keep the clean reference in its own rollback probe. Including the circuit helpers
+# in the column case would exceed the combined source limit.
+REFERENCE = FIXTURE_LEVEL + """var rooms = CircuitLoops(document, level, SpatialElementBoundaryLocation.Center);
+if (!rooms.complete || rooms.loops.Count == 0)
+    throw new InvalidOperationException("Incomplete centre-line circuits: " + string.Join("; ", rooms.reasons));
+double height = Ft(10);
+Solid Extrude(CurveLoop loop) => GeometryCreationUtilities.CreateExtrusionGeometry(new[] { loop }, XYZ.BasisZ, height);
+double Area(CurveLoop loop) => Math.Abs(Extrude(loop).Volume) / height;
+var union = rooms.loops.Select(Extrude).Aggregate((a, b) =>
+    BooleanOperationsUtils.ExecuteBooleanOperation(a, b, BooleanOperationsType.Union));
+var bottoms = union.Faces.OfType<PlanarFace>().Where(f => f.FaceNormal.Z < -0.99999999).ToList();
+if (bottoms.Count != 1) throw new InvalidOperationException("Expected one connected room footprint.");
+var outline = FaceLoops(bottoms[0]).OrderByDescending(Area).FirstOrDefault()
+    ?? throw new InvalidOperationException("Room union has no outline.");
+
+// Match the original segments, since union can merge adjacent collinear wall edges.
+var exterior = new HashSet<ElementId>();
+for (int i = 0; i < rooms.loops.Count; i++)
+{
+    int j = 0;
+    foreach (var curve in rooms.loops[i])
+    {
+        var source = rooms.sources[i][j++];
+        var mid = curve.Evaluate(0.5, true);
+        if (!outline.Any(edge => edge.Distance(mid) < 1e-6)) continue;
+        if (!(document.GetElement(source.id) is Wall wall) || wall.LevelId != level.Id || wall.WallType.Kind != WallKind.Basic)
+            throw new InvalidOperationException("Room outline is not bounded by basic walls on this level.");
+        exterior.Add(wall.Id);
+    }
+}
+if (exterior.Count == 0) throw new InvalidOperationException("No walls found on the room outline.");
+// The fixture reference assumes exterior walls of one width. Interior partitions may differ.
+var widths = walls.Where(w => exterior.Contains(w.Id)).Select(w => w.Width).Distinct().ToArray();
+if (widths.Length != 1)
+    return new { checkDoc, value = new { skip = "Exterior walls on the room outline have different widths." } };
+var outside = OffsetLoop(outline, Mm(widths[0] / 2));
+var value = new { referenceM2 = Area(outside) * 0.09290304, levelId = level.Id.Value,
+    exteriorIds = exterior.Select(id => id.Value).ToArray(), width = widths[0] };
 """
-CORNER = SLABS + """var ends = new FilteredElementCollector(document).OfClass(typeof(Wall)).Cast<Wall>()
-    .Where(w => w.LevelId == level.Id && w.WallType.Kind == WallKind.Basic && LocationCurve(w) is Line)
+CORNER = """var ends = exterior.Where(w => LocationCurve(w) is Line)
     .SelectMany(w => new[] { 0, 1 }.Select(k => (wall: w, end: k, line: (Line)LocationCurve(w)))).ToArray();
 double PlanDistance(XYZ p, XYZ q) => new XYZ(p.X-q.X, p.Y-q.Y, 0).GetLength();
-var outline = tops.SelectMany(f => FaceLoops(f)).OrderByDescending(l => l.GetExactLength()).First();
-var corners = outline.Select(c => c.GetEndPoint(0)).ToList();
 var corner = (from a in ends from b in ends
     where a.wall.Id != b.wall.Id && a.line.Length > Ft(1500) && b.line.Length > Ft(1500)
        && Math.Abs(a.line.Direction.DotProduct(b.line.Direction)) < 0.01
        && PlanDistance(a.line.GetEndPoint(a.end), b.line.GetEndPoint(b.end)) < Ft(10)
     let p = a.line.GetEndPoint(a.end)
-    orderby corners.Min(c => PlanDistance(p, c)), a.line.Length descending
-    select (a, b, p)).First();
+    orderby a.line.Length descending, b.line.Length descending
+    select new { a, b, p }).FirstOrDefault()
+    ?? throw new InvalidOperationException("No perpendicular exterior corner with two straight walls over 1500 mm.");
 """
 SHORTEN = """foreach (var x in new[] { corner.a, corner.b })
 {
@@ -80,7 +122,8 @@ foreach (var x in new[] { corner.a, corner.b })
     var other = x.wall.Id == corner.a.wall.Id ? corner.b.wall : corner.a.wall;
     var reach = ElementSolids(other, Transform.Identity).SelectMany(s => s.Faces.OfType<PlanarFace>())
         .Where(f => f.FaceNormal.Z < -0.99999999).SelectMany(f => FaceLoops(f)).SelectMany(l => l)
-        .Max(c => (c.GetEndPoint(0)-corner.p).DotProduct(dir));
+        .Max(c => (double?)(c.GetEndPoint(0)-corner.p).DotProduct(dir))
+        ?? throw new InvalidOperationException("No horizontal bottom edges on corner wall.");
     center += reach * dir;
 }
 var column = document.Create.NewFamilyInstance(center, symbol, level, kind);
@@ -88,6 +131,7 @@ document.Regenerate();
 var points = ElementSolids(column, Transform.Identity).SelectMany(s => s.Faces.OfType<PlanarFace>())
     .Where(f => f.FaceNormal.Z < -0.99999999).SelectMany(f => FaceLoops(f)).SelectMany(l => l)
     .SelectMany(c => c.Tessellate()).ToList();
+if (points.Count == 0) throw new InvalidOperationException("Column has no horizontal bottom edges.");
 double retreat(XYZ dir) => points.Max(p => (p-corner.p).DotProduct(dir)) - Ft(2);
 """
 BOUNDARY = """var result = OuterBoundary(document, level, false);
@@ -113,26 +157,27 @@ var value = new FilteredElementCollector(document).OfClass(typeof(RevitLinkInsta
     && rows.Select(x => x.key).Distinct().Count() == rows.Count && rows.All(x => x.transform != null);""", [], True),
     "UnionStatus": (FIXTURE_LEVEL + """var probe = UnionStatus(document, level, false);
 var value = new { probe.status, probe.components, probe.skipped, probe.numbers };""", [], "probe"),
-    "OuterBoundary": (SLABS + BOUNDARY, [], "enclosed"),
-    "RoomLoops": (WALL + """var level = (Level)document.GetElement(wall.LevelId);
-var circuit = document.get_PlanTopology(level).Circuits.Cast<PlanCircuit>().First();
+    "OuterBoundary": (BOUNDARY, [], "enclosed"),
+    "RoomLoops": (FIXTURE_LEVEL + """var circuit = document.get_PlanTopology(level).Circuits.Cast<PlanCircuit>().FirstOrDefault()
+    ?? throw new InvalidOperationException("No plan circuit on the fixture level.");
 var point = circuit.GetPointInside();
 var room = circuit.IsRoomLocated ? document.GetRoomAtPoint(new XYZ(point.U, point.V, level.ProjectElevation + 1))
     : document.Create.NewRoom(null, circuit);
 var finish = RoomLoops(room);
 var center = RoomLoops(room, SpatialElementBoundaryLocation.Center);
-var missing = RoomLoops(document.Create.NewRoom(document.Phases.Cast<Phase>().Last()));
+var phase = document.Phases.Cast<Phase>().LastOrDefault() ?? throw new InvalidOperationException("No project phase.");
+var missing = RoomLoops(document.Create.NewRoom(phase));
 var value = finish.complete && center.complete && finish.loops.Count > 0 && !missing.complete && missing.reasons.Any()
     && finish.loops.Select((loop, i) => !loop.IsOpen() && loop.Count() == finish.sources[i].Count).All(x => x)
     && center.sources.SelectMany(row => row).Any(s => document.GetElement(s.id) is Wall);""", [], True),
     "FaceLoops": (f"""var outer = LoopOf({RECT});
 var hole = LoopOf(200, 200, 200, 400, 400, 400, 400, 200);
 var solid = GeometryCreationUtilities.CreateExtrusionGeometry(new[] {{ outer, hole }}, XYZ.BasisZ, 1);
-var bottom = solid.Faces.OfType<PlanarFace>().Single(f => f.FaceNormal.Z < -0.999);
-var value = FaceLoops(bottom).Where(x => !x.IsOpen()).Select(x => x.GetExactLength() * 304.8).OrderBy(x => x).ToArray();""",
+var bottoms = solid.Faces.OfType<PlanarFace>().Where(f => f.FaceNormal.Z < -0.999).ToList();
+if (bottoms.Count != 1) throw new InvalidOperationException("Expected one bottom face on the test extrusion.");
+var value = FaceLoops(bottoms[0]).Where(x => !x.IsOpen()).Select(x => x.GetExactLength() * 304.8).OrderBy(x => x).ToArray();""",
                   ["LoopOf"], [800, 6000]),
-    "CircuitLoops": (WALL + """var level = (Level)document.GetElement(wall.LevelId);
-var rooms = new FilteredElementCollector(document).OfCategory(BuiltInCategory.OST_Rooms).ToElementIds();
+    "CircuitLoops": (FIXTURE_LEVEL + """var rooms = new FilteredElementCollector(document).OfCategory(BuiltInCategory.OST_Rooms).ToElementIds();
 var result = CircuitLoops(document, level);
 var after = new FilteredElementCollector(document).OfCategory(BuiltInCategory.OST_Rooms).ToElementIds();
 var value = result.complete && !result.reasons.Any() && result.loops.Any()
@@ -160,11 +205,14 @@ var outer = OffsetLoopEach(original, new double[] {{ 50, 100, 150, 200 }});
 var semi = CurveLoop.Create(new Curve[] {{ Arc.Create(XYZ.BasisX, -XYZ.BasisX, XYZ.BasisY),
     Line.CreateBound(-XYZ.BasisX, XYZ.BasisX) }});
 var arcLoop = OffsetLoopEach(semi, new double[] {{ 30.48, 15.24 }});
+var arcs = arcLoop.OfType<Arc>().ToList();
+if (arcs.Count != 1) throw new InvalidOperationException("Expected one arc in the offset semicircle.");
 var value = new[] {{ outer.IsOpen() ? -1 : outer.GetExactLength() * 304.8,
-    arcLoop.IsOpen() ? -1 : arcLoop.OfType<Arc>().Single().Radius }};""", ["LoopOf"], [7000, 1.1]),
+    arcLoop.IsOpen() ? -1 : arcs[0].Radius }};""", ["LoopOf"], [7000, 1.1]),
     "CopyBy": (WALL + """var ids = CopyBy(document, wall.Id, 0, 0, 500);
 var value = ids.Any(id => id != wall.Id && document.GetElement(id) is Wall);""", [], True),
-    "MoveBy": (WALLS + """LocationCurve(w) is Line);
+    "MoveBy": (WALLS + """LocationCurve(w) is Line)
+    ?? throw new InvalidOperationException("Need a basic wall with a straight location curve.");
 var before = LocationCurve(wall).GetEndPoint(0);
 var normal = XYZ.BasisZ.CrossProduct(((Line)LocationCurve(wall)).Direction).Normalize();
 MoveBy(document, wall.Id, 100 * normal.X, 100 * normal.Y, 0);
@@ -207,8 +255,9 @@ var value = new[] {{ ccw.GetExactLength() * 304.8, cw.GetExactLength() * 304.8 }
                   {"kind": "arc", "start": [304.8, 0, 0], "end": [-304.8, 0, 0], "mid": [0, 304.8, 0],
                    "centre": [0, 0, 0], "radius": 304.8, "length": math.pi * 304.8}),
     "WallLines": (WALL + """var rows = WallLines(document, document.GetElement(wall.LevelId).Name);
-var value = rows.First();""", [], "wall"),
-    "LevelByName": ("""var level = (Level)new FilteredElementCollector(document).OfClass(typeof(Level)).FirstElement();
+var value = rows.FirstOrDefault() ?? throw new InvalidOperationException("No bounded wall curves on this level.");""", [], "wall"),
+    "LevelByName": ("""var level = (Level)new FilteredElementCollector(document).OfClass(typeof(Level)).FirstElement()
+    ?? throw new InvalidOperationException("No level in the project.");
 var value = LevelByName(document, level.Name).Id == level.Id;""", [], True),
     "TypeByName": (BASIC + "var value = TypeByName<WallType>(document, basic.Name).Id == basic.Id;", [], True),
     "MaterialByName": (MATERIAL + "var value = MaterialByName(document, mat.Name).Id == mat.Id;", [], True),
@@ -227,64 +276,174 @@ var value = new[] { (HostObjAttributes)wallCopy, floorCopy }.Select(t => {
 }
 
 
-def boundary_matches(actual, expected):
-    if not isinstance(actual, dict) or not actual.get("components"):
-        return False
-    numbers = actual["numbers"]
-    if expected == "probe":
-        return actual["status"] == "enclosed" and not actual["skipped"] and numbers["attempted"] == 0
-    area = numbers["outerM2"]
-    if numbers["attempted"] != numbers["done"] + numbers["skipped"]:
-        return False
-    if expected == "deleted":
-        return (actual["status"] == "open" and actual["complete"] is False
-                and any(g.get("lengthMm", 0) > 600 for g in actual["gaps"]))
-    if not (actual["complete"] and not actual["skipped"] and numbers["outside"] == 0
-            and numbers["roomsM2"] < area <= numbers["hullM2"] + 1e-6
-            and numbers["gridDifferencePct"] is not None and numbers["finalStatus"] == "enclosed"):
-        return False
-    if expected == "shortened":
-        return (actual["status"] == numbers["preliminary"] == "open" and len(numbers["gaps"]) == 1
-                and abs(numbers["gaps"][0]["mm"] - 400) <= 150 and 1 <= len(actual["bridges"]) <= 2
-                and abs(area / actual["referenceM2"] - 1) <= 0.01)
-    return (actual["status"] == "enclosed" and not actual["bridges"]
-            and (actual["columnId"] in actual["used"] if expected == "column"
-                 else abs(area / actual["referenceM2"] - 1) <= 0.005))
+SETUP = {"room_reference": (REFERENCE, ["CircuitLoops", "FaceLoops", "OffsetLoop", "Mm"], "reference")}
+BOUNDARIES = {"OuterBoundary", *CASES}
+
+
+def mismatch(path, expected, actual):
+    return f"{path} expected {json.dumps(expected)}, actual {json.dumps(actual)}"
+
+
+def number(value):
+    return type(value) in (int, float) and math.isfinite(value)
+
+
+def boundary_difference(value, case):
+    if not isinstance(value, dict):
+        return mismatch("value", "boundary result", value)
+    status = "open" if case in ("shortened", "deleted") else "enclosed"
+    if value.get("status") != status:
+        return mismatch("value.status", status, value.get("status"))
+    if not isinstance(value.get("components"), list) or not value["components"]:
+        return mismatch("value.components", "nonempty list", value.get("components"))
+    if case != "deleted" and value.get("skipped") != []:
+        return mismatch("value.skipped", [], value.get("skipped"))
+    n = value.get("numbers")
+    if not isinstance(n, dict):
+        return mismatch("value.numbers", "object", n)
+    if case == "probe":
+        if n.get("attempted") != 0:
+            return mismatch("value.numbers.attempted", 0, n.get("attempted"))
+        return None
+    for key in ("attempted", "done", "skipped", "outerM2", "elapsedMs"):
+        if not number(n.get(key)):
+            return mismatch("value.numbers." + key, "number", n.get(key))
+    if n["attempted"] != n["done"] + n["skipped"]:
+        return mismatch("value.numbers.attempted", n["done"] + n["skipped"], n["attempted"])
+    if value.get("complete") is not (case != "deleted"):
+        return mismatch("value.complete", case != "deleted", value.get("complete"))
+    gaps, bridges = value.get("gaps"), value.get("bridges")
+    if not isinstance(gaps, list):
+        return mismatch("value.gaps", "list", gaps)
+    if not isinstance(bridges, list):
+        return mismatch("value.bridges", "list", bridges)
+    for i, bridge in enumerate(bridges):
+        length = bridge.get("lengthMm") if isinstance(bridge, dict) else None
+        if not number(length):
+            return mismatch(f"value.bridges[{i}].lengthMm", "number", length)
+    if case == "deleted":
+        if not any(isinstance(g, dict) and number(g.get("lengthMm")) and g["lengthMm"] > 600 for g in gaps):
+            return mismatch("value.gaps", "at least one lengthMm > 600", gaps)
+        return None
+    for key in ("roomsM2", "hullM2", "gridDifferencePct"):
+        if not number(n.get(key)):
+            return mismatch("value.numbers." + key, "number", n.get(key))
+    for key, wanted in (("outside", 0), ("finalStatus", "enclosed")):
+        if n.get(key) != wanted:
+            return mismatch("value.numbers." + key, wanted, n.get(key))
+    area = n["outerM2"]
+    if not n["roomsM2"] < area <= n["hullM2"] + 1e-6:
+        return mismatch("value.numbers.outerM2", f"> {n['roomsM2']} and <= {n['hullM2'] + 1e-6}", area)
+    if case == "shortened":
+        if n.get("preliminary") != "open":
+            return mismatch("value.numbers.preliminary", "open", n.get("preliminary"))
+        if not isinstance(n.get("gaps"), list) or len(n["gaps"]) != 1:
+            return mismatch("value.numbers.gaps", "one gap", n.get("gaps"))
+        gap = n["gaps"][0]
+        mm = gap.get("mm") if isinstance(gap, dict) else None
+        if not number(mm) or abs(mm - 400) > 150:
+            return mismatch("value.numbers.gaps[0].mm", "400 +/- 150", mm)
+        if not 1 <= len(bridges) <= 2:
+            return mismatch("value.bridges.length", "1 or 2", len(bridges))
+    elif bridges:
+        return mismatch("value.bridges", [], bridges)
+    if case == "column":
+        if not value.get("columnId") or not isinstance(value.get("used"), list) or value["columnId"] not in value["used"]:
+            return mismatch("value.used", f"includes column {value.get('columnId')}", value.get("used"))
+        return None
+    reference = value.get("referenceM2")
+    if not number(reference) or reference <= 0:
+        return mismatch("value.referenceM2", "positive area", reference)
+    tolerance = 0.01 if case == "shortened" else 0.005
+    if abs(area / reference - 1) > tolerance:
+        return mismatch("value.numbers.outerM2", f"{reference} +/- {tolerance:.1%}", area)
+
+
+def difference(actual, expected, path="value"):
+    # Only top-level check labels select special comparisons. Nested strings are data.
+    if path == "value" and expected in ("probe", "enclosed", "shortened", "deleted", "column"):
+        return boundary_difference(actual, expected)
+    if path == "value" and expected == "reference":
+        if not isinstance(actual, dict):
+            return mismatch(path, "room reference", actual)
+        for key in ("referenceM2", "width"):
+            if not number(actual.get(key)) or actual[key] <= 0:
+                return mismatch(f"{path}.{key}", "positive number", actual.get(key))
+        if type(actual.get("levelId")) is not int:
+            return mismatch("value.levelId", "integer", actual.get("levelId"))
+        ids = actual.get("exteriorIds")
+        if not isinstance(ids, list) or not ids or any(type(i) is not int for i in ids):
+            return mismatch("value.exteriorIds", "nonempty list of wall ids", ids)
+        return None
+    if path == "value" and expected == "wall":
+        fields = {"id", "kind", "start", "end", "mid", "centre", "radius", "widthMm", "levelName", "typeName"}
+        if not isinstance(actual, dict) or set(actual) != fields:
+            return mismatch("value.keys", sorted(fields), sorted(actual) if isinstance(actual, dict) else actual)
+        if not number(actual["widthMm"]) or actual["widthMm"] <= 0:
+            return mismatch("value.widthMm", "positive number", actual["widthMm"])
+        if actual["kind"] not in ("line", "arc", "other"):
+            return mismatch("value.kind", "line, arc or other", actual["kind"])
+        if not isinstance(actual["start"], list) or len(actual["start"]) != 3:
+            return mismatch("value.start", "three coordinates", actual["start"])
+        return None
+    if isinstance(expected, dict) and isinstance(actual, dict):
+        for key, value in expected.items():
+            if key not in actual:
+                return mismatch(f"{path}.{key}", value, "<missing>")
+            if problem := difference(actual[key], value, f"{path}.{key}"):
+                return problem
+        for key in actual.keys() - expected.keys():
+            return mismatch(f"{path}.{key}", "<absent>", actual[key])
+        return None
+    if isinstance(expected, list) and isinstance(actual, list):
+        if len(actual) != len(expected):
+            return mismatch(path + ".length", len(expected), len(actual))
+        for i, (a, b) in enumerate(zip(actual, expected)):
+            if problem := difference(a, b, f"{path}[{i}]"):
+                return problem
+        return None
+    if type(expected) in (int, float):
+        if number(actual) and math.isclose(actual, expected, abs_tol=1e-6):
+            return None
+    elif type(actual) is type(expected) and actual == expected:
+        return None
+    return mismatch(path, expected, actual)
 
 
 def matches(actual, expected):
-    if isinstance(expected, str) and expected != "wall":
-        return boundary_matches(actual, expected)
-    if expected == "wall":
-        fields = {"id", "kind", "start", "end", "mid", "centre", "radius", "widthMm", "levelName", "typeName"}
-        return (isinstance(actual, dict) and set(actual) == fields and actual["widthMm"] > 0
-                and actual["kind"] in ("line", "arc", "other") and len(actual["start"]) == 3)
-    if isinstance(expected, dict):
-        return (isinstance(actual, dict) and set(actual) == set(expected)
-                and all(matches(actual[k], v) for k, v in expected.items()))
-    if isinstance(expected, list):
-        return (isinstance(actual, list) and len(actual) == len(expected)
-                and all(matches(a, b) for a, b in zip(actual, expected)))
-    if type(expected) in (int, float):
-        return type(actual) in (int, float) and math.isclose(actual, expected, abs_tol=1e-6)
-    return type(actual) is type(expected) and actual == expected
+    return difference(actual, expected) is None
 
 
-def request(name, document_id):
-    body, extra, _ = (CHECKS | CASES)[name]
+def fixture_guard(reference):
+    if problem := difference(reference, "reference"):
+        raise ValueError(problem)
+    ids = ",\n".join(str(i) for i in reference["exteriorIds"])
+    return FIXTURE_LEVEL + f"""var outlineIds = new HashSet<long> {{ {ids} }};
+var exterior = walls.Where(w => outlineIds.Contains(w.Id.Value)).ToList();
+if (level.Id.Value != {reference['levelId']} || exterior.Count != outlineIds.Count ||
+    exterior.Any(w => Math.Abs(w.Width - {reference['width']}d) > 1e-9))
+    throw new InvalidOperationException("Fixture level or exterior walls changed since the room reference.");
+double referenceM2 = {reference['referenceM2']}d;
+"""
+
+
+def request(name, document_id, reference=None):
+    body, extra, _ = (CHECKS | SETUP | CASES)[name]
     guard = "var checkDoc = document.GetHashCode().ToString();\n"
     if document_id is not None:
         guard += 'if (checkDoc != ' + json.dumps(document_id) + ') return new { changed = true };\n'
-    return {"task": "Check base helper " + name, "probe": True, "uses": extra if name in CASES else [name, *extra],
+    if name in BOUNDARIES:
+        guard += fixture_guard(reference)
+    return {"task": "Check base helper " + name, "probe": True, "uses": [name, *extra] if name in CHECKS else extra,
             "code": guard + body + "\nreturn new { checkDoc, year = document.Application.VersionNumber, value };"}
 
 
-async def deleted_wall(harness, document_id):
+async def deleted_wall(harness, document_id, reference):
     """Fixed fixture only. Production probes must still refuse caller-authored deletion."""
     if not document_id:
         raise ValueError("No guarded fixture document.")
     async with harness.bound():
-        args = request("deleted_wall", document_id)
+        args = request("deleted_wall", document_id, reference)
         args.pop("probe")
         params = written_code.arguments(args, client=True, probe=True)
         if problem := written_code._check_request(args, probe=True):
@@ -300,16 +459,44 @@ async def deleted_wall(harness, document_id):
         return {"state": "answered", "execution": receipt}
 
 
+def receipt_difference(result, receipt, payload, document_id):
+    if result.get("state") != "answered":
+        return mismatch("state", "answered", result.get("state"))
+    for key in ("success", "rolled_back"):
+        if receipt.get(key) is not True:
+            return mismatch("execution." + key, True, receipt.get(key))
+    if not document_id or payload.get("checkDoc") != document_id:
+        return mismatch("execution.result.checkDoc", document_id or "document id", payload.get("checkDoc"))
+
+
+def boundary_report(value, reference):
+    # Keep measurements even when the first comparison failed. Missing data stays null.
+    row = value if isinstance(value, dict) else {}
+    numbers = row.get("numbers")
+    numbers = numbers if isinstance(numbers, dict) else {}
+    keys = ("attempted", "done", "skipped", "gaps", "outerM2", "gridDifferencePct", "elapsedMs")
+    return {"status": None, "components": None, "gaps": None, "bridges": None,
+            "referenceM2": reference["referenceM2"], **row, "numbers": dict.fromkeys(keys) | numbers}
+
+
 async def run(service):
     if set(CHECKS) != set(helpers.catalogue.latest):
         raise ValueError("Helper checks and catalogue names differ.")
     failures = 0
     document_id = None
-    for name, (_, _, expected) in (CHECKS | CASES).items():
+    reference = None
+    reason = "Room reference failed."
+    checks = {name: check for name, check in CHECKS.items() if name != "OuterBoundary"}
+    checks.update(SETUP, OuterBoundary=CHECKS["OuterBoundary"], **CASES)
+    for name, (_, _, expected) in checks.items():
+        if name in BOUNDARIES and reference is None:
+            print("SKIP", name, reason, flush=True)
+            continue
         if name == "deleted_wall":
-            result = await deleted_wall(service.harness, document_id)
+            result = await deleted_wall(service.harness, document_id, reference)
         else:
-            async for frame in service.code(request(name, document_id)):
+            result = {}
+            async for frame in service.code(request(name, document_id, reference)):
                 if frame["event"] == "turn_completed":
                     result = frame["data"]
         receipt = result.get("execution", {})
@@ -318,15 +505,23 @@ async def run(service):
         if document_id is None and payload.get("checkDoc"):
             document_id = payload["checkDoc"]
             print("Revit", payload.get("year"), flush=True)
-        valid = (result["state"] == "answered" and receipt.get("success") is True
-                 and receipt.get("rolled_back") is True and document_id and payload.get("checkDoc") == document_id)
-        if valid and name == "column_corner" and isinstance(payload.get("value"), dict) and payload["value"].get("skip"):
-            print("SKIP", name, payload["value"]["skip"], flush=True)
+        problem = receipt_difference(result, receipt, payload, document_id)
+        value = payload.get("value")
+        if not problem and name in ("room_reference", "column_corner") and isinstance(value, dict) and value.get("skip"):
+            reason = value["skip"]
+            print("SKIP", name, reason, flush=True)
             continue
-        ok = valid and matches(payload.get("value"), expected)
+        problem = problem or difference(value, expected)
+        if not problem and name == "room_reference":
+            reference = value
         shown = payload.get("value", result.get("errors", receipt.get("error", result.get("text"))))
-        print("PASS" if ok else "FAIL", name, json.dumps(shown, ensure_ascii=True), flush=True)
-        if not ok:
+        if name in BOUNDARIES:
+            shown = boundary_report(value, reference)
+            if not isinstance(value, dict):
+                shown["error"] = result.get("errors", receipt.get("error", result.get("text", value)))
+        print("FAIL" if problem else "PASS", name, json.dumps(shown, ensure_ascii=True), flush=True)
+        if problem:
+            print("  " + problem, flush=True)
             failures += 1
             if (payload.get("changed") or result.get("code") in ("dry_run_not_rolled_back", "revit_unreachable",
                                                                 "probe_unavailable", "unsupported_addin")
