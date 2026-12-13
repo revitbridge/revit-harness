@@ -28,6 +28,7 @@ models:
   #   base_url: https://api.example.com/v1
   #   model: deepseek-flash
   #   api_key_env: MONITOR_API_KEY
+  #   reasoning_effort: low  # Optional on a monitor endpoint that supports it.
 
 roles:
   planner: main

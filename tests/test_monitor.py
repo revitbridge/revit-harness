@@ -1,11 +1,16 @@
 """The monitor only supplies structured judgements. All writes still pass the MCP approval gate."""
+import asyncio
 import json
+from dataclasses import replace
+from statistics import median
+from types import SimpleNamespace
 
+import httpx
 import pytest
 from mcp import types
 from revit_bridge.evidence.ledger import Ledger
 
-from revit_harness import cli, doctor
+from revit_harness import cli, doctor, monitor
 from tests.fake_model import FAKE_KEY, text_turn, tool_turn
 from tests.fake_revit import WALL, model_handler
 from tests.test_clients import CONVERSATION, GRID_CALL
@@ -155,8 +160,9 @@ async def test_rejection_persists_until_designer_approves_once(monitored, model,
 async def test_unavailable_needs_separate_review(monitored, model, bad, cause):
     host = monitored(monitor_budget=.08 if cause == "timeout" else 20)
     host.grants.add("*")
+    attempts = 2 if cause in ("timeout", "provider_error") else 1
     if bad:
-        model.turns.append(bad)
+        model.turns.extend([bad] * attempts)
     async with connect(host, accepting([])) as client:
         held = await call(client, "call", **DERIVED)
         assert held["code"] == "agent_review_required" and not identities() and not host.granted_runs
@@ -165,7 +171,146 @@ async def test_unavailable_needs_separate_review(monitored, model, bad, cause):
         assert (await call(client, "confirm", **ids))["code"] == "agent_review_required"
         done = await call(client, "confirm", **ids, **REVIEW)
         assert done["agent_reviewed"] and identities() == ["agent:mcp-review"] and host.granted_runs == 1
-        assert len(model.requests) == 1
+        assert len(model.requests) == attempts
+        assert held["usage"][0]["calls"] == attempts
+
+
+async def test_review_deadline_measures_sent_characters_and_scales_only_review(monitored, model):
+    host = monitored()
+    assert monitor.deadline_seconds("review", 5999, 20) == 20
+    assert monitor.deadline_seconds("review", 6000, 20) == 60
+    assert monitor.deadline_seconds("review", 60_000, 3) == 9
+    for operation in ("select", "relation", "parameterize"):
+        assert monitor.deadline_seconds(operation, 60_000, 3) == 3
+    now = 0
+    host.h.ports = replace(host.h.ports, clock=SimpleNamespace(monotonic=lambda: now))
+
+    def slow(request):
+        nonlocal now
+        now += 5
+        return reply(**APPROVE)
+
+    model.turns.extend([slow] * 3)
+    async with host.h.bound():
+        target = await host.h.ports.models.resolve("monitor")
+        overhead = sum(len(m["content"]) for m in monitor._messages("review", {"task": ""}, target))
+        for size in (5999, 6000):
+            answer, cause = await monitor.ask("review", {"task": "墙" * (size - overhead)}, budget=2)
+            if size < 6000:
+                assert cause == "timeout"
+            else:
+                assert answer.verdict == "approve"
+    assert [r["brief_chars"] for r in host.trace.rows] == [5999, 5999, 6000]
+
+
+@pytest.mark.parametrize("delta,when,end,approved", [
+    ({"reasoning_content": "thinking"}, 19, 27, True),
+    ({"content": "text"}, 19, 27, True),
+    ({"tool_calls": [{"index": 0, "function": {"arguments": " "}}]}, 19, 27, True),
+    ({"content": "stalled"}, 1, 21, False),
+    ({"role": "assistant"}, 19, 21, False),
+    ({"reasoning_content": "thinking"}, 19, 31, False),
+])
+async def test_only_recent_streamed_tokens_extend_once(monitored, model, delta, when, end, approved):
+    host = monitored()
+    now = 0
+    host.h.ports = replace(host.h.ports, clock=SimpleNamespace(monotonic=lambda: now))
+
+    async def chunks():
+        nonlocal now
+        start = now
+        for t in (when, when + .5):
+            now = start + t
+            yield ('data: ' + json.dumps({"choices": [{"delta": delta}]}) + '\n\n').encode()
+        now = start + end
+        yield model._stream(reply(**APPROVE), True).encode()
+
+    model.transport = httpx.MockTransport(lambda _: httpx.Response(200, content=chunks()))
+    async with host.h.bound():
+        answer, cause = await monitor.ask("review", {"task": "check"})
+    if approved:
+        assert answer.verdict == "approve" and not cause and len(host.trace.rows) == 1
+    else:
+        assert cause == "timeout" and len(host.trace.rows) == 2
+
+
+@pytest.mark.parametrize("failure", ["timeout", "transport"])
+async def test_reask_has_own_usage_and_one_execution(monitored, model, tmp_path, monkeypatch, failure):
+    path = tmp_path / "monitor.jsonl"
+    host = monitored(trace=path, monitor_budget=.15)
+    diagnostics = []
+    monkeypatch.setattr(host.output, "diagnostic", diagnostics.append)
+    host.grants.add("*")
+
+    def fail(request):
+        if failure == "timeout":
+            return {"hang": True}
+        raise httpx.ReadError("disconnected")
+
+    model.turns.extend([fail, reply(**APPROVE), reply(**REJECT)])
+    async with connect(host, accepting([])) as client, connect(host) as other:
+        assert (await call(client, "status"))["monitor"] == dict.fromkeys(
+            ["calls", "approvals", "rejections", "timeouts", "reasks", "median_ms", "max_ms"], 0)
+        done = await call(client, "call", **DERIVED)
+        assert done["monitor_reviewed"] and done["execution"]["success"]
+        assert done["usage"][0]["calls"] == 2 and done["usage"][0]["output"] is None
+        assert model.requests[0] == model.requests[1] and identities() == [IDENTITY]
+        rows = map(json.loads, path.read_text(encoding="utf-8").splitlines())
+        first, second = [r for r in rows if not r.get("event")]
+        assert first["failed"] and first["attempt"] == 1 and first["output"] is None
+        assert second["attempt"] == 2 and second["output"] == 20 and second["outcome"] == "approve"
+        assert first["brief_chars"] == second["brief_chars"] == sum(len(m["content"]) for m in model.requests[0]["messages"])
+        assert sum(f"{first['brief_chars']} characters" in s for s in diagnostics) == int(failure == "timeout")
+        assert (await call(client, "call", **DERIVED))["code"] == "monitor_rejected"
+        assert len(model.requests) == 3 and identities() == [IDENTITY]
+        times = [r["ms"] for r in host.trace.rows]
+        expected = dict(calls=3, approvals=1, rejections=1, timeouts=int(failure == "timeout"), reasks=1,
+                        median_ms=median(times), max_ms=max(times))
+        assert (await call(other, "status"))["monitor"] == expected
+        assert (await call(client, "status", session_id=done["session_id"]))["monitor"] == expected
+
+
+async def test_live_chat_stream_reschedules_the_asyncio_timeout(monitored, model):
+    host = monitored()
+
+    async def thinking():
+        loop = asyncio.get_running_loop()
+        end = loop.time() + .60
+        while loop.time() < end:
+            yield b'data: {"choices":[{"delta":{"reasoning_content":"."}}]}\n\n'
+            await asyncio.sleep(.025)
+        yield model._stream(reply(**APPROVE), True).encode()
+
+    model.transport = httpx.MockTransport(lambda _: httpx.Response(200, content=thinking()))
+    async with host.h.bound():
+        answer, cause = await monitor.ask("review", {"task": "check"}, budget=.5)
+    assert not cause and answer.verdict == "approve" and len(host.trace.rows) == 1
+
+
+async def test_approval_usage_includes_timed_out_save_mapping(monitored, model, level_counts, revit):
+    host = monitored(no_generalize=True)
+    host.grants.add("*")
+    now = 0
+    host.h.ports = replace(host.h.ports, clock=SimpleNamespace(monotonic=lambda: now))
+
+    def delayed(request):
+        nonlocal now
+        if brief(request)["operation"] == "review":
+            now += 6
+            return reply(**APPROVE)
+        now += 20
+        raise httpx.ReadTimeout("No usage chunk")
+
+    model.turns.extend([delayed, delayed])
+    async with connect(host, accepting([])) as client:
+        done = await call(client, "code", **dict(ARGS, parameters=[], code="// LabelMarker\nreturn 150;"),
+                          expect=LEVELS_UNCHANGED)
+        assert done["monitor_reviewed"] and len(ran(revit)) == 1
+        grouped, = done["usage"]
+        assert grouped["calls"] == 2 and grouped["ms"] == 26_000 and grouped["output"] is None
+        assert [(r["operation"], r["outcome"], r["output"]) for r in host.trace.rows] == [
+            ("review", "approve", 20), ("parameterize", "timeout", None)]
+        assert (await call(client, "status"))["monitor"]["reasks"] == 0
 
 
 async def test_project_review_batch_and_no_http_retry(monitored, model, revit):

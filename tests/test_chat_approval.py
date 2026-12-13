@@ -101,8 +101,9 @@ async def test_only_the_owner_can_disable_the_chat_protocol(server, capsys):
             assert enabled[name].input_schema == tool.input_schema
             description = enabled[name].description
             if name == "harness_code":
-                assert mcp_server.HELPER_DESCRIPTION in description
-                description = description.replace(mcp_server.HELPER_DESCRIPTION + " ", "")
+                for addition in (mcp_server.HELPER_DESCRIPTION, mcp_server.CODE_SIZE_ADVICE):
+                    assert addition in description
+                    description = description.replace(addition + " ", "")
             assert description == tool.description
         else:
             assert "designer_reply" in enabled[name].description

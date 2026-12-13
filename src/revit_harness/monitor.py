@@ -1,4 +1,4 @@
-"""One read-only model request. Only the named response function can return data."""
+"""Read-only assessments. Only the named response function can return data."""
 import asyncio
 from contextlib import AsyncExitStack
 from typing import Literal
@@ -13,10 +13,10 @@ from revit_harness.cards import (
 )
 from revit_harness.errors import ApiError
 from revit_harness.lean_context import shown_execution
-from revit_harness.llm import CallStats, OutputLimitError
+from revit_harness.llm import RESPONSES_API, CallStats, OutputLimitError, TransportError, TransportTimeout
 from revit_harness.models import MONITOR, MONITOR_SECONDS
 from revit_harness.ports import current
-from revit_harness.trace import Redactor
+from revit_harness.trace import CallTrace, Redactor
 
 
 MONITOR_BRIEF_CHARS = 160_000
@@ -86,6 +86,10 @@ def _unique(pairs):
     return values
 
 
+def _brief_chars(messages):
+    return sum(len(m["content"]) for m in messages)
+
+
 def _messages(operation, brief, target, *, autonomous=False):
     from revit_harness.lean import provider_messages
 
@@ -109,7 +113,7 @@ def _messages(operation, brief, target, *, autonomous=False):
         payload = compact(data) + ("\n" + QUESTION if review else "")
         messages = provider_messages([{"role": "system", "content": system},
                                       {"role": "user", "content": payload}], target)
-        if sum(len(m["content"]) for m in messages) <= MONITOR_BRIEF_CHARS:
+        if _brief_chars(messages) <= MONITOR_BRIEF_CHARS:
             return messages
         if not review:
             return None
@@ -126,85 +130,136 @@ def _messages(operation, brief, target, *, autonomous=False):
             return None
 
 
-async def ask(operation, brief, *, budget=MONITOR_SECONDS, session_id=None, turn=1, profile=None, label=None,
-              kind=None, autonomous=False):
-    """Return a typed answer or a content-free cause. No session or provider memory is needed."""
+def deadline_seconds(operation, brief_chars, budget):
+    """Use the same redacted message lengths as the brief cap, after trimming optional history."""
+    return budget * 3 if operation == "review" and brief_chars >= 6000 else budget
+
+
+def _answer(calls, stats, model, redactor):
     from revit_harness.lean import parse_arguments
 
+    if stats.cut:
+        return None, "output_cut"
+    if (len(calls) != 1 or calls[0].name != MONITOR or
+            stats.accepted and stats.finish not in ("tool_calls", "stop", "completed")):
+        return None, "malformed"
+    data = parse_arguments(calls[0].arguments, object_pairs_hook=_unique)
+    parsed = model.model_validate(data)
+    if isinstance(parsed, Review):
+        parsed.reason = redactor.clean_text(parsed.reason)
+    elif isinstance(parsed, Relation):
+        parsed.why = redactor.clean_text(parsed.why)
+    elif isinstance(parsed, Selection):
+        if parsed.none_fit == bool(parsed.picks):
+            return None, "malformed"
+        for pick in parsed.picks:
+            pick.why = redactor.clean_text(pick.why)
+    elif redactor.clean(parsed.model_dump()) != parsed.model_dump():
+        return None, "malformed"
+    return parsed, None
+
+
+async def _attempt(target, messages, output, model, redactor, stats, seconds, started):
+    ports = current()
+    loop = asyncio.get_running_loop()
+    limit = seconds
+    calls = []
+    async with asyncio.timeout(seconds) as deadline:
+        # A nonempty delta in the final quarter (at most two seconds) is recent enough
+        # to count as active. An early burst followed by silence earns no extra time.
+        def progress(delta=True):
+            nonlocal limit
+            if not delta or limit != seconds or stats.finish or deadline.expired():
+                return
+            remaining = min(deadline.when() - loop.time(), seconds - (ports.clock.monotonic() - started))
+            if 0 < remaining <= min(2, seconds / 4):
+                limit += seconds / 2
+                deadline.reschedule(deadline.when() + seconds / 2)
+
+        streaming = model is Review and target.api != RESPONSES_API
+        if streaming:
+            stats.argument_delta = progress
+            stats.reasoning_delta = progress
+        model_used(MONITOR)
+        source = ports.models.stream(target, messages, tools=[output], stats=stats, memory=None)
+        async with AsyncExitStack() as stack:
+            if close := getattr(source, "aclose", None):
+                stack.push_async_callback(close)
+            async for item in source:
+                if isinstance(item, str):
+                    if streaming:
+                        progress(item)
+                else:
+                    calls.extend(item)
+        result = _answer(calls, stats, model, redactor)
+        if deadline.expired() or loop.time() >= deadline.when() or ports.clock.monotonic() - started >= limit:
+            raise TimeoutError
+        return result
+
+
+async def ask(operation, brief, *, budget=MONITOR_SECONDS, session_id=None, turn=1, profile=None, label=None,
+              kind=None, autonomous=False):
+    """Prepare once. Only a failed review transport may repeat, with fresh stats and the same request."""
     ports = current()
     if not getattr(ports.models, "monitor_configured", False):
         return None, "not_configured"
     model, _ = REQUESTS[operation]
-    stats = CallStats(allow_usage_retry=False)
-    started = ports.clock.monotonic()
-    target = answer = None
     try:
-        async with asyncio.timeout(budget) as deadline:
+        async with asyncio.timeout(budget):
             target = await ports.models.resolve(MONITOR)
-            if not target or not target.llm.configured:
-                target = None
-                return None, "not_configured"
-            redactor = Redactor(*ports.known_secrets(), target.api_key)
-            messages = _messages(operation, brief, target, autonomous=autonomous)
-            if messages is None:
-                target = None
-                if operation == "review":
-                    return Review(verdict="reject", reason=TOO_LARGE), None
-                return None, "brief_too_large"
-            output = {"type": "function", "function": {"name": MONITOR, "description": "Return your assessment.",
-                                                        "parameters": model.model_json_schema()}}
-            calls = []
-            model_used(MONITOR)
-            source = ports.models.stream(target, messages, tools=[output], stats=stats, memory=None)
-            async with AsyncExitStack() as stack:
-                if close := getattr(source, "aclose", None):
-                    stack.push_async_callback(close)
-                async for item in source:
-                    if not isinstance(item, str):
-                        calls.extend(item)
-            if stats.cut:
-                return None, "output_cut"
-            if (len(calls) != 1 or calls[0].name != MONITOR or
-                    stats.accepted and stats.finish not in ("tool_calls", "stop", "completed")):
-                return None, "malformed"
-            data = parse_arguments(calls[0].arguments, object_pairs_hook=_unique)
-            parsed = model.model_validate(data)
-            if isinstance(parsed, Review):
-                parsed.reason = redactor.clean_text(parsed.reason)
-            elif isinstance(parsed, Relation):
-                parsed.why = redactor.clean_text(parsed.why)
-            elif isinstance(parsed, Selection):
-                for pick in parsed.picks:
-                    pick.why = redactor.clean_text(pick.why)
-            elif redactor.clean(parsed.model_dump()) != parsed.model_dump():
-                return None, "malformed"
-            if isinstance(parsed, Selection) and parsed.none_fit == bool(parsed.picks):
-                return None, "malformed"
-            if (deadline.expired() or asyncio.get_running_loop().time() >= deadline.when()
-                    or ports.clock.monotonic() - started >= budget):
-                return None, "timeout"
-            answer = parsed
-            return answer, None
+        if not target or not target.llm.configured:
+            return None, "not_configured"
+        redactor = Redactor(*ports.known_secrets(), target.api_key)
+        messages = _messages(operation, brief, target, autonomous=autonomous)
+        if messages is None:
+            if operation == "review":
+                return Review(verdict="reject", reason=TOO_LARGE), None
+            return None, "brief_too_large"
+        output = {"type": "function", "function": {"name": MONITOR, "description": "Return your assessment.",
+                                                    "parameters": model.model_json_schema()}}
     except TimeoutError:
+        # No model request was sent if endpoint resolution itself timed out.
+        if isinstance(ports.call_log, CallTrace):
+            ports.call_log.diagnostic(f"Monitor resolution timeout ({operation}, {len(compact(brief))} characters).")
         return None, "timeout"
-    except OutputLimitError:
-        return None, "output_cut"
-    except (ValueError, RecursionError):
-        return None, "malformed"
     except Exception:
         return None, "provider_error"
-    finally:
-        if target is not None:
-            log = ports.call_log
+
+    size = _brief_chars(messages)
+    seconds = deadline_seconds(operation, size, budget)
+    log = ports.call_log
+    for attempt in (1, 2):
+        stats = CallStats(allow_usage_retry=False)
+        started = ports.clock.monotonic()
+        answer, cause = None, "cancelled"
+        retryable = False
+        try:
+            answer, cause = await _attempt(target, messages, output, model, redactor, stats, seconds, started)
+        except (TimeoutError, TransportTimeout):
+            cause, retryable = "timeout", True
+        except (TransportError, OSError):
+            cause, retryable = "provider_error", True
+        except OutputLimitError:
+            cause = "output_cut"
+        except (ValueError, RecursionError):
+            cause = "malformed"
+        except Exception:
+            cause = "provider_error"
+        finally:
             details = {"failed": answer is None} if getattr(log, "include_failed", False) else {}
             if kind:
                 details["kind"] = kind
             if getattr(log, "include_details", False):
                 details.update(reasoning=stats.reasoning, finish=stats.finish, cut=stats.cut)
+            if isinstance(log, CallTrace):
+                details["monitor"] = dict(operation=operation, brief_chars=size, attempt=attempt,
+                                          outcome=cause or getattr(answer, "verdict", "ok"))
             await asyncio.to_thread(log.record_call, session_id=session_id, turn=turn,
                                     round=2 if operation == "review" else 1, role=MONITOR, model=target.model,
                                     usage=stats.usage.as_dict(), ms=int((ports.clock.monotonic() - started) * 1000),
                                     run_label=label, mode=profile, **details)
+        if operation != "review" or not retryable or attempt == 2:
+            return answer, cause
 
 
 def review_brief(spec, tool, why, session, *, planner=False):

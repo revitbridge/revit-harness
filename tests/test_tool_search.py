@@ -31,8 +31,15 @@ def before_t45(tools):
             sentence = "List base helpers with harness_tools (kind helpers) and call one by putting only its name in uses."
             assert (sentence in tool.description) == ("ask_options" in props)
             tool.description = tool.description.replace(sentence + " ", "")
+            limits = "At most 120 lines for a card, 300 for a probe; split larger work into several tools or use helpers."
+            assert (limits in tool.description) == ("ask_options" in props)
+            tool.description = tool.description.replace(limits + " ", "")
         if tool.name == "harness_status":
             assert props.pop("helpers")["required"] == ["count", "set"]
+            monitor = props.pop("monitor")
+            keys = ["calls", "approvals", "rejections", "timeouts", "reasks", "median_ms", "max_ms"]
+            assert monitor == {"type": "object", "required": keys, "properties": {
+                key: {"type": "number" if key == "median_ms" else "integer"} for key in keys}}
         if tool.name == "harness_tools":
             kind = inputs.pop("kind")
             assert kind["default"] == "tools" and kind["enum"] == ["tools", "helpers", "all"]

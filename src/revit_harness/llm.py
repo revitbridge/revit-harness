@@ -65,6 +65,14 @@ class LLMError(Exception):
         self.status = status
 
 
+class TransportError(LLMError):
+    """A transient endpoint or connection failure, distinct from a refused request or invalid reply."""
+
+
+class TransportTimeout(TransportError):
+    """A transport deadline expired before the caller's own deadline."""
+
+
 @dataclass(frozen=True)
 class LLMSettings:
     base_url: str
@@ -345,7 +353,7 @@ async def _before(deadline: float, awaitable, limit: float = MODEL_CALL_DEADLINE
         async with asyncio.timeout_at(deadline):
             return await awaitable
     except TimeoutError:
-        raise LLMError(f"Model endpoint did not finish within {limit:g}s", status=502) from None
+        raise TransportTimeout(f"Model endpoint did not finish within {limit:g}s", status=502) from None
 
 
 def call_deadline(timeout: float) -> float:
@@ -430,6 +438,8 @@ class CallStats:
     # Shared only by calls in one turn. Each image URL maps to its full base64 body.
     image_marker_cache: dict[str, str] | None = field(default=None, repr=False)
     argument_delta: Callable[[str], None] | None = field(default=None, repr=False)
+    # A content-free signal for streamed thinking, which is never yielded as reply text.
+    reasoning_delta: Callable[[], None] | None = field(default=None, repr=False)
 
 
 FINISH_CHARS = 40             # a finish reason is a short word
@@ -689,7 +699,17 @@ def _provider_error(status: int, body: str, key: str) -> LLMError:
     message = f"Model endpoint returned HTTP {status}"
     if status not in (401, 403) and not _error_echoes_key(body, key):
         message += f": {body[:300]}"
-    return LLMError(message, status=502)
+    error = LLMError
+    if status in (408, 504):
+        error = TransportTimeout
+    elif status == 429 or status >= 500:
+        error = TransportError
+    return error(message, status=502)
+
+
+def _transport_error(exc):
+    error = TransportTimeout if isinstance(exc, httpx.TimeoutException) else TransportError
+    return error(f"Model endpoint unreachable: {type(exc).__name__}", status=502)
 
 
 async def stream_completion(
@@ -844,6 +864,8 @@ async def stream_completion(
                         thinking = delta.get("reasoning_content") or delta.get("reasoning")
                         if isinstance(thinking, str) and not image_bodies:
                             _keep_reasoning(stats, thinking)
+                            if thinking and stats.reasoning_delta:
+                                stats.reasoning_delta()
                         token = delta.get("content")
                         if token:
                             wrote = True
@@ -865,7 +887,7 @@ async def stream_completion(
     except httpx.HTTPError as exc:
         # httpx error text names the URL, not the headers.
         _log.warning("model request failed (%s): %s", llm.model, type(exc).__name__)
-        raise LLMError(f"Model endpoint unreachable: {type(exc).__name__}", status=502) from None
+        raise _transport_error(exc) from None
     if pending:
         if image_bodies:
             image_reply.append(pending)
@@ -1053,7 +1075,7 @@ async def stream_responses(
         raise LLMError("Model endpoint URL is not a valid URL", status=400) from None
     except httpx.HTTPError as exc:
         _log.warning("model request failed (%s): %s", llm.model, type(exc).__name__)
-        raise LLMError(f"Model endpoint unreachable: {type(exc).__name__}", status=502) from None
+        raise _transport_error(exc) from None
     if 300 <= resp.status_code < 400:
         raise LLMError(f"Model endpoint returned HTTP {resp.status_code}: redirects are not followed", status=502)
     if resp.status_code >= 400:

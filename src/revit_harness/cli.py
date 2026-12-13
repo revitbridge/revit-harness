@@ -141,7 +141,7 @@ def _driving_options(commands):
                      help="print the instructions this server gives the calling agent and exit, for a client "
                           "whose settings need them pasted once")
     mcp.add_argument("--monitor-budget", type=float, metavar="SECONDS", default=MONITOR_SECONDS,
-                     help=f"deadline per monitor request (default: {MONITOR_SECONDS} seconds)")
+                     help=f"base deadline per monitor attempt (default: {MONITOR_SECONDS} seconds)")
     mcp.add_argument("--auto-budget", type=int, metavar="N",
                      help="unattended executions per server process (auto mode only, default: AUTO_RUN_MAX_STEPS)")
     mcp.set_defaults(json=False, debug=False)
@@ -274,7 +274,7 @@ def build(options: BuildOptions, *, output=None, redactor=None, without_model=Fa
     route = getattr(options, "route", "direct") if command == "mcp" else None
     trace = CallTrace(options.trace, options.trace_requests, redactor, route=route)
     if output is not None:
-        trace.on_error = output.diagnostic
+        trace.on_error = lambda message: output.diagnostic(message)
     model_port = ObservedModels(models, allow_http=allow_http, trace=trace)
     ports = Ports(revit, model_port, trace, secrets=lambda: frozenset(redactor.keys))
     entries = {"terminal": Entry.terminal, "neutral": Entry.neutral,

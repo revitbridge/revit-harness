@@ -29,7 +29,8 @@ from revit_harness.context import RawContext, context_error
 from revit_harness.document_changes import read_status
 from revit_harness.driver import raise_for_status, repeat_advice
 from revit_harness.cards import (
-    CODE_LIMITS, EXPECT_HELP, VALUE_LIMITS, CodeSpec, Expectations, OpenViewSpec, bound_card, bound_prompt,
+    CODE_CARD_LINES, CODE_LIMITS, CODE_PROBE_LINES, EXPECT_HELP, VALUE_LIMITS, CodeSpec, Expectations, OpenViewSpec,
+    bound_card, bound_prompt,
     careful_code, code_deletes, code_lingers, code_opaque, compact, csharp_lines, escape_controls, line_json,
     positive_zeros, wrapped_field,
 )
@@ -41,8 +42,8 @@ from revit_harness.packs import ranked_tools, tool_row
 from revit_harness.project_grants import GrantChanged, Project, ProjectGrants, project_from_roots
 from revit_harness.service import (
     AGENT_REVIEW_IDENTITY, AUTONOMY_IDENTITY, BLOCK_REASONS, CALL_GRANT_IDENTITY, CALL_PROJECT_GRANT_IDENTITY, CHAT_IDENTITY,
-    GRANT_IDENTITY, MONITOR_REVIEW_IDENTITY, PROBE_ADVICE, PROJECT_GRANT_IDENTITY, Approvals, Approved, Connection, Service,
-    refused_read,
+    GRANT_IDENTITY, MONITOR_REVIEW_IDENTITY, PROBE_ADVICE, PROJECT_GRANT_IDENTITY, Approvals, Approved, AutonomyRetry,
+    Connection, Service, refused_read,
 )
 from revit_harness.session import MAX_MESSAGE_CHARS
 from revit_harness.trace import Redactor
@@ -159,6 +160,9 @@ TOOLS_LIMIT, TOOLS_MAX = 20, 50  # harness_tools: rows by default and at most
 HELPER_ADVICE = "Base helpers for written code: harness_tools with kind helpers."
 HELPER_DESCRIPTION = ("List base helpers with harness_tools (kind helpers) and call one by putting only "
                       "its name in uses.")
+CODE_SIZE_ADVICE = (f"At most {CODE_CARD_LINES} lines for a card, {CODE_PROBE_LINES} for a probe; "
+                    "split larger work into several tools or use helpers.")
+BATCH_EXPECT = "Put expect only inside an entry that calls a user tool; built-in tools take none."
 EXCLUDED_WHY = "excluded by the owner from unattended runs"
 CALL_HELP = "harness_tools lists every installed tool with its declared parameters (pass the tool name as query)."
 NO_TOOL_HOW = (" Write the C# for this yourself and submit it with harness_code. List each tool in nearest_tools "
@@ -814,10 +818,13 @@ def status_branch(turn):
     return {**turn, "properties": {k: v for k, v in turn["properties"].items() if k != "agent_reviewed"}}
 
 
+MONITOR_FIELDS = ["calls", "approvals", "rejections", "timeouts", "reasks", "median_ms", "max_ms"]
 STATUS_RESULT = {
     "type": "object",
     "oneOf": [CONFIG_RESULT, status_branch(TURN_RESULT)],
     "properties": {
+        "monitor": {"type": "object", "required": MONITOR_FIELDS,
+                    "properties": {k: {"type": "number" if k == "median_ms" else "integer"} for k in MONITOR_FIELDS}},
         "helpers": {"type": "object", "required": ["count", "set"],
                     "properties": {"count": {"type": "integer"}, "set": {"type": "string"}}},
         "notes": {"type": "array", "items": {"type": "string"}},
@@ -862,7 +869,7 @@ FIELD_HINTS = {
 }
 
 
-def argument_error(exc, model):
+def argument_error(exc, model, *, chat_approval=False):
     """Name the fields that are wrong and the ones the tool takes. Never echo a value."""
     unknown, missing, wrong = [], [], []
     for issue in exc.errors(include_input=False, include_url=False):
@@ -872,14 +879,18 @@ def argument_error(exc, model):
             group.append(name)
     parts = [f"{label}: {', '.join(names[:8])}" for label, names in
              (("unknown field", unknown), ("missing field", missing), ("wrong type or value in", wrong)) if names]
-    return argument_message(model, parts, [*unknown, *wrong])
+    example = ('For example, use "considered": ["create_wall: cannot create a curved floor"].'
+               if chat_approval and model is Code and "considered" in missing else None)
+    return argument_message(model, parts, [*unknown, *wrong], example)
 
 
-def argument_message(model, parts, fields):
+def argument_message(model, parts, fields, extra_hint=None):
     required = [name for name, field in model.model_fields.items() if field.is_required()]
     optional = [name for name in model.model_fields if name not in required]
     takes = "This tool takes " + ", ".join(required + [name + " (optional)" for name in optional]) + "."
     hints = [hint for name, hint in FIELD_HINTS.get(model, {}).items() if name in fields]
+    if extra_hint:
+        hints.append(extra_hint)
     suffix = ". " + " ".join([takes, *hints])
     limit = 600 - len(suffix) if hints else None
     return (escape_controls("; ".join(parts), max_length=limit) + suffix)[:600]
@@ -1043,7 +1054,7 @@ class MCPHost:
             if self.route == "delegate":
                 description = DELEGATE_DESCRIPTIONS.get(model, description)
             if model is Code and self.chat_approval:
-                description += " " + HELPER_DESCRIPTION
+                description = CODE_SIZE_ADVICE + " " + description + " " + HELPER_DESCRIPTION
             description += " " + RULE
             if model in (Tools, Code, Call):
                 limits = VALUE_LIMITS if model is Call else VALUE_LIMITS + " " + CODE_LIMITS
@@ -1133,6 +1144,8 @@ class MCPHost:
                 raise ApiError(404, "unknown_tool")
             if model is Code and (params.arguments or {}).get("probe") is True:
                 model = Probe
+            if model is Call and self.chat_approval and {"calls", "expect"}.issubset(params.arguments or {}):
+                raise ApiError(422, "invalid_args", BATCH_EXPECT)
             # Consume before any wait or validation. Only an earlier call can have returned this ticket.
             ticket = None
             if model is ChatConfirm:
@@ -1159,7 +1172,8 @@ class MCPHost:
                     if fields.intersection(FIELD_HINTS[model]):
                         # Keep entry paths, without including caller-supplied tool names.
                         parts = [".".join(map(str, issue["loc"])) + ": " + issue["msg"] for issue in errors]
-                        raise ApiError(422, "invalid_args", argument_message(model, parts, fields)) from None
+                        hint = BATCH_EXPECT if self.chat_approval and "expect" in fields else None
+                        raise ApiError(422, "invalid_args", argument_message(model, parts, fields, hint)) from None
                     issues = []
                     for issue in errors:
                         loc = issue["loc"]
@@ -1174,7 +1188,7 @@ class MCPHost:
                             label += " (batch entries: " + ", ".join(names) + ")"
                         issues.append(f"{label}: {issue['msg']}")
                     raise ApiError(422, "invalid_args", "; ".join(issues)) from None
-                detail = argument_error(exc, model)
+                detail = argument_error(exc, model, chat_approval=self.chat_approval)
                 if model is ChatConfirm and {"designer_reply", "designer_decision"}.intersection(params.arguments or {}):
                     raise ApiError(422, "invalid_args", detail) from None
                 raise ApiError(422, "invalid_arguments", context_error(exc, detail) if model is Request else detail) from None
@@ -1223,6 +1237,7 @@ class MCPHost:
                 result["auto"] = {"budget": self.budget.limit, "used": self.budget.used}
             if isinstance(args, Status) and result.get("state") != "error":
                 result["helpers"] = helpers.catalogue.status
+                result["monitor"] = await asyncio.to_thread(self.trace.monitor_status)
                 result.update(route=self.route, planner_code=self.h.options.entry.planner_code, client_adapter=adapter.key)
                 result.update(chat_approval=self.chat_approval, chat_grant=self.chat_grant, autonomy_access=self.autonomy())
                 if self.autonomy_history:
@@ -1700,6 +1715,8 @@ class MCPHost:
                             continue
                         origin, path = self.h.ports.revit.pack_origin(entry.tool)
                         if entry.expect and origin == "builtin":
+                            if self.chat_approval:
+                                raise ApiError(422, "invalid_args", BATCH_EXPECT)
                             raise ApiError(422, "invalid_args", f"{index} ({entry.tool}): expect is for user tools.")
                         if wide and origin == "user" and path and not entry.expect:
                             raise ApiError(422, "expect_required", f"Entry {index} ({entry.tool}) requires expect.")
@@ -1828,7 +1845,8 @@ class MCPHost:
                 result["next"] = "Use an ask-mode server so the marked card can be reviewed."
             if step := self.next_step(result):
                 result["next"] = step
-            if isinstance(args, Call) and result["code"] in ("invalid_args", "unknown_tool", "invalid_tool_name"):
+            if (isinstance(args, Call) and result["code"] in ("invalid_args", "unknown_tool", "invalid_tool_name")
+                    and result["text"] != BATCH_EXPECT):
                 result["text"] += " " + CALL_HELP
         if cause := self.asking.get().get("monitor_unavailable"):
             result.update(monitor="unavailable", monitor_cause=cause)
@@ -1969,6 +1987,9 @@ class MCPHost:
             return "Stop and report to the designer at once. Revit did not confirm rollback. Do not retry."
         if result.get("code") == "probe_unavailable":
             return "This add-in cannot probe. Read the fact with built-in tools or a normal code card."
+        if (result.get("code") == "code_too_long" and self.chat_approval
+                and type(self.origin.get(None)) is Code):
+            return "Search harness_tools with kind helpers or split the work. A read-only probe may be longer."
         if result.get("code") == "auto_budget" and isinstance(self.origin.get(None), Probe):
             return "The unattended execution budget is exhausted. Report this to the designer."
         receipt = result.get("execution") or {}
@@ -1978,6 +1999,9 @@ class MCPHost:
             return "Submit the change again with expect on harness_call or harness_code. " + EXPECT_HELP
         if result.get("code") == "not_an_extension":
             return "Pass replaces with the existing tool's name and omit name."
+        if result.get("code") == MONITOR_UNAVAILABLE and result.get("autonomy", {}).get("allowed"):
+            return ("If the same no-ask policy applies, repeat harness_confirm with the same session_id, card_id, "
+                    "designer_decision autonomy and designer_reply. Otherwise ask the designer with ask_options.")
         if result.get("ask_options") and result.get("code") != ASK_IN_CHAT:
             return "Ask the designer with ask_options. " + self.context.get().lifespan_context.adapter.next_chat()
         if result.get("code") == MONITOR_REJECTED:
@@ -2195,7 +2219,7 @@ class MCPHost:
             return rejected[key], None
         return answer, cause
 
-    async def autonomous_run(self, spec, tool, why, sid, structured, *, fresh=None):
+    async def autonomous_run(self, spec, tool, why, sid, structured, *, fresh=None, retry=False):
         """A fresh ticket always needs a verdict. Never consult the agent-review fallback here."""
         ctx = self.context.get()
         box = self.asking.get()
@@ -2203,13 +2227,13 @@ class MCPHost:
         policy = fresh["reply"] if fresh else ctx.lifespan_context.autonomy_policy
         batch = isinstance(spec, BatchSpec)
         grant_tool = None if batch else tool
-        if not policy or not self.autonomy(proposal.autonomy_blocked or proposal.monitor_rejection,
-                                           tool=grant_tool)["allowed"]:
+        blocked = proposal.monitor_rejection or (proposal.autonomy_blocked and not retry)
+        if not policy or not self.autonomy(blocked, tool=grant_tool)["allowed"]:
             return AUTONOMY_UNAVAILABLE
         if self.missing_expect(spec):
             raise ApiError(422, "expect_required", "Autonomy requires an expected count change.")
         count = len(spec.entries) if batch else 1
-        if fresh or why:
+        if fresh or why or retry:
             why = why or "first change"
             instance = proposal.instance
             answer, cause = await self.monitor_card(spec, tool, why, sid, structured, autonomous=True)
@@ -2217,6 +2241,7 @@ class MCPHost:
                 proposal.autonomy_blocked = True
                 box["monitor_unavailable"] = proposal.monitor_unavailable = cause
                 return MONITOR_UNAVAILABLE
+            proposal.autonomy_retry = None
             if answer.verdict != "approve":
                 proposal.autonomy_blocked = True
                 box["monitor_rejection"] = proposal.monitor_rejection = answer.reason
@@ -2315,27 +2340,51 @@ class MCPHost:
 
         state = ctx.lifespan_context
 
+        def can_repeat(text):
+            retry = proposal.autonomy_retry
+            return (retry is not None and retry.remaining > 0 and not proposal.monitor_rejection
+                    and retry.connection is state.connection_id and retry.text_hash == prompt_hash(text))
+
         def question(reason=ASK_IN_CHAT):
             blocked = personal or proposal.autonomy_blocked
+            text = bound_prompt(self.redactor.clean_text(prompt))
             box["chat_prompt"] = {
-                "text": bound_prompt(self.redactor.clean_text(prompt)), "autonomy": self.autonomy(blocked, tool=None if batch else tool),
+                "text": text, "autonomy": self.autonomy(blocked and not can_repeat(text), tool=None if batch else tool),
                 **state.adapter.question_fields(self.chat_grant and grantable_all and not blocked, MAX_GRANTED_RUNS,
                                                 monitored=self.monitored_prompts)}
             return reason
 
-        async def autonomous(fresh=None):
+        async def autonomous(fresh=None, *, retry=False):
+            policy = origin.designer_reply if fresh else state.autonomy_policy
             why = careful
             if not why and (not structured or not builtin):
                 why = "written code" if isinstance(spec, CodeSpec) else "planner card" if not structured else "user tool"
-            result = await self.autonomous_run(spec, tool, why, sid, structured, fresh=fresh)
+            result = await self.autonomous_run(spec, tool, why, sid, structured, fresh=fresh, retry=retry)
+            if result == MONITOR_UNAVAILABLE and not retry:
+                proposal.autonomy_retry = AutonomyRetry(state.connection_id, prompt_hash(self.redactor.clean_text(prompt)),
+                                                        prompt_hash(policy), bool(fresh))
             return question(result) if isinstance(result, str) else result
 
         if isinstance(origin, ChatConfirm) and origin.designer_decision == "autonomy":
             # An autonomy confirm must never reach a form, window, personal approval or another grant.
-            if not self.autonomy(personal, tool=None if batch else tool)["allowed"] or not box["chat_ticket"].autonomy_offered:
+            text = bound_prompt(self.redactor.clean_text(prompt))
+            blocked = personal and not can_repeat(text)
+            if not self.autonomy(blocked, tool=None if batch else tool)["allowed"] or not box["chat_ticket"].autonomy_offered:
                 return question(AUTONOMY_UNAVAILABLE)
-            entry = self.chat_reply(spec, tool, bound_prompt(self.redactor.clean_text(prompt)), grantable_all)
-            return await autonomous(entry) if entry else question()
+            entry = self.chat_reply(spec, tool, text, grantable_all)
+            if not entry:
+                return question()
+            if personal:
+                retry = proposal.autonomy_retry
+                policy = origin.designer_reply if retry.fresh else entry["reply"]
+                if prompt_hash(policy) != retry.policy_hash:
+                    return question(AUTONOMY_UNAVAILABLE)
+                if not retry.fresh and (state.autonomy_policy != policy or await self.wide_scope(ctx, count) != "autonomy"):
+                    return question(AUTONOMY_UNAVAILABLE)
+                retry.remaining -= 1
+                # Retrying a later card spends the existing grant and cannot renew it.
+                return await autonomous(entry if retry.fresh else None, retry=True)
+            return await autonomous(entry)
         if proposal.autonomy_blocked and isinstance(origin, Confirm) and origin.review is not None:
             if rejected:
                 box["monitor_rejection"] = rejected

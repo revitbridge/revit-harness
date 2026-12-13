@@ -1,7 +1,7 @@
 """Run with uv run scripts/check_helpers.py on an open small Revit test project.
 
-Include a basic wall with a location curve and computed area, a level and a
-material. Each check runs alone inside a rollback-only probe. Ctrl+C stops it.
+Include a basic wall with a location curve and computed area, a floor type,
+a level and a material. Each check runs alone inside a rollback-only probe. Ctrl+C stops it.
 """
 import asyncio
 import json
@@ -17,6 +17,12 @@ WALL = """var wall = new FilteredElementCollector(document).OfClass(typeof(Wall)
 """
 BASIC = """var basic = new FilteredElementCollector(document).OfClass(typeof(WallType))
     .Cast<WallType>().First(t => t.Kind == WallKind.Basic);
+"""
+COPIES = BASIC + """var floorType = new FilteredElementCollector(document).OfClass(typeof(FloorType))
+    .Cast<FloorType>().First(t => t.GetCompoundStructure() != null);
+var label = "Probe " + Guid.NewGuid().ToString("N");
+var wallCopy = DuplicateType(basic, label + " wall");
+var floorCopy = DuplicateType(floorType, label + " floor");
 """
 MATERIAL = "var mat = (Material)new FilteredElementCollector(document).OfClass(typeof(Material)).FirstElement();\n"
 POINTS = """var a = XYZ.Zero;
@@ -58,13 +64,16 @@ var value = LevelByName(document, level.Name).Id == level.Id;""", [], True),
     "MaterialByName": (MATERIAL + "var value = MaterialByName(document, mat.Name).Id == mat.Id;", [], True),
     "AreaM2": (WALL + """var expected = wall.get_Parameter(BuiltInParameter.HOST_AREA_COMPUTED).AsDouble();
 var value = AreaM2(wall) - expected * 0.09290304;""", [], 0),
-    "DuplicateType": (BASIC + """var label = "Probe " + Guid.NewGuid().ToString("N");
-var copy = DuplicateType(basic, label);
-var value = copy.Id != basic.Id && DuplicateType(basic, label).Id == copy.Id;""", [], True),
-    "SetSingleLayer": (BASIC + MATERIAL + """var copy = (WallType)basic.Duplicate("Probe " + Guid.NewGuid().ToString("N"));
-SetSingleLayer(copy, 150, mat.Id);
-var layers = copy.GetCompoundStructure().GetLayers();
-var value = layers.Count == 1 && layers[0].MaterialId == mat.Id ? layers[0].Width * 304.8 : -1;""", [], 150),
+    "DuplicateType": (COPIES + """var value = new[] {
+    wallCopy.Id != basic.Id && DuplicateType(basic, label + " wall").Id == wallCopy.Id,
+    floorCopy.Id != floorType.Id && DuplicateType(floorType, label + " floor").Id == floorCopy.Id
+};""", [], [True, True]),
+    "SetSingleLayer": (COPIES + MATERIAL + """SetSingleLayer(wallCopy, 150, mat.Id);
+SetSingleLayer(floorCopy, 200, mat.Id);
+var value = new[] { (HostObjAttributes)wallCopy, floorCopy }.Select(t => {
+    var layers = t.GetCompoundStructure().GetLayers();
+    return layers.Count == 1 && layers[0].MaterialId == mat.Id ? layers[0].Width * 304.8 : -1;
+}).ToArray();""", ["DuplicateType"], [150, 200]),
 }
 
 

@@ -1,0 +1,22 @@
+name: SetSingleLayer
+version: 1
+signature: "void SetSingleLayer(HostObjAttributes type, double thicknessMm, ElementId materialId)"
+summary: "Replace the compound structure of a host type with a single structural layer of the given thickness and material."
+returns: "No value. Changes every instance of this type."
+units: "Thickness in mm, native layer width in feet."
+tags: [layer, material, compound structure, wall, floor, thickness]
+applies_when: ["Set one layer on a host type"]
+not_for: ["multilayer"]
+needs: [Ft]
+revit: 2024
+body: |-
+  void SetSingleLayer(HostObjAttributes type, double thicknessMm, ElementId materialId)
+  {
+    if (!(thicknessMm > 0)) throw new ArgumentException("Thickness must be positive.");
+    var structure = CompoundStructure.CreateSingleLayerCompoundStructure(
+        MaterialFunctionAssignment.Structure, Ft(thicknessMm), materialId);
+    type.SetCompoundStructure(structure);
+  }
+example: |-
+  SetSingleLayer(floorType, 200, material.Id);
+  return floorType.Name;

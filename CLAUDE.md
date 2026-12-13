@@ -46,9 +46,12 @@ uv run revit-harness check --models models.example.yml --harness harness.example
   under `trusted library source` as host data.
 - Do not ship a helper until `uv run scripts/check_helpers.py` passes on real
   Revit. Record each tested year here. Use a small open test project with a
-  basic wall, level and material. Each helper gets a separate rollback-only
-  probe. All 18 v1 helpers passed on Revit 2026 (2026.5). Revit 2024 and
-  2025 remain unverified. Simulated runs cannot establish geometry correctness.
+  basic wall, floor type, level and material. Each helper gets a separate
+  rollback-only probe. The original 18 v1 checks passed on Revit 2026
+  (2026.5), but tested `SetSingleLayer` only on a wall. Its v1 floor call
+  failed in use. Verify v2 and the expanded wall and floor checks on Revit
+  before shipping. Revit 2024 and 2025 remain unverified. Simulated runs
+  cannot establish geometry correctness.
 
 ## Hard constraints
 
@@ -118,9 +121,16 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   session id, card id, `review` and reason. Delegate and direct
   `--no-chat-approval` use agent review for these cards even with a
   configured monitor. Other monitor operations remain available.
-  `harness_call` and `harness_code` take no review. Never retry
-  a monitor request internally. Each request has its own 20 second deadline
-  (owner flag `mcp --monitor-budget`). Label usage and timing with `monitor`.
+  `harness_call` and `harness_code` take no review. The base monitor deadline
+  is 20 seconds (owner flag `mcp --monitor-budget`). Triple it for a review
+  with at least 6,000 characters across the final redacted messages.
+  Extend a streaming review once by half its deadline for a reply delta in
+  the final quarter, capped at the last two seconds. Repeat only a review
+  after timeout or transient transport failure, once with the same request
+  and budget. Keep selection, relation and parameterization at one base
+  deadline each. Label usage and timing with `monitor`. Log each attempt
+  separately and report the brief length in timeout diagnostics. MCP usage
+  sums time by role and model. A missing count makes that total unknown.
   A structured write with a derived value shows `source: agent` and `agent:derived`
   on the card and in the approval prompt. With a per-tool grant or no grant, the
   designer approves each structured write in ask mode. Conversation and project
@@ -194,8 +204,10 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
 - Written code (`write_code`, `harness_code`) reaches a card only after the duplicate guard,
   the sandbox review and the add-in's compile check; never skip the check when the add-in
   lacks it. Reads through written code use `harness_code` with `probe: true` and only
-  the bridge's `dry_run_code` through the bound port. Require the same secret, size,
-  sandbox and compile checks. Refuse careful code before dispatch.
+  the bridge's `dry_run_code` through the bound port. Require the same secret,
+  sandbox and compile checks. Allow 300 caller lines and 20,000 characters
+  for probes. Keep the 400-character line and 32,000-character combined
+  source limits. Refuse careful code before dispatch.
   Apply the lexer-based side-effect check to combined source including
   pinned helpers. Return `probe_refused` for operations that can outlive
   rollback, including file and process APIs, saving, exporting, printing,
@@ -545,8 +557,12 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   and never receives the policy quote. It must approve the exact first card and each
   renewal, then all further cards except ordinary built-in structured calls
   without derived values. Require `expect` for code and writing user tools,
-  including each such batch entry. A rejection or unavailable
-  monitor requires a personal answer, never agent review. Record these runs
+  including each such batch entry. A rejection requires a personal answer.
+  After monitor unavailability allow at most two identical autonomy
+  confirmations on that connection for the same pending card and prompt.
+  Each needs a valid ticket and fresh review. Retrying a later card still
+  spends the existing grant. Otherwise require a personal answer. Agent
+  review cannot release the card. Record these runs
   as `agent:mcp-autonomy`, never as the designer. This policy lasts only on
   that connection for up to `MAX_GRANTED_RUNS` later runs.
   Otherwise show the full text in chat and ask the designer to choose from
@@ -568,6 +584,9 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   session ID, or the session's turn and pending card or question with
   one. Both include `grant_scope`, `project_label`, `autonomy_access`
   (`allowed`, `why`), `helpers` (`count`, `set`) and `tool_changes`.
+  Both include process-wide `monitor` statistics for all attempts
+  (`calls`, `approvals`, `rejections`, `timeouts`, automatic `reasks`,
+  `median_ms` and `max_ms`).
   When present, `agent_reviewed`, `monitor_reviewed`, `chat_approved`
   and `autonomy_runs` are history arrays. Chat rows contain designer
   decisions (`once` or `conversation`). Autonomy rows record first runs

@@ -135,9 +135,9 @@ def arguments(args, *, client=False, infer=False, probe=False) -> dict:
             if bad:
                 problems.append(f"considered entry {', '.join(map(str, bad))}: each must be 'tool_name: why it does "
                                 f"not fit', with a reason of at least {MIN_REASON_CHARS} characters")
-    if problems and isinstance(code, str) and (long := code_too_long(code)):
+    if problems and isinstance(code, str) and (long := code_too_long(code, probe=probe)):
         # Alone, code that is too long is refused as code_too_long; with other problems it is listed here.
-        problems.append(f"code cannot be shown whole on a card: {long}")
+        problems.append(f"probe is too long: {long}" if probe else f"code cannot be shown whole on a card: {long}")
     if problems:
         if len(problems) == 1:
             raise ValueError(problems[0] + ".")
@@ -150,7 +150,9 @@ def arguments(args, *, client=False, infer=False, probe=False) -> dict:
     except ValueError as exc:
         raise ApiError(422, "invalid_arguments", str(exc)) from None
     request = {"task": one_line(task, TASK_LIMIT), "code": code, "parameters": parameters, "uses": pins}
-    if not probe:
+    if probe:
+        request["probe"] = True
+    else:
         request.update(name=name, description=" ".join(description.split()), considered=considered, expect=expect)
     return request
 
@@ -311,10 +313,12 @@ def secret_in(args, secrets) -> bool:
     return any(key in reading for text in texts(args) for reading in readings(text) for key in keys)
 
 
-def _too_long(code: str) -> ToolOutcome | None:
-    problem = code_too_long(code)
+def _too_long(code: str, *, probe=False) -> ToolOutcome | None:
+    problem = code_too_long(code, probe=probe)
     if problem is None:
         return None
+    if probe:
+        return refused("code_too_long", f"Probe too long: {problem}.")
     return refused("code_too_long", f"A code card shows the whole code: {problem}.")
 
 
@@ -680,7 +684,7 @@ def _render(request: dict):
             inline = restore(inline)
         code = restore(code)
     values = []
-    if code is not None and not problems and code_too_long(code):
+    if code is not None and not problems and code_too_long(code, probe=request.get("probe", False)):
         try:
             bound = _bind_strings(marked, parameters)
         except ValueError as exc:
@@ -698,12 +702,12 @@ def _diagnostic(d):
                     + (" (in the wrapper, not your code)" if d.get("in_wrapper") else ""), 240)
 
 
-def _check_request(args):
+def _check_request(args, *, probe=False):
     if secret_in(args, current().known_secrets()):
         return refused("secret_in_code", "The request contains a configured key value. Nothing was proposed. "
                                          "Never put a key in code, a task, a name, a description, a default or a "
                                          "reason: saved tools and the ledger are kept on disk.")
-    if problem := _too_long(args["code"]):
+    if problem := _too_long(args["code"], probe=probe):
         return problem
     _, taken = helpers.identifiers(args["code"])
     if taken:
@@ -817,7 +821,8 @@ async def _review(request, *, probe=False) -> RenderedCode | ToolOutcome:
                        + " Every parameter needs a default: the first run uses the defaults. {name} is a "
                          "placeholder only when name is a declared parameter: put it inside an ordinary string "
                          "literal, or bare for a number or boolean. Any other braces are plain C#.")
-    if long := _too_long(code):  # the defaults may lengthen the template
+    # A rewrite also needs probe safety checks, but must still fit on a card.
+    if long := _too_long(code, probe=request.get("probe", False)):
         return long
     source = helpers.Source(code, helpers.pinned(request.get("uses", {})))
     combined = source.code
@@ -870,7 +875,7 @@ async def _compile(rendered: RenderedCode) -> ToolOutcome | None:
 async def prepare_probe(args) -> RenderedCode | ToolOutcome:
     """Check a read without consulting installed tools or constructing an executable card."""
     request = arguments({k: v for k, v in args.items() if k not in PROBE_IGNORED}, client=True, probe=True)
-    if problem := _check_request(args):
+    if problem := _check_request(args, probe=True):
         return problem
     rendered = await _review(request, probe=True)
     if isinstance(rendered, ToolOutcome):

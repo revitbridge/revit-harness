@@ -80,12 +80,37 @@ def test_duplicate_cycle_and_files(tmp_path):
         helpers.Catalogue(tmp_path)
 
 
-@pytest.mark.parametrize("name", ITEMS)
-def test_each_body_passes_sandbox_and_probe_review(name):
-    item = ITEMS[name]
+@pytest.mark.parametrize("name,version", helpers.catalogue.versions)
+def test_each_body_passes_sandbox_and_probe_review(name, version):
+    item = helpers.catalogue.versions[name, version]
     assert sandbox.review(item.body) == (True, [])
     assert not cards.careful_code(item.body) and not written_code._probe_effect(item.body)
-    assert item.revit == 2024 and item.version == 1
+    assert item.revit == 2024 and item.version == version
+    assert ITEMS[name].version == (2 if name == "SetSingleLayer" else 1)
+
+
+@pytest.mark.anyio
+async def test_single_layer_saves_v2_and_renders_existing_v1(server, compiling, revit):
+    host = server()
+    store = host.h.ports.revit.store
+    old, current = (helpers.catalogue.versions["SetSingleLayer", n] for n in (1, 2))
+    assert "CreateSingleLayerCompoundStructure" in old.body
+    assert "type.GetCompoundStructure()" in current.body and "cs == null" in current.body
+    assert "cs.SetLayers(" in current.body and "type.SetCompoundStructure(cs)" in current.body
+    assert "EndCap" not in current.body and "CreateSingleLayer" not in current.body
+    code = ("// LabelMarker\nvar t = new FilteredElementCollector(document).OfClass(typeof(FloorType))"
+            ".Cast<FloorType>().First();\nSetSingleLayer(t, 150, ElementId.InvalidElementId);\nreturn t.Name;")
+    async with connect(host, accepting([])) as client:
+        done = await call(client, "code", **dict(ARGS, parameters=[], uses=["SetSingleLayer"], code=code))
+    assert done["execution"]["saved_tool"]["saved"]
+    pins = {"Ft": 1, "SetSingleLayer": 2}
+    assert store.load(ARGS["name"]).uses == pins
+    expected = ITEMS["Ft"].body + "\n" + current.body + "\n" + code
+    assert store.render(ARGS["name"], {}) == (expected, [])
+    assert checked(revit)[0]["params"]["code"] == expected and expected in ran(revit)[0]["params"]["code"]
+    store.solidify(name="old_layer_tool", code=code, description="Set a single layer.", parameters=[],
+                   uses={"Ft": 1, "SetSingleLayer": 1})
+    assert store.render("old_layer_tool", {}) == (expected.replace(current.body, old.body), [])
 
 
 @pytest.mark.anyio
@@ -135,7 +160,7 @@ async def test_probe_dependency_order_limits_and_errors(server, compiling, revit
                      "T TypeByName<T>() { return default; }\nreturn 1;"):
             assert (await call(client, "code", **dict(TITLE, code=body)))["code"] == "helper_name_taken"
         assert not checked(revit)
-        body = "// var Pt = 0;\n" * 119 + "return LoopOf(0,0,500,0,0,500).IsOpen();"
+        body = "// var Pt = 0;\n" * 299 + "return LoopOf(0,0,500,0,0,500).IsOpen();"
         args = dict(TITLE, code=body, uses=["LoopOf", "Pt"])
         result = await call(client, "code", **args)
         expected = "".join(ITEMS[n].body + "\n" for n in ("Ft", "Pt", "LoopFrom", "LoopOf")) + body

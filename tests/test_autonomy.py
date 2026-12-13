@@ -105,18 +105,83 @@ async def test_monitor_failure_needs_personal_answer(monitored, model, later, re
             held = await call(client, "call", **DERIVED)
             ids = card_ids(held)
         assert "ask_options" in held["next"] and "designer" in held["next"]
-        assert not held["autonomy"]["allowed"]
+        assert held["autonomy"]["allowed"] is not reject
         assert [o["decision"] for o in held["ask_options"]] == ["once", "decline"]
         if reject:
             assert held["code"] == "monitor_rejected" and held["reason"] == REJECT["reason"]
         else:
             assert held["monitor"] == "unavailable" and held["monitor_cause"] == "malformed"
-        for attempt in (REVIEW, AUTO):
+        for attempt in (REVIEW, AUTO if reject else dict(AUTO, designer_reply="different policy")):
             assert card_ids(await call(client, "confirm", **ids, **attempt)) == ids
         assert len(model.requests) == 1 + later and identities() == [IDENTITY] * later
         assert not host.granted_runs and not host.agent_reviewed
         assert (await call(client, "confirm", **ids, designer_reply="Run once"))["chat_approved"]
         assert identities()[0] == "designer:mcp-chat"
+
+
+@pytest.mark.parametrize("later", [False, True])
+async def test_identical_autonomy_repeat_can_recover_without_renewing_a_later_grant(monitored, model, revit, later):
+    host = monitored()
+    if later:
+        model.turns.append(reply(**APPROVE))
+    model.turns.extend([text_turn("No verdict"), reply(**APPROVE)])
+    async with connect(host) as client:
+        ids = asked(await call(client, "call", tool="create_wall", params=WALL))
+        held = await call(client, "confirm", **ids, **AUTO)
+        if later:
+            revit.handler = model_handler()  # Fresh count delta for the grid.
+            held = await call(client, "call", **DERIVED)
+            ids = card_ids(held)
+        assert held["code"] == "monitor_unavailable" and held["autonomy"]["allowed"]
+        assert "repeat harness_confirm" in held["next"]
+        assert (await call(client, "confirm", **ids, **REVIEW))["code"] == "monitor_unavailable"
+        assert (await call(client, "confirm", **ids, **dict(AUTO, designer_reply="changed")))["code"] == "autonomy_unavailable"
+        assert len(model.requests) == 1 + later
+        done = await call(client, "confirm", **ids, **AUTO)
+        assert done["autonomous"] and done["monitor_reviewed"] and done["execution"]["success"]
+        assert model.requests[-1] == model.requests[-2] and POLICY not in str(model.requests)
+        assert len(host.autonomy_history) == 1 and host.granted_runs == int(later)
+        assert identities() == [IDENTITY] * (1 + later)
+
+
+async def test_autonomy_repeat_limit_is_per_pending_card(monitored, model):
+    host = monitored()
+    model.turns.extend([text_turn("No verdict")] * 3 + [reply(**APPROVE)])
+    async with connect(host) as client, connect(host) as other:
+        ids = asked(await call(client, "call", **GRID_CALL))
+        for i in range(3):
+            held = await call(client, "confirm", **ids, **AUTO)
+            assert held["code"] == "monitor_unavailable" and card_ids(held) == ids
+            assert held["autonomy"]["allowed"] == (i < 2)
+            assert len(model.requests) == i + 1 and not identities()
+            if i == 0:
+                await call(other, "confirm", **ids)
+                assert (await call(other, "confirm", **ids, **AUTO))["code"] == "autonomy_unavailable"
+        for _ in range(2):
+            blocked = await call(client, "confirm", **ids, **AUTO)
+            assert blocked["code"] == "autonomy_unavailable" and "Ask the designer" in blocked["next"]
+        assert not identities() and len(model.requests) == 3
+        assert (await call(client, "confirm", **ids, designer_reply="Run once"))["chat_approved"]
+        next_card = asked(await call(client, "call", tool="create_wall", params=WALL))
+        assert (await call(client, "confirm", **next_card, **AUTO))["autonomous"]
+
+
+async def test_two_timed_out_attempts_leave_a_repeatable_autonomy_ticket(monitored, model, monkeypatch):
+    host = monitored(monitor_budget=.15)
+    diagnostics = []
+    monkeypatch.setattr(host.output, "diagnostic", diagnostics.append)
+    model.turns.extend([{"hang": True}, {"hang": True}, reply(**APPROVE)])
+    async with connect(host) as client:
+        ids = asked(await call(client, "call", **GRID_CALL))
+        held = await call(client, "confirm", **ids, **AUTO)
+        assert held["code"] == "monitor_unavailable" and held["monitor_cause"] == "timeout"
+        assert not identities() and held["usage"][0]["calls"] == 2
+        assert len([s for s in diagnostics if "timeout" in s and "characters" in s]) == 2
+        assert (await call(client, "confirm", **ids, **AUTO))["monitor_reviewed"]
+        assert model.requests[0] == model.requests[1] == model.requests[2]
+        assert identities() == [IDENTITY]
+        stats = (await call(client, "status"))["monitor"]
+        assert (stats["calls"], stats["timeouts"], stats["reasks"], stats["approvals"]) == (3, 2, 1, 1)
 
 
 async def test_first_and_later_code_require_expect_and_review(monitored, model, level_counts, revit):

@@ -714,6 +714,22 @@ async def test_batch_argument_hints_keep_the_batch_error_code(server, arguments,
     assert len(result["text"]) <= 600 and "private_" not in str(result)
 
 
+@pytest.mark.parametrize("opt_out", [False, True])
+async def test_considered_example_and_batch_expect_placement(server, opt_out, revit):
+    entry = {"tool": "query_levels", "params": {}}
+    expect = [{"category": "OST_Levels", "unchanged": True}]
+    async with connect(server(no_chat_approval=opt_out)) as client:
+        missing = await call(client, "code", task="test", code="return 1;", description="Read one value.")
+        assert missing["code"] == "invalid_arguments" and "missing field: considered" in missing["text"]
+        assert ('"considered": ["create_wall: cannot create a curved floor"]' in missing["text"]) is not opt_out
+        for batch in ({"calls": [entry], "expect": expect}, {"calls": [dict(entry, expect=expect)]},
+                      {"calls": [entry], "expect": []}, {"calls": [dict(entry, expect=[])]}):
+            result = await call(client, "call", **batch)
+            assert result["code"] == "invalid_args"
+            assert ("only inside an entry that calls a user tool; built-in tools take none" in result["text"]) is not opt_out
+        assert not revit.requests
+
+
 YES = {"accept-yes": ("accept", {"decision": "once"})}
 NOT_YES = {"decline": ("decline", None), "cancel": ("cancel", None), "no-content": ("accept", None),
            "text-true": ("accept", {"decision": "true"}), "one": ("accept", {"decision": 1}),

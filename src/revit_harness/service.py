@@ -131,6 +131,15 @@ class Approvals:
 
 
 @dataclass
+class AutonomyRetry:
+    connection: object
+    text_hash: str
+    policy_hash: str
+    fresh: bool
+    remaining: int = 2
+
+
+@dataclass
 class Proposal:
     card: dict
     language: str | None
@@ -141,7 +150,8 @@ class Proposal:
     caller_code: bool = False
     monitor_rejection: str | None = None
     monitor_unavailable: str | None = None
-    autonomy_blocked: bool = False  # Only a personal decision can release this card, even on another connection.
+    autonomy_blocked: bool = False  # Withhold grants and agent review, even on another connection.
+    autonomy_retry: AutonomyRetry | None = None
     # A reissued identical spec has the same card ID but needs a new decision.
     instance: object = field(default_factory=object, init=False, repr=False, compare=False)
 

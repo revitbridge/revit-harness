@@ -24,6 +24,8 @@ DESCRIPTION_LIMIT = 500      # characters of a written tool's description
 # A code card shows the caller's whole body and names the library versions.
 CODE_CARD_LINES = 120
 CODE_CARD_CHARS = 8000
+CODE_PROBE_LINES = 300
+CODE_PROBE_CHARS = 20_000
 COMBINED_CHARS = CODE_CARD_CHARS + helpers.EXTRA_CHARS
 CODE_LINE_CHARS = 400
 VALUE_CHARS = 4000
@@ -475,13 +477,14 @@ def csharp_lines(code: str) -> list[str]:
     return lines
 
 
-def code_too_long(code):
-    """Why this code cannot be shown whole on a card, or None."""
+def code_too_long(code, *, probe=False):
+    """Check the caller's body before adding any library source."""
+    max_lines, max_chars = (CODE_PROBE_LINES, CODE_PROBE_CHARS) if probe else (CODE_CARD_LINES, CODE_CARD_CHARS)
     lines = csharp_lines(code)
-    if len(lines) > CODE_CARD_LINES:
-        return f"it has {len(lines)} lines; the limit is {CODE_CARD_LINES}. Split the work into smaller tools"
-    if len(code) > CODE_CARD_CHARS:
-        return f"it has {len(code)} characters; the limit is {CODE_CARD_CHARS}. Split the work into smaller tools"
+    if len(lines) > max_lines:
+        return f"it has {len(lines)} lines; the limit is {max_lines}. Split the work into smaller tools"
+    if len(code) > max_chars:
+        return f"it has {len(code)} characters; the limit is {max_chars}. Split the work into smaller tools"
     for number, line in enumerate(lines, 1):
         if len(line) > CODE_LINE_CHARS:
             advice = (f"move the data into a parameter (up to {VALUE_CHARS} characters each) or wrap the line"

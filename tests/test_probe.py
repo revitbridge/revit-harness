@@ -28,6 +28,27 @@ def dry_runs(revit):
     return [r["params"] for r in revit.requests if r["method"] == DRY]
 
 
+async def test_caller_body_limits_for_probes_and_cards(server, compiling, revit):
+    def body(chars):
+        return ("//" + "x" * 397 + "\n") * (chars // 400 - 1) + "return 1; //".ljust(400, "x")
+
+    async with connect(server()) as client:
+        for code in ("//\u2028" * 299 + "return 1;", body(20_000)):
+            result = await call(client, "code", **dict(TITLE, code=code))
+            assert result["rolled_back"] and "card" not in result
+        for probe, chars, lines in ((True, 20_000, 300), (False, 8000, 120)):
+            args = TITLE if probe else ARGS
+            for code, limit in (("//\r\n" * lines + "return 1;", lines), (" " + body(chars), chars),
+                                ("return 1; //".ljust(401, "x"), 400)):
+                failed = await call(client, "code", **dict(args, code=code))
+                assert failed["code"] == "code_too_long" and f"limit is {limit}" in failed["text"]
+                if probe:
+                    assert "card" not in failed["text"] and "may be longer" not in failed.get("next", "")
+                else:
+                    assert "harness_tools with kind helpers" in failed["next"] and "probe may be longer" in failed["next"]
+        assert len(checked(revit)) == len(dry_runs(revit)) == 2
+
+
 @pytest.mark.parametrize("mode,grant", [("ask", False), ("ask", True), ("never", False),
                                         ("client", False), ("auto", False)])
 @pytest.mark.parametrize("route", ["direct", "delegate"])
