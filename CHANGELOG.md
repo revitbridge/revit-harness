@@ -4,6 +4,12 @@
 
 ### Changed
 
+- The monitor trims long reasons, questions and notes and keeps the first
+  three notes. Status counts shortened replies in `monitor.trimmed`.
+  A malformed verdict gets one retry, as for a timeout.
+- Failed count checks report up to five changed categories when known.
+  If a later card for the same tool drops a failed check, the caller gets
+  a hint and the monitor sees the earlier failure.
 - The monitor checks safety and consistency. The caller owns input values
   and can correct or confirm them before execution. Rejections require
   `destructive`, `out_of_scope`, `irreversible`, `mismatch` or `unsafe_code`.
@@ -25,7 +31,11 @@
   `harness_status.monitor` counts questions. Show the designer
   `harness_status.unattended_report` at task end for the last 50 runs
   on this connection, including count checks and changed-element counts.
-- Search 18 versioned C# base helpers with `harness_tools` using `kind: helpers`
+- Read `reference-geometry` with `harness_tools` using `kind: guides` for
+  rules and helper signatures. Writers receive matching rules automatically.
+  Status lists guides fetched in full. Code replies flag likely coordinate
+  literals with a hint.
+- Search versioned C# base helpers with `harness_tools` using `kind: helpers`
   or `all`. Name helpers in `harness_code.uses` for a probe or change. Cards
   show the versions, saved tools pin them, and the monitor sees their source.
   `harness_status.helpers` reports the catalogue count and digest.

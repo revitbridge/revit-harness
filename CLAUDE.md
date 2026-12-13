@@ -24,8 +24,9 @@ uv run revit-harness check --models models.example.yml --harness harness.example
 ## Base helpers
 
 - Load only the packaged `helpers/<name>.yaml` catalogue at startup. Reject
-  malformed records, non-unique or non-prefix-free C# names, missing or cyclic
-  dependencies and sandbox failures. Keep each record to a version, signature,
+  malformed records, duplicate C# names, missing or cyclic dependencies and
+  sandbox failures. Only `OffsetLoop` may prefix `OffsetLoopEach`. Match whole
+  identifier tokens. Keep each record to a version, signature,
   English summary, returns, units, tags, applicability, exclusions, dependencies,
   minimum Revit year (default 2024), complete local function and short example.
   Designer data cannot extend this library.
@@ -44,13 +45,22 @@ uv run revit-harness check --models models.example.yml --harness harness.example
   signatures, summaries and units plus the original library source. Put used
   signatures, summaries, units and bodies after caller code in monitor briefs
   under `trusted library source` as host data.
+- Load the packaged `guides/<name>.yaml` records at startup. Validate every
+  helper reference. Use `harness_tools` with `kind: guides` and `names` to get
+  rules and helper signatures. Track full reads in `harness_status.guides_read`.
+  Use the usual BM25 threshold on trigger phrases to add at most one guide
+  to a writer's prompt. Never put guide text in code or send it to the monitor.
+  For geometry changes, read the model reference in the same code that uses it.
+  Prefer existing loops. Offset, copy or split the geometry and preserve arcs.
+  Use coordinates from the task only if the model has no reference.
 - Do not ship a helper until `uv run scripts/check_helpers.py` passes on real
   Revit. Record each tested year here. Use a small open test project with a
   basic wall, floor type, level and material. Each helper gets a separate
   rollback-only probe. The original 18 v1 checks passed on Revit 2026
   (2026.5), but tested `SetSingleLayer` only on a wall. Its v1 floor call
   failed in use. Verify v2 and the expanded wall and floor checks on Revit
-  before shipping. Revit 2024 and 2025 remain unverified. Simulated runs
+  before shipping. The new geometry checks also await a real run.
+  Revit 2024 and 2025 remain unverified. Simulated runs
   cannot establish geometry correctness.
 
 ## Hard constraints
@@ -147,7 +157,10 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   revisions. Bind tickets to the full spec as before. Apply the designer's
   own valid form or chat answer even if another matching proposal was
   rejected while the question was open.
-  If the monitor is absent, late, cut, malformed or fails, report
+  Trim long reasons and questions to 300 characters and keep the first
+  three notes up to 200 characters each. Count each shortened reply once.
+  Retry malformed verdicts once as for a timeout. If the monitor is absent,
+  late, cut, still malformed or fails, report
   `monitor: "unavailable"` and `monitor_cause`. Require a separate agent review.
   Return `agent_review_required`, then require `harness_confirm` with the
   session id, card id, `review` and reason. Delegate and direct
@@ -268,7 +281,11 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   changes. Preserve the installed pack validator alongside these checks
   in the receipt and ledger. On `expect_mismatch` or `expect_unverified`
   the write stands. Never retry, save or queue it
-  for review. Mark parameterless code with literal element IDs or at least
+  for review. Report up to five changed categories on a mismatch using
+  verified counts and the write's journal interval. If a later card for
+  that tool drops a failed check, tell the caller and include the check
+  and observed changes as `previous_failure` in the monitor brief.
+  Mark parameterless code with literal element IDs or at least
   three coordinates of four or more digits in XYZ calls or array initializers
   as `single_use` in its review row. Keep its
   digest in `single_use_tools.json` and omit it from duplicate candidates
@@ -618,7 +635,7 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   (`allowed`, `why`), `helpers` (`count`, `set`) and `tool_changes`.
   Both include process-wide `monitor` statistics for all attempts
   (`calls`, `approvals`, `rejections`, `questions`, `timeouts`, automatic `reasks`,
-  `median_ms` and `max_ms`).
+  `trimmed`, `median_ms` and `max_ms`).
   When present, `agent_reviewed`, `monitor_reviewed`, `chat_approved`
   and `autonomy_runs` are history arrays. Chat rows contain designer
   decisions (`once` or `conversation`). Autonomy rows record initial,

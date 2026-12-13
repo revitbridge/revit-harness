@@ -15,7 +15,7 @@ from revit_bridge.execution import ExecutionResult
 from revit_bridge.snapshot.project import ProjectSnapshot, take_snapshot
 from revit_bridge.spec.models import TaskSpec
 
-from revit_harness import helpers
+from revit_harness import guides, helpers
 from revit_harness.cards import COMBINED_CHARS
 from revit_harness.errors import ApiError, revit_unreachable
 from revit_harness.call_timing import timed
@@ -260,6 +260,8 @@ def tool_words(text: str):
 
 
 def _frequencies(tool):
+    if isinstance(tool, guides.Guide):
+        return Counter(tool_words(" ".join([tool.name, tool.summary, *tool.when])))
     double = " ".join([tool.name, *(tool.applies_when or ())])
     if isinstance(tool, helpers.Helper):
         normal = " ".join([tool.signature, tool.summary, tool.returns, tool.units, *tool.tags])
@@ -277,10 +279,10 @@ class ToolSearch:
 
 
 def healthy(tool):
-    return isinstance(tool, helpers.Helper) or tool.failure_count < 2 and not tool.validation_errors
+    return isinstance(tool, (helpers.Helper, guides.Guide)) or tool.failure_count < 2 and not tool.validation_errors
 
 
-def ranked_tools(tools, query: str) -> ToolSearch:
+def ranked_tools(tools, query: str, *, triggers_only=False) -> ToolSearch:
     """BM25 over the eligible packs, breaking ties by name. Only positive scores are suggestions."""
     wanted = set(tool_words(query))
     folded = query.casefold()
@@ -289,10 +291,10 @@ def ranked_tools(tools, query: str) -> ToolSearch:
     hidden = 0
     for tool in tools:
         if (not healthy(tool)
-                or any(phrase.casefold() in folded for phrase in tool.not_for or () if phrase.strip())):
+                or any(phrase.casefold() in folded for phrase in getattr(tool, "not_for", ()) or () if phrase.strip())):
             hidden += 1
             continue
-        counts = _frequencies(tool)
+        counts = Counter(tool_words(" ".join(tool.when))) if triggers_only else _frequencies(tool)
         frequency.update(counts.keys())
         documents.append((tool, counts))
     n = len(documents)

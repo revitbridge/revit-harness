@@ -97,7 +97,7 @@ async def test_monitor_failure_needs_personal_answer(monitored, model, later, re
     host = monitored()
     if later:
         model.turns.append(reply(**APPROVE))
-    model.turns.append(reply(**REJECT) if reject else text_turn("No verdict"))
+    model.turns.extend([reply(**REJECT)] if reject else [text_turn("No verdict")] * 2)
     async with connect(host) as client:
         ids = asked(await call(client, "call", tool="create_wall", params=WALL))
         held = await call(client, "confirm", **ids, **AUTO)
@@ -113,7 +113,7 @@ async def test_monitor_failure_needs_personal_answer(monitored, model, later, re
             assert held["monitor"] == "unavailable" and held["monitor_cause"] == "malformed"
         for attempt in (REVIEW, AUTO if reject else dict(AUTO, designer_reply="different policy")):
             assert card_ids(await call(client, "confirm", **ids, **attempt)) == ids
-        assert len(model.requests) == 1 + later and identities() == [IDENTITY] * later
+        assert len(model.requests) == (1 if reject else 2) + later and identities() == [IDENTITY] * later
         assert not host.granted_runs and not host.agent_reviewed
         assert (await call(client, "confirm", **ids, designer_reply="Run once"))["chat_approved"]
         assert identities()[0] == "designer:mcp-chat"
@@ -124,7 +124,7 @@ async def test_identical_autonomy_repeat_can_recover_without_renewing_a_later_gr
     host = monitored()
     if later:
         model.turns.append(reply(**APPROVE))
-    model.turns.extend([text_turn("No verdict"), reply(**APPROVE)])
+    model.turns.extend([text_turn("No verdict")] * 2 + [reply(**APPROVE)])
     async with connect(host) as client:
         ids = asked(await call(client, "call", tool="create_wall", params=WALL))
         held = await call(client, "confirm", **ids, **AUTO)
@@ -136,7 +136,7 @@ async def test_identical_autonomy_repeat_can_recover_without_renewing_a_later_gr
         assert "repeat harness_confirm" in held["next"]
         assert (await call(client, "confirm", **ids, **REVIEW))["code"] == "monitor_unavailable"
         assert (await call(client, "confirm", **ids, **dict(AUTO, designer_reply="changed")))["code"] == "autonomy_unavailable"
-        assert len(model.requests) == 1 + later
+        assert len(model.requests) == 2 + later and held["monitor_cause"] == "malformed"
         done = await call(client, "confirm", **ids, **AUTO)
         assert done["autonomous"] and done["monitor_reviewed"] and done["execution"]["success"]
         assert model.requests[-1] == model.requests[-2] and POLICY not in str(model.requests)
@@ -146,21 +146,21 @@ async def test_identical_autonomy_repeat_can_recover_without_renewing_a_later_gr
 
 async def test_autonomy_repeat_limit_is_per_pending_card(monitored, model):
     host = monitored()
-    model.turns.extend([text_turn("No verdict")] * 3 + [reply(**APPROVE)])
+    model.turns.extend([text_turn("No verdict")] * 6 + [reply(**APPROVE)])
     async with connect(host) as client, connect(host) as other:
         ids = asked(await call(client, "call", **GRID_CALL))
         for i in range(3):
             held = await call(client, "confirm", **ids, **AUTO)
             assert held["code"] == "monitor_unavailable" and card_ids(held) == ids
             assert held["autonomy"]["allowed"] == (i < 2)
-            assert len(model.requests) == i + 1 and not identities()
+            assert len(model.requests) == 2 * (i + 1) and not identities()
             if i == 0:
                 await call(other, "confirm", **ids)
                 assert (await call(other, "confirm", **ids, **AUTO))["code"] == "autonomy_unavailable"
         for _ in range(2):
             blocked = await call(client, "confirm", **ids, **AUTO)
             assert blocked["code"] == "autonomy_unavailable" and "Ask the designer" in blocked["next"]
-        assert not identities() and len(model.requests) == 3
+        assert not identities() and len(model.requests) == 6
         assert (await call(client, "confirm", **ids, designer_reply="Run once"))["chat_approved"]
         next_card = asked(await call(client, "call", tool="create_wall", params=WALL))
         assert (await call(client, "confirm", **next_card, **AUTO))["autonomous"]

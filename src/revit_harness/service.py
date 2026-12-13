@@ -871,6 +871,8 @@ class Service:
             summary.update(state="partial", next=f"Entry {failed} did not run; see results[{failed - 1}].error "
                            f"(zero-based index). {kept}{remaining}{advice}")
         elif failed and failure["error"].get("error") in ("expect_mismatch", "expect_unverified"):
+            if changes := failure["error"].get("changed_instead"):
+                summary["text"] += " changed instead: " + ", ".join(changes)
             remaining = " " + entry_outcome(failed + 1, count, "not run") if failed < count else ""
             summary.update(state="partial", next=f"Entry {failed} ran. Check the category counts with the designer "
                            f"before correcting the change. Do not repeat the write.{remaining}")

@@ -191,7 +191,6 @@ async def test_rejection_persists_until_designer_approves_once(monitored, model,
 @pytest.mark.parametrize("bad,cause", [
     (text_turn(json.dumps(APPROVE)), "malformed"),
     (reply(verdict="approve", reason="short"), "malformed"),
-    (reply(verdict="approve", reason="x" * 301), "malformed"),
     (reply(**APPROVE, grant=True), "malformed"),
     (tool_turn(("monitor", APPROVE), ("monitor", APPROVE)), "malformed"),
     ({"tool_calls": [{"name": "monitor", "raw": '{"verdict":'}]}, "malformed"),
@@ -204,7 +203,7 @@ async def test_rejection_persists_until_designer_approves_once(monitored, model,
 async def test_unavailable_needs_separate_review(monitored, model, bad, cause):
     host = monitored(monitor_budget=.08 if cause == "timeout" else 20)
     host.grants.add("*")
-    attempts = 2 if cause in ("timeout", "provider_error") else 1
+    attempts = 2 if cause in ("timeout", "provider_error", "malformed") else 1
     if bad:
         model.turns.extend([bad] * attempts)
     async with connect(host, accepting([])) as client:
@@ -294,7 +293,7 @@ async def test_reask_has_own_usage_and_one_execution(monitored, model, tmp_path,
     model.turns.extend([fail, reply(**APPROVE), reply(**REJECT)])
     async with connect(host, accepting([])) as client, connect(host) as other:
         assert (await call(client, "status"))["monitor"] == dict.fromkeys(
-            ["calls", "approvals", "rejections", "questions", "timeouts", "reasks", "median_ms", "max_ms"], 0)
+            ["calls", "approvals", "rejections", "questions", "timeouts", "reasks", "trimmed", "median_ms", "max_ms"], 0)
         done = await call(client, "call", **DERIVED)
         assert done["monitor_reviewed"] and done["execution"]["success"]
         assert done["usage"][0]["calls"] == 2 and done["usage"][0]["output"] is None
@@ -309,7 +308,7 @@ async def test_reask_has_own_usage_and_one_execution(monitored, model, tmp_path,
         assert len(model.requests) == 3 and identities() == [IDENTITY]
         times = [r["ms"] for r in host.trace.rows]
         expected = dict(calls=3, approvals=1, rejections=1, questions=0, timeouts=int(failure == "timeout"), reasks=1,
-                        median_ms=median(times), max_ms=max(times))
+                        trimmed=0, median_ms=median(times), max_ms=max(times))
         assert (await call(other, "status"))["monitor"] == expected
         assert (await call(client, "status", session_id=done["session_id"]))["monitor"] == expected
 

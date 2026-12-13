@@ -1,0 +1,20 @@
+name: CopyBy
+version: 1
+signature: "ICollection<ElementId> CopyBy(Document d, ElementId id, double dxMm, double dyMm, double dzMm)"
+summary: "Copy one element by a translation and return the new element ids."
+returns: "All ids returned by Revit, including any copied dependants."
+units: "Translation components in mm."
+tags: [copy, translate, duplicate, element]
+applies_when: ["Make a translated copy in the same document"]
+not_for: ["copy between documents"]
+needs: [Ft]
+revit: 2024
+body: |-
+  ICollection<ElementId> CopyBy(Document d, ElementId id, double dxMm, double dyMm, double dzMm)
+  {
+    var shift = new XYZ(Ft(dxMm), Ft(dyMm), Ft(dzMm));
+    return ElementTransformUtils.CopyElements(d, new List<ElementId> { id }, shift);
+  }
+example: |-
+  var copies = CopyBy(document, wall.Id, offsetMm, 0, 0);
+  return copies.Select(id => id.Value).ToList();

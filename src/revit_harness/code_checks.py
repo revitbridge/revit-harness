@@ -1,13 +1,64 @@
 """Count expectations on an approved code or user tool call, including its single ledger record."""
+from collections import Counter
+
+from revit_bridge.snapshot.query import CATEGORY_RE
 from revit_bridge.validators import Check, ValidationReport, ValidatorError, get_validator
 
 from revit_harness.cards import Added, Deleted
-from revit_harness.read_client import ClientAdapter
+from revit_harness.document_changes import document_changes, document_state
+from revit_harness.read_client import ClientAdapter, StampedClient
 
 
 def expected_counts(spec):
     return [{"category": item.category, "expected": item.added if isinstance(item, Added)
-             else -item.deleted if isinstance(item, Deleted) else 0} for item in spec.expect]
+             else -item.deleted if isinstance(item, Deleted) else 0} for item in spec.expect or ()]
+
+
+async def _added_categories(client, writes, before, after):
+    """Resolve only this write's journal ids. A deleted id cannot be looked up after the write."""
+    if not after or not after.same_document(before) or after.change_seq <= before.change_seq:
+        return {}
+    report = await document_changes(client, before.change_seq, after, writes)
+    if (not report or not report.same_project(after) or not report.complete
+            or any(change.truncated for change in report.changes)):
+        return {}
+    ids = set()
+    for change in report.changes:
+        if not ids.issuperset(change.deleted):
+            # A pre-existing element disappeared. Additions alone cannot prove a net delta.
+            return {}
+        ids.difference_update(change.deleted)
+        ids.update(change.added)
+    if not ids or len(ids) > 2000 or any(not 0 < i < 2**63 for i in ids):
+        return {}
+    reader = StampedClient(client, expected=after.document_id)
+    counts = Counter()
+    ids = sorted(ids)
+    for start in range(0, len(ids), 100):
+        batch = ids[start:start + 100]
+        code = "var addedIds = new long[] { " + ", ".join(map(str, batch)) + """ };
+return addedIds.Select(id => document.GetElement(new ElementId(id)))
+    .Where(e => e != null && !(e is ElementType) && e.Category != null)
+    .Select(e => ((BuiltInCategory)e.Category.Id.Value).ToString()).ToList();"""
+        answer = await reader.send_code(code)
+        rows = answer.result
+        if not answer.success or not isinstance(rows, list) or len(rows) > len(batch):
+            return {}
+        counts.update(c for c in rows if isinstance(c, str) and CATEGORY_RE.fullmatch(c))
+    return counts if after.same_project(await document_state(client, writes)) else {}
+
+
+async def changed_instead(client, writes, before, after, checks):
+    try:
+        changes = await _added_categories(client, writes, before, after)
+    except Exception:
+        # Diagnostics must never hide an executed write or change its verdict.
+        changes = {}
+    for row in checks:
+        if row["actual"] is not None:
+            changes[row["category"]] = row["actual"]
+    ordered = sorted(changes.items(), key=lambda pair: (-abs(pair[1]), pair[0]))
+    return [f"{name} {delta:+d}" for name, delta in ordered if delta][:5]
 
 
 def change_counts(raw):

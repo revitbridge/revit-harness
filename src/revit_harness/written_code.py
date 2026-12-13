@@ -24,8 +24,8 @@ from revit_bridge.revit import sandbox
 from revit_harness import code_literals, evolution, helpers, monitor
 from revit_harness.approval import check_prompt_size
 from revit_harness.cards import (
-    CODE_CARD_CHARS, COMBINED_CHARS, DESCRIPTION_LIMIT, EXPECT_HELP, TASK_LIMIT, CodeSpec, Expectations, code_too_long,
-    _readable, careful_code, one_line, single_card, value_size_problems,
+    CODE_CARD_CHARS, CODE_PROBE_CHARS, COMBINED_CHARS, DESCRIPTION_LIMIT, EXPECT_HELP, TASK_LIMIT, CodeSpec,
+    Expectations, _readable, careful_code, code_too_long, one_line, single_card, value_size_problems,
 )
 from revit_harness.errors import ApiError
 from revit_harness.lean_spec import ToolOutcome
@@ -436,7 +436,7 @@ def hard_coded_targets(code, parameters):
     return not parameters and bool(_target_sites(code))
 
 
-def _target_sites(code, declared=()):
+def _target_sites(code, declared=(), *, coordinates_only=False):
     """Remember all originally flagged positions so a partially mapped group stays single-use."""
     tokens = [t for t in code_literals.tokens(code) if t.context == CODE or t.context.endswith("literal")]
     words = [code[t.start:t.end] for t in tokens]
@@ -446,7 +446,7 @@ def _target_sites(code, declared=()):
     for i, word in enumerate(words):
         previous = words[i - 1] if i else ""
         if word == "(":
-            if i and _literal_element_id(words, literals, i):
+            if not coordinates_only and i and _literal_element_id(words, literals, i):
                 arg = i + (3 if previous == "ById" else 1)
                 arg += words[arg] in ("+", "-")
                 if arg not in literals or not any(m[1] in declared for m in PLACEHOLDER_RE.finditer(words[arg])):
@@ -467,6 +467,16 @@ def _target_sites(code, declared=()):
     if len(coordinates) >= 3:
         targets.update(coordinates)
     return targets
+
+
+def flagged_coordinates(template):
+    """A hint must never change the result of checking an invalid or oversized submission."""
+    if len(template) > CODE_PROBE_CHARS:
+        return False
+    try:
+        return bool(_target_sites(template, coordinates_only=True))
+    except (ValueError, RecursionError):
+        return False
 
 
 def scene_literals(code, declared=()):
@@ -766,6 +776,20 @@ _APPLICATIONS = {"Application", "UIApplication"}
 _ASSIGNMENTS = {"=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=", ">>>=", "??=", "++", "--"}
 
 
+def probe_careful(source):
+    """Only a resolved package pin can account for temporary room cleanup.
+
+    Keep caller text (including pasted library source) and all dependencies under
+    the usual check. The sandbox and external-effect lexer still see every line.
+    """
+    trusted = helpers.catalogue.versions.get(("CircuitLoops", 1))
+    if trusted is None or not any(h is trusted and h.name == "CircuitLoops" and h.version == 1
+                                  for h in source.functions):
+        return careful_code(source.code)
+    rest = tuple(h for h in source.functions if h is not trusted)
+    return careful_code(helpers.Source(source.body, rest).code)
+
+
 def _probe_effect(code):
     # Tokenize only executable spans, preserving separators and skipping comments, strings and directives.
     # Decode identifier escapes after lexing so escaped quotes in string data cannot create code.
@@ -844,7 +868,7 @@ async def _review(request, *, probe=False) -> RenderedCode | ToolOutcome:
         return refused("code_too_long", f"Code with helpers exceeds {COMBINED_CHARS} characters.")
     if source.functions and secret_in(combined, current().known_secrets()):
         return refused("secret_in_code", "The combined source contains a configured key value.")
-    if probe and (why := careful_code(combined)):
+    if probe and (why := probe_careful(source)):
         return refused("probe_refused", f"A probe is for reading. It cannot run {why}.", reason=why)
     for body in dict.fromkeys((helpers.Source(inline, source.functions).code, combined)):
         safe, warnings = await asyncio.to_thread(sandbox.review, body)

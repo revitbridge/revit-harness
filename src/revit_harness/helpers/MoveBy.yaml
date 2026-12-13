@@ -1,0 +1,20 @@
+name: MoveBy
+version: 1
+signature: "void MoveBy(Document d, ElementId id, double dxMm, double dyMm, double dzMm)"
+summary: "Move an element in place by a translation."
+returns: "Nothing. Revit reports any move failure."
+units: "Translation components in mm."
+tags: [move, translate, element]
+applies_when: ["Change an element's position without replacing it"]
+not_for: ["copy elements"]
+needs: [Ft]
+revit: 2024
+body: |-
+  void MoveBy(Document d, ElementId id, double dxMm, double dyMm, double dzMm)
+  {
+    var shift = new XYZ(Ft(dxMm), Ft(dyMm), Ft(dzMm));
+    ElementTransformUtils.MoveElement(d, id, shift);
+  }
+example: |-
+  MoveBy(document, wall.Id, offsetMm, 0, 0);
+  return wall.Id.Value;

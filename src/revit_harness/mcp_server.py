@@ -20,7 +20,9 @@ from mcp.shared.exceptions import NoBackChannelError
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 from revit_bridge.spec.models import projection_hash
 
-from revit_harness import __version__, cli, generalize, generalize_store, helpers, monitor, new_tools, window, written_code
+from revit_harness import (
+    __version__, cli, generalize, generalize_store, guides, helpers, monitor, new_tools, window, written_code,
+)
 from revit_harness.approval import _prompt_field, _prompt_redact, approval_prompt
 from revit_harness.call_timing import call_times, entry_timing, phase, timed
 from revit_harness.clients import MONITOR_REVIEW, ClientAdapter, adapter_for
@@ -28,13 +30,13 @@ from revit_harness.config_file import ConfigError
 from revit_harness.console import Output
 from revit_harness.context import RawContext, context_error
 from revit_harness.document_changes import DocumentStamp, read_status
-from revit_harness.code_checks import change_counts
+from revit_harness.code_checks import change_counts, expected_counts
 from revit_harness.driver import raise_for_status, repeat_advice
 from revit_harness.cards import (
     CODE_CARD_LINES, CODE_LIMITS, CODE_PROBE_LINES, EXPECT_HELP, VALUE_LIMITS, CodeSpec, Expectations, OpenViewSpec,
     bound_card, bound_prompt,
     careful_code, code_deletes, code_lingers, code_opaque, compact, csharp_lines, escape_controls, line_json,
-    one_line, positive_zeros, wrapped_field,
+    one_line, positive_zeros, stored_spec, wrapped_field,
 )
 from revit_harness.errors import ApiError
 from revit_harness.events import TOOL_ERROR_TEXT
@@ -98,7 +100,19 @@ INSTRUCTIONS_020 = DIRECT_ROUTING + DIRECT_APPROVAL + DIRECT_REVIEW_AND_CODE + (
     "6. Results. Report element ids and what the harness returned; do not invent values. Give values in each "
     "tool's declared units. Every result that needs a next step says so in its next field."
 )
-INSTRUCTIONS = DIRECT_ROUTING + CHAT_APPROVAL + DIRECT_REVIEW_AND_CODE + (
+GUIDE_ADVICE = ("Before writing code that creates or changes geometry, read reference-geometry "
+                "with harness_tools (kind guides).")
+GUIDE_DESCRIPTION = "Before geometry edits or creation, read reference-geometry with harness_tools (kind guides)."
+COORDINATE_HINT = ("These values look like coordinates typed from the model, so derive them from the elements "
+                   "as shown in the reference-geometry guide.")
+DROPPED_HINT = "This card drops a check that failed earlier for the same tool, so explain why in the code and description."
+INSTRUCTIONS = DIRECT_ROUTING + CHAT_APPROVAL + (
+    "3. agent_review_required. Check the exact tool, values and elements against the request. "
+    "If they match, call harness_confirm with session_id, card_id, review \"approve\" and a review_reason. "
+    "Otherwise call harness_decline and say why.\n"
+    "4. Written code. " + GUIDE_ADVICE + " Submit a C# method body ending in return. Only document and parameters "
+    "are in scope in an open transaction. Give defaults and list tools considered. "
+    "Success saves the code as a new tool. Continue, do not stop to report it.\n"
     "5. End of task. For any new_tools, call harness_review_tools once before your final summary. "
     "The designer picks what to keep. List each change you approved by review and why. "
     "Report the harness's results and checks in text and do not write scripts or render images, "
@@ -145,7 +159,7 @@ DELEGATE_INSTRUCTIONS = (
     "review_reason only for an exact match. Otherwise call harness_decline and say why. If any result has "
     "new_tools, call harness_review_tools once before the final summary. " + DELEGATE_REPORT
     + " Report the result, element IDs and values in the tool's declared units. List each change you approved "
-    "by review and why. " + REPORT_NEXT
+    "by review and why. " + REPORT_NEXT + " " + GUIDE_ADVICE
 )
 
 
@@ -650,8 +664,8 @@ class Tools(Arguments):
     task: str | None = Field(None, max_length=600, description="Designer request in any language. A configured "
                              "monitor can pick up to three installed tools.")
     wait_s: int | None = Field(None, ge=1, le=30, description="With names, wait up to 30 seconds for generalization.")
-    kind: Literal["tools", "helpers", "all"] = Field("tools", description="Search installed tools, base helpers "
-        "for written code, or both. Use detail full or names for helper source and examples.")
+    kind: Literal["tools", "helpers", "guides", "all"] = Field("tools", description="Search installed tools, base "
+        "helpers, writing guides or all three. Use names for helper source or guide rules and helper signatures.")
 
 
 class ReviewTools(Arguments):
@@ -753,6 +767,10 @@ HELPER_ROW = {"type": "object", "required": ["kind", "name", "signature", "summa
               "properties": {"kind": {"const": "helper"}, "version": {"type": "integer"},
                              **{key: {"type": "string"} for key in
                                 ("name", "signature", "summary", "units", "body", "example")}}}
+GUIDE_ROW = {"type": "object", "required": ["kind", "name", "summary"],
+             "properties": {"kind": {"const": "guide"}, "name": {"type": "string"}, "summary": {"type": "string"},
+                            "version": {"type": "integer"}, "when": NAMES, "rules": NAMES, "helpers": NAMES,
+                            "signatures": {"type": "object", "additionalProperties": {"type": "string"}}}}
 TOOLS_RESULT = {
     "type": "object",
     "required": ["tools", "total", "matched", "text"],
@@ -982,6 +1000,7 @@ class MCPHost:
         self.route = built.route
         self.mode = options.confirm
         self.chat_approval = built.chat_approval
+        self.guide_catalogue = self.chat_approval or self.route == "delegate"
         self.chat_grant = built.chat_grant
         self.no_autonomy = getattr(options, "no_autonomy", False)
         self.generalize = not getattr(options, "no_generalize", False)
@@ -991,6 +1010,8 @@ class MCPHost:
         self.project_grants = ProjectGrants()
         self.agent_reviewed = []  # careful changes run on the calling agent's review, this process only
         self.monitor_reviewed = []
+        self.guides_read = set()
+        self.previous_failures = {}
         self.chat_approved = []
         self.chat_connections = WeakSet()  # a decline affects every connection without retaining closed ones
         self.excluded = None
@@ -1032,10 +1053,15 @@ class MCPHost:
         state = self.context.get().lifespan_context
         if not batch or batch["index"] == 1:
             state.executed_cards += 1
+        tool = spec.save.name if isinstance(spec, CodeSpec) else spec.execution_projection().get("tool", "open_view")
+        if receipt.get("error") == "expect_mismatch":
+            failed = [row for row in receipt["checks"] if not row["passed"] and row["actual"] is not None]
+            self.previous_failures[tool] = (failed, receipt["changed_instead"])
+        elif receipt.get("success") and tool in self.previous_failures and not self.dropped_checks(spec, tool):
+            del self.previous_failures[tool]
         if who not in UNATTENDED:
             return
         box = self.asking.get()
-        tool = spec.save.name if isinstance(spec, CodeSpec) else spec.execution_projection().get("tool", "open_view")
         row = {"time": datetime.now(timezone.utc).isoformat(timespec="seconds"), "tool": tool,
                "task": one_line(audit.task or spec.task, 600), "confirmed_by": who,
                "monitor_reason": box["reviewed"]["reason"] if box.get("monitor_approved") else None,
@@ -1046,6 +1072,17 @@ class MCPHost:
         interval = self.h.ports.writes.history.interval(before, after) if isinstance(before, DocumentStamp) else None
         state.unattended.append((self.redactor.clean(row), interval))
         state.unattended_count += 1
+
+    def dropped_checks(self, spec, tool):
+        if isinstance(spec, BatchSpec):
+            return [dict(item, entry=i) for i, entry in enumerate(spec.entries, 1)
+                    for item in self.dropped_checks(entry.spec, entry.spec.action.tool)]
+        if tool not in self.previous_failures:
+            return []
+        failed, changes = self.previous_failures[tool]
+        kept = expected_counts(spec)
+        return [dict(tool=tool, check=row, changed_instead=changes) for row in failed
+                if {"category": row["category"], "expected": row["expected"]} not in kept]
 
     def prompt_available(self):
         ctx = self.context.get()
@@ -1127,6 +1164,10 @@ class MCPHost:
             # One flat object: clients that turn the schema into their own tool declaration
             # dropped every field outside an allOf, so their model never saw "message".
             schema = model.model_json_schema()
+            if model is Tools and not self.guide_catalogue:
+                schema["properties"]["kind"].update(enum=["tools", "helpers", "all"], description=(
+                    "Search installed tools, base helpers for written code, or both. "
+                    "Use detail full or names for helper source and examples."))
             if model is Code:
                 # The flat schema lists only unconditional requirements. Code still checks all card fields.
                 schema["required"] = ["task", "code"]
@@ -1143,7 +1184,7 @@ class MCPHost:
             if self.route == "delegate":
                 description = DELEGATE_DESCRIPTIONS.get(model, description)
             if model is Code and self.chat_approval:
-                description = CODE_SIZE_ADVICE + " " + description + " " + HELPER_DESCRIPTION
+                description = " ".join((CODE_SIZE_ADVICE, description, HELPER_DESCRIPTION, GUIDE_DESCRIPTION))
             description += " " + RULE
             if model in (Tools, Code, Call):
                 limits = VALUE_LIMITS if model is Call else VALUE_LIMITS + " " + CODE_LIMITS
@@ -1199,6 +1240,18 @@ class MCPHost:
                     properties["ask_with"] = {"type": "string"}
                 output = {**output, "properties": properties}
             output = {**output, "properties": {**output["properties"], "notice": {"type": "string"}}}
+            props = output["properties"]
+            if self.guide_catalogue and model is Tools:
+                for key in ("tools", "nearest"):
+                    rows = props[key]
+                    props[key] = {**rows, "items": {"oneOf": [*rows["items"]["oneOf"], GUIDE_ROW]}}
+            if self.guide_catalogue and model is Status:
+                props["guides_read"] = NAMES
+                stats = props["monitor"]
+                props["monitor"] = {**stats, "required": [*MONITOR_FIELDS, "trimmed"],
+                                    "properties": {**stats["properties"], "trimmed": {"type": "integer"}}}
+            if self.guide_catalogue and model in (Call, Code, Confirm, ChatConfirm):
+                props["hint"] = {"type": "string"}
             hints = types.ToolAnnotations(read_only_hint=model in (Status, Tools),
                                           destructive_hint=issubclass(model, (Confirm, Call, Code, ReviewTools)))
             tools.append(types.Tool(name=name, description=description, input_schema=schema,
@@ -1346,6 +1399,7 @@ class MCPHost:
                 result["auto"] = {"budget": self.budget.limit, "used": self.budget.used}
             if isinstance(args, Status) and result.get("state") != "error":
                 result["helpers"] = helpers.catalogue.status
+                result["guides_read"] = sorted(self.guides_read)
                 result["monitor"] = await asyncio.to_thread(self.trace.monitor_status)
                 result.update(route=self.route, planner_code=self.h.options.entry.planner_code, client_adapter=adapter.key)
                 result.update(chat_approval=self.chat_approval, chat_grant=self.chat_grant, autonomy_access=self.autonomy())
@@ -1906,6 +1960,15 @@ class MCPHost:
             if checks := (result.get("execution") or {}).get("checks"):
                 result["checks"] = checks
             if card := result.get("card"):
+                if (self.previous_failures and "dropped_checks" not in self.asking.get()
+                        and isinstance(args, (Call, Code, Request, Answer)) and result["state"] == "card"):
+                    # Planner and batch proposals can return before a confirmation prompt.
+                    proposal, _ = self.service.review_context(sid)
+                    if proposal:
+                        raw = proposal.card["spec"]
+                        spec = BatchSpec.model_validate(raw) if raw.get("kind") == "batch" else stored_spec(raw)
+                        name = spec.save.name if isinstance(spec, CodeSpec) else raw.get("action", {}).get("tool")
+                        self.asking.get()["dropped_checks"] = self.dropped_checks(spec, name)
                 if isinstance(args, (Request, Answer)) and await self.wide_scope(ctx, 1):
                     self.asking.get()["suggest_context"] = True
                 try:
@@ -1983,13 +2046,21 @@ class MCPHost:
             result["monitor_notes"] = notes
         if self.asking.get().get("suggest_context"):
             result["next"] = " ".join(filter(None, (result.get("next"), CONTEXT_NEXT)))
+        hints = []
+        if isinstance(args, Code) and written_code.flagged_coordinates(args.code):
+            hints.append(COORDINATE_HINT)
+        if self.asking.get().get("dropped_checks"):
+            hints.append(DROPPED_HINT)
+        if hints:
+            result["hint"] = " ".join(hints)
         result["usage"] = self.trace.totals(sid, after_turn=before if not isinstance(args, Status) else 0) if sid else []
         return result
 
     async def select_tools(self, args):
         if args.names and args.query is not None:
             raise ApiError(422, "invalid_arguments", "Use names or query, not both.")
-        if args.task and getattr(self.h.ports.models, "monitor_configured", False):
+        if (args.task and args.kind != "guides" and not args.names
+                and getattr(self.h.ports.models, "monitor_configured", False)):
             catalogue = await asyncio.to_thread(self.tools, args, catalogue=True)
             async with self.h.bound():
                 answer, _ = await monitor.ask("select", {"task": args.task, "catalogue": catalogue},
@@ -2000,23 +2071,33 @@ class MCPHost:
                 picks = {p.name: p.why for p in answer.picks if p.name in eligible}
                 result = await asyncio.to_thread(self.tools, args, picks=picks)
                 result.update(picked_by="monitor", none_fit=not result["tools"],
-                              picks=[{"name": t["name"], "why": picks[t["name"]]} for t in result["tools"]])
+                              picks=[{"name": t["name"], "why": picks[t["name"]]} for t in result["tools"]
+                                     if t.get("kind") != "guide"])
+                self.remember_guides(result)
                 if result["none_fit"]:
                     result["next"] = PROBE_ADVICE
                     if args.kind != "helpers":
                         result["next"] += "\n" + HELPER_ADVICE
                 return result
         result = await asyncio.to_thread(self.tools, args)
+        self.remember_guides(result)
         result["picked_by"] = "lexical"
         return result
+
+    def remember_guides(self, result):
+        self.guides_read.update(t["name"] for t in result["tools"] if t.get("kind") == "guide" and "rules" in t)
 
     def tools(self, args, *, catalogue=False, picks=None):
         """The installed tools as a calling agent needs them. Reads pack files only."""
         revit = self.h.ports.revit
-        installed = [] if args.kind == "helpers" else revit.store.list_tools()
+        installed = revit.store.list_tools() if args.kind in ("tools", "all") else []
         single = new_tools.single_use_names(getattr(revit, "new_tools", None), revit.store, installed)
-        if args.kind != "tools":
+        if args.kind in ("helpers", "all"):
             installed = [*installed, *helpers.catalogue.latest.values()]
+        # Guide selection is lexical even when a monitor picks tools from the same query.
+        include_guides = args.kind == "guides" or args.kind == "all" and self.guide_catalogue
+        if include_guides and not catalogue:
+            installed = [*installed, *guides.catalogue.values()]
         query = " ".join((args.query or (args.task if not args.names else "") or "").split())
         by_name = {tool.name.casefold(): tool for tool in installed}
         exact = by_name.get(query.casefold().replace(" ", "_"))
@@ -2027,6 +2108,8 @@ class MCPHost:
             ranked = ranked_tools(visible, args.task).ranked
             eligible = {t.name: t for t in ranked}
             matched = ranked if catalogue else [eligible[name] for name in picks if name in eligible]
+            if picks is not None and include_guides:
+                matched.extend(ranked_tools(guides.catalogue.values(), args.task).matches)
         elif args.names:
             matched = [by_name[name.casefold()] for name in args.names if name.casefold() in by_name]
             extra["unknown"] = [name for name in args.names if name.casefold() not in by_name]
@@ -2039,15 +2122,16 @@ class MCPHost:
                 matched = search.matches
                 extra["hidden_unhealthy"] = search.hidden_unhealthy
             else:
-                matched = sorted(visible, key=lambda tool: tool.name)
+                matched = sorted(visible, key=lambda tool: (not isinstance(tool, guides.Guide), tool.name))
 
         excluded = self.exclusions() or ()
         records = self.review_records()
         pending, _ = records
 
         def listing(tool, brief):
-            if isinstance(tool, helpers.Helper):
-                full = bool(args.names or picks is not None or "detail" in args.model_fields_set and args.detail == "full")
+            if isinstance(tool, (helpers.Helper, guides.Guide)):
+                full = bool(args.names or picks is not None and isinstance(tool, helpers.Helper)
+                            or "detail" in args.model_fields_set and args.detail == "full")
                 return tool.row(full=full and not catalogue and not brief)
             status = self.user_review(tool.name, records)
             why = self.careful(None, tool.name, status)
@@ -2094,17 +2178,21 @@ class MCPHost:
         shown = f"{len(rows)} of {len(matched)} {kind} tools"
         text = (f"{shown}. {VALUE_LIMITS} {CODE_LIMITS} Call one with harness_call and its declared parameters. "
                 "If none fits, write the code and submit it with harness_code.")
-        if args.kind != "tools":
+        if args.kind in ("helpers", "all"):
             label = "helpers" if args.kind == "helpers" else "tools and helpers"
+            if include_guides:
+                label = "tools, helpers and guides"
             text = (f"{len(rows)} of {len(matched)} {kind} {label}. Call helpers in written code and list "
                     "their names in uses. Use detail full or names for source and examples.")
+        if args.kind == "guides":
+            text = "\n".join(f"{row['name']} - {row['summary']}" for row in rows) or "No matching guides."
         result = {"tools": rows, "total": len(installed), "matched": len(matched), "text": text, **extra}
         if search and not matched:
             result.update(none_fit=True, nearest=[listing(tool, True) for tool in search.nearest],
                           next="No installed tool matches these words. Check nearest. If none fits, write the code "
                                "with harness_code and list those tools in considered. " + PROBE_ADVICE)
-            if args.kind == "helpers":
-                result["next"] = "Check nearest or list helpers without a query."
+            if args.kind in ("helpers", "guides"):
+                result["next"] = f"Check nearest or list {args.kind} without a query."
             else:
                 result["next"] += "\n" + HELPER_ADVICE
         elif search and len(line_json(result)) > 20_000:
@@ -2381,6 +2469,7 @@ class MCPHost:
         try:
             brief = await asyncio.to_thread(monitor.review_brief, spec, tool, exchange.why if exchange else why, session,
                                             prior_probes=exchange.probes if exchange else (),
+                                            dropped=box.get("dropped_checks"),
                                             planner=not structured and not proposal.caller_code)
         except monitor.OversizedCard:
             answer, cause = HostBlock(monitor.TOO_LARGE), None
@@ -2513,6 +2602,7 @@ class MCPHost:
             if self.route == "direct" and proposal.caller_code:
                 careful = careful or "written code"
         box["prompt_hash"] = prompt_hash(self.redactor.clean_text(prompt))
+        box["dropped_checks"] = self.dropped_checks(spec, tool)
         name_limited = (isinstance(spec, CodeSpec) and ctx.lifespan_context.code_rejections.get(tool, 0) >= 3
                         and isinstance(origin, Code) and not box.get("resume_card"))
         personal = bool(rejected or proposal.autonomy_blocked or name_limited)

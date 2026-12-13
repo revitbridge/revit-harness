@@ -6,7 +6,7 @@ import pytest
 import yaml
 from revit_bridge.revit import sandbox
 
-from revit_harness import cards, helpers, monitor, written_code
+from revit_harness import cards, guides, helpers, monitor, written_code
 from revit_harness.generalize_checks import messages
 from tests.fake_model import tool_turn
 from tests.fake_revit import COMPILE_ERROR, FakeRevit
@@ -25,12 +25,65 @@ BODY = "// LabelMarker\nreturn Pt(350, 0).X;"
 REQUEST = dict(ARGS, code=BODY, parameters=[], uses=["Pt"], expect=LEVELS_UNCHANGED)
 PINS = {"Ft": 1, "Pt": 1}
 LIBRARY = "trusted library source"
+ORIGINAL = set("ArcOf AreaM2 ById CurveInfo DuplicateType Ft IdOf LevelByName LocationCurve LoopFrom LoopOf "
+               "MaterialByName Mm OffsetLoop Pt SetSingleLayer TypeByName WallLines".split())
 
 
 def test_published_v1_bodies_have_not_changed():
-    bodies = "".join(helpers.catalogue.versions[name, 1].body for name in sorted(ITEMS))
+    bodies = "".join(helpers.catalogue.versions[name, 1].body for name in sorted(ORIGINAL))
     assert hashlib.sha256(bodies.encode()).hexdigest() == (
         "e02b91d3b7f8799f83dca0c6fbb099f6a1935aa905f889b282e58fbd4a1d3f9b")
+
+
+def test_geometry_helpers_have_pinned_v1_bodies_and_rollback_checks():
+    from scripts import check_helpers
+
+    names = {"CopyBy", "JoinLoop", "MoveBy", "OffsetCurve", "OffsetLoopEach", "SetLocationCurve",
+             "SplitCurve", "TypeOfCategory"}
+    assert set(ITEMS) == ORIGINAL | names == set(check_helpers.CHECKS)
+    bodies = "".join(helpers.catalogue.versions[name, 1].body for name in sorted(names))
+    assert hashlib.sha256(bodies.encode()).hexdigest() == (
+        "7df8b8c491ffaf6143fac5528914479a7fb13eafa460f519689ef3a0c0110d5e")
+    for name in names:
+        request = check_helpers.request(name, "doc-1")
+        source = helpers.Source(request["code"], helpers.catalogue.resolve(request["uses"]))
+        assert request["probe"] and source.pins[name] == 1
+        assert helpers.pinned(source.pins) == source.functions
+        assert sandbox.review(source.code) == (True, [])
+        assert not cards.careful_code(source.code) and not written_code._probe_effect(source.code)
+        assert not written_code.scene_literals(ITEMS[name].body)
+
+
+def test_only_offset_loop_each_can_extend_a_helper_name(tmp_path):
+    write(tmp_path, "Ft")
+    write(tmp_path, "Ft", name="FtExtra", file="FtExtra.yaml", signature="double FtExtra(double mm)",
+          body="double FtExtra(double mm) => mm;", example="var x = FtExtra(0);\nreturn x;")
+    with pytest.raises(ValueError, match="prefix"):
+        helpers.Catalogue(tmp_path)
+
+
+@pytest.mark.anyio
+async def test_temporary_room_cleanup_requires_the_exact_package_pin(server, compiling, revit, monkeypatch):
+    # Exercise the trust boundary independently of topology support in the installed API guidance.
+    statements = "var room = d.Create.NewRoom(level, point); d.Delete(room.Id);"
+    signature = "void CircuitLoops(Document d, Level level, UV point)"
+    helper = helpers.Helper.model_validate(ITEMS["Ft"].model_dump() | dict(
+        name="CircuitLoops", signature=signature, body=signature + " { " + statements + " }",
+        example="CircuitLoops(document, level, point);\nreturn 1;"))
+    monkeypatch.setitem(helpers.catalogue.latest, helper.name, helper)
+    monkeypatch.setitem(helpers.catalogue.versions, (helper.name, 1), helper)
+    assert cards.careful_code(helper.body)
+    assert written_code.probe_careful(helpers.Source(helper.body, ()))
+    assert written_code.probe_careful(helpers.Source("", (helper.model_copy(update={"version": 2}),)))
+    assert written_code.probe_careful(helpers.Source("", (helper.model_copy(update={"body": helper.body + " "}),)))
+    async with connect(server()) as client:
+        args = dict(TITLE, uses=["CircuitLoops"])
+        assert (await call(client, "code", **args))["rolled_back"]
+        assert dry_runs(revit)[0]["code"].startswith(helper.body)
+        for body in (statements, "d.Delete(room.Id);", "d.Save();"):
+            result = await call(client, "code", **dict(args, code=body + "\nreturn 1;"))
+            assert result["code"] == "probe_refused"
+        assert len(checked(revit)) == len(dry_runs(revit)) == 1
 
 
 def write(directory, item, *, file=None, **changes):
@@ -121,8 +174,9 @@ async def test_mcp_catalogue_and_status(server, model, revit):
         assert cards.line_json(plain) == cards.line_json(await call(client, "tools", query="wall", kind="tools"))
         assert (await call(client, "tools", query="zzxq"))["next"].endswith(
             "Base helpers for written code: harness_tools with kind helpers.")
-        listed = await call(client, "tools", kind="helpers")
-        assert listed["tools"] == [h.row() for h in ITEMS.values()] and listed["total"] == 18
+        listed = await call(client, "tools", kind="helpers", limit=50)
+        assert listed["tools"] == [h.row() for h in ITEMS.values()] and listed["total"] == len(ITEMS)
+        assert (await call(client, "tools", kind="helpers"))["tools"] == listed["tools"][:20]
         hits = await call(client, "tools", query="wall lines", kind="helpers", detail="full")
         assert hits["tools"][0] == ITEMS["WallLines"].row(True)
         both = await call(client, "tools", names=["create_wall", "Ft", "unknown"], kind="all", detail="brief")
@@ -142,7 +196,10 @@ async def test_monitor_search_scope(monitored, model):
             catalogue = brief(model.requests[-1])["catalogue"]
             assert result["picked_by"] == "monitor"
             assert (ITEMS["WallLines"].row() in catalogue) == (kind != "tools")
-            assert result["tools"] == ([] if kind == "tools" else [ITEMS["WallLines"].row(True)])
+            expected = [] if kind == "tools" else [ITEMS["WallLines"].row(True)]
+            if kind == "all":
+                expected.append(guides.catalogue["reference-geometry"].row())
+            assert result["tools"] == expected
             assert all("body" not in entry for entry in catalogue)
 
 

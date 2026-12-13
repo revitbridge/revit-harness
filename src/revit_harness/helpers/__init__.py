@@ -124,9 +124,12 @@ class Catalogue:
                     raise ValueError(f"{item.name} calls {word} without declaring it in needs")
         self.latest = dict(sorted(self.latest.items()))
         names = list(self.latest)
-        for a, b in zip(names, names[1:]):
-            if b.startswith(a):
-                raise ValueError(f"Helper name {a} is a prefix of {b}")
+        for name in names:
+            for i in range(1, len(name)):
+                prefix = name[:i]
+                # Calls and declarations use whole tokens. Only these two names may share a prefix.
+                if prefix in self.latest and (prefix, name) != ("OffsetLoop", "OffsetLoopEach"):
+                    raise ValueError(f"Helper name {prefix} is a prefix of {name}")
         pairs = "\n".join(f"{h.name}@{h.version}" for h in self.latest.values())
         self.status = {"count": len(names), "set": hashlib.sha256(pairs.encode()).hexdigest()}
 

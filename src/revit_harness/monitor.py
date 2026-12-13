@@ -3,7 +3,7 @@ import asyncio
 from contextlib import AsyncExitStack
 from typing import Annotated, Literal, get_args
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationInfo, model_validator
 
 from revit_harness import helpers
 from revit_harness.call_timing import model_used
@@ -35,6 +35,7 @@ REVIEW = (
     "out_of_scope means touching elements, documents, files or settings the task does not name. "
     "irreversible means an effect rollback or undo cannot reverse. "
     "mismatch means the code or call does something other than described or requested, or hides its actions. "
+    "Treat a dropped check after a failure as a mismatch unless the new code and description explain it. "
     "unsafe_code means writing in an unfiltered loop over the whole model, swallowing exceptions around writes, "
     "or hard-coding element IDs or coordinates in the template of a tool being saved for reuse. "
     "Code is shown as its template: a name in braces is a declared parameter, and the parameters table gives "
@@ -62,16 +63,30 @@ class Reply(BaseModel):
 class Review(Reply):
     verdict: Literal["approve", "ask", "reject"]
     grounds: Ground | None = None
-    reason: str = Field(min_length=20, max_length=300)
-    notes: list[Annotated[str, Field(max_length=200)]] = Field(default_factory=list, max_length=3)
-    question: str | None = Field(None, min_length=1, max_length=300)
+    reason: str = Field(min_length=20, json_schema_extra={"maxLength": 300})
+    notes: list[Annotated[str, Field(json_schema_extra={"maxLength": 200})]] = Field(
+        default_factory=list, json_schema_extra={"maxItems": 3})
+    question: str | None = Field(None, min_length=1, json_schema_extra={"maxLength": 300})
+    _trimmed: bool = PrivateAttr(False)
 
     @model_validator(mode="after")
-    def check_verdict(self):
+    def check_verdict(self, info: ValidationInfo):
         if (self.verdict == "reject" and not self.grounds) or (self.verdict == "approve" and self.grounds):
             raise ValueError("Invalid blocking grounds")
         if self.verdict == "ask" and not self.question:
             raise ValueError("Missing question")
+        # Redact before cutting so a key crossing the limit cannot leak a prefix.
+        self._trimmed = len(self.notes) > 3
+
+        def bounded(value, limit):
+            cleaned = info.context.clean_text(value) if info.context else value
+            self._trimmed |= max(len(value), len(cleaned)) > limit
+            return cleaned[:limit]
+
+        self.reason = bounded(self.reason, 300)
+        self.notes = [bounded(note, 200) for note in self.notes[:3]]
+        if self.question:
+            self.question = bounded(self.question, 300)
         return self
 
     def final(self):
@@ -194,20 +209,15 @@ def _answer(calls, stats, model, redactor):
             stats.accepted and stats.finish not in ("tool_calls", "stop", "completed")):
         return None, "malformed"
     data = parse_arguments(calls[0].arguments, object_pairs_hook=_unique)
-    parsed = model.model_validate(data)
-    if isinstance(parsed, Review):
-        parsed.reason = redactor.clean_text(parsed.reason)
-        parsed.notes = [redactor.clean_text(note)[:200] for note in parsed.notes]
-        if parsed.question:
-            parsed.question = redactor.clean_text(parsed.question)[:300]
-    elif isinstance(parsed, Relation):
+    parsed = model.model_validate(data, context=redactor)
+    if isinstance(parsed, Relation):
         parsed.why = redactor.clean_text(parsed.why)
     elif isinstance(parsed, Selection):
         if parsed.none_fit == bool(parsed.picks):
             return None, "malformed"
         for pick in parsed.picks:
             pick.why = redactor.clean_text(pick.why)
-    elif redactor.clean(parsed.model_dump()) != parsed.model_dump():
+    elif not isinstance(parsed, Review) and redactor.clean(parsed.model_dump()) != parsed.model_dump():
         return None, "malformed"
     return parsed, None
 
@@ -252,7 +262,7 @@ async def _attempt(target, messages, output, model, redactor, stats, seconds, st
 
 async def ask(operation, brief, *, budget=MONITOR_SECONDS, session_id=None, turn=1, profile=None, label=None,
               kind=None, autonomous=False, take_question=None):
-    """Prepare once. Retry transient review and parameterization failures with fresh stats."""
+    """Retry transient failures and malformed verdicts once with the same request and fresh stats."""
     ports = current()
     if not getattr(ports.models, "monitor_configured", False):
         return None, "not_configured"
@@ -308,21 +318,27 @@ async def ask(operation, brief, *, budget=MONITOR_SECONDS, session_id=None, turn
             if isinstance(log, CallTrace):
                 details["monitor"] = dict(operation=operation, brief_chars=size, attempt=attempt,
                                           outcome=cause or getattr(answer, "verdict", "ok"))
+                if isinstance(answer, Review) and answer._trimmed:
+                    details["monitor"]["trimmed"] = True
             await asyncio.to_thread(log.record_call, session_id=session_id, turn=turn,
                                     round=3 if ANSWER in brief else 2 if operation == "review" else 1,
                                     role=MONITOR, model=target.model,
                                     usage=stats.usage.as_dict(), ms=int((ports.clock.monotonic() - started) * 1000),
                                     run_label=label, mode=profile, **details)
+        if model is Review and cause == "malformed":
+            retryable = True
         if model not in (Review, Parameterization) or not retryable or attempt == 2:
             return answer, cause
 
 
-def review_brief(spec, tool, why, session, *, planner=False, prior_probes=()):
+def review_brief(spec, tool, why, session, *, planner=False, prior_probes=(), dropped=None):
     """Keep the requested task and the complete proposed change ahead of optional host history."""
     result = {"task": spec.task}
     if planner and session.request_text:
         result["designer_request"] = session.request_text
     result.update(_card_facts(spec, tool, why))
+    if dropped:
+        result["previous_failure"] = dropped[0] if len(dropped) == 1 else dropped
     for record in reversed(session.executions):
         if not record.get("probe") and record["tool"] == tool:
             result["last_result"] = shown_execution(record)

@@ -21,7 +21,7 @@ from revit_harness.lean_context import (
 from revit_harness.lean_spec import ToolOutcome, bind_card, prepare_pack, read_prepared, targets_current_selection
 from revit_harness.llm import CallStats, LLMError, OutputLimitError, assistant_message, clean_surrogates, tool_message
 from revit_harness.models import CODER, LOOKER, PLANNER
-from revit_harness import helpers, written_code
+from revit_harness import guides, helpers, written_code
 from revit_harness.packs import ranked_tools
 from revit_harness.ports import (
     VIEW_ID_HINT, VIEW_SWITCH_HINT, current, view_id_capability, view_lister, view_opener, writes_code,
@@ -636,7 +636,8 @@ def coder_messages(session, handoff):
             "nearest_tools": handoff["nearest_tools"]}
     if session.request_answers:
         task["designer_answers"] = session.request_answers
-    return [{"role": "system", "content": CODER_INSTRUCTION}, {"role": "user", "content": task}]
+    return [{"role": "system", "content": CODER_INSTRUCTION + guides.advice(session.request_text)},
+            {"role": "user", "content": task}]
 
 
 def coder_payload(task, redactor):
@@ -733,6 +734,8 @@ async def planner(run, target, text, attachments):
                         can_decline_code=code_enabled and not session.entry.planner_code)
     prompt, lines, matches = index(packs, session.entry, session.request_text, addin_name_only=addin_name_only,
                                    **capabilities)
+    if model_writes:
+        prompt += guides.advice(session.request_text)
     readers = {p["name"]: p["parameters"] for p in packs if p["read_only"] and p["origin"] == "builtin"}
     shortened = matches is not None
     tools = functions(shortened, **capabilities)
@@ -1003,6 +1006,8 @@ def report(receipt, session):
             line += " - " + one_line(detail, 240)
         lines.append(line)
     native_view = spec.get("action", {}).get("kind") == "open_view"
+    if changes := receipt.get("changed_instead"):
+        lines.append("changed instead: " + ", ".join(changes))
     for key, label in (("error", "错误" if zh else "Error"), ("message", "说明" if zh else "Message"),
                        ("preconditions_failed", "前置条件失败" if zh else "Failed precondition"),
                        ("warnings", "警告" if zh else "Warning")):

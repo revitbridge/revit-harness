@@ -1,0 +1,17 @@
+name: reference-geometry
+summary: Change or create geometry from what the model already holds. Build from numbers only when there is no reference.
+when: [location line, location curve, offset, copy, move, split, extend, trim, boundary, outline, sketch, profile, loop, floor from walls, room boundary, face, edge, align, along a wall, parallel]
+rules:
+  - Before writing coordinates, look for the element's LocationCurve or LocationPoint, a neighbour's location curve, a room or area boundary, an existing face or edge, a grid, a level or a reference plane.
+  - Use room and area boundaries, level plan circuits or existing faces that Revit has already computed. Do not write a loop finder or planar graph when Revit can give you the loops.
+  - Try plan circuit loops first for enclosed walls. If coverage is incomplete, use the outer-boundary helper when available or ask the designer. Never fill gaps with typed coordinates.
+  - Read the reference in the code that uses it. Do not read coordinates in one call and type them back as literals in the next.
+  - Move, rotate, split or copy the element, set its LocationCurve or offset its curve. Do not delete and recreate it. You lose its id, hosted elements, joins and parameters.
+  - Derive new curves from existing ones. Offset them, copy with a translation, split at a point or parameter or join end to end into a loop. Keep arcs as arcs.
+  - Pass ids, a level name or a category as parameters to choose elements. Never identify them by coordinates.
+  - Give offsets, distances and sizes as parameters in millimetres with the unit mm.
+  - Choose a seed type to duplicate by category. State which category you expect the new elements to have.
+  - Build from numbers only if the task supplies them and the model has no reference for the location. Explain why in considered or context.
+  - Check closure and the expected edge count before writing. Return the ids used, lengths and area so the result can be checked.
+helpers: [LocationCurve, WallLines, OffsetLoop, LoopFrom, CurveInfo, AreaM2, LevelByName, ById, DuplicateType, OffsetCurve, SplitCurve, JoinLoop, CopyBy, MoveBy, SetLocationCurve, OffsetLoopEach, TypeOfCategory]
+version: 1

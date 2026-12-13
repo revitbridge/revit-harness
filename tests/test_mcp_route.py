@@ -19,7 +19,7 @@ from tests.test_mcp_server import LEVEL_FORM, anyio_backend, call, connect, serv
 from tests.test_planner_budget import stall
 from tests.test_project_grants import designer as designer_client
 from tests.test_session_results import declared_reader, run_turn
-from tests.test_tool_search import before_t45, check_t41_fields
+from tests.test_tool_search import before_t45, before_t53, check_t41_fields
 from tests.test_write_code import ARGS, MARK, call as call_code, checked, compiling, ran, tool_names
 
 
@@ -91,7 +91,7 @@ async def test_delegate_protocol_routes_first_and_preserves_schemas_and_rule(ser
     """Mutations: retain direct routing, omit a fallback condition, drop RULE or change a tool schema."""
     async with connect(server(route="delegate")) as client:
         instructions = (await client.initialize()).instructions
-        delegated = {t.name: t for t in (await client.list_tools()).tools}
+        delegated = {t.name: t for t in before_t53((await client.list_tools()).tools)}
     async with connect(server(no_chat_approval=True)) as client:
         direct = {t.name: t for t in (await client.list_tools()).tools}
     assert cli.main(["mcp", "--print-instructions", "--route", "delegate"]) == 0

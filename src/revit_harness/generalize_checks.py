@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from revit_harness import evolution, helpers, monitor, ports, written_code
+from revit_harness import evolution, guides, helpers, monitor, ports, written_code
 from revit_harness.batch_results import batch_data
 from revit_harness.cards import SavedTool, careful_code, compact, csharp_lines
 from revit_harness.code_checks import change_counts, expected_counts
@@ -90,7 +90,8 @@ def messages(spec, result, probes, *, example=None, repair=None):
         brief.update(candidate=repair[0], diagnostics=repair[1])
         if len(repair) > 2 and repair[2]:
             brief["candidate_uses"] = repair[2]
-    return [{"role": "system", "content": SYSTEM}, {"role": "user", "content": compact(brief)}]
+    return [{"role": "system", "content": SYSTEM + guides.advice(spec.task)},
+            {"role": "user", "content": compact(brief)}]
 
 
 def clean_result(result):

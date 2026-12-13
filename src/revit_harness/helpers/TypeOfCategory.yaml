@@ -1,0 +1,20 @@
+name: TypeOfCategory
+version: 1
+signature: "List<T> TypeOfCategory<T>(Document d, BuiltInCategory c) where T : ElementType"
+summary: "List element types of the requested class and category for choosing a seed to duplicate."
+returns: "All matching element types, or an empty list."
+units: "Unitless."
+tags: [category, seed, type, duplicate, floor]
+applies_when: ["Choose a seed type in the intended category"]
+not_for: ["instances"]
+needs: []
+revit: 2024
+body: |-
+  List<T> TypeOfCategory<T>(Document d, BuiltInCategory c) where T : ElementType
+  {
+    return new FilteredElementCollector(d).OfCategory(c).WhereElementIsElementType()
+        .OfType<T>().ToList();
+  }
+example: |-
+  var seeds = TypeOfCategory<FloorType>(document, BuiltInCategory.OST_Floors);
+  return seeds.Select(t => t.Name).ToList();

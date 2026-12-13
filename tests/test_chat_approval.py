@@ -74,10 +74,11 @@ async def test_only_direct_ask_exposes_chat(server, mode, route):
 
 
 async def test_only_the_owner_can_disable_the_chat_protocol(server, capsys):
+    from tests.test_tool_search import before_t53
     baseline = json.loads(DIRECT_020.read_text(encoding="utf-8"))
     async with connect(server()) as client:
         instructions = (await client.initialize()).instructions
-        enabled = {t.name: t for t in (await client.list_tools()).tools}
+        enabled = {t.name: t for t in before_t53((await client.list_tools()).tools)}
         status = await call(client, "status")
         assert status["chat_approval"] is status["chat_grant"] is True
         for key in ("chat_grant", "no_chat_grant"):

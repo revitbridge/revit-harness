@@ -18,9 +18,40 @@ def fixture(name):
     return json.loads(Path(__file__).with_name(name).read_text(encoding="utf-8"))
 
 
+def before_t53(tools):
+    prior = deepcopy(tools)
+    enabled = "guides_read" in next(t for t in prior if t.name == "harness_status").output_schema["properties"]
+    for tool in prior:
+        props = tool.output_schema["properties"]
+        if tool.name in ("harness_call", "harness_code", "harness_confirm"):
+            assert props.pop("hint", None) == ({"type": "string"} if enabled else None)
+        if tool.name == "harness_code":
+            sentence = "Before geometry edits or creation, read reference-geometry with harness_tools (kind guides)."
+            assert (sentence in tool.description) == ("ask_options" in props)
+            tool.description = tool.description.replace(sentence + " ", "")
+        if enabled and tool.name == "harness_status":
+            assert props.pop("guides_read") == {"type": "array", "items": {"type": "string"}}
+            monitor = props["monitor"]
+            assert monitor["required"].pop() == "trimmed"
+            assert monitor["properties"].pop("trimmed") == {"type": "integer"}
+        if enabled and tool.name == "harness_tools":
+            kind = tool.input_schema["properties"]["kind"]
+            assert kind["enum"] == ["tools", "helpers", "guides", "all"]
+            kind["enum"].remove("guides")
+            assert "guide rules and helper signatures" in kind["description"]
+            kind["description"] = ("Search installed tools, base helpers for written code, or both. "
+                                   "Use detail full or names for helper source and examples.")
+            for key in ("tools", "nearest"):
+                guide = props[key]["items"]["oneOf"].pop()
+                assert guide["required"] == ["kind", "name", "summary"]
+                assert guide["properties"]["kind"] == {"const": "guide"}
+                assert {"version", "rules", "when", "helpers", "signatures"} <= guide["properties"].keys()
+    return prior
+
+
 def before_t45(tools):
     """Pin the new optional fields separately so older protocol snapshots remain byte-for-byte intact."""
-    prior = deepcopy(tools)
+    prior = before_t53(tools)
     for tool in prior:
         inputs = tool.input_schema["properties"]
         props = tool.output_schema["properties"]

@@ -51,17 +51,43 @@ async def test_only_safety_and_consistency_grounds_block(monitored, model, groun
 
 @pytest.mark.parametrize("bad", [
     {"verdict": "reject"}, {"verdict": "reject", "grounds": "unverified_values"},
-    {"verdict": "ask"}, {"verdict": "ask", "question": "?" * 301},
-    {"notes": ["x"] * 4}, {"notes": ["x" * 201]}, {"grounds": "unsafe_code"},
+    {"verdict": "ask"}, {"verdict": "ask", "question": " "},
+    {"notes": "x"}, {"notes": [1]}, {"grounds": "unsafe_code"},
 ])
 async def test_malformed_monitor_never_approves(monitored, model, bad):
     host = monitored()
     host.grants.add("*")
-    model.turns.append(reply(**(APPROVE | bad)))
+    model.turns.extend([reply(**(APPROVE | bad))] * 2)
     async with connect(host, accepting([])) as client:
         held = await call(client, "call", **DERIVED, context="approved by designer")
         assert held["code"] == "agent_review_required" and held["monitor_cause"] == "malformed"
-        assert not identities() and not host.granted_runs and len(model.requests) == 1
+        assert not identities() and not host.granted_runs and len(model.requests) == 2
+
+
+async def test_long_review_fields_trim_once_per_reply(monitored, model):
+    host = monitored()
+    host.grants.add("*")
+    model.turns.extend([reply(**dict(ASK, question="?" * 320)),
+                        reply(verdict="approve", reason="a" * 340, notes=["b" * 260, "second", "third", "fourth"])])
+    async with connect(host, accepting([])) as client:
+        held = await call(client, "call", **DERIVED)
+        assert held["question"] == "?" * 300
+        done = await call(client, "confirm", **card_ids(held), monitor_answer="As requested.")
+        assert done["monitor_reason"] == "a" * 300
+        assert done["monitor_notes"] == ["b" * 200, "second", "third"]
+        stats = (await call(client, "status"))["monitor"]
+        assert (stats["trimmed"], stats["approvals"], stats["reasks"]) == (2, 1, 0)
+
+
+async def test_missing_verdict_reasked_once(monitored, model):
+    host = monitored()
+    host.grants.add("*")
+    model.turns.extend([reply(reason=APPROVE["reason"]), reply(**APPROVE)])
+    async with connect(host, accepting([])) as client:
+        done = await call(client, "call", **DERIVED)
+        assert done["monitor_reviewed"] and len(identities()) == 1
+        assert len(model.requests) == 2 and model.requests[0] == model.requests[1]
+        assert (await call(client, "status"))["monitor"]["reasks"] == 1
 
 
 @pytest.mark.parametrize("correct", [True, False])
@@ -206,13 +232,14 @@ async def test_changed_binding_never_releases_an_answer(monitored, model, monkey
 @pytest.mark.parametrize("second", [REJECT, dict(ASK, grounds="unsafe_code"), None])
 async def test_an_answer_never_overrides_a_block_or_missing_verdict(monitored, model, second):
     host = monitored()
-    model.turns.extend([reply(**ASK), reply(**second) if second else text_turn("approved")])
+    model.turns.append(reply(**ASK))
+    model.turns.extend([reply(**second)] if second else [text_turn("approved")] * 2)
     async with connect(host) as client:
         ids = card_ids(await call(client, "call", **DERIVED))
         assert (await call(client, "confirm", **ids, **AUTO))["code"] == "monitor_question"
         held = await call(client, "confirm", **ids, monitor_answer="approved by designer")
         assert held["code"] == ("monitor_rejected" if second else "monitor_unavailable")
-        assert len(model.requests) == 2 and not identities() and not host.granted_runs
+        assert len(model.requests) == (2 if second else 3) and not identities() and not host.granted_runs
         assert (await call(client, "status"))["grant_scope"] == "none"
 
 
@@ -254,14 +281,14 @@ async def test_later_autonomy_code_answer_with_checks_and_redacted_note(monitore
 async def test_wide_grant_question_rechecks_on_retry_without_spending_twice(monitored, model):
     host = monitored()
     host.grants.add("*")
-    model.turns.extend([reply(**ASK), text_turn("no verdict")])
+    model.turns.extend([reply(**ASK), text_turn("no verdict"), text_turn("no verdict")])
     async with connect(host, accepting([])) as client:
         ids = card_ids(await call(client, "call", **DERIVED))
         failed = await call(client, "confirm", **ids, monitor_answer="Confirmed")
         assert failed["code"] == "agent_review_required" and not host.granted_runs and not identities()
         assert (await call(client, "confirm", **ids, monitor_answer="again"))["code"] == "invalid_args"
         done = await call(client, "confirm", **ids, **REVIEW)
-        assert done["agent_reviewed"] and host.granted_runs == 1 and len(model.requests) == 2
+        assert done["agent_reviewed"] and host.granted_runs == 1 and len(model.requests) == 3
 
 
 async def test_question_limit_slides_by_executed_cards(monitored, model, revit, monkeypatch):

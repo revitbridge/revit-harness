@@ -50,7 +50,9 @@ async def test_harness_tools_marks_excluded_tools_and_tools_awaiting_review(serv
     seed(host, "tool_new")
     async with connect(host) as client:
         schema = {tool.name: tool for tool in (await client.list_tools()).tools}["harness_tools"].output_schema
-        row_schema, helper = schema["properties"]["tools"]["items"]["oneOf"]
+        row_schema, helper, guide = schema["properties"]["tools"]["items"]["oneOf"]
+        assert guide["properties"]["kind"] == {"const": "guide"}
+        assert not {"excluded", "pending_review"} & set(guide["properties"])
         assert helper["properties"]["kind"] == {"const": "helper"}
         assert not {"excluded", "pending_review"} & set(helper["properties"])
         assert {"excluded", "pending_review"} <= set(row_schema["properties"])

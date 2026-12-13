@@ -279,6 +279,7 @@ class CallTrace(ports.MemoryCallLog):
                 "rejections": sum(r.get("outcome") == "reject" for r in rows),
                 "timeouts": sum(r.get("outcome") == "timeout" for r in rows),
                 "reasks": sum(r.get("attempt") == 2 for r in rows),
+                "trimmed": sum(bool(r.get("trimmed")) for r in rows),
                 "median_ms": median(times) if times else 0, "max_ms": max(times, default=0)}
 
     def record_phases(self, report):

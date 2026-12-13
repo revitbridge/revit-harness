@@ -1,0 +1,103 @@
+"""Guide discovery and advice stay on the author's side of the review boundary."""
+import json
+
+import pytest
+import yaml
+
+from revit_harness import cards, guides, helpers, mcp_server
+from revit_harness.generalize_checks import messages
+from tests.fake_model import tool_turn
+from tests.test_coder import handoff, models_file
+from tests.test_mcp_server import anyio_backend, connect, server
+from tests.test_monitor import brief, monitored, reply
+from tests.test_probe import TITLE, dry_runs
+from tests.test_write_code import ARGS, LEVELS_UNCHANGED, call, checked, compiling
+
+
+GUIDE = guides.catalogue["reference-geometry"]
+
+
+@pytest.mark.parametrize("bad", [
+    {"helpers": ["Missing"]}, {"rules": ["x" * 241]}, {"rules": ["Do this."] * 13},
+    {"summary": "x" * 161}, {"summary": "two\nlines"}, {"when": []}, {"when": [""]},
+    {"name": "Not-kebab"}, {"version": True}, {"body": "return 0;"},
+])
+def test_invalid_guide_fails_at_load(tmp_path, bad):
+    path = tmp_path / "reference-geometry.yaml"
+    path.write_text(yaml.safe_dump(GUIDE.model_dump() | bad), encoding="utf-8")
+    with pytest.raises(ValueError, match="Invalid guide reference-geometry.yaml"):
+        guides.load(tmp_path)
+
+
+def test_duplicate_guide_is_rejected(tmp_path):
+    for name in (GUIDE.name, "second"):
+        (tmp_path / f"{name}.yaml").write_text(yaml.safe_dump(GUIDE.model_dump()), encoding="utf-8")
+    with pytest.raises(ValueError, match="Duplicate guide reference-geometry"):
+        guides.load(tmp_path)
+
+
+@pytest.mark.anyio
+async def test_guides_are_local_and_status_tracks_full_reads(monitored, model, revit):
+    host = monitored()
+    async with connect(host) as client:
+        listed = await call(client, "tools", kind="guides")
+        assert listed["tools"] == [GUIDE.row()] and listed["text"] == f"{GUIDE.name} - {GUIDE.summary}"
+        assert GUIDE.row() in (await call(client, "tools", kind="all"))["tools"]
+        for kind in ("all", "guides"):
+            hits = await call(client, "tools", kind=kind, query="offset wall line")
+            assert GUIDE.row() in hits["tools"]
+        for kind in ("tools", "helpers"):
+            assert not (await call(client, "tools", kind=kind, names=[GUIDE.name]))["tools"]
+        assert not model.requests and not revit.requests
+        assert not (await call(client, "status"))["guides_read"]
+        match = await call(client, "tools", kind="guides", task="offset wall line")
+        assert match["picked_by"] == "lexical" and match["tools"] == [GUIDE.row()]
+        full = await call(client, "tools", kind="guides", names=[GUIDE.name], detail="full")
+        row, = full["tools"]
+        assert row["rules"] == GUIDE.rules and row["when"] == GUIDE.when
+        assert row["signatures"] == {n: helpers.catalogue.latest[n].signature for n in GUIDE.helpers}
+        assert (await call(client, "tools", kind="all", names=[GUIDE.name]))["tools"] == [row]
+        assert not model.requests
+    async with connect(host) as client:
+        assert (await call(client, "status"))["guides_read"] == [GUIDE.name]
+        model.turns.append(reply(picks=[], none_fit=True))
+        assert GUIDE.row() in (await call(client, "tools", kind="all", task="offset wall line"))["tools"]
+        assert GUIDE.name not in json.dumps(brief(model.requests[-1]))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("task,match", [("offset wall line", True), ("rename the sheet", False),
+                                        ("rename the sheet with offset notes and numbers", False)])
+async def test_only_matching_writers_receive_rules(server, models_file, model, compiling, task, match):
+    host = server(models=models_file(coder=True), route="delegate")
+    model.turns.extend([handoff(), tool_turn(("write_code", dict(ARGS, task=task, expect=LEVELS_UNCHANGED)))])
+    async with connect(host) as client:
+        result = await call(client, "request", message=task)
+        spec = cards.CodeSpec.model_validate(result["card"]["spec"])
+    planner, coder = [req["messages"] for req in model.requests]
+    writer = messages(spec, {}, [])
+    assert len(writer) == 2
+    for request in (planner, coder, writer):
+        for rule in GUIDE.rules:
+            assert (rule in request[0]["content"]) == match
+    assert GUIDE.name not in spec.execution_projection()["code"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("probe", [True, False])
+@pytest.mark.parametrize("literal", ["new XYZ(7100, 3100, 1500)", "new XYZ(1, 2, 3)", "new ElementId(7001L)"])
+async def test_coordinate_hint_only_for_flagged_template(server, compiling, revit, probe, literal):
+    code = f"// LabelMarker\nreturn {literal};"
+    args = dict(TITLE if probe else ARGS, code=code, parameters=[])
+    async with connect(server()) as client:
+        result = await call(client, "code", **args)
+        assert result["state"] == ("answered" if probe else "card"), result
+        if "7100" in literal:
+            assert result["hint"] == mcp_server.COORDINATE_HINT and GUIDE.name in result["hint"]
+        else:
+            assert "hint" not in result
+        assert checked(revit)[0]["params"]["code"] == code
+        if probe:
+            assert result["rolled_back"] and dry_runs(revit)[0]["code"] == code
+        else:
+            assert result["card"]["spec"]["action"]["code"] == code

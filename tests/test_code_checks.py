@@ -8,11 +8,59 @@ from revit_harness import mcp_server
 from revit_harness.written_code import hard_coded_targets
 from tests.fake_revit import FakeRevit
 from tests.test_mcp_server import anyio_backend, connect, server
+from tests.test_monitor import APPROVE, REJECT, brief, monitored, reply
 from tests.test_write_code import ARGS, DELETING, MARK, accepting, call, checked, compiling, ran
 
 
 EXPECT = [{"category": "OST_Walls", "added": 2}, {"category": "OST_Doors", "deleted": 1},
           {"category": "OST_Floors", "unchanged": True}]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("keep", [False, True])
+async def test_wrong_category_and_followup_check(monitored, compiling, revit, model, keep):
+    host = monitored()
+    host.grants.add("*")
+    revit.document_changes = True
+    prior = revit.handler
+    reads = []
+
+    def handler(request):
+        code = request.get("params", {}).get("code", "")
+        if request["method"] == "send_code_to_revit":
+            if MARK in code:
+                revit.outside_edit(added=range(20, 33), modified=[17])
+            if "var addedIds =" in code:
+                reads.append(code)
+                return FakeRevit.code_result(request["id"], ["OST_StructuralFoundation"] * 7
+                    + ["OST_Doors", "OST_Windows", "OST_Grids", "OST_Levels", "OST_Columns", "OST_Ceilings"])
+            if "Enum.Parse(typeof(BuiltInCategory)" in code and "GetElementCount" in code:
+                return FakeRevit.code_result(request["id"], 0)
+        return prior(request)
+
+    revit.handler = handler
+    model.turns.extend([reply(**APPROVE), reply(**REJECT)])
+    floors = [{"category": "OST_Floors", "added": 7}]
+    walls = [{"category": "OST_Walls", "unchanged": True}]
+    async with connect(host, accepting([])) as client:
+        failed = await call(client, "code", **ARGS, expect=floors)
+        assert failed["code"] == "expect_mismatch", failed
+        assert "changed instead: OST_StructuralFoundation +7" in failed["text"]
+        changed = failed["execution"]["changed_instead"]
+        assert len(changed) == 5 and len(reads) == 1 and "17" not in reads[0]
+        assert "hint" not in failed and "previous_failure" not in brief(model.requests[0])
+    async with connect(host, accepting([])) as client:
+        next_card = await call(client, "code", **dict(ARGS, code=ARGS["code"] + "\n// revision"),
+                               expect=walls + floors if keep else walls)
+        data = brief(model.requests[1])
+        assert next_card["code"] == "monitor_rejected" and len(ran(revit)) == 1
+        if keep:
+            assert "hint" not in next_card and "previous_failure" not in data
+        else:
+            assert "drops a check" in next_card["hint"]
+            assert data["previous_failure"] == dict(tool=ARGS["name"], check=failed["checks"][0],
+                                                     changed_instead=changed)
+            assert "a dropped check after a failure as a mismatch" in model.requests[1]["messages"][0]["content"]
 
 
 def live_counts(revit, *, fail=None):

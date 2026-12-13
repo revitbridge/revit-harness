@@ -1,6 +1,6 @@
 """Run with uv run scripts/check_helpers.py on an open small Revit test project.
 
-Include a basic wall with a location curve and computed area, a floor type,
+Include a movable basic wall with a location curve and computed area, a floor type in OST_Floors,
 a level and a material. Each check runs alone inside a rollback-only probe. Ctrl+C stops it.
 """
 import asyncio
@@ -18,7 +18,7 @@ WALL = """var wall = new FilteredElementCollector(document).OfClass(typeof(Wall)
 BASIC = """var basic = new FilteredElementCollector(document).OfClass(typeof(WallType))
     .Cast<WallType>().First(t => t.Kind == WallKind.Basic);
 """
-COPIES = BASIC + """var floorType = new FilteredElementCollector(document).OfClass(typeof(FloorType))
+COPIES = BASIC + """var floorType = new FilteredElementCollector(document).OfCategory(BuiltInCategory.OST_Floors).OfClass(typeof(FloorType))
     .Cast<FloorType>().First(t => t.GetCompoundStructure() != null);
 var label = "Probe " + Guid.NewGuid().ToString("N");
 var wallCopy = DuplicateType(basic, label + " wall");
@@ -31,6 +31,43 @@ var c = XYZ.BasisY;
 """
 RECT = "0, 0, 2000, 0, 2000, 1000, 0, 1000"
 CHECKS = {
+    "OffsetCurve": (POINTS + """var line = OffsetCurve(Line.CreateBound(a, b), 30.48, XYZ.BasisZ);
+var arc = OffsetCurve(Arc.Create(b, -b, c), 30.48, XYZ.BasisZ);
+var value = new[] { line.GetEndPoint(0).Y, ((Arc)arc).Radius };""", [], [-0.1, 1.1]),
+    "SplitCurve": (POINTS + """var arc = Arc.Create(b, -b, c);
+var halves = SplitCurve(arc, c + XYZ.BasisZ);
+bool rejected = false;
+try { SplitCurve(arc, b); }
+catch (System.ArgumentException ex) { rejected = ex.Message.Contains("end"); }
+var value = rejected && halves.All(x => x is Arc) ? halves.Select(x => x.Length).ToArray() : null;""",
+                   [], [math.pi / 2, math.pi / 2]),
+    "JoinLoop": (POINTS + """var edges = new Curve[] {
+    Arc.Create(b, -b, c), Line.CreateBound(a, b), Line.CreateBound(a, -b + 0.001 * c) };
+bool rejected = false;
+try { JoinLoop(edges, 0.1); }
+catch (System.ArgumentException ex) { rejected = ex.Message.Contains("close"); }
+var chain = JoinLoop(edges, 0.5);
+var value = rejected && !chain.IsOpen() ? chain.GetExactLength() : -1;""", [], math.pi + 2),
+    "OffsetLoopEach": (f"""var original = LoopOf({RECT});
+var outer = OffsetLoopEach(original, new double[] {{ 50, 100, 150, 200 }});
+var value = outer.IsOpen() ? -1 : outer.GetExactLength() * 304.8;""", ["LoopOf"], 7000),
+    "CopyBy": (WALL + """var ids = CopyBy(document, wall.Id, 0, 0, 500);
+var value = ids.Any(id => id != wall.Id && document.GetElement(id) is Wall);""", [], True),
+    "MoveBy": (WALL + """var before = LocationCurve(wall).GetEndPoint(0);
+MoveBy(document, wall.Id, 100, 0, 0);
+document.Regenerate();
+var value = (LocationCurve(wall).GetEndPoint(0).X - before.X) * 304.8;""", ["LocationCurve"], 100),
+    "SetLocationCurve": (WALL + """var target = OffsetCurve(LocationCurve(wall), 100, XYZ.BasisZ);
+bool rejected = false;
+try { SetLocationCurve(document.ActiveView, target); }
+catch (System.ArgumentException ex) { rejected = ex.Message.Contains("no location curve"); }
+SetLocationCurve(wall, target);
+document.Regenerate();
+var value = rejected && LocationCurve(wall).Project(target.Evaluate(0.5, true)).XYZPoint
+    .DistanceTo(target.Evaluate(0.5, true)) < 1e-6;""", ["OffsetCurve", "LocationCurve"], True),
+    "TypeOfCategory": ("""var seeds = TypeOfCategory<FloorType>(document, BuiltInCategory.OST_Floors);
+var value = seeds.Count > 0 && seeds.All(t => (BuiltInCategory)t.Category.Id.Value == BuiltInCategory.OST_Floors);""",
+                       [], True),
     "Mm": ("var value = Mm(2);", [], 609.6),
     "Ft": ("var value = Ft(1524);", [], 5),
     "IdOf": ("var value = IdOf(document.ActiveView) == document.ActiveView.Id.Value;", [], True),
