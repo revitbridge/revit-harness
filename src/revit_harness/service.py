@@ -218,6 +218,11 @@ class Thread:
         return self.active is not None and self.active.cancel()
 
 
+@dataclass(eq=False)
+class Connection:
+    grant_budget: auto.ExecutionBudget | None = None
+
+
 class Service:
     def __init__(self, harness, approvals=Approvals(), *, run_label=None, on_decision=None,
                  batch_eligibility=None, grant_limit=None, delegate=False):
@@ -233,13 +238,28 @@ class Service:
         self.policy = None
         self.budget = None
         self.batch_eligibility = batch_eligibility
-        self.grant_budget = auto.ExecutionBudget(grant_limit) if grant_limit is not None else None
+        self._grant_budget = auto.ExecutionBudget(grant_limit) if grant_limit is not None else None
+        self._primary_connection = None
         self.unattended = approvals.mode == "unattended" or harness.options.unattended
         if approvals.mode == "unattended":
             self.policy = auto.Policy.from_env(store=harness.ports.revit.store)
             if approvals.budget is not None:
                 limit = self.policy.max_steps if approvals.budget == "policy" else approvals.budget
                 self.budget = auto.ExecutionBudget(limit)
+
+    @property
+    def grant_budget(self):
+        # The single-client host can inspect/configure its budget outside a request.
+        # Additional connections never spend or renew that budget, including in batch producers.
+        connection = self.connection.get()
+        if connection is None or self._grant_budget is None:
+            return self._grant_budget
+        if self._primary_connection is None:
+            self._primary_connection = connection
+            connection.grant_budget = self._grant_budget
+        if connection.grant_budget is None:
+            connection.grant_budget = auto.ExecutionBudget(self._grant_budget.limit)
+        return connection.grant_budget
 
     async def _stream(self, thread_id, operation, *args):
         """Bind ports in the producer. Yield JSON data with backpressure and join on close."""
@@ -677,7 +697,7 @@ class Service:
         if self.on_decision:
             self.on_decision("confirm", who)
         stream = h.confirm(session, confirmed_by=who, expected=p.card["card_id"], language=p.language,
-                           unattended=self.unattended, on_write_start=thread.mark_write_started)
+                           unattended=self.unattended, on_write_start=thread.mark_write_started, run_label=self.run_label)
         try:
             return await self._drive(thread, session, emit, stream)
         finally:
@@ -848,13 +868,15 @@ class Service:
         summary = {"next": PROBE_ADVICE} if any(refused_read(r.get("error", {})) for r in results) else None
         return await asyncio.to_thread(batch_response, session.session_id, results, revit.ledger, summary=summary)
 
-    async def call(self, tool, params, task=None, dry_run=False, *, derived=(), read_only=False):
+    async def call(self, tool, params, task=None, dry_run=False, *, derived=(), read_only=False,
+                   expect=None, require_expect=False):
         sid = (await self.thread_start(profile="lean"))["thread_id"]
-        async with aclosing(self._stream(sid, self._call, tool, params, task, dry_run, derived, read_only)) as stream:
+        async with aclosing(self._stream(sid, self._call, tool, params, task, dry_run, derived, read_only,
+                                    expect, require_expect)) as stream:
             async for frame in stream:
                 yield frame
 
-    async def _call(self, thread, session, emit, tool, params, task, dry_run, derived, read_only):
+    async def _call(self, thread, session, emit, tool, params, task, dry_run, derived, read_only, expect, require_expect):
         if self.approvals.mode == "unattended" and tool.casefold() in self.policy.excluded:
             if derived:
                 require_stated_write(derived, builtin_read=self.read_only_pack(tool))
@@ -863,7 +885,8 @@ class Service:
         unattended = self.unattended or (self.approvals.mode == "person" and not self.approvals.person_present)
         allow_selection = dry_run or self.approvals.prompt is not None
         stream = thread.harness.prepare_call(session, tool, params, task, derived=derived, unattended=unattended,
-                                             read_only=read_only, allow_selection=allow_selection)
+                                             read_only=read_only, allow_selection=allow_selection,
+                                             expect=expect, require_expect=require_expect)
         with entry_timing(1):
             result = await self._drive(thread, session, emit, stream, structured=True)
         if "card" in result and not dry_run:
@@ -926,7 +949,7 @@ class Service:
         return result
 
     async def _code(self, thread, session, emit, request):
-        stream = thread.harness.prepare_code(session, request, profile=thread.profile)
+        stream = thread.harness.prepare_code(session, request, profile=thread.profile, run_label=self.run_label)
         result = await self._drive(thread, session, emit, stream)
         if "card" in result and result["state"] == "card":
             thread.proposal.caller_code = True

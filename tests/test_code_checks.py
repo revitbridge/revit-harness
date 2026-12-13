@@ -204,3 +204,31 @@ async def test_single_use_review_inspection_keep_and_duplicate_guard(server, com
         port.store.solidify(name=args["name"], code="return 1;", description="A fresh template.")
         fresh = await call(client, "tools", names=[args["name"]])
         assert "single_use" not in fresh["tools"][0]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("scope", ["conversation", "project"])
+async def test_user_write_requires_expect_and_reports_actual_on_card_and_ledger(server, compiling, revit, scope):
+    from tests.test_evolution import NAME, install
+    from tests.test_project_grants import URI, choose, designer
+
+    host = server()
+    port, _, _ = install(host)
+    port.new_tools.trust(port.store, NAME)
+    samples = live_counts(revit)
+    args = {"tool": NAME, "params": {}}
+    async with designer(host, choose([], 1 if scope == "conversation" else 2), uris=[URI]) as client:
+        assert (await call(client, "call", **args))["code"] == "expect_required"
+        assert (await call(client, "code", **ARGS))["code"] == "expect_required"
+        for invalid in (None, [], [{"category": "Walls", "added": 1}], [{"category": "OST_Walls", "deleted": -2}]):
+            assert (await call(client, "call", **args, expect=invalid))["code"] == "invalid_arguments"
+        assert not samples and not Ledger().recent()
+        expect = [dict(EXPECT[0], added=1)]
+        done = await call(client, "call", **args, expect=expect)
+        assert done["code"] == "expect_mismatch", done
+        assert done["card"]["spec"]["expect"] == expect and "Expect:" in done["card"]["card"]
+        row, = Ledger().recent()
+        assert row["error"] == "expect_mismatch" and row["validation"] == done["execution"]["validation"]
+        assert done["checks"] == [{"category": "OST_Walls", "expected": 1, "actual": 2, "passed": False}]
+        assert samples == ["OST_Walls", "write", "OST_Walls"] and len(ran(revit)) == 1
+        assert (await call(client, "confirm", session_id=done["session_id"]))["code"] == "not_ready"

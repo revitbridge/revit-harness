@@ -113,6 +113,11 @@ class LocalRevit:
     @timed("prepare")
     async def run_pack(self, *, store: ToolStore, client: RevitClient, name: str, params: dict, token: str):
         self.require_tool_name(name)
-        with ExecutionTiming.for_gate(self.gate) as gate:
-            return await run_pack(store=store, client=client, gate=gate, ledger=execution_ledger(self.ledger),
+        ledger = execution_ledger(self.ledger)
+        on_consume = None
+        if isinstance(client, CountedCode):
+            ledger = CountedLedger(ledger, client)
+            on_consume = client.pack_consumed
+        with ExecutionTiming.for_gate(self.gate, on_consume) as gate:
+            return await run_pack(store=store, client=client, gate=gate, ledger=ledger,
                                   name=name, params=params, token=token, host=self.host, scope=self.scope)

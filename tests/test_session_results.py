@@ -19,7 +19,7 @@ from tests.fake_model import FAKE_KEY, text_turn, tool_turn
 from tests.test_engine import data, harness
 from tests.test_grants_and_review import REASON, STAR, accepting, identities, seed
 from tests.test_mcp_server import anyio_backend, connect, server
-from tests.test_write_code import ARGS, LEVELS_UNCHANGED, call, compiling
+from tests.test_write_code import ARGS, LEVELS_UNCHANGED, call, compiling, level_counts
 
 READER = "var rows = new FilteredElementCollector(document).OfClass(typeof(Wall)).GetElementCount();\nreturn rows;"
 WRITER = "// PinMarker\nwall.Pinned = true;\nreturn 1;"
@@ -381,7 +381,7 @@ def test_memory_bounds_and_redacts_params_including_the_private_key(record_ports
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("entry", ["call", "failed call", "code", "agent review"])
-async def test_write_in_another_session_invalidates_a_remembered_reader(server, model, monkeypatch, entry):
+async def test_write_in_another_session_invalidates_a_remembered_reader(server, model, monkeypatch, entry, level_counts):
     """Mutations: count only same-session writes, only successful writes, or miss a structured,
     code or agent-reviewed attempt."""
     host = server("ask")
@@ -392,7 +392,7 @@ async def test_write_in_another_session_invalidates_a_remembered_reader(server, 
     revit.new_tools.trust(revit.store, "pin_wall")
     host.grants = {STAR}
     async with connect(host, accepting([])) as client:
-        card = await requested(client, model, "read_tops")
+        card = await requested(client, model, "read_tops", wide=True)
         sid = card["session_id"]
         assert (await call(client, "confirm", session_id=sid))["execution"]["success"]
         if entry == "failed call":
@@ -403,14 +403,14 @@ async def test_write_in_another_session_invalidates_a_remembered_reader(server, 
             monkeypatch.setattr(revit, "run_pack", fail)
         if entry == "agent review":
             seed(host, "pending_write")
-            held = await call(client, "call", tool="pending_write", params={})
+            held = await call(client, "call", tool="pending_write", params={}, expect=LEVELS_UNCHANGED)
             assert held["confirm"]["reason"] == "agent_review_required"
             done = await call(client, "confirm", session_id=held["session_id"], card_id=held["card"]["card_id"],
                               review="approve", review_reason=REASON)
             assert done["agent_reviewed"]
         else:
             done = (await call(client, "code", **ARGS, expect=LEVELS_UNCHANGED) if entry == "code" else
-                    await call(client, "call", tool="pin_wall", params={}))
+                    await call(client, "call", tool="pin_wall", params={}, expect=LEVELS_UNCHANGED))
             if entry == "code":
                 assert done["code"] == "agent_review_required"
                 done = await call(client, "confirm", session_id=done["session_id"], card_id=done["card"]["card_id"],
@@ -449,9 +449,12 @@ def test_first_run_of_a_saved_tool_is_distinct_from_execute_code(harness, runner
 
 # -- T5-4: kept user tools -----------------------------------------------------------------------
 
-async def requested(client, model, tool):
+async def requested(client, model, tool, *, wide=False):
     model.turns.clear()
-    model.script("planner", run_turn(tool))
+    args = {"tool": tool, "params": {}, "task": "Run " + tool}
+    if wide:
+        args["expect"] = LEVELS_UNCHANGED
+    model.script("planner", tool_turn(("run", args)))
     card = await call(client, "request", message="Run " + tool)
     assert card["state"] == "card", card
     return card
@@ -459,7 +462,7 @@ async def requested(client, model, tool):
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("grant,identity", [("kept_reader", "designer:mcp-grant"), (STAR, "designer:mcp-grant")])
-async def test_a_kept_clean_tool_runs_under_a_grant_like_a_built_in(grant, identity, server, model):
+async def test_a_kept_clean_tool_runs_under_a_grant_like_a_built_in(grant, identity, server, model, level_counts):
     """Mutation: treat every tool that is not built in as careful, so the designer who kept it is
     asked each time and the wide grant sends it to the agent's review."""
     prompts = []
@@ -468,7 +471,7 @@ async def test_a_kept_clean_tool_runs_under_a_grant_like_a_built_in(grant, ident
     host.h.ports.revit.new_tools.trust(host.h.ports.revit.store, "kept_reader")
     host.grants = {grant}
     async with connect(host, accepting(prompts)) as client:
-        card = await requested(client, model, "kept_reader")
+        card = await requested(client, model, "kept_reader", wide=grant == STAR)
         assert "harness_confirm" in card["next"]
         done = await call(client, "confirm", session_id=card["session_id"])
         assert done["execution"]["success"] and done["granted"] is True and "agent_reviewed" not in done
@@ -478,7 +481,7 @@ async def test_a_kept_clean_tool_runs_under_a_grant_like_a_built_in(grant, ident
 
 
 @pytest.mark.anyio
-async def test_a_kept_tool_that_deletes_and_a_tool_pending_review_stay_careful(server, model):
+async def test_a_kept_tool_that_deletes_and_a_tool_pending_review_stay_careful(server, model, level_counts):
     """Mutations: trust a kept tool whatever its template does, or treat a new tool the designer
     has not reviewed like a kept one."""
     prompts = []
@@ -496,7 +499,7 @@ async def test_a_kept_tool_that_deletes_and_a_tool_pending_review_stay_careful(s
     host.grants = {STAR}
     async with connect(host, accepting(prompts)) as client:
         for tool, why in (("kept_deleter", "code that deletes"), ("fresh_tool", "pending review")):
-            card = await requested(client, model, tool)
+            card = await requested(client, model, tool, wide=True)
             held = await call(client, "confirm", session_id=card["session_id"])
             assert held["confirm"]["reason"] == "agent_review_required" and held["review"]["why"] == why
             assert "review_reason" in held["next"] and "execution" not in held

@@ -8,7 +8,7 @@ import pytest
 from revit_bridge.capabilities.store import SolidifiedTool
 from revit_bridge.evidence.ledger import Ledger
 
-from revit_harness.cards import line_json
+from revit_harness.cards import EXPECT_HELP, line_json
 from revit_harness.packs import ranked_tools, tool_words
 from tests.test_mcp_server import anyio_backend, connect, server
 from tests.test_write_code import call
@@ -24,6 +24,20 @@ def before_t45(tools):
     for tool in prior:
         inputs = tool.input_schema["properties"]
         props = tool.output_schema["properties"]
+        if tool.name == "harness_call":
+            expect = inputs.pop("expect")
+            original = fixture("mcp_direct_t41.json")["inputs"]["harness_code"]["properties"]["expect"]
+            assert expect == {**original, "description": "For a single writing user tool. Required under "
+                              "conversation or project grants and autonomy. " + EXPECT_HELP}
+            assert props.pop("checks") == fixture("mcp_direct_t41.json")["checks"]
+        if tool.name == "harness_status" and "autonomy_access" in props:
+            assert props.pop("autonomy")["type"] == "array"
+            props["autonomy"] = props.pop("autonomy_access")
+            decisions = props["chat_approved"]["items"]["properties"]["decision"]["enum"]
+            assert decisions == ["once", "conversation"]
+            decisions.append("autonomy")
+        if "autonomous" in props:
+            assert props.pop("autonomy_policy") == props.pop("monitor_reason") == {"type": "string"}
         if tool.name in ("harness_code", "harness_call"):
             assert inputs.pop("on_generalizing")["anyOf"][0]["const"] == "proceed"
             assert props["state"]["enum"].pop() == "choice"
@@ -47,6 +61,7 @@ def before_t45(tools):
             for name in ("new_tools", "tools_to_review"):
                 if name in branch["properties"]:
                     fields = branch["properties"][name]["items"]["properties"]
+                    assert fields.pop("discard_action") == {"type": "string"}
                     assert fields.pop("generalized") == {"type": "boolean"}
                     assert fields.pop("limits") == {"type": "string"}
                     assert fields.pop("proposal") == {"type": "object"}
@@ -206,3 +221,20 @@ async def test_size_hint_only_for_large_catalogue(server):
         assert "next" not in brief and len(line_json(brief)) < 20_000
         assert all(set(row) == {"name", "description", "params", "writes", "careful"} for row in brief["tools"])
         assert [r["name"] for r in brief["tools"]] == [r["name"] for r in full["tools"]]
+
+
+def test_blank_not_for_cannot_hide_a_tool():
+    tool = pack("quartz", not_for=["", "   ", "\t", "door"])
+    assert ranked_tools([tool], "quartz").matches == [tool]
+    assert not ranked_tools([tool], "quartz door").matches
+
+
+@pytest.mark.anyio
+async def test_limit_error_names_maximum_and_expect_error_names_proposal_tools(server):
+    from revit_harness.mcp_server import TOOLS_MAX
+
+    async with connect(server()) as client:
+        bad = await call(client, "tools", limit=TOOLS_MAX + 1)
+        assert str(TOOLS_MAX) in bad["text"] and "maximum" in bad["text"]
+        bad = await call(client, "confirm", session_id="unused", expect=[])
+        assert "expect belongs on harness_call or harness_code" in bad["text"]

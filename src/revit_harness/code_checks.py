@@ -1,4 +1,4 @@
-"""Count expectations on an approved execute_code call, including its single ledger record."""
+"""Count expectations on an approved code or user tool call, including its single ledger record."""
 from revit_bridge.validators import Check, ValidationReport, ValidatorError, get_validator
 
 from revit_harness.cards import Added, Deleted
@@ -28,11 +28,17 @@ class CountedCode(ClientAdapter):
         self.configs = expected_counts(spec)
         self.report = None
         self.error = None
+        self.pack_dispatch = False
+
+    def pack_consumed(self):
+        # run_pack sends its one rendered body immediately after consuming the token.
+        self.pack_dispatch = True
 
     async def send_code(self, code, *args, **kwargs):
         # The bridge also uses send_code for the ledger's document probes before consuming the token.
-        if code != self.spec.action.code or "confirm" not in kwargs:
+        if not self.pack_dispatch and (code != self.spec.action.code or "confirm" not in kwargs):
             return await self.client.send_code(code, *args, **kwargs)
+        self.pack_dispatch = False
         validator = get_validator("count_delta")
         try:
             before = [await validator.before(self.client, self.spec, cfg) for cfg in self.configs]
@@ -62,11 +68,20 @@ class CountedCode(ClientAdapter):
                           else "expect_unverified")
         return reply
 
-    def verdict(self, success):
+    def verdict(self, success, validation=None):
         if self.report is not None:
+            report = self.report
+            if validation is not None:
+                # Preserve the installed validator's samples and verdict alongside the caller's counts.
+                original = ValidationReport.model_validate(validation)
+                report = ValidationReport(validator=original.validator + "+count_delta",
+                                          passed=original.passed and report.passed,
+                                          checks=[*original.checks, *report.checks],
+                                          before={"pack": original.before, **report.before},
+                                          after={"pack": original.after, **report.after})
             if not success:
-                return {"validation": self.report}  # Never override an executor failure.
-            return {"success": self.report.passed, "error": self.error, "validation": self.report}
+                return {"validation": report}  # Never override an executor failure.
+            return {"success": report.passed, "error": self.error, "validation": report}
         if self.error or success:
             # A port that bypasses the approved dispatch cannot attest to the count changes.
             return {"success": False, "error": self.error or "expect_unverified"}
@@ -74,14 +89,14 @@ class CountedCode(ClientAdapter):
 
 
 class CountedLedger:
-    """The bridge writes its execute_code record before returning the ExecutionResult."""
+    """The bridge writes its execution record before returning the ExecutionResult."""
 
     def __init__(self, ledger, client):
         self.ledger = ledger
         self.client = client
 
     def append(self, record):
-        verdict = self.client.verdict(record["success"])
+        verdict = self.client.verdict(record["success"], record.get("validation"))
         if report := verdict.get("validation"):
             verdict["validation"] = report.model_dump()
         return self.ledger.append({**record, **verdict})

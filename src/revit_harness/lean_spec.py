@@ -210,7 +210,7 @@ def check_batch_entry(tool, params, derived):
 
 
 async def prepare_pack(tool, params, task, session, *, reads=None, direct=False, derived=(), read_only=False,
-                       unattended=False, allow_selection=False):
+                       unattended=False, allow_selection=False, expect=None, require_expect=False):
     """Build and validate the same pack spec for model proposals and structured calls."""
     revit = current().revit
     origin, path = revit.pack_origin(revit.require_tool_name(tool))
@@ -226,6 +226,10 @@ async def prepare_pack(tool, params, task, session, *, reads=None, direct=False,
         raise ValueError("run requires a params object and nonempty task text")
     name = pack.name
     builtin = origin == "builtin"
+    if expect and builtin:
+        raise ValueError("expect applies only to a single writing user tool.")
+    if not builtin and require_expect and not expect:
+        raise ApiError(422, "expect_required", "The grant requires expected count changes for a user tool.")
     target = selection_parameter(name, pack.parameters, params, builtin=builtin)
     reader = name if direct_reader(pack, builtin, target) else None
     if read_only and reader is None:
@@ -309,7 +313,7 @@ async def prepare_pack(tool, params, task, session, *, reads=None, direct=False,
         elif not direct and (label := binding_label(binding, session.chinese)):
             binding.display = f"{compact(binding.value)}{(' ' + binding.unit) if binding.unit else ''} ({label})"
         bindings.append(binding)
-    spec = CardSpec(task=task, action={"kind": "run_tool", "tool": name}, parameters=bindings, published=stamp,
+    spec = CardSpec(task=task, action={"kind": "run_tool", "tool": name}, parameters=bindings, published=stamp, expect=expect,
                     omitted_defaults=omitted_defaults(pack, bindings), card_hint="" if direct else session.entry.card_hint,
                     language=session.language or "en")
     if not reader:
@@ -354,7 +358,8 @@ async def read_prepared(outcome, session, reads):
 
 @timed("prepare")
 async def run_pack(tool, params, task, session, *, reads=None, direct=False, derived=(), read_only=False,
-                   unattended=False, allow_selection=False):
+                   unattended=False, allow_selection=False, expect=None, require_expect=False):
     outcome = await prepare_pack(tool, params, task, session, reads=reads, direct=direct, derived=derived,
-                                 read_only=read_only, unattended=unattended, allow_selection=allow_selection)
+                                 read_only=read_only, unattended=unattended, allow_selection=allow_selection,
+                                 expect=expect, require_expect=require_expect)
     return await read_prepared(outcome, session, reads) if outcome.read_tool else outcome

@@ -179,7 +179,7 @@ async def test_newly_saved_code_stays_careful_when_pending_write_fails(server, m
         saved = done["execution"]["saved_tool"]
         assert saved["saved"] and "simulated pending write failure" in saved["review_error"]
         assert not revit.new_tools.pending() and not revit.new_tools.kept()
-        proposed = await call(client, "call", tool=name, params={})
+        proposed = await call(client, "call", tool=name, params={}, expect=LEVELS_UNCHANGED)
         assert proposed["confirm"]["reason"] == "agent_review_required" and "execution" not in proposed
 
 

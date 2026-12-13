@@ -4,6 +4,14 @@
 
 ### Added
 
+- Direct ask mode enables autonomy by default with chat grants and a
+  configured monitor. The owner can disable it with `--no-autonomy`.
+  The monitor must approve the first card, each renewal and all later
+  changes except ordinary built-in calls without derived values. Runs use `agent:mcp-autonomy`.
+- At save time the monitor can suggest parameters for literals. The harness
+  accepts them only after verifying C# token equality at the original
+  defaults and repeating the sandbox and compile checks.
+
 - MCP can generalize a saved single-use tool in the background. The writer
   derives scene values from the open Revit document. The harness verifies
   the rewrite in a rollback-only dry run and requires monitor approval or

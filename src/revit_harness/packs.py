@@ -232,7 +232,7 @@ def ranked_tools(tools, query: str) -> ToolSearch:
     hidden = 0
     for tool in tools:
         if (not healthy(tool)
-                or any(phrase.casefold() in folded for phrase in tool.not_for or ())):
+                or any(phrase.casefold() in folded for phrase in tool.not_for or () if phrase.strip())):
             hidden += 1
             continue
         counts = _frequencies(tool)

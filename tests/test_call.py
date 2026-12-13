@@ -432,7 +432,7 @@ async def test_kept_user_pack_read_only_flag_cannot_bypass_derived_review(server
         assert not host.service.read_only_pack(tool["name"])
         assert not next(p for p in port.list_packs() if p["name"] == tool["name"])["read_only"]
         result = await call(client, "call", tool="create_level", params={"name": "L9", "elevation": 9000},
-                            derived=["elevation"])
+                            derived=["elevation"], expect=[{"category": "OST_Levels", "added": 1}])
     assert result["confirm"]["reason"] == "agent_review_required"
     assert result["review"]["why"] == "values worked out by the agent" and not Ledger().recent()
 

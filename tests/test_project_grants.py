@@ -16,7 +16,7 @@ from revit_harness.project_grants import ProjectGrants, project_from_roots
 from tests.fake_model import FAKE_KEY, text_turn
 from tests.test_grants_and_review import REASON, grid_card, identities
 from tests.test_mcp_server import TIMEOUT_NEXT, anyio_backend, server
-from tests.test_write_code import ARGS, DELETING, call, compiling
+from tests.test_write_code import ARGS, DELETING, LEVEL_DELETED, call, compiling, level_counts
 
 
 pytestmark = pytest.mark.anyio
@@ -418,7 +418,7 @@ async def test_no_forms_no_project_authority(server):
         assert "granted" not in result and "execution" not in result
 
 
-async def test_careful_code_budget_and_tool_arguments(server, monkeypatch):
+async def test_careful_code_budget_and_tool_arguments(server, monkeypatch, level_counts):
     """Mutation: accept caller-supplied grant scope or run careful code past the owner's grant cap."""
     monkeypatch.setattr(mcp_server, "MAX_GRANTED_RUNS", 2)
     host, forms = server(), []
@@ -431,7 +431,8 @@ async def test_careful_code_budget_and_tool_arguments(server, monkeypatch):
             refused = await call(client, name, grant_scope="project", **args)
             assert refused["code"] == "invalid_arguments"
         assert not forms and not ProjectGrants().entries()
-        careful = await call(client, "code", **DELETING)
+        assert (await call(client, "code", **DELETING))["code"] == "expect_required"
+        careful = await call(client, "code", **DELETING, expect=LEVEL_DELETED)
         assert len(forms) == 1 and MODE in forms[0]
         assert careful["confirm"]["reason"] == "agent_review_required" and not identities()
         done = await call(client, "confirm", session_id=careful["session_id"], card_id=careful["card"]["card_id"],

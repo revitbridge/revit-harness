@@ -250,7 +250,7 @@ async def test_probe_reaches_planner_and_monitor_without_invalidating_reads(moni
         model.turns.append(reply(**APPROVE))
         done = await call(client, "code", **ARGS, session_id=sid, expect=LEVELS_UNCHANGED)
         assert done.get("monitor_reviewed") and host.granted_runs == 1, done
-        assert brief(model.requests[-1])["probes"] == probes and "_write_count" not in str(probes)
+        assert brief(model.requests[-1])["probes"] == probes[::-1] and "_write_count" not in str(probes)
 
 
 async def test_probe_advice_on_tool_misses_and_count_mismatch(monitored, model, compiling):
@@ -280,3 +280,59 @@ async def test_only_refused_built_in_reads_suggest_probing(server, revit, prefix
         for args in (read, {"calls": [read]}):
             result = await call(client, "call", **args)
             assert ("probe: true" in result.get("next", "")) == ("REFUSED:" in prefix)
+
+
+@pytest.mark.parametrize("body", [
+    "document.ExportImage(opts);", "document.Export(dir, file, opts);", "document.SaveAs(path);",
+    "document /* comment */ . @Save /* comment */ ();", r"document.S\u0061ve();",
+    "document.Application.OpenDocumentFile(path);", "document.Close(false);", "document.Print();",
+    "uiapp.PostCommand(id);", "document.Application.SharedParametersFilename = path;",
+    "var one = document.Application; var two = one; two.Username = name;",
+    "var ui = new UIApplication(document.Application); ui.ActiveUIDocument = other;",
+    "new UIApplication(document.Application).ActiveUIDocument = other;",
+    "var ui = new UIApplication(document.Application) { ActiveUIDocument = other };",
+    "var filename = Path.GetTempFileName();", "document.Application.SetColorSettings(options);",
+    'var msg = $"{document.Close(false)}";', "File /* comment */ . WriteAllText(path, text);",
+    "new FileInfo(path).CopyTo(dst);", "Process /* comment */ . Start(cmd);",
+    "System . IO . Path.GetTempFileName();", "document.PrintManager.SubmitPrint();",
+])
+async def test_no_external_effects_even_when_a_transaction_rolls_back(server, compiling, revit, body):
+    async with connect(server()) as client:
+        result = await call(client, "code", **dict(TITLE, code=body + " return 1;"))
+    assert result["code"] == "probe_refused", result
+    assert not revit.requests and not Ledger().recent()
+
+
+async def test_external_effect_check_ignores_text_and_allows_application_reads(server, compiling, revit):
+    code = ('// document.SaveAs(path); document.ExportImage(x);\n'
+            'var a = document.Application; var s = "a.Username = other; document.Print();";\n'
+            'return a.Username == s;')
+    async with connect(server()) as client:
+        assert (await call(client, "code", **dict(TITLE, code=code)))["rolled_back"]
+    assert dry_runs(revit)[0]["code"] == code
+
+
+async def test_three_large_escaped_probes_cannot_bypass_monitor(monitored, model, revit):
+    from revit_harness.monitor import MONITOR_BRIEF_CHARS
+
+    host = monitored()
+    host.grants.add("*")
+    revit.handler = with_check_code(model_handler(result="\\" * 6000))
+    args = {"parameters": [{"name": f"p{i}", "type": "string", "default": "\\" * 1990} for i in range(4)],
+            "code": 'return "{p0}{p1}{p2}{p3}";', "probe": True}
+    async with connect(host, accepting([])) as client:
+        for i in range(3):
+            result = await call(client, "code", **args, task=f"Probe {i}")
+            assert result.get("rolled_back"), result
+            args["session_id"] = result["session_id"]
+        revit.handler = with_check_code(model_handler())
+        model.turns.append(reply(**APPROVE))
+        done = await call(client, "code", **ARGS, session_id=args["session_id"], expect=LEVELS_UNCHANGED)
+        assert done.get("monitor_reviewed") and not host.agent_reviewed, done
+        request, = model.requests
+        data = brief(request)
+        assert data["code"][-1].startswith("  3: return") and data["expect"] == LEVELS_UNCHANGED
+        assert [p["task"] for p in data["probes"]] == ["Probe 2", "Probe 1", "Probe 0"]
+        keys = list(data)
+        assert keys.index("task") < keys.index("code") < keys.index("expect") < keys.index("probes")
+        assert 60_000 < sum(len(m["content"]) for m in request["messages"]) <= MONITOR_BRIEF_CHARS

@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 
 
+MONITOR_REVIEW = "A separate monitor model reviews careful changes and code."
 ONCE_LABEL = "Execute once"
 GRANT_LABEL = "Execute and allow every change in this conversation"
 DECLINE_LABEL = "Decline"
@@ -29,12 +30,13 @@ class ClientAdapter:
                "Ask the designer to choose using the client's own question or choice tool if available, otherwise in chat.")
         return retry + NEXT_CHAT.format(ask=ask)
 
-    def question_fields(self, grantable_all, limit):
+    def question_fields(self, grantable_all, limit, *, monitored=False):
         options = [{"decision": "once", "label": ONCE_LABEL, "description": "Run only this card."}]
         if grantable_all:
             options.append({"decision": "conversation", "label": GRANT_LABEL,
                             "description": f"Run this card and allow up to {limit} later runs, including checked code. "
-                                           "The agent reviews careful changes and derived writes."})
+                                           + (MONITOR_REVIEW if monitored else
+                                              "The agent reviews careful changes and derived writes.")})
         options.append({"decision": "decline", "label": DECLINE_LABEL,
                         "description": "Dismiss this card without running it."})
         fields = {"ask_options": options}

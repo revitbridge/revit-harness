@@ -47,7 +47,12 @@ def brief(request):
     assert request["model"] == "deepseek-flash"
     assert [t["function"]["name"] for t in request["tools"]] == ["monitor"]
     assert FAKE_KEY not in json.dumps(request)
-    return json.loads(request["messages"][-1]["content"])
+    content = request["messages"][-1]["content"]
+    data = json.loads(content.split("\n", 1)[0])
+    if data["operation"] == "review":
+        question = content.split("\n", 1)[1]
+        assert question.endswith("?") and question in request["messages"][0]["content"]
+    return data
 
 
 async def test_roles_budget_first_derived_and_plain_write(monitored, model, tmp_path, revit):
@@ -211,3 +216,150 @@ async def test_large_selection_uses_top_80(monitored, monkeypatch, model):
         await call(client, "tools", task="wall")
     rows = brief(model.requests[0])["catalogue"]
     assert len(rows) == 80 and rows[0]["name"] == "zebra" and all(r["name"] != "bad" for r in rows)
+
+
+@pytest.mark.parametrize("route", ["single", "batch", "planner"])
+async def test_review_renders_saved_tool_and_inputs(monitored, model, level_counts, route):
+    from tests.test_evolution import NAME, install
+
+    host = monitored()
+    port, _, _ = install(host)
+    host.grants.add("*")
+    args = {"tool": NAME, "params": {"prefix": "Z"}, "expect": LEVELS_UNCHANGED}
+    if route == "batch":
+        port.new_tools.trust(port.store, NAME)
+    async with connect(host, accepting([])) as client:
+        if route == "planner":
+            model.script("planner", tool_turn(("run", {**args, "task": ARGS["task"]})))
+            card = await call(client, "request", message=ARGS["task"])
+            run = next(t["function"] for t in model.requests[0]["tools"] if t["function"]["name"] == "run")
+            assert "expect" in run["parameters"]["properties"]
+            model.turns.append(reply(**APPROVE))
+            done = await call(client, "confirm", **card_ids(card))
+        else:
+            model.turns.append(reply(**APPROVE))
+            if route == "batch":
+                done = await call(client, "call", calls=[{"tool": NAME, "params": args["params"], "derived": ["prefix"]}])
+            else:
+                done = await call(client, "call", **args)
+        assert done.get("monitor_reviewed"), done
+        data = brief(model.requests[-1])
+        if route == "batch":
+            data, = data["entries"]
+        else:
+            assert data["expect"] == LEVELS_UNCHANGED and done["checks"][0]["passed"]
+        assert data["description"] == ARGS["description"]
+        assert data["declared_parameters"] == port.store.load(NAME).parameters
+        assert data["parameters"][0]["value"] == "Z"
+        assert data["code"][-1].startswith('  3: return new { prefix = "Z", count = n * 2')
+        assert "owner allows" not in model.requests[-1]["messages"][0]["content"]
+
+
+async def test_repeat_rejection_uses_first_reason_per_connection(monitored, model, monkeypatch):
+    from revit_harness import mcp_server
+
+    assert mcp_server.MAX_REJECTIONS == 64
+    monkeypatch.setattr(mcp_server, "MAX_REJECTIONS", 2)
+    host = monitored()
+    host.grants.add("*")
+    model.turns.extend([reply(**REJECT)] * 3 + [reply(**APPROVE)])
+    async with connect(host, accepting([])) as client, connect(host, accepting([])) as other:
+        first = await call(client, "call", **DERIVED)
+        await call(client, "decline", session_id=first["session_id"])
+        again = await call(client, "call", **DERIVED)
+        assert again["card"]["card_id"] == first["card"]["card_id"]
+        assert again["code"] == "monitor_rejected" and again["reason"] == REJECT["reason"]
+        assert not identities() and len(model.requests) == 1
+        for task in ("second", "third"):
+            assert (await call(client, "call", **DERIVED, task=task))["code"] == "monitor_rejected"
+        assert (await call(other, "call", **DERIVED, task="third"))["monitor_reviewed"]
+        assert len(model.requests) == 4
+        model.turns.append(reply(**REJECT))
+        assert (await call(client, "call", **DERIVED))["code"] == "monitor_rejected"
+        assert len(model.requests) == 5
+
+
+async def test_oversized_card_is_a_rejection_not_agent_review(monitored, model, monkeypatch):
+    from revit_harness import monitor
+
+    host = monitored()
+    host.grants.add("*")
+    monkeypatch.setattr(monitor, "MONITOR_BRIEF_CHARS", 100)
+    async with connect(host, accepting([])) as client:
+        refused = await call(client, "call", **DERIVED)
+        assert refused["code"] == "monitor_rejected" and "monitor_cause" not in refused
+        assert refused["reason"] == "The card is too large for the monitor to review."
+        assert (await call(client, "confirm", **card_ids(refused), **REVIEW))["code"] == "monitor_rejected"
+    assert not model.requests and not identities()
+
+
+async def test_largest_card_and_kept_probes_fit_by_construction(monitored, model):
+    from revit_harness import monitor
+    from revit_harness.cards import CARD_CHARS, bound_card, line_json
+    from revit_harness.lean_context import EXECUTIONS_KEPT, EXECUTION_RESULT_CHARS
+
+    host = monitored()
+    assert monitor.MONITOR_BRIEF_CHARS == 160_000
+    # Saturate the actual wire bound including JSON escapes. Installed bodies and other host
+    # facts below are extra, and only complete probes that still fit may be attached.
+    card = {"task": "check", "code": [""], "expect": []}
+    space = CARD_CHARS - len(line_json(card))
+    card["code"][0] = "\\" * (space // 2) + "x" * (space % 2)
+    assert len(line_json(bound_card(card))) == CARD_CHARS
+    escaped = "\\" * EXECUTION_RESULT_CHARS
+    probes = [{"task": str(i), "result": escaped, "params": escaped} for i in reversed(range(EXECUTIONS_KEPT))]
+    async with host.h.bound():
+        target = await host.h.ports.models.resolve("monitor")
+        for extra, kept, params in [(0, 3, True), (40_000, 2, True), (80_000, 1, False), (95_000, 0, False)]:
+            messages = monitor._messages("review", {**card, "description": "x" * extra, "probes": probes},
+                                         target, autonomous=True)
+            assert sum(len(m["content"]) for m in messages) <= monitor.MONITOR_BRIEF_CHARS
+            data = json.loads(messages[-1]["content"].split("\n")[0])
+            assert data["code"] == card["code"] and len(data.get("probes", [])) == kept
+            for probe, original in zip(data.get("probes", []), probes):
+                assert probe["task"] == original["task"] and probe["result"] == escaped
+                assert ("params" in probe) == params
+
+
+@pytest.mark.parametrize("disabled", [True, False])
+async def test_monitor_disclosed_for_mode_card_and_chat(monitored, disabled):
+    from revit_harness import mcp_server
+
+    host = monitored(no_chat_approval=disabled)
+    prompts = []
+    async with designer(host, accepting(prompts)) as client:
+        await call(client, "call", **GRID_CALL)
+    mode, card = prompts
+    sentence = "A separate monitor model reviews careful changes and code"
+    assert (sentence in mode.message) is not disabled
+    assert (sentence in str(card.requested_schema)) is not disabled
+    if disabled:
+        assert mode.message == mcp_server.MODE_MESSAGE
+        assert "agent reviews careful changes and derived writes" in str(card.requested_schema)
+    else:
+        async with connect(host) as client:
+            question = await call(client, "call", **GRID_CALL)
+            assert sentence in question["ask_options"][1]["description"]
+
+
+async def test_expanded_batch_that_cannot_fit_is_rejected(monitored, model):
+    from revit_harness.cards import code_too_long
+    from revit_harness.write_batch import MAX_WRITES
+
+    host = monitored()
+    host.grants.add("*")
+    port = host.h.ports.revit
+    calls = []
+    for i in range(MAX_WRITES):
+        name = f"large_pack_{i}"
+        code = ("// " + str(i) + "x" * 384 + "\n") * 20 + 'return "{label}";'
+        assert not code_too_long(code)
+        port.store.solidify(name=name, code=code, description="Report the supplied label.",
+                            parameters=[{"name": "label", "type": "string", "description": "Label to report"}])
+        port.new_tools.trust(port.store, name)
+        calls.append({"tool": name, "params": {"label": "Tag"}, "derived": ["label"]})
+    async with connect(host, accepting([])) as client:
+        result = await call(client, "call", calls=calls)
+        assert result["code"] == "monitor_rejected" and "monitor_cause" not in result
+        assert result["reason"] == "The card is too large for the monitor to review."
+    assert not model.requests and not identities()

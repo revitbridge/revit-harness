@@ -96,7 +96,10 @@ async def test_structural_gate(server, revit, compiling, kind, hint):
     async with connect(host) as client:
         result = await call(client, "code", **args)
     assert result["code"] == "not_an_extension" and hint in result["text"].lower()
-    assert "new name" in result["text"] and not checked(revit) and not ran(revit)
+    assert "replaces" in result["text"] and "replaces" in result["next"]
+    assert "new name" not in result["text"] + result["next"] and not checked(revit) and not ran(revit)
+    if kind == "default":
+        assert "An added parameter needs a default." in result["text"] and "offset" not in result["text"]
     assert path.read_bytes() == original and not identities()
 
 
@@ -234,3 +237,36 @@ async def test_change_history_records_quarantine_and_single_use(server, compilin
             port.new_tools.changes.append({"event": "saved", "name": f"tool_{n}"})
         latest = (await call(client, "status"))["tool_changes"]
         assert len(latest) == 20 and latest[0]["name"] == "tool_5"
+
+
+@pytest.mark.parametrize("prior", ["unkept", "kept", "two_keeps", "tampered"])
+async def test_discard_replacement_uses_last_kept_bytes(server, level_counts, prior):
+    host = server()
+    port, path, folder = install(host)
+    if prior != "unkept":
+        port.new_tools.trust(port.store, NAME)
+    original = path.read_bytes()
+    version = "1.0.0"
+    async with connect(host, accepting([])) as client:
+        for i in range(7 if prior == "kept" else 3):  # exercise archive pruning while the keep is pinned
+            done = await call(client, "code", **dict(EXTEND, code=EXTEND["code"] + f" // {i}"))
+            assert done["execution"]["saved_tool"]["saved"]
+            if i == 0 and prior == "two_keeps":
+                port.new_tools.trust(port.store, NAME, pending=port.new_tools.pending()[0])
+                version, original = "1.1.0", path.read_bytes()
+        changed = path.read_bytes()
+        action = (await call(client, "status"))["tools_to_review"][0]["discard_action"]
+        if prior == "tampered":
+            (folder / f"{NAME}@{version}.yaml").write_bytes(b"changed")
+    prompts = []
+    async with connect(host, accepting(prompts, {"keep": []})) as client:
+        result = await call(client, "review_tools")
+    assert action in str(prompts[0].requested_schema)
+    if prior == "unkept":
+        assert "deletes" in action and not path.exists()
+    elif prior == "tampered":
+        assert not result["discarded"] and path.read_bytes() == changed and port.new_tools.pending()
+    else:
+        assert "restores" in action and version in action and result["discarded"] == [NAME]
+        assert path.read_bytes() == original and not port.new_tools.pending()
+        assert host.user_review(NAME) == (None, True)

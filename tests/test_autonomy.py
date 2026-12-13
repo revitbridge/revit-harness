@@ -29,7 +29,7 @@ IDENTITY = "agent:mcp-autonomy"
 async def test_owner_route_and_monitor_gate(server, monitored, model, options, why):
     host = server() if options is None else monitored(**options)
     async with connect(host) as client:
-        access = (await call(client, "status"))["autonomy"]
+        access = (await call(client, "status"))["autonomy_access"]
         assert not access["allowed"] and why in access["why"]
         if host.chat_approval:
             card = await call(client, "call", **GRID_CALL)
@@ -61,13 +61,19 @@ async def test_first_plain_later_derived_and_renewal(monitored, model, monkeypat
         done = await call(client, "confirm", **ids, **dict(AUTO, designer_reply=POLICY + FAKE_KEY))
         assert done["execution"]["success"] and done["monitor_reviewed"] and done["autonomous"]
         data = brief(model.requests[0])
-        assert data["operation"] == "review" and data["policy"] == POLICY + "[redacted]"
+        assert data["operation"] == "review" and "policy" not in data
+        assert POLICY not in str(model.requests[0])
+        assert ("The server's owner allows the agent to proceed without asking the designer. "
+                "Do not judge whether approval was given. Judge only the change.") in model.requests[0]["messages"][0]["content"]
+        assert not {"chat_approved", "designer_reply"} & done.keys()
+        assert done["autonomy_policy"] == POLICY + "[redacted]" and done["monitor_reason"] == APPROVE["reason"]
         assert data["tool"] == GRID_CALL["tool"] and data["parameters"]
         status = await call(client, "status")
         assert status["grant_scope"] == "autonomy" and not host.project_grants.entries()
         assert (await call(other, "status"))["grant_scope"] == "none"
-        row, = status["chat_approved"]
-        assert row["decision"] == "autonomy" and row["reply"] == data["policy"]
+        assert "chat_approved" not in status
+        row, = status["autonomy"]
+        assert row["autonomy_policy"] == done["autonomy_policy"] and row["monitor_reason"] == done["monitor_reason"]
         assert status["monitor_reviewed"][0]["reason"] == APPROVE["reason"]
         assert mcp_server.AUTONOMY_NOTICE in diagnostics and not any("designer's reply" in s for s in diagnostics)
         assert not host.granted_runs
@@ -76,7 +82,7 @@ async def test_first_plain_later_derived_and_renewal(monitored, model, monkeypat
         host.granted_runs = mcp_server.MAX_GRANTED_RUNS - 1
         revit.handler = model_handler()
         reviewed = await call(client, "call", **DERIVED)
-        assert reviewed["monitor_reviewed"] and brief(model.requests[1])["policy"] == data["policy"]
+        assert reviewed["monitor_reviewed"] and "policy" not in brief(model.requests[1])
         assert (await call(client, "status"))["grant_scope"] == "none"
         ids = asked(await call(client, "call", **GRID_CALL))
         assert (await call(client, "confirm", **ids, **AUTO))["monitor_reviewed"]
@@ -152,8 +158,7 @@ async def test_batch_fresh_then_whole_derived_card(monitored, model, revit):
     host.granted_runs = mcp_server.MAX_GRANTED_RUNS
     model.turns.extend([reply(**APPROVE)] * 2)
     async with connect(host) as client:
-        ids = card_ids(await call(client, "call", calls=entries()))
-        asked(await call(client, "confirm", **ids))
+        ids = asked(await call(client, "call", calls=entries()))
         done = await call(client, "confirm", **ids, **AUTO)
         assert done["monitor_reviewed"] and not host.granted_runs
         calls = entries()
@@ -180,3 +185,77 @@ async def test_changed_prompt_and_failed_preflight_cannot_grant(monitored, model
         assert (await call(client, "confirm", **ids, **AUTO))["code"] == "invalid_spec"
         assert (await call(client, "status"))["grant_scope"] == "none"
     assert not host.chat_approved and not identities()
+
+
+async def test_dsh_parameterless_user_tool_one_confirm(monitored, model, level_counts):
+    from tests.test_project_grants import designer
+
+    host = monitored()
+    port = host.h.ports.revit
+    tool = "make_slab_type"
+    body = '// LabelMarker\nreturn document.GetElement(new ElementId(42)).Duplicate("Slab");'
+    description = "Duplicate the requested floor type."
+    port.store.solidify(name=tool, code=body, description=description)
+    model.turns.append(reply(**APPROVE))
+    async with designer(host, name="dsh-mcp-client") as client:
+        args = {"tool": tool, "params": {}, "task": description}
+        proposal = await call(client, "call", **args)
+        ids = asked(proposal)
+        assert (await call(client, "confirm", **ids, **AUTO))["code"] == "expect_required"
+        assert not model.requests and not identities()
+        proposal = await call(client, "call", **args, expect=LEVELS_UNCHANGED)
+        assert proposal["ask_with"] == "ask_user_question" and "once with this session_id" in proposal["next"]
+        assert proposal["card"]["card_id"] != ids["card_id"]
+        assert "Expect:" in proposal["text"] and "Expect:" in proposal["card"]["card"]
+        done = await call(client, "confirm", **asked(proposal), **AUTO)
+        assert done["checks"][0]["passed"] and identities() == [IDENTITY]
+        assert done["autonomous"] and "chat_approved" not in done and "designer_reply" not in done
+        data = brief(model.requests[0])
+        assert data["description"] == description and data["expect"] == LEVELS_UNCHANGED
+        assert data["declared_parameters"] == data["parameters"] == []
+        assert data["code"] == ["  1: // LabelMarker", '  2: ' + body.splitlines()[1]]
+        assert POLICY not in str(model.requests)
+        assert (await call(client, "call", **args))["code"] == "expect_required"
+
+
+@pytest.mark.parametrize("exclude", ["create_grid", "no_such_pack"])
+async def test_autonomy_requires_readable_exclusions_and_eligible_tool(monitored, model, monkeypatch, exclude):
+    monkeypatch.setenv("AUTO_RUN_EXCLUDE", exclude)
+    host = monitored()
+    async with connect(host) as client:
+        card = await call(client, "call", **GRID_CALL)
+        assert not card["autonomy"]["allowed"]
+        assert (await call(client, "confirm", **asked(card), **AUTO))["code"] == "autonomy_unavailable"
+        assert not model.requests and not identities()
+
+
+async def test_autonomy_renewal_cannot_refill_another_connection(monitored, model, monkeypatch):
+    from tests.test_clients import CONVERSATION
+
+    monkeypatch.setattr(mcp_server, "MAX_GRANTED_RUNS", 1)
+    host = monitored()
+    model.turns.extend([reply(**APPROVE)] * 2)
+    async with connect(host) as personal, connect(host) as agent:
+        for client, decision in ((personal, CONVERSATION), (agent, AUTO)):
+            ids = asked(await call(client, "call", **GRID_CALL))
+            assert "execution" in await call(client, "confirm", **ids, **decision)
+            assert "execution" in await call(client, "call", **GRID_CALL)
+            assert (await call(client, "status"))["grant_scope"] == "none"
+        renewal = asked(await call(agent, "call", **GRID_CALL))
+        assert (await call(agent, "confirm", **renewal, **AUTO))["autonomous"]
+        assert (await call(agent, "status"))["grant_scope"] == "autonomy"
+        assert (await call(personal, "status"))["grant_scope"] == "none"
+        asked(await call(personal, "call", **GRID_CALL))
+
+
+def test_owner_controls_and_save_checks_are_documented():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    readme = (root / "README.md").read_text(encoding="utf-8")
+    ask = next(line for line in readme.splitlines() if line.startswith("| `ask` (default)"))
+    changes = (root / "CHANGELOG.md").read_text(encoding="utf-8").split("### Added", 1)[1].split("\n##", 1)[0]
+    for text in (ask, changes):
+        for term in ("autonomy by default", "chat grants", "configured monitor", "--no-autonomy",
+                     IDENTITY, "renewal", "save time", "token equality"):
+            assert term in " ".join(text.split())

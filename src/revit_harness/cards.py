@@ -242,7 +242,37 @@ class Replacement(BaseModel):
     file_sha256: str
 
 
+class _Category(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    category: str = Field(pattern=CATEGORY_RE.pattern)
+
+
+class Added(_Category):
+    added: int = Field(ge=0)
+
+
+class Deleted(_Category):
+    deleted: int = Field(ge=0)
+
+
+class Unchanged(_Category):
+    unchanged: Literal[True]
+
+    @field_validator("unchanged", mode="before")
+    @classmethod
+    def only_true(cls, value):
+        if value is not True:
+            raise ValueError("unchanged must be true")
+        return value
+
+
+Expectations = Annotated[list[Added | Deleted | Unchanged], Field(min_length=1, max_length=5)]
+EXPECT_HELP = ('Give expect 1-5 entries such as [{"category":"OST_Walls","added":2}]. '
+               'Use exactly one of added, deleted (nonnegative integers), or unchanged (true) per entry.')
+
+
 class CardSpec(TaskSpec):
+    expect: Expectations | None = None
     published: Replacement | None = None
     snapshot_document_id: str | None = None
     snapshot_document_state: DocumentStamp | None = None
@@ -289,12 +319,17 @@ class CardSpec(TaskSpec):
     def selection_lines(self):
         return []
 
+    def expect_lines(self, clean=lambda text: text):
+        for entry in self.expect or ():
+            yield from wrapped_field("Expect: " + clean(card_json(entry.model_dump())))
+
     def card_fields(self):
         fields = [f"Task: {escape_controls(self.task)}"]
         if self.action.kind == "run_tool":
             fields.append(f"Tool: {escape_controls(self.action.tool or '')} (run_tool)")
         else:
             fields.append(f"Code: execute_code ({len(csharp_lines(self.action.code or ''))} lines)")
+        fields.extend(self.expect_lines())
         fields.append("Parameters:" if self.parameters else "Parameters: none")
         names = [escape_controls(p.name) for p in self.parameters]
         width = max(map(len, names), default=0)
@@ -453,35 +488,6 @@ def code_too_long(code):
     return None
 
 
-class _Category(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-    category: str = Field(pattern=CATEGORY_RE.pattern)
-
-
-class Added(_Category):
-    added: int = Field(ge=0)
-
-
-class Deleted(_Category):
-    deleted: int = Field(ge=0)
-
-
-class Unchanged(_Category):
-    unchanged: Literal[True]
-
-    @field_validator("unchanged", mode="before")
-    @classmethod
-    def only_true(cls, value):
-        if value is not True:
-            raise ValueError("unchanged must be true")
-        return value
-
-
-Expectations = Annotated[list[Added | Deleted | Unchanged], Field(min_length=1, max_length=5)]
-EXPECT_HELP = ('Give expect 1-5 entries such as [{"category":"OST_Walls","added":2}]. '
-               'Use exactly one of added, deleted (nonnegative integers), or unchanged (true) per entry.')
-
-
 class SavedTool(BaseModel):
     """What a successful run of written code is saved as: the bridge's pack fields."""
     model_config = ConfigDict(extra="forbid")
@@ -489,6 +495,17 @@ class SavedTool(BaseModel):
     description: str = Field(min_length=1, max_length=DESCRIPTION_LIMIT)
     code_template: str
     parameters: list[dict] = Field(default_factory=list)
+
+
+def numbered_code(code, clean=None):
+    shown = clean(code) if clean else code
+    lines = csharp_lines(shown)
+    width = len(str(len(lines)))
+    numbered = []
+    for number, line in enumerate(lines, 1):
+        body = "".join(ch if ch.isprintable() else json.dumps(ch)[1:-1] for ch in line.expandtabs(4))
+        numbered.append(f"  {number:>{width}}: {body}")
+    return numbered
 
 
 class CodeSpec(CardSpec):
@@ -499,7 +516,6 @@ class CodeSpec(CardSpec):
     generalizing: str | None = None
     lineage_token: str | None = None
     active_replacement: bool = False
-    expect: Expectations | None = None
 
     @model_validator(mode="after")
     def check_defaults(self):
@@ -532,15 +548,7 @@ class CodeSpec(CardSpec):
 
     def code_lines(self, clean=None):
         """The whole code as card lines. Nothing is cut: longer code gets no card (code_too_long)."""
-        code = self.action.code
-        shown = clean(code) if clean else code
-        lines = csharp_lines(shown)
-        width = len(str(len(lines)))
-        numbered = []
-        for number, line in enumerate(lines, 1):
-            body = "".join(ch if ch.isprintable() else json.dumps(ch)[1:-1] for ch in line.expandtabs(4))
-            numbered.append(f"  {number:>{width}}: {body}")
-        return numbered
+        return numbered_code(self.action.code, clean)
 
     def card_fields(self, clean=None, *, wrap=False):
         """Number and wrap code on both surfaces. In a form, redact fields first and wrap values too."""
@@ -559,8 +567,7 @@ class CodeSpec(CardSpec):
         if self.replacement:
             fields.append(f"Replace version {self.replacement.version}. A previous keep ends with this change.")
         fields.append(f"Description: {escape_controls(tidy(self.save.description))}")
-        for entry in self.expect or ():
-            fields.extend(wrapped_field("Expect: " + tidy(card_json(entry.model_dump()))))
+        fields.extend(self.expect_lines(tidy))
         code = self.action.code
         digest = hashlib.sha256(code.encode("utf-8", errors="surrogatepass")).hexdigest()[:16]
         fields.append(f"Code sha256: {digest}")

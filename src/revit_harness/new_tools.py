@@ -4,10 +4,12 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import tempfile
 from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 
+from revit_bridge.capabilities.schema import SEMVER_RE
 from revit_bridge.jsonfile import LockedJsonFile
 from revit_bridge.paths import data_root
 
@@ -26,9 +28,28 @@ def code_digest(code: str) -> str:
     return hashlib.sha256(code.encode("utf-8", errors="surrogatepass")).hexdigest()
 
 
+def publish_bytes(path, data):
+    out = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+    temp = Path(out.name)
+    try:
+        with out:
+            out.write(data)
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def discard_action(row):
+    if restore := row.get("restore"):
+        return f"Discard restores kept version {restore['version']}."
+    return "Discard deletes the tool."
+
+
 def review_summary(row):
     result = {key: row[key] for key in ("name", "description", "single_use", "changed_from",
                                         "generalized", "limits") if key in row}
+    if row.get("changed_from"):
+        result["discard_action"] = discard_action(row)
     if proposal := row.get("proposal"):
         result["proposal"] = {"description": proposal["save"]["description"], "limits": proposal["limits"],
                               "generalized": True, "status": "needs_designer"}
@@ -61,18 +82,18 @@ class ReviewChanged(Exception):
     """The displayed set changed before a late choice could be applied."""
 
 
-def discard(store, row: dict) -> str | None:
-    """Delete the pack a pending row names, only when it is still the tool that was saved: a user
-    pack whose code has the recorded digest. Returns None when it was deleted, else why not.
+def discard(store, row: dict, *, registry=None) -> str | None:
+    """Discard the pack a pending row names, only when it is still the tool that was saved: a user
+    pack whose code has the recorded digest. Restore a kept predecessor when recorded.
     A built-in pack is never deleted or hidden: next to one, only the user file is removed."""
     name = row["name"]
     if tool_name_problem(name):
         return NOT_DELETED
     with pack_lock(store, name):
-        return _discard_locked(store, row)
+        return _discard_locked(store, row, registry)
 
 
-def _discard_locked(store, row):
+def _discard_locked(store, row, registry):
     name = row["name"]
     origin, path = pack_origin(store, name)
     if origin != "user" or path is None:
@@ -80,6 +101,26 @@ def _discard_locked(store, row):
     tool = store.load(name)
     if tool is None or code_digest(tool.code_template or "") != row.get("code_sha256"):
         return NOT_DELETED
+    if row.get("file_sha256") and (path.is_symlink() or path.resolve().parent != store.user_dir.resolve()
+                                   or hashlib.sha256(path.read_bytes()).hexdigest() != row["file_sha256"]):
+        return NOT_DELETED
+    if restore := row.get("restore"):
+        # The archive name alone conveys no trust. Require the exact bytes recorded at replacement.
+        version = restore.get("version")
+        if not registry or not isinstance(version, str) or not SEMVER_RE.fullmatch(version):
+            return NOT_DELETED
+        archive = registry.file.path.parent / "tool_versions" / f"{name}@{version}.yaml"
+        try:
+            original = archive.read_bytes()
+        except OSError:
+            return "Kept version unavailable. Nothing was discarded."
+        if archive.is_symlink() or hashlib.sha256(original).hexdigest() != restore.get("file_sha256"):
+            return "Kept version changed. Nothing was discarded."
+        publish_bytes(path, original)
+        store.usage.forget(name)
+        registry.mark_single_use(name, store.load(name).code_template if restore["single_use"] else None)
+        registry._update_kept(name, restore["code_sha256"])
+        return None
     if tool_name_problem(name) is None and (Path(store.builtin_dir) / f"{name}.yaml").exists():
         path.unlink()  # ToolStore.delete would leave a .disabled marker that hides the built-in
         store.usage.forget(name)  # the written tool's failures must not count against the built-in
@@ -206,8 +247,10 @@ class NewTools:
                         continue
                 else:
                     self.untrust(name)
-                    if why := discard(store, row):
+                    if why := discard(store, row, registry=self):
                         not_deleted[name] = why
+                        if row.get("restore"):
+                            continue
                 rows.remove(row)
             self.file.write({"tools": rows})
         return not_deleted, not_kept
@@ -224,7 +267,7 @@ class NewTools:
             return self.add_locked(**fields)
 
     def add_locked(self, *, name: str, description: str, task: str, code: str, single_use=False, changed_from=None,
-                   limits=None):
+                   limits=None, file_sha256=None, restore=None):
         """Replace the pending row while holding the same lock as a designer's keep or discard."""
         row = {"name": name, "description": description, "task": task,
                "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -235,6 +278,9 @@ class NewTools:
             row["single_use"] = True
         if changed_from:
             row["changed_from"] = changed_from
+            row["file_sha256"] = file_sha256
+            if restore:
+                row["restore"] = restore
         rows = [r for r in self._rows(self.file.read_for_update()) if r["name"].casefold() != name.casefold()]
         self.file.write({"tools": [*rows, row]})
         return row

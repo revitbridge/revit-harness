@@ -1,15 +1,13 @@
 """Check an extension against the installed file and publish a verified replacement."""
 import hashlib
-import tempfile
 from contextlib import nullcontext
-from pathlib import Path
 
 import yaml
 from revit_bridge.capabilities.schema import SEMVER_RE, validate_pack
 from revit_bridge.capabilities.store import PACK_FIELDS, normalize_pack
 
 from revit_harness.cards import Replacement
-from revit_harness.new_tools import code_digest, pack_lock, single_use_names
+from revit_harness.new_tools import code_digest, pack_lock, publish_bytes, single_use_names
 from revit_harness.packs import healthy, pack_origin, tool_name_problem
 
 
@@ -50,9 +48,9 @@ def extension_target(revit, name, submitted, parameters, *, allow_single=False, 
         for field in (("type", "unit", "default") if preserve_defaults else ("type", "unit")):
             if param.get(field) != new.get(field):
                 raise ValueError(f"Parameter {key} changed {field}.")
-    for key, param in added.items():
+    for param in added.values():
         if param.get("default") is None:
-            raise ValueError(f"Added parameter {key} needs a default.")
+            raise ValueError("An added parameter needs a default.")
     if original != path.read_bytes():
         raise ValueError("The target changed during review.")
     stamp = Replacement(version=old.version, file_sha256=hashlib.sha256(original).hexdigest())
@@ -69,24 +67,16 @@ def recheck(revit, spec, *, generalized=False):
     return path, original
 
 
-def _publish(path, data):
-    out = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
-    temp = Path(out.name)
-    try:
-        with out:
-            out.write(data)
-        temp.replace(path)
-    finally:
-        temp.unlink(missing_ok=True)
-
-
-def _prune(folder, name):
+def _prune(folder, name, restore):
     versions = []
     for file in folder.glob(f"{name}@*.yaml"):
         version = file.stem.removeprefix(name + "@")
         if SEMVER_RE.fullmatch(version) and file.is_file():
             versions.append((tuple(map(int, version.split("."))), file))
-    for _, file in sorted(versions, reverse=True)[5:]:
+    # A sequence of unreviewed replacements must not evict the designer's last kept version.
+    pinned = folder / f"{name}@{restore['version']}.yaml" if restore else None
+    versions.sort(key=lambda item: (item[1] == pinned, item[0]), reverse=True)
+    for _, file in versions[5:]:
         file.unlink()
 
 
@@ -105,7 +95,14 @@ def replace_tool(revit, spec, result, *, single_use, limits=None, locked=False, 
         major, minor, _ = map(int, previous.split("."))
         version = f"{major}.{minor + 1}.0"
         digest = registry.kept().get(name.casefold())
-        kept = digest == code_digest(data["code_template"])
+        template_hash = code_digest(data["code_template"])
+        kept = digest == template_hash
+        if kept:
+            restore = {"version": previous, "file_sha256": spec.replacement.file_sha256,
+                       "code_sha256": template_hash, "single_use": registry.single_use().get(name.casefold()) == digest}
+        else:
+            restore = next((row.get("restore") for row in registry.pending(strict=True)
+                            if row["name"] == name and row.get("file_sha256") == spec.replacement.file_sha256), None)
         data.update(schema_version=1, version=version, code_template=saved.code_template, parameters=saved.parameters,
                     source_query=spec.task, description=saved.description, approved_by=None, approved_at=None)
         pack = {key: data[key] for key in PACK_FIELDS if key in data}
@@ -117,14 +114,14 @@ def replace_tool(revit, spec, result, *, single_use, limits=None, locked=False, 
             raise ValueError("The target changed before replacement.")
         if before_publish:
             before_publish()
-        _publish(folder / f"{name}@{previous}.yaml", original)
+        publish_bytes(folder / f"{name}@{previous}.yaml", original)
         if digest:
             registry.untrust(name)  # Even a return to an earlier trusted template needs a fresh keep.
         if single_use:
             registry.mark_single_use(name, saved.code_template)
         if before_publish:
             before_publish()
-        _publish(path, content)
+        publish_bytes(path, content)
         stamp = Replacement(version=version, file_sha256=hashlib.sha256(content).hexdigest())
         result.update(changed_from=previous, version=version, replaced=True, saved=True)
         if single_use:
@@ -135,10 +132,11 @@ def replace_tool(revit, spec, result, *, single_use, limits=None, locked=False, 
             if not single_use:
                 registry.mark_single_use(name, None)
             revit.store.usage.forget(name)
-            _prune(folder, name)
+            _prune(folder, name, restore)
         except OSError:
             result["warning"] = "Check the tool usage counters and version archive."
         registry.add_locked(name=name, description=saved.description, task=spec.task, code=saved.code_template,
-                            single_use=single_use, changed_from=previous, limits=limits)
+                            single_use=single_use, changed_from=previous, limits=limits,
+                            file_sha256=stamp.file_sha256, restore=restore)
         result["review"] = "pending"
         return stamp

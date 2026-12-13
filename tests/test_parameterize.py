@@ -5,7 +5,7 @@ from revit_harness import code_literals, written_code
 from tests.fake_model import FAKE_KEY, text_turn, tool_turn
 from tests.fake_revit import FakeRevit
 from tests.test_autonomy import AUTO
-from tests.test_evolution import EXTEND, NAME, install
+from tests.test_evolution import EXTEND, NAME, WHY, install
 from tests.test_grants_and_review import accepting, identities
 from tests.test_mcp_server import anyio_backend, connect, server
 from tests.test_monitor import APPROVE, brief, monitored, reply
@@ -80,7 +80,7 @@ async def test_rendered_defaults_are_the_only_executed_body(monitored, model, re
         tool = store.load(NAME)
         assert [p["name"] for p in tool.parameters] == names
         assert [p["default"] for p in tool.parameters] == ["Concrete", "Level 1", 150.0, True, -2000, 3000]
-        assert tool.parameters[2]["unit"] == "mm" and "unit" not in tool.parameters[0]
+        assert all("unit" not in p for p in tool.parameters)
         assert '"{floorType}"' in tool.code_template and "XYZ({x}, {yz}, {yz})" in tool.code_template
         rendered, errors = store.render(NAME, {})
         assert BODY in ran(revit)[0]["params"]["code"]
@@ -228,3 +228,17 @@ async def test_planner_save_reuses_existing_argument_binding(monitored, model, c
         assert first["code"] == saved["code"] and "(string)parameters[0]" in saved["code"]
         assert saved["parameters"] == [outline, 42] and first["parameters"] == [outline]
         assert len(ran(revit)) == 1 and brief(model.requests[-1])["declared"] == ["prefix"]
+
+
+@pytest.mark.anyio
+async def test_relation_and_parameterization_record_run_label(monitored, model, level_counts):
+    host = monitored(label="floor-study")
+    install(host)
+    args = dict(EXTEND, code=EXTEND["code"].replace(" + {offset}", " + {offset} + 12345"))
+    del args["replaces"]
+    model.turns.extend([reply(relation="extension", tool=NAME, why=WHY),
+                        reply(parameters=[], leave=[1])])
+    async with connect(host, accepting([])) as client:
+        await call(client, "code", **args)
+    assert [brief(r)["operation"] for r in model.requests] == ["relation", "parameterize"]
+    assert [r["run_label"] for r in host.trace.rows if r["role"] == "monitor"] == ["floor-study"] * 2

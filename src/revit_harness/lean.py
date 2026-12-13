@@ -8,7 +8,7 @@ from dataclasses import replace
 from revit_bridge.validators.base import extract_ids
 
 from revit_harness.cards import (
-    CODE_LIMITS, VALUE_LIMITS, OpenViewAction, OpenViewByIdAction, OpenViewSpec, card_json, escape_controls, view_preview,
+    CODE_LIMITS, EXPECT_HELP, VALUE_LIMITS, OpenViewAction, OpenViewByIdAction, OpenViewSpec, card_json, escape_controls, view_preview,
 )
 from revit_harness.context import image_message, image_metadata
 from revit_harness.driver import repeat_advice
@@ -319,6 +319,16 @@ def _function(name, description, properties, *, required=None):
         "additionalProperties": False}}}
 
 
+def _offer_expect(tools, *, user_tools):
+    # Allow the planner and coder to supply the same count checks as a direct MCP caller.
+    for tool in tools:
+        function = tool["function"]
+        if function["name"] == "write_code" or user_tools and function["name"] == "run":
+            function["parameters"]["properties"]["expect"] = {
+                "type": "array", "minItems": 1, "maxItems": 5, "items": {"type": "object"},
+                "description": "For written code and user tools under wide grants or autonomy. " + EXPECT_HELP}
+
+
 def write_code_function():
     string = {"type": "string"}
     return _function(
@@ -539,7 +549,8 @@ async def _dispatch(name, args, run, reads, lines, shortened, can_write_code=Fal
         repeat = args.get("repeat", False)
         if type(repeat) is not bool:
             raise ValueError("repeat must be a boolean")
-        outcome = await prepare_pack(args.get("tool"), args.get("params"), args.get("task"), session, reads=reads)
+        outcome = await prepare_pack(args.get("tool"), args.get("params"), args.get("task"), session,
+                                     reads=reads, expect=args.get("expect"))
         card = outcome.spec_event
         if card:
             if card.get("selection_target") and session.executions:
@@ -692,6 +703,8 @@ async def planner(run, target, text, attachments):
     readers = {p["name"]: p["parameters"] for p in packs if p["read_only"] and p["origin"] == "builtin"}
     shortened = matches is not None
     tools = functions(shortened, **capabilities)
+    if written_code.planner_expect.get():
+        _offer_expect(tools, user_tools=any(p["origin"] == "user" for p in packs))
     block = {"project": context, "language": session.language, "unattended": run.options.unattended}
     installed = [pack_line(p) for p in packs if p["origin"] != "builtin"]
     if installed:
@@ -860,6 +873,8 @@ async def planner(run, target, text, attachments):
                     target = coder if coder.max_tokens is not None else replace(coder, max_tokens=run.options.llm_max_tokens)
                     messages = coder_messages(session, found)
                     tools = [write_code_function()]
+                    if written_code.planner_expect.get():
+                        _offer_expect(tools, user_tools=False)
                     fact_sources = None
                     continue
                 if can_handoff and not run.options.delegate:

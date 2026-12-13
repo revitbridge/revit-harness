@@ -102,6 +102,8 @@ def approval_prompt(spec, pack, redactor, *, structured=False):
             or any(not line.startswith("  ") for line in lines[1:end_params])
             or (spec.task and not lines[-1].startswith(task_label))):
         raise ApiError(422, "invalid_spec", "Invalid approval prompt fields.")
+    if getattr(spec, "expect", None):
+        lines.extend(spec.expect_lines(lambda text: _prompt_redact(text, redactor)))
     if selection:
         lines.extend(_prompt_redact(line, redactor) for line in spec.selection_lines())
     return checked_lines([part for line in lines for part in wrapped_field(line)])

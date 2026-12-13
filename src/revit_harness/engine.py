@@ -225,13 +225,13 @@ async def _run_verified(revit, client, session, spec, pack, on_write_start, exec
                         raise ProjectCheckError(409, "card_changed", ProjectCheckError.DOCUMENT_CHANGED)
                 else:
                     _compare_project(spec, snapshot)
-        if isinstance(spec, CodeSpec) and spec.expect:
+        if spec.expect:
             client = CountedCode(client, spec)
         if on_write_start is not None:
             on_write_start()
         result = await execute(client=client, **kwargs)
         if isinstance(client, CountedCode):
-            result = result.model_copy(update=client.verdict(result.success))
+            result = result.model_copy(update=client.verdict(result.success, result.validation))
         if checked and checked.verification_error:
             raise checked.verification_error
         # A post-write validator can also see a switch. Preserve its failed
@@ -269,6 +269,8 @@ async def _run_confirmed_pack(revit, client, session, spec, pack, token, project
                                  store=store, name=projection["tool"],
                                  params=projection["params"], token=token)
     execution = revit.execution_payload(result)
+    if spec.expect and result.validation is not None and "checks" in result.validation.after:
+        execution["checks"] = result.validation.after["checks"]
     if not execution.get("success") and pack.failure_count == 1 and hasattr(revit, "new_tools"):
         usage = await asyncio.to_thread(store.usage.get, pack.name)
         if usage["failure_count"] == 2:
@@ -475,7 +477,7 @@ class Harness:
                     yield event
 
     async def prepare_call(self, session, tool, params, task=None, *, derived=(), read_only=False, unattended=None,
-                           allow_selection=False):
+                           allow_selection=False, expect=None, require_expect=False):
         """Prepare a structured call on its own session, without resolving a model."""
         with self._turn(session):
             if session.turns and not read_only:
@@ -487,6 +489,7 @@ class Harness:
             session.language = "zh" if session.chinese else "en"
             try:
                 result = await lean_spec.run_pack(tool, params, tool if task is None else task, session, direct=True,
+                                                  expect=expect, require_expect=require_expect,
                                                   derived=derived, read_only=read_only, allow_selection=allow_selection,
                                                   unattended=self._options(unattended).unattended)
             except ValueError as exc:
@@ -537,7 +540,7 @@ class Harness:
                 remember_execution(session, receipt, version, spec=spec, direct_read=True)
             return receipt
 
-    async def prepare_code(self, session, request, *, profile: HarnessProfile | str | None = None):
+    async def prepare_code(self, session, request, *, profile: HarnessProfile | str | None = None, run_label=None):
         """Check code a client wrote and prepare its card. The card is
         a model card: only a person, or the designer's grant for every tool, lets it run."""
         if not self._profile(profile).write_code:
@@ -552,7 +555,7 @@ class Harness:
             session.model_card = False
             try:
                 result = await written_code.propose(request, session, client_options=self.options,
-                                                    profile=self._profile(profile).name)
+                                                    profile=self._profile(profile).name, label=run_label)
             except ValueError as exc:
                 raise ApiError(422, "invalid_args", str(exc)) from None
             if not result.spec_event:
@@ -596,7 +599,7 @@ class Harness:
 
     async def confirm(self, session: Session, *, confirmed_by: str = "designer", expected: str | None = None,
                       language: str | None = None, unattended: bool | None = None,
-                      on_write_start: Callable[[], None] | None = None) -> AsyncIterator[Event]:
+                      on_write_start: Callable[[], None] | None = None, run_label=None) -> AsyncIterator[Event]:
         with self._turn(session):
             card = session.ready_card
             if not card or card[0] != self.ports.revit.scope:
@@ -623,7 +626,7 @@ class Harness:
                 else:
                     execution["saved_tool"] = await written_code.save(
                         self.ports.revit, spec, session_id=session.session_id, turn=session.turns + 1,
-                        budget=self.options.monitor_budget, profile=self.profile.name, execution=execution,
+                        budget=self.options.monitor_budget, profile=self.profile.name, label=run_label, execution=execution,
                         probes=[r["result"] for r in session.executions if r.get("probe") and r.get("success")])
             session.confirmed_spec = spec.model_dump(mode="json")
             stream = self._report_turn(session, execution, language or self.language or session.language, read_version)

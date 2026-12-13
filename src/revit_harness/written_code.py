@@ -26,7 +26,7 @@ from revit_harness import code_literals, evolution, monitor
 from revit_harness.approval import check_prompt_size
 from revit_harness.cards import (
     CODE_CARD_CHARS, DESCRIPTION_LIMIT, EXPECT_HELP, TASK_LIMIT, CodeSpec, Expectations, code_too_long,
-    careful_code, one_line, single_card, value_size_problems,
+    _readable, careful_code, one_line, single_card, value_size_problems,
 )
 from revit_harness.errors import ApiError
 from revit_harness.lean_spec import ToolOutcome
@@ -44,6 +44,8 @@ MAX_CONSIDERED = 20
 MAX_CANDIDATES = 5
 MAX_DIAGNOSTICS = 8
 generalization = ContextVar("generalization", default=None)
+# The host supplies this hint only for a planner turn under a wide grant. Confirmation checks scope again.
+planner_expect = ContextVar("planner_expect", default=False)
 _EXPECT = TypeAdapter(Expectations)
 FIELDS = ("task", "code", "parameters", "name", "description", "considered", "expect")
 REQUIRED = ("task", "code", "name", "description", "considered")
@@ -321,7 +323,7 @@ def _candidates(revit, request):
     return {t.name: t for t in [*candidates, *similar] if pack_origin(revit.store, t.name)[0] == "user"}
 
 
-async def _relation(revit, request, session, budget, profile):
+async def _relation(revit, request, session, budget, profile, label):
     candidates = await asyncio.to_thread(_candidates, revit, request)
     if not candidates:
         return None, set(), None
@@ -329,7 +331,7 @@ async def _relation(revit, request, session, budget, profile):
              "candidates": [{"name": t.name, "description": t.description, "parameters": t.parameters,
                              "code": t.code_template} for t in candidates.values()]}
     answer, _ = await monitor.ask("relation", brief, session_id=session.session_id, turn=session.turns,
-                                  budget=budget, profile=profile)
+                                  budget=budget, profile=profile, label=label)
     if answer is not None:
         if answer.relation == "new" and answer.tool is None:
             return None, set(candidates), None
@@ -337,7 +339,7 @@ async def _relation(revit, request, session, budget, profile):
             if answer.tool in candidates:
                 return answer.tool, set(), None
             return None, set(), refused("not_an_extension", "The target is not one of the compared user tools. "
-                                        "Submit under a new name instead.")
+                                        "Pass replaces with the existing tool's name and omit name.")
         if answer.relation == "same" and answer.tool in candidates:
             if (work := generalization.get()) and work.active(answer.tool):
                 return answer.tool, set(), None
@@ -701,6 +703,79 @@ class RenderedCode:
     values: list
 
 
+class _ProbeLexer(Lexer):
+    """The bridge normally treats a whole interpolated literal as opaque. Also visit its expressions."""
+
+    def __init__(self, code):
+        super().__init__(code)
+        self.expressions = []
+
+    def _hole_end(self, pos, dollars, verbatim, quotes):
+        end = super()._hole_end(pos, dollars, verbatim, quotes)
+        self.expressions.append(self.code[pos:end - dollars])
+        return end
+
+
+_EXTERNAL_CALLS = frozenset("""
+Save SaveAs SaveAsCloudModel SaveCloudModel OpenDocumentFile OpenAndActivateDocument Close Print SubmitPrint
+PostCommand SynchronizeWithCentral ReloadLatest RelinquishOwnership NewProjectDocument NewFamilyDocument
+NewConceptualMassDocument WriteJournalComment LoadAddIn SaveToCentral
+""".split())
+_EXTERNAL_TYPES = frozenset("""
+File FileInfo FileStream FileSystem Directory DirectoryInfo FileSystemInfo FileSystemWatcher StreamReader
+StreamWriter DriveInfo BinaryReader BinaryWriter ZipFile Process ProcessStartInfo
+""".split())
+_APPLICATIONS = {"Application", "UIApplication"}
+_ASSIGNMENTS = {"=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=", "??=", "++", "--"}
+
+
+def _probe_effect(code):
+    # Tokenize only executable spans, preserving separators and skipping comments, strings and directives.
+    # Decode identifier escapes after lexing so escaped quotes in string data cannot create code.
+    lexer = _ProbeLexer(code)
+    try:
+        spans = list(lexer.tokens())
+        words = []
+        for body, parts in [(code, spans), *((expr, Lexer(expr).tokens()) for expr in lexer.expressions)]:
+            for part in parts:
+                if part.context != CODE:
+                    continue
+                text = _readable(body[part.start:part.end])
+                words.extend(text[t.start:t.end].removeprefix("@") for t in code_literals.tokens(text))
+            words.append(";")
+    except (ValueError, RecursionError):
+        return "code whose effects cannot be checked"
+
+    aliases = _APPLICATIONS | {"app", "uiapp", "uiApp", "application", "uiApplication"}
+    assigned = set()
+    application = prefix = False
+    for i, word in enumerate(words):
+        if word == ";":
+            assigned.clear()
+            application = prefix = False
+            continue
+        previous = words[i - 1] if i else ""
+        following = words[i + 1]
+        if word in _EXTERNAL_TYPES or word == "GetTempFileName" or (word == "IO" and previous in (".", "::")):
+            return "file or process APIs"
+        if previous in (".", "?.", "::") and (word in _EXTERNAL_CALLS or word.startswith("Export")):
+            return "an operation outside the rollback transaction"
+        if word in _APPLICATIONS and following.isidentifier():
+            aliases.add(following)  # typed locals and function arguments
+        if word == "=" and previous.isidentifier():
+            assigned.add(previous)
+        if word in aliases:
+            # Include inferred locals, copies, casts and constructor results.
+            aliases.update(assigned)
+            application = True
+        if word in ("++", "--"):
+            prefix = True
+        if application and previous in (".", "?.", "{", ","):
+            setter = following == "(" and word.startswith(("set_", "Set"))
+            if following in _ASSIGNMENTS or setter or prefix:
+                return "an application setting change"
+
+
 async def _review(request, *, probe=False) -> RenderedCode | ToolOutcome:
     code, inline, parameters, values, problems = await asyncio.to_thread(_render, request)
     if problems or code is None:
@@ -716,6 +791,8 @@ async def _review(request, *, probe=False) -> RenderedCode | ToolOutcome:
         safe, warnings = await asyncio.to_thread(sandbox.review, body)
         if not safe:
             return refused("blocked_code", "The sandbox review refused this code: " + one_line("; ".join(warnings), 600))
+    if probe and (why := _probe_effect(code)):
+        return refused("probe_refused", f"A probe is for reading. It cannot run {why}.", reason=why)
     return RenderedCode(code, parameters, values)
 
 
@@ -748,7 +825,7 @@ async def prepare_probe(args) -> RenderedCode | ToolOutcome:
 
 
 async def propose(args, session, *, fingerprint=None, document_id=None, stamp=None, client_options=None,
-                  profile=None) -> ToolOutcome:
+                  profile=None, label=None) -> ToolOutcome:
     """Run the guard and the checks. A refusal is a tool result; success carries the card's event."""
     client = client_options is not None
     infer = client and getattr(current().models, "monitor_configured", False)
@@ -766,7 +843,7 @@ async def propose(args, session, *, fingerprint=None, document_id=None, stamp=No
     active_replacement = bool(target and work and work.active(target))
     replacement, considered = None, set()
     if target is None and infer and not lineage:
-        target, considered, refusal = await _relation(revit, request, session, client_options.monitor_budget, profile)
+        target, considered, refusal = await _relation(revit, request, session, client_options.monitor_budget, profile, label)
         if refusal:
             return refusal
         if target and work and (active := work.active(target)):
@@ -781,7 +858,7 @@ async def propose(args, session, *, fingerprint=None, document_id=None, stamp=No
             replacement, _, _ = await asyncio.to_thread(evolution.extension_target, revit, target, request["name"],
                                                         request["parameters"], allow_single=active_replacement)
         except (ValueError, OSError) as exc:
-            return refused("not_an_extension", one_line(exc, 300) + " Submit under a new name instead.")
+            return refused("not_an_extension", one_line(exc, 300) + " Pass replaces with the existing tool's name and omit name.")
         request["name"] = target
         if not request["expect"]:
             return refused("expect_required", "Replacing a tool requires an expected count change.")
@@ -857,8 +934,7 @@ def _substitute(saved, sites, answer):
         names.add(name)
         value = sites[param.candidates[0] - 1].value
         declaration = {"name": name, "type": param.type, "description": param.description, "default": value}
-        if param.unit:
-            declaration["unit"] = param.unit
+        # Token equality proves the literal value, never the unit a future caller should supply.
         parameters.append(declaration)
         for index in param.candidates:
             site = sites[index - 1]
