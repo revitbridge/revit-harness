@@ -17,6 +17,7 @@ uv run revit-harness check --models models.example.yml --harness harness.example
 - `models.py` resolves the planner and named model entries. `profiles.py` loads lean variants and budgets. `llm.py` implements the model transport. `trace.py` records usage and optional redacted request bodies.
 - `ports.py` binds dependencies to the consuming task. `local.py` implements the Revit port, `packs.py` adapts bridge pack data and `direct_reads.py` executes built-in read-only packs. Tests use a private TCP fake in `tests/fake_revit.py`.
 - `session.py` holds bounded conversation state. `questions.py` verifies form answers. `entry.py` supplies client approval hints. `events.py` serializes events and `driver.py` composes form replies and turn outcomes.
+- `clients.py` matches MCP client names to approval fallback adapters.
 - `service.py` owns threads, streaming, approval decisions and cancellation. `write_batch.py` binds ordered writes. `cards.py` defines the shared card and prompt size limits. `approval.py` renders the designer prompt for proposal checks and confirmation. `batch_results.py` bounds batch receipts and saves their full evidence on a cut. `auto.py` holds structured-call exclusions and the execution budget. `app_server.py` exposes the protocol as JSON-RPC over stdio.
 - The terminal (`cli.py`, `console.py`), MCP (`mcp_server.py`) and `bench/` are service clients. The bench measures tasks in fresh sessions and compares saved results.
 
@@ -328,7 +329,11 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Only when the client cannot ask or answered unseen and the window is unavailable.
   Never on a client that shows forms. Require a later `harness_confirm` and a one-time ticket
   bound to connection, session, proposal, card and exact prompt. Keep the redacted reply.
-  Execute once as `designer:mcp-chat`. No grants.
+  Execute once as `designer:mcp-chat`. On dsh the agent shows the full text in chat,
+  then asks with `ask_user_question`. Only a `fallback_grant` adapter may also grant
+  every change on this connection. Require the form's `all` eligibility and the exact
+  offered label `Execute and allow every change in this conversation` after trimming.
+  Refuse an unavailable grant and ask again. Never grant a project through chat.
 - Once a write starts, let it finish. Retry cancellation of interruptible work
   until the producer exits, including when a stream closes.
 - With `--trace`, append one content-free phase timing row per MCP `harness_call`

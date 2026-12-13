@@ -1105,6 +1105,9 @@
           },
           "description": "Changes this server ran on the calling agent's review."
         },
+        "client_adapter": {
+          "type": "string"
+        },
         "chat_approval": {
           "type": "boolean"
         },

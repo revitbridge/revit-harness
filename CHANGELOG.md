@@ -4,6 +4,10 @@
 
 ### Added
 
+- MCP approval fallback now matches clients by name. On dsh the agent shows
+  the card in chat, then asks in the question window. Eligible cards also
+  offer a grant for every change in this conversation. Other clients keep
+  the existing chat choices. `harness_status` reports the active `client_adapter`.
 - Direct MCP ask mode now defaults to approval in the client's chat when the
   client cannot show an approval form or answers it unseen. Owners can opt out
   with `--no-chat-approval` to refuse these writes. The calling agent relays

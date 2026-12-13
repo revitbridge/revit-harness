@@ -20,6 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, Validation
 from revit_harness import __version__, cli, new_tools, window
 from revit_harness.approval import _prompt_field, _prompt_redact, approval_prompt
 from revit_harness.call_timing import call_times, entry_timing, phase, timed
+from revit_harness.clients import GRANT_LABEL, ClientAdapter, adapter_for
 from revit_harness.config_file import ConfigError
 from revit_harness.console import Output
 from revit_harness.context import RawContext, context_error
@@ -186,9 +187,6 @@ MODE_UNANSWERED = CARD_UNANSWERED = FORM_UNANSWERED
 UNSHOWN_SECONDS = 2
 NOT_SHOWN = "client_did_not_show"
 ASK_IN_CHAT = "ask_in_chat"
-NEXT_CHAT = ("Show the designer the full text in chat, offer only Execute once or Decline, wait for their own "
-             "reply and never answer for the designer. If they approve, call harness_confirm with this session_id, "
-             "this card_id and designer_reply set to the designer's exact words, or if they say no, call harness_decline.")
 NOT_SHOWN_TEXT = ("The client answered the approval form itself without showing it to the designer. Nothing was "
                   "written and the card is still pending. The owner can enable the harness's own approval window "
                   "by setting REVIT_HARNESS_WINDOW=1 for this server; then call harness_confirm again.")
@@ -199,7 +197,6 @@ OPT_OUT_RETRY = ("Nothing was written and the card is still pending. The owner c
                  "--no-chat-approval to approve in the client's chat or set REVIT_HARNESS_WINDOW=1 to approve "
                  "in the harness window. Then call harness_confirm again with this session_id.")
 OPT_OUT_NOT_SHOWN = "The client answered the approval form itself without showing it to the designer. " + OPT_OUT_RETRY
-CHAT_HOW = "Calling harness_confirm returns the approval text to show the designer in chat."
 CONFIRM_RETRY = {
     "approval_misconfigured": "Confirm after the owner corrects the server's approval identity.",
     "approval_unanswered": CARD_UNANSWERED,
@@ -243,11 +240,13 @@ class ChatTicket:
     card_id: str
     text_hash: str
     sent: float
+    grant_offered: bool
 
 
 @dataclass(eq=False)
 class ApprovalConversation:
     connection_id: object = field(default_factory=object, init=False, repr=False)
+    adapter: ClientAdapter | None = None
     project: Project | None = None
     roots_digest: str | None = None
     roots_known: bool = False
@@ -597,6 +596,12 @@ TOOLS_RESULT = {
     },
 }
 NAMES = {"type": "array", "items": {"type": "string"}}
+QUESTION_FIELDS = {
+    "ask_with": {"type": "string"},
+    "ask_options": {"type": "array", "items": {
+        "type": "object", "required": ["label", "description"],
+        "properties": {"label": {"type": "string"}, "description": {"type": "string"}}}},
+}
 
 TURN_RESULT = {
     "type": "object",
@@ -846,7 +851,17 @@ class MCPHost:
             raise ApiError(422, "invalid_args", f"Mixed batch: {names}. Send the reads first.")
         return "read" if all(reads) else "write"
 
+    @staticmethod
+    def client_adapter(ctx):
+        state = ctx.lifespan_context
+        if state.adapter is None:
+            # The SDK supplies client_params from initialize or the 2026-07-28 request's _meta.
+            init = ctx.session.client_params
+            state.adapter = adapter_for(init.client_info.name if init else None)
+        return state.adapter
+
     async def list_tools(self, ctx, params):
+        adapter = self.client_adapter(ctx)
         tools = []
         for name, model in self.inputs.items():
             # One flat object: clients that turn the schema into their own tool declaration
@@ -865,11 +880,14 @@ class MCPHost:
             elif self.route == "delegate" and model is Status:
                 output = {**STATUS_RESULT, "oneOf": [CONFIG_RESULT, status_branch(DELEGATE_RESULT)]}
             elif self.chat_approval and model is Status:
-                output = {**output, "properties": {**output["properties"], "chat_approval": {"type": "boolean"},
+                output = {**output, "properties": {**output["properties"], "client_adapter": {"type": "string"},
+                          "chat_approval": {"type": "boolean"},
                           "chat_approved": {"type": "array", "items": {"type": "object"}}}}
             elif model is ChatConfirm:
                 output = {**output, "properties": {**output["properties"], "chat_approved": {"type": "boolean"},
                           "designer_reply": {"type": "string", "maxLength": 400}}}
+            if self.chat_approval and adapter.question_tool and model in (Call, Code, ChatConfirm):
+                output = {**output, "properties": {**output["properties"], **QUESTION_FIELDS}}
             hints = types.ToolAnnotations(read_only_hint=model in (Status, Tools),
                                           destructive_hint=issubclass(model, (Confirm, Call, Code, ReviewTools)))
             tools.append(types.Tool(name=name, description=description, input_schema=schema,
@@ -892,6 +910,7 @@ class MCPHost:
                 await asyncio.to_thread(self.trace.record_phases, times)
 
     async def _call_tool(self, ctx, params):
+        adapter = self.client_adapter(ctx)
         session_id = None
         delegate = None
         if self.route == "delegate" and params.name in ("harness_request", "harness_answer"):
@@ -968,7 +987,7 @@ class MCPHost:
             if isinstance(args, Status) and self.budget is not None:
                 result["auto"] = {"budget": self.budget.limit, "used": self.budget.used}
             if isinstance(args, Status) and result.get("state") != "error":
-                result.update(route=self.route, planner_code=self.h.options.entry.planner_code)
+                result.update(route=self.route, planner_code=self.h.options.entry.planner_code, client_adapter=adapter.key)
                 result["chat_approval"] = self.chat_approval
                 if self.chat_approved:
                     result["chat_approved"] = list(self.chat_approved)
@@ -1010,8 +1029,9 @@ class MCPHost:
                 self.chat_connections.add(ctx.lifespan_context)
                 tickets = ctx.lifespan_context.chat_tickets
                 sid = result["session_id"]
+                offered = any(option["label"] == GRANT_LABEL for option in result.get("ask_options", ()))
                 tickets[sid] = ChatTicket(self.service.proposal_instance(sid), result["card"]["card_id"],
-                                          prompt_hash(result["text"]), self.h.ports.clock.monotonic())
+                                          prompt_hash(result["text"]), self.h.ports.clock.monotonic(), offered)
                 while len(tickets) > MAX_OPEN_PROMPTS:
                     tickets.pop(next(iter(tickets)))
             if delegate and "last_tool_error" in result:
@@ -1443,6 +1463,11 @@ class MCPHost:
                     self.agent_reviewed.append({**entry, "session_id": sid, "success": success})
                 if entry := self.asking.get().get("chat_approved"):
                     result.update(chat_approved=True, designer_reply=entry["reply"])
+                    if entry.get("granted"):
+                        # A refused preflight must not leave a grant behind.
+                        ctx.lifespan_context.allow_all = True
+                        self.service.grant_budget.renew()
+                        self.output.diagnostic("The designer granted every change in this conversation via chat.")
                     self.chat_approved.append({**entry, "session_id": sid, "success": success})
                     self.output.diagnostic(f"Executed on the designer's reply relayed in chat: {entry['tool']}.")
             if not ran:
@@ -1512,7 +1537,8 @@ class MCPHost:
         elif confirm.get("reason") == AGENT_REVIEW:
             steps.append(NEXT_REVIEW)
         elif confirm.get("reason") == ASK_IN_CHAT:
-            steps.append(NEXT_CHAT)
+            adapter = self.context.get().lifespan_context.adapter
+            steps.append(adapter.next_chat(self.asking.get().get("grant_refused", False)))
         elif self.chat_opt_out and confirm.get("reason") in ("client_cannot_ask", NOT_SHOWN):
             steps.append(OPT_OUT_RETRY)
         elif confirm.get("reason") == NOT_SHOWN and self.route != "delegate":
@@ -1569,9 +1595,9 @@ class MCPHost:
                     result["review"] = {**facts, "session_id": result["session_id"],
                                         "card_id": result["card"].get("card_id")}
             elif reason == ASK_IN_CHAT:
-                decision["how"] = "Ask the designer in chat to execute once or decline this card."
+                decision["how"] = self.context.get().lifespan_context.adapter.ask_how
             elif reason is None and self.chat_approval and self.chat_fallback():
-                decision["how"] = CHAT_HOW
+                decision["how"] = self.context.get().lifespan_context.adapter.chat_how
             elif reason != "prompt_unsafe":
                 decision["how"] = HOW[self.mode]
             if reason in ("client_cannot_ask", "client_prompt_failed") and self.prompt_error:
@@ -1592,7 +1618,7 @@ class MCPHost:
                 if reason == "approval_unanswered":
                     result.update(code=reason, text="The approval prompt was not answered. The card is still pending.")
                 elif reason == ASK_IN_CHAT:
-                    result.update(code=reason, text=self.asking.get()["chat_prompt"])
+                    result.update(code=reason, **self.asking.get()["chat_prompt"])
                 elif reason == "client_cannot_ask" and self.chat_opt_out:
                     result["text"] += " " + OPT_OUT_RETRY
                 elif reason == NOT_SHOWN:
@@ -1628,7 +1654,8 @@ class MCPHost:
             messages.append(f"{i}. {part}")
         return bound_prompt("\n".join(messages))
 
-    def chat_decision(self, spec, tool, prompt):
+    def chat_decision(self, spec, tool, prompt, grantable_all):
+        adapter = self.context.get().lifespan_context.adapter
         box = self.asking.get()
         ticket = box.pop("chat_ticket", None)
         args = self.origin.get()
@@ -1639,13 +1666,19 @@ class MCPHost:
                 and args.card_id == ticket.card_id == spec.spec_hash()
                 and ticket.text_hash == prompt_hash(text)
                 and 0 <= self.h.ports.clock.monotonic() - ticket.sent <= FORM_LATE_SECONDS):
-            box["chat_approved"] = {
-                "card_id": ticket.card_id, "tool": escape_controls(tool),
-                "reply": escape_controls(_prompt_redact(args.designer_reply, self.redactor), max_length=400),
-                "time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            }
-            return Approved(CHAT_IDENTITY)
-        box["chat_prompt"] = text
+            grant = adapter.fallback_grant and args.designer_reply == GRANT_LABEL
+            if grant and not (ticket.grant_offered and grantable_all):
+                box["grant_refused"] = True
+            else:
+                box["chat_approved"] = {
+                    "card_id": ticket.card_id, "tool": escape_controls(tool),
+                    "reply": escape_controls(_prompt_redact(args.designer_reply, self.redactor), max_length=400),
+                    "time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                }
+                if grant:
+                    box["chat_approved"]["granted"] = True
+                return Approved(CHAT_IDENTITY)
+        box["chat_prompt"] = {"text": text, **adapter.question_fields(grantable_all, MAX_GRANTED_RUNS)}
         return ASK_IN_CHAT
 
     @timed("approval")
@@ -1723,13 +1756,14 @@ class MCPHost:
                 if answer != "unavailable":
                     return None if answer == "yes" else "declined"
             if self.chat_approval:
-                return self.chat_decision(spec, tool, prompt)
+                return self.chat_decision(spec, tool, prompt, grantable_all)
             return NOT_SHOWN if state.unshown else "client_cannot_ask"
 
         capable = can_ask(ctx)
         if self.chat_approval and not capable and not window.available():
-            # Without either UI the service used to refuse before considering grants.
-            return await fallback()
+            # Keep the original fallback if a form client loses its capability on a later request.
+            if not (state.adapter.fallback_grant and state.allow_all):
+                return await fallback()
         stale = False
         asks = capable and not state.unshown
         if asks:
