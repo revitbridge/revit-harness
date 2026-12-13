@@ -138,11 +138,19 @@ async def ask(operation, brief, *, budget=MONITOR_SECONDS, session_id=None, turn
 
 def review_brief(spec, tool, why, session, *, planner=False):
     """Project a card onto the facts needed for review, excluding internal session fields."""
+    result = _card_facts(spec, tool, why, session, planner=planner)
+    probes = [shown_execution(r) for r in session.executions if r.get("probe")]
+    if probes:
+        result["probes"] = probes
+    return result
+
+
+def _card_facts(spec, tool, why, session, *, planner=False):
     result = {"task": spec.task, "tool": tool, "why": why, "expect": []}
     if planner and session.request_text:
         result["designer_request"] = session.request_text
     if getattr(spec, "kind", None) == "batch":
-        result["entries"] = [review_brief(e.spec, e.spec.action.tool, e.derived, session) for e in spec.entries]
+        result["entries"] = [_card_facts(e.spec, e.spec.action.tool, e.derived, session) for e in spec.entries]
         return result
     if isinstance(spec, CodeSpec):
         numbered = spec.code_lines()
@@ -160,7 +168,7 @@ def review_brief(spec, tool, why, session, *, planner=False):
         if spec.omitted_defaults:
             result["omitted_defaults"] = spec.omitted_defaults
     for record in reversed(session.executions):
-        if record["tool"] == tool:
+        if not record.get("probe") and record["tool"] == tool:
             result["last_result"] = shown_execution(record)
             break
     return result

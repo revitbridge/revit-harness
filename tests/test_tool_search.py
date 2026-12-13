@@ -50,6 +50,12 @@ def check_t41_fields(tools):
                 assert row["properties"].pop(name) == field
         if tool.name in ("harness_code", "harness_confirm"):
             assert schema["properties"].pop("checks") == extra["checks"]
+        if tool.name == "harness_code":
+            assert props.pop("probe") == props.pop("rolled_back") == {"type": "boolean"}
+            assert props.pop("ignored") == {"type": "array", "items": {"type": "string"}}
+            assert props.pop("cut") == {"const": True}
+            assert props.pop("changes") == {"type": "object", "properties": {
+                k: {"type": ["integer", "null"]} for k in ("added", "modified", "deleted")}}
         for branch in [schema, *schema.get("oneOf", [])]:
             for name in ("new_tools", "tools_to_review"):
                 if name in branch["properties"]:

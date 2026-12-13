@@ -1,7 +1,7 @@
 """Code the model writes when no tool fits: the duplicate guard, the checks, the card and the save.
 
-One pipeline serves the planner's ``write_code`` function and the MCP tool ``harness_code``.
-Nothing here executes code: the card it builds is run by the engine after approval.
+The planner's ``write_code`` and MCP's ``harness_code`` share the checks. A probe stops
+at checked code, before any card, approval or save. Nothing here executes code.
 """
 from __future__ import annotations
 
@@ -9,12 +9,13 @@ import asyncio
 import bisect
 import re
 import secrets
-import tempfile
 from copy import deepcopy
-from pathlib import Path
+from dataclasses import dataclass
 
 from pydantic import TypeAdapter, ValidationError
-from revit_bridge.capabilities import ToolStore, escape_param_value
+from revit_bridge.capabilities import (
+    PACK_SCHEMA_VERSION, SolidifiedTool, ToolStore, escape_param_value, normalize_pack, validate_pack,
+)
 from revit_bridge.capabilities.template import CODE, PLACEHOLDER_RE, STRING, Lexer
 from revit_bridge.revit import sandbox
 from revit_bridge.spec.rules import validate_spec
@@ -23,7 +24,7 @@ from revit_harness import evolution, monitor
 from revit_harness.approval import check_prompt_size
 from revit_harness.cards import (
     CODE_CARD_CHARS, DESCRIPTION_LIMIT, EXPECT_HELP, TASK_LIMIT, CodeSpec, Expectations, code_too_long,
-    one_line, single_card, value_size_problems,
+    careful_code, one_line, single_card, value_size_problems,
 )
 from revit_harness.errors import ApiError
 from revit_harness.lean_spec import ToolOutcome
@@ -43,6 +44,7 @@ MAX_DIAGNOSTICS = 8
 _EXPECT = TypeAdapter(Expectations)
 FIELDS = ("task", "code", "parameters", "name", "description", "considered", "expect")
 REQUIRED = ("task", "code", "name", "description", "considered")
+PROBE_IGNORED = ("name", "description", "considered", "expect", "replaces")
 TOOL_NAME = re.compile(r"[a-z][a-z0-9_]{2,63}")
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
 _UTF8_SUFFIX = re.compile(r"[uU]8\b")
@@ -60,7 +62,7 @@ def _english(text):
     return 10 * sum(ch.isascii() and ch.isalpha() for ch in text) >= 9 * letters
 
 
-def arguments(args, *, client=False, infer=False) -> dict:
+def arguments(args, *, client=False, infer=False, probe=False) -> dict:
     """The request with its shapes checked. ValueError names everything that is wrong at once,
     never a value, so one refusal is enough to fix the call."""
     if not isinstance(args, dict):
@@ -69,7 +71,8 @@ def arguments(args, *, client=False, infer=False) -> dict:
     replaces = args.get("replaces") if client else None
     extending = replaces is not None or infer
     unknown = [key for key in args if key not in FIELDS and not (client and key == "replaces")]
-    missing = [key for key in REQUIRED if key not in args and not (key == "name" and extending)]
+    required = ("task", "code") if probe else REQUIRED
+    missing = [key for key in required if key not in args and not (key == "name" and extending)]
     if unknown or missing:
         problems.append(f"write_code takes {', '.join(FIELDS)} (parameters and expect are optional). "
                         f"Unknown: {', '.join(map(str, unknown[:8])) or 'none'}. Missing: {', '.join(missing) or 'none'}")
@@ -135,6 +138,8 @@ def arguments(args, *, client=False, infer=False) -> dict:
         if len(problems) == 1:
             raise ValueError(problems[0] + ".")
         raise ValueError(f"{len(problems)} problems. " + " ".join(f"({n}) {text}." for n, text in enumerate(problems, 1)))
+    if probe:
+        return {"task": one_line(task, TASK_LIMIT), "code": code, "parameters": parameters}
     return {"task": one_line(task, TASK_LIMIT), "code": code, "name": name,
             "description": " ".join(description.split()), "parameters": parameters, "considered": considered,
             "expect": expect}
@@ -578,49 +583,56 @@ def _bind_strings(template, parameters):
     return "".join(parts)
 
 
+class _RenderStore(ToolStore):
+    """Use the bridge's parameter renderer without writing even a temporary tool."""
+    def __init__(self, tool):
+        self.tool = tool
+
+    def load(self, name):
+        return self.tool if name == self.tool.name else None
+
+
 def _render(request: dict):
-    """Validate the tool as a bridge pack and render its first run with the declared defaults, in
-    scratch stores that are deleted afterwards. Keep the saved pack's inline rendering for sandbox review.
-    The saved template is ``request["template"]``, where braces that are plain C# are shielded
-    from the bridge. The first run is rendered from the code as submitted: those braces are held
-    behind markers while the bridge fills the declared parameters, and put back unchanged."""
+    """Validate and render the defaults in memory. Preserve plain C# braces in the first run.
+    Only a proposed tool also has a shielded template to check for later runs."""
     declared = {item.get("name") for item in request["parameters"] if isinstance(item.get("name"), str)}
     marked, markers = _marked(request["code"], declared)
-    with tempfile.TemporaryDirectory(prefix="revit-harness-code-") as scratch_dir:
-        def rendered(folder, template):
-            scratch = ToolStore(user_dir=Path(scratch_dir, folder, "user"), builtin_dir=Path(scratch_dir, folder, "builtin"))
-            try:
-                tool = scratch.solidify(name=request["name"], code=template, description=request["description"],
-                                        parameters=deepcopy(request["parameters"]), source_query=request["task"])
-            except ValueError as exc:
-                return None, [], [str(exc)]
-            code, problems = scratch.render(request["name"], {})
-            return code, tool.parameters, problems
 
-        def restore(body):
-            if body is not None:
-                for marker, text in markers.items():
-                    body = body.replace(marker, text)
-            return body
+    def rendered(template):
+        data = normalize_pack({"schema_version": PACK_SCHEMA_VERSION, "version": "1.0.0",
+                               "name": request.get("name", "probe"), "code_template": template,
+                               "parameters": request["parameters"]})
+        if errors := validate_pack(data):
+            return None, [], ["invalid capability pack: " + "; ".join(errors)]
+        tool = SolidifiedTool(**data)
+        code, problems = _RenderStore(tool).render(tool.name, {})
+        return code, tool.parameters, problems
 
-        inline, parameters, problems = rendered("saved", request["template"])
-        code = inline
-        if code is not None and not problems and markers:
-            code, _, problems = rendered("first", marked)
+    def restore(body):
+        if body is not None:
+            for marker, text in markers.items():
+                body = body.replace(marker, text)
+        return body
+
+    inline, parameters, problems = rendered(request.get("template", marked))
+    code = inline
+    if code is not None and not problems and markers:
+        if "template" in request:
+            code, _, problems = rendered(marked)
+        else:
+            inline = restore(inline)
+        code = restore(code)
+    values = []
+    if code is not None and not problems and code_too_long(code):
+        try:
+            bound = _bind_strings(marked, parameters)
+        except ValueError as exc:
+            return None, inline, parameters, [], [str(exc)]
+        if bound != marked:
+            code, _, problems = rendered(bound)
             code = restore(code)
-        values = []
-        if code is not None and not problems and code_too_long(code):
-            # Only the data expansion exceeded the submitted code budget. Keep the saved
-            # pack's normal substitutions, but check, show and run a compact first-run body.
-            try:
-                bound = _bind_strings(marked, parameters)
-            except ValueError as exc:
-                return None, inline, parameters, [], [str(exc)]
-            if bound != marked:
-                code, _, problems = rendered("bound", bound)
-                code = restore(code)
-                values = [p["default"] for p in parameters]
-        return code, inline, parameters, values, problems
+            values = [p["default"] for p in parameters]
+    return code, inline, parameters, values, problems
 
 
 def _diagnostics(check: dict) -> list[str]:
@@ -631,18 +643,75 @@ def _diagnostics(check: dict) -> list[str]:
             for d in rows[:MAX_DIAGNOSTICS]]
 
 
+def _check_request(args):
+    if secret_in(args, current().known_secrets()):
+        return refused("secret_in_code", "The request contains a configured key value. Nothing was proposed. "
+                                         "Never put a key in code, a task, a name, a description, a default or a "
+                                         "reason: saved tools and the ledger are kept on disk.")
+    return _too_long(args["code"])
+
+
+@dataclass
+class RenderedCode:
+    code: str
+    parameters: list[dict]
+    values: list
+
+
+async def _review(request, *, probe=False) -> RenderedCode | ToolOutcome:
+    code, inline, parameters, values, problems = await asyncio.to_thread(_render, request)
+    if problems or code is None:
+        return refused("invalid_tool", one_line("; ".join(problems) or "the code could not be rendered", 1200)
+                       + " Every parameter needs a default: the first run uses the defaults. {name} is a "
+                         "placeholder only when name is a declared parameter: put it inside an ordinary string "
+                         "literal, or bare for a number or boolean. Any other braces are plain C#.")
+    if long := _too_long(code):  # the defaults may lengthen the template
+        return long
+    if probe and (why := careful_code(code)):
+        return refused("probe_refused", f"A probe is for reading. It cannot run {why}.", reason=why)
+    for body in dict.fromkeys((inline, code)):
+        safe, warnings = await asyncio.to_thread(sandbox.review, body)
+        if not safe:
+            return refused("blocked_code", "The sandbox review refused this code: " + one_line("; ".join(warnings), 600))
+    return RenderedCode(code, parameters, values)
+
+
+async def _compile(rendered: RenderedCode) -> ToolOutcome | None:
+    checker = code_checker(current().revit)
+    if checker is None:
+        return refused("unsupported_addin", CANNOT_COMPILE)
+    check = await checker(rendered.code, rendered.values)
+    if not isinstance(check, dict) or check.get("checked") is not True:
+        reason = one_line((check.get("reason") if isinstance(check, dict) else None) or "no reason given", 300)
+        return refused("not_compiled", f"The add-in did not compile-check this code ({reason}). " + CANNOT_COMPILE)
+    if check.get("blocked"):
+        return refused("blocked_code", "The sandbox review refused this code: "
+                       + one_line("; ".join(map(str, check.get("warnings") or [])), 600))
+    if check.get("compiled") is not True:
+        hints = [one_line(h.get("text"), 300) for h in (check.get("hints") or [])[:3] if isinstance(h, dict)]
+        return refused("compile_failed", "The code does not compile. Fix it and call write_code again.",
+                       diagnostics=_diagnostics(check), hints=hints)
+
+
+async def prepare_probe(args) -> RenderedCode | ToolOutcome:
+    """Check a read without consulting installed tools or constructing an executable card."""
+    request = arguments({k: v for k, v in args.items() if k not in PROBE_IGNORED}, client=True, probe=True)
+    if problem := _check_request(args):
+        return problem
+    rendered = await _review(request, probe=True)
+    if isinstance(rendered, ToolOutcome):
+        return rendered
+    return await _compile(rendered) or rendered
+
+
 async def propose(args, session, *, fingerprint=None, document_id=None, stamp=None, client_options=None,
                   profile=None) -> ToolOutcome:
     """Run the guard and the checks. A refusal is a tool result; success carries the card's event."""
     client = client_options is not None
     infer = client and getattr(current().models, "monitor_configured", False)
     request = arguments(args, client=client, infer=infer)
-    if secret_in(args, current().known_secrets()):
-        return refused("secret_in_code", "The request contains a configured key value. Nothing was proposed. "
-                                         "Never put a key in code, a task, a name, a description, a default or a "
-                                         "reason: saved tools and the ledger are kept on disk.")
-    if long := _too_long(request["code"]):
-        return long
+    if problem := _check_request(args):
+        return problem
     declared = {item.get("name") for item in request["parameters"] if isinstance(item.get("name"), str)}
     request["template"], unkept = shielded(request["code"], declared)
     if unkept:
@@ -672,22 +741,13 @@ async def propose(args, session, *, fingerprint=None, document_id=None, stamp=No
         return refused("unsupported_addin", CANNOT_COMPILE)
     if duplicate := await asyncio.to_thread(_guard, revit, request, replacement=bool(replacement), considered=considered):
         return duplicate
-    code, inline, parameters, values, problems = await asyncio.to_thread(_render, request)
-    if problems or code is None:
-        return refused("invalid_tool", one_line("; ".join(problems) or "the code could not be rendered", 1200)
-                       + " Every parameter needs a default: the first run uses the defaults. {name} is a "
-                         "placeholder only when name is a declared parameter: put it inside an ordinary string "
-                         "literal, or bare for a number or boolean. Any other braces are plain C#.")
-    if long := _too_long(code):  # the defaults may lengthen the template
-        return long
-    for body in dict.fromkeys((inline, code)):
-        safe, warnings = await asyncio.to_thread(sandbox.review, body)
-        if not safe:
-            return refused("blocked_code", "The sandbox review refused this code: " + one_line("; ".join(warnings), 600))
+    rendered = await _review(request)
+    if isinstance(rendered, ToolOutcome):
+        return rendered
     spec = CodeSpec(task=request["task"], parameters=[], card_hint=session.entry.card_hint, replacement=replacement,
-                    action={"kind": "execute_code", "code": code, "code_parameters": values},
+                    action={"kind": "execute_code", "code": rendered.code, "code_parameters": rendered.values},
                     save={"name": request["name"], "description": request["description"],
-                          "code_template": request["template"], "parameters": parameters},
+                          "code_template": request["template"], "parameters": rendered.parameters},
                     snapshot_fingerprint=fingerprint, snapshot_document_id=document_id, snapshot_document_state=stamp,
                     language=session.language or "en", expect=request["expect"])
     try:
@@ -696,17 +756,8 @@ async def propose(args, session, *, fingerprint=None, document_id=None, stamp=No
                                    "run": "confirm", "run_reason": "lean_needs_person"})
     except ApiError as exc:
         return refused(exc.payload["error"], str(exc))
-    check = await code_checker(revit)(code, values)
-    if not isinstance(check, dict) or check.get("checked") is not True:
-        reason = one_line((check.get("reason") if isinstance(check, dict) else None) or "no reason given", 300)
-        return refused("not_compiled", f"The add-in did not compile-check this code ({reason}). " + CANNOT_COMPILE)
-    if check.get("blocked"):
-        return refused("blocked_code", "The sandbox review refused this code: "
-                       + one_line("; ".join(map(str, check.get("warnings") or [])), 600))
-    if check.get("compiled") is not True:
-        hints = [one_line(h.get("text"), 300) for h in (check.get("hints") or [])[:3] if isinstance(h, dict)]
-        return refused("compile_failed", "The code does not compile. Fix it and call write_code again.",
-                       diagnostics=_diagnostics(check), hints=hints)
+    if failure := await _compile(rendered):
+        return failure
     if fingerprint is None:
         entry = await project_snapshot(fresh=True)
         spec.snapshot_fingerprint = entry.value.fingerprint

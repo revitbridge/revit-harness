@@ -625,13 +625,17 @@
           "default": null,
           "description": "Extend this installed user tool in place. Omit name or use the same name. Preserve old parameters and default new ones. Use English descriptions.",
           "title": "Replaces"
+        },
+        "probe": {
+          "default": false,
+          "description": "Set true to run this code as a read: it is compiled, run and always rolled back, needs no approval and saves nothing. Use it to read exact facts the built-in reads do not return (curve kind and radius, face geometry, type layers) before writing a change.",
+          "title": "Probe",
+          "type": "boolean"
         }
       },
       "required": [
         "task",
-        "code",
-        "description",
-        "considered"
+        "code"
       ],
       "title": "Code",
       "type": "object"

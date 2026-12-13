@@ -131,6 +131,9 @@ class RevitPort(Protocol):
     async def check_code(self, code: str, parameters: list | None = None) -> dict:
         """Compile C# without running it. Return the bridge's ``check_code`` reply."""
         ...
+    async def dry_run_code(self, code: str, parameters: list) -> dict:
+        """Run C# only through the bridge's rollback-only dry run and return its reply."""
+        ...
     async def run_code(self, *, client: RevitClient, code: str, parameters: list, token: str) -> ExecutionResult:
         """Run approved C# through the bridge's sandbox review, gate and ledger."""
         ...
@@ -171,6 +174,10 @@ def view_id_capability(revit: RevitPort):
 
 def code_checker(revit: RevitPort):
     return _optional_method(revit, RevitPort.check_code)
+
+
+def code_prober(revit: RevitPort):
+    return _optional_method(revit, RevitPort.dry_run_code)
 
 
 def code_runner(revit: RevitPort):

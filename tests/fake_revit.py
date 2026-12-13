@@ -110,6 +110,8 @@ class FakeRevit:
                 since = request["params"]["since_seq"]
                 header.update(complete=oldest <= since + 1, changes=[e for e in self.events if e["seq"] > since])
             return self.ok(rid, header)
+        if method in ("check_code_in_revit", "dry_run_code_in_revit"):
+            return self._model(request)
         code = request.get("params", {}).get("code", "")
         items = [{"id": n, "category": "Walls", "name": "Wall"} for n in self.selected[:20]]
         if code == DOCUMENT_STAMP:
@@ -136,7 +138,7 @@ class FakeRevit:
     def _answer(self, request):
         code = request.get("params", {}).get("code", "")
         prefix = "// revit-harness: document read\nobject HarnessValue() {\n"
-        if not code.startswith(prefix):
+        if request.get("method") != "send_code_to_revit" or not code.startswith(prefix):
             return self.handler(request)
 
         def evaluate(snippet):
@@ -309,6 +311,14 @@ def model_handler(walls_before: int = 1, walls_after: int = 2, result=None, *, v
             if "DocumentId = document.GetHashCode().ToString()" in request["params"]["code"]:
                 payload["DocumentId"] = document_id
             return FakeRevit.ok(rid, {"success": True, "rolled_back": True, "result": json.dumps(payload)})
+        if method == "dry_run_code_in_revit":
+            # The transaction group rolls back even a creation. Neither state nor the watcher advances.
+            code = request["params"]["code"]
+            added = int("Wall.Create(" in code or "Floor.Create(" in code)
+            value = "Project1" if code == "return document.Title;" else result
+            changes = {"added": {"count": added}, "modified": {"count": 0}, "deleted": {"count": 0}}
+            return FakeRevit.ok(rid, {"success": True, "rolled_back": True, "result": json.dumps(value),
+                                      "changes": changes, "diagnostics": [], "failures": []})
         if method == "activate_view_in_revit":
             if "view_id" in request["params"]:
                 view_id = request["params"]["view_id"]

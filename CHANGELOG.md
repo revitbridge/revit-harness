@@ -4,6 +4,11 @@
 
 ### Added
 
+- `harness_code` accepts `probe: true` to read exact Revit API facts such as
+  arc radii, face geometry and type layers. The harness checks and compiles
+  the code, refuses careful code and requires confirmed rollback. Probes
+  need no approval and save no tool. The planner and review monitor receive
+  recent probe results from the same session.
 - An optional `monitor` model reviews submitted code and careful cards
   under wide grants in direct ask mode. A rejection leaves the card for
   personal approval only. An unavailable monitor returns the cause and

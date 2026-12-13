@@ -74,6 +74,8 @@ EXECUTION_RESULT_CHARS = 6000
 
 def _call_params(spec):
     action = spec.get("action") or {}
+    if action.get("kind") == "probe":
+        return {p["name"]: p["default"] for p in spec["parameters"]}
     if action.get("kind") == "run_tool":
         return {**(spec.get("omitted_defaults") or {}),
                 **{p["name"]: p.get("value") for p in spec.get("parameters") or [] if isinstance(p, dict)}}
@@ -112,6 +114,8 @@ def remember_execution(session, receipt, read_version=None, *, spec=None, direct
     record = {"tool": one_line(redactor.clean(tool or "?"), 160), "success": success,
               "params": (clean_params if len(params_text) <= EXECUTION_RESULT_CHARS
                          else bounded_result(params_text, EXECUTION_RESULT_CHARS))}
+    if action.get("kind") == "probe":
+        record.update(probe=True, rolled_back=True, task=one_line(redactor.clean_text(spec["task"]), 300))
     if success:
         text = redactor.clean_text(json.dumps(receipt.get("result"), ensure_ascii=False, default=str))
         record["result"] = bounded_result(text, EXECUTION_RESULT_CHARS)
@@ -124,7 +128,9 @@ def remember_execution(session, receipt, read_version=None, *, spec=None, direct
     record["_executed_at"] = current().clock.monotonic()
     record["_direct_read"] = direct_read
     history = [old for old in session.executions if not reusable or old["_key"] != record["_key"]]
-    same_kind = [old for old in history if old["_direct_read"] == direct_read]
+    # Repeated probes have no pack digest. Keep them bounded without evicting reusable reads.
+    same_kind = [old for old in history if old["_direct_read"] == direct_read
+                 and old.get("probe") == record.get("probe")]
     if len(same_kind) >= EXECUTIONS_KEPT:
         history.remove(same_kind[0])
     session.executions = [*history, record]

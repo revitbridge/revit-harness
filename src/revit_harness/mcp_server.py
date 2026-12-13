@@ -28,7 +28,8 @@ from revit_harness.document_changes import read_status
 from revit_harness.driver import raise_for_status, repeat_advice
 from revit_harness.cards import (
     CODE_LIMITS, EXPECT_HELP, VALUE_LIMITS, CodeSpec, Expectations, OpenViewSpec, bound_card, bound_prompt,
-    code_deletes, code_lingers, code_opaque, compact, csharp_lines, escape_controls, line_json, positive_zeros, wrapped_field,
+    careful_code, code_deletes, code_lingers, code_opaque, compact, csharp_lines, escape_controls, line_json,
+    positive_zeros, wrapped_field,
 )
 from revit_harness.errors import ApiError
 from revit_harness.events import TOOL_ERROR_TEXT
@@ -38,12 +39,13 @@ from revit_harness.packs import ranked_tools, tool_row
 from revit_harness.project_grants import GrantChanged, Project, ProjectGrants, project_from_roots
 from revit_harness.service import (
     AGENT_REVIEW_IDENTITY, BLOCK_REASONS, CALL_GRANT_IDENTITY, CALL_PROJECT_GRANT_IDENTITY, CHAT_IDENTITY,
-    GRANT_IDENTITY, MONITOR_REVIEW_IDENTITY, PROJECT_GRANT_IDENTITY, Approvals, Approved, Service,
+    GRANT_IDENTITY, MONITOR_REVIEW_IDENTITY, PROBE_ADVICE, PROJECT_GRANT_IDENTITY, Approvals, Approved, Service,
+    refused_read,
 )
 from revit_harness.session import MAX_MESSAGE_CHARS
 from revit_harness.trace import Redactor
 from revit_harness.write_batch import BatchSpec
-from revit_harness.written_code import MIN_REASON_CHARS
+from revit_harness.written_code import MIN_REASON_CHARS, PROBE_IGNORED
 
 
 RULE = ("Only the designer approves a write. Call harness_call or harness_confirm only for a change the "
@@ -502,6 +504,18 @@ class Code(Arguments):
                                  "conversation. The harness checks signed category count changes. " + EXPECT_HELP)
     replaces: str | None = Field(None, description="Extend this installed user tool in place. Omit name or use the "
                                  "same name. Preserve old parameters and default new ones. Use English descriptions.")
+    probe: bool = Field(False, description="Set true to run this code as a read: it is compiled, run and always "
+                        "rolled back, needs no approval and saves nothing. Use it to read exact facts the built-in "
+                        "reads do not return (curve kind and radius, face geometry, type layers) before writing a change.")
+
+
+class Probe(Code):
+    """Accept write-only fields as inert data, even when they would be invalid for a card."""
+    name: object = None
+    description: object = None
+    considered: object = None
+    expect: object = None
+    replaces: object = None
 
 
 class Tools(Arguments):
@@ -913,6 +927,8 @@ class MCPHost:
             # dropped every field outside an allOf, so their model never saw "message".
             schema = model.model_json_schema()
             if model is Code:
+                # The flat schema lists only unconditional requirements. Code still checks all card fields.
+                schema["required"] = ["task", "code"]
                 # Keep the three count shapes inside the optional field for flat-schema clients.
                 shapes = schema.pop("$defs")
                 schema["properties"]["expect"]["items"] = {"oneOf": list(shapes.values())}
@@ -938,6 +954,11 @@ class MCPHost:
                           "designer_reply": {"type": "string", "maxLength": 400}}}
             if model in (Code, Confirm, ChatConfirm):
                 output = {**output, "properties": {**output["properties"], "checks": COUNT_CHECKS}}
+            if model is Code:
+                output = {**output, "properties": {**output["properties"], "probe": {"type": "boolean"},
+                          "rolled_back": {"type": "boolean"}, "ignored": NAMES, "cut": {"const": True},
+                          "changes": {"type": "object", "properties": {
+                              k: {"type": ["integer", "null"]} for k in ("added", "modified", "deleted")}}}}
             if model in (Call, Code, Confirm, ChatConfirm):
                 output = {**output, "properties": {**output["properties"], "monitor_reviewed": {"type": "boolean"},
                           "monitor": {"const": "unavailable"}, "monitor_cause": {"type": "string"},
@@ -978,6 +999,8 @@ class MCPHost:
             model = self.inputs.get(params.name)
             if model is None:
                 raise ApiError(404, "unknown_tool")
+            if model is Code and (params.arguments or {}).get("probe") is True:
+                model = Probe
             # Consume before any wait or validation. Only an earlier call can have returned this ticket.
             ticket = None
             if model is ChatConfirm:
@@ -1017,7 +1040,7 @@ class MCPHost:
                 if model is ChatConfirm and {"designer_reply", "designer_decision"}.intersection(params.arguments or {}):
                     raise ApiError(422, "invalid_args", detail) from None
                 raise ApiError(422, "invalid_arguments", context_error(exc, detail) if model is Request else detail) from None
-            call_kind = None
+            call_kind = "read" if isinstance(args, Probe) else None
             if isinstance(args, ChatConfirm):
                 if "designer_decision" in args.model_fields_set and (not args.has_reply or ticket is None):
                     raise ApiError(422, "invalid_args", "Use designer_decision only with designer_reply after "
@@ -1036,7 +1059,8 @@ class MCPHost:
             try:
                 if pending := await self.prepare_approval(ctx, args, call_kind):
                     return pending
-                self.resume_legacy(ctx, args)
+                if not isinstance(args, Probe):
+                    self.resume_legacy(ctx, args)
                 result = await self.dispatch(ctx, args, call_kind)
                 if (ask := self.asking.get().get("result")) is not None:
                     if isinstance(args, (Call, Code)) and APPROVAL_KEY in ask.input_requests:
@@ -1083,6 +1107,10 @@ class MCPHost:
             if result["code"] in ("invalid_approval_reply", "approval_mode_pending", "approval_mode_unanswered", "form_limit"):
                 result["next"] = result["text"]
         with phase("response_build"):
+            if model is Probe:
+                result["probe"] = True
+                if ignored := [k for k in PROBE_IGNORED if k in params.arguments]:
+                    result["ignored"] = ignored
             if delegate is not None:
                 result.update(delegate)
                 self.delegate_next(result, ctx.lifespan_context.connection_id)
@@ -1480,7 +1508,7 @@ class MCPHost:
                             self.asking.get()["review"] = self.batch_review(card)
                             result.update(confirm={"allowed": False}, refusal=AGENT_REVIEW)
             elif isinstance(args, Code):
-                if not args.expect and await self.wide_scope(ctx, 1) == "conversation":
+                if not args.probe and not args.expect and await self.wide_scope(ctx, 1) == "conversation":
                     raise ApiError(422, "expect_required", "The conversation grant requires an expected count change.")
                 request = args.model_dump(exclude={"session_id"}, exclude_unset=True)
                 token = self.confirming.set(sid)  # an approval ticket is bound to the session given, if any
@@ -1589,6 +1617,8 @@ class MCPHost:
                 result = await asyncio.to_thread(self.tools, args, picks=picks)
                 result.update(picked_by="monitor", none_fit=not result["tools"],
                               picks=[{"name": t["name"], "why": picks[t["name"]]} for t in result["tools"]])
+                if result["none_fit"]:
+                    result["next"] = PROBE_ADVICE
                 return result
         result = await asyncio.to_thread(self.tools, args)
         result["picked_by"] = "lexical"
@@ -1670,7 +1700,7 @@ class MCPHost:
         if search and not matched:
             result.update(none_fit=True, nearest=[listing(tool, True) for tool in search.nearest],
                           next="No installed tool matches these words. Check nearest. If none fits, write the code "
-                               "with harness_code and list those tools in considered.")
+                               "with harness_code and list those tools in considered. " + PROBE_ADVICE)
         elif search and len(line_json(result)) > 20_000:
             result["next"] = "Use detail brief to scan and names to read full parameters."
         return result
@@ -1678,6 +1708,15 @@ class MCPHost:
     def next_step(self, result):
         """What the calling agent does next, in one line, for a result that needs a next step. The
         same rules are in the server instructions; a client may not show those."""
+        if result.get("code") == "dry_run_not_rolled_back":
+            return "Stop and report to the designer at once. Revit did not confirm rollback. Do not retry."
+        if result.get("code") == "probe_unavailable":
+            return "This add-in cannot probe. Read the fact with built-in tools or a normal code card."
+        if result.get("code") == "auto_budget" and isinstance(self.origin.get(None), Probe):
+            return "The unattended execution budget is exhausted. Report this to the designer."
+        receipt = result.get("execution") or {}
+        if refused_read(receipt) and receipt.get("tool") and self.service.read_only_pack(receipt["tool"]):
+            return PROBE_ADVICE
         if result.get("code") == "expect_required":
             return EXPECT_HELP
         if result.get("code") == "not_an_extension":
@@ -1686,7 +1725,8 @@ class MCPHost:
             return CONFIRM_RETRY[MONITOR_REJECTED]
         if result.get("code") in ("expect_mismatch", "expect_unverified"):
             return ("The model was changed. The run was not undone and the tool was NOT saved. "
-                    "Inspect the model and the checks, then correct the change in your own loop.")
+                    "Inspect the model and the checks, then correct the change in your own loop."
+                    + (" " + PROBE_ADVICE if result["code"] == "expect_mismatch" else ""))
         if result.get("stop_code") in (*DELEGATE_END, CLIENT_APPROVES):
             return result["next"]
         steps = []
@@ -2330,9 +2370,7 @@ class MCPHost:
     def careful(self, spec, tool, status=None):
         """Why the calling agent must review this card under the grant for every change, or None."""
         if isinstance(spec, CodeSpec):
-            return ("code that deletes" if spec.deletes() else
-                    "code the harness cannot read through" if spec.opaque() else
-                    "code that keeps running after this run" if spec.lingers() else None)
+            return careful_code(spec.action.code)
         if isinstance(spec, OpenViewSpec):
             return None
         name = tool.casefold()

@@ -81,7 +81,7 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   on the card and in the approval prompt. With a per-tool grant or no grant, the
   designer approves each structured write in ask mode. Conversation and project
   grants require review for derived writes. Without a wide grant, `review`
-  changes nothing. Only built-in packs qualify for read-only handling. Auto and
+  changes nothing. Of installed packs, only built-ins qualify for read-only handling. Auto and
   client modes refuse a derived write with `lean_needs_person` before contacting
   Revit or recording evidence. A reserved run that is refused before it is sent
   does not count. Both grants end after `MAX_GRANTED_RUNS` runs until renewed
@@ -137,7 +137,14 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   `MCPHost.monitor_reviewed` respectively.
 - Written code (`write_code`, `harness_code`) reaches a card only after the duplicate guard,
   the sandbox review and the add-in's compile check; never skip the check when the add-in
-  lacks it. A code card uses the bridge's `execute_code` action, is a model card, is never
+  lacks it. Reads through written code use `harness_code` with `probe: true` and only
+  the bridge's `dry_run_code` through the bound port. Require the same secret, size,
+  sandbox and compile checks. Refuse careful code before dispatch. Success requires
+  the bridge to confirm both success and rollback. A probe never makes a card,
+  asks for approval, spends a grant, or saves or replaces a tool. Charge the
+  unattended execution budget and keep the write counter unchanged. Share bounded,
+  redacted probe results as host data with the planner and the review monitor.
+  A code card uses the bridge's `execute_code` action, is a model card, is never
   `traceable` and never runs in the auto, client or never modes or with `run --yes`; under the
   designer's grant for every change, code that passes every check runs and is reported. A code
   card shows the whole executed body, up to 120 lines, 8000 characters and 400
@@ -250,9 +257,10 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Bound the exit flush to one second, including when interpreter shutdown flushes stderr.
 - Count plain non-image reasoning as it arrives. Keep text only for request capture, up to
   400,000 characters per call, and drop an unfinished key at the cut.
-- A session keeps its last `EXECUTIONS_KEPT` card runs and `EXECUTIONS_KEPT` direct reads.
+- A session keeps its last `EXECUTIONS_KEPT` results in each of three groups, card runs,
+  direct built-in reads and probes.
   Replace an earlier record with the same non-null call digest and preserve run
-  order across both groups. The session keeps their parameters and results (bounded, redacted,
+  order across the groups. The session keeps their parameters and results (bounded, redacted,
   marked as host data) and shows them to the planner on every later turn. For the same tool,
   values, selection and project fingerprint as a successful execution, remind the planner
   once per turn with `already_ran` and the earlier result. An explicit `repeat: true` or a
@@ -330,8 +338,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   task clarification form is asked the same way and never approves. A card approval
   has one decision field for decline, execute once and any eligible grant choices.
   In ask mode prompt once before the first request, single structured write or written
-  code when no grant applies, before planning. Single direct built-in reads and read
-  batches skip approval setup even while a mode form is open.
+  code card when no grant applies, before planning. Probes, single direct built-in reads
+  and read batches skip approval setup even while a mode form is open.
   Only the designer's approval-mode form can create a project grant. Decline or close means
   ask each time. Resolve the complete project from client-declared file roots. Offer the project
   choice only for eligible roots and a writable store. Exclude the user's home, shallow

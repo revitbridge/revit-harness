@@ -77,7 +77,7 @@ def batch_data(value):
     return value
 
 
-def _batch_preview(text, room):
+def json_preview(text, room):
     """Fit both the marker and JSON string escaping in the available space inside the quotes."""
     low, high = 0, min(len(text) - 1, room)
     while low < high:
@@ -97,7 +97,7 @@ def _cut_batch_entry(row, limit):
         cut = {**row, key: {**receipt, "result": ""}, "cut": True}
         room = limit - len(line_json(cut))
         if room >= len(bounded_result(text, 0)):
-            cut[key]["result"] = _batch_preview(text, room)
+            cut[key]["result"] = json_preview(text, room)
             return cut
     # Params, diagnostics or other receipt fields can themselves exceed the budget.
     text = line_json(row)
@@ -109,7 +109,7 @@ def _cut_batch_entry(row, limit):
     if room < len(bounded_result(text, 0)):
         del cut["params"]
         room = limit - len(line_json(cut))
-    cut["preview"] = _batch_preview(text, room)
+    cut["preview"] = json_preview(text, room)
     return cut
 
 

@@ -2208,6 +2208,44 @@
         },
         "reason": {
           "type": "string"
+        },
+        "probe": {
+          "type": "boolean"
+        },
+        "rolled_back": {
+          "type": "boolean"
+        },
+        "ignored": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "cut": {
+          "const": true
+        },
+        "changes": {
+          "type": "object",
+          "properties": {
+            "added": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "modified": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "deleted": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          }
         }
       }
     }

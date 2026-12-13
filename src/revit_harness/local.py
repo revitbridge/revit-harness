@@ -1,7 +1,7 @@
 """Revit ports for the local TCP add-in and the package's on-disk stores."""
 from __future__ import annotations
 
-from revit_bridge import checking, view_commands
+from revit_bridge import checking, dry_run, view_commands
 from revit_bridge.capabilities import ToolStore
 from revit_bridge.evidence.ledger import Ledger
 from revit_bridge.execution import run_code, run_pack
@@ -80,6 +80,10 @@ class LocalRevit:
 
     async def check_code(self, code: str, parameters: list | None = None) -> dict:
         return await checking.check_code(await self.client(), code, parameters)
+
+    async def dry_run_code(self, code: str, parameters: list) -> dict:
+        return await dry_run.dry_run_code(await self.client(), code, parameters, ledger=self.ledger,
+                                          host=self.host, scope=self.scope)
 
     async def run_code(self, *, client: RevitClient, code: str, parameters: list, token: str):
         ledger = execution_ledger(self.ledger)

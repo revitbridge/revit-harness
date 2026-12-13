@@ -827,8 +827,8 @@ async def test_the_code_and_review_tools_have_flat_schemas_and_name_wrong_argume
             assert schema["type"] == "object" and schema["additionalProperties"] is False
             assert tool.annotations.destructive_hint is True and tool.annotations.read_only_hint is False
         assert list(code.input_schema["properties"]) == ["task", "code", "name", "description", "considered",
-                                                         "parameters", "session_id", "expect", "replaces"]
-        assert code.input_schema["required"] == ["task", "code", "description", "considered"]
+                                                         "parameters", "session_id", "expect", "replaces", "probe"]
+        assert code.input_schema["required"] == ["task", "code"]
         assert list(review.input_schema["properties"]) == ["keep", "discard"]
         wrong = await call(client, "code", task="secret words", snippet="x")
         assert wrong["code"] == "invalid_arguments" and "secret words" not in str(wrong)

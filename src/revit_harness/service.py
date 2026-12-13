@@ -17,8 +17,8 @@ from revit_bridge.validators.base import extract_ids
 from revit_harness import auto, write_batch
 from revit_harness.call_timing import entry_timing, phase, timed
 from revit_harness.write_batch import BatchSpec, execution_ok
-from revit_harness.batch_results import batch_data, batch_response
-from revit_harness.cards import OpenViewSpec, bound_card
+from revit_harness.batch_results import batch_data, batch_response, json_preview
+from revit_harness.cards import OpenViewSpec, bound_card, line_json
 from revit_harness.driver import message_language, form_reply, outcome
 from revit_harness.engine import Harness
 from revit_harness.entry import Entry
@@ -33,6 +33,8 @@ from revit_harness.snapshots import batch_snapshots
 
 
 CANCEL_RETRY_SECONDS = 0.05
+PROBE_RESULT_CHARS = 20_000
+PROBE_ADVICE = "Use harness_code with probe: true to read exact Revit API facts before writing a change."
 CALL_IDENTITY = "designer:mcp-call"
 CHAT_IDENTITY = "designer:mcp-chat"              # a once-only approval relayed by the calling agent
 GRANT_IDENTITY = "designer:mcp-grant"            # a model card run under the designer's standing grant, unprompted
@@ -42,6 +44,12 @@ CALL_PROJECT_GRANT_IDENTITY = "designer:mcp-call-project-grant"
 AGENT_REVIEW_IDENTITY = "agent:mcp-review"       # a careful change the calling agent reviewed under that grant
 MONITOR_REVIEW_IDENTITY = "monitor:mcp-review"
 logger = logging.getLogger(__name__)
+
+
+def refused_read(receipt):
+    # run_pack strips the exception's REFUSED: marker and sets refused on a recognized refusal.
+    return receipt.get("success") is False and (receipt.get("refused") is True
+                                               or str(receipt.get("error")).startswith("REFUSED:"))
 
 # Standing refusals for one proposal. Capability failures belong to the client
 # that tried to display it; another client can still ask the designer.
@@ -314,7 +322,7 @@ class Service:
         elif (receipt := result.get("execution")) and receipt.get("error") in ("expect_mismatch", "expect_unverified"):
             result.update(state="error", code=receipt["error"])
         elif "execution" in result and not execution_ok(result["execution"]):
-            result["code"] = "execution_failed"
+            result.setdefault("code", "execution_failed")
         yield {"thread_id": thread_id, "event": "turn_completed", "data": deepcopy(result)}
 
     def _peek_session(self, thread_id):
@@ -828,7 +836,8 @@ class Service:
                 except OSError:
                     receipt.setdefault("warnings", []).append("Evidence could not be recorded.")
             results.append(redactor.clean(batch_data({"tool": entry.tool, "params": entry.params, key: receipt})))
-        return await asyncio.to_thread(batch_response, session.session_id, results, revit.ledger)
+        summary = {"next": PROBE_ADVICE} if any(refused_read(r.get("error", {})) for r in results) else None
+        return await asyncio.to_thread(batch_response, session.session_id, results, revit.ledger, summary=summary)
 
     async def call(self, tool, params, task=None, dry_run=False, *, derived=(), read_only=False):
         sid = (await self.thread_start(profile="lean"))["thread_id"]
@@ -860,12 +869,57 @@ class Service:
         return result
 
     async def code(self, request, thread_id=None):
-        """Check written code, prepare its card and ask for approval. The card is a model card: it
-        never runs in an unattended mode, only on the prompt's answer."""
+        """Select the rollback-only read before entering any card or approval handling."""
         sid = thread_id or (await self.thread_start())["thread_id"]
-        async with aclosing(self._stream(sid, self._code, request)) as stream:
+        operation = self._probe if request.get("probe") is True else self._code
+        body = {k: v for k, v in request.items() if k != "probe"}
+        async with aclosing(self._stream(sid, operation, body)) as stream:
             async for frame in stream:
                 yield frame
+
+    async def _probe(self, thread, session, emit, request):
+        if self.budget and not self.budget.reserve():
+            raise ApiError(403, self._budget_limit(1), "The unattended execution budget cannot cover this probe.")
+        spent = False
+
+        def dispatched():
+            nonlocal spent
+            spent = True
+
+        try:
+            receipt = await thread.harness.probe(session, request, profile=thread.profile, on_dispatch=dispatched)
+            if receipt.get("error") == "no_dry_run":
+                spent = False
+                raise ApiError(422, "probe_unavailable", "This add-in cannot probe.")
+        finally:
+            if self.budget:
+                self.budget.settle(1, int(spent))
+
+        rolled_back = receipt.get("rolled_back") is True
+        raw = receipt.get("changes") or {}
+        changes = {}
+        for kind in ("added", "modified", "deleted"):
+            part = raw.get(kind)
+            count = part.get("count") if isinstance(part, dict) else part
+            changes[kind] = count if type(count) is int else None
+        receipt["changes"] = changes
+        result = {"session_id": session.session_id, "probe": True, "rolled_back": rolled_back,
+                  "changes": changes, "execution": receipt}
+        if not rolled_back:
+            receipt["success"] = False
+            result.update(state="error", code="dry_run_not_rolled_back", text="Revit did not confirm rollback.")
+        elif receipt.get("success") is not True:
+            result.update(state="error", code="execution_failed", text=receipt.get("error") or "The probe failed.")
+        else:
+            changed = sum(n for n in changes.values() if n is not None)
+            text = (f"The code changed {changed} elements; all changes were rolled back." if changed else
+                    "The probe completed and was rolled back.")
+            result.update(state="answered", text=text)
+        value = line_json(receipt.get("result"))
+        if len(value) > PROBE_RESULT_CHARS:
+            receipt["result"] = json_preview(value, PROBE_RESULT_CHARS - 2)
+            result["cut"] = True
+        return result
 
     async def _code(self, thread, session, emit, request):
         stream = thread.harness.prepare_code(session, request, profile=thread.profile)

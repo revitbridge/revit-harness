@@ -370,6 +370,13 @@ def _readable(code):
     return "".join(ch for ch in _UNICODE_ESCAPE.sub(decoded, code) if unicodedata.category(ch) != "Cf")
 
 
+def careful_code(code):
+    """One classification for both a code card under a grant and a rollback-only probe."""
+    return ("code that deletes" if code_deletes(code) else
+            "code the harness cannot read through" if code_opaque(code) else
+            "code that keeps running after this run" if code_lingers(code) else None)
+
+
 def code_deletes(code):
     """Whether written code may delete: a textual check that errs on the side of yes. It looks for
     delete, purge, remove, erase, ungroup or disassemble anywhere, a comment or a string included, in the text

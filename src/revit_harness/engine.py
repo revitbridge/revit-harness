@@ -17,10 +17,11 @@ from revit_bridge.spec.rules import validate_spec
 
 from revit_harness import evolution, lean, lean_spec, ports, profiles, write_batch, written_code
 from revit_harness.approval import check_prompt_size
-from revit_harness.cards import CodeSpec, OpenViewSpec, single_card, validate_pack_spec
+from revit_harness.batch_results import batch_data
+from revit_harness.cards import CodeSpec, OpenViewSpec, positive_zeros, single_card, validate_pack_spec
 from revit_harness.code_checks import CountedCode
 from revit_harness.context import parse_context
-from revit_harness.direct_reads import BuiltinStore, retire_token
+from revit_harness.direct_reads import BuiltinStore, reserve_direct_run, retire_token
 from revit_harness.document_changes import UNSUPPORTED, append_batch_record, document_state, state_evidence
 from revit_harness.call_timing import timed
 from revit_harness.errors import ApiError, ProjectCheckError, revit_unreachable, turn_in_progress
@@ -31,6 +32,7 @@ from revit_harness.ports import VIEW_ID_HINT, VIEW_SWITCH_HINT, Ports, TurnOptio
 from revit_harness.profiles import HarnessProfile
 from revit_harness.questions import DesignerAnswers
 from revit_harness.session import MAX_MESSAGE_CHARS, Session, SessionStore
+from revit_harness.trace import Redactor
 from revit_harness.write_batch import ApprovedPackStore, BatchSpec, check_writer, execution_ok, pack_hash
 from revit_harness.views import active_document_id, matching_views, view_candidates, view_error_text
 
@@ -482,6 +484,35 @@ class Harness:
             session.chinese = _prefers_chinese(self.language or "en")
             session.language = "zh" if session.chinese else "en"
             return await write_batch.prepare(calls, task, session, eligibility, unattended)
+
+    async def probe(self, session, request, *, profile, on_dispatch):
+        """One direct read. Leave any live proposal or question in this session alone."""
+        if not self._profile(profile).write_code:
+            raise ApiError(403, "write_code_off", "Writing code is turned off for this profile.")
+        with self._turn(session):
+            session.next_turn()
+            session.direct_reads = 0
+            if limit := reserve_direct_run(session):
+                raise ApiError(422, **limit)
+            try:
+                rendered = await written_code.prepare_probe(request)
+            except ValueError as exc:
+                raise ApiError(422, "invalid_args", str(exc)) from None
+            if isinstance(rendered, lean_spec.ToolOutcome):
+                raise ApiError(422, **rendered.result)
+            run = ports.code_prober(current().revit)
+            if run is None:
+                return {"error": "no_dry_run"}
+            version = current().writes.read_version()
+            on_dispatch()
+            reply = await run(rendered.code, rendered.values)
+            receipt = {k: reply[k] for k in ("success", "rolled_back", "result", "changes", "evidence_id",
+                                             "error", "diagnostics", "failures", "warnings", "hint") if k in reply}
+            receipt = positive_zeros(Redactor(*current().known_secrets()).clean(batch_data(receipt)))
+            if receipt.get("success") is True and receipt.get("rolled_back") is True:
+                spec = {"action": {"kind": "probe"}, "task": request["task"], "parameters": rendered.parameters}
+                remember_execution(session, receipt, version, spec=spec, direct_read=True)
+            return receipt
 
     async def prepare_code(self, session, request, *, profile: HarnessProfile | str | None = None):
         """Check code a client wrote and prepare its card. The card is
