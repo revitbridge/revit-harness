@@ -31,10 +31,14 @@ def asked(result):
     assert result["confirm"] == decision and decision["allowed"] is False
     assert decision["reason"] == "ask_in_chat" and decision["how"]
     assert "execution" not in result and "results" not in result and "granted" not in result
-    for part in ("full text", "chat", "wait", "designer", "own reply", "harness_confirm", "session_id",
-                 "card_id", "designer_reply", "harness_decline", "never answer", "execute once"):
+    for part in ("full text in chat", "ask_options", "wait", "designer's own answer", "never answer for the designer",
+                 "harness_confirm", "session_id", "card_id", "designer_reply", "exact words", "selected option",
+                 "designer_decision", "decline", "harness_decline", "careful changes", "review", "server process"):
         assert part in result["next"].lower()
-    assert "grant" not in result["text"].lower() and "grant" not in result["next"].lower()
+    assert [o["decision"] for o in result["ask_options"]] in (["once", "decline"], ["once", "conversation", "decline"])
+    if "ask_with" not in result:
+        assert "question or choice tool" in result["next"] and "otherwise in chat" in result["next"]
+    assert "grant" not in result["text"].lower()
     return card_ids(result)
 
 
@@ -42,10 +46,10 @@ def asked(result):
 @pytest.mark.parametrize("route", ["direct", "delegate"])
 def test_owner_can_opt_out_in_every_mode_and_route(mode, route, capsys):
     flags = ["mcp", "--confirm", mode, "--route", route, "--print-instructions"]
-    for extra in ([], ["--no-chat-approval"]):
+    for extra in ([], ["--no-chat-approval"], ["--no-chat-grant"], ["--no-chat-approval", "--no-chat-grant"]):
         assert cli.main([*flags, *extra]) == 0
         result = capsys.readouterr()
-        active = mode == "ask" and route == "direct" and not extra
+        active = mode == "ask" and route == "direct" and "--no-chat-approval" not in extra
         assert not result.err and result.out == mcp_server.instructions_for(route, active) + "\n"
         assert ("ask_in_chat" in result.out) == active
 
@@ -56,10 +60,12 @@ async def test_only_direct_ask_exposes_chat(server, mode, route):
     for opt_out in (False, True):
         active = mode == "ask" and route == "direct" and not opt_out
         async with connect(server(mode, route=route, no_chat_approval=opt_out)) as client:
-            assert (await call(client, "status"))["chat_approval"] is active
+            status = await call(client, "status")
+            assert status["chat_approval"] is status["chat_grant"] is active
             tools = (await client.list_tools()).tools
             confirm = next(t for t in tools if t.name == "harness_confirm")
             assert ("designer_reply" in confirm.input_schema["properties"]) == active
+            assert ("designer_decision" in confirm.input_schema["properties"]) == active
             assert ("designer_reply" in confirm.description) == active
             if not opt_out:
                 default = tools
@@ -72,7 +78,10 @@ async def test_only_the_owner_can_disable_the_chat_protocol(server, capsys):
     async with connect(server()) as client:
         instructions = (await client.initialize()).instructions
         enabled = {t.name: t for t in (await client.list_tools()).tools}
-        assert (await call(client, "status"))["chat_approval"] is True
+        status = await call(client, "status")
+        assert status["chat_approval"] is status["chat_grant"] is True
+        for key in ("chat_grant", "no_chat_grant"):
+            assert (await call(client, "status", **{key: True}))["code"] == "invalid_arguments"
         assert len(instructions) < 2500 and "ask_in_chat" in instructions and "designer_reply" in instructions
         assert "Never ask the designer in chat" not in instructions
         assert cli.main(["mcp", "--print-instructions"]) == 0
@@ -95,8 +104,17 @@ async def test_only_the_owner_can_disable_the_chat_protocol(server, capsys):
             assert enabled[name].input_schema["required"] == ["session_id"]
             field = enabled[name].input_schema["properties"]["designer_reply"]
             assert field["type"] == "string" and (field["minLength"], field["maxLength"]) == (1, 400)
-            assert set(enabled[name].input_schema["properties"]) == set(tool.input_schema["properties"]) | {"designer_reply"}
-        if name not in ("harness_confirm", "harness_status"):
+            properties = enabled[name].input_schema["properties"]
+            assert set(properties) == set(tool.input_schema["properties"]) | {"designer_reply", "designer_decision"}
+            assert properties["designer_decision"]["enum"] == ["once", "conversation"]
+            assert properties["designer_decision"]["default"] == "once"
+        if name in ("harness_call", "harness_code", "harness_confirm"):
+            fields = enabled[name].output_schema["properties"]
+            assert "ask_with" not in fields
+            option = fields["ask_options"]["items"]
+            assert set(option["required"]) == {"decision", "label", "description"}
+            assert option["properties"]["decision"]["enum"] == ["once", "conversation", "decline"]
+        elif name != "harness_status":
             assert enabled[name].output_schema == tool.output_schema
 
 
@@ -159,7 +177,7 @@ async def test_structured_write_asks_again_then_records_only_the_designers_reply
         status = await call(client, "status", session_id=ids["session_id"])
         assert status["chat_approval"] and status["chat_approved"] == host.chat_approved
         entry, = host.chat_approved
-        assert entry == {**ids, "reply": done["designer_reply"], "tool": "create_wall",
+        assert entry == {**ids, "reply": done["designer_reply"], "decision": "once", "tool": "create_wall",
                          "success": True, "time": entry["time"]} and entry["time"]
         assert (await call(client, "confirm", **ids, designer_reply="yes"))["code"] == "not_ready"
     assert "Executed on the designer's reply relayed in chat: create_wall." in diagnostics
@@ -226,9 +244,10 @@ async def test_window_takes_priority_even_after_fast_cancel(server, monkeypatch,
             assert result["execution"]["success"] and identities() == ["designer:mcp-call"]
 
 
-async def test_shown_forms_still_decide_and_can_grant(server, model, threshold):
+@pytest.mark.parametrize("no_chat_grant", [False, True])
+async def test_shown_forms_still_decide_and_can_grant(server, model, threshold, no_chat_grant):
     designer = answering(("accept", {"decision": "decline"}), ("accept", {"decision": "all"}))
-    host = server()
+    host = server(no_chat_grant=no_chat_grant)
     async with connect(host, designer) as client:
         ids = card_ids(await grid_card(client, model))
         result = await call(client, "confirm", **ids, designer_reply="yes")
@@ -289,7 +308,28 @@ async def test_invalid_and_control_heavy_replies(server):
         assert kept == done["designer_reply"] and kept.startswith(r"Y\u001b") and len(kept) <= 400
 
 
-async def test_changed_prompt_requires_a_fresh_answer_even_if_a_grant_appears(server, monkeypatch):
+@pytest.mark.parametrize("args", [
+    {"designer_decision": "once"},
+    {"designer_decision": "conversation"},
+    {"designer_decision": "conversation", "designer_reply": "yes", "review": "approve"},
+    {"designer_decision": "once", "designer_reply": "yes", "review": None},
+    *({"designer_decision": value, "designer_reply": "yes"} for value in ("decline", "all", "project", "", None, 1)),
+])
+async def test_invalid_decision_consumes_ticket_without_executing(server, args):
+    host = server()
+    async with connect(host) as client:
+        ids = asked(await call(client, "call", tool="create_grid", params=GRID))
+        assert (await call(client, "confirm", **ids, **args))["code"] == "invalid_args"
+        for decision in ("once", "conversation"):
+            retry = await call(client, "confirm", **ids, designer_decision=decision, designer_reply="yes")
+            assert retry["code"] == "invalid_args"
+        assert asked(await call(client, "confirm", **ids)) == ids
+        assert (await call(client, "status"))["grant_scope"] == "none"
+    assert not identities() and not host.chat_approved
+
+
+@pytest.mark.parametrize("decision", [{}, {"designer_decision": "conversation"}])
+async def test_changed_prompt_requires_a_fresh_answer_even_if_a_grant_appears(server, monkeypatch, decision):
     host = server()
     async with connect(host) as client:
         first = await call(client, "call", tool="create_grid", params=GRID)
@@ -297,7 +337,7 @@ async def test_changed_prompt_requires_a_fresh_answer_even_if_a_grant_appears(se
         original = mcp_server.approval_prompt
         monkeypatch.setattr(mcp_server, "approval_prompt", lambda *a, **kw: original(*a, **kw) + "\nNew wording")
         host.grants.add("*")
-        again = await call(client, "confirm", **ids, designer_reply="yes")
+        again = await call(client, "confirm", **ids, designer_reply="yes", **decision)
         assert asked(again) == ids and again["text"] == first["text"] + "\nNew wording"
         assert not identities() and host.granted_runs == 0
         assert (await call(client, "confirm", **ids, designer_reply="yes"))["execution"]["success"]

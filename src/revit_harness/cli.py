@@ -120,6 +120,8 @@ def _driving_options(commands):
                           "'never' disables write approvals.")
     mcp.add_argument("--no-chat-approval", action="store_true",
                      help="refuse writes when the client shows no approval form (direct ask mode only)")
+    mcp.add_argument("--no-chat-grant", action="store_true",
+                     help="limit chat approval to one execution per card (direct ask mode only)")
     app.add_argument("--planner-code", action="store_true",
                      help="let the planner write code itself when no tool fits (off by default here: "
                           "the calling program writes it)")
@@ -176,6 +178,7 @@ class BuildOptions:
     unattended: bool = False
     route: str = "direct"
     chat_approval: bool = False
+    chat_grant: bool = False
     planner_code: bool | None = None
     planner_budget: float | None = None
 
@@ -191,6 +194,7 @@ class BuildOptions:
             values["entry"] = "mcp"
             values["chat_approval"] = (getattr(args, "confirm", None) == "ask" and values["route"] == "direct"
                                        and not getattr(args, "no_chat_approval", False))
+            values["chat_grant"] = values["chat_approval"] and not getattr(args, "no_chat_grant", False)
         values["unattended"] = getattr(args, "confirm", None) in ("yes", "auto")
         return cls(**values)
 

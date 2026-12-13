@@ -20,7 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, Validation
 from revit_harness import __version__, cli, new_tools, window
 from revit_harness.approval import _prompt_field, _prompt_redact, approval_prompt
 from revit_harness.call_timing import call_times, entry_timing, phase, timed
-from revit_harness.clients import GRANT_LABEL, ClientAdapter, adapter_for
+from revit_harness.clients import ClientAdapter, adapter_for
 from revit_harness.config_file import ConfigError
 from revit_harness.console import Output
 from revit_harness.context import RawContext, context_error
@@ -57,10 +57,11 @@ DIRECT_APPROVAL = (
 )
 CHAT_APPROVAL = (
     "2. Approval. Only the designer approves a write. Call harness_confirm at once for a ready card. "
-    "Only on ask_in_chat, show the full text in chat, offer Execute once or Decline and wait for the designer's reply. "
-    "For approval call harness_confirm with session_id, card_id and their words in designer_reply, "
-    "or for refusal call harness_decline. Never answer for the designer. Only the client's form can grant "
-    "later runs. For a returned question form, ask in chat and pass the answer with harness_answer.\n"
+    "Only on ask_in_chat, show the full text in chat, offer ask_options and wait. Never answer for the designer. "
+    "For approval call harness_confirm with session_id, card_id, their words or selection in designer_reply and "
+    "their choice in designer_decision. For decline call harness_decline. "
+    "A grant comes only from the designer's own choice in the client's form or relayed with designer_decision. "
+    "For a returned question form, ask in chat and pass the answer with harness_answer.\n"
 )
 INSTRUCTIONS = (
     "revit-harness runs Revit changes for a designer; each change is a card a person approves. Follow this "
@@ -252,13 +253,17 @@ class ApprovalConversation:
     roots_known: bool = False
     generation: int = 0
     asked: bool = False
-    allow_all: bool = False
+    conversation_grant: Literal["form", "chat"] | None = None
     unshown: bool = False  # the client answered a card prompt without showing it
     chat_tickets: dict[str, ChatTicket] = field(default_factory=dict)  # one per live session on this connection
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     pending: types.InputRequiredResult | None = None
     forms: dict = field(default_factory=dict)
     review_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+    @property
+    def allow_all(self):
+        return self.conversation_grant is not None
 
     def drop(self, slot):
         if form := self.forms.pop(slot, None):
@@ -531,12 +536,19 @@ class Confirm(Existing):
 
 
 class ChatConfirm(Confirm):
-    __doc__ = Confirm.__doc__ + (" Only after ask_in_chat, relay the designer's own approval in designer_reply "
-                                "with this session_id and card_id for one execution.")
+    __doc__ = Confirm.__doc__ + (" Only after ask_in_chat, relay the designer's own approval with this session_id, "
+                                "card_id, designer_reply and the chosen designer_decision from ask_options.")
 
     designer_reply: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=400)] = Field(
-        default_factory=str, description="The designer's own words approving this card once, only after ask_in_chat. "
-                                         "Never use with review.")
+        default_factory=str, exclude=True, description="The designer's exact words or selected option label, required "
+                                                       "for approval after ask_in_chat. Never use with review.")
+    designer_decision: Literal["once", "conversation"] = Field(
+        "once", description="The designer's choice from ask_options, only with designer_reply. Use conversation "
+                            "only if offered and chosen. Omit for once. For decline call harness_decline.")
+
+    @property
+    def has_reply(self):
+        return "designer_reply" in self.model_fields_set
 
 
 class Decline(Existing):
@@ -596,12 +608,10 @@ TOOLS_RESULT = {
     },
 }
 NAMES = {"type": "array", "items": {"type": "string"}}
-QUESTION_FIELDS = {
-    "ask_with": {"type": "string"},
-    "ask_options": {"type": "array", "items": {
-        "type": "object", "required": ["label", "description"],
-        "properties": {"label": {"type": "string"}, "description": {"type": "string"}}}},
-}
+ASK_OPTIONS = {"type": "array", "items": {
+    "type": "object", "required": ["decision", "label", "description"],
+    "properties": {"decision": {"enum": ["once", "conversation", "decline"]},
+                   "label": {"type": "string"}, "description": {"type": "string"}}}}
 
 TURN_RESULT = {
     "type": "object",
@@ -769,6 +779,7 @@ class MCPHost:
         self.route = built.route
         self.mode = options.confirm
         self.chat_approval = built.chat_approval
+        self.chat_grant = built.chat_grant
         self.chat_opt_out = self.route == "direct" and self.mode == "ask" and not self.chat_approval
         self.inputs = {**INPUTS, "harness_confirm": ChatConfirm} if self.chat_approval else INPUTS
         self.grants = set()  # tools the designer told this server, in a prompt, to stop asking about
@@ -881,13 +892,17 @@ class MCPHost:
                 output = {**STATUS_RESULT, "oneOf": [CONFIG_RESULT, status_branch(DELEGATE_RESULT)]}
             elif self.chat_approval and model is Status:
                 output = {**output, "properties": {**output["properties"], "client_adapter": {"type": "string"},
-                          "chat_approval": {"type": "boolean"},
-                          "chat_approved": {"type": "array", "items": {"type": "object"}}}}
+                          "chat_approval": {"type": "boolean"}, "chat_grant": {"type": "boolean"},
+                          "chat_approved": {"type": "array", "items": {"type": "object", "required": ["decision"],
+                                            "properties": {"decision": {"enum": ["once", "conversation"]}}}}}}
             elif model is ChatConfirm:
                 output = {**output, "properties": {**output["properties"], "chat_approved": {"type": "boolean"},
                           "designer_reply": {"type": "string", "maxLength": 400}}}
-            if self.chat_approval and adapter.question_tool and model in (Call, Code, ChatConfirm):
-                output = {**output, "properties": {**output["properties"], **QUESTION_FIELDS}}
+            if self.chat_approval and model in (Call, Code, ChatConfirm):
+                properties = {**output["properties"], "ask_options": ASK_OPTIONS}
+                if adapter.question_tool:
+                    properties["ask_with"] = {"type": "string"}
+                output = {**output, "properties": properties}
             hints = types.ToolAnnotations(read_only_hint=model in (Status, Tools),
                                           destructive_hint=issubclass(model, (Confirm, Call, Code, ReviewTools)))
             tools.append(types.Tool(name=name, description=description, input_schema=schema,
@@ -955,12 +970,16 @@ class MCPHost:
                         issues.append(f"{label}: {issue['msg']}")
                     raise ApiError(422, "invalid_args", "; ".join(issues)) from None
                 detail = argument_error(exc, model)
-                if model is ChatConfirm and "designer_reply" in (params.arguments or {}):
+                if model is ChatConfirm and {"designer_reply", "designer_decision"}.intersection(params.arguments or {}):
                     raise ApiError(422, "invalid_args", detail) from None
                 raise ApiError(422, "invalid_arguments", context_error(exc, detail) if model is Request else detail) from None
             call_kind = None
-            if isinstance(args, ChatConfirm) and args.designer_reply and "review" in args.model_fields_set:
-                raise ApiError(422, "invalid_args", "Do not combine designer_reply with review.")
+            if isinstance(args, ChatConfirm):
+                if "designer_decision" in args.model_fields_set and (not args.has_reply or ticket is None):
+                    raise ApiError(422, "invalid_args", "Use designer_decision only with designer_reply after "
+                                   "ask_in_chat for this session on this connection.")
+                if args.has_reply and "review" in args.model_fields_set:
+                    raise ApiError(422, "invalid_args", "Do not combine designer_reply with review.")
             if isinstance(args, Call):
                 args.check_shape()
                 if args.calls:
@@ -988,7 +1007,7 @@ class MCPHost:
                 result["auto"] = {"budget": self.budget.limit, "used": self.budget.used}
             if isinstance(args, Status) and result.get("state") != "error":
                 result.update(route=self.route, planner_code=self.h.options.entry.planner_code, client_adapter=adapter.key)
-                result["chat_approval"] = self.chat_approval
+                result.update(chat_approval=self.chat_approval, chat_grant=self.chat_grant)
                 if self.chat_approved:
                     result["chat_approved"] = list(self.chat_approved)
                 keys = configured_keys(getattr(self.h.ports.models, "models", None))
@@ -1029,7 +1048,7 @@ class MCPHost:
                 self.chat_connections.add(ctx.lifespan_context)
                 tickets = ctx.lifespan_context.chat_tickets
                 sid = result["session_id"]
-                offered = any(option["label"] == GRANT_LABEL for option in result.get("ask_options", ()))
+                offered = any(option["decision"] == "conversation" for option in result["ask_options"])
                 tickets[sid] = ChatTicket(self.service.proposal_instance(sid), result["card"]["card_id"],
                                           prompt_hash(result["text"]), self.h.ports.clock.monotonic(), offered)
                 while len(tickets) > MAX_OPEN_PROMPTS:
@@ -1304,7 +1323,7 @@ class MCPHost:
             raise ApiError(409, "invalid_approval_reply", "Approval setup changed. Retry the original call.")
         answer = form_replies(reply, {MODE_KEY: choices})
         if answer == ["2"]:
-            state.allow_all = True
+            state.conversation_grant = "form"
         elif answer == ["3"] and project == state.project and state.generation == entry["generation"]:
             init = ctx.session.client_params
             client = self.redactor.clean_text(init.client_info.name) if init else ""
@@ -1428,7 +1447,7 @@ class MCPHost:
                     result = await self.consume(ctx, self.service.turn_answer(sid, args.answers))
                 else:
                     expected = args.card_id
-                    if isinstance(args, ChatConfirm) and args.designer_reply and self.chat_fallback():
+                    if isinstance(args, ChatConfirm) and args.has_reply and self.chat_fallback():
                         # Render a replacement card for a fresh question. Only chat_decision can accept the
                         # reply, and it checks the caller's original ID as well as the ticket and live spec.
                         pending = self.service.pending_decision(sid)
@@ -1463,11 +1482,12 @@ class MCPHost:
                     self.agent_reviewed.append({**entry, "session_id": sid, "success": success})
                 if entry := self.asking.get().get("chat_approved"):
                     result.update(chat_approved=True, designer_reply=entry["reply"])
-                    if entry.get("granted"):
+                    if entry["decision"] == "conversation":
                         # A refused preflight must not leave a grant behind.
-                        ctx.lifespan_context.allow_all = True
+                        ctx.lifespan_context.conversation_grant = "chat"
                         self.service.grant_budget.renew()
-                        self.output.diagnostic("The designer granted every change in this conversation via chat.")
+                        self.output.diagnostic("Granted every change for this conversation on the designer's "
+                                               "choice relayed in chat.")
                     self.chat_approved.append({**entry, "session_id": sid, "success": success})
                     self.output.diagnostic(f"Executed on the designer's reply relayed in chat: {entry['tool']}.")
             if not ran:
@@ -1656,29 +1676,27 @@ class MCPHost:
 
     def chat_decision(self, spec, tool, prompt, grantable_all):
         adapter = self.context.get().lifespan_context.adapter
+        offer_grant = self.chat_grant and grantable_all
         box = self.asking.get()
         ticket = box.pop("chat_ticket", None)
         args = self.origin.get()
         text = bound_prompt(self.redactor.clean_text(prompt))
-        if (ticket and isinstance(args, ChatConfirm) and args.designer_reply
+        if (ticket and isinstance(args, ChatConfirm) and args.has_reply
                 and args.session_id == self.session_argument()
                 and ticket.proposal is self.service.proposal_instance(args.session_id)
                 and args.card_id == ticket.card_id == spec.spec_hash()
                 and ticket.text_hash == prompt_hash(text)
                 and 0 <= self.h.ports.clock.monotonic() - ticket.sent <= FORM_LATE_SECONDS):
-            grant = adapter.fallback_grant and args.designer_reply == GRANT_LABEL
-            if grant and not (ticket.grant_offered and grantable_all):
+            if args.designer_decision == "conversation" and not (ticket.grant_offered and offer_grant):
                 box["grant_refused"] = True
             else:
                 box["chat_approved"] = {
-                    "card_id": ticket.card_id, "tool": escape_controls(tool),
+                    "card_id": ticket.card_id, "tool": escape_controls(tool), "decision": args.designer_decision,
                     "reply": escape_controls(_prompt_redact(args.designer_reply, self.redactor), max_length=400),
                     "time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 }
-                if grant:
-                    box["chat_approved"]["granted"] = True
                 return Approved(CHAT_IDENTITY)
-        box["chat_prompt"] = {"text": text, **adapter.question_fields(grantable_all, MAX_GRANTED_RUNS)}
+        box["chat_prompt"] = {"text": text, **adapter.question_fields(offer_grant, MAX_GRANTED_RUNS)}
         return ASK_IN_CHAT
 
     @timed("approval")
@@ -1760,10 +1778,9 @@ class MCPHost:
             return NOT_SHOWN if state.unshown else "client_cannot_ask"
 
         capable = can_ask(ctx)
-        if self.chat_approval and not capable and not window.available():
-            # Keep the original fallback if a form client loses its capability on a later request.
-            if not (state.adapter.fallback_grant and state.allow_all):
-                return await fallback()
+        # If the client loses form support, only a grant relayed in chat can skip the fallback.
+        if self.chat_approval and not capable and not window.available() and state.conversation_grant != "chat":
+            return await fallback()
         stale = False
         asks = capable and not state.unshown
         if asks:
@@ -1800,7 +1817,7 @@ class MCPHost:
 
         # A new grant must not answer a chat question or turn a pre-answer into an execution.
         origin = self.origin.get()
-        if isinstance(origin, ChatConfirm) and (origin.designer_reply or self.asking.get().get("chat_ticket")):
+        if isinstance(origin, ChatConfirm) and (origin.has_reply or self.asking.get().get("chat_ticket")):
             stale = True
         wide = await self.wide_scope(ctx, count)
         project_grant = wide == "project"

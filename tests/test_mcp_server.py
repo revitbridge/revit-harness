@@ -153,7 +153,7 @@ async def test_list_and_status(server, monkeypatch):
         tools = {tool.name: tool for tool in (await client.list_tools()).tools}
         review = ["review", "review_reason"]
         fields = {"call": ["tool", "params", "task", "derived", "calls"], "request": ["message", "context", "session_id", "profile", "language"], "answer": ["answers", "session_id"],
-                  "confirm": ["session_id", "card_id", *review, "designer_reply"],
+                  "confirm": ["session_id", "card_id", *review, "designer_reply", "designer_decision"],
                   "decline": ["session_id"], "status": ["session_id"]}
         assert tools["harness_confirm"].input_schema["required"] == ["session_id"]
         rule = ("Only the designer approves a write. Call harness_call or harness_confirm only for a change the "

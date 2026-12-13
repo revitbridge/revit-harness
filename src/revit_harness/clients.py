@@ -6,9 +6,12 @@ ONCE_LABEL = "Execute once"
 GRANT_LABEL = "Execute and allow every change in this conversation"
 DECLINE_LABEL = "Decline"
 
-NEXT_CHAT = ("Show the designer the full text in chat, offer only Execute once or Decline, wait for their own "
-             "reply and never answer for the designer. If they approve, call harness_confirm with this session_id, "
-             "this card_id and designer_reply set to the designer's exact words, or if they say no, call harness_decline.")
+NEXT_CHAT = ("Show the designer the full text in chat first. {ask} Offer only the choices in ask_options. "
+             "You may translate the labels. Wait for the designer's own answer and never answer for the designer. "
+             "For Decline, call harness_decline. Otherwise call harness_confirm with this session_id, this card_id, "
+             "designer_reply set to their exact words or selected option label and designer_decision set to the "
+             "chosen option's decision. After a conversation grant, careful changes still come back for review "
+             "and the grant ends with this server process.")
 CHAT_HOW = "Calling harness_confirm returns the approval text to show the designer in chat."
 
 
@@ -17,36 +20,32 @@ class ClientAdapter:
     key: str
     names: tuple[str, ...] = ()
     question_tool: str | None = None
-    fallback_grant: bool = False
     chat_how: str = CHAT_HOW
-    ask_how: str = "Ask the designer in chat to execute once or decline this card."
+    ask_how: str = "Show the full text in chat, then ask the designer to choose from ask_options."
 
     def next_chat(self, grant_refused=False):
-        if not self.question_tool:
-            return NEXT_CHAT
         retry = "The grant is not available for this card. Ask again with the listed options. " if grant_refused else ""
-        return (retry + "Show the designer the full text in chat first. "
-                f"Then use {self.question_tool} to ask one question with exactly the labels in ask_options. "
-                "Wait for the reply and never answer for the designer. "
-                f"For {DECLINE_LABEL}, call harness_decline. Otherwise call harness_confirm with this session_id, "
-                "card_id and the selected label verbatim in designer_reply.")
+        ask = (f"Use {self.question_tool} to ask the designer to choose." if self.question_tool else
+               "Ask the designer to choose using the client's own question or choice tool if available, otherwise in chat.")
+        return retry + NEXT_CHAT.format(ask=ask)
 
     def question_fields(self, grantable_all, limit):
-        if not self.question_tool:
-            return {}
-        options = [{"label": ONCE_LABEL, "description": "Run only this card."}]
-        if self.fallback_grant and grantable_all:
-            options.append({"label": GRANT_LABEL,
+        options = [{"decision": "once", "label": ONCE_LABEL, "description": "Run only this card."}]
+        if grantable_all:
+            options.append({"decision": "conversation", "label": GRANT_LABEL,
                             "description": f"Run this card and allow up to {limit} later runs, including checked code. "
                                            "The agent reviews careful changes and derived writes."})
-        options.append({"label": DECLINE_LABEL, "description": "Dismiss this card without running it."})
-        return {"ask_with": self.question_tool, "ask_options": options}
+        options.append({"decision": "decline", "label": DECLINE_LABEL,
+                        "description": "Dismiss this card without running it."})
+        fields = {"ask_options": options}
+        if self.question_tool:
+            fields["ask_with"] = self.question_tool
+        return fields
 
 
 DEFAULT = ClientAdapter("default")
 ADAPTERS = (
-    ClientAdapter("dsh", ("dsh-mcp-client",), question_tool="ask_user_question", fallback_grant=True,
-                  ask_how="Show the full text in chat, then ask the designer with the listed options."),
+    ClientAdapter("dsh", ("dsh-mcp-client",), question_tool="ask_user_question"),
     ClientAdapter("antigravity", ("antigravity-client",)),
 )
 

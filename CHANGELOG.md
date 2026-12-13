@@ -4,15 +4,17 @@
 
 ### Added
 
-- MCP approval fallback now matches clients by name. On dsh the agent shows
-  the card in chat, then asks in the question window. Eligible cards also
-  offer a grant for every change in this conversation. Other clients keep
-  the existing chat choices. `harness_status` reports the active `client_adapter`.
-- Direct MCP ask mode now defaults to approval in the client's chat when the
-  client cannot show an approval form or answers it unseen. Owners can opt out
-  with `--no-chat-approval` to refuse these writes. The calling agent relays
-  the designer's reply for one execution, recorded as `designer:mcp-chat`.
-  The harness cannot verify who typed the reply.
+- Direct MCP ask mode supports approval on any client when the client cannot
+  show an approval form or answers it unseen and the harness window is unavailable.
+  The agent shows the card in chat and asks the designer to choose from
+  `ask_options` in a question tool (on dsh, `ask_user_question`) or plain chat.
+  `designer_decision` defaults to `once`. When offered, `conversation` also grants
+  every change on this connection, with the usual review and run limits.
+  The harness records the redacted reply and executes the card as `designer:mcp-chat`.
+  It cannot verify who answered and never infers a grant from the reply text.
+  Owners can disable chat grants with `--no-chat-grant` or all chat approval with
+  `--no-chat-approval`. `harness_status` reports `client_adapter`, `chat_approval`,
+  `chat_grant` and the decision for each chat approval.
 
 ### Fixed
 

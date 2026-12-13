@@ -290,8 +290,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   pending marker withholds all grants. Omit the project option if the marker is
   corrupt or unwritable. Revoke-all replaces a corrupt marker under the writer
   lock and removes the grant rows. Conversation and project grants for everything use the existing
-  careful-card checks and session run limit. Without client forms keep the previous grant
-  behavior. Bound client form waits and open form tickets to `FORM_WAIT_SECONDS` (120 by default,
+  careful-card checks and session run limit. Bound client form waits and open form
+  tickets to `FORM_WAIT_SECONDS` (120 by default,
   owner flag `mcp --form-wait`, 0 disables). A timeout leaves the decision pending.
   On legacy clients keep the listener and its answer for up to `FORM_LATE_SECONDS`
   (1800) from the end of the original wait. Tell the caller to repeat the call
@@ -325,15 +325,20 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   build it, the message box asks within its own limit. A card too long for the window is refused as
   `prompt_too_long`. Without either fallback, an unseen prompt returns `client_did_not_show`.
   The card stays pending. Tests never open a real window.
-- Default to `ask_in_chat` in direct MCP ask mode only. Owner opt-out `--no-chat-approval`.
-  Only when the client cannot ask or answered unseen and the window is unavailable.
-  Never on a client that shows forms. Require a later `harness_confirm` and a one-time ticket
-  bound to connection, session, proposal, card and exact prompt. Keep the redacted reply.
-  Execute once as `designer:mcp-chat`. On dsh the agent shows the full text in chat,
-  then asks with `ask_user_question`. Only a `fallback_grant` adapter may also grant
-  every change on this connection. Require the form's `all` eligibility and the exact
-  offered label `Execute and allow every change in this conversation` after trimming.
-  Refuse an unavailable grant and ask again. Never grant a project through chat.
+- Default to `ask_in_chat` in direct MCP ask mode only, when the client cannot ask
+  or answered unseen and the window is unavailable. The owner can disable chat approval
+  with `--no-chat-approval` or limit it to one execution with `--no-chat-grant`.
+  On any client, show the full text in chat and ask the designer to choose from
+  `ask_options` using a client question tool (on dsh, `ask_user_question`) or plain chat.
+  Never answer for the designer. Use `harness_decline` for decline. Approval requires
+  a later `harness_confirm` with a one-time ticket bound to the connection, session,
+  proposal, card and exact prompt. Keep the designer's words or selected label in
+  `designer_reply`, redacted. Reply text never decides. Execute as `designer:mcp-chat`.
+  Only `designer_decision` selects `once` (default) or `conversation`. The latter also
+  grants every change on this connection, subject to the usual review and run limits.
+  Require the conversation choice on the original ticket and recheck the form's `all`
+  eligibility. Refuse an unavailable grant, keep the card pending and ask again.
+  Never grant a project through chat.
 - Once a write starts, let it finish. Retry cancellation of interruptible work
   until the producer exits, including when a stream closes.
 - With `--trace`, append one content-free phase timing row per MCP `harness_call`
