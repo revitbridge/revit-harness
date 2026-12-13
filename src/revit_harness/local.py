@@ -31,6 +31,9 @@ class LocalRevit:
                  gate: Gate | None = None, ledger: Ledger | None = None, new_tools: NewTools | None = None):
         self._client = client
         self._observed = None
+        if type(store) is ToolStore:
+            # A plain store supplies directory overrides but drops harness-specific pins on load.
+            store = packs.LocalToolStore(user_dir=store.user_dir, builtin_dir=store.builtin_dir)
         self.store = store if store is not None else packs.LocalToolStore()
         self.gate = gate if gate is not None else Gate()
         self.ledger = ledger if ledger is not None else Ledger()

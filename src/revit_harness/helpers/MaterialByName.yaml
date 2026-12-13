@@ -1,0 +1,24 @@
+name: MaterialByName
+version: 1
+signature: "Material MaterialByName(Document d, string name)"
+summary: "Find a material by exact name then case-insensitive name, returning null for no match and throwing on ambiguity."
+returns: "One material or null."
+units: "Unitless."
+tags: [name, lookup, find, material]
+applies_when: ["Resolve a material by name"]
+not_for: ["partial name"]
+needs: []
+revit: 2024
+body: |-
+  Material MaterialByName(Document d, string name)
+  {
+    var matches = new FilteredElementCollector(d).OfClass(typeof(Material))
+        .OfType<Material>().Where(x => string.Equals(x.Name, name, StringComparison.OrdinalIgnoreCase)).ToList();
+    var exact = matches.Where(x => x.Name == name).ToList();
+    var best = exact.Count > 0 ? exact : matches;
+    if (best.Count > 1) throw new InvalidOperationException("Ambiguous material name: " + name);
+    return best.SingleOrDefault();
+  }
+example: |-
+  var match = MaterialByName(document, "Concrete");
+  return match?.Name;

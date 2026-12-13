@@ -1,0 +1,20 @@
+name: DuplicateType
+version: 1
+signature: "T DuplicateType<T>(T source, string newName) where T : ElementType"
+summary: "Reuse an existing named type of the same class or duplicate the source type under the new name."
+returns: "The existing or newly created type of class T."
+units: "Unitless. Pass a concrete type such as WallType."
+tags: [copy, duplicate, type, reuse]
+applies_when: ["Duplicate an element type by name"]
+not_for: []
+needs: [TypeByName]
+revit: 2024
+body: |-
+  T DuplicateType<T>(T source, string newName) where T : ElementType
+  {
+    var existing = TypeByName<T>(source.Document, newName);
+    return existing ?? (T)source.Duplicate(newName);
+  }
+example: |-
+  var copy = DuplicateType(wall.WallType, "Partition 150");
+  return copy.Name;

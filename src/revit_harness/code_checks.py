@@ -36,7 +36,7 @@ class CountedCode(ClientAdapter):
 
     async def send_code(self, code, *args, **kwargs):
         # The bridge also uses send_code for the ledger's document probes before consuming the token.
-        if not self.pack_dispatch and (code != self.spec.action.code or "confirm" not in kwargs):
+        if not self.pack_dispatch and ("confirm" not in kwargs or code != self.spec.execution_projection().get("code")):
             return await self.client.send_code(code, *args, **kwargs)
         self.pack_dispatch = False
         validator = get_validator("count_delta")

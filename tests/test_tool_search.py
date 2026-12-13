@@ -24,6 +24,22 @@ def before_t45(tools):
     for tool in prior:
         inputs = tool.input_schema["properties"]
         props = tool.output_schema["properties"]
+        if tool.name == "harness_code":
+            uses = inputs.pop("uses")
+            assert uses["maxItems"] == 12 and uses["items"] == {"type": "string"}
+            sentence = "List base helpers with harness_tools (kind helpers) and call one by putting only its name in uses."
+            assert (sentence in tool.description) == ("ask_options" in props)
+            tool.description = tool.description.replace(sentence + " ", "")
+        if tool.name == "harness_status":
+            assert props.pop("helpers")["required"] == ["count", "set"]
+        if tool.name == "harness_tools":
+            kind = inputs.pop("kind")
+            assert kind["default"] == "tools" and kind["enum"] == ["tools", "helpers", "all"]
+            for key in ("tools", "nearest"):
+                pack, helper = props[key]["items"]["oneOf"]
+                assert helper["required"] == ["kind", "name", "signature", "summary", "units", "version"]
+                assert helper["properties"]["kind"] == {"const": "helper"}
+                props[key]["items"] = pack
         if tool.name == "harness_call":
             expect = inputs.pop("expect")
             original = fixture("mcp_direct_t41.json")["inputs"]["harness_code"]["properties"]["expect"]

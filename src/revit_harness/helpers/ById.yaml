@@ -1,0 +1,19 @@
+name: ById
+version: 1
+signature: "Element ById(Document d, long id)"
+summary: "Find an element by its 64-bit numeric id."
+returns: "The element or null."
+units: "Unitless."
+tags: [id, long, lookup]
+applies_when: ["Resolve an element id"]
+not_for: ["unique id"]
+needs: []
+revit: 2024
+body: |-
+  Element ById(Document d, long id)
+  {
+    return d.GetElement(new ElementId(id));
+  }
+example: |-
+  var element = ById(document, id);
+  return element?.Name;

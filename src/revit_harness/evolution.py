@@ -95,7 +95,7 @@ def replace_tool(revit, spec, result, *, single_use, limits=None, locked=False, 
         major, minor, _ = map(int, previous.split("."))
         version = f"{major}.{minor + 1}.0"
         digest = registry.kept().get(name.casefold())
-        template_hash = code_digest(data["code_template"])
+        template_hash = code_digest(data["code_template"], data.get("uses"))
         kept = digest == template_hash
         if kept:
             restore = {"version": previous, "file_sha256": spec.replacement.file_sha256,
@@ -108,6 +108,8 @@ def replace_tool(revit, spec, result, *, single_use, limits=None, locked=False, 
         pack = {key: data[key] for key in PACK_FIELDS if key in data}
         if problems := validate_pack(pack):
             raise ValueError("; ".join(problems))
+        if saved.uses:
+            pack["uses"] = saved.uses
         content = yaml.safe_dump(pack, allow_unicode=True, sort_keys=False).encode("utf-8")
         folder.mkdir(parents=True, exist_ok=True)
         if path.read_bytes() != original:
@@ -118,7 +120,7 @@ def replace_tool(revit, spec, result, *, single_use, limits=None, locked=False, 
         if digest:
             registry.untrust(name)  # Even a return to an earlier trusted template needs a fresh keep.
         if single_use:
-            registry.mark_single_use(name, saved.code_template)
+            registry.mark_single_use(name, saved.code_template, uses=saved.uses)
         if before_publish:
             before_publish()
         publish_bytes(path, content)
@@ -136,7 +138,7 @@ def replace_tool(revit, spec, result, *, single_use, limits=None, locked=False, 
         except OSError:
             result["warning"] = "Check the tool usage counters and version archive."
         registry.add_locked(name=name, description=saved.description, task=spec.task, code=saved.code_template,
-                            single_use=single_use, changed_from=previous, limits=limits,
+                            single_use=single_use, changed_from=previous, limits=limits, uses=saved.uses,
                             file_sha256=stamp.file_sha256, restore=restore)
         result["review"] = "pending"
         return stamp

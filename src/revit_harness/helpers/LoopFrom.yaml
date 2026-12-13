@@ -1,0 +1,29 @@
+name: LoopFrom
+version: 1
+signature: "CurveLoop LoopFrom(IList<Curve> curves)"
+summary: "Check an ordered chain of bounded curves for continuity and closure or throw."
+returns: "A closed CurveLoop preserving lines and arcs."
+units: "Native curves in feet, endpoint tolerance 1e-9 ft."
+tags: [loop, geometry, boundary, arcs]
+applies_when: ["Join ordered contiguous curves"]
+not_for: ["unordered curves"]
+needs: []
+revit: 2024
+body: |-
+  CurveLoop LoopFrom(IList<Curve> curves)
+  {
+    if (curves == null || curves.Count == 0 || curves.Any(c => c == null || !c.IsBound))
+        throw new ArgumentException("Supply ordered bounded curves.");
+    for (int i = 0; i < curves.Count; i++)
+    {
+        var next = curves[(i + 1) % curves.Count];
+        if (curves[i].GetEndPoint(1).DistanceTo(next.GetEndPoint(0)) > 1e-9)
+            throw new ArgumentException("Open loop or non-contiguous curves at edge " + i);
+    }
+    var loop = CurveLoop.Create(curves);
+    if (loop.IsOpen()) throw new ArgumentException("Curve loop did not close.");
+    return loop;
+  }
+example: |-
+  var loop = LoopFrom(edges);
+  return loop.GetExactLength();

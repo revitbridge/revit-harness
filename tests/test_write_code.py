@@ -829,7 +829,7 @@ async def test_the_code_and_review_tools_have_flat_schemas_and_name_wrong_argume
             assert tool.annotations.destructive_hint is True and tool.annotations.read_only_hint is False
         assert list(code.input_schema["properties"]) == ["task", "code", "name", "description", "considered",
                                                          "parameters", "session_id", "expect", "replaces", "probe",
-                                                         "on_generalizing"]
+                                                         "on_generalizing", "uses"]
         assert code.input_schema["required"] == ["task", "code"]
         assert list(review.input_schema["properties"]) == ["keep", "discard", "accept_generalized"]
         wrong = await call(client, "code", task="secret words", snippet="x")

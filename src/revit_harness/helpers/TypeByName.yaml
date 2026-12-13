@@ -1,0 +1,24 @@
+name: TypeByName
+version: 1
+signature: "T TypeByName<T>(Document d, string name) where T : ElementType"
+summary: "Find an element type by exact name then case-insensitive name, returning null for no match and throwing on ambiguity."
+returns: "One element type or null."
+units: "Unitless."
+tags: [name, lookup, find, element type]
+applies_when: ["Resolve an element type by name"]
+not_for: ["partial name"]
+needs: []
+revit: 2024
+body: |-
+  T TypeByName<T>(Document d, string name) where T : ElementType
+  {
+    var matches = new FilteredElementCollector(d).WhereElementIsElementType()
+        .OfType<T>().Where(x => string.Equals(x.Name, name, StringComparison.OrdinalIgnoreCase)).ToList();
+    var exact = matches.Where(x => x.Name == name).ToList();
+    var best = exact.Count > 0 ? exact : matches;
+    if (best.Count > 1) throw new InvalidOperationException("Ambiguous element type name: " + name);
+    return best.SingleOrDefault();
+  }
+example: |-
+  var match = TypeByName<WallType>(document, "Standard");
+  return match?.Name;

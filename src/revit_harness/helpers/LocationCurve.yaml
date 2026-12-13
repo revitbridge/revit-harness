@@ -1,0 +1,19 @@
+name: LocationCurve
+version: 1
+signature: "Curve LocationCurve(Element e)"
+summary: "Read the element's location curve or return null if it has none."
+returns: "A Curve or null."
+units: "Native curve in internal feet."
+tags: [location, geometry, line, arc]
+applies_when: ["Get the location curve of a wall or beam"]
+not_for: []
+needs: []
+revit: 2024
+body: |-
+  Curve LocationCurve(Element e)
+  {
+    return (e?.Location as Autodesk.Revit.DB.LocationCurve)?.Curve;
+  }
+example: |-
+  var curve = LocationCurve(wall);
+  return curve?.Length;

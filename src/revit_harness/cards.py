@@ -12,6 +12,7 @@ from revit_bridge.spec.models import ParamBinding, Source, TaskSpec
 from revit_bridge.spec.rules import validate_spec
 from revit_bridge.validators.builtin import CATEGORY_RE
 
+from revit_harness import helpers
 from revit_harness.document_changes import DocumentStamp
 from revit_harness.errors import ApiError
 from revit_harness.questions import MAX_OPTION_INTEGER
@@ -20,9 +21,10 @@ from revit_harness.questions import MAX_OPTION_INTEGER
 TASK_LIMIT = 300
 VIEW_NAME_PREVIEW = 200
 DESCRIPTION_LIMIT = 500      # characters of a written tool's description
-# A code card shows the whole code it runs. Code past these limits gets no card at all.
+# A code card shows the caller's whole body and names the library versions.
 CODE_CARD_LINES = 120
 CODE_CARD_CHARS = 8000
+COMBINED_CHARS = CODE_CARD_CHARS + helpers.EXTRA_CHARS
 CODE_LINE_CHARS = 400
 VALUE_CHARS = 4000
 CALL_VALUE_CHARS = 16000
@@ -495,6 +497,12 @@ class SavedTool(BaseModel):
     description: str = Field(min_length=1, max_length=DESCRIPTION_LIMIT)
     code_template: str
     parameters: list[dict] = Field(default_factory=list)
+    uses: dict[str, int] = Field(default_factory=dict, strict=True, exclude_if=lambda v: not v)
+
+    @field_validator("uses", mode="before")
+    @classmethod
+    def pinned_library(cls, value):
+        return {item.name: item.version for item in helpers.pinned(value)}
 
 
 def numbered_code(code, clean=None):
@@ -517,8 +525,20 @@ class CodeSpec(CardSpec):
     lineage_token: str | None = None
     active_replacement: bool = False
 
+    def source(self):
+        return helpers.Source(self.action.code, helpers.pinned(self.save.uses))
+
+    def execution_projection(self):
+        return {**super().execution_projection(), "code": self.source().code}
+
+    def validation_errors(self):
+        action = self.action.model_copy(update={"code": self.source().code})
+        return validate_spec(self.model_copy(update={"action": action}), None)
+
     @model_validator(mode="after")
     def check_defaults(self):
+        if len(self.source().code) > COMBINED_CHARS:
+            raise ValueError("Combined source exceeds the code limit.")
         defaults = [p.get("default") for p in self.save.parameters]
         problems = value_size_problems((f"the default of parameter {p.get('name')}", p.get("default"))
                                        for p in self.save.parameters)
@@ -538,13 +558,13 @@ class CodeSpec(CardSpec):
         return action
 
     def deletes(self):
-        return code_deletes(self.action.code)
+        return code_deletes(self.source().code)
 
     def opaque(self):
-        return code_opaque(self.action.code)
+        return code_opaque(self.source().code)
 
     def lingers(self):
-        return code_lingers(self.action.code)
+        return code_lingers(self.source().code)
 
     def code_lines(self, clean=None):
         """The whole code as card lines. Nothing is cut: longer code gets no card (code_too_long)."""
@@ -575,6 +595,8 @@ class CodeSpec(CardSpec):
         fields.append(f"Code ({len(numbered)} lines):")
         for line in numbered:
             fields.extend(wrapped_field(line))
+        if self.save.uses:
+            fields.append(tidy(helpers.label(self.save.uses)))
         if self.save.parameters:
             items = [f"{escape_controls(tidy(str(p.get('name'))))}="
                      + escaped_prefix(tidy(json.dumps(p.get("default"), ensure_ascii=False)), json_spaces=True)[0]

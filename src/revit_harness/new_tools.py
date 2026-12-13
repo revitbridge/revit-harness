@@ -24,7 +24,9 @@ def default_path() -> Path:
     return data_root() / "harness" / FILE_NAME
 
 
-def code_digest(code: str) -> str:
+def code_digest(code: str, uses=None) -> str:
+    if uses:
+        code = json.dumps([code, uses], sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(code.encode("utf-8", errors="surrogatepass")).hexdigest()
 
 
@@ -71,7 +73,7 @@ def single_use_names(registry, store, tools):
     except (ValueError, OSError, RecursionError):
         marked = {r["name"].casefold(): r.get("code_sha256") for r in registry.pending() if r.get("single_use")}
     return {tool.name for tool in tools if tool.name.casefold() in marked
-            and marked[tool.name.casefold()] == code_digest(tool.code_template)
+            and marked[tool.name.casefold()] == code_digest(tool.code_template, getattr(tool, "uses", None))
             and pack_origin(store, tool.name)[0] == "user"}
 
 
@@ -99,7 +101,7 @@ def _discard_locked(store, row, registry):
     if origin != "user" or path is None:
         return NOT_DELETED
     tool = store.load(name)
-    if tool is None or code_digest(tool.code_template or "") != row.get("code_sha256"):
+    if tool is None or code_digest(tool.code_template or "", getattr(tool, "uses", None)) != row.get("code_sha256"):
         return NOT_DELETED
     if row.get("file_sha256") and (path.is_symlink() or path.resolve().parent != store.user_dir.resolve()
                                    or hashlib.sha256(path.read_bytes()).hexdigest() != row["file_sha256"]):
@@ -118,7 +120,9 @@ def _discard_locked(store, row, registry):
             return "Kept version changed. Nothing was discarded."
         publish_bytes(path, original)
         store.usage.forget(name)
-        registry.mark_single_use(name, store.load(name).code_template if restore["single_use"] else None)
+        restored = store.load(name)
+        registry.mark_single_use(name, restored.code_template if restore["single_use"] else None,
+                                 uses=getattr(restored, "uses", None))
         registry._update_kept(name, restore["code_sha256"])
         return None
     if tool_name_problem(name) is None and (Path(store.builtin_dir) / f"{name}.yaml").exists():
@@ -179,9 +183,9 @@ class NewTools:
     def single_use(self):
         return self._digests(self._read(self.single_use_file, {}))
 
-    def mark_single_use(self, name, code):
+    def mark_single_use(self, name, code, *, uses=None):
         if code is not None or self.single_use_file.path.exists():
-            self._update_digest(self.single_use_file, name, code_digest(code) if code is not None else None)
+            self._update_digest(self.single_use_file, name, code_digest(code, uses) if code is not None else None)
 
     def _update_kept(self, name, digest):
         return self._update_digest(self.kept_file, name, digest)
@@ -209,7 +213,9 @@ class NewTools:
         tool = store.load(name) if origin == "user" and path is not None else None
         if not tool or not isinstance(tool.code_template, str) or not tool.code_template.strip():
             raise ValueError("Trust requires an installed user tool with a readable template.")
-        return code_digest(tool.code_template)
+        if issue := getattr(tool, "helper_error", None):
+            raise ValueError("Unhealthy tool: " + issue)
+        return code_digest(tool.code_template, getattr(tool, "uses", None))
 
     def trust(self, store, name, *, pending=None):
         if pending is None:
@@ -267,11 +273,11 @@ class NewTools:
             return self.add_locked(**fields)
 
     def add_locked(self, *, name: str, description: str, task: str, code: str, single_use=False, changed_from=None,
-                   limits=None, file_sha256=None, restore=None):
+                   limits=None, file_sha256=None, restore=None, uses=None):
         """Replace the pending row while holding the same lock as a designer's keep or discard."""
         row = {"name": name, "description": description, "task": task,
                "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-               "code_sha256": code_digest(code), "state": "stored"}
+               "code_sha256": code_digest(code, uses), "state": "stored"}
         if limits is not None:
             row.update(generalized=True, limits=limits)
         if single_use:

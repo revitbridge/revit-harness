@@ -4,6 +4,10 @@
 
 ### Added
 
+- Search 18 versioned C# base helpers with `harness_tools` using `kind: helpers`
+  or `all`. Name helpers in `harness_code.uses` for a probe or change. Cards
+  show the versions, saved tools pin them, and the monitor sees their source.
+  `harness_status.helpers` reports the catalogue count and digest.
 - Direct ask mode enables autonomy by default with chat grants and a
   configured monitor. The owner can disable it with `--no-autonomy`.
   The monitor must approve the first card, each renewal and all later

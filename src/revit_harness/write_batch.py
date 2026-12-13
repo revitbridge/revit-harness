@@ -3,7 +3,6 @@ import json
 from typing import Literal
 
 from pydantic import BaseModel, Field
-from revit_bridge.capabilities import ToolStore
 from revit_bridge.spec.models import projection_hash
 
 from revit_harness import lean_spec
@@ -31,19 +30,10 @@ class BatchEntry(BaseModel):
 
 
 def pack_hash(pack):
-    return projection_hash([pack.name, pack.code_template, pack.parameters, pack.read_only, pack.validator,
-                            pack.preconditions])
-
-
-class ApprovedPackStore(ToolStore):
-    """Render, check and validate the same pack whose contents were just reverified."""
-
-    def __init__(self, store, pack):
-        super().__init__(user_dir=store.user_dir, builtin_dir=store.builtin_dir)
-        self.pack = pack
-
-    def load(self, name):
-        return self.pack if self.pack.name == name else None
+    fields = [pack.name, pack.code_template, pack.parameters, pack.read_only, pack.validator, pack.preconditions]
+    if getattr(pack, "uses", None):
+        fields.append(pack.uses)
+    return projection_hash(fields)
 
 
 class BatchSpec(BaseModel):

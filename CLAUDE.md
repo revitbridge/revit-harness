@@ -21,6 +21,35 @@ uv run revit-harness check --models models.example.yml --harness harness.example
 - `service.py` owns threads, streaming, approval decisions and cancellation. `write_batch.py` binds ordered writes. `cards.py` defines the shared card and prompt size limits. `approval.py` renders the designer prompt for proposal checks and confirmation. `batch_results.py` bounds batch receipts and saves their full evidence on a cut. `auto.py` holds structured-call exclusions and the execution budget. `app_server.py` exposes the protocol as JSON-RPC over stdio.
 - The terminal (`cli.py`, `console.py`), MCP (`mcp_server.py`) and `bench/` are service clients. The bench measures tasks in fresh sessions and compares saved results.
 
+## Base helpers
+
+- Load only the packaged `helpers/<name>.yaml` catalogue at startup. Reject
+  malformed records, non-unique or non-prefix-free C# names, missing or cyclic
+  dependencies and sandbox failures. Keep each record to a version, signature,
+  English summary, returns, units, tags, applicability, exclusions, dependencies,
+  minimum Revit year (default 2024), complete local function and short example.
+  Designer data cannot extend this library.
+- Search with `harness_tools` and `kind: helpers` or `all`. Supply up to 12 names
+  in `uses`. Show the caller's numbered body and resolved versions on cards.
+  Bind the pins to the card ID. Apply the usual body limits before adding
+  dependencies in order. Limit combined source to 32,000 characters. Review,
+  classify, compile and execute that source, including for probes. Report
+  caller lines from one and identify library errors with `in_helper`.
+- Save only the caller template and exact pins including dependencies. Missing
+  pins make a tool unhealthy. Bump the version for any body change and retain
+  `<name>@<version>.yaml` while a shipped default references it. Parameterize,
+  compare tokens and find scene literals only in caller code. Replacements may
+  change helpers under the same structural checks.
+- Give the planner and coder rows on request. Give the rewrite writer all
+  signatures, summaries and units plus the original library source. Put used
+  signatures, summaries, units and bodies after caller code in monitor briefs
+  under `trusted library source` as host data.
+- Do not ship a helper until `uv run scripts/check_helpers.py` passes on real
+  Revit. Record each tested year here. Use a small open test project with a
+  basic wall, level and material. Each helper gets a separate rollback-only
+  probe. All 18 v1 helpers passed on Revit 2026 (2026.5). Revit 2024 and
+  2025 remain unverified. Simulated runs cannot establish geometry correctness.
+
 ## Hard constraints
 
 Embedding hosts import their in-process API from `revit_harness.embed`. A host may
@@ -148,7 +177,7 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   A code card uses the bridge's `execute_code` action, is a model card, is never
   `traceable` and never runs in the auto, client or never modes or with `run --yes`; under the
   designer's grant for every change, code that passes every check runs and is reported. A code
-  card shows the whole executed body, up to 120 lines, 8000 characters and 400
+  card shows the whole caller body, up to 120 lines, 8000 characters and 400
   characters per code line. For `harness_code`, require `expect` before a card under
   a conversation grant for every change and for every replacement. It is
   optional for personal approval of a new tool.
@@ -207,7 +236,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   calls also report short environment keys. Keep readiness independent of key length.
   Accept short placeholders in successful model replies and suppress HTTP error bodies
   that echo any key.
-  Without a coder role, preserve the planner's request bytes except for redaction.
+  Without a coder role, preserve the planner's request bytes except for redaction
+  and the helper search and `uses` schemas when written code is enabled.
   An embedding model port can opt in with `coder_configured` and `resolve("coder")`.
   Braces in written code that name
   no declared parameter are the author's C#: never refuse them, and render the first run from
@@ -352,7 +382,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   from a snapshot and record its age at dispatch, including on legacy add-ins.
   Mark a reused batch poll with basis `batch`. Omit absent card stamps when serializing.
 - Each route's MCP instructions are the whole operating protocol for the calling agent and stay under
-  2500 characters. Preserve the default direct instructions and tool descriptions byte for byte. Delegate
+  2500 characters. Preserve the 0.2.0 direct instructions and tool descriptions
+  byte for byte with `--no-chat-approval`. Delegate
   returns final text and complete forms and cards. Keep intermediate read results with the planner,
   including on exhaustion and repeats. Delegate reports write execution and the last failed tool run
   independently of model text. Every delegate stop names its `stop_code`. Its `next`

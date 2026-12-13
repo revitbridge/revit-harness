@@ -10,11 +10,13 @@ from pathlib import Path
 
 import yaml
 from revit_bridge.capabilities import ToolStore
-from revit_bridge.capabilities.store import normalize_pack
+from revit_bridge.capabilities.store import PACK_FIELDS, normalize_pack
 from revit_bridge.execution import ExecutionResult
 from revit_bridge.snapshot.project import ProjectSnapshot, take_snapshot
 from revit_bridge.spec.models import TaskSpec
 
+from revit_harness import helpers
+from revit_harness.cards import COMBINED_CHARS
 from revit_harness.errors import ApiError, revit_unreachable
 from revit_harness.call_timing import timed
 from revit_harness.read_client import StampedClient
@@ -37,6 +39,30 @@ def _parsed_builtin(name, text):
     return normalize_pack(data, fallback_name=name)
 
 
+class ApprovedPackStore(ToolStore):
+    """Render placeholders only in the checked pack's template, then attach its exact library."""
+
+    def __init__(self, store, pack):
+        super().__init__(user_dir=store.user_dir, builtin_dir=store.builtin_dir)
+        self.pack = pack
+
+    def load(self, name):
+        return self.pack if self.pack and self.pack.name == name else None
+
+    def render_body(self, name, params=None):
+        return super().render(name, params)
+
+    def render(self, name, params=None):
+        body, errors = self.render_body(name, params)
+        pins = getattr(self.pack, "uses", {})
+        if body is None or errors or not pins:
+            return body, errors
+        code = helpers.Source(body, helpers.pinned(pins)).code
+        if len(code) > COMBINED_CHARS:
+            return None, [f"Code with helpers exceeds {COMBINED_CHARS} characters."]
+        return code, []
+
+
 class LocalToolStore(ToolStore):
     """Reuse only parsing. Visibility, file contents, defaults and usage are live on every load."""
 
@@ -44,13 +70,41 @@ class LocalToolStore(ToolStore):
     def record_usage(self, name, success=True):
         return super().record_usage(name, success=success)
 
-    def solidify(self, name, *args, **kwargs):
+    def _to_tool(self, data, usage=None):
+        tool = super()._to_tool(data, usage)
+        if "uses" in data:
+            try:
+                tool.uses = {h.name: h.version for h in helpers.pinned(data["uses"])}
+            except ValueError as exc:
+                tool.helper_error = str(exc)
+                tool.validation_errors.append(tool.helper_error)
+        return tool
+
+    def render(self, name, params=None):
+        return ApprovedPackStore(self, self.load(name)).render(name, params)
+
+    def _write_user_pack(self, name, data):
+        if "uses" not in data:
+            return super()._write_user_pack(name, data)
+        # Preserve pins across ordinary metadata edits, even when a version is missing.
+        from revit_harness.new_tools import publish_bytes
+        pack = {k: data[k] for k in (*PACK_FIELDS, "uses") if k in data}
+        path = self._tool_path(name)
+        publish_bytes(path, yaml.safe_dump(pack, allow_unicode=True, sort_keys=False).encode())
+        self.enable(name)
+        return path
+
+    def solidify(self, name, *args, uses=None, **kwargs):
         # The bridge writes the YAML directly. Expose only the complete, validated file.
         self.user_dir.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=self.user_dir) as staging:
             temporary = ToolStore(user_dir=Path(staging), builtin_dir=self.builtin_dir)
             tool = temporary.solidify(name, *args, **kwargs)
             path = temporary.path_of(name)
+            if uses:
+                tool.uses = {h.name: h.version for h in helpers.pinned(uses)}
+                with path.open("a", encoding="utf-8") as out:
+                    yaml.safe_dump({"uses": tool.uses}, out, sort_keys=False)
             path.replace(self.user_dir / path.name)
         self.enable(name)
         return tool
@@ -207,7 +261,10 @@ def tool_words(text: str):
 
 def _frequencies(tool):
     double = " ".join([tool.name, *(tool.applies_when or ())])
-    normal = " ".join([tool.display_name or "", tool.description or "", *(tool.tags or ()), tool.source_query or ""])
+    if isinstance(tool, helpers.Helper):
+        normal = " ".join([tool.signature, tool.summary, tool.returns, tool.units, *tool.tags])
+    else:
+        normal = " ".join([tool.display_name or "", tool.description or "", *(tool.tags or ()), tool.source_query or ""])
     return Counter(tool_words(f"{double} {double} {normal}"))
 
 
@@ -220,7 +277,7 @@ class ToolSearch:
 
 
 def healthy(tool):
-    return tool.failure_count < 2 and not tool.validation_errors
+    return isinstance(tool, helpers.Helper) or tool.failure_count < 2 and not tool.validation_errors
 
 
 def ranked_tools(tools, query: str) -> ToolSearch:

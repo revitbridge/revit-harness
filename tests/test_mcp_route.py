@@ -839,7 +839,7 @@ def test_every_emitted_error_code_is_classified():
         "approval_misconfigured", "approvals_off", "auto_budget", "blocked_code", "client_cannot_ask",
         "client_did_not_show", "code_too_long", "compile_failed", "declined", "duplicate_code", "excluded_tool", "execution_failed",
         "grant_budget", "invalid_choice", "invalid_session", "invalid_tool", "invalid_tool_name", "model_call_budget",
-        "name_taken", "not_compiled", "not_ready", "prompt_too_long", "prompt_unsafe", "secret_in_code",
+        "helper_name_taken", "name_taken", "not_compiled", "not_ready", "prompt_too_long", "prompt_unsafe", "secret_in_code",
         "selection_target", "similar_tools", "unknown_tool", "unsupported_addin", "write_code_off", "unknown_tools",
         "already_initialized", "not_initialized", "look_limit",
         "probe_refused", "probe_unavailable", "dry_run_not_rolled_back",

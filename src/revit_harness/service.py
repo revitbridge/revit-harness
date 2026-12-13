@@ -14,7 +14,7 @@ from weakref import WeakValueDictionary
 from anyio import CancelScope
 from revit_bridge.validators.base import extract_ids
 
-from revit_harness import auto, write_batch
+from revit_harness import auto, helpers, write_batch
 from revit_harness.call_timing import entry_timing, phase, timed
 from revit_harness.write_batch import BatchSpec, execution_ok
 from revit_harness.batch_results import batch_data, batch_response, json_preview
@@ -942,6 +942,8 @@ class Service:
             text = (f"The code changed {changed} elements; all changes were rolled back." if changed else
                     "The probe completed and was rolled back.")
             result.update(state="answered", text=text)
+        if receipt.get("uses"):
+            result["text"] += "\n" + receipt["code"] + "\n" + helpers.label(receipt["uses"])
         value = line_json(receipt.get("result"))
         if len(value) > PROBE_RESULT_CHARS:
             receipt["result"] = json_preview(value, PROBE_RESULT_CHARS - 2)

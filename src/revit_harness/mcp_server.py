@@ -18,7 +18,7 @@ from mcp.server.stdio import stdio_server
 from mcp.shared.exceptions import NoBackChannelError
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
-from revit_harness import __version__, cli, generalize, generalize_store, monitor, new_tools, window, written_code
+from revit_harness import __version__, cli, generalize, generalize_store, helpers, monitor, new_tools, window, written_code
 from revit_harness.approval import _prompt_field, _prompt_redact, approval_prompt
 from revit_harness.call_timing import call_times, entry_timing, phase, timed
 from revit_harness.clients import MONITOR_REVIEW, ClientAdapter, adapter_for
@@ -155,6 +155,9 @@ NEXT_NO_PLANNER = ("Do not send this request again. Call a listed tool with harn
                    "submit it with harness_code.")
 NEXT_NEW_TOOLS = "Keep working; call harness_review_tools once before your final summary."
 TOOLS_LIMIT, TOOLS_MAX = 20, 50  # harness_tools: rows by default and at most
+HELPER_ADVICE = "Base helpers for written code: harness_tools with kind helpers."
+HELPER_DESCRIPTION = ("List base helpers with harness_tools (kind helpers) and call one by putting only "
+                      "its name in uses.")
 EXCLUDED_WHY = "excluded by the owner from unattended runs"
 CALL_HELP = "harness_tools lists every installed tool with its declared parameters (pass the tool name as query)."
 NO_TOOL_HOW = (" Write the C# for this yourself and submit it with harness_code. List each tool in nearest_tools "
@@ -546,6 +549,8 @@ class Code(Arguments):
                         "rolled back, needs no approval and saves nothing. Use it to read exact facts the built-in "
                         "reads do not return (curve kind and radius, face geometry, type layers) before writing a change.")
     on_generalizing: Literal["proceed"] | None = Field(None, description="Proceed while this tool is being generalized.")
+    uses: list[str] = Field(default_factory=list, max_length=helpers.MAX_USES,
+                            description="Base helper names. Dependencies are included automatically.")
 
 
 class Probe(Code):
@@ -573,6 +578,8 @@ class Tools(Arguments):
     task: str | None = Field(None, max_length=600, description="Designer request in any language. A configured "
                              "monitor can pick up to three installed tools.")
     wait_s: int | None = Field(None, ge=1, le=30, description="With names, wait up to 30 seconds for generalization.")
+    kind: Literal["tools", "helpers", "all"] = Field("tools", description="Search installed tools, base helpers "
+        "for written code, or both. Use detail full or names for helper source and examples.")
 
 
 class ReviewTools(Arguments):
@@ -667,6 +674,10 @@ NEAREST_ROWS = {"type": "array", "items": {"type": "object", "required": ["name"
                                                           "parameters": PARAMETER_ROWS}}}
 NAMES = {"type": "array", "items": {"type": "string"}}
 BRIEF_FIELDS = {"params": NAMES, "runs": {"type": "integer"}, "failures": {"type": "integer"}}
+HELPER_ROW = {"type": "object", "required": ["kind", "name", "signature", "summary", "units", "version"],
+              "properties": {"kind": {"const": "helper"}, "version": {"type": "integer"},
+                             **{key: {"type": "string"} for key in
+                                ("name", "signature", "summary", "units", "body", "example")}}}
 TOOLS_RESULT = {
     "type": "object",
     "required": ["tools", "total", "matched", "text"],
@@ -699,6 +710,10 @@ TOOLS_RESULT = {
         "text": {"type": "string"},
     },
 }
+for _key in ("tools", "nearest"):
+    _rows = TOOLS_RESULT["properties"][_key]
+    _rows["items"] = {"oneOf": [_rows["items"], HELPER_ROW]}
+
 ASK_OPTIONS = {"type": "array", "items": {
     "type": "object", "required": ["decision", "label", "description"],
     "properties": {"decision": {"enum": ["once", "conversation", "decline"]},
@@ -797,6 +812,8 @@ STATUS_RESULT = {
     "type": "object",
     "oneOf": [CONFIG_RESULT, status_branch(TURN_RESULT)],
     "properties": {
+        "helpers": {"type": "object", "required": ["count", "set"],
+                    "properties": {"count": {"type": "integer"}, "set": {"type": "string"}}},
         "notes": {"type": "array", "items": {"type": "string"}},
         "route": {"enum": ["direct", "delegate"]},
         "planner_code": {"type": "boolean", "description": "Whether the owner enables planner-written code."},
@@ -1017,6 +1034,8 @@ class MCPHost:
             description = " ".join(schema.pop("description").split())
             if self.route == "delegate":
                 description = DELEGATE_DESCRIPTIONS.get(model, description)
+            if model is Code and self.chat_approval:
+                description += " " + HELPER_DESCRIPTION
             description += " " + RULE
             if model in (Tools, Code, Call):
                 limits = VALUE_LIMITS if model is Call else VALUE_LIMITS + " " + CODE_LIMITS
@@ -1194,6 +1213,7 @@ class MCPHost:
             if isinstance(args, Status) and self.budget is not None:
                 result["auto"] = {"budget": self.budget.limit, "used": self.budget.used}
             if isinstance(args, Status) and result.get("state") != "error":
+                result["helpers"] = helpers.catalogue.status
                 result.update(route=self.route, planner_code=self.h.options.entry.planner_code, client_adapter=adapter.key)
                 result.update(chat_approval=self.chat_approval, chat_grant=self.chat_grant, autonomy_access=self.autonomy())
                 if self.autonomy_history:
@@ -1811,6 +1831,8 @@ class MCPHost:
                               picks=[{"name": t["name"], "why": picks[t["name"]]} for t in result["tools"]])
                 if result["none_fit"]:
                     result["next"] = PROBE_ADVICE
+                    if args.kind != "helpers":
+                        result["next"] += "\n" + HELPER_ADVICE
                 return result
         result = await asyncio.to_thread(self.tools, args)
         result["picked_by"] = "lexical"
@@ -1819,8 +1841,10 @@ class MCPHost:
     def tools(self, args, *, catalogue=False, picks=None):
         """The installed tools as a calling agent needs them. Reads pack files only."""
         revit = self.h.ports.revit
-        installed = revit.store.list_tools()
+        installed = [] if args.kind == "helpers" else revit.store.list_tools()
         single = new_tools.single_use_names(getattr(revit, "new_tools", None), revit.store, installed)
+        if args.kind != "tools":
+            installed = [*installed, *helpers.catalogue.latest.values()]
         query = " ".join((args.query or (args.task if not args.names else "") or "").split())
         by_name = {tool.name.casefold(): tool for tool in installed}
         exact = by_name.get(query.casefold().replace(" ", "_"))
@@ -1850,10 +1874,15 @@ class MCPHost:
         pending, _ = records
 
         def listing(tool, brief):
+            if isinstance(tool, helpers.Helper):
+                full = bool(args.names or picks is not None or "detail" in args.model_fields_set and args.detail == "full")
+                return tool.row(full=full and not catalogue and not brief)
             status = self.user_review(tool.name, records)
             why = self.careful(None, tool.name, status)
             builtin = status == (None, False)  # Only built-ins need neither a keep nor additional review.
             row = {**tool_row(tool), "writes": not (builtin and tool.read_only), "careful": why is not None}
+            if issue := getattr(tool, "helper_error", None):
+                row["unhealthy"] = issue
             if not builtin:
                 state = "generalizing" if generalize_store.active(revit.store, tool.name) else "stored"
                 row.update(state=state, version=tool.version)
@@ -1893,11 +1922,19 @@ class MCPHost:
         shown = f"{len(rows)} of {len(matched)} {kind} tools"
         text = (f"{shown}. {VALUE_LIMITS} {CODE_LIMITS} Call one with harness_call and its declared parameters. "
                 "If none fits, write the code and submit it with harness_code.")
+        if args.kind != "tools":
+            label = "helpers" if args.kind == "helpers" else "tools and helpers"
+            text = (f"{len(rows)} of {len(matched)} {kind} {label}. Call helpers in written code and list "
+                    "their names in uses. Use detail full or names for source and examples.")
         result = {"tools": rows, "total": len(installed), "matched": len(matched), "text": text, **extra}
         if search and not matched:
             result.update(none_fit=True, nearest=[listing(tool, True) for tool in search.nearest],
                           next="No installed tool matches these words. Check nearest. If none fits, write the code "
                                "with harness_code and list those tools in considered. " + PROBE_ADVICE)
+            if args.kind == "helpers":
+                result["next"] = "Check nearest or list helpers without a query."
+            else:
+                result["next"] += "\n" + HELPER_ADVICE
         elif search and len(line_json(result)) > 20_000:
             result["next"] = "Use detail brief to scan and names to read full parameters."
         return result
@@ -2671,13 +2708,16 @@ class MCPHost:
                 return review or "kept tool record unreadable", False
             if name not in kept:
                 return review or "tool not built in", False
-            template = getattr(revit.store.load(tool), "code_template", None)
+            pack = revit.store.load(tool)
+            template = getattr(pack, "code_template", None)
             if not isinstance(template, str) or not template.strip():
                 return review or "tool template unreadable", False
-            if new_tools.code_digest(template) != kept[name]:
+            pins = getattr(pack, "uses", {})
+            if pack.validation_errors or new_tools.code_digest(template, pins) != kept[name]:
                 return review or "tool template changed since keep", False
             if review:
                 return review, True
+            template = helpers.Source(template, helpers.pinned(pins)).code
             why = ("code that deletes" if code_deletes(template) else
                    "code the harness cannot read through" if code_opaque(template) else
                    "code that keeps running after this run" if code_lingers(template) else None)
@@ -2688,7 +2728,7 @@ class MCPHost:
     def careful(self, spec, tool, status=None):
         """Why the calling agent must review this card under the grant for every change, or None."""
         if isinstance(spec, CodeSpec):
-            return careful_code(spec.action.code)
+            return careful_code(spec.source().code)
         if isinstance(spec, OpenViewSpec):
             return None
         name = tool.casefold()

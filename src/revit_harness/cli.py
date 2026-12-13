@@ -392,7 +392,7 @@ def main(argv: list[str] | None = None, *, reader=None) -> int:
                 print(to_json(Event("cli", {"state": "final", "outcome": "error", "exit_code": 2})), flush=True)
         return 2
     if args.command == "tools":
-        from revit_bridge.capabilities import ToolStore
+        from revit_harness.packs import LocalToolStore
         from revit_harness.new_tools import NewTools
 
         registry = NewTools()
@@ -404,7 +404,7 @@ def main(argv: list[str] | None = None, *, reader=None) -> int:
                 for name, digest in sorted(kept.items()):
                     print(f"{name}  {digest}")
             elif args.trust:
-                registry.trust(ToolStore(), args.trust)
+                registry.trust(LocalToolStore(), args.trust)
                 print(f"Trusted the current template of {args.trust}.")
             else:
                 if registry.untrust(args.untrust):

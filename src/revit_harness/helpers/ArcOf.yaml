@@ -1,0 +1,19 @@
+name: ArcOf
+version: 1
+signature: "Arc ArcOf(XYZ start, XYZ end, XYZ onArc)"
+summary: "Create an arc through two endpoints and a third point on the arc."
+returns: "A bounded circular arc."
+units: "Native XYZ and Arc in feet. Use Pt for mm inputs."
+tags: [arc, three points, curved, geometry]
+applies_when: ["Build a circular arc through points"]
+not_for: ["ellipse"]
+needs: []
+revit: 2024
+body: |-
+  Arc ArcOf(XYZ start, XYZ end, XYZ onArc)
+  {
+    return Arc.Create(start, end, onArc);
+  }
+example: |-
+  var arc = ArcOf(start, end, onArc);
+  return arc.Radius;

@@ -13,7 +13,6 @@ from pydantic import ValidationError
 from revit_bridge.revit.capabilities import MethodUnavailable
 from revit_bridge.execution import snapshot_document
 from revit_bridge.spec.gate import GateError, confirmation_invalid
-from revit_bridge.spec.rules import validate_spec
 
 from revit_harness import evolution, lean, lean_spec, ports, profiles, write_batch, written_code
 from revit_harness.approval import check_prompt_size
@@ -33,7 +32,8 @@ from revit_harness.profiles import HarnessProfile
 from revit_harness.questions import DesignerAnswers
 from revit_harness.session import MAX_MESSAGE_CHARS, Session, SessionStore
 from revit_harness.trace import Redactor
-from revit_harness.write_batch import ApprovedPackStore, BatchSpec, check_writer, execution_ok, pack_hash
+from revit_harness.packs import ApprovedPackStore
+from revit_harness.write_batch import BatchSpec, check_writer, execution_ok, pack_hash
 from revit_harness.views import active_document_id, matching_views, view_candidates, view_error_text
 
 MAX_EXECUTION_CHARS = 4_194_304
@@ -53,7 +53,7 @@ def _validate_card(session, given, approved_hash=None):
             session.ready_card = session.spec = None
             session.model_card = False
             raise ApiError(409, "card_changed", "This code card has no project identity. Request a new card.")
-        if errors := validate_spec(spec, None):  # the sandbox review, again, on the stored code
+        if errors := spec.validation_errors():  # Review the same pinned source again.
             raise ApiError(422, "invalid_spec", errors=[e.model_dump() for e in errors])
         if spec.replacement:
             try:
@@ -534,7 +534,14 @@ class Harness:
             reply = await run(rendered.code, rendered.values)
             receipt = {k: reply[k] for k in ("success", "rolled_back", "result", "changes", "evidence_id",
                                              "error", "diagnostics", "failures", "warnings", "hint") if k in reply}
-            receipt = positive_zeros(Redactor(*current().known_secrets()).clean(batch_data(receipt)))
+            if rendered.source.functions and isinstance(receipt.get("diagnostics"), list):
+                receipt["diagnostics"] = [rendered.source.diagnostic(d) if isinstance(d, dict) else d
+                                          for d in receipt["diagnostics"]]
+            receipt = batch_data(receipt)
+            if rendered.source.functions:
+                receipt["code"] = rendered.source.body
+                receipt["uses"] = rendered.source.pins
+            receipt = positive_zeros(Redactor(*current().known_secrets()).clean(receipt))
             if receipt.get("success") is True and receipt.get("rolled_back") is True:
                 spec = {"action": {"kind": "probe"}, "task": request["task"], "parameters": rendered.parameters}
                 remember_execution(session, receipt, version, spec=spec, direct_read=True)

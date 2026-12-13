@@ -1,0 +1,19 @@
+name: Mm
+version: 1
+signature: "double Mm(double feet)"
+summary: "Convert an internal length in feet to millimetres."
+returns: "Length in mm."
+units: "feet in, mm out."
+tags: [units, convert, length, mm]
+applies_when: ["Read a length in millimeters"]
+not_for: ["square feet"]
+needs: []
+revit: 2024
+body: |-
+  double Mm(double feet)
+  {
+    return feet * 304.8;
+  }
+example: |-
+  double width = Mm(wall.Width);
+  return width;

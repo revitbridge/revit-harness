@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from revit_harness import evolution, monitor, ports, written_code
+from revit_harness import evolution, helpers, monitor, ports, written_code
 from revit_harness.batch_results import batch_data
 from revit_harness.cards import SavedTool, careful_code, compact, csharp_lines
 from revit_harness.code_checks import change_counts, expected_counts
@@ -29,6 +29,7 @@ SYSTEM = (
     "numbers and booleans or inside ordinary string literals. Preserve the return shape. No deletion, dynamic "
     "dispatch or persistent actions. Keep API work short and bounded. No dialogs, user input or I/O. "
     "Stay within 120 lines, 8000 characters and 400 characters per line. "
+    "Call base helpers by name and list up to 12 names in uses. Dependencies are automatic. "
     "Return one generalize object, planned_lines first before code, then parameters, an English description and "
     "one English line of limits. Each parameter needs name, type, English description, default and optional unit. "
     "When given compile diagnostics repair the candidate."
@@ -42,6 +43,7 @@ class Rewrite(BaseModel):
     parameters: list[dict]
     description: str
     limits: str = Field(min_length=1, max_length=500)
+    uses: list[str] = Field(default_factory=list, max_length=helpers.MAX_USES)
 
 
 class Failed(Exception):
@@ -82,11 +84,14 @@ def messages(spec, result, probes, *, example=None, repair=None):
              "parameters": spec.save.parameters, "flagged_lines": flagged(spec.action.code),
              "probes": {"source": "Host data read from Revit",
                         "results": list(probes) or "No probe results for this session."},
-             "result": result, "expect": [item.model_dump() for item in spec.expect]}
+             "result": result, "expect": [item.model_dump() for item in spec.expect],
+             "helpers": [h.row() for h in helpers.catalogue.latest.values()], **helpers.library(spec.save.uses)}
     if example:
         brief["second_example"] = {key: example[key] for key in ("code", "result")}
     if repair:
         brief.update(candidate=repair[0], diagnostics=repair[1])
+        if len(repair) > 2 and repair[2]:
+            brief["candidate_uses"] = repair[2]
     return [{"role": "system", "content": SYSTEM}, {"role": "user", "content": compact(brief)}]
 
 
@@ -142,7 +147,8 @@ async def candidate(job, answer):
     spec = job.spec
     job.check = "structural"
     request = written_code.arguments({"name": job.name, "task": spec.task, "considered": [], "code": answer.code,
-                                      "description": answer.description, "parameters": answer.parameters}, client=True)
+                                      "description": answer.description, "parameters": answer.parameters,
+                                      "uses": answer.uses}, client=True)
     stamp, _, _ = await asyncio.to_thread(evolution.extension_target, ports.current().revit, job.name, job.name,
                                            request["parameters"], allow_single=True, preserve_defaults=True)
     if stamp != job.stamp:
@@ -159,18 +165,19 @@ async def candidate(job, answer):
     rendered = await written_code._review(request)
     if isinstance(rendered, written_code.ToolOutcome):
         raise Failed("sandbox" if rendered.result["error"] == "blocked_code" else "invalid_tool")
-    if written_code._target_sites(rendered.code):
+    if written_code._target_sites(rendered.source.body):
         raise Failed("scene_literal")
     if careful_code(rendered.code) or careful_code(template):
         raise Failed("careful")
     job.check = "compile"
     failure = await written_code._compile(rendered)
     if failure:
-        if failure.result["error"] == "compile_failed":
-            return None, failure.result["diagnostics"]
+        if failure.result["error"] == "compile_failed" and not failure.result.get("in_helper"):
+            hints = failure.result["hints"][:1] if failure.result.get("missing_helpers") else []
+            return None, failure.result["diagnostics"] + hints
         raise Failed("sandbox" if failure.result["error"] == "blocked_code" else "compile")
     saved = SavedTool(name=job.name, description=request["description"], parameters=rendered.parameters,
-                      code_template=template)
+                      code_template=template, uses=rendered.source.pins)
     return saved, rendered
 
 
@@ -272,7 +279,7 @@ async def verify(job):
         saved, rendered = await candidate(job, answer)
         if saved:
             break
-        repair = (answer.code, rendered)
+        repair = (answer.code, rendered, answer.uses)
     else:
         raise Failed("compile")
     job.check = "dry_run"
@@ -281,8 +288,12 @@ async def verify(job):
         job.check = "monitor"
         await job.enter("reviewing")
         brief = {"task": job.spec.task, "old_body": job.spec.action.code, "old_result": job.result,
-                 "new_body": rendered.code, "new_result": dry, "parameters": saved.parameters,
+                 "new_body": rendered.source.body, "new_result": dry, "parameters": saved.parameters,
                  "limits": answer.limits, "expect": [item.model_dump() for item in job.spec.expect]}
+        if job.spec.save.uses or saved.uses:
+            brief["trusted library source"] = {
+                "old": helpers.library(job.spec.save.uses).get("trusted library source", []),
+                "new": helpers.library(saved.uses).get("trusted library source", [])}
         review, _ = await monitor.ask("review", brief, session_id=job.sid, turn=job.turn, budget=job.budget,
                                       profile=job.profile, label=job.label, kind="generalize")
         if review is None or review.verdict != "approve":

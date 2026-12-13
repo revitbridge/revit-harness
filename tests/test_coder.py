@@ -100,8 +100,8 @@ async def test_no_coder_preserves_both_recorded_planner_request_bodies(server, m
     async with connect(server(models=models_file(coder=False), route="delegate")) as client:
         result = await call(client, "request", message=ARGS["task"])
     assert result["state"] == "card"
-    assert digests == ["eb31dcc883c99ffa6d7a9af091f6c7dc904060c81eae4bfdb8c1c0c66ab8ed3e",
-                       "f3b6b242839907c6ca892c972667e01c611a1d73b0fff592ed9851bf40d46be7"]
+    assert digests == ["e61cc9142c8e75541bad0ff35f6328743d952c6320c3ff8b0895ede3252adbda",
+                       "0e00e7c48db9d5a4be5f5ef91b58dffaf1f2ae123de07b9f88979f1f9f5cf2ea"]
 
 
 @pytest.mark.anyio
@@ -134,7 +134,7 @@ async def test_coder_uses_same_card_approval_save_and_review(server, models_file
         for planner in (first, second):
             assert "no_tool_fits" in tool_names(planner) and "write_code" not in json.dumps(planner)
         assert json.loads(second["messages"][-1]["content"])["fact_ref"] == "1.1.1"
-        assert tool_names(writer) == ["write_code"]
+        assert tool_names(writer) == ["write_code", "harness_tools"]
         rules, task = writer["messages"]
         task = json.loads(task["content"])
         assert task["designer_request"] == message and task["brief"] == BRIEF

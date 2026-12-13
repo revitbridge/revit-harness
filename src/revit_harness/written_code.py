@@ -20,12 +20,11 @@ from revit_bridge.capabilities import (
 )
 from revit_bridge.capabilities.template import CODE, PLACEHOLDER_RE, STRING, Lexer
 from revit_bridge.revit import sandbox
-from revit_bridge.spec.rules import validate_spec
 
-from revit_harness import code_literals, evolution, monitor
+from revit_harness import code_literals, evolution, helpers, monitor
 from revit_harness.approval import check_prompt_size
 from revit_harness.cards import (
-    CODE_CARD_CHARS, DESCRIPTION_LIMIT, EXPECT_HELP, TASK_LIMIT, CodeSpec, Expectations, code_too_long,
+    CODE_CARD_CHARS, COMBINED_CHARS, DESCRIPTION_LIMIT, EXPECT_HELP, TASK_LIMIT, CodeSpec, Expectations, code_too_long,
     _readable, careful_code, one_line, single_card, value_size_problems,
 )
 from revit_harness.errors import ApiError
@@ -47,7 +46,7 @@ generalization = ContextVar("generalization", default=None)
 # The host supplies this hint only for a planner turn under a wide grant. Confirmation checks scope again.
 planner_expect = ContextVar("planner_expect", default=False)
 _EXPECT = TypeAdapter(Expectations)
-FIELDS = ("task", "code", "parameters", "name", "description", "considered", "expect")
+FIELDS = ("task", "code", "parameters", "name", "description", "considered", "expect", "uses")
 REQUIRED = ("task", "code", "name", "description", "considered")
 PROBE_IGNORED = ("name", "description", "considered", "expect", "replaces")
 TOOL_NAME = re.compile(r"[a-z][a-z0-9_]{2,63}")
@@ -143,11 +142,17 @@ def arguments(args, *, client=False, infer=False, probe=False) -> dict:
         if len(problems) == 1:
             raise ValueError(problems[0] + ".")
         raise ValueError(f"{len(problems)} problems. " + " ".join(f"({n}) {text}." for n, text in enumerate(problems, 1)))
-    if probe:
-        return {"task": one_line(task, TASK_LIMIT), "code": code, "parameters": parameters}
-    return {"task": one_line(task, TASK_LIMIT), "code": code, "name": name,
-            "description": " ".join(description.split()), "parameters": parameters, "considered": considered,
-            "expect": expect}
+    uses = args.get("uses", [])
+    if not isinstance(uses, list):
+        raise ValueError("uses must be a list of helper names.")
+    try:
+        pins = {h.name: h.version for h in helpers.catalogue.resolve(uses)}
+    except ValueError as exc:
+        raise ApiError(422, "invalid_arguments", str(exc)) from None
+    request = {"task": one_line(task, TASK_LIMIT), "code": code, "parameters": parameters, "uses": pins}
+    if not probe:
+        request.update(name=name, description=" ".join(description.split()), considered=considered, expect=expect)
+    return request
 
 
 def _words(text: str) -> set[str]:
@@ -185,7 +190,7 @@ def similar_tools(store: ToolStore, tools, request: dict) -> list:
 
 def _reusable(revit, tools):
     single = single_use_names(getattr(revit, "new_tools", None), revit.store, tools)
-    return [tool for tool in tools if tool.name not in single]
+    return [tool for tool in tools if tool.name not in single and not getattr(tool, "helper_error", None)]
 
 
 def nearest_tools(revit, request_text: str, reason: str, named) -> list[dict]:
@@ -327,9 +332,11 @@ async def _relation(revit, request, session, budget, profile, label):
     candidates = await asyncio.to_thread(_candidates, revit, request)
     if not candidates:
         return None, set(), None
-    brief = {"submitted": {key: request[key] for key in ("name", "description", "task", "parameters", "code")},
+    submitted = {key: request[key] for key in ("name", "description", "task", "parameters", "code")}
+    brief = {"submitted": {**submitted, **helpers.library(request["uses"])},
              "candidates": [{"name": t.name, "description": t.description, "parameters": t.parameters,
-                             "code": t.code_template} for t in candidates.values()]}
+                             "code": t.code_template, **helpers.library(getattr(t, "uses", {}))}
+                            for t in candidates.values()]}
     answer, _ = await monitor.ask("relation", brief, session_id=session.session_id, turn=session.turns,
                                   budget=budget, profile=profile, label=label)
     if answer is not None:
@@ -403,6 +410,10 @@ def _literal_element_id(words, literals, opening):
             start -= 2  # qualified name
         if start < 0 or words[start] != "new":
             return False
+    elif method == "ById":
+        if opening + 2 >= len(words) or words[opening + 2] != ",":
+            return False
+        opening += 2
     elif method != "GetElement":
         return False
     arg = opening + 1
@@ -432,10 +443,11 @@ def _target_sites(code, declared=()):
         previous = words[i - 1] if i else ""
         if word == "(":
             if i and _literal_element_id(words, literals, i):
-                arg = i + 1 + (words[i + 1] in ("+", "-"))
+                arg = i + (3 if previous == "ById" else 1)
+                arg += words[arg] in ("+", "-")
                 if arg not in literals or not any(m[1] in declared for m in PLACEHOLDER_RE.finditer(words[arg])):
                     targets.add(tokens[arg].start)
-            groups.append(previous == "XYZ" or bool(groups and groups[-1]))
+            groups.append(previous in ("XYZ", "Pt", "LoopOf") or bool(groups and groups[-1]))
         elif word == "{":
             # new[] {...}, new double[,] {...}, double[] a = {...}, nested rows.
             groups.append(previous == "]" or (previous == "=" and i >= 3 and words[i - 3] == "]")
@@ -680,12 +692,10 @@ def _render(request: dict):
     return code, inline, parameters, values, problems
 
 
-def _diagnostics(check: dict) -> list[str]:
-    rows = [d for d in check.get("diagnostics") or [] if isinstance(d, dict)]
-    rows.sort(key=lambda d: d.get("severity") != "error")
-    return [one_line(f"line {d.get('line')}, column {d.get('column')}: {d.get('id')} {d.get('message')}"
-                     + (" (in the wrapper, not your code)" if d.get("in_wrapper") else ""), 240)
-            for d in rows[:MAX_DIAGNOSTICS]]
+def _diagnostic(d):
+    prefix = f"in_helper: {d['in_helper']}, " if d.get("in_helper") else ""
+    return one_line(prefix + f"line {d.get('line')}, column {d.get('column')}: {d.get('id')} {d.get('message')}"
+                    + (" (in the wrapper, not your code)" if d.get("in_wrapper") else ""), 240)
 
 
 def _check_request(args):
@@ -693,14 +703,22 @@ def _check_request(args):
         return refused("secret_in_code", "The request contains a configured key value. Nothing was proposed. "
                                          "Never put a key in code, a task, a name, a description, a default or a "
                                          "reason: saved tools and the ledger are kept on disk.")
-    return _too_long(args["code"])
+    if problem := _too_long(args["code"]):
+        return problem
+    _, taken = helpers.identifiers(args["code"])
+    if taken:
+        return refused("helper_name_taken", "Rename this declaration. Reserved base helper: " + ", ".join(sorted(taken)))
 
 
 @dataclass
 class RenderedCode:
-    code: str
+    source: helpers.Source
     parameters: list[dict]
     values: list
+
+    @property
+    def code(self):
+        return self.source.code
 
 
 class _ProbeLexer(Lexer):
@@ -785,15 +803,21 @@ async def _review(request, *, probe=False) -> RenderedCode | ToolOutcome:
                          "literal, or bare for a number or boolean. Any other braces are plain C#.")
     if long := _too_long(code):  # the defaults may lengthen the template
         return long
-    if probe and (why := careful_code(code)):
+    source = helpers.Source(code, helpers.pinned(request.get("uses", {})))
+    combined = source.code
+    if len(combined) > COMBINED_CHARS:
+        return refused("code_too_long", f"Code with helpers exceeds {COMBINED_CHARS} characters.")
+    if source.functions and secret_in(combined, current().known_secrets()):
+        return refused("secret_in_code", "The combined source contains a configured key value.")
+    if probe and (why := careful_code(combined)):
         return refused("probe_refused", f"A probe is for reading. It cannot run {why}.", reason=why)
-    for body in dict.fromkeys((inline, code)):
+    for body in dict.fromkeys((helpers.Source(inline, source.functions).code, combined)):
         safe, warnings = await asyncio.to_thread(sandbox.review, body)
         if not safe:
             return refused("blocked_code", "The sandbox review refused this code: " + one_line("; ".join(warnings), 600))
-    if probe and (why := _probe_effect(code)):
+    if probe and (why := _probe_effect(combined)):
         return refused("probe_refused", f"A probe is for reading. It cannot run {why}.", reason=why)
-    return RenderedCode(code, parameters, values)
+    return RenderedCode(source, parameters, values)
 
 
 async def _compile(rendered: RenderedCode) -> ToolOutcome | None:
@@ -809,8 +833,22 @@ async def _compile(rendered: RenderedCode) -> ToolOutcome | None:
                        + one_line("; ".join(map(str, check.get("warnings") or [])), 600))
     if check.get("compiled") is not True:
         hints = [one_line(h.get("text"), 300) for h in (check.get("hints") or [])[:3] if isinstance(h, dict)]
-        return refused("compile_failed", "The code does not compile. Fix it and call write_code again.",
-                       diagnostics=_diagnostics(check), hints=hints)
+        source = rendered.source
+        rows = [source.diagnostic(d) for d in check.get("diagnostics") or [] if isinstance(d, dict)]
+        rows.sort(key=lambda d: d.get("severity") != "error")
+        calls, _ = helpers.identifiers(source.body)
+        # The compiler can also identify a method group or a call inside an interpolation.
+        calls.update(d["symbol"] for d in rows if d.get("id") == "CS0103" and isinstance(d.get("symbol"), str)
+                     and d["symbol"] in helpers.catalogue.latest and not d.get("in_helper") and not d.get("in_wrapper"))
+        missing = sorted(calls - source.pins.keys())
+        if missing:
+            hints.insert(0, "Add these base helper names to uses: " + ", ".join(missing))
+        defect = next((d["in_helper"] for d in rows if d.get("in_helper") and d.get("severity") == "error"), None)
+        message = (f"Base helper {defect} failed to compile. This is a harness defect." if defect else
+                   "The code does not compile. Fix it and call write_code again.")
+        return refused("compile_failed", message, diagnostics=[_diagnostic(d) for d in rows[:MAX_DIAGNOSTICS]],
+                       hints=hints, **({"in_helper": defect} if defect else {}),
+                       **({"missing_helpers": missing} if missing else {}))
 
 
 async def prepare_probe(args) -> RenderedCode | ToolOutcome:
@@ -878,9 +916,10 @@ async def propose(args, session, *, fingerprint=None, document_id=None, stamp=No
     spec = CodeSpec(task=request["task"], parameters=[], card_hint=session.entry.card_hint, replacement=replacement,
                     generalizing=lineage, active_replacement=active_replacement,
                     lineage_token=work.lineage_token if lineage else None,
-                    action={"kind": "execute_code", "code": rendered.code, "code_parameters": rendered.values},
+                    action={"kind": "execute_code", "code": rendered.source.body, "code_parameters": rendered.values},
                     save={"name": request["name"], "description": request["description"],
-                          "code_template": request["template"], "parameters": rendered.parameters},
+                          "code_template": request["template"], "parameters": rendered.parameters,
+                          "uses": rendered.source.pins},
                     snapshot_fingerprint=fingerprint, snapshot_document_id=document_id, snapshot_document_state=stamp,
                     language=session.language or "en", expect=request["expect"])
     try:
@@ -902,7 +941,7 @@ async def propose(args, session, *, fingerprint=None, document_id=None, stamp=No
             return refused(exc.payload["error"], str(exc))
     if not spec.snapshot_fingerprint or not spec.snapshot_document_id:
         return refused("revit_unreachable", "Could not identify the project for the code card.")
-    errors = validate_spec(spec, None)
+    errors = spec.validation_errors()
     if errors:
         return refused("invalid_spec", one_line("; ".join(e.message for e in errors), 600))
     return ToolOutcome({"accepted": True, "note": f"The designer sees a code card. A successful run is saved "
@@ -968,16 +1007,16 @@ async def _parameterize(revit, spec, **options):
         return None
     brief = {"task": spec.task, "description": saved.description, "code": spec.code_lines(),
              "declared": [p["name"] for p in saved.parameters], "remaining": remaining,
-             "candidates": [site.brief for site in sites]}
+             "candidates": [site.brief for site in sites], **helpers.library(saved.uses)}
     answer, _ = await monitor.ask("parameterize", brief, **options)
     if answer is None:
         return None
     template, parameters, single_use = _substitute(saved, sites, answer)
-    request = {"name": saved.name, "code": template, "template": template, "parameters": parameters}
+    request = {"name": saved.name, "code": template, "template": template, "parameters": parameters, "uses": saved.uses}
     if secret_in(request, current().known_secrets()):
         return None
     rendered = await _review(request)
-    if isinstance(rendered, ToolOutcome) or not code_literals.same_tokens(spec.action.code, rendered.code):
+    if isinstance(rendered, ToolOutcome) or not code_literals.same_tokens(spec.action.code, rendered.source.body):
         return None
     if await _compile(rendered):
         return None
@@ -1016,15 +1055,16 @@ async def save(revit, spec: CodeSpec, *, execution=None, probes=(), **options) -
             raise ValueError(f"a tool named {saved.name} exists now")
         if registry is not None:
             registry.untrust(saved.name)  # a fresh pack must not inherit an old keep of the same template
-            registry.mark_single_use(saved.name, saved.code_template if fixed else None)
+            registry.mark_single_use(saved.name, saved.code_template if fixed else None, uses=saved.uses)
         store.solidify(name=saved.name, code=saved.code_template, description=saved.description,
-                       parameters=deepcopy(saved.parameters), source_query=spec.task)
+                       parameters=deepcopy(saved.parameters), source_query=spec.task,
+                       **({"uses": saved.uses} if saved.uses else {}))
         if fixed:
             result["single_use"] = True
         result["saved"] = True
         if registry is not None:
             registry.add(name=saved.name, description=saved.description, task=spec.task,
-                         code=saved.code_template, single_use=fixed, locked=True)
+                         code=saved.code_template, uses=saved.uses, single_use=fixed, locked=True)
             result["review"] = "pending"
             if fixed:
                 return evolution.file_stamp(store.path_of(saved.name), "1.0.0")

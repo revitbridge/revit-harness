@@ -1,0 +1,23 @@
+name: OffsetLoop
+version: 1
+signature: "CurveLoop OffsetLoop(CurveLoop loop, double mm)"
+summary: "Offset a closed horizontal loop with positive distances outward for either clockwise or counter-clockwise winding."
+returns: "The offset CurveLoop."
+units: "Signed offset in mm, native curves in feet."
+tags: [offset, boundary, outward, inward, polygon]
+applies_when: ["Expand or shrink a horizontal curve loop"]
+not_for: ["sloping loop"]
+needs: [Ft]
+revit: 2024
+body: |-
+  CurveLoop OffsetLoop(CurveLoop loop, double mm)
+  {
+    if (loop.IsOpen() || !loop.HasPlane() ||
+        loop.GetPlane().Normal.CrossProduct(XYZ.BasisZ).GetLength() > 1e-9)
+        throw new ArgumentException("A closed horizontal loop is required.");
+    double distance = loop.IsCounterclockwise(XYZ.BasisZ) ? Ft(mm) : -Ft(mm);
+    return CurveLoop.CreateViaOffset(loop, distance, XYZ.BasisZ);
+  }
+example: |-
+  var outside = OffsetLoop(loop, 100);
+  return outside.GetExactLength();

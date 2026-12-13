@@ -5,6 +5,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from revit_harness import helpers
 from revit_harness.call_timing import model_used
 from revit_harness.cards import (
     CodeSpec, OpenViewSpec, code_deletes, code_lingers, code_opaque, code_too_long, compact, csharp_lines,
@@ -95,7 +96,10 @@ def _messages(operation, brief, target, *, autonomous=False):
         system += AUTONOMY_INSTRUCTION + " "
     if review:
         system += QUESTION + " "
-    system += REQUESTS[operation][1] + " Respond with exactly one monitor function call."
+    system += REQUESTS[operation][1]
+    if operation == "select" and any(row.get("kind") == "helper" for row in brief["catalogue"]):
+        system += " You may also pick base helpers by name for use in written code."
+    system += " Respond with exactly one monitor function call."
     data = Redactor(*current().known_secrets(), target.api_key).clean({"operation": operation, **brief})
     # The largest legal card (60,000 wire characters) plus its kept probes fits by construction:
     # count the whole redacted request including JSON escaping, and admit no history that
@@ -237,7 +241,7 @@ def _card_facts(spec, tool, why):
     elif isinstance(spec, OpenViewSpec):
         result["view"] = spec.execution_projection()
     elif isinstance(spec, CodeSpec):
-        result.update(_code_facts(spec.action.code), description=spec.save.description,
+        result.update(_code_facts(spec.action.code), **helpers.library(spec.save.uses), description=spec.save.description,
                       parameters=[{**p, "source": "default"} for p in spec.save.parameters])
     else:
         result["parameters"] = [p.model_dump(mode="json", include={"name", "value", "unit", "source", "evidence"})
@@ -246,7 +250,7 @@ def _card_facts(spec, tool, why):
             result["omitted_defaults"] = spec.omitted_defaults
         if spec.published:
             from revit_harness.evolution import file_stamp
-            from revit_harness.write_batch import ApprovedPackStore
+            from revit_harness.packs import ApprovedPackStore
 
             revit = current().revit
             origin, path = revit.pack_origin(tool)
@@ -255,12 +259,13 @@ def _card_facts(spec, tool, why):
             pack = revit.pack_for(spec)
             if not pack or file_stamp(path, pack.version) != spec.published:
                 raise ApiError(409, "tool_changed", "The published tool changed. Call the tool again.")
-            code, _ = ApprovedPackStore(revit.store, pack).render(tool, spec.execution_projection()["params"])
+            code, _ = ApprovedPackStore(revit.store, pack).render_body(tool, spec.execution_projection()["params"])
             if not code:
                 raise ApiError(422, "invalid_spec", "The installed tool could not be rendered for review.")
             if code_too_long(code):
                 raise OversizedCard
-            result.update(_code_facts(code), description=pack.description, declared_parameters=pack.parameters)
+            result.update(_code_facts(code), **helpers.library(getattr(pack, "uses", {})),
+                          description=pack.description, declared_parameters=pack.parameters)
     return result
 
 

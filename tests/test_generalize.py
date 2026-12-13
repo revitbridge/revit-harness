@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from revit_harness import generalize, generalize_checks as checks, generalize_store as disk, mcp_server
+from revit_harness import generalize, generalize_checks as checks, generalize_store as disk, helpers, mcp_server
 from revit_harness.cards import compact
 from revit_harness.generalize_progress import History, Progress
 from revit_harness.llm import LLMSettings, ModelTarget
@@ -89,7 +89,8 @@ async def test_success_after_response_with_host_probes_and_repair(monitored, mod
         data = {"task": ARGS["task"], "description": ARGS["description"], "code": BODY, "parameters": [],
                 "flagged_lines": [{"line": 2, "text": BODY.splitlines()[1]}],
                 "probes": {"source": "Host data read from Revit", "results": [json.dumps("Project1")]},
-                "result": execution["result"], "expect": LEVELS_UNCHANGED}
+                "result": execution["result"], "expect": LEVELS_UNCHANGED,
+                "helpers": [h.row() for h in helpers.catalogue.latest.values()]}
         for i in (1, 2):
             if i == 2:
                 candidate = "return undefined_name;"

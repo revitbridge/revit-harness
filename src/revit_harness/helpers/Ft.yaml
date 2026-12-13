@@ -1,0 +1,19 @@
+name: Ft
+version: 1
+signature: "double Ft(double mm)"
+summary: "Convert a length in millimetres to internal feet."
+returns: "Length in feet."
+units: "mm in, feet out."
+tags: [units, convert, length, feet]
+applies_when: ["Supply a length in millimeters"]
+not_for: ["square feet"]
+needs: []
+revit: 2024
+body: |-
+  double Ft(double mm)
+  {
+    return mm / 304.8;
+  }
+example: |-
+  double height = Ft(3000);
+  return height;

@@ -130,6 +130,8 @@ def load_pack(tool):
     pack = revit.store.load(name)
     if pack is None or pack.name != name:
         raise ValueError(f"unknown tool {name}. Declared parameters: none")
+    if issue := getattr(pack, "helper_error", None):
+        raise ValueError(f"Unhealthy tool {name}: {issue}")
     return pack
 
 
