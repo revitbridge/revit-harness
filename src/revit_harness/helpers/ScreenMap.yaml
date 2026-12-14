@@ -1,0 +1,40 @@
+name: ScreenMap
+version: 1
+signature: "(XYZ point, double x, double y, bool inside) ScreenMap(View view, XYZ model = null, double x = 0, double y = 0)"
+summary: "Map between screen pixels and model points for a view open in a Revit window, using its zoom corners, drawing-area rectangle and right and up directions."
+returns: "With model: its screen pixel x and y (y grows downward) and point as given. Without model: the model point at pixel x, y, on the plane of the zoom corners. inside is whether the point lies within the visible drawing area. Throws when the view is not open in a window or is a perspective 3D view."
+units: "Screen pixels as Revit reports them for the window rectangle, which may differ from mouse coordinates under display scaling. Native model points in feet."
+tags: [screen, pixels, window, zoom, ui view, model point, cursor, mapping, visible area, capture]
+applies_when: ["Model point under a screen position in an open view", "Screen pixel position of a model point"]
+not_for: ["views that are not open"]
+needs: []
+body: |-
+  (XYZ point, double x, double y, bool inside) ScreenMap(View view, XYZ model = null, double x = 0, double y = 0)
+  {
+    if (view == null) throw new ArgumentException("ScreenMap: supply a view.");
+    if (view is View3D v3 && v3.IsPerspective) throw new ArgumentException($"ScreenMap: {view.Name} is a perspective view, so screen and model do not map linearly.");
+    var ui = new UIDocument(view.Document).GetOpenUIViews().FirstOrDefault(u => u.ViewId == view.Id);
+    if (ui == null) throw new InvalidOperationException($"ScreenMap: view {view.Name} is not open in a Revit window.");
+    var corners = ui.GetZoomCorners();
+    var rect = ui.GetWindowRectangle();
+    XYZ r = view.RightDirection.Normalize(), up = view.UpDirection.Normalize(), z = view.ViewDirection.Normalize();
+    // The corners' order is not documented, so take their extents along right and up.
+    double s0 = Math.Min(corners[0].DotProduct(r), corners[1].DotProduct(r)), s1 = Math.Max(corners[0].DotProduct(r), corners[1].DotProduct(r));
+    double t0 = Math.Min(corners[0].DotProduct(up), corners[1].DotProduct(up)), t1 = Math.Max(corners[0].DotProduct(up), corners[1].DotProduct(up));
+    double w = rect.Right - rect.Left, h = rect.Bottom - rect.Top;
+    if (s1 - s0 < 1e-9 || t1 - t0 < 1e-9 || w <= 0 || h <= 0) throw new InvalidOperationException($"ScreenMap: view {view.Name} has an empty window or zoom area.");
+    double s, t;
+    if (model != null)
+    {
+        s = (model.DotProduct(r) - s0) / (s1 - s0);
+        t = (model.DotProduct(up) - t0) / (t1 - t0);
+        return (model, rect.Left + s * w, rect.Bottom - t * h, s >= 0 && s <= 1 && t >= 0 && t <= 1);
+    }
+    s = (x - rect.Left) / w;
+    t = (rect.Bottom - y) / h;
+    var p = r * (s0 + s * (s1 - s0)) + up * (t0 + t * (t1 - t0)) + z * corners[0].DotProduct(z);
+    return (p, x, y, s >= 0 && s <= 1 && t >= 0 && t <= 1);
+  }
+example: |-
+  var m = ScreenMap(document.ActiveView, null, 800, 450);
+  return new { x = Mm(m.point.X), y = Mm(m.point.Y), m.inside };

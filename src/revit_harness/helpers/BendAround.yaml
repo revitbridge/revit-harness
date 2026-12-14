@@ -1,0 +1,28 @@
+name: BendAround
+version: 1
+signature: "(List<XYZ> points, double runMm, double diagonalMm) BendAround(XYZ start, XYZ end, XYZ offset, double riseMm, double angleDeg = 45, double fromMm = 0, double toMm = 0)"
+summary: "Compute the run and diagonal of an offset from its rise and fitting angle, and the points of a straight path that bends out around an obstacle span and back."
+returns: "Six points: start, the four bend points and end. The path leaves the straight line before fromMm, runs offset by riseMm from fromMm to toMm and returns after toMm. runMm is rise / tan(angle) along the path, diagonalMm is rise / sin(angle). With fromMm equal to toMm the four bend points form one offset of a single span. Throws when the bends do not fit between start and end."
+units: "Native points in feet; distances along the path from start, rise, run and diagonal in mm. The offset vector's part perpendicular to the path gives the side. angleDeg is the fitting angle from the path, above 0 and at most 90."
+tags: [offset, bend, around, obstacle, clearance, rise, run, diagonal, fitting, angle, pipe, duct, jog]
+applies_when: ["Route a pipe or duct around an obstacle with angled fittings", "Run and diagonal of an offset from its rise and angle"]
+not_for: ["offsetting a loop"]
+needs: [Ft, Mm]
+body: |-
+  (List<XYZ> points, double runMm, double diagonalMm) BendAround(XYZ start, XYZ end, XYZ offset, double riseMm, double angleDeg = 45, double fromMm = 0, double toMm = 0)
+  {
+    if (start == null || end == null || offset == null || start.DistanceTo(end) < 1e-9) throw new ArgumentException("BendAround: supply distinct start and end points and an offset direction.");
+    if (!(angleDeg > 0 && angleDeg <= 90) || !(riseMm > 0) || !(toMm >= fromMm)) throw new ArgumentException("BendAround: need 0 < angleDeg <= 90, riseMm > 0 and toMm >= fromMm.");
+    var d = (end - start).Normalize();
+    var side = offset - d * offset.DotProduct(d);
+    if (side.GetLength() < 1e-9) throw new ArgumentException("BendAround: the offset direction is parallel to the path.");
+    side = side.Normalize();
+    double a = angleDeg * Math.PI / 180, run = angleDeg == 90 ? 0 : riseMm / Math.Tan(a), diagonal = riseMm / Math.Sin(a), length = Mm(start.DistanceTo(end));
+    if (fromMm - run < 0 || toMm + run > length)
+        throw new ArgumentException($"BendAround: the bends need {Math.Round(run, 1)} mm on each side of {Math.Round(fromMm, 1)} to {Math.Round(toMm, 1)} mm, but the path is {Math.Round(length, 1)} mm long.");
+    XYZ At(double mm, double up) => start + d * Ft(mm) + side * Ft(up);
+    return (new List<XYZ> { start, At(fromMm - run, 0), At(fromMm, riseMm), At(toMm, riseMm), At(toMm + run, 0), end }, run, diagonal);
+  }
+example: |-
+  var bend = BendAround(pipeStart, pipeEnd, XYZ.BasisZ, 300, 45, beamFromMm - 50, beamToMm + 50);
+  return new { bend.runMm, bend.diagonalMm, points = bend.points.Count };

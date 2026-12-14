@@ -1,0 +1,55 @@
+name: RegionBoolean
+version: 1
+signature: "List<CurveLoop> RegionBoolean(IEnumerable<CurveLoop> a, IEnumerable<CurveLoop> b, string op, XYZ normal = null)"
+summary: "Union, intersect or subtract two planar regions given as loops with holes and islands in any order and winding, keeping arcs, by extruding them and reading the result back."
+returns: "Result loops on the plane of the first loop, outer loops counterclockwise and holes clockwise about the normal. Empty when nothing remains. Regions on parallel planes are moved onto that plane first. An empty region is allowed. Run CleanLoop on a result loop to merge edges split at former vertices."
+units: "Native curves in feet. op is union, intersect or difference (a minus b). The normal defaults to +Z; pass the plane normal for other planes."
+tags: [boolean, union, intersect, intersection, difference, subtract, region, merge, combine, overlap, holes, arcs]
+applies_when: ["Union, intersect or subtract room or slab outlines", "Combine loops into one region"]
+not_for: ["non-planar loops"]
+needs: [LoopIslands, SolidLoops]
+body: |-
+  List<CurveLoop> RegionBoolean(IEnumerable<CurveLoop> a, IEnumerable<CurveLoop> b, string op, XYZ normal = null)
+  {
+    var kind = op == "union" ? BooleanOperationsType.Union : op == "intersect" ? BooleanOperationsType.Intersect
+        : op == "difference" ? BooleanOperationsType.Difference : throw new ArgumentException("RegionBoolean: op must be union, intersect or difference.");
+    var A = a?.ToList();
+    var B = b?.ToList();
+    if (A == null || B == null) throw new ArgumentException("RegionBoolean: supply both regions. Use an empty list for none.");
+    var n = (normal ?? XYZ.BasisZ).Normalize();
+    var both = A.Concat(B).ToList();
+    for (int i = 0; i < both.Count; i++)
+        if (both[i] == null || both[i].IsOpen() || !both[i].HasPlane() || both[i].GetPlane().Normal.CrossProduct(n).GetLength() > 1e-9)
+            throw new ArgumentException($"RegionBoolean: loop {(i < A.Count ? i + 1 : i - A.Count + 1)} of region {(i < A.Count ? "a" : "b")} is open or not planar with the normal" + (normal == null ? " +Z. Pass the plane normal." : "."));
+    if (both.Count == 0 || kind != BooleanOperationsType.Union && A.Count == 0) return new List<CurveLoop>();
+    var origin = both[0].First().GetEndPoint(0);
+    var plane = Plane.CreateByNormalAndOrigin(n, origin);
+    // Prisms of height 1 ft. For intersect and difference b spans -1 to 2 ft, so no caps of a and b coincide.
+    Solid Prism(List<CurveLoop> loops, double from, double height)
+    {
+        Solid s = null;
+        var flat = loops.Select(l => CurveLoop.CreateViaTransform(l, Transform.CreateTranslation(n * (from - (l.First().GetEndPoint(0) - origin).DotProduct(n)))));
+        foreach (var isl in LoopIslands(flat, n))
+        {
+            var p = GeometryCreationUtilities.CreateExtrusionGeometry(new[] { isl.outer }.Concat(isl.holes).ToList(), n, height);
+            s = s == null ? p : BooleanOperationsUtils.ExecuteBooleanOperation(s, p, BooleanOperationsType.Union);
+        }
+        return s;
+    }
+    Solid Run(Solid x, Solid y, bool swap)
+    {
+        try { return BooleanOperationsUtils.ExecuteBooleanOperation(x, y, kind); }
+        catch (Autodesk.Revit.Exceptions.InvalidOperationException ex)
+        {
+            if (swap) return Run(y, x, false);
+            throw new InvalidOperationException($"RegionBoolean: Revit could not {op} the regions ({ex.Message}). Nearly coincident edges cause this. Align both regions with AlignCurves and retry.");
+        }
+    }
+    var sa = A.Count == 0 ? null : Prism(A, 0, 1);
+    var sb = B.Count == 0 ? null : kind == BooleanOperationsType.Union ? Prism(B, 0, 1) : Prism(B, -1, 3);
+    var r = sa == null ? sb : sb == null ? sa : Run(sa, sb, kind == BooleanOperationsType.Union);
+    return r == null || Math.Abs(r.Volume) < 1e-9 ? new List<CurveLoop>() : SolidLoops(r, plane);
+  }
+example: |-
+  var merged = RegionBoolean(roomA, roomB, "union");
+  return RegionBoolean(slab, shaft, "difference").Sum(l => LoopAreaM2(l, XYZ.BasisZ));

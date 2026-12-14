@@ -1,0 +1,80 @@
+name: GeometryPoints
+version: 1
+signature: "(List<XYZ> points, int fromGeometry, int fromBoxes, List<string> skipped) GeometryPoints(IEnumerable<object> items, bool boxes = false, View view = null)"
+summary: "Collect world-coordinate vertices of elements, solids, faces, edges, curves, meshes, points and bounding boxes, through nested instances, for oriented boxes, hulls and extents."
+returns: "Points in world coordinates: edge tessellations, curved-face triangulations, mesh vertices and points, with nested family and link instances transformed. Counts of items read from geometry and from axis-aligned boxes, and items with neither, each with a reason. An element without geometry falls back to its box. Lists, loops and geometry elements are walked, so a List<Element> or a CurveLoop is one item."
+units: "Native feet. boxes true reads only each element's axis-aligned BoundingBoxXYZ: fast but loose for rotated elements. view, when given, reads the geometry and boxes shown in that view."
+tags: [vertices, points, geometry, element, solid, tessellate, bounding box, instance, nested, extents, sample]
+applies_when: ["Vertices of elements for an oriented bounding box or convex hull", "World points of family instance geometry"]
+not_for: ["element location curves"]
+needs: []
+body: |-
+  (List<XYZ> points, int fromGeometry, int fromBoxes, List<string> skipped) GeometryPoints(IEnumerable<object> items, bool boxes = false, View view = null)
+  {
+    if (items == null) throw new ArgumentException("GeometryPoints: supply items.");
+    var pts = new List<XYZ>();
+    var skipped = new List<string>();
+    int geometry = 0, fromBoxes = 0;
+    var options = view != null ? new Options { View = view } : new Options { DetailLevel = ViewDetailLevel.Fine };
+    void Box(BoundingBoxXYZ b)
+    {
+        foreach (var x in new[] { b.Min.X, b.Max.X }) foreach (var y in new[] { b.Min.Y, b.Max.Y }) foreach (var z in new[] { b.Min.Z, b.Max.Z })
+            pts.Add(b.Transform.OfPoint(new XYZ(x, y, z)));
+        fromBoxes++;
+    }
+    // Symbol geometry with each instance's transform composed is in world coordinates at any depth.
+    int Walk(GeometryObject g, Transform t)
+    {
+        int before = pts.Count;
+        switch (g)
+        {
+            case Solid s:
+                foreach (Edge e in s.Edges) pts.AddRange(e.Tessellate().Select(t.OfPoint));
+                foreach (Face f in s.Faces) if (!(f is PlanarFace)) pts.AddRange(f.Triangulate().Vertices.Select(t.OfPoint));
+                break;
+            case Face f:
+                foreach (EdgeArray loop in f.EdgeLoops) foreach (Edge e in loop) pts.AddRange(e.Tessellate().Select(t.OfPoint));
+                if (!(f is PlanarFace)) pts.AddRange(f.Triangulate().Vertices.Select(t.OfPoint));
+                break;
+            case Edge e: pts.AddRange(e.Tessellate().Select(t.OfPoint)); break;
+            case Curve c when c.IsBound: pts.AddRange(c.Tessellate().Select(t.OfPoint)); break;
+            case Mesh m: pts.AddRange(m.Vertices.Select(t.OfPoint)); break;
+            case PolyLine l: pts.AddRange(l.GetCoordinates().Select(t.OfPoint)); break;
+            case Point p: pts.Add(t.OfPoint(p.Coord)); break;
+            case GeometryInstance i: foreach (var x in i.GetSymbolGeometry()) Walk(x, t.Multiply(i.Transform)); break;
+            case GeometryElement ge: foreach (var x in ge) Walk(x, t); break;
+        }
+        return pts.Count - before;
+    }
+    void Item(object o)
+    {
+        switch (o)
+        {
+            case null: return;
+            case XYZ p: pts.Add(p); return;
+            case BoundingBoxXYZ b: Box(b); return;
+            case Element e:
+                if (!boxes)
+                {
+                    var ge = e.get_Geometry(options);
+                    if (ge != null && Walk(ge, Transform.Identity) > 0) { geometry++; return; }
+                }
+                var bb = e.get_BoundingBox(view);
+                if (bb != null) Box(bb);
+                else skipped.Add($"element {e.Id}: no geometry and no bounding box" + (view != null ? " in this view." : "."));
+                return;
+            case GeometryObject g:
+                if (Walk(g, Transform.Identity) > 0) geometry++;
+                else skipped.Add($"a {g.GetType().Name} with no points.");
+                return;
+            case string s: skipped.Add($"text \"{s}\" is not geometry."); return;
+            case System.Collections.IEnumerable list: foreach (var x in list) Item(x); return;
+            default: skipped.Add($"a {o.GetType().Name} is not geometry."); return;
+        }
+    }
+    foreach (var o in items) Item(o);
+    return (pts, geometry, fromBoxes, skipped);
+  }
+example: |-
+  var g = GeometryPoints(new object[] { stairs });
+  return new { count = g.points.Count, g.fromGeometry, g.fromBoxes, g.skipped };

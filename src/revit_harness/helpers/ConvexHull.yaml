@@ -1,0 +1,43 @@
+name: ConvexHull
+version: 1
+signature: "(List<XYZ> points, CurveLoop loop) ConvexHull(IEnumerable<XYZ> points, XYZ normal = null, double tolMm = 1)"
+summary: "Compute the convex hull of points projected onto a plane, counterclockwise, with duplicate and collinear points within a tolerance dropped."
+returns: "Hull corners counterclockwise about the normal, projected onto the plane through the points' mean height along it, and the hull as a CurveLoop of lines. With fewer than three distinct non-collinear points, the extreme one or two points and a null loop."
+units: "Native points in feet, tolerance in mm. The normal defaults to +Z. Sample arcs and other curves into points first, for example with Tessellate."
+tags: [convex hull, hull, points, outline, plan, envelope, footprint, monotone chain, polygon]
+applies_when: ["Convex outline of points in plan", "Hull of element vertices for a footprint or bounding rectangle"]
+not_for: ["concave outlines"]
+needs: [Ft]
+body: |-
+  (List<XYZ> points, CurveLoop loop) ConvexHull(IEnumerable<XYZ> points, XYZ normal = null, double tolMm = 1)
+  {
+    var all = points?.Where(p => p != null).ToList();
+    if (all == null || all.Count == 0 || !(tolMm >= 0)) throw new ArgumentException("ConvexHull: supply points and a non-negative tolerance in mm.");
+    var n = (normal ?? XYZ.BasisZ).Normalize();
+    XYZ u = (Math.Abs(n.Z) < 0.9 ? XYZ.BasisZ : XYZ.BasisX).CrossProduct(n).Normalize(), v = n.CrossProduct(u);
+    double tol = Ft(tolMm), h = all.Average(p => p.DotProduct(n));
+    var q = all.Select(p => (x: p.DotProduct(u), y: p.DotProduct(v))).OrderBy(p => p.x).ThenBy(p => p.y).ToList();
+    double Turn((double x, double y) o, (double x, double y) a, (double x, double y) b) => (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+    double Dist((double x, double y) a, (double x, double y) b) => Math.Sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y));
+    // Monotone chain: a point stays only if it lies more than the tolerance left of the chord past it.
+    var H = new (double x, double y)[2 * q.Count + 2];
+    int k = 0;
+    for (int pass = 0; pass < 2; pass++)
+    {
+        int floor = pass == 0 ? 2 : k + 1;
+        for (int i = pass == 0 ? 0 : q.Count - 2; pass == 0 ? i < q.Count : i >= 0; i += pass == 0 ? 1 : -1)
+        {
+            while (k >= floor && Turn(H[k - 2], H[k - 1], q[i]) <= tol * Dist(H[k - 2], q[i])) k--;
+            if (k == 0 || Dist(H[k - 1], q[i]) > tol) H[k++] = q[i];
+        }
+    }
+    while (k > 1 && Dist(H[k - 1], H[0]) <= tol) k--;
+    var hull = H.Take(k).ToList();
+    if (hull.Count >= 3 && Turn(hull[hull.Count - 1], hull[0], hull[1]) <= tol * Dist(hull[hull.Count - 1], hull[1])) hull = hull.Skip(1).ToList();
+    var pts = hull.Select(p => u * p.x + v * p.y + n * h).ToList();
+    var loop = pts.Count < 3 ? null : CurveLoop.Create(pts.Select((p, i) => (Curve)Line.CreateBound(p, pts[(i + 1) % pts.Count])).ToList());
+    return (pts, loop);
+  }
+example: |-
+  var hull = ConvexHull(GeometryPoints(new object[] { element }).points);
+  return hull.points.Select(p => new { x = Mm(p.X), y = Mm(p.Y) });

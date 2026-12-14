@@ -1,0 +1,46 @@
+name: ViewFrame
+version: 1
+signature: "(Transform frame, XYZ viewMm, XYZ point, string relation, XYZ inView, double outDeg) ViewFrame(View view, XYZ world = null, double duMm = 0, double dvMm = 0, double ddMm = 0, XYZ direction = null, double tolDeg = 1)"
+summary: "Get a view's frame of right, up and toward-viewer directions for any plan, section, elevation, rotated or 3D view, convert a point to view coordinates, shift it in the view and classify a direction against the view plane."
+returns: "frame: Origin the view origin (world origin for plan views, whose origin Revit calls not meaningful), BasisX RightDirection, BasisY UpDirection, BasisZ ViewDirection toward the viewer. viewMm: world as (right, up, depth) in mm. point: world moved by duMm right, dvMm up and ddMm toward the viewer, for leader and tag points in any section. relation of direction: in-plane, perpendicular or oblique within tolDeg, with inView its unit projection onto the view plane (null when perpendicular) and outDeg its angle out of the plane. Back to world: frame.OfPoint(new XYZ(Ft(u), Ft(v), Ft(d)))."
+units: "Native points in feet, view coordinates and shifts in mm, angles in degrees. Perspective 3D views give the camera's axes, but points do not project along a single direction there."
+tags: [view, frame, right, up, view direction, section, elevation, rotated, screen, leader, tag, offset in view, coordinates, in-plane]
+applies_when: ["Offset a tag or leader point right and up in a section or rotated view", "Is a direction in the view plane or along the view direction"]
+not_for: ["screen pixels"]
+needs: [Ft, Mm]
+body: |-
+  (Transform frame, XYZ viewMm, XYZ point, string relation, XYZ inView, double outDeg) ViewFrame(View view, XYZ world = null, double duMm = 0, double dvMm = 0, double ddMm = 0, XYZ direction = null, double tolDeg = 1)
+  {
+    if (view == null || view.IsTemplate) throw new ArgumentException("ViewFrame: supply a view that is not a template.");
+    XYZ r = view.RightDirection, u = view.UpDirection, z = view.ViewDirection;
+    if (r == null || u == null || z == null || r.GetLength() < 1e-9 || u.GetLength() < 1e-9 || z.GetLength() < 1e-9)
+        throw new ArgumentException($"ViewFrame: view {view.Name} has no orientation, as for schedules and legends.");
+    var frame = Transform.Identity;
+    frame.Origin = view is ViewPlan || view.Origin == null ? XYZ.Zero : view.Origin;
+    frame.BasisX = r.Normalize();
+    frame.BasisY = u.Normalize();
+    frame.BasisZ = z.Normalize();
+    XYZ viewMm = null, point = null;
+    if (world != null)
+    {
+        var l = frame.Inverse.OfPoint(world);
+        viewMm = new XYZ(Mm(l.X), Mm(l.Y), Mm(l.Z));
+        point = world + frame.BasisX * Ft(duMm) + frame.BasisY * Ft(dvMm) + frame.BasisZ * Ft(ddMm);
+    }
+    string relation = null;
+    XYZ inView = null;
+    double outDeg = 0;
+    if (direction != null)
+    {
+        if (direction.GetLength() < 1e-12) throw new ArgumentException("ViewFrame: the direction is zero.");
+        var k = direction.Normalize();
+        outDeg = Math.Asin(Math.Min(1, Math.Abs(k.DotProduct(frame.BasisZ)))) * 180 / Math.PI;
+        relation = outDeg <= tolDeg ? "in-plane" : outDeg >= 90 - tolDeg ? "perpendicular" : "oblique";
+        var p = k - frame.BasisZ * k.DotProduct(frame.BasisZ);
+        inView = relation == "perpendicular" ? null : p.Normalize();
+    }
+    return (frame, viewMm, point, relation, inView, outDeg);
+  }
+example: |-
+  var vf = ViewFrame(section, tagHead, 0, 300);
+  return new { vf.viewMm, leader = vf.point };
