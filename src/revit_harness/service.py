@@ -29,6 +29,7 @@ from revit_harness.lean_spec import (
     check_batch_entry, load_pack, require_stated_write, stored_spec, targets_current_selection,
 )
 from revit_harness.profiles import HarnessProfile
+from revit_harness.read_client import BridgeWait, current_wait
 from revit_harness.trace import Redactor
 from revit_harness.snapshots import batch_snapshots
 
@@ -38,6 +39,7 @@ PROBE_RESULT_CHARS = 20_000
 PROBE_ADVICE = "Use harness_code with probe: true to read exact Revit API facts before writing a change."
 CALL_IDENTITY = "designer:mcp-call"
 CHAT_IDENTITY = "designer:mcp-chat"              # a once-only approval relayed by the calling agent
+DIALOG_IDENTITY = "agent:mcp-dialog"
 AUTONOMY_IDENTITY = "agent:mcp-autonomy"
 GRANT_IDENTITY = "designer:mcp-grant"            # a model card run under the designer's standing grant, unprompted
 CALL_GRANT_IDENTITY = "designer:mcp-call-grant"  # a structured call run under the grant for every change
@@ -119,7 +121,7 @@ class Approvals:
                    mode == "ask", prompt if mode == "ask" else None, available if mode == "ask" else None, budget,
                    frozenset({GRANT_IDENTITY, CALL_GRANT_IDENTITY, PROJECT_GRANT_IDENTITY, CALL_PROJECT_GRANT_IDENTITY,
                               AGENT_REVIEW_IDENTITY, MONITOR_REVIEW_IDENTITY, AUTONOMY_IDENTITY,
-                              CHAT_IDENTITY}) if mode == "ask" else frozenset())
+                              CHAT_IDENTITY, DIALOG_IDENTITY}) if mode == "ask" else frozenset())
 
     @classmethod
     def bench(cls, unattended):
@@ -250,6 +252,7 @@ class Thread:
 @dataclass(eq=False)
 class Connection:
     grant_budget: auto.ExecutionBudget | None = None
+    unverified_write: bool = False
 
 
 class Service:
@@ -298,6 +301,7 @@ class Service:
         closing = False
         pending_ack = None
         stages = []
+        wait = current_wait.get() or BridgeWait(thread.harness.ports.known_secrets)
 
         async def emit(event):
             nonlocal pending_ack
@@ -310,8 +314,9 @@ class Service:
 
         async def produce():
             try:
-                async with thread.harness.bound():
-                    return await operation(thread, session, emit, *args)
+                with wait.bound():
+                    async with thread.harness.bound():
+                        return await operation(thread, session, emit, *args)
             except ApiError as exc:
                 error = exc
             except KeyboardInterrupt as exc:
@@ -378,7 +383,7 @@ class Service:
             result.update(state="error", code=receipt["error"])
         elif "execution" in result and not execution_ok(result["execution"]):
             result.setdefault("code", "execution_failed")
-        yield {"thread_id": thread_id, "event": "turn_completed", "data": deepcopy(result)}
+        yield {"thread_id": thread_id, "event": "turn_completed", "data": deepcopy(wait.attach(result))}
 
     def _peek_session(self, thread_id):
         if isinstance(thread_id, str) and thread_id in self.threads:
@@ -422,6 +427,10 @@ class Service:
                 pending = self.pending_decision(sid)
                 if pending and pending.kind == "card":
                     yield sid, pending
+
+    def card_in_progress(self, connection):
+        return (any(t.connection is connection and t.active and (t.active.executing_write or t.active.stop_batch)
+                    for t in self.threads.values()) or any(self.other_pending_cards(None, connection)))
 
     def awaiting_designer(self, thread_id: str) -> bool:
         """Whether this live thread has a ready card or an open form, without touching its LRU."""
@@ -832,6 +841,8 @@ class Service:
                 self.on_decision("confirm", who)
             rows = await thread.harness.execute_batch(session, card_id, who, self.batch_eligibility,
                                                       thread.mark_write_started, consumed, stop, audit)
+            if connection := self.connection.get():
+                connection.unverified_write = any(row["status"] != "done" for row in rows)
         finally:
             if budget:
                 budget.settle(count, spent)

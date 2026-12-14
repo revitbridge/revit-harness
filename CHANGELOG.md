@@ -21,6 +21,14 @@
 
 ### Added
 
+- Blocking Revit dialogs appear on status and bridge timeouts. Reads
+  can return early with `revit_dialog_open` while sent writes finish.
+  Direct ask mode with chat approval adds `harness_dialog` for one
+  verified choice under a wide grant, autonomy or a personal chat
+  answer. Dialog presses spend grant runs and have separate ledger
+  and unattended report rows. Use `scripts/check_dialogs.py` for a
+  read-only Windows snapshot.
+
 - Supply up to 1,500 characters of `context` with `harness_call`,
   `harness_code` or `harness_confirm`. The redacted account is bound to
   the card ID. A `monitor_question` pauses the card without spending a run.

@@ -20,6 +20,14 @@ def fixture(name):
 
 def before_t53(tools):
     prior = deepcopy(tools)
+    chat = "designer_reply" in next(t for t in prior if t.name == "harness_confirm").input_schema["properties"]
+    dialogs = [t for t in prior if t.name == "harness_dialog"]
+    assert len(dialogs) == int(chat)
+    if chat:
+        prior.remove(dialogs[0])
+        for tool in prior:
+            if tool.name != "harness_tools":
+                assert tool.output_schema["properties"].pop("revit_dialog") == {"type": ["object", "null"]}
     enabled = "guides_read" in next(t for t in prior if t.name == "harness_status").output_schema["properties"]
     for tool in prior:
         props = tool.output_schema["properties"]

@@ -110,9 +110,10 @@ class ExecutionTiming:
     """
     current = ContextVar("execution_timing", default=None)
 
-    def __init__(self, gate, on_consume=None):
+    def __init__(self, gate, on_consume=None, *, writing=False):
         self.gate = gate
         self.on_consume = on_consume
+        self.writing = writing
         self.dispatching = False
 
     @timed("gate")
@@ -133,11 +134,11 @@ class ExecutionTiming:
 
     @classmethod
     @contextmanager
-    def for_gate(cls, gate, on_consume=None):
-        if _active.get() is None and on_consume is None:
+    def for_gate(cls, gate, on_consume=None, *, writing=False):
+        if not writing and _active.get() is None and on_consume is None:
             yield gate
             return
-        observed = cls(gate, on_consume)
+        observed = cls(gate, on_consume, writing=writing)
         token = cls.current.set(observed)
         try:
             yield observed

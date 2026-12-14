@@ -47,10 +47,11 @@ def model_report(models_file, allow_http, harness_file=None, *, keys=None):
     return report
 
 
-async def revit_report(host=None, port=None):
+async def revit_report(host=None, port=None, *, keys=None):
     """Whether the add-in answers, and what it reports about itself. One capability read; no document read."""
     from revit_bridge.revit import RevitClient, RevitSettings
     from revit_bridge.revit.capabilities import discover
+    from revit_harness.read_client import BridgeWait, ObservedClient
 
     endpoint, client = "unknown", None
     try:
@@ -60,7 +61,8 @@ async def revit_report(host=None, port=None):
         if not 1 <= port <= 65535:
             raise ValueError("Revit port must be between 1 and 65535.")
         client = RevitClient(settings=settings, host=host, port=port)
-        caps = await discover(client)
+        with BridgeWait(lambda: (keys or configured_keys()).values()).bound() as wait:
+            caps = await discover(ObservedClient(client))
     except Exception as exc:  # noqa: BLE001 - every failure is one line of the report
         detail = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
         return {"reachable": False, "endpoint": endpoint, "error": detail, "settings_error": isinstance(exc, ValueError)}
@@ -75,8 +77,8 @@ async def revit_report(host=None, port=None):
             return {"reachable": True, "endpoint": endpoint, "refused": True,
                     "error": "the add-in answered but refused the token"}
         reachable = caps.state == "unsupported"
-        return {"reachable": reachable, "endpoint": endpoint,
-                "error": caps.reason or ("add-in too old to report its version" if reachable else "no answer")}
+        return wait.attach({"reachable": reachable, "endpoint": endpoint,
+                            "error": caps.reason or ("add-in too old to report its version" if reachable else "no answer")})
     info = caps.info
     return {"reachable": True, "endpoint": endpoint, "addin_version": info.get("addin_version"),
             "revit": info.get("revit"), "open_view_by_id": bool(caps.can_activate_view_by_id)}
@@ -105,6 +107,8 @@ def next_steps(models, revit):
     elif revit.get("refused"):
         steps.append("Set REVIT_BRIDGE_TOKEN to the add-in's token in the environment of the program that "
                      "starts revit-harness.")
+    elif (revit.get("revit_dialog") or {}).get("dialog_digest"):
+        steps.append("Check the blocking dialog in Revit before trying the bridge again.")
     elif not revit["reachable"]:
         steps.append(f"Start Revit, open a model and switch the bridge on (Add-Ins tab > Revit Bridge). "
                      f"Expected at {revit['endpoint']}.")
@@ -119,7 +123,7 @@ async def report(models_file=None, harness_file=None, allow_http=False, host=Non
     allow_http = allow_http or os.environ.get("LLM_ALLOW_HTTP") == "1"
     keys = configured_keys()
     models = model_report(models_file, allow_http, harness_file, keys=keys)
-    revit = await revit_report(host, port)
+    revit = await revit_report(host, port, keys=keys)
     usable = revit["reachable"] and not revit.get("refused")
     data = {
         "revit_harness": __version__,

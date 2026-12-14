@@ -174,6 +174,8 @@ async def snapshot_now(client, categories: list[str] | None = None) -> ProjectSn
     try:
         stamped = StampedClient(client)
         snapshot = await take_snapshot(stamped, categories)
+        if hasattr(client, "dialogs") and snapshot.document.get("title"):
+            client.dialogs.document = snapshot.document["title"]
         if stamped.document_id:
             snapshot.document["document_id"] = stamped.document_id
         return snapshot

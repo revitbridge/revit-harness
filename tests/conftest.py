@@ -15,6 +15,12 @@ from tests.fake_model import FakeModel
 def _no_approval_window(monkeypatch):
     """No test may open a real window on the machine that runs it."""
     monkeypatch.setenv("REVIT_HARNESS_WINDOW", "0")
+    monkeypatch.setattr("revit_harness.revit_dialogs.Win32", _NoWindows)
+
+
+class _NoWindows:
+    def processes(self):
+        return ()
 
 
 @pytest.fixture(autouse=True)

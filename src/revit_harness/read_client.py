@@ -1,19 +1,100 @@
 """Collect the bridge's direct-read probes in the same add-in callback as the reader."""
 import asyncio
 import json
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import replace
 
 from revit_bridge.execution import DOCUMENT_PROBE
+from revit_bridge.host_functions import ACTIVATE_VIEW
 from revit_bridge.revit import RevitResponse
+from revit_bridge.revit.probe import CHECK_PROBE
 from revit_bridge.revit.capabilities import CAPABILITIES_METHOD, DRY_RUN_METHOD
 from revit_bridge.snapshot.query import CATEGORY_RE, LEVELS_CODE, element_id_or_none
 from revit_bridge.validators import BUILTIN_VALIDATORS, ValidatorError, get_validator
 
-from revit_harness.ports import bound_writes
+from revit_harness.models import configured_keys
+from revit_harness.ports import bound_writes, current
 from revit_harness.call_timing import ExecutionTiming, timed
+from revit_harness.errors import ApiError
+from revit_harness.revit_dialogs import Dialogs
 
 before_background_dry_run = ContextVar("before_background_dry_run", default=None)
+current_wait = ContextVar("bridge_wait", default=None)
+CHECK_AFTER = 5.
+DIALOG_OPEN = "revit_dialog_open"
+DIALOG_TEXT = "A Revit dialog is blocking the bridge."
+
+
+class BridgeWait:
+    """Per invocation, shared with producer tasks and best-effort bridge probes."""
+
+    def __init__(self, secrets, *, early=True):
+        self.secrets = secrets
+        self.early = early
+        self.record = None
+        self.blocked = self.timed_out = self.sent_write = False
+
+    @contextmanager
+    def bound(self):
+        token = current_wait.set(self)
+        try:
+            yield self
+        finally:
+            current_wait.reset(token)
+
+    async def timeout(self, dialogs):
+        self.timed_out = True
+        scan = await dialogs.read(self.secrets())
+        if scan.opened or self.record is None:
+            self.record = scan.record
+
+    def attach(self, result):
+        if self.timed_out or self.record is not None:
+            result["revit_dialog"] = self.record
+        if self.blocked and not self.sent_write:
+            result.update(state="error", code=DIALOG_OPEN, text=DIALOG_TEXT, status=409,
+                          errors=[{"error": DIALOG_OPEN, "revit_dialog": self.record}])
+        return result
+
+    async def request(self, dialogs, method, args, kwargs, writing):
+        if self.blocked:
+            raise ApiError(409, DIALOG_OPEN, DIALOG_TEXT, revit_dialog=self.record)
+        self.sent_write |= writing
+        start = asyncio.get_running_loop().time()
+        task = asyncio.create_task(method(*args, **kwargs))
+        try:
+            done, _ = await asyncio.wait([task], timeout=CHECK_AFTER)
+            if not done and self.early:
+                scan = await dialogs.read(self.secrets())
+                if scan.opened:
+                    self.record = scan.record
+                    if not writing and not task.done():
+                        # The bridge discards a cancelled exchange's stream.
+                        # A sent write retains its receipt, even on a blocked post-check.
+                        if self.sent_write:
+                            return RevitResponse(success=False, error=DIALOG_TEXT)
+                        self.blocked = True
+                        raise ApiError(409, DIALOG_OPEN, DIALOG_TEXT, revit_dialog=self.record)
+            reply = await asyncio.shield(task) if writing else await task
+        except asyncio.CancelledError:
+            # The bridge wraps some probes in its own five-second wait_for.
+            if not writing and asyncio.get_running_loop().time() - start >= CHECK_AFTER - .01:
+                await self.timeout(dialogs)
+                self.blocked = self.early and bool(self.record and "dialog_digest" in self.record)
+            raise
+        except OSError as exc:
+            if isinstance(exc, TimeoutError) or isinstance(exc.__cause__, TimeoutError):
+                await self.timeout(dialogs)
+            raise
+        finally:
+            if not task.done():
+                if not writing:
+                    task.cancel()
+                await asyncio.shield(asyncio.gather(task, return_exceptions=True))
+        if not reply.success and str(reply.error).startswith("Timeout after "):
+            await self.timeout(dialogs)
+        return reply
 
 
 def observe(document_id):
@@ -31,16 +112,24 @@ class ClientAdapter:
 
 class ObservedClient(ClientAdapter):
     """Notice failed RPCs even if a bridge helper converts the failure to a warning."""
-    def __init__(self, client):
+    def __init__(self, client, dialogs=None):
         super().__init__(client)
+        self.dialogs = dialogs or Dialogs(host=getattr(client, "host", "127.0.0.1"))
         self.snapshot_lock = asyncio.Lock()
         self.document_feature = None
 
-    async def _request(self, method, *args, **kwargs):
+    async def _request(self, method, args, kwargs, *, writing=False):
         writes = bound_writes()
         try:
+            gate = ExecutionTiming.current.get()
+            writing = writing or bool(gate and gate.writing and gate.dispatching)
             with ExecutionTiming.rpc():
-                reply = await method(*args, **kwargs)
+                wait = current_wait.get()
+                if wait is None:
+                    wait = BridgeWait(current().known_secrets if writes else lambda: configured_keys().values())
+                reply = await wait.request(self.dialogs, method, args, kwargs, writing)
+                if wait.timed_out or wait.record:
+                    reply.revit_dialog = wait.record
         except BaseException:
             if writes:
                 writes.forget_snapshot()
@@ -50,14 +139,23 @@ class ObservedClient(ClientAdapter):
         return reply
 
     async def send_code(self, *args, **kwargs):
-        return await self._request(self.client.send_code, *args, **kwargs)
+        reply = await self._request(self.client.send_code, args, kwargs)
+        code = args[0] if args else kwargs.get("code")
+        if reply.success and code == CHECK_PROBE and isinstance(reply.result, str):
+            self.dialogs.document = reply.result
+        if reply.success and code == DOCUMENT_PROBE and isinstance(reply.result, dict):
+            self.dialogs.document = reply.result.get("Title")
+        return reply
 
     async def send_command(self, *args, **kwargs):
-        if (args[0] if args else kwargs.get("method")) == DRY_RUN_METHOD:
+        method = args[0] if args else kwargs.get("method")
+        if method == DRY_RUN_METHOD:
             if wait := before_background_dry_run.get():
                 await wait()
-        reply = await self._request(self.client.send_command, *args, **kwargs)
-        if (args[0] if args else kwargs.get("method")) == CAPABILITIES_METHOD and reply.success:
+        reply = await self._request(self.client.send_command, args, kwargs, writing=method == ACTIVATE_VIEW)
+        if method == "get_document_state" and reply.success and isinstance(reply.result, dict):
+            self.dialogs.document = reply.result.get("title")
+        if method == CAPABILITIES_METHOD and reply.success:
             features = reply.result.get("features") if isinstance(reply.result, dict) else None
             if isinstance(features, dict) and type(features.get("document_changes")) is bool:
                 self.document_feature = self.connection_generation, features["document_changes"]

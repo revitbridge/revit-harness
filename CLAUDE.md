@@ -662,7 +662,16 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   rule is the ledger identity `designer:app:<name>`. The server takes the name
   from `--client-name` if supplied, otherwise from the client's `initialize`.
 - Use httpx for OpenAI-compatible HTTP. Do not use a vendor LLM SDK.
-- Access Revit only through the published `revit_bridge` package.
+- Access the Revit model only through the published `revit_bridge` package.
+  Inspect blocking windows out of process in `revit_dialogs.py` on demand,
+  after five seconds and on timeout. Bound and redact host data. Never
+  abandon a sent write. Only direct ask with chat approval may answer a
+  fresh, enabled choice. A wide grant or autonomy permits known choices
+  (`agent:mcp-dialog`). Otherwise require a one-use personal chat answer
+  (`designer:mcp-chat`). Block saves around pending, running or unverified
+  writes. Limit answers to five per connection in 20 minutes, charge and
+  log each, and verify closure without input simulation or automatic retries.
+  No monitor, planner, coder or probe can answer. Test only with fake windows.
 - Read configured API keys only from the environment. Redact known secrets in files, logs, events and traces.
 - Use ASCII typographic symbols in code. Preserve functional Chinese literals.
 - The only Markdown files are README.md, CHANGELOG.md and CLAUDE.md.

@@ -15,9 +15,11 @@ from revit_harness.call_timing import ExecutionTiming, timed
 from revit_harness.code_checks import CountedCode, CountedLedger
 from revit_harness.errors import ApiError, revit_unreachable
 from revit_harness.document_changes import execution_ledger
+from revit_harness.direct_reads import DirectReaderStore
 from revit_harness.new_tools import NewTools
 from revit_harness.ports import bound_writes
-from revit_harness.read_client import ObservedClient, before_background_dry_run
+from revit_harness.read_client import ObservedClient, before_background_dry_run, current_wait
+from revit_harness.revit_dialogs import Dialogs
 from revit_harness.confirm_reads import ConfirmReads
 
 
@@ -39,6 +41,7 @@ class LocalRevit:
                  gate: Gate | None = None, ledger: Ledger | None = None, new_tools: NewTools | None = None):
         self._client = client
         self._observed = None
+        self.dialogs = Dialogs(host=getattr(client, "host", "127.0.0.1"))
         if type(store) is ToolStore:
             # A plain store supplies directory overrides but drops harness-specific pins on load.
             store = packs.LocalToolStore(user_dir=store.user_dir, builtin_dir=store.builtin_dir)
@@ -46,6 +49,10 @@ class LocalRevit:
         self.gate = gate if gate is not None else Gate()
         self.ledger = ledger if ledger is not None else Ledger()
         self.new_tools = new_tools if new_tools is not None else NewTools()
+
+    @property
+    def connected(self):
+        return bool(self._observed and self._observed.connected)
 
     @timed("connect")
     async def client(self) -> RevitClient:
@@ -56,12 +63,16 @@ class LocalRevit:
                 client = self._client
                 await client.ensure_connected()
             if self._observed is None or self._observed.client is not client:
-                self._observed = ObservedClient(client)
+                self.dialogs.host = getattr(client, "host", self.dialogs.host)
+                self._observed = ObservedClient(client, self.dialogs)
             return self._observed
         except OSError as exc:
             if writes := bound_writes():
                 writes.forget_snapshot()
             endpoint = self._client or RevitSettings.from_env()
+            if isinstance(exc, TimeoutError) or isinstance(exc.__cause__, TimeoutError):
+                if wait := current_wait.get():
+                    await wait.timeout(self.dialogs)
             raise revit_unreachable(exc, endpoint=f"{endpoint.host}:{endpoint.port}") from None
 
     async def capture_active_view(self):
@@ -101,8 +112,9 @@ class LocalRevit:
         ledger = execution_ledger(self.ledger)
         if isinstance(client, CountedCode):
             ledger = CountedLedger(ledger, client)
-        return await run_code(gate=self.gate, ledger=ledger, client=client, code=code, parameters=parameters,
-                              token=token, host=self.host, scope=self.scope)
+        with ExecutionTiming.for_gate(self.gate, writing=True) as gate:
+            return await run_code(gate=gate, ledger=ledger, client=client, code=code, parameters=parameters,
+                                  token=token, host=self.host, scope=self.scope)
 
     async def disconnect(self):
         if self._client is not None:
@@ -130,6 +142,6 @@ class LocalRevit:
         if isinstance(client, CountedCode):
             ledger = CountedLedger(ledger, client)
             on_consume = client.pack_consumed
-        with ExecutionTiming.for_gate(self.gate, on_consume) as gate:
+        with ExecutionTiming.for_gate(self.gate, on_consume, writing=not isinstance(store, DirectReaderStore)) as gate:
             return await run_pack(store=store, client=client, gate=gate, ledger=ledger,
                                   name=name, params=params, token=token, host=self.host, scope=self.scope)
