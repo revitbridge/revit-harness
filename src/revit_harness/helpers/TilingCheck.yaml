@@ -1,11 +1,12 @@
 name: TilingCheck
 version: 1
+group: regions
 signature: "(List<double> areasM2, List<(int a, int b, double m2)> overlaps, double partsM2, double outlineM2, double uncoveredM2, double outsideM2, List<CurveLoop> gaps, bool tiles) TilingCheck(IEnumerable<IEnumerable<CurveLoop>> parts, IEnumerable<CurveLoop> outline = null, double tolM2 = 0.0001, XYZ normal = null)"
 summary: "Measure pairwise overlap areas of planar regions and check whether they tile an outline without gaps or overlaps, or tile their own union without enclosed gaps."
 returns: "Each part's area, overlapping pairs (zero-based) with their shared area, the total, the outline area, the area of the outline left uncovered, the area of parts outside the outline, and the gap regions as loops (outer counterclockwise, holes clockwise). Without an outline the union's outer boundary stands in for it, so gaps are the holes the parts enclose. tiles is true when no overlap, gap or excess exceeds tolM2."
 units: "Native curves in feet, areas in m2. Each part is a region of outer loops and holes in any order and winding. The normal defaults to +Z."
-tags: [tiling, tile, overlap, gaps, partition, coverage, rooms, region, area, m2, check, union]
-applies_when: ["Check that rooms or zones tile an outline without overlaps", "Measure overlap areas between regions"]
+tags: [tiling, tile, overlap, gaps, partition, coverage, rooms, region, area, m2, check, union, 面积, 重叠]
+applies_when: ["Check that rooms or zones tile an outline without overlaps", "Measure overlap areas between regions", "检查区域重叠和空隙"]
 not_for: ["non-planar loops"]
 needs: [LoopAreaM2, RegionBoolean]
 body: |-

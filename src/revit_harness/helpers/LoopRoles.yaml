@@ -1,5 +1,6 @@
 name: LoopRoles
 version: 1
+group: loops
 status: experimental
 signature: "List<bool> LoopRoles(IList<CurveLoop> loops)"
 summary: "Experimental: classify horizontal room boundaries by nesting depth independently of order and winding."

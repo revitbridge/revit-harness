@@ -1,5 +1,6 @@
 name: FrameOf
 version: 1
+group: 3d
 signature: "Transform FrameOf(XYZ origin, XYZ direction, XYZ up = null)"
 summary: "Build a right-handed local frame at a point with its X axis along a direction and its Z axis as close to an up vector as possible, with a stable fallback when they are parallel."
 returns: "A Transform with BasisX along direction, BasisZ the part of up perpendicular to it and BasisY = BasisZ x BasisX. When direction is within about 0.01 degrees of up, Z falls back to world Y, or world X for a direction along Y. frame.Inverse.OfPoint gives local coordinates in feet; FrameBox measures points in the frame."

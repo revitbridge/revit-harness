@@ -225,6 +225,7 @@ NEXT_NO_PLANNER = ("Do not send this request again. Call a listed tool with harn
 NEXT_NEW_TOOLS_020 = "Keep working; call harness_review_tools once before your final summary."
 NEXT_NEW_TOOLS = NEXT_NEW_TOOLS_020 + " Report in text and draw no picture unless asked."
 TOOLS_LIMIT, TOOLS_MAX = 20, 50  # harness_tools: rows by default and at most
+HELPERS_MAX = max(100, len(helpers.catalogue.latest))
 HELPER_ADVICE = "Base helpers for written code: harness_tools with kind helpers."
 HELPER_DESCRIPTION = ("List base helpers with harness_tools (kind helpers) and call one by putting only "
                       "its name in uses.")
@@ -773,8 +774,8 @@ class Tools(Arguments):
 
     query: str | None = Field(None, max_length=200, description="Optional words to match against tool names and "
                               "descriptions; the best matches come first. Omit to list tools by name.")
-    limit: int = Field(TOOLS_LIMIT, ge=1, le=TOOLS_MAX, description=f"How many tools to return, 1 to {TOOLS_MAX}. "
-                                                                    f"Default {TOOLS_LIMIT}.")
+    limit: int = Field(TOOLS_LIMIT, ge=1, json_schema_extra={"maximum": TOOLS_MAX},
+                       description=f"How many tools to return, 1 to {TOOLS_MAX}. Default {TOOLS_LIMIT}.")
     names: list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]] = Field(
         default_factory=list, min_length=1, max_length=20,
         description="Inspect these names in order with full parameters. Omit query. Unknown names appear in unknown.")
@@ -785,6 +786,11 @@ class Tools(Arguments):
     wait_s: int | None = Field(None, ge=1, le=30, description="With names, wait up to 30 seconds for generalization.")
     kind: Literal["tools", "helpers", "guides", "all"] = Field("tools", description="Search installed tools, base "
         "helpers, writing guides or all three. Use names for helper source or guide rules and helper signatures.")
+
+    @property
+    def brief_helpers(self):
+        return (self.kind == "helpers" and not self.names and not self.task
+                and ("detail" not in self.model_fields_set or self.detail == "brief"))
 
 
 class ReviewTools(Arguments):
@@ -1514,6 +1520,15 @@ class MCPHost:
                 schema["properties"]["kind"].update(enum=["tools", "helpers", "all"], description=(
                     "Search installed tools, base helpers for written code, or both. "
                     "Use detail full or names for helper source and examples."))
+            if model is Tools and not self.chat_opt_out:
+                fields = schema["properties"]
+                fields["kind"]["description"] += (
+                    " For helpers, omit limit and detail to list all names and groups. Query a group to filter.")
+                # A client filling in ordinary tool defaults would hide the end of the helper list.
+                fields["limit"].pop("default")
+                fields["detail"].pop("default")
+                fields["limit"]["maximum"] = HELPERS_MAX
+                fields["limit"]["description"] += f" Brief helper lists default to all, maximum {HELPERS_MAX}."
             if model is Code:
                 # The flat schema lists only unconditional requirements. Code still checks all card fields.
                 schema["required"] = ["task", "code"]
@@ -1619,11 +1634,17 @@ class MCPHost:
                              save_chosen={"type": "boolean"}, unverified_writes={"type": "integer"},
                              unverified_details={"type": "array", "maxItems": 5},
                              permitted_choices={"type": "array"})
-            if self.guide_catalogue and model is Tools:
-                helper = {**HELPER_ROW, "properties": {**HELPER_ROW["properties"], "status": {"const": "experimental"}}}
+            if model is Tools and not self.chat_opt_out:
+                helper = {**HELPER_ROW, "required": ["kind", "name", "summary"],
+                          "oneOf": [{"required": ["group"]}, {"required": ["signature", "units", "version"]}],
+                          "properties": {**HELPER_ROW["properties"], "status": {"const": "experimental"},
+                                         "group": {"type": "string"}}}
                 for key in ("tools", "nearest"):
                     rows = props[key]
-                    props[key] = {**rows, "items": {"oneOf": [rows["items"]["oneOf"][0], helper, GUIDE_ROW]}}
+                    kinds = [rows["items"]["oneOf"][0], helper]
+                    if self.guide_catalogue:
+                        kinds.append(GUIDE_ROW)
+                    props[key] = {**rows, "items": {"oneOf": kinds}}
             if self.guide_catalogue and model is Status:
                 props["guides_read"] = NAMES
                 props["helpers_used"] = {"type": "object", "additionalProperties": {"type": "integer"}}
@@ -2848,6 +2869,10 @@ class MCPHost:
         return result
 
     async def select_tools(self, args):
+        maximum = HELPERS_MAX if not self.chat_opt_out and args.brief_helpers else TOOLS_MAX
+        if args.limit > maximum:
+            raise ApiError(422, "invalid_arguments", argument_message(
+                Tools, ["wrong type or value in: limit"], [], f"The maximum limit is {maximum}."))
         if args.names and args.query is not None:
             raise ApiError(422, "invalid_arguments", "Use names or query, not both.")
         if (args.task and args.kind != "guides" and not args.names
@@ -2906,6 +2931,8 @@ class MCPHost:
             extra["unknown"] = [name for name in args.names if name.casefold() not in by_name]
         elif exact:
             matched = [exact]
+        elif not self.chat_opt_out and args.kind == "helpers" and query and (group := helpers.catalogue.group(query)):
+            matched = group
         else:
             visible = [tool for tool in installed if tool.name not in single]
             if query:
@@ -2925,7 +2952,10 @@ class MCPHost:
             if isinstance(tool, (helpers.Helper, guides.Guide)):
                 full = bool(args.names or picks is not None and isinstance(tool, helpers.Helper)
                             or "detail" in args.model_fields_set and args.detail == "full")
-                row = tool.row(full=full and not catalogue and not brief)
+                if brief and isinstance(tool, helpers.Helper) and not self.chat_opt_out and not catalogue:
+                    row = tool.brief()
+                else:
+                    row = tool.row(full=full and not catalogue and not brief)
                 if mixed and isinstance(tool, helpers.Helper):
                     row["usage"] = "list in uses of harness_code"
                 return row
@@ -2970,8 +3000,10 @@ class MCPHost:
         if catalogue:
             rows = [listing(tool, True) for tool in matched]
             return rows[:80] if len(compact(rows)) > 40_000 else rows
-        brief = args.detail == "brief" and not (args.names or exact) and picks is None
-        rows = [listing(tool, brief) for tool in (matched if args.names or picks is not None else matched[:args.limit])]
+        scan = not self.chat_opt_out and args.brief_helpers
+        brief = (scan or args.detail == "brief") and not (args.names or exact) and picks is None
+        unlimited = args.names or picks is not None or scan and "limit" not in args.model_fields_set
+        rows = [listing(tool, brief) for tool in (matched if unlimited else matched[:args.limit])]
         kind = "matching" if query or args.names else "installed"
         shown = f"{len(rows)} of {len(matched)} {kind} tools"
         text = (f"{shown}. {VALUE_LIMITS} {CODE_LIMITS} Call one with harness_call and its declared parameters. "

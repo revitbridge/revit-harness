@@ -1,10 +1,11 @@
 name: DimensionLine
 version: 1
+group: view
 signature: "Line DimensionLine(View view, IEnumerable<(XYZ normal, XYZ point)> faces, XYZ through = null, double offsetMm = 0, double tolDeg = 1)"
 summary: "Build the line for a dimension between parallel planar faces in a view: in the view plane, perpendicular to the faces, spanning them and through a placement point or offset beside them."
 returns: "A bound Line along the faces' common normal as seen in the view, from the first face to the last. With through, the line passes through that point. Without it, the line lies offsetMm beyond the faces' points across the view (positive past the side that is to the left of the line's direction, negative past the other side), at their mean depth. Throws, naming the face, when faces are not parallel, when their normal is more than tolDeg out of the view plane (the faces are then seen edge-on or face-on and a dimension cannot measure them; Revit would throw ArgumentsInconsistentException), or when they span less than 1 mm."
 units: "Native points and normals in feet, offset in mm, angle in degrees. Each face is given by its world normal and any point on it, such as FacesAlong's normal and centre. Pass the faces' references, in the same order, to NewDimension."
-tags: [dimension, dimension line, references, faces, section, plan, view plane, measure, perpendicular, placement]
+tags: [dimension, dimension line, references, faces, section, plan, view plane, measure, perpendicular, placement, 剖面]
 applies_when: ["Line for a dimension between parallel faces in a section or plan", "Place a dimension line beside the measured faces"]
 not_for: ["radial or angular dimensions"]
 needs: [Ft]

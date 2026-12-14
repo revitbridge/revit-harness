@@ -1,5 +1,6 @@
 name: UnionStatus
 version: 6
+group: loops
 status: experimental
 signature: "(string status, List<object> components, List<(int i, int j, XYZ a, XYZ b, double mm)> gaps, List<(string key, Solid solid, List<XYZ[]> rings, bool byBox, string footprint, bool cutAtBottom, bool partialTop)> parts, List<List<int>> groups, List<string> skipped, Dictionary<string, object> numbers, List<int> used, List<CurveLoop> outer, List<(CurveLoop loop, double areaM2)> voids, List<object> bridges, List<object> remaining, List<object> skippedComponents, bool failed, string failure, List<string> unread, string confidence, string advice, bool complete) UnionStatus(Document d, Level level, bool includeLinks = false, double touchMm = 1, Func<Solid,Solid,Solid> unite = null, double? gapMm = null)"
 summary: "Experimental: probe contacts and use OuterBoundary for the outline, reliable only for a plain ring of walls and columns (confidence: simple)."

@@ -44,6 +44,7 @@ class Helper(BaseModel):
 
     name: str = Field(pattern=r"^[A-Za-z_][A-Za-z_0-9]*$")
     version: int = Field(ge=1)
+    group: Literal["basic", "loops", "regions", "3d", "view"] = "basic"
     status: Literal["experimental"] | None = None
     signature: Text
     summary: Text
@@ -78,6 +79,9 @@ class Helper(BaseModel):
         if not safe:
             raise ValueError("Sandbox refused helper: " + ", ".join(warnings))
         return self
+
+    def brief(self):
+        return dict(kind="helper", name=self.name, group=self.group, summary=self.summary)
 
     def row(self, full=False):
         row = dict(kind="helper", name=self.name, signature=self.signature, summary=self.summary,
@@ -140,6 +144,10 @@ class Catalogue:
                     raise ValueError(f"Helper name {prefix} is a prefix of {name}")
         pairs = "\n".join(f"{h.name}@{h.version}" for h in self.latest.values())
         self.status = {"count": len(names), "set": hashlib.sha256(pairs.encode()).hexdigest()}
+
+    def group(self, query):
+        key = query.strip().casefold()
+        return [h for h in self.latest.values() if h.group == key]
 
     def resolve(self, uses, *, root=None) -> tuple[Helper, ...]:
         """Unpinned requests are lists. Stored mappings pin even transitive dependencies."""

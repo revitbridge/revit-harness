@@ -1,5 +1,6 @@
 name: CurveInfo
 version: 1
+group: loops
 signature: "object CurveInfo(Curve c)"
 summary: "Describe a bounded curve by kind, start, end, mid, arc centre and radius, and length."
 returns: "Anonymous row with XYZ arrays and null centre and radius for non-arcs."

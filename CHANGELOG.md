@@ -4,6 +4,12 @@
 
 ### Changed
 
+- `harness_tools` with `kind: helpers` lists all names, groups and summaries
+  by default. Query by group or Chinese geometry keywords. The
+  `reference-geometry` v8 guide starts with helper search and covers
+  the 29 base geometry helpers. Experimental `SlabRegions` v1 assigns
+  shared corners in order. The seven-slab probe checks tiling, total area
+  and all 21 pairs.
 - Unattended confirmation uses the connection's mode choice. Omit
   `designer_reply` for autonomy and supply `context` on the proposal.
   A connection settled by policy rejects personal replies for its lifetime

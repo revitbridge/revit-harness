@@ -1,10 +1,11 @@
 name: ConvexHull
 version: 1
+group: 3d
 signature: "(List<XYZ> points, CurveLoop loop) ConvexHull(IEnumerable<XYZ> points, XYZ normal = null, double tolMm = 1)"
 summary: "Compute the convex hull of points projected onto a plane, counterclockwise, with duplicate and collinear points within a tolerance dropped."
 returns: "Hull corners counterclockwise about the normal, projected onto the plane through the points' mean height along it, and the hull as a CurveLoop of lines. With fewer than three distinct non-collinear points, the extreme one or two points and a null loop."
 units: "Native points in feet, tolerance in mm. The normal defaults to +Z. Sample arcs and other curves into points first, for example with Tessellate."
-tags: [convex hull, hull, points, outline, plan, envelope, footprint, monotone chain, polygon]
+tags: [convex hull, hull, points, outline, plan, envelope, footprint, monotone chain, polygon, 凸包]
 applies_when: ["Convex outline of points in plan", "Hull of element vertices for a footprint or bounding rectangle"]
 not_for: ["concave outlines"]
 needs: [Ft]

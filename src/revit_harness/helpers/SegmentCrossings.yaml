@@ -1,10 +1,11 @@
 name: SegmentCrossings
 version: 1
+group: 3d
 signature: "List<(int a, int b, XYZ point, string kind, double gapMm)> SegmentCrossings(IList<Line> lines, double tolMm = 1, XYZ normal = null)"
 summary: "Find all pairs of line segments that cross, touch or overlap when seen along a normal, such as in plan, by a sweep over sorted extents."
 returns: "One row per meeting pair with zero-based indices a < b, the meeting point on segment a, kind cross (they meet at a point, ends included) or overlap (collinear and sharing more than tolMm, the point is the middle of the shared part), and gapMm, how far b lies from a along the normal there: positive above, negative below, about 0 when they really meet. Rows are sorted by a, then b."
 units: "Native lines in feet, tolerance and gap in mm. The normal defaults to +Z, which compares the segments in plan. Segments shorter than the tolerance once projected, such as vertical ones in plan, are not compared. Lines only: sample arcs first."
-tags: [crossings, intersections, sweep, segments, clash, plan, overlap, pairs, pipes, lines, crossing points]
+tags: [crossings, intersections, sweep, segments, clash, plan, overlap, pairs, pipes, lines, crossing points, 重叠]
 applies_when: ["Find where pipes, ducts or walls cross in plan", "All pairwise intersections of many line segments"]
 not_for: ["arcs"]
 needs: [Ft, Mm, SegmentPair]

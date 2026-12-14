@@ -1,5 +1,6 @@
 name: LocationCurve
 version: 1
+group: loops
 signature: "Curve LocationCurve(Element e)"
 summary: "Read the element's location curve or return null if it has none."
 returns: "A Curve or null."

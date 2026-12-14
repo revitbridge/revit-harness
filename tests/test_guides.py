@@ -19,7 +19,7 @@ GUIDE = guides.catalogue["reference-geometry"]
 
 def test_outer_boundary_is_an_optional_separate_guide():
     outer = guides.catalogue["outer-boundary"]
-    assert GUIDE.version == 7 and outer.version == 5
+    assert GUIDE.version == 8 and outer.version == 5
     assert any("inner ring" in r and "unread" in r for r in outer.rules)
     assert any("outerLoop false" in r and "toward the room" in r for r in GUIDE.rules)
     assert any("top footprint" in r and "full-height opening" in r for r in outer.rules)
@@ -75,10 +75,27 @@ def test_geometry_guide_distinguishes_circuits_from_wall_figures():
     for phrase in ("room separation lines", "segment's source", "mergeAcrossSeparation", "inner face",
                    "centre line", "outer face", "BoundaryOffsetsMm", "OffsetLoopEach", "wall's width",
                    "winding", "plane normal", "8 circuits", "7 wall figures", "boundary location", "areas",
-                   "overlap under shared walls", "Ask the designer if unclear", "designer's benchmark",
+                   "overlap under shared walls", "Ask the designer if unclear", "must meet at shared walls",
                    'all CircuitLoops at Center', 'to="exterior"', "0 on shared edges", "collinear offsets",
-                   "total slab area equals the building outline area", "pairwise overlap is zero"):
+                   "SlabRegions", "fixed order", "subtracting earlier parts", "TilingCheck(parts, outline).tiles",
+                   "positive areas summing to the outline", "zero pairwise overlap"):
         assert phrase in " ".join(GUIDE.rules)
+
+
+def test_geometry_guide_starts_with_helper_search_and_names_the_combinations():
+    from scripts import check_geometry_helpers
+
+    first = GUIDE.rules[0]
+    assert all(s in first for s in ("Before writing a geometry algorithm", "query by group", "kind helpers",
+                                    "only if no helper, tool or API example", "considered", "why it did not fit"))
+    assert {*check_geometry_helpers.CHECKS, "SlabRegions"} <= set(GUIDE.row(full=True)["signatures"])
+    combinations = " ".join(GUIDE.rules[1:3])
+    for text in ("basic, loops, regions, 3d and view", "AlignCurves before a boolean or offset",
+                 "RegionBoolean", "TilingCheck", "section or elevation", "ViewFrame", "FrameBox",
+                 "clearances with RayHits"):
+        assert text in combinations
+    for record in [*guides.catalogue.values(), *helpers.catalogue.versions.values()]:
+        assert "benchmark" not in record.model_dump_json().lower()
 
 
 @pytest.mark.parametrize("bad", [

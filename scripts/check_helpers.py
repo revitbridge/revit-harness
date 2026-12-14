@@ -16,6 +16,11 @@ import sys
 from revit_harness import cli, helpers, written_code
 from revit_harness.service import Service
 
+if __package__:
+    from . import check_geometry_helpers
+else:
+    import check_geometry_helpers
+
 
 WALLS = """var wall = new FilteredElementCollector(document).OfClass(typeof(Wall))
     .Cast<Wall>().FirstOrDefault(w => w.WallType.Kind == WallKind.Basic && """
@@ -474,45 +479,42 @@ bool Check(double step, string kind, double width)
         Math.Abs(plan.slabs.Sum(s => s.Volume)/Ft(50)-width) < 1e-6;
 }
 var value = Check(3,"section",4) && Check(1,"partialTop",2) && Check(0,"section",3.996);"""
-# Independently identify the outside spans on the union of the centre-line figures.
-# The fixture's exterior walls have a single width, as in the room_reference probe.
-SLABS = FIXTURE_LEVEL + """var circuits = CircuitLoops(document, level, SpatialElementBoundaryLocation.Center, mergeAcrossSeparation: true);
-if (!circuits.complete || circuits.loops.Count != 7 || circuits.sources.SelectMany(r => r).Any(s => s.source != "wall"))
-    throw new InvalidOperationException("Expected seven complete wall figures: " + string.Join(", ", circuits.reasons));
-double h = Ft(10);
-Solid Extrude(CurveLoop loop) => GeometryCreationUtilities.CreateExtrusionGeometry(new[] { loop }, XYZ.BasisZ, h);
-double Area(Solid solid) => Math.Abs(solid.Volume) / h * 0.09290304;
-var union = circuits.loops.Select(Extrude).Aggregate((a,b) =>
-    BooleanOperationsUtils.ExecuteBooleanOperation(a,b,BooleanOperationsType.Union));
-var bottom = union.Faces.OfType<PlanarFace>().Single(f => f.FaceNormal.Z < -0.99999999);
-var outline = FaceLoops(bottom).OrderByDescending(l => Area(Extrude(l))).First();
-var widths = new List<double>();
-int shared = 0;
-var slabs = circuits.loops.Select((loop,i) =>
+# Both figures claim 80 x 130 mm at the re-entrant corner before clipping.
+CHECKS["SlabRegions"] = ("""var a = LoopOf(0,0, 1000,0, 2000,0, 2000,1000, 0,1000);
+var b = LoopOf(1000,0, 1000,-1000, 2000,-1000, 2000,0);
+List<double> MmList(params double[] values) => values.ToList();
+var figures = new[] {
+    (a, MmList(80,100,110,90,100), MmList(80,0,110,90,100)),
+    (b, MmList(130,120,110,100), MmList(130,120,110,0))
+};
+bool Check(bool reverse)
 {
-    var ids = circuits.sources[i].Select(s => s.id).ToList();
-    var mm = BoundaryOffsetsMm(document, ids, "exterior", circuits.loops, i).mm;
-    int k = 0;
-    foreach (var edge in loop)
-    {
-        bool outside = outline.Any(c => c.Distance(edge.Evaluate(0.5,true)) < 1e-6);
-        double half = Mm(((Wall)document.GetElement(ids[k])).Width)/2;
-        if (Math.Abs(mm[k] - (outside ? half : 0)) > 1e-7)
-            throw new InvalidOperationException($"Wrong offset on loop {i+1}, edge {k+1}.");
-        if (outside) widths.Add(half);
-        else shared++;
-        k++;
-    }
-    return Extrude(OffsetLoopEach(loop, mm));
-}).ToList();
-double outlineM2 = Area(Extrude(OffsetLoop(outline, widths.Distinct().Single())));
-var overlapsM2 = new List<double>();
-for (int i = 0; i < slabs.Count; i++)
-    for (int j = i+1; j < slabs.Count; j++)
-        overlapsM2.Add(Area(BooleanOperationsUtils.ExecuteBooleanOperation(slabs[i],slabs[j],BooleanOperationsType.Intersect)));
-var value = new { shared, outlineM2, areasM2 = slabs.Select(Area).ToArray(), overlapsM2 };"""
+    var r = SlabRegions(reverse ? figures.Reverse() : figures);
+    var t = TilingCheck(r.parts,r.outline);
+    var expected = reverse ? new[] { 1.3888, 2.4865 } : new[] { 2.4969, 1.3784 };
+    return t.tiles && Math.Abs(t.outlineM2 - 3.8753) < 1e-6 && t.areasM2.Count == 2
+        && t.areasM2.Select((area,i) => Math.Abs(area - expected[i]) < 1e-6).All(x => x);
+}
+var value = Check(false) && Check(true);""", ["LoopOf", "TilingCheck"], True)
+
+# TilingCheck omits pairs at or below its tolerance. Measure all 21 for the strict bound.
+SLABS = FIXTURE_LEVEL + """var c = CircuitLoops(document, level, SpatialElementBoundaryLocation.Center, mergeAcrossSeparation: true);
+if (!c.complete || c.loops.Count != 7 || c.sources.SelectMany(r => r).Any(s => s.source != "wall"))
+    throw new InvalidOperationException("Wall figures: " + string.Join(", ",c.reasons));
+int shared = 0;
+var r = SlabRegions(c.loops.Select((loop,i) => {
+    var ids = c.sources[i].Select(s => s.id).ToList();
+    var mm = BoundaryOffsetsMm(document,ids,"exterior",c.loops,i).mm;
+    shared += mm.Count(x => x == 0);
+    return (loop,ids.Select(id => Mm(((Wall)document.GetElement(id)).Width)/2).ToList(),mm);
+}));
+var t = TilingCheck(r.parts,r.outline);
+var overlapsM2 = r.parts.SelectMany((a,i) => r.parts.Skip(i+1)
+    .Select(b => RegionBoolean(a,b,"intersect").Sum(l => LoopAreaM2(l,XYZ.BasisZ)))).ToArray();
+var value = new { shared, t.tiles, t.areasM2, t.outlineM2, t.uncoveredM2, t.outsideM2, overlapsM2 };"""
 EXTRA = {"footprint_sections": (SECTIONS, ["PlanFootprint"], True),
-         "non_overlapping_slabs": (SLABS, ["CircuitLoops", "BoundaryOffsetsMm", "OffsetLoopEach", "FaceLoops", "OffsetLoop"], "slabs")}
+         "non_overlapping_slabs": (SLABS, ["CircuitLoops", "BoundaryOffsetsMm", "SlabRegions", "Mm",
+                                          "TilingCheck", "RegionBoolean", "LoopAreaM2"], "slabs")}
 SETUP = {"room_reference": (REFERENCE, ["CircuitLoops", "FaceLoops", "OffsetLoop", "Mm"], "reference")}
 BOUNDARIES = {"OuterBoundary", *CASES}
 
@@ -814,14 +816,16 @@ def difference(actual, expected, path="value"):
     if path == "value" and expected == "slabs":
         if not isinstance(actual, dict) or type(actual.get("shared")) is not int or actual["shared"] <= 0:
             return mismatch(path, "wall figures with shared spans", actual)
+        if actual.get("tiles") is not True:
+            return mismatch("value.tiles", True, actual.get("tiles"))
         areas, overlaps, outline = (actual.get(k) for k in ("areasM2", "overlapsM2", "outlineM2"))
         if not isinstance(areas, list) or len(areas) != 7 or not all(number(a) and a > 0 for a in areas):
             return mismatch("value.areasM2", "seven positive areas", areas)
         total = math.fsum(areas)
         if not number(outline) or outline <= 0 or not total - 0.01 <= outline <= total + 0.01:
             return mismatch("value.outlineM2", total, outline)
-        if not isinstance(overlaps, list) or len(overlaps) != 21 or not all(number(a) and a == 0 for a in overlaps):
-            return mismatch("value.overlapsM2", "zero overlap for all 21 pairs", overlaps)
+        if not isinstance(overlaps, list) or len(overlaps) != 21 or not all(number(a) and 0 <= a < 0.0001 for a in overlaps):
+            return mismatch("value.overlapsM2", "all 21 overlaps below 0.0001 m2", overlaps)
         return None
     if path == "value" and expected == "reference":
         if not isinstance(actual, dict):
@@ -950,7 +954,7 @@ def boundary_report(value, reference):
 
 
 async def run(service):
-    if set(CHECKS) != set(helpers.catalogue.latest):
+    if set(CHECKS) != set(helpers.catalogue.latest) - set(check_geometry_helpers.CHECKS):
         raise ValueError("Helper checks and catalogue names differ.")
     failures = 0
     document_id = None

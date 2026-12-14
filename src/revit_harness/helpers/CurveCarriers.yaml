@@ -1,10 +1,11 @@
 name: CurveCarriers
 version: 1
+group: regions
 signature: "List<(int group, XYZ origin, XYZ direction, double radius)> CurveCarriers(IList<Curve> curves, double tolMm, IList<Curve> references = null, IList<XYZ> axes = null)"
 summary: "Group nearly collinear lines onto one common line and nearly co-circular arcs onto one circle within a tolerance, snapping a line to a reference line or an exact axis when every end allows it."
 returns: "One row per curve in input order: a group number shared by curves on the same carrier, then for lines a point on the common line, its unit direction and radius 0, and for arcs the common centre, the circle's normal and its radius. A line group takes a reference line or axis when all its ends lie within tolMm of it, otherwise the length-weighted best fit. An arc group takes a reference arc's circle when it matches every arc. Groups chain: lines each within tolMm of the next share one carrier."
 units: "Tolerance in mm, native curves in feet. Axes default to world X, Y and Z; pass an empty list to keep fitted directions. Lines and bounded arcs only."
-tags: [collinear, carrier, common line, co-circular, align, group, axis, snap, tolerance, coincident]
+tags: [collinear, carrier, common line, co-circular, align, group, axis, snap, tolerance, coincident, 对齐, 容差]
 applies_when: ["Group nearly collinear wall or boundary lines onto one exact line", "Which lines lie on a common line within a tolerance"]
 not_for: ["moving curve ends"]
 needs: [Ft]

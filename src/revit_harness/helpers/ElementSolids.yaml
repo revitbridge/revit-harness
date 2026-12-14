@@ -1,5 +1,6 @@
 name: ElementSolids
 version: 1
+group: 3d
 status: experimental
 signature: "List<Solid> ElementSolids(Element e, Transform t)"
 summary: "Experimental: read an element's nonzero-volume solids including nested instances in the supplied coordinate system."

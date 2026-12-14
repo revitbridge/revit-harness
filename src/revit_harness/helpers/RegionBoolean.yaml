@@ -1,11 +1,12 @@
 name: RegionBoolean
 version: 1
+group: regions
 signature: "List<CurveLoop> RegionBoolean(IEnumerable<CurveLoop> a, IEnumerable<CurveLoop> b, string op, XYZ normal = null)"
 summary: "Union, intersect or subtract two planar regions given as loops with holes and islands in any order and winding, keeping arcs, by extruding them and reading the result back."
 returns: "Result loops on the plane of the first loop, outer loops counterclockwise and holes clockwise about the normal. Empty when nothing remains. Regions on parallel planes are moved onto that plane first. An empty region is allowed. Run CleanLoop on a result loop to merge edges split at former vertices."
 units: "Native curves in feet. op is union, intersect or difference (a minus b). The normal defaults to +Z; pass the plane normal for other planes."
-tags: [boolean, union, intersect, intersection, difference, subtract, region, merge, combine, overlap, holes, arcs]
-applies_when: ["Union, intersect or subtract room or slab outlines", "Combine loops into one region"]
+tags: [boolean, union, intersect, intersection, difference, subtract, region, merge, combine, overlap, holes, arcs, 布尔, 重叠]
+applies_when: ["Union, intersect or subtract room or slab outlines", "Combine loops into one region", "区域布尔运算"]
 not_for: ["non-planar loops"]
 needs: [LoopIslands, SolidLoops]
 body: |-

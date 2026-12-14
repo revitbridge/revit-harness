@@ -1,10 +1,11 @@
 name: ViewFrame
 version: 1
+group: view
 signature: "(Transform frame, XYZ viewMm, XYZ point, string relation, XYZ inView, double outDeg) ViewFrame(View view, XYZ world = null, double duMm = 0, double dvMm = 0, double ddMm = 0, XYZ direction = null, double tolDeg = 1)"
 summary: "Get a view's frame of right, up and toward-viewer directions for any plan, section, elevation, rotated or 3D view, convert a point to view coordinates, shift it in the view and classify a direction against the view plane."
 returns: "frame: Origin the view origin (world origin for plan views, whose origin Revit calls not meaningful), BasisX RightDirection, BasisY UpDirection, BasisZ ViewDirection toward the viewer. viewMm: world as (right, up, depth) in mm. point: world moved by duMm right, dvMm up and ddMm toward the viewer, for leader and tag points in any section. relation of direction: in-plane, perpendicular or oblique within tolDeg, with inView its unit projection onto the view plane (null when perpendicular) and outDeg its angle out of the plane. Back to world: frame.OfPoint(new XYZ(Ft(u), Ft(v), Ft(d)))."
 units: "Native points in feet, view coordinates and shifts in mm, angles in degrees. Perspective 3D views give the camera's axes, but points do not project along a single direction there."
-tags: [view, frame, right, up, view direction, section, elevation, rotated, screen, leader, tag, offset in view, coordinates, in-plane]
+tags: [view, frame, right, up, view direction, section, elevation, rotated, screen, leader, tag, offset in view, coordinates, in-plane, 剖面]
 applies_when: ["Offset a tag or leader point right and up in a section or rotated view", "Is a direction in the view plane or along the view direction"]
 not_for: ["screen pixels"]
 needs: [Ft, Mm]

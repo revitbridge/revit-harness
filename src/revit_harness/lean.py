@@ -360,10 +360,14 @@ def _helper_search(args):
     if names:
         matched = [lookup[n.strip().casefold()] for n in names if n.strip().casefold() in lookup]
     elif query.strip():
-        matched = ranked_tools(items.values(), query).matches
+        matched = helpers.catalogue.group(query) or ranked_tools(items.values(), query).matches
+    elif "detail" not in args:
+        return ToolOutcome({"tools": [dict(h.brief(), signature=h.signature) for h in items.values()], "unknown": []})
     else:
         matched = items.values()
-    return ToolOutcome({"tools": [h.row(full=bool(names) or args.get("detail") == "full") for h in matched],
+    full = bool(names) or args.get("detail") == "full"
+    exact = query.strip().casefold() in lookup
+    return ToolOutcome({"tools": [h.row(full) if full or exact else h.brief() for h in matched],
                         "unknown": [n for n in names if n.strip().casefold() not in lookup]})
 
 

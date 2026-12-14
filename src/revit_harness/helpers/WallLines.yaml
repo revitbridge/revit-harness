@@ -1,5 +1,6 @@
 name: WallLines
 version: 1
+group: loops
 signature: "List<object> WallLines(Document d, string levelName = null)"
 summary: "Read wall location lines and arcs with width, level and type, optionally filtering by level name."
 returns: "Rows of id, kind, start, end, mid, centre, radius, widthMm, levelName and typeName for walls with bounded curves."

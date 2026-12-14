@@ -1,10 +1,11 @@
 name: CleanLoop
 version: 1
+group: regions
 signature: "CurveLoop CleanLoop(IEnumerable<Curve> curves, double tolMm = 1, XYZ normal = null)"
 summary: "Clean one loop of lines and arcs by dropping edges up to the tolerance, joining and snapping ends, merging collinear lines and co-circular arcs and fixing the winding."
 returns: "A closed CurveLoop. Spikes that double back vanish. Steps longer than tolMm, such as a 100 mm jog where a wall's offset changes, are kept. With a normal the loop is counterclockwise about it; null keeps the joined direction. Throws when the curves do not close or the loop collapses."
 units: "Tolerance in mm for dropped edges, end snapping and how far a merged vertex may lie off the new line or circle. Native curves in feet."
-tags: [clean, loop, collinear, merge, snap, close, winding, simplify, short edges, spike]
+tags: [clean, loop, collinear, merge, snap, close, winding, simplify, short edges, spike, 容差]
 applies_when: ["Tidy a boundary before an offset or extrusion", "Merge split collinear edges of a loop"]
 not_for: ["several loops sharing edges"]
 needs: [Ft, JoinLoop, LoopFrom, LoopAreaM2]

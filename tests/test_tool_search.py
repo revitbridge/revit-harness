@@ -102,11 +102,23 @@ def before_t53(tools):
             assert kind["enum"] == ["tools", "helpers", "guides", "all"]
             kind["enum"].remove("guides")
             assert "guide rules and helper signatures" in kind["description"]
+            assert "Query a group to filter" in kind["description"]
+            inputs = tool.input_schema["properties"]
+            limit = inputs["limit"]
+            assert "default" not in limit and "default" not in inputs["detail"]
+            assert limit["maximum"] >= 68 and "Brief helper lists default to all" in limit["description"]
+            limit.update(default=20, maximum=50, description=limit["description"].split(" Brief helper")[0])
+            inputs["detail"]["default"] = "full"
             kind["description"] = ("Search installed tools, base helpers for written code, or both. "
                                    "Use detail full or names for helper source and examples.")
             for key in ("tools", "nearest"):
                 guide = props[key]["items"]["oneOf"].pop()
-                assert props[key]["items"]["oneOf"][1]["properties"].pop("status") == {"const": "experimental"}
+                helper = props[key]["items"]["oneOf"][1]
+                assert helper["required"] == ["kind", "name", "summary"]
+                assert helper.pop("oneOf") == [{"required": ["group"]}, {"required": ["signature", "units", "version"]}]
+                assert helper["properties"].pop("group") == {"type": "string"}
+                assert helper["properties"].pop("status") == {"const": "experimental"}
+                helper["required"] = ["kind", "name", "signature", "summary", "units", "version"]
                 assert guide["required"] == ["kind", "name", "summary"]
                 assert guide["properties"]["kind"] == {"const": "guide"}
                 assert {"version", "rules", "when", "helpers", "signatures"} <= guide["properties"].keys()

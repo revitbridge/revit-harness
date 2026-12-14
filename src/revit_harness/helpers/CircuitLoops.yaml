@@ -1,5 +1,6 @@
 name: CircuitLoops
 version: 2
+group: loops
 signature: "(List<CurveLoop> loops, List<List<(ElementId id, ElementId linkElementId, string source, string category, ElementId linkInstanceId)>> sources, bool complete, List<string> reasons, bool wallsOnly, List<Dictionary<string,int>> sourceCounts, int separationSegments, int linkSegments, int otherSegments, List<(int[] loops, long[] lineIds)> merges, string location, string locationText) CircuitLoops(Document d, Level level, SpatialElementBoundaryLocation location = SpatialElementBoundaryLocation.Finish, bool mergeAcrossSeparation = false)"
 summary: "Read last-phase circuit loops at the requested location, identify each segment source and optionally merge across shared room separation lines."
 returns: "Loops, ordered sources and sourceCounts after merging. Level counts and wallsOnly describe original boundaries. Merges name original one-based loop numbers and separation line ids. Temporary rooms are deleted in the caller's transaction."

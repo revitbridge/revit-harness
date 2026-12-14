@@ -1,5 +1,6 @@
 name: LoopContains
 version: 1
+group: regions
 signature: "int LoopContains(CurveLoop loop, XYZ point, double tolMm = 1, XYZ normal = null)"
 summary: "Tell whether a point lies inside, on or outside a closed loop of lines and arcs on any plane, exactly for arcs."
 returns: "1 inside, 0 on the boundary within tolMm, -1 outside. The point is projected along the normal, so it need not lie in the loop's plane. Works for either winding."

@@ -1,10 +1,11 @@
 name: OffsetLoopOn
 version: 1
+group: loops
 signature: "CurveLoop OffsetLoopOn(CurveLoop loop, double mm, XYZ normal)"
 summary: "Offset a loop on any plane by testing its winding about the normal and reversing the sign for clockwise loops so positive mm is outward."
 returns: "Offset curve loop. Pass null for the loop's own normal."
 units: "Signed distance in mm, native curves in feet."
-tags: [offset, loop, clockwise, normal, any, plane, vertical, profile, section, winding]
+tags: [offset, loop, clockwise, normal, any, plane, vertical, profile, section, winding, 偏移]
 applies_when: ["Offset loop clockwise normal any plane", "Grow a wall face profile or shrink a beam section"]
 not_for: ["Open or non-planar curves"]
 needs: [Ft]

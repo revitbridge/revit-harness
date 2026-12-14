@@ -8,6 +8,7 @@ from revit_bridge.revit import sandbox
 
 from revit_harness import cards, guides, helpers, monitor, written_code
 from revit_harness.generalize_checks import messages
+from scripts import check_geometry_helpers
 from tests.fake_model import tool_turn
 from tests.fake_revit import COMPILE_ERROR, FakeRevit
 from tests.test_coder import handoff, models_file
@@ -84,6 +85,7 @@ SHIPPED_BODIES = {
     ("Pt", 1): "857ace68767958118791e108142f72bc592b98d671903954ebb2b338807b4f28",
     ("RoomLoops", 1): "33e2601fb0bbfdcd9401fddf32d142ea696ce27e88f79e0c4c95aeecf2d1c882",
     ("RoomLoops", 2): "378f04f871886583356191a9a26dd2bff4a17bc613e99983fac59cb28f1bad7c",
+    ("SlabRegions", 1): "ff55980eec258718181276be32a6189f33cc82e6cfb624f075e5b12b97e8cbb2",
     ("SetLocationCurve", 1): "5d57d495abdfd71a863c5fab44ef636dcaa4aef8e09cdab07ad5fda89a7a02db",
     ("SetSingleLayer", 1): "4b6221ef621f5ff165351a03a3e29e78f75028295754473b21d6f1c5b6534132",
     ("SetSingleLayer", 2): "3407736c7b70925f6766443410bee8f9bedcf5dec81383e324d53da90b8c74bb",
@@ -157,8 +159,10 @@ def test_geometry_helpers_have_pinned_v1_bodies_and_rollback_checks():
     names = {"CopyBy", "JoinLoop", "MoveBy", "OffsetCurve", "OffsetLoopEach", "SetLocationCurve",
              "SplitCurve", "TypeOfCategory"}
     loops = {"RoomLoops", "FaceLoops", "CircuitLoops", "OffsetLoopOn", "OffsetLoopEachOn", "BoundaryOffsetsMm"}
-    experimental = {"ElementSolids", "LinkedElements", "UnionStatus", "OuterBoundary", "PlanFootprint", "LoopRoles"}
-    assert set(ITEMS) == ORIGINAL | names | loops | experimental == set(check_helpers.CHECKS)
+    experimental = {"ElementSolids", "LinkedElements", "UnionStatus", "OuterBoundary", "PlanFootprint", "LoopRoles",
+                    "SlabRegions"}
+    previous = set(ITEMS) - set(check_geometry_helpers.CHECKS)
+    assert previous == ORIGINAL | names | loops | experimental == set(check_helpers.CHECKS)
     bodies = "".join(helpers.catalogue.versions[name, 1].body for name in sorted(names))
     assert hashlib.sha256(bodies.encode()).hexdigest() == (
         "7df8b8c491ffaf6143fac5528914479a7fb13eafa460f519689ef3a0c0110d5e")
@@ -370,6 +374,7 @@ def test_offset_bodies_against_standins(tmp_path):
     from pathlib import Path
     import shutil
     import subprocess
+    from scripts import check_helpers
 
     dotnet = shutil.which("dotnet")
     if not dotnet:
@@ -387,9 +392,12 @@ def test_offset_bodies_against_standins(tmp_path):
     functions = helpers.catalogue.resolve(["LoopOf", "OffsetLoopEach", "BoundaryOffsetsMm"])
     old = helpers.catalogue.versions["OffsetLoopEachOn", 3].body.replace("OffsetLoopEachOn(", "Previous(")
     template = Path(__file__).with_name("offset_standins.cs").read_text(encoding="utf-8")
-    code = template.replace("// HELPERS", helpers.Source(old, functions).code)
+    local = (ITEMS["SlabRegions"], ITEMS["TilingCheck"])
+    code = template.replace("// HELPERS", helpers.Source(old, (*functions, *local)).code)
+    code = code.replace("// SLAB FIXTURE", check_helpers.CHECKS["SlabRegions"][0])
     (tmp_path / "Program.cs").write_text(code, encoding="utf-8")
-    run = subprocess.run([dotnet, "run"], cwd=tmp_path, capture_output=True, text=True, env=env, timeout=60)
+    run = subprocess.run([dotnet, "run"], cwd=tmp_path, capture_output=True, encoding="utf-8", errors="replace",
+                         env=env, timeout=60)
     assert run.returncode == 0, run.stdout + run.stderr
 
 
@@ -401,19 +409,34 @@ def test_collinear_offsets_and_non_overlapping_fixture_checks():
     for name in ("OffsetLoopEach", "OffsetLoopEachOn"):
         code = checks.CHECKS[name][0]
         assert "100,0" in code and f"{name}(split,widths" in code and "stepped.Count() != 6" in code
-    req = checks.request("non_overlapping_slabs", "fixture")
+    req = checks.request("non_overlapping_slabs", "-2147483648")
     source = helpers.Source(req["code"], helpers.catalogue.resolve(req["uses"]))
     assert req["probe"] and len(source.code) <= cards.COMBINED_CHARS
     assert sandbox.review(source.code) == (True, []) and not written_code.probe_careful(source)
     assert not written_code._too_long(source.body, probe=True) and not written_code._probe_effect(source.code)
-    for part in ("SpatialElementBoundaryLocation.Center", '"exterior", circuits.loops', "OffsetLoopEach(loop, mm)",
-                 "BooleanOperationsType.Union", "BooleanOperationsType.Intersect", "OffsetLoop(outline"):
+    assert helpers.identifiers(source.body)[0] <= set(req["uses"])
+    for part in ("SpatialElementBoundaryLocation.Center", '"exterior",c.loops', "SlabRegions(", "TilingCheck(",
+                 "t.tiles", "t.outlineM2", "t.areasM2", 'RegionBoolean(a,b,"intersect")'):
         assert part in source.body
-    value = dict(shared=18, areasM2=[10] * 7, outlineM2=70.01, overlapsM2=[0] * 21)
+    value = dict(shared=18, tiles=True, areasM2=[10] * 7, outlineM2=70.01, overlapsM2=[0] * 21)
     assert checks.matches(value, "slabs")
-    for changes in (dict(shared=0), dict(areasM2=[10] * 6), dict(outlineM2=70.011), dict(overlapsM2=[0] * 20),
-                    dict(overlapsM2=[0] * 20 + [0.001]), dict(areasM2=[float("nan")] * 7)):
+    assert checks.matches(value | dict(overlapsM2=[0.000099] * 21), "slabs")
+    for changes in (dict(shared=0), dict(tiles=False), dict(tiles=1), dict(areasM2=[10] * 6), dict(outlineM2=70.011),
+                    dict(overlapsM2=[0] * 20), dict(overlapsM2=[0] * 20 + [0.0001]), dict(overlapsM2=[-0.001] * 21),
+                    dict(overlapsM2=[0.01] * 3 + [0] * 18), dict(areasM2=[float("nan")] * 7)):
         assert not checks.matches(value | changes, "slabs")
+
+
+@pytest.mark.anyio
+async def test_slab_checks_fit_as_rollback_probes(server, compiling, revit):
+    from scripts import check_helpers as checks
+
+    async with connect(server()) as client:
+        for name in ("SlabRegions", "non_overlapping_slabs"):
+            req = checks.request(name, "-2147483648")
+            result = await call(client, "code", **req)
+            assert result.get("rolled_back") is True, result
+            assert dry_runs(revit)[-1]["code"] == helpers.Source(req["code"], helpers.catalogue.resolve(req["uses"])).code
 
 
 def test_room_sources_follow_tolerant_joins_and_offsets_explain_holes():
@@ -925,7 +948,7 @@ async def test_experimental_rows_and_process_usage(server, compiling, revit):
         assert {"OuterBoundary", "UnionStatus"} <= {r["name"] for r in rows}
         for name, h in ITEMS.items():
             if name in {"OuterBoundary", "UnionStatus", "ElementSolids", "LinkedElements", "PlanFootprint", "LoopRoles",
-                        "RoomLoops", "BoundaryOffsetsMm", "OffsetLoopEach", "OffsetLoopEachOn"}:
+                        "RoomLoops", "BoundaryOffsetsMm", "OffsetLoopEach", "OffsetLoopEachOn", "SlabRegions"}:
                 assert h.row()["status"] == h.row(True)["status"] == "experimental"
                 assert h.summary.startswith("Experimental: ")
             else:
@@ -985,7 +1008,7 @@ def write(directory, item, *, file=None, **changes):
 
 @pytest.mark.parametrize("bad", [
     {"unknown": 1}, {"name": "5mm"}, {"name": "for"}, {"version": True}, {"version": "1"},
-    {"needs": ["Lost"]}, {"needs": ["Ft"]}, {"tags": "length"}, {"example": "Ft(4);"},
+    {"needs": ["Lost"]}, {"needs": ["Ft"]}, {"tags": "length"}, {"example": "Ft(4);"}, {"group": "unknown"},
     {"summary": "Two. Sentences."}, {"signature": "double\nFt(double mm)"},
     {"status": "beta"}, {"status": "experimental"}, {"summary": "Experimental: a test."},
     {"body": "double Ft(double mm) { System.IO.File.ReadAllText(path); return mm; }"},
@@ -1070,9 +1093,15 @@ async def test_mcp_catalogue_and_status(server, model, revit):
         assert cards.line_json(plain) == cards.line_json(await call(client, "tools", query="wall", kind="tools"))
         assert (await call(client, "tools", query="zzxq"))["next"].endswith(
             "Base helpers for written code: harness_tools with kind helpers.")
-        listed = await call(client, "tools", kind="helpers", limit=50)
-        assert listed["tools"] == [h.row() for h in ITEMS.values()] and listed["total"] == len(ITEMS)
-        assert (await call(client, "tools", kind="helpers"))["tools"] == listed["tools"][:20]
+        listed = await call(client, "tools", kind="helpers")
+        assert listed["tools"] == [h.brief() for h in ITEMS.values()]
+        assert listed["total"] == listed["matched"] == len(ITEMS) > 50
+        assert len(cards.line_json(listed)) < 16_000
+        assert (await call(client, "tools", kind="helpers", detail="brief"))["tools"] == listed["tools"]
+        assert (await call(client, "tools", kind="helpers", limit=len(ITEMS)))["tools"] == listed["tools"]
+        assert "maximum limit is 100" in (await call(client, "tools", kind="helpers", limit=101))["text"]
+        assert (await call(client, "tools", kind="helpers", detail="full", limit=51))["code"] == "invalid_arguments"
+        assert (await call(client, "tools", kind="helpers", limit=50))["tools"] == listed["tools"][:50]
         hits = await call(client, "tools", query="wall lines", kind="helpers", detail="full")
         assert hits["tools"][0] == ITEMS["WallLines"].row(True)
         for query, name in [("offset loop clockwise normal any plane", "OffsetLoopOn"),
@@ -1085,6 +1114,37 @@ async def test_mcp_catalogue_and_status(server, model, revit):
         assert not model.requests and not revit.requests
         status = (await call(client, "status"))["helpers"]
         assert status == helpers.catalogue.status and len(status["set"]) == 64
+
+
+@pytest.mark.anyio
+async def test_brief_helper_groups_and_chinese_keywords(server, model, revit):
+    from revit_harness import lean
+
+    words = {"偏移": {"OffsetCurve", "OffsetLoop", "OffsetLoopEach", "OffsetLoopOn", "BoundaryOffsetsMm"},
+             "布尔": {"RegionBoolean"}, "包围盒": {"FrameBox", "MinAreaRect"}, "凸包": {"ConvexHull"},
+             "投影": {"ProjectToPlane"}, "射线": {"RayHits"}, "剖面": {"SectionBox", "ViewFrame"},
+             "对齐": {"AlignCurves"}, "容差": {"AlignCurves", "CleanLoop"}, "面积": {"AreaM2", "LoopAreaM2"},
+             "重叠": {"RegionBoolean", "TilingCheck"}}
+    async with connect(server()) as client:
+        rows = (await call(client, "tools", kind="helpers", detail="brief"))["tools"]
+        assert all(set(row) == {"kind", "group", "name", "summary"} for row in rows)
+        assert lean._helper_search({"detail": "brief"}).result["tools"] == rows
+        assert lean._helper_search({}).result["tools"] == [
+            dict(row, signature=ITEMS[row["name"]].signature) for row in rows]
+        groups = {r["group"] for r in rows}
+        assert groups == {"basic", "loops", "regions", "3d", "view"}
+        for query in [*groups, *words]:
+            result = await call(client, "tools", kind="helpers", query=query.upper())
+            assert result["picked_by"] == "lexical"
+            assert result["tools"] == lean._helper_search({"query": query}).result["tools"]
+            if query in groups:
+                assert result["tools"] == [r for r in rows if r["group"] == query]
+            else:
+                assert words[query] <= {r["name"] for r in result["tools"]}
+        assert not model.requests and not revit.requests
+    async with connect(server(no_chat_approval=True)) as client:
+        assert (await call(client, "tools", kind="helpers"))["tools"] == [h.row() for h in ITEMS.values()][:20]
+        assert (await call(client, "tools", kind="helpers", limit=51))["code"] == "invalid_arguments"
 
 
 @pytest.mark.anyio
@@ -1109,6 +1169,7 @@ async def test_mixed_catalogue_labels_only_when_enabled(server, opt_out):
         for row in rows:
             if row.get("kind") == "helper":
                 assert row.get("usage") == (None if opt_out else "list in uses of harness_code")
+                assert row.get("group") == (None if opt_out else ITEMS[row["name"]].group)
             elif row.get("kind") != "guide":
                 assert row.get("kind") == (None if opt_out else "tool")
         miss = await call(client, "call", calls=[dict(tool="WallLines")])
@@ -1306,7 +1367,7 @@ async def test_writer_and_twelve_helper_monitor(monitored, model, level_counts):
     code = "// LabelMarker\nreturn document.Title;"
     # The twelve largest now exceed the combined limit. Exercise both the refusal
     # and the largest functions that fit together with their dependencies.
-    largest = sorted(ITEMS, key=lambda n: -len(ITEMS[n].body))
+    largest = sorted((n for n in ITEMS if n not in check_geometry_helpers.CHECKS), key=lambda n: -len(ITEMS[n].body))
     # Keep the outer-boundary dependency graph in the fitting set as its wrapper shrinks.
     names = ["OuterBoundary"]
     for name in largest:

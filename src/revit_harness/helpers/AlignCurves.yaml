@@ -1,11 +1,12 @@
 name: AlignCurves
 version: 1
+group: regions
 signature: "(List<List<Curve>> curves, List<CurveLoop> loops, int moved, double maxMoveMm, int collapsed) AlignCurves(IEnumerable<IEnumerable<Curve>> sets, double tolMm, IList<XYZ> points = null, IList<Curve> references = null, IList<XYZ> axes = null)"
 summary: "Bring nearly aligned lines and arcs of several loops or curve sets into exact alignment within a tolerance so joins, booleans and offsets do not fail on slivers or tiny gaps."
 returns: "Aligned curves per set in input order, and a CurveLoop per set where its curves still chain closed (else null). Ends within tolMm become one point, near-collinear lines share one line, near-axis lines become exact, ends snap to reference points and curves, and near-co-circular arcs share one circle, so shared edges of neighbouring loops end up identical. Steps longer than tolMm, such as a 100 mm jog, stay. Reports moved ends, the largest move and edges of tolMm or less that collapsed. Throws, naming the curve, set and place, if any end or arc midpoint would move more than tolMm, an edge longer than tolMm would collapse, or an edge would fall below Revit's short-curve limit of about 0.8 mm."
 units: "Tolerance in mm, native points and curves in feet. Axes default to world X, Y and Z; pass an empty list to keep directions."
-tags: [align, snap, tolerance, sliver, gap, collinear, axis, ends, shared edges, reference, coincide, neighbours]
-applies_when: ["Snap nearly coincident edges of neighbouring rooms before a boolean", "Snap boundary ends onto wall faces or centre lines within a tolerance"]
+tags: [align, snap, tolerance, sliver, gap, collinear, axis, ends, shared edges, reference, coincide, neighbours, 对齐, 容差]
+applies_when: ["Snap nearly coincident edges of neighbouring rooms before a boolean", "Snap boundary ends onto wall faces or centre lines within a tolerance", "在容差内对齐边界"]
 not_for: ["moves larger than the tolerance"]
 needs: [Ft, Mm, LoopFrom, CurveCarriers]
 body: |-

@@ -1,10 +1,11 @@
 name: BendAround
 version: 1
+group: 3d
 signature: "(List<XYZ> points, double runMm, double diagonalMm) BendAround(XYZ start, XYZ end, XYZ offset, double riseMm, double angleDeg = 45, double fromMm = 0, double toMm = 0)"
 summary: "Compute the run and diagonal of an offset from its rise and fitting angle, and the points of a straight path that bends out around an obstacle span and back."
 returns: "Six points: start, the four bend points and end. The path leaves the straight line before fromMm, runs offset by riseMm from fromMm to toMm and returns after toMm. runMm is rise / tan(angle) along the path, diagonalMm is rise / sin(angle). With fromMm equal to toMm the four bend points form one offset of a single span. Throws when the bends do not fit between start and end."
 units: "Native points in feet; distances along the path from start, rise, run and diagonal in mm. The offset vector's part perpendicular to the path gives the side. angleDeg is the fitting angle from the path, above 0 and at most 90."
-tags: [offset, bend, around, obstacle, clearance, rise, run, diagonal, fitting, angle, pipe, duct, jog]
+tags: [offset, bend, around, obstacle, clearance, rise, run, diagonal, fitting, angle, pipe, duct, jog, 偏移]
 applies_when: ["Route a pipe or duct around an obstacle with angled fittings", "Run and diagonal of an offset from its rise and angle"]
 not_for: ["offsetting a loop"]
 needs: [Ft, Mm]

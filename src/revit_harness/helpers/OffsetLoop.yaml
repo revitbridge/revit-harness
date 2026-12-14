@@ -1,10 +1,11 @@
 name: OffsetLoop
 version: 1
+group: loops
 signature: "CurveLoop OffsetLoop(CurveLoop loop, double mm)"
 summary: "Offset a horizontal loop outward for positive mm in either winding, using OffsetLoopOn for other planes."
 returns: "The offset CurveLoop."
 units: "Signed offset in mm, native curves in feet."
-tags: [offset, boundary, outward, inward, polygon]
+tags: [offset, boundary, outward, inward, polygon, 偏移]
 applies_when: ["Expand or shrink a horizontal curve loop"]
 not_for: ["sloping loop"]
 needs: [Ft]

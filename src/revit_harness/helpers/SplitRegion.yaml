@@ -1,5 +1,6 @@
 name: SplitRegion
 version: 1
+group: regions
 signature: "(List<List<CurveLoop>> pieces, List<int> inRegion) SplitRegion(IEnumerable<CurveLoop> region, IEnumerable<Curve> cuts = null, IEnumerable<IEnumerable<CurveLoop>> regions = null, double tolMm = 1, XYZ normal = null)"
 summary: "Split a planar region with holes into pieces along cutting lines and arcs or by other regions, keeping arcs and leaving a cut that ends inside the region as an uncut slit."
 returns: "Pieces as loop lists (outer counterclockwise, holes clockwise about the normal), and for each piece the zero-based index of the cutting region it lies in, or -1. Regions cut first, then lines and arcs in order. A cut splits only where it crosses: pieces still joined around a cut's end stay one piece, so a partial cut changes nothing. Cuts are projected onto the region's plane."

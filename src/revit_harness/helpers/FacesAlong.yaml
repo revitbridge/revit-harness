@@ -1,5 +1,6 @@
 name: FacesAlong
 version: 1
+group: view
 signature: "(List<(PlanarFace face, Reference reference, XYZ normal, XYZ centre, bool centreOnFace, double areaM2, double atMm, ElementId id)> faces, List<List<int>> clusters) FacesAlong(IEnumerable<object> items, XYZ direction, string relation = \"either\", double tolDeg = 1, double clusterMm = 0, View view = null)"
 summary: "Find the planar faces of elements or solids whose normal is parallel, opposite or perpendicular to a direction, with references for dimensions, centres, areas and positions along it, grouped into clusters by distance."
 returns: "Faces sorted by their position along direction, each with its Reference (from ComputeReferences, for dimensions), world normal, centre at the middle of the face's UV box and whether that point lies on the face (false for L shapes and rings), area, position in mm along direction and the element id (InvalidElementId for a solid). clusters lists face indices whose consecutive positions differ by at most clusterMm, in order, so clusters[0] and clusters.Last() are the first and last groups, such as structural faces against finish faces 100 mm away. Nested family instances, such as stair runs and landings, are walked with their transforms."

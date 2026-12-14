@@ -1,5 +1,6 @@
 name: SegmentPair
 version: 1
+group: 3d
 signature: "(XYZ onA, XYZ onB, double distanceMm, double clearanceMm, double s, double t, string relation, bool meets) SegmentPair(XYZ a0, XYZ a1, XYZ b0, XYZ b1, double tolMm = 1, bool bounded = true, double radiusAMm = 0, double radiusBMm = 0)"
 summary: "Find the closest points, distance and relation of two 3D segments or infinite lines, including parallel, collinear, skew and point cases, with clearance for given radii."
 returns: "Closest points on each, their distance and the clearance between cylinders of the given radii (negative when they clash), parameters s and t from 0 at a0 or b0 to 1 at a1 or b1, relation parallel, collinear, coplanar (non-parallel lines that meet), skew or point, and meets when the distance is within tolMm. Parallel overlapping segments give the middle of the overlap. A segment with equal ends is a point, so SegmentPair(p, p, b0, b1) is the distance and foot from a point to a segment."

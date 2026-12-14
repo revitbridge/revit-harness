@@ -1,10 +1,11 @@
 name: JoinLoop
 version: 1
+group: loops
 signature: "CurveLoop JoinLoop(IEnumerable<Curve> curves, double tolMm)"
 summary: "Order and orient bounded lines and arcs into one closed loop, snapping ends within tolerance."
 returns: "A closed CurveLoop. Rejects open, disconnected or branching chains."
 units: "Endpoint tolerance in mm, native curves in feet."
-tags: [loop, join, order, snap, boundary, arc]
+tags: [loop, join, order, snap, boundary, arc, 容差]
 applies_when: ["Join unordered edges of one closed outline"]
 not_for: ["branching networks"]
 needs: [Ft, LoopFrom]

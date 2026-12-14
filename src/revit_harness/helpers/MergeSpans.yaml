@@ -1,10 +1,11 @@
 name: MergeSpans
 version: 1
+group: 3d
 signature: "(List<(double from, double to)> merged, List<(double from, double to)> gaps, double covered) MergeSpans(IEnumerable<(double from, double to)> spans, double tol = 0, double? from = null, double? to = null)"
 summary: "Merge overlapping one-dimensional spans, list the gaps between them and measure the covered length, optionally within a window."
 returns: "Merged spans in increasing order, the gaps between them (and to the window's ends when from or to is given), and the covered length inside the window. Spans may run either way; spans whose ends lie within tol of each other merge."
 units: "Any one unit for all values, such as mm along a wall or degrees of a sweep."
-tags: [interval, spans, merge, overlap, gaps, coverage, covered length, one dimensional, ranges, union]
+tags: [interval, spans, merge, overlap, gaps, coverage, covered length, one dimensional, ranges, union, 重叠]
 applies_when: ["Merge overlapping ranges along a line and find the gaps", "Covered length of spans along a wall or pipe"]
 not_for: ["two-dimensional regions"]
 needs: []

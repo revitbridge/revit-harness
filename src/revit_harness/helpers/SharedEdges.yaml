@@ -1,10 +1,11 @@
 name: SharedEdges
 version: 1
+group: regions
 signature: "List<List<(string role, double lengthMm, double sharedMm, List<(int loop, int edge, double mm)> with, List<Curve> exterior)>> SharedEdges(IList<CurveLoop> loops, double tolMm = 1)"
 summary: "Classify every edge of several loops as exterior, shared with a neighbouring loop or partly shared, for lines and arcs in any plane."
 returns: "Per loop and edge in input order: role exterior, shared or partial, its length, the length lying on other loops' edges, which loop and edge (zero-based) it touches and for how many mm, and the exterior pieces as curves. Coincidence ignores direction, so neighbours wound either way match."
 units: "Tolerance in mm for how far apart coincident edges may lie and for the shortest piece reported. Native curves in feet."
-tags: [shared, edges, exterior, neighbours, adjacent, party wall, coincident, boundary, rooms, classify, perimeter]
+tags: [shared, edges, exterior, neighbours, adjacent, party wall, coincident, boundary, rooms, classify, perimeter, 容差, 重叠]
 applies_when: ["Find which room edges are shared with neighbours and which are exterior", "Exterior perimeter of a group of rooms"]
 not_for: ["edges of one loop only"]
 needs: [Ft, Mm]

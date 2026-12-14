@@ -1,11 +1,12 @@
 name: ProjectToPlane
 version: 1
+group: 3d
 signature: "(List<XYZ> points, List<Curve> curves, CurveLoop loop, int collapsed) ProjectToPlane(Plane plane, IEnumerable<XYZ> points = null, IEnumerable<Curve> curves = null, XYZ along = null)"
 summary: "Project points, lines and arcs or a whole loop onto a plane along its normal or along a given direction, exactly, turning tilted arcs into elliptical arcs."
 returns: "Projected points in order; projected curves in order, leaving out lines that collapse to a point, such as vertical edges projected to plan; the projected curves as a CurveLoop when they still close, else null; and how many lines collapsed. Arcs parallel to the plane stay arcs; other arcs become elliptical arcs. Throws when an arc would project to a segment."
 units: "Native feet. along defaults to the plane normal and must not be parallel to the plane. Lines shorter than 1e-6 ft after projection count as collapsed."
-tags: [project, projection, plane, flatten, plan, footprint, along, direction, loop, points, curves, ellipse]
-applies_when: ["Flatten sloped or 3D curves onto a level plane", "Project points onto a plane along a direction"]
+tags: [project, projection, plane, flatten, plan, footprint, along, direction, loop, points, curves, ellipse, 投影]
+applies_when: ["Flatten sloped or 3D curves onto a level plane", "Project points onto a plane along a direction", "投影到平面"]
 not_for: ["projecting onto a curved face"]
 needs: [LoopFrom]
 body: |-

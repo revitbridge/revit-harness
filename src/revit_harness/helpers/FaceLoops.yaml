@@ -1,5 +1,6 @@
 name: FaceLoops
 version: 1
+group: loops
 signature: "IList<CurveLoop> FaceLoops(Face face)"
 summary: "Read all closed edge loops of a face with native curves and winding, in arbitrary order."
 returns: "CurveLoops including holes. Revit does not promise the outer loop first."

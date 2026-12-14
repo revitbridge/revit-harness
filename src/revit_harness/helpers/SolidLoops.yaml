@@ -1,10 +1,11 @@
 name: SolidLoops
 version: 1
+group: regions
 signature: "List<CurveLoop> SolidLoops(Solid solid, Plane plane)"
 summary: "Read the edge loops of every planar face of a solid that lies in a plane, such as the top or bottom of an extrusion or a cut cap, wound as a region about the plane normal."
 returns: "Outer loops counterclockwise and holes clockwise about plane.Normal, so LoopAreaM2 summed over them is the faces' area. Arcs stay arcs. Empty when no face lies in the plane."
 units: "Native geometry in feet. A face lies in the plane when its normal is parallel to plane.Normal and its origin is within 1e-6 ft."
-tags: [solid, face, top, bottom, cap, loops, section, extrusion, footprint, region]
+tags: [solid, face, top, bottom, cap, loops, section, extrusion, footprint, region, 布尔, 剖面]
 applies_when: ["Read the top or bottom outline of a solid", "Turn a boolean or cut result back into loops"]
 not_for: ["curved faces"]
 needs: [LoopAreaM2]

@@ -1,5 +1,6 @@
 name: SetLocationCurve
 version: 1
+group: loops
 signature: "void SetLocationCurve(Element e, Curve c)"
 summary: "Replace an element's location curve in place or throw if it has none."
 returns: "Nothing. Revit checks whether the replacement is valid."

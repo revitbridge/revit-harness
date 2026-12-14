@@ -1,5 +1,6 @@
 name: LoopOf
 version: 1
+group: loops
 signature: "CurveLoop LoopOf(params double[] xyMm)"
 summary: "Close a straight polygon from three or more XY pairs without repeating the first point."
 returns: "A closed horizontal CurveLoop at zero elevation."

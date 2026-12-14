@@ -1,5 +1,6 @@
 name: LoopFrom
 version: 1
+group: loops
 signature: "CurveLoop LoopFrom(IList<Curve> curves)"
 summary: "Check an ordered chain of bounded curves for continuity and closure or throw."
 returns: "A closed CurveLoop preserving lines and arcs."

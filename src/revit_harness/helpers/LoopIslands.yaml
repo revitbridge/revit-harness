@@ -1,5 +1,6 @@
 name: LoopIslands
 version: 1
+group: regions
 signature: "List<(CurveLoop outer, List<CurveLoop> holes)> LoopIslands(IEnumerable<CurveLoop> loops, XYZ normal = null)"
 summary: "Group loops in any order and winding into islands of one outer boundary with its holes by nesting depth, including islands inside holes."
 returns: "Islands, largest first. Copies are wound counterclockwise about the normal for outer loops and clockwise for holes, so LoopAreaM2 over an island's loops sums to its area. Inputs are not changed."

@@ -1,10 +1,11 @@
 name: RayHits
 version: 1
+group: 3d
 signature: "(List<(ElementId id, ElementId linkedId, double mm, XYZ point, XYZ normal, string note)> hits, double? nearestMm, int merged, string view) RayHits(Document d, XYZ origin, XYZ direction, View3D view = null, IList<BuiltInCategory> categories = null, ICollection<ElementId> ids = null, double maxMm = 0, bool links = true)"
 summary: "Cast a ray from a point and list the faces it hits in a 3D view, nearest first, with element, link, distance, point and face normal, filtered by categories or element ids."
 returns: "Face hits sorted by distance: the host element or link instance id, the element id inside the link (InvalidElementId for host hits), the distance from origin, the hit point, the face's world normal from the hit reference, and note: null, or why the normal is null (the reference is not a face, or its element or link cannot be read). Revit can return one face at one point several times; such repeats of an element within 0.5 mm are kept once and counted in merged. nearestMm is the clear distance to the first hit, null when nothing is hit within maxMm. view names the 3D view used. Only what that view shows can be hit: hidden elements and categories, its section box and phase filter apply. With links, ids must name link instances to match linked hits, while categories are tested against the linked elements themselves."
 units: "Native points in feet, distances in mm. maxMm 0 means no limit. ids, when given, take precedence over categories. Without a view, the first non-template 3D view is used, preferring {3D} and orthographic views."
-tags: [ray, reference intersector, hit, clearance, distance, above, below, ceiling, height, cast, nearest, links]
+tags: [ray, reference intersector, hit, clearance, distance, above, below, ceiling, height, cast, nearest, links, 射线]
 applies_when: ["Clear height or distance from a point to the next element along a direction", "Find what lies above or below a point"]
 not_for: ["solid clash detection"]
 needs: [Mm, Ft]

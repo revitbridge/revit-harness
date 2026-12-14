@@ -1,10 +1,11 @@
 name: ScreenMap
 version: 1
+group: view
 signature: "(XYZ point, double x, double y, bool inside) ScreenMap(View view, XYZ model = null, double x = 0, double y = 0)"
 summary: "Map between screen pixels and model points for a view open in a Revit window, using its zoom corners, drawing-area rectangle and right and up directions."
 returns: "With model: its screen pixel x and y (y grows downward) and point as given. Without model: the model point at pixel x, y, on the plane of the zoom corners. inside is whether the point lies within the visible drawing area. Throws when the view is not open in a window or is a perspective 3D view."
 units: "Screen pixels as Revit reports them for the window rectangle, which may differ from mouse coordinates under display scaling. Native model points in feet."
-tags: [screen, pixels, window, zoom, ui view, model point, cursor, mapping, visible area, capture]
+tags: [screen, pixels, window, zoom, ui view, model point, cursor, mapping, visible area, capture, 投影]
 applies_when: ["Model point under a screen position in an open view", "Screen pixel position of a model point"]
 not_for: ["views that are not open"]
 needs: []

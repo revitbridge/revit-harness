@@ -1,5 +1,6 @@
 name: PlaneHit
 version: 1
+group: 3d
 signature: "XYZ PlaneHit(XYZ a, XYZ b, Plane plane, bool bounded = true)"
 summary: "Intersect the segment or infinite line through two points with a plane."
 returns: "The intersection point, or null when the line is parallel to the plane (including lying in it) or, with bounded, when the segment from a to b does not reach the plane."

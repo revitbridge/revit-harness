@@ -1,11 +1,12 @@
 name: OffsetLoopEachOn
 version: 4
+group: loops
 status: experimental
 signature: "CurveLoop OffsetLoopEachOn(CurveLoop loop, IList<double> mm, XYZ normal)"
 summary: "Experimental: offset each edge on any plane by its own distance, positive outward for either winding about the normal, with perpendicular steps between unequal collinear offsets."
 returns: "Closed planar loop. Pass null for the loop's own normal. Unequal collinear offsets (including zero) produce a perpendicular step. Errors identify the one-based vertex."
 units: "One signed distance per edge in mm, native curves in feet."
-tags: [offset, loop, edge, normal, plane, arc, section, profile, winding]
+tags: [offset, loop, edge, normal, plane, arc, section, profile, winding, 偏移]
 applies_when: ["Vary the offsets of individual edges in a planar profile"]
 not_for: ["Open or non-planar curves"]
 needs: [Ft, OffsetLoopOn]

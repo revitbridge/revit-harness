@@ -1,10 +1,11 @@
 name: MinAreaRect
 version: 1
+group: 3d
 signature: "(List<XYZ> corners, XYZ along, double lengthMm, double widthMm, double areaM2, Transform frame) MinAreaRect(IEnumerable<XYZ> points, XYZ normal = null, XYZ direction = null, double tolMm = 1)"
 summary: "Find the minimum-area rectangle enclosing points in a plane by rotating calipers over their convex hull, or the enclosing rectangle along a given direction."
 returns: "Four corners counterclockwise about the normal on the hull's plane, the long-axis direction, length along it, width across it, area, and a frame at the centre with BasisX along the long axis and BasisZ the normal, ready for FrameBox. With direction, the rectangle is aligned to it instead (projected into the plane) and along stays that direction. Collinear points give width 0."
 units: "Native points in feet; tolerance, length and width in mm; area in m2. The normal defaults to +Z."
-tags: [bounding, rectangle, oriented, minimum area, rotating calipers, extent, plan, footprint, orientation, long axis]
+tags: [bounding, rectangle, oriented, minimum area, rotating calipers, extent, plan, footprint, orientation, long axis, 包围盒, 面积]
 applies_when: ["Oriented bounding rectangle of points in plan", "Long axis and extents of a rotated element footprint"]
 not_for: ["three-dimensional boxes"]
 needs: [ConvexHull, Mm]

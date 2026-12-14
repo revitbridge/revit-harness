@@ -1,5 +1,6 @@
 name: RoomLoops
 version: 2
+group: loops
 status: experimental
 signature: "(List<CurveLoop> loops, List<List<(ElementId id, ElementId linkElementId)>> sources, bool complete, List<string> reasons, List<bool> outerLoop) RoomLoops(SpatialElement room, SpatialElementBoundaryLocation location = SpatialElementBoundaryLocation.Finish)"
 summary: "Experimental: read closed room or area boundaries, outerLoop flags and ordered host and linked segment ids."

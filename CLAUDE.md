@@ -29,10 +29,12 @@ uv run revit-harness check --models models.example.yml --harness harness.example
   and `OffsetLoopEachOn`, and `OffsetLoopEach` to prefix `OffsetLoopEachOn`.
   Reject all other prefix pairs. Match whole
   identifier tokens. Keep each record to a version, signature,
-  English summary, returns, units, tags, applicability, exclusions, dependencies,
+  English summary, group (default basic), returns, units, tags, applicability, exclusions, dependencies,
   minimum Revit year (default 2024), complete local function and short example.
   Designer data cannot extend this library.
-- Search with `harness_tools` and `kind: helpers` or `all`. Supply up to 12 names
+- Before writing geometry code, list helpers or query a group with
+  `harness_tools` and `kind: helpers`. Give the helper and reason in
+  `considered` when no helper, tool or API example fits. Supply up to 12 names
   in `uses`. Show the caller's numbered body and resolved versions on cards.
   Bind the pins to the card ID. Apply the usual body limits before adding
   dependencies in order. Limit combined source to 32,000 characters. Review,
@@ -68,13 +70,14 @@ uv run revit-harness check --models models.example.yml --harness harness.example
   whenever input or contact information was dropped. Pass `gapMm` only when the
   designer explicitly asks to close gaps and gives the length. Never choose
   it or list it in `derived`. Report every bridge.
-- Do not ship a helper until `uv run scripts/check_helpers.py` passes on real
-  Revit. Record each tested year here. Use a small open test project with a
+- Do not ship a helper until its checks in `scripts/check_helpers.py`
+  or `scripts/check_geometry_helpers.py` pass on real Revit. Record each tested
+  year here. Use a small open test project with a
   basic wall, floor type, level and material. Each helper gets a separate
   rollback-only probe. The earlier helper checks passed on Revit 2026 (2026.5).
-  The latest geometry revisions and added cases still need real-machine checks.
-  Revit 2024 and 2025 remain unverified. Simulated runs
-  cannot establish geometry correctness.
+  The 29 base geometry checks passed on Revit 2026.5. Revit 2024 and 2025
+  have compile checks only. `SlabRegions` and the revised seven-slab probe
+  still need a real-machine run. Simulated runs cannot establish geometry correctness.
 
 ## Hard constraints
 

@@ -16,6 +16,7 @@ To find out whether an install works, run `revit-harness doctor` (see [Verify an
 | Calling clients | in this branch, tested | Tuned and measured with two agents, a desktop agent that shows no forms and Codex | Antigravity ran through the 0.2.0 route. It has not been optimised or measured for this version. Expect slower or less reliable runs there. |
 | Chat approval, unattended mode with the monitor, mode choice at startup, designer review of tools | in this branch, tested | Unattended runs on one desktop client that shows no forms | The harness cannot prove a chat-relayed reply came from the designer. The policy checks reduce this risk but cannot eliminate it. Form clients covered by tests only. |
 | Base helpers (catalogue and pins) | in this branch, tested | Checks pass on Revit 2026 (2026.5) | Revit 2024 and 2025 not verified |
+| Base geometry helpers | in this branch, tested | 29 real-machine checks passed on Revit 2026.5. Revit 2024 and 2025 compile only. | `RayHits` depends on the 3D view's visibility. `RegionBoolean` uses Revit's solid booleans and advises `AlignCurves` on failure. `SegmentCrossings` handles lines only. `ScreenMap` needs the view open in a window. |
 | Room, face and plan circuit loops, offsets | in this branch, tested | Earlier checks passed on Revit 2026.5 | Stepped offsets and non-overlapping slabs still need a real fixture run. Merge verified only with a room separation line in the project. Plan topology misses elements created in the same uncommitted change. |
 | Outer-boundary helpers (`UnionStatus`, `OuterBoundary`, `PlanFootprint`, `ElementSolids`, `LinkedElements`) | experimental, advice only | Reliable only for a plain ring of walls and columns | Unreliable with interior partitions, U or courtyard plans and wall-to-column gaps. Linked models not verified (no linked test model). |
 | Revit dialogs read from outside the process and answered under a grant | in this branch, tested | Fake windows only | No real dialog verified. The known dialog table covers the save reminder in English and Chinese. |
@@ -795,6 +796,16 @@ Use a base helper inside `harness_code` by listing its name in `uses`.
 For a read, set `probe: true`. With `--no-chat-approval` the earlier
 listing and call diagnostics are unchanged.
 
+Before writing a geometry algorithm, use `harness_tools` with `kind: helpers`.
+Omit `limit` and `detail` to see every name, group and one-line summary.
+An explicit `limit` can reach 100 for brief helper lists.
+Set `query` to a group name (`basic`, `loops`, `regions`, `3d` or `view`) to
+see just that group. Use `names` for signatures, units, source and examples.
+For Chinese keywords such as 偏移, 布尔 and 包围盒, lexical search matches
+individual characters and adjacent pairs. At least half the distinct query
+terms must match. BM25 ranks the matches. See `reference-geometry` for
+combinations and when to write your own code.
+
 The 32,000-character source limit includes every resolved helper once.
 `OuterBoundary` v7 and its dependencies take 28,392 characters including
 the eight separating newlines. If combined code is too long, `code_too_long`
@@ -835,15 +846,23 @@ loop index to `BoundaryOffsetsMm` v3. It returns `mm` in edge order and
 `outerLoop` for that loop. "Outer" means away from the loop's own
 interior. For a hole (`outerLoop = false`) this is toward the room.
 
-For one slab per enclosure, ask whether slabs should overlap under shared
-walls if the request leaves this open. The benchmark splits shared walls
-at their centre lines. Pass all the `CircuitLoops` centre-line figures
-(one outer ring each) to `BoundaryOffsetsMm` with `to="exterior"` and the
-index and source IDs of the current loop. The result uses half the wall
-width on exterior spans and zero on shared spans. Split edges at changes
-in sharing. `OffsetLoopEach` v5 and `OffsetLoopEachOn` v4 insert a perpendicular
-step where collinear offsets differ. Check total slab area against the
-building outline and check every pair for overlap.
+“One slab per enclosure by the walls' outer boundary” has two readings.
+Extending each slab to every wall's outer face creates overlaps under
+shared walls. When the designer wants slabs to meet at shared walls or
+to have no overlap, split shared walls at the centre line. Ask the
+designer when the request leaves that choice open.
+
+For the second reading, take all `CircuitLoops` figures at `Center` in a
+fixed order, one outer ring each. Split edges where sharing changes.
+Pass experimental `SlabRegions` triples of the loop, each wall's half-width
+in mm and the offsets from `BoundaryOffsetsMm` with `to="exterior"` for
+that loop among all the figures. The latter offsets are zero on shared
+spans. A step between collinear offsets alone can leave a corner claimed
+twice. `SlabRegions` uses `RegionBoolean` to unite the full outer profiles,
+clip each exterior-only profile to the remaining outline and subtract its
+share. Any remaining corners go to the outer profiles in the same order.
+Require `TilingCheck(parts, outline).tiles`, a positive area for each part,
+total area matching the outline and no pairwise overlap before creating floors.
 
 Each supplied parameter or default can use up to 4000 characters as JSON.
 Each call, including one entry in a batch, can use up to 16000 across its

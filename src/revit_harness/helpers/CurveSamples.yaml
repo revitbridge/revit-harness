@@ -1,5 +1,6 @@
 name: CurveSamples
 version: 1
+group: 3d
 signature: "List<(double atMm, XYZ point, XYZ tangent, XYZ normal)> CurveSamples(Curve curve, int count = 0, double spacingMm = 0, IList<double> atMm = null, XYZ up = null)"
 summary: "Sample points on a line or arc by count, by spacing or at given distances, with the unit tangent and in-plane normal at each."
 returns: "Samples in order with the distance from the curve's start, the point, the unit tangent in the curve's direction and the unit normal up x tangent, which points to the curve's left and, for a counterclockwise arc, toward its centre. count gives that many evenly spaced points including both ends. spacingMm gives points every spacingMm from the start, plus the end when it falls on the spacing. atMm gives points at those distances."

@@ -1,5 +1,6 @@
 name: SplitCurve
 version: 1
+group: loops
 signature: "Curve[] SplitCurve(Curve c, XYZ at)"
 summary: "Split a bounded line or arc at the nearest point and reject an end split."
 returns: "Two bounded curves in the original direction."

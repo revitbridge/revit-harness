@@ -1,11 +1,12 @@
 name: FrameBox
 version: 1
+group: 3d
 signature: "(XYZ minMm, XYZ maxMm, XYZ sizeMm, XYZ centre, List<XYZ> corners, Transform frame) FrameBox(IEnumerable<XYZ> points = null, Transform frame = null, BoundingBoxXYZ box = null)"
 summary: "Measure an oriented bounding box of points in any frame, such as a view, a stair run or a pipe axis, or read a BoundingBoxXYZ with its transform, such as a section's crop box, as one."
 returns: "Minimum and maximum coordinates along the frame's X, Y and Z axes and the sizes in mm, the centre and the eight corners in world coordinates (bottom four then top four, counterclockwise about Z), and the frame used. The extreme points along a direction are the minimum and maximum of this projection. With box and no points, its eight corners are measured in its own transform unless a frame is given."
 units: "Native points in feet; minimum, maximum and size in mm as XYZ (X, Y, Z of the frame). A null frame is the world axes. Frames should be orthonormal, as FrameOf, ViewFrame and MinAreaRect build."
-tags: [bounding box, oriented, frame, extent, extents, corners, section box, crop box, along direction, size, min max]
-applies_when: ["Oriented extents of element vertices along a direction or view", "Read a section or crop box as an oriented box"]
+tags: [bounding box, oriented, frame, extent, extents, corners, section box, crop box, along direction, size, min max, 包围盒, 剖面]
+applies_when: ["Oriented extents of element vertices along a direction or view", "Read a section or crop box as an oriented box", "定向包围盒"]
 not_for: ["minimum-area rectangle"]
 needs: [Mm]
 body: |-

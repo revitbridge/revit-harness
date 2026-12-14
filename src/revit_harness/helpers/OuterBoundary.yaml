@@ -1,5 +1,6 @@
 name: OuterBoundary
 version: 7
+group: loops
 status: experimental
 signature: "(string status, List<CurveLoop> outer, List<(CurveLoop loop, double areaM2)> voids, List<object> used, List<string> skipped, List<object> bridges, bool complete, List<object> components, List<object> gaps, Dictionary<string, object> numbers, List<object> skippedComponents, bool failed, string failure, List<string> unread, string confidence, string advice) OuterBoundary(Document d, Level level, bool includeLinks = false, double? gapMm = null)"
 summary: "Experimental: use the slab outline as advice, reliable only for a plain ring of walls and columns (confidence: simple)."

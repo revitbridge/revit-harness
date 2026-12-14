@@ -1,10 +1,11 @@
 name: OffsetCurve
 version: 1
+group: loops
 signature: "Curve OffsetCurve(Curve c, double mm, XYZ normal)"
 summary: "Make a parallel copy of a bounded line or arc, positive to the right along the curve with the normal up."
 returns: "A bounded line or circular arc."
 units: "Signed distance in mm, unitless plane normal, native geometry in feet."
-tags: [offset, line, arc, parallel]
+tags: [offset, line, arc, parallel, 偏移]
 applies_when: ["Offset a single curve in its plane"]
 not_for: ["unbounded curves"]
 needs: [Ft]
