@@ -19,7 +19,7 @@ GUIDE = guides.catalogue["reference-geometry"]
 
 def test_outer_boundary_is_an_optional_separate_guide():
     outer = guides.catalogue["outer-boundary"]
-    assert GUIDE.version == 5 and outer.version == 4
+    assert GUIDE.version == 6 and outer.version == 5
     assert any("inner ring" in r and "unread" in r for r in outer.rules)
     assert any("outerLoop false" in r and "toward the room" in r for r in GUIDE.rules)
     assert any("top footprint" in r and "full-height opening" in r for r in outer.rules)
@@ -35,14 +35,34 @@ def test_outer_boundary_advice_requires_the_designers_request_and_length():
     advice = guides.advice("whole slab gaps linked columns solid union")
     assert len(guide.rules) <= 12 and all(len(r) <= 240 for r in guide.rules)
     assert "600" not in advice
-    for phrase in ("designer to fix", "skip each open component and report its gaps", "Keep enclosed outlines",
-                   "the task fails with the gaps listed", "explicitly asked to close gaps",
+    for phrase in ("designer to fix", "Skip each open component and report its gaps",
+                   "If no outline remains, failed is true", "explicitly asked to close gaps",
                    "gave the length in their own words", "Never pick a length", "Never list it in derived",
                    "Report every bridge made"):
         assert phrase in advice
     signatures = guide.row(full=True)["signatures"]
     for name in ("UnionStatus", "OuterBoundary"):
         assert "double? gapMm = null" in signatures[name]
+
+
+def test_outer_boundary_guide_limits_match_the_catalogue():
+    guide = guides.catalogue["outer-boundary"]
+    advice = " ".join(guide.rules)
+    assert "Never present an undetermined outline as the building's outline without a check" in advice
+    assert "exact touch or overlap" in advice and "never measures or bridges" in advice
+    assert "room or circuit loops" in advice and "ask the designer" in advice
+    for name in ("UnionStatus", "OuterBoundary"):
+        helper = helpers.catalogue.latest[name]
+        for summary in (guide.summary, helper.summary, *helper.applies_when[:1]):
+            assert "plain ring" in summary and "confidence: simple" in summary
+        for text in (advice.lower(), " ".join(helper.not_for).lower()):
+            for term in ("interior partitions", "u-shaped", "courtyard", "wall-to-column gaps",
+                         "unloaded or nested links", "inside an open perimeter is not the building"):
+                assert term in text
+        assert "unpaired ends" in helper.returns and "never measured or bridged" in helper.returns
+        assert "undetermined" in helper.returns and "complete is false" in helper.returns
+        for claim in ("all perimeter gaps", "1 mm contact tolerance"):
+            assert claim not in advice + helper.summary + helper.units
 
 
 def test_geometry_guide_distinguishes_circuits_from_wall_figures():
@@ -54,7 +74,9 @@ def test_geometry_guide_distinguishes_circuits_from_wall_figures():
     assert {"OffsetLoopOn", "OffsetLoopEachOn", "BoundaryOffsetsMm"} <= set(GUIDE.helpers)
     for phrase in ("room separation lines", "segment's source", "mergeAcrossSeparation", "inner face",
                    "centre line", "outer face", "BoundaryOffsetsMm", "OffsetLoopEach", "wall's width",
-                   "winding", "plane normal", "8 circuits", "7 wall figures", "boundary location", "areas"):
+                   "winding", "plane normal", "8 circuits", "7 wall figures", "boundary location", "areas",
+                   "wall width changes", "outer face needs a step", "Do NOT make the offsets equal",
+                   "both edges and both offsets in mm"):
         assert phrase in " ".join(GUIDE.rules)
 
 

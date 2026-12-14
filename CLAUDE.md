@@ -60,9 +60,11 @@ uv run revit-harness check --models models.example.yml --harness harness.example
   For geometry changes, read the model reference in the same code that uses it.
   Prefer existing loops. Offset, copy or split the geometry and preserve arcs.
   Use coordinates from the task only if the model has no reference.
-- Experimental `UnionStatus` and `OuterBoundary` skip open components, report
-  their gaps and fail if no outline remains. Enclosure requires an inner
-  ring and no free ends. Report `unread` with reasons and mark incomplete
+- The outer-boundary helpers are advice only, with `confidence: simple` for
+  one component with one inner ring and nothing unread, and `undetermined`
+  otherwise. Probe contacts with `UnionStatus` and use `OuterBoundary` to skip
+  open components, report their gaps and fail if no outline remains.
+  Enclosure requires an inner ring and no free ends. Report `unread` with reasons and mark incomplete
   whenever input or contact information was dropped. Pass `gapMm` only when the
   designer explicitly asks to close gaps and gives the length. Never choose
   it or list it in `derived`. Report every bridge.

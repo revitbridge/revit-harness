@@ -1,19 +1,26 @@
 # revit-harness
 
-> **Status: compatibility testing in progress.** The MCP server is being tested
-> with two calling agents, OpenAI Codex and Google Antigravity (`agy`).
-> With Codex, approval forms are shown and a complete task has run on real Revit.
-> In the Antigravity test, the client answered the approval form without showing
-> it. Direct ask mode now falls back to [approval in chat](#approval-in-chat)
-> in that situation. This fallback still needs testing with Antigravity.
-> Other MCP clients are untested.
-
 A standalone Python harness for Revit work with one built-in planner loop, `lean`. Drive the local Revit
 add-in from a terminal, another program, or Python. The harness streams text,
 tool calls, proposed operations and execution reports. It supports
 OpenAI-compatible Chat Completions and Responses endpoints. The `check` and
 `profiles` commands inspect configuration offline.
 To find out whether an install works, run `revit-harness doctor` (see [Verify an install](#verify-an-install)).
+
+## Status
+
+| Area | Status | Verified on | Known limits |
+|---|---|---|---|
+| Direct MCP route, ask mode, structured calls, written code with checks | released in 0.2.0 | - | - |
+| Delegate route | experimental | - | No runs with real calling agents |
+| Calling clients | in this branch, tested | Tuned and measured with two agents, a desktop agent that shows no forms and Codex | Antigravity ran through the 0.2.0 route. It has not been optimised or measured for this version. Expect slower or less reliable runs there. |
+| Chat approval, unattended mode with the monitor, mode choice at startup, designer review of tools | in this branch, tested | Unattended runs on one desktop client that shows no forms | Form clients covered by tests only |
+| Base helpers (catalogue and pins) | in this branch, tested | Checks pass on Revit 2026 (2026.5) | Revit 2024 and 2025 not verified |
+| Room, face and plan circuit loops, offsets | in this branch, tested | Checks pass on Revit 2026.5 | Merge verified only with a room separation line in the project. Plan topology misses elements created in the same uncommitted change. |
+| Outer-boundary helpers (`UnionStatus`, `OuterBoundary`, `PlanFootprint`, `ElementSolids`, `LinkedElements`) | experimental, advice only | Reliable only for a plain ring of walls and columns | Unreliable with interior partitions, U or courtyard plans and wall-to-column gaps. Linked models not verified (no linked test model). |
+| Revit dialogs read from outside the process and answered under a grant | in this branch, tested | Fake windows only | No real dialog verified. The known dialog table covers the save reminder in English and Chinese. |
+| Background rewrite of single-use tools (`generalize`) | in this branch, not verified | - | No real run |
+| Guides | advice only | - | Advisory text for the calling agent, including `outer-boundary` |
 
 ## Install
 
@@ -789,32 +796,42 @@ For a read, set `probe: true`. With `--no-chat-approval` the earlier
 listing and call diagnostics are unchanged.
 
 For a whole slab, see the advisory `outer-boundary` guide in
-`harness_tools` with `kind: guides`. The experimental `UnionStatus` v5
-reports the original gaps, their end elements and lengths in mm.
-`OuterBoundary` v6 requires an inner ring and no free wall ends. A wall
-band ending at columns can be open with zero measured gaps. It skips each
-open component and lists its element `ids` and `gaps` in `skippedComponents`.
-Each gap names its end elements `a` and `b` and its `lengthMm`. If no
-outline remains in `outer`, `failed` is true and `failure` describes the
-gaps and any read errors. Check `unread` for dropped inputs and contact
-errors. Any entry makes `complete` false. Check `partialTop` for stepped
-or cut tops. The larger of the top and mid-height section is used.
+`harness_tools` with `kind: guides`. Experimental `UnionStatus` v6 probes
+contacts. Only exact touch or overlap counts. Without a union the probe
+reports no gaps or failures. Use `OuterBoundary` v7 for the outline.
+
+Only a plain ring of walls and columns is reliable. Both helpers report
+`confidence: simple` for one component with one inner ring and nothing
+`unread`. This count cannot rule out a missing span hidden by partitions
+or a recess. With `confidence: undetermined`, you still get the computed
+status and loops, `complete` is false and `advice` explains the limits.
+Never present that outline as the building's without checking it against
+the walls. You can also use room or circuit loops or ask the designer.
+
+`OuterBoundary` skips and reports open components in `skippedComponents`.
+An enclosed core inside an open perimeter is not the building. If no
+outline remains, `failed` is true and `failure` explains why. Wall-to-column
+gaps show up as unpaired ends and are never measured or bridged. A wall
+band ending at two columns can be open with no measured gaps. Check
+`unread` for omissions including unloaded and nested links, and
+`partialTop` for stepped or cut tops.
 
 Gaps are for the designer to fix. Both helpers leave `gapMm` unset by
 default. Supply it only when the designer explicitly asks to close gaps
 and gives the maximum length. Never choose a length or list it in
 `derived`. Report every bridge in `bridges`, including its end elements
 and length. Longer gaps still cause their components to be skipped.
-`status` and `complete` describe the original perimeter. A bridged
-outline can have `status = "open"`, `complete = false` and `failed = false`.
+`status` describes the original perimeter. A bridged ring can have
+`confidence = "simple"`, `status = "open"`, `complete = false` and `failed = false`.
 
 For a room, `RoomLoops` v2 joins within 0.1 mm and returns `outerLoop`
 flags parallel to the loops. Pass the room's loops and the zero-based
 loop index to `BoundaryOffsetsMm` v2. It returns `mm` in edge order and
 `outerLoop` for that loop. "Outer" means away from the loop's own
 interior. For a hole (`outerLoop = false`) this is toward the room.
-The per-edge offset helpers reject unequal distances on adjacent
-collinear lines and identify both edges, numbered from one.
+For unequal offsets on adjacent collinear lines, the exception names both
+edges (numbered from one) and offsets in mm. The wall width changes there.
+Step the outer face at that point. Do not make the offsets equal.
 
 Each supplied parameter or default can use up to 4000 characters as JSON.
 Each call, including one entry in a batch, can use up to 16000 across its

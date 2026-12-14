@@ -133,23 +133,24 @@ var value = new { referenceM2 = Area(outside) * 0.09290304, levelId = level.Id.V
     exteriorIds = exterior.Select(id => id.Value).ToArray(), width = widths[0] };
 """
 CORNER = """var ends = exterior.Where(w => LocationCurve(w) is Line l && l.Length > Ft(1500))
-    .SelectMany(w => new[] { 0, 1 }.Select(k => (wall: w, end: k, line: (Line)LocationCurve(w)))).ToArray();
+  .SelectMany(w => new[] {0,1}.Select(k => (wall:w, end:k, line:(Line)LocationCurve(w)))).ToArray();
 var corner = (from a in ends from b in ends
-    let p = a.line.GetEndPoint(a.end)
-    let v = p-b.line.GetEndPoint(b.end)
-    where Math.Abs(a.line.Direction.DotProduct(b.line.Direction)) < 1e-6 && new XYZ(v.X,v.Y,0).GetLength() < Ft(10)
-    orderby a.line.Length descending, b.line.Length descending
-    select new { a, b, p }).FirstOrDefault()
-    ?? throw new InvalidOperationException("Need a square corner over 1500 mm.");
+  let p = a.line.GetEndPoint(a.end)
+  let v = p-b.line.GetEndPoint(b.end)
+  where Math.Abs(a.line.Direction.DotProduct(b.line.Direction)) < 1e-6 && new XYZ(v.X,v.Y,0).GetLength() < Ft(10)
+  orderby a.line.Length descending, b.line.Length descending
+  select new { a, b, p }).FirstOrDefault()
+  ?? throw new InvalidOperationException("Need a square corner over 1500 mm.");
+var legs = new[] {corner.a,corner.b};
 """
-SHORTEN = """foreach (var x in new[] { corner.a, corner.b })
+SHORTEN = """foreach (var x in legs)
 {
-    var far = x.line.GetEndPoint(1-x.end);
-    var dir = (far-corner.p).Normalize();
-    var near = corner.p + dir * retreat(dir);
-    WallUtils.DisallowWallJoinAtEnd(x.wall, x.end);
-    ((Autodesk.Revit.DB.LocationCurve)x.wall.Location).Curve =
-        x.end == 0 ? Line.CreateBound(near, far) : Line.CreateBound(far, near);
+  var far = x.line.GetEndPoint(1-x.end);
+  var dir = (far-corner.p).Normalize();
+  var near = corner.p + dir*retreat(dir);
+  WallUtils.DisallowWallJoinAtEnd(x.wall,x.end);
+  ((Autodesk.Revit.DB.LocationCurve)x.wall.Location).Curve =
+    x.end == 0 ? Line.CreateBound(near,far) : Line.CreateBound(far,near);
 }
 document.Regenerate();
 """
@@ -160,30 +161,31 @@ var kind = (BuiltInCategory)symbol.Category.Id.Value == BuiltInCategory.OST_Stru
     ? Autodesk.Revit.DB.Structure.StructuralType.Column : Autodesk.Revit.DB.Structure.StructuralType.NonStructural;
 """
 COLUMN = COLUMN_TYPE + """var elevation = level.ProjectElevation;
-IEnumerable<XYZ> Points(List<Solid> slabs) => slabs.SelectMany(s => s.Edges.Cast<Edge>()).SelectMany(e => e.Tessellate());
+double Reach(List<Solid> slabs,XYZ dir) => slabs.SelectMany(s => s.Edges.Cast<Edge>()).SelectMany(e => e.Tessellate())
+  .Max(p => (p-corner.p).DotProduct(dir));
 var center = corner.p;
-foreach (var x in new[] { corner.a, corner.b })
+foreach (var x in legs)
 {
-    var dir = (x.line.GetEndPoint(1-x.end)-corner.p).Normalize();
-    var other = x.wall.Id == corner.a.wall.Id ? corner.b.wall : corner.a.wall;
-    center += dir*Points(PlanFootprint(other,Transform.Identity,elevation).slabs).Max(p => (p-corner.p).DotProduct(dir));
+  var dir = (x.line.GetEndPoint(1-x.end)-corner.p).Normalize();
+  var other = x.wall.Id == corner.a.wall.Id ? corner.b.wall : corner.a.wall;
+  center += dir*Reach(PlanFootprint(other,Transform.Identity,elevation).slabs,dir);
 }
 var column = document.Create.NewFamilyInstance(center, symbol, level, kind);
 document.Regenerate();
 var plan = PlanFootprint(column, Transform.Identity, elevation);
 bool columnByBox = plan.footprint == "box";
-var points = Points(plan.slabs).ToList();
-double retreat(XYZ dir) => points.Max(p => (p-corner.p).DotProduct(dir)) - Ft(2);
+double retreat(XYZ dir) => Reach(plan.slabs,dir)-Ft(2);
 """
-BOUNDARY = """var result = OuterBoundary(document, level, false);
-var value = new { result.status, result.components, result.complete, result.used, result.skipped, result.unread,
-    result.failed, result.failure, result.skippedComponents, outerCount = result.outer.Count,
-    result.bridges, result.gaps, referenceM2, numbers = result.numbers.Where(kv => kv.Key != "pairs")
-        .ToDictionary(kv => kv.Key, kv => kv.Value) };"""
+# Keep room for the fixture wall ids under the combined source limit.
+BOUNDARY = """var r = OuterBoundary(document, level, false);
+var value = new { r.status, r.confidence, r.advice, r.components, r.complete, r.used, r.skipped, r.unread,
+    r.failed, r.failure, r.skippedComponents, outerCount = r.outer.Count,
+    r.bridges, r.gaps, referenceM2, numbers = r.numbers.Where(p=>p.Key != "pairs").ToDictionary(p=>p.Key,p=>p.Value) };"""
 SHORTENED = CORNER + "double retreat(XYZ dir) => Ft(400);\n" + SHORTEN
-BRIDGED = BOUNDARY.replace("level, false)", "level, false, gapMm: 600)").replace(
+OUTLINE = BOUNDARY.replace(
     "referenceM2,", """referenceM2,
-    verticesMm = result.outer.SelectMany(l => l).Select(c => c.GetEndPoint(0)).Select(p => new[] { Mm(p.X), Mm(p.Y) }).ToArray(),""")
+    verticesMm = r.outer.SelectMany(l => l).Select(c => c.GetEndPoint(0)).Select(p => new[] { Mm(p.X), Mm(p.Y) }).ToArray(),""")
+BRIDGED = OUTLINE.replace("level, false)", "level, false, gapMm: 600)")
 # A fresh level isolates a single ring from the fixture's other enclosed rooms.
 # Shorten one side and keep a stub on the far side of the missing span.
 RING = """var z = new FilteredElementCollector(document).OfClass(typeof(Level)).Cast<Level>().Max(l => l.ProjectElevation) + 100;
@@ -210,7 +212,14 @@ document.Regenerate();
 COLUMN_GAP = RING + "CloseRing(0);\n" + COLUMN_TYPE + """double left = 12, right = 28;
 var columns = new[] { left,right }.Select(x => document.Create.NewFamilyInstance(P(x),symbol,level,kind).Id.Value.ToString()).ToArray();
 document.Regenerate();
-""" + REMOVE_SPAN + BOUNDARY.replace("referenceM2,", "referenceM2, columns,")
+var intact = OuterBoundary(document, level, false);
+var before = new { intact.status, intact.confidence, intact.complete, intact.failed, intact.advice };
+""" + REMOVE_SPAN + BOUNDARY.replace("referenceM2,", "referenceM2, columns, before,")
+OPEN_CORE = RING + """double left = 20, right = left + Ft(400), w = type.Width/2;
+CloseRing(w);
+var coreIds = new[] { Side(P(16,11),P(24,11)), Side(P(24,11-w),P(24,19+w)),
+    Side(P(24,19),P(16,19)), Side(P(16,19+w),P(16,11-w)) }.Select(wall => wall.Id.Value.ToString()).ToArray();
+""" + REMOVE_SPAN + BOUNDARY.replace("referenceM2,", "referenceM2, coreIds,")
 STRAIGHT = RING + """double left = 20, right = left + Ft(400), w = type.Width/2;
 CloseRing(w);
 referenceM2 = (40+2*w)*(30+2*w)*0.09290304;
@@ -222,6 +231,7 @@ CASES = {
     "shortened_corner_bridged": (SHORTENED + BRIDGED, ["OuterBoundary", "LocationCurve"], "bridged"),
     "straight_bridged": (STRAIGHT, ["OuterBoundary"], "straight"),
     "missing_span_between_columns": (COLUMN_GAP, ["OuterBoundary"], "band"),
+    "core_inside_open_perimeter": (OPEN_CORE, ["OuterBoundary"], "core"),
     "deleted_wall": (CORNER + "document.Delete(corner.a.wall.Id);\ndocument.Regenerate();\n" + BOUNDARY,
                      ["OuterBoundary", "LocationCurve"], "deleted"),
     "column_corner": (CORNER + COLUMN + SHORTEN + BOUNDARY.replace(
@@ -232,8 +242,12 @@ SPLIT_EDGE = """var split = LoopOf(0,0,1000,0,2000,0,2000,1000,0,1000);
 var widths = new double[] { 100,200,100,100,100 };
 bool splitRejected = false;
 try { OffsetLoopEach(split,widths); }
-catch (ArgumentException ex) { splitRejected = ex.Message.Contains("Collinear edges 1 and 2"); }
-if (!splitRejected) throw new InvalidOperationException("Expected the two collinear edge numbers.");
+catch (ArgumentException ex) {
+    splitRejected = ex.Message.Contains("Collinear edges 1 and 2") && ex.Message.Contains("100 mm and 200 mm")
+        && ex.Message.Contains("wall width changes") && ex.Message.Contains("outer face needs a step")
+        && ex.Message.Contains("Do NOT make the offsets equal");
+}
+if (!splitRejected) throw new InvalidOperationException("Expected both edges, offsets and the step at the width change.");
 """
 CHECKS = {
     "PlanFootprint": (WALL + """var z = ((Level)document.GetElement(wall.LevelId)).ProjectElevation;
@@ -245,17 +259,23 @@ var value = solids.Any() && solids.All(s => s.Volume != 0);""", [], True),
     "LinkedElements": ("""var links = new FilteredElementCollector(document).OfClass(typeof(RevitLinkInstance))
     .Cast<RevitLinkInstance>().ToList();
 if (!links.Any()) return new { checkDoc, value = new { skip = "not verified: no link in the project" } };
-var count = links.Where(link => link.GetLinkDocument() != null).Sum(link =>
+var direct = links.Where(link => !((RevitLinkType)document.GetElement(link.GetTypeId())).IsNestedLink
+    && link.GetLinkDocument() != null).ToList();
+var count = direct.Sum(link =>
     new FilteredElementCollector(link.GetLinkDocument()).OfCategory(BuiltInCategory.OST_Walls)
         .WhereElementIsNotElementType().ToElementIds().Count);
 if (count == 0) return new { checkDoc, value = new { skip = "not verified: no loaded link with walls" } };
-var rows = LinkedElements(document, BuiltInCategory.OST_Walls).ToList();
-var value = count == rows.Count
+var unread = new List<string>();
+var rows = LinkedElements(document, BuiltInCategory.OST_Walls, unread).ToList();
+var value = count == rows.Count && links.Except(direct).All(l => unread.Any(s => s.StartsWith(l.Id.Value + ": ")))
+    && direct.All(l => new FilteredElementCollector(l.GetLinkDocument()).OfClass(typeof(RevitLinkInstance))
+        .All(child => unread.Contains(l.Id.Value + ":" + child.Id.Value + ": nested link")))
     && rows.Select(x => x.key).Distinct().Count() == rows.Count && rows.All(x => x.transform != null);""", [], True),
     "UnionStatus": (FIXTURE_LEVEL + """var probe = UnionStatus(document, level, false);
-var value = new { probe.status, probe.components, probe.skipped, probe.unread, probe.numbers, probe.failed,
-    probe.failure, probe.skippedComponents, probe.bridges };""", [], "probe"),
-    "OuterBoundary": (BOUNDARY, [], "enclosed"),
+var value = new { probe.status, probe.confidence, probe.advice, probe.complete, probe.components,
+    probe.skipped, probe.unread, probe.numbers, probe.failed, probe.failure, probe.skippedComponents,
+    probe.bridges, probe.remaining, gapCount = probe.gaps.Count };""", [], "probe"),
+    "OuterBoundary": (OUTLINE, [], "enclosed"),
     "LoopRoles": (WALL + f"""var outside = LoopOf({RECT});
 var hole = LoopOf(300,300,700,300,700,700,300,700);
 var island = LoopOf(400,400,600,400,600,600,400,600);
@@ -510,7 +530,7 @@ def gap_difference(value, case):
         mm = gap.get("mm")
         if not number(mm) or mm <= 0:
             return mismatch(path + ".mm", "positive length", mm)
-        target = 400 if case == "straight" else 424
+        target = 400 if case in ("straight", "core") else 424
         if case != "deleted" and abs(mm - target) > 5:
             return mismatch(path + ".mm", f"{target} +/- 5", mm)
         rows.append(dict(a=gap["a"], b=gap["b"], lengthMm=mm))
@@ -546,6 +566,9 @@ def gap_difference(value, case):
 
 
 def band_difference(value):
+    before = dict(status="enclosed", confidence="simple", complete=True, failed=False, advice="")
+    if problem := difference(value.get("before"), before, "value.before"):
+        return problem
     n = value["numbers"]
     for key, expected in (("freeEnds", 0), ("gaps", []), ("loopCount", 1)):
         if n.get(key) != expected:
@@ -561,12 +584,35 @@ def band_difference(value):
         return mismatch("value.failure", "open perimeter with no measured gaps", value.get("failure"))
 
 
+def core_difference(value):
+    ids = value.get("coreIds")
+    if not isinstance(ids, list) or len(ids) != 4 or not all(isinstance(i, str) and i for i in ids) or len(set(ids)) != 4:
+        return mismatch("value.coreIds", "four distinct core wall ids", ids)
+
+    def is_core(component):
+        keys = component.get("ids")
+        return isinstance(keys, list) and len(keys) == len(ids) and all(i in keys for i in ids)
+
+    components = value["components"]
+    if sorted(c["innerRings"] for c in components) != [0, 1] or not any(
+            c["innerRings"] == 1 and is_core(c) for c in components):
+        return mismatch("value.components", "an open perimeter and a closed core", components)
+    skipped = value["skippedComponents"]
+    if len(skipped) != 2 or not any(is_core(c) and c.get("reason") == "inside an open perimeter"
+                                    and c["gaps"] == [] for c in skipped):
+        return mismatch("value.skippedComponents", "closed core inside an open perimeter", skipped)
+    if value.get("used") != []:
+        return mismatch("value.used", [], value.get("used"))
+
+
 def boundary_difference(value, case):
     if not isinstance(value, dict):
         return mismatch("value", "boundary result", value)
-    failed = case in ("shortened", "deleted", "band")
+    failed = case in ("shortened", "deleted", "band", "core")
     bridged = case in ("bridged", "straight")
     status = "open" if failed or bridged else "enclosed"
+    if case == "probe":
+        status = "not united: use OuterBoundary for the outline"
     if value.get("status") != status:
         return mismatch("value.status", status, value.get("status"))
     if not isinstance(value.get("components"), list) or not value["components"]:
@@ -575,8 +621,26 @@ def boundary_difference(value, case):
         return mismatch("value.unread", [], value.get("unread"))
     rings = [c.get("innerRings") for c in value["components"] if isinstance(c, dict)]
     if (len(rings) != len(value["components"]) or any(type(k) is not int or k < 0 for k in rings)
-            or not failed and not any(rings) or case == "band" and rings != [0]):
+            or not failed and case != "probe" and not any(rings) or case == "band" and rings != [0]):
         return mismatch("value.components.innerRings", "ring counts consistent with enclosure", rings)
+    if case == "straight" and rings != [1]:
+        return mismatch("value.components.innerRings", "one plain ring", rings)
+    if case in ("enclosed", "probe") and rings == [1]:
+        return mismatch("value.components.innerRings", "partitioned fixture", rings)
+    confidence = "simple" if rings == [1] else "undetermined"
+    if value.get("confidence") != confidence:
+        return mismatch("value.confidence", confidence, value.get("confidence"))
+    advice = value.get("advice")
+    if confidence == "undetermined":
+        if not isinstance(advice, str) or not all(s in advice for s in (
+                "missing exterior span", "designed recess", "check the outline against the walls",
+                "room or circuit loops", "ask the designer")):
+            return mismatch("value.advice", "outline limitations and alternatives", advice)
+    elif advice != "":
+        return mismatch("value.advice", "", advice)
+    complete = confidence == "simple" and status == "enclosed"
+    if value.get("complete") is not complete:
+        return mismatch("value.complete", complete, value.get("complete"))
     if case != "deleted" and value.get("skipped") != []:
         return mismatch("value.skipped", [], value.get("skipped"))
     n = value.get("numbers")
@@ -611,8 +675,12 @@ def boundary_difference(value, case):
     if not bridged and value.get("bridges") != []:
         return mismatch("value.bridges", [], value.get("bridges"))
     if case == "probe":
-        if n.get("attempted") != 0:
-            return mismatch("value.numbers.attempted", 0, n.get("attempted"))
+        for key, expected in (("attempted", 0), ("gaps", [])):
+            if n.get(key) != expected:
+                return mismatch("value.numbers." + key, expected, n.get(key))
+        for key, expected in (("gapCount", 0), ("remaining", [])):
+            if value.get(key) != expected:
+                return mismatch("value." + key, expected, value.get(key))
         return None
     for key in ("attempted", "done", "skipped", "outerM2", "elapsedMs"):
         if not number(n.get(key)):
@@ -621,8 +689,6 @@ def boundary_difference(value, case):
         return mismatch("value.numbers.attempted", n["done"] + n["skipped"], n["attempted"])
     if status == "enclosed" and n["skipped"] != 0:
         return mismatch("value.numbers.skipped", 0, n["skipped"])
-    if value.get("complete") is not (status == "enclosed"):
-        return mismatch("value.complete", status == "enclosed", value.get("complete"))
     if problem := difference(value.get("outerCount"), 0 if failed else 1, "value.outerCount"):
         return problem
     if case == "band":
@@ -631,6 +697,10 @@ def boundary_difference(value, case):
     elif status == "open":
         if problem := gap_difference(value, case):
             return problem
+        if case == "core" and (problem := core_difference(value)):
+            return problem
+    elif case == "enclosed" and (problem := vertex_difference(value)):
+        return problem
     if failed:
         for key, expected in (("outerM2", 0), ("areasM2", []), ("voidsM2", [])):
             if n.get(key) != expected:
@@ -702,7 +772,7 @@ def figure_difference(value, to):
 
 def difference(actual, expected, path="value"):
     # Only top-level check labels select special comparisons. Nested strings are data.
-    if path == "value" and expected in ("probe", "enclosed", "shortened", "bridged", "straight", "band", "deleted", "column"):
+    if path == "value" and expected in ("probe", "enclosed", "shortened", "bridged", "straight", "band", "core", "deleted", "column"):
         return boundary_difference(actual, expected)
     if path == "value" and expected in ("circuits", "wall_figures"):
         return figure_difference(actual, "centre" if expected == "circuits" else "outer")
@@ -781,7 +851,7 @@ def request(name, document_id, reference=None):
     if document_id is not None:
         guard += 'if (checkDoc != ' + json.dumps(document_id) + ') return new { changed = true };\n'
     if name in BOUNDARIES:
-        guard += fixture_guard(reference, case in ("straight", "band"))
+        guard += fixture_guard(reference, case in ("straight", "band", "core"))
         if case in ("column", "band"):
             guard += f"var columnTypeId = new ElementId({reference.get('columnTypeId') or -1}L);\n"
     return {"task": "Check base helper " + name, "probe": True, "uses": [name, *extra] if name in CHECKS else extra,
@@ -826,7 +896,8 @@ def boundary_report(value, reference):
     numbers = numbers if isinstance(numbers, dict) else {}
     keys = ("attempted", "done", "skipped", "bottomFaces", "seamEdges", "loopCount",
             "elementsCutAtBottom", "footprints", "gaps", "outerM2", "gridDifferencePct", "elapsedMs")
-    return {"status": None, "components": None, "gaps": None, "bridges": None, "skippedComponents": None, "unread": None,
+    return {"status": None, "confidence": None, "advice": None, "complete": None,
+            "components": None, "gaps": None, "bridges": None, "skippedComponents": None, "unread": None,
             "failed": None, "failure": None, "outerCount": None,
             "referenceM2": reference["referenceM2"], **row, "numbers": dict.fromkeys(keys) | numbers}
 
@@ -864,7 +935,7 @@ async def run(service):
             reason = value["skip"]
             print("NOT RUN", name, reason, flush=True)
             continue
-        if expected == "bridged" and isinstance(value, dict):
+        if expected in ("enclosed", "bridged") and isinstance(value, dict):
             value["expectedVerticesMm"] = reference["verticesMm"]
         problem = problem or difference(value, expected)
         if not problem and name == "room_reference":

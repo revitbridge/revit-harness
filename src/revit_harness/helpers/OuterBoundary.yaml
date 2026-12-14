@@ -1,16 +1,16 @@
 name: OuterBoundary
-version: 6
+version: 7
 status: experimental
-signature: "(string status, List<CurveLoop> outer, List<(CurveLoop loop, double areaM2)> voids, List<object> used, List<string> skipped, List<object> bridges, bool complete, List<object> components, List<object> gaps, Dictionary<string, object> numbers, List<object> skippedComponents, bool failed, string failure, List<string> unread) OuterBoundary(Document d, Level level, bool includeLinks = false, double? gapMm = null)"
-summary: "Experimental: return enclosed slab outlines and report open components, bridging only at the designer's request with their stated length."
-returns: "Original status and completeness, enclosed loops, voids, used and skipped ids, bridges, components, gaps and measurements. unread lists dropped inputs and reasons and makes complete false. skippedComponents lists open groups. No outline means failed with a reason."
+signature: "(string status, List<CurveLoop> outer, List<(CurveLoop loop, double areaM2)> voids, List<object> used, List<string> skipped, List<object> bridges, bool complete, List<object> components, List<object> gaps, Dictionary<string, object> numbers, List<object> skippedComponents, bool failed, string failure, List<string> unread, string confidence, string advice) OuterBoundary(Document d, Level level, bool includeLinks = false, double? gapMm = null)"
+summary: "Experimental: use the slab outline as advice, reliable only for a plain ring of walls and columns (confidence: simple)."
+returns: "Original status, loops, voids, ids, gaps, bridges and measurements. One component with one inner ring and nothing unread gives simple confidence. Otherwise confidence is undetermined, complete is false and advice explains how to check the loops. skippedComponents includes open parts and enclosed parts inside them. No outline means failed. Wall-to-column gaps appear as unpaired ends and are never measured or bridged."
 units: "Optional designer-specified gapMm and lengths in mm, areas in m2, native curves in feet."
 tags: [outer, boundary, whole, slab, gaps, linked, columns, solid, union, walls, floor]
-applies_when: ["Find enclosed slab outlines and report gaps at linked columns by solid union"]
-not_for: ["mesh outlines"]
+applies_when: ["Check a whole slab against a plain ring of walls and columns (confidence: simple)", "Bridge wall ends only at the designer's request and stated length"]
+not_for: ["Interior partitions, U-shaped or courtyard plans", "Wall-to-column gaps", "Unloaded or nested links", "An enclosed part inside an open perimeter is not the building", "Mesh outlines"]
 needs: [UnionStatus]
 body: |-
-  (string status, List<CurveLoop> outer, List<(CurveLoop loop, double areaM2)> voids, List<object> used, List<string> skipped, List<object> bridges, bool complete, List<object> components, List<object> gaps, Dictionary<string, object> numbers, List<object> skippedComponents, bool failed, string failure, List<string> unread) OuterBoundary(Document d, Level level, bool includeLinks = false, double? gapMm = null)
+  (string status, List<CurveLoop> outer, List<(CurveLoop loop, double areaM2)> voids, List<object> used, List<string> skipped, List<object> bridges, bool complete, List<object> components, List<object> gaps, Dictionary<string, object> numbers, List<object> skippedComponents, bool failed, string failure, List<string> unread, string confidence, string advice) OuterBoundary(Document d, Level level, bool includeLinks = false, double? gapMm = null)
   {
     var start = DateTime.UtcNow;
     Solid Union(Solid a, Solid b)
@@ -20,33 +20,13 @@ body: |-
     }
     var probe = UnionStatus(d,level,includeLinks,unite: Union,gapMm: gapMm);
     var numbers = probe.numbers;
-    var parts = probe.parts;
-    var used = probe.used;
-    var points = used.SelectMany(i => parts[i].rings.SelectMany(r => r));
-    if (probe.bridges.Any()) points = points.Concat(probe.outer.SelectMany(l => l.Select(c => c.GetEndPoint(0))));
-    var vertices = points.OrderBy(p => p.X).ThenBy(p => p.Y).ToList();
-    double Cross(XYZ a, XYZ b) => a.X*b.Y - a.Y*b.X;
-    IEnumerable<XYZ> Half(IEnumerable<XYZ> points)
-    {
-      var stack = new XYZ[vertices.Count];
-      int count = 0;
-      foreach (var p in points)
-      {
-        while (count >= 2 && Cross(stack[count-1] - stack[count-2], p - stack[count-1]) <= 0) count--;
-        stack[count++] = p;
-      }
-      return stack.Take(count-1);
-    }
-    var hull = Half(vertices).Concat(Half(vertices.AsEnumerable().Reverse())).ToList();
-    numbers["hullM2"] = Math.Abs(hull.Select((p,i) => Cross(p - hull[0], hull[(i+1)%hull.Count] - hull[0])).Sum()) * 0.04645152;
-    numbers["roomsM2"] = new FilteredElementCollector(d).OfCategory(BuiltInCategory.OST_Rooms).OfType<SpatialElement>()
-      .Where(r => r.LevelId == level.Id && r.Area > 0).Sum(r => r.Area) * 0.09290304;
-    numbers["elapsedMs"] = (DateTime.UtcNow-start).TotalMilliseconds;
-    bool complete = probe.status == "enclosed" && probe.skipped.Count == 0 && probe.skippedComponents.Count == 0 && probe.unread.Count == 0 && !probe.failed;
-    var refs = used.Select(i => new { id = parts[i].key, parts[i].byBox, parts[i].footprint, parts[i].cutAtBottom, parts[i].partialTop }).Distinct().Cast<object>().ToList();
-    return (probe.status,probe.outer,probe.voids,refs,probe.skipped,probe.bridges,complete,probe.components,probe.remaining,numbers,
-      probe.skippedComponents,probe.failed,probe.failure,probe.unread);
+    numbers["roomsM2"]=new FilteredElementCollector(d).OfCategory(BuiltInCategory.OST_Rooms).OfType<SpatialElement>()
+      .Where(r=>r.LevelId == level.Id && r.Area > 0).Sum(r=>r.Area) * 0.09290304;
+    numbers["elapsedMs"]=(DateTime.UtcNow-start).TotalMilliseconds;
+    var refs = probe.used.Select(i=>probe.parts[i]).Select(p=>new { id = p.key, p.byBox, p.footprint, p.cutAtBottom, p.partialTop }).Distinct().Cast<object>().ToList();
+    return (probe.status,probe.outer,probe.voids,refs,probe.skipped,probe.bridges,probe.complete,probe.components,probe.remaining,numbers,
+      probe.skippedComponents,probe.failed,probe.failure,probe.unread,probe.confidence,probe.advice);
   }
 example: |-
   var result = OuterBoundary(document, level, true);
-  return new { result.status, result.complete, result.failed, result.failure, result.unread, result.skippedComponents, result.gaps, result.bridges, result.numbers };
+  return new { result.status, result.confidence, result.advice, result.complete, result.failed, result.failure, result.unread, result.skippedComponents, result.gaps, result.bridges, result.numbers };

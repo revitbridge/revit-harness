@@ -27,7 +27,7 @@ PINS = {"Ft": 1, "Pt": 1}
 LIBRARY = "trusted library source"
 ORIGINAL = set("ArcOf AreaM2 ById CurveInfo DuplicateType Ft IdOf LevelByName LocationCurve LoopFrom LoopOf "
                "MaterialByName Mm OffsetLoop Pt SetSingleLayer TypeByName WallLines".split())
-VERSIONS = {"SetSingleLayer": 2, "OffsetLoopEach": 3, "OffsetLoopEachOn": 2, "UnionStatus": 5, "OuterBoundary": 6,
+VERSIONS = {"SetSingleLayer": 2, "OffsetLoopEach": 4, "OffsetLoopEachOn": 3, "UnionStatus": 6, "OuterBoundary": 7, "LinkedElements": 2,
             "CircuitLoops": 2, "PlanFootprint": 2, "RoomLoops": 2, "BoundaryOffsetsMm": 2}
 ROOM_REFERENCE = dict(referenceM2=100.0, levelId=23, exteriorIds=list(range(101, 115)), width=200 / 304.8,
                       verticesMm=[[0, 0], [10000, 0], [10000, 10000], [0, 10000]])
@@ -51,6 +51,7 @@ SHIPPED_BODIES = {
     ("JoinLoop", 1): "6d65d44f3db07f85e7c43ef080db97e37b14d54f38d853b8b4b3130c3e11719d",
     ("LevelByName", 1): "4ac32d3b79a71f0e2f8b77933e44b494cd8588f8f1355e18c6e56d19eedb9c41",
     ("LinkedElements", 1): "38f7feb465769aa019320d9e23e82ff3d9b74b83dc945496c22c3aee0c9957e6",
+    ("LinkedElements", 2): "76c64984e2d64f48470646d89573c6ad60c2e449fe5488f6f568fdb7fc83b0ea",
     ("LocationCurve", 1): "755f510440de9515e41a79bf2be69100d806b92128ce7ab66ca686ed6c0d8fb5",
     ("LoopFrom", 1): "7913b9a54021e5f35714687feee14f049783e0f31f1efcdb000aea50e9cd675f",
     ("LoopOf", 1): "a27dbeda31ac8830d75064d063b21026d56d8efb6ba33d6882fb8eece27c4519",
@@ -63,8 +64,10 @@ SHIPPED_BODIES = {
     ("OffsetLoopEach", 1): "f199c2b2475f0e3eb49998a312e89e63d049fc905122d75578b0b5afa59eb805",
     ("OffsetLoopEach", 2): "08608a6f5bb77a3c67dcc40871e43a234ff761d213d168c0416bb7a482d64f37",
     ("OffsetLoopEach", 3): "9c0114d480fa13b3ba2b49c7f0988df1c978301169a0fb85040417a082ebed3f",
+    ("OffsetLoopEach", 4): "9c0114d480fa13b3ba2b49c7f0988df1c978301169a0fb85040417a082ebed3f",
     ("OffsetLoopEachOn", 1): "0fb09a4f3dd72cd7779997a5e63496e72c717dc4256f850d7f40efa1de0a8062",
     ("OffsetLoopEachOn", 2): "fd843af361b47871d201bf7088bc7cff6509875ab738f07df92d359dabf60c17",
+    ("OffsetLoopEachOn", 3): "92949a8a9bc4ac826b5acd09c9b8983bc51c391dfc17dfc525996a69c304ad43",
     ("OffsetLoopOn", 1): "fd90af5727dcc3753b3d11b94f38815eabff71a2f4b87bacadbba29e88bd3b69",
     ("OuterBoundary", 1): "99f02b90a44c53e8886456493171f9b50d2819d48e292c4d06573b627ebbc4eb",
     ("OuterBoundary", 2): "deb55229c3c7625dcbfb8123d4d713a3cdf0d113a112d23ba7ae15504e5fb239",
@@ -72,6 +75,7 @@ SHIPPED_BODIES = {
     ("OuterBoundary", 4): "6566813e0fb59aa66158804b4486923eee0441fc3e5b0e5a67c8f30d6af250d9",
     ("OuterBoundary", 5): "0419bf94ba2f07bc9339d09c9c6d118775281ca37cb1a60f851833a54171ba68",
     ("OuterBoundary", 6): "1ed91603e49c792e5dfce5a6168fff5fe4984bfa238733ba7044f1260929d40d",
+    ("OuterBoundary", 7): "245abb65ce84e5cb3e14087cfe98619cd594c46e94c5402ca3901194b67fcd84",
     ("PlanFootprint", 1): "8f89f9919c902a0dab021a024e6ae62c4d01300db7649594a54974af215feb2d",
     ("PlanFootprint", 2): "a8f84543be0e959cb6586e8c45c72c1e9480ecb360b8ac84a7c23d0f9a41f674",
     ("Pt", 1): "857ace68767958118791e108142f72bc592b98d671903954ebb2b338807b4f28",
@@ -88,6 +92,7 @@ SHIPPED_BODIES = {
     ("UnionStatus", 3): "759b55f238feaeab4a14c24756a3790b453aef7a4ecdf7f51f51d86aa3bb54c7",
     ("UnionStatus", 4): "f89eaafc477519c5973e76c408f2af4f8ee3531e65419003d26806d803e179df",
     ("UnionStatus", 5): "d8fded1f647575bba64def44c363237aa41f043fd7b03cce1f5056632e78e6c8",
+    ("UnionStatus", 6): "365f5df8c89ec0f6cc3d5bb15e9920f12201e5ab949e2b082a988ea4188c805f",
     ("WallLines", 1): "13474c30465ed4c7fca0a509fd93790ed4b3da8a741fb9d1d29a4b2cfebfd8dd",
 }
 
@@ -138,7 +143,7 @@ def test_geometry_helpers_have_pinned_v1_bodies_and_rollback_checks():
 def test_boundary_checks_fit_and_keep_deletion_out_of_caller_probes():
     from scripts import check_helpers
 
-    isolated = {"straight_bridged", "missing_span_between_columns"}
+    isolated = {"straight_bridged", "missing_span_between_columns", "core_inside_open_perimeter"}
     assert set(check_helpers.CASES) == {"shortened_corner", "shortened_corner_bridged", "deleted_wall", "column_corner", *isolated}
     assert check_helpers.BOUNDARIES == {"OuterBoundary", *check_helpers.CASES}
     for name in check_helpers.BOUNDARIES:
@@ -152,14 +157,14 @@ def test_boundary_checks_fit_and_keep_deletion_out_of_caller_probes():
         elif name in check_helpers.CASES:
             pins["LocationCurve"] = 1
             assert "var ends = exterior.Where" in source.body
-        assert req["probe"] and source.pins == dict(pins, PlanFootprint=2, UnionStatus=5, OuterBoundary=6)
+        assert req["probe"] and source.pins == dict(pins, LinkedElements=2, PlanFootprint=2, UnionStatus=6, OuterBoundary=7)
         arg = ", gapMm: 600" if name.endswith("_bridged") else ""
         assert f"OuterBoundary(document, level, false{arg});" in source.body
-        assert "result.failed, result.failure, result.skippedComponents, outerCount = result.outer.Count" in source.body
+        assert "r.failed, r.failure, r.skippedComponents, outerCount = r.outer.Count" in source.body
         assert source.body.index('checkDoc != "fixture"') < source.body.index("var outlineIds")
         assert source.body.index("double referenceM2 = 100.0d") < source.body.index("OuterBoundary(")
         assert "outlineIds.Select(" in source.body and "w.LevelId.Value !=" in source.body and "w.Width" in source.body
-        assert "result.bridges, result.gaps, referenceM2" in source.body
+        assert "r.bridges, r.gaps, referenceM2" in source.body
         assert helpers.pinned(source.pins) == source.functions
         assert sandbox.review(source.code) == (True, [])
         assert not written_code._probe_effect(source.code)
@@ -201,6 +206,15 @@ def test_previous_defaults_keep_their_whole_dependency_graph():
                   dict(OffsetLoopEach=2, OffsetLoop=1, Ft=1), dict(OffsetLoopEachOn=1, OffsetLoopOn=1, Ft=1),
                   dict(BoundaryOffsetsMm=1, Mm=1)):
         assert helpers.Source("", helpers.pinned(saved)).pins == saved
+
+
+def test_pre_advice_boundary_and_offset_pins_keep_the_old_contracts():
+    pins = dict.fromkeys(["ElementSolids", "LinkedElements", "FaceLoops", "Ft", "Mm"], 1)
+    previous = helpers.pinned(dict(pins, PlanFootprint=2, UnionStatus=5, OuterBoundary=6))
+    assert all("confidence" not in h.signature for h in previous)
+    offsets = helpers.pinned(dict(OffsetLoopEach=3, OffsetLoopEachOn=2, OffsetLoopOn=1, Ft=1))
+    assert "require equal offsets" in offsets[-2].body
+    assert offsets[-1].body == ITEMS["OffsetLoopEach"].body
 
 
 def test_previously_saved_footprint_helpers_remain_pinned_but_are_never_the_default():
@@ -323,9 +337,13 @@ def test_collinear_offsets_reject_unequal_neighbours_including_the_wraparound():
     body = ITEMS["OffsetLoopEachOn"].body
     assert "(i+1) % edges.Length" in body and "mm[i] != mm[j]" in body
     assert body.index("Collinear edges {i+1} and {j+1}") < body.index("CurveLoop.CreateViaOffset")
+    assert "{mm[i]} mm and {mm[j]} mm" in body and "require equal offsets" not in body
     for name in ("OffsetLoopEach", "OffsetLoopEachOn"):
         code = checks.CHECKS[name][0]
         assert "100,200" in code and f"{name}(split,widths" in code and "Collinear edges 1 and 2" in code
+        assert "100 mm and 200 mm" in code
+        for phrase in ("wall width changes", "outer face needs a step", "Do NOT make the offsets equal"):
+            assert phrase in code and phrase in body
 
 
 def test_room_sources_follow_tolerant_joins_and_offsets_explain_holes():
@@ -350,12 +368,13 @@ def test_boundary_reads_all_bottom_faces_and_keeps_one_pre_bridge_status():
     assert "Contains(main.points,x.points[0])" in body
     assert "Scan(rings,y)" in body and "(xs[0]+xs[1])/2" in body
     assert "e.LevelId == level.Id" not in body and "t.OfPoint(b).Z <= z + tol" in body
-    assert body.index("x.group.All(i => Inside(y.points,i))") < body.index("main.loop.ToArray()")
+    assert body.index("x.group.All(i=>Inside(y.points,i))") < body.index("main.loop.ToArray()")
     assert "Crossings(main.points,a-prev*eps,cap.Direction)" in body
-    assert body.index("string status = Read()") < body.index("options.OrderBy(x => x.mm)") < body.index("!Read()")
+    assert body.index("string status = Read()") < body.index("options.OrderBy(x=>x.mm)") < body.index("!Read()")
     for key in ("preliminary", "finalStatus", "ring ="):
         assert key not in body + ITEMS["OuterBoundary"].body
-    assert 'probe.status == "enclosed" && probe.skipped.Count == 0 && probe.skippedComponents.Count == 0' in ITEMS["OuterBoundary"].body
+    assert 'simple && status == "enclosed" && skipped.Count == 0 && skippedComponents.Count == 0' in body
+    assert "probe.complete" in ITEMS["OuterBoundary"].body
 
 
 def test_enclosure_needs_an_inner_ring_and_no_free_ends_on_each_read():
@@ -367,6 +386,8 @@ def test_enclosure_needs_an_inner_ring_and_no_free_ends_on_each_read():
     assert "open.Add(main.u)" in decision and "open.Add(owner[end.index])" in decision
     band = boundary_sample("band")
     assert checks.matches(band, "band")
+    assert band["confidence"] == "undetermined" and band["before"]["confidence"] == "simple"
+    assert not checks.matches(dict(band, before=dict(band["before"], confidence="undetermined")), "band")
     assert band["numbers"]["freeEnds"] == 0 and not band["gaps"]
     for field, wrong in (("status", "enclosed"), ("complete", True), ("failed", False), ("outerCount", 1),
                          ("columns", ["42", "42"]), ("skippedComponents", [])):
@@ -385,28 +406,39 @@ def test_read_omissions_are_visible_even_when_an_outline_remains():
         assert reason in body
         assert not checks.matches(dict(boundary_sample("enclosed"), unread=["42: " + reason]), "enclosed")
     assert "failed && unread.Count > 0" in body and 'string.Join("; ",unread)' in body
-    assert "probe.unread.Count == 0" in ITEMS["OuterBoundary"].body
+    assert "components.Count == 1 && innerRings == 1 && unread.Count == 0" in body
     assert "probe.failure,probe.unread" in ITEMS["OuterBoundary"].body
+
+
+def test_link_omissions_are_reported_once_across_categories():
+    body = ITEMS["LinkedElements"].body
+    boundary = ITEMS["UnionStatus"].body
+    assert boundary.index("includeLinks ? LinkedElements(d,c,c == cats[0] ? unread : null)") < boundary.index("yield return")
+    assert "type.IsNestedLink" in body and 'id + ": nested link"' in body
+    assert 'doc == null) { unread?.Add(id + ": unloaded link"); continue;' in body
+    assert "child in Links(doc)" in body and 'id + ":" + child.Id.Value + ": nested link"' in body
+    assert body.index("type.IsNestedLink") < body.index("doc == null") < body.index("link.GetTotalTransform()")
+    assert "yield return" not in body and body.index("child in Links(doc)") < body.index("return direct.SelectMany")
 
 
 def test_open_components_exclude_only_their_own_loops_and_voids_after_any_merges():
     body = ITEMS["UnionStatus"].body
     assert "outer.Count == 1" not in body
     assert "open.Add(owner[end.index])" in body
-    assert body.index("owner[k] = u") < body.index("var skippedComponents = open.Select")
+    assert body.index("owner[k] = u") < body.index("var skippedComponents =")
     assert "ids = Ids(u)" in body and "owner[p.i] == u || owner[p.j] == u" in body
-    filtered = body.index("outer.Where(x => !open.Contains(x.u))")
-    for step in ("outer.SelectMany(x => x.holes)", "bool failed = outer.Count == 0", "outer.Sum(o => o.areaM2)"):
+    filtered = body.index("outer.Where(x=>!open.Contains(x.u)")
+    for step in ("outer.SelectMany(x=>x.holes)", "bool failed = unite != null && outer.Count == 0", "outer.Sum(o=>o.areaM2)"):
         assert filtered < body.index(step)
-    assert "pending.Select(p => p.gap)" in body and "used.Where(i => !open.Contains(owner[i]))" in body
-    assert '["gaps"] = gaps.Select' in body and "p.mm" in body
+    assert "pending.Select(p=>p.gap)" in body and "used.Where(i=>!open.Contains(owner[i]))" in body
+    assert '["gaps"]=gaps.Select' in body and "p.mm" in body
     assert "probe.skippedComponents,probe.failed,probe.failure" in ITEMS["OuterBoundary"].body
 
 
 def test_bridge_limit_is_optional_finite_and_inclusive_and_each_gap_is_reported():
     body = ITEMS["UnionStatus"].body
     assert "gapMm is double limit && (!(limit >= 0) || double.IsInfinity(limit))" in body
-    guard = body.index("unite == null || !gapMm.HasValue || mm > gapMm.Value || row.a == row.b")
+    guard = body.index("!gapMm.HasValue || mm > gapMm.Value || row.a == row.b")
     assert guard < body.index("LeaveOpen(); continue;") < body.index("var bridge =") < body.index("bridges.Add(row)")
     assert "gapMm: gapMm" in ITEMS["OuterBoundary"].body
     assert "details.Add(" in body and "shortest {details[0]}, longest {details[count-1]}" in body
@@ -443,9 +475,9 @@ def test_column_geometry_and_box_fallback_in_fixture_and_helper():
     probe = ITEMS["UnionStatus"].body
     assert "PlanFootprint(e,t,z)" in probe and "foreach (var s in slabs)" in probe
     assert "mm > gapMm.Value || row.a == row.b" in probe
-    assert 'footprints.Count(p => p.cutAtBottom)' in probe
-    assert 'footprint == "box"' in probe and "parts[i].cutAtBottom" in ITEMS["OuterBoundary"].body
-    assert "parts[i].byBox" in ITEMS["OuterBoundary"].body
+    assert 'footprints.Count(p=>p.cutAtBottom)' in probe
+    assert 'footprint == "box"' in probe and "probe.used.Select(i=>probe.parts[i])" in ITEMS["OuterBoundary"].body
+    assert "p.byBox, p.footprint, p.cutAtBottom, p.partialTop" in ITEMS["OuterBoundary"].body
 
 
 def test_clean_fixture_uses_unique_wall_level_and_independent_room_outline():
@@ -501,12 +533,13 @@ def boundary_sample(case):
     elif case in ("shortened", "bridged"):
         gaps = [dict(a="42", b="43", lengthMm=424.264)]
         summary = "1 gap, shortest 424.26 mm between elements 42 and 43, longest 424.26 mm between elements 42 and 43"
-    elif case == "straight":
+    elif case in ("straight", "core"):
         gaps = [dict(a="42", b="43", lengthMm=400)]
+        summary = "1 gap, shortest 400 mm between elements 42 and 43, longest 400 mm between elements 42 and 43"
     else:
         gaps = []
         summary = "0 measured gaps"
-    failed = case in ("shortened", "deleted", "band")
+    failed = case in ("shortened", "deleted", "band", "core")
     status = "open" if gaps or failed else "enclosed"
     failure = (f"The model's perimeter is open ({summary}) and closing gaps requires the designer's instruction and a length."
                if failed else "")
@@ -516,14 +549,82 @@ def boundary_sample(case):
                    outside=0, roomsM2=80, outerM2=0 if failed else 100, areasM2=[] if failed else [100], voidsM2=[],
                    hullM2=105, gridDifferencePct=None if failed else -0.3, elapsedMs=12.5, freeEnds=2 * len(gaps),
                    gaps=[dict(a=g["a"], b=g["b"], mm=g["lengthMm"]) for g in gaps])
-    return dict(status=status, components=[dict(ids=ids, count=len(ids), innerRings=0 if failed else 1)],
-                complete=status == "enclosed", skipped=[], unread=[], columns=ids[:2],
+    components = [dict(ids=ids, count=len(ids), innerRings=0 if failed else 1 if case == "straight" else 7)]
+    skipped = [dict(ids=ids, gaps=gaps)] if failed else []
+    extra = {}
+    if case == "core":
+        core = ["51", "52", "53", "54"]
+        extra["coreIds"] = core
+        components.append(dict(ids=core, count=4, innerRings=1))
+        skipped.append(dict(ids=core, gaps=[], reason="inside an open perimeter"))
+        numbers["loopCount"] = 3
+    if case == "band":
+        extra["before"] = dict(status="enclosed", confidence="simple", complete=True, failed=False, advice="")
+    if case == "probe":
+        status = "not united: use OuterBoundary for the outline"
+        numbers.update(attempted=0, done=0)
+        extra.update(remaining=[], gapCount=0)
+    advice = ("The outline was computed but on a level with interior partitions or several parts this helper cannot tell a "
+              "missing exterior span from a designed recess, so check the outline against the walls before using it, "
+              "use room or circuit loops, or ask the designer.")
+    return dict(status=status, components=components, confidence="simple" if case == "straight" else "undetermined",
+                advice="" if case == "straight" else advice, complete=False, skipped=[], unread=[], columns=ids[:2],
                 columnId="42", columnByBox=False, used=[] if failed else [{"id": "42", "byBox": False}],
                 failed=failed, failure=failure, outerCount=0 if failed else 1,
-                skippedComponents=[dict(ids=ids, gaps=gaps)] if failed else [],
+                skippedComponents=skipped,
                 gaps=gaps if failed else [], bridges=gaps if case in ("bridged", "straight") else [],
                 verticesMm=ROOM_REFERENCE["verticesMm"], expectedVerticesMm=ROOM_REFERENCE["verticesMm"],
-                referenceM2=100.0, numbers=numbers)
+                referenceM2=100.0, numbers=numbers, **extra)
+
+
+def test_partitioned_fixture_keeps_the_outline_but_needs_a_check():
+    from scripts import check_helpers as checks
+
+    body = ITEMS["UnionStatus"].body
+    assert "innerRings += inner.Count" in body and "outside = innerRings = 0" in body
+    assert 'simple ? "simple" : "undetermined"' in body
+    assert "probe.confidence,probe.advice" in ITEMS["OuterBoundary"].body
+    for name in ("UnionStatus", "OuterBoundary"):
+        assert all(key in ITEMS[name].signature for key in ("string confidence", "string advice", "bool complete"))
+    value = boundary_sample("enclosed")
+    assert checks.matches(value, "enclosed") and value["advice"] in body
+    for key, wrong in (("confidence", "simple"), ("complete", True), ("advice", ""), ("verticesMm", []), ("outerCount", 0)):
+        assert not checks.matches(dict(value, **{key: wrong}), "enclosed")
+    simple = boundary_sample("straight")
+    assert checks.matches(simple, "straight")
+    assert not checks.matches(dict(simple, confidence="undetermined"), "straight")
+    assert not checks.matches(dict(simple, components=simple["components"] * 2), "straight")
+
+
+def test_contact_probe_reports_no_gaps_or_failure_without_union():
+    from scripts import check_helpers as checks
+
+    body = ITEMS["UnionStatus"].body
+    assert "var mid = (a+b)*0.5" in body
+    assert body.index("rings.Count(r=>Contains(r,mid))%2 == 1") < body.index("ends.Add(")
+    value = boundary_sample("probe")
+    probe = body[body.index("if (unite == null)"):body.index("options.Add(")]
+    assert probe.index(value["status"]) < probe.index("ends.Clear();")
+    assert checks.matches(value, "probe")
+    for key, wrong in (("failed", True), ("failure", "open"), ("status", "enclosed"), ("skippedComponents", [{}]),
+                       ("gapCount", 1), ("remaining", [{}]), ("complete", True)):
+        assert not checks.matches(dict(value, **{key: wrong}), "probe")
+    assert not checks.matches(dict(value, numbers=dict(value["numbers"], gaps=[{}])), "probe")
+
+
+def test_core_inside_an_open_perimeter_is_reported_and_excluded():
+    from scripts import check_helpers as checks
+
+    body = ITEMS["UnionStatus"].body
+    assert body.index("Hull(Vertices(Members(u)))") < body.index("x.points.All(p=>Contains(hull,p))")
+    assert body.index("open.Add(x.u)") < body.index('reason = "inside an open perimeter"') < body.index("bool failed =")
+    value = boundary_sample("core")
+    assert checks.matches(value, "core")
+    band, core = value["skippedComponents"]
+    for key, wrong in (("failed", False), ("outerCount", 1), ("used", [dict(id="51")]),
+                       ("skippedComponents", [band]), ("skippedComponents", [band, dict(core, reason="open")]),
+                       ("skippedComponents", [band, dict(core, ids=band["ids"])])):
+        assert not checks.matches(dict(value, **{key: wrong}), "core")
 
 
 @pytest.mark.parametrize("case", ["enclosed", "shortened", "bridged", "deleted", "column"])
@@ -698,10 +799,11 @@ def test_boundary_runner_prints_measurements_or_skip_reason(mode, monkeypatch, r
         for name in checks.BOUNDARIES:
             line = next(line for line in lines if line.startswith(mode.upper() + " " + name + " "))
             row = json.loads(line.split(" ", 2)[2])
-            assert {"status", "components", "gaps", "bridges", "referenceM2", "skippedComponents", "failed", "failure"} <= row.keys()
+            assert {"status", "confidence", "complete", "advice", "components", "gaps", "bridges", "referenceM2",
+                    "skippedComponents", "failed", "failure"} <= row.keys()
             assert {"attempted", "done", "skipped", "gaps", "outerM2", "gridDifferencePct", "elapsedMs"} <= row["numbers"].keys()
             assert {"bottomFaces", "seamEdges", "loopCount", "footprints", "elementsCutAtBottom"} <= row["numbers"].keys()
-            failed = name in ("shortened_corner", "deleted_wall", "missing_span_between_columns")
+            failed = name in ("shortened_corner", "deleted_wall", "missing_span_between_columns", "core_inside_open_perimeter")
             assert row["failed"] is failed and row["referenceM2"] == 100
             assert row["numbers"]["outerM2"] == (0 if failed else 100)
             if name == "shortened_corner_bridged":
@@ -1128,8 +1230,11 @@ async def test_writer_and_twelve_helper_monitor(monitored, model, level_counts):
     # The twelve largest now exceed the combined limit. Exercise both the refusal
     # and the largest functions that fit together with their dependencies.
     largest = sorted(ITEMS, key=lambda n: -len(ITEMS[n].body))
-    names = []
+    # Keep the outer-boundary dependency graph in the fitting set as its wrapper shrinks.
+    names = ["OuterBoundary"]
     for name in largest:
+        if name in names:
+            continue
         candidate = helpers.Source(code, helpers.catalogue.resolve([*names, name]))
         if len(candidate.code) <= cards.COMBINED_CHARS:
             names.append(name)

@@ -1,9 +1,9 @@
 name: OffsetLoopEach
-version: 3
+version: 4
 status: experimental
 signature: "CurveLoop OffsetLoopEach(CurveLoop loop, IList<double> mm)"
 summary: "Experimental: offset horizontal edges including arcs by individual distances, positive outward for either winding, using OffsetLoopEachOn for other planes."
-returns: "Closed loop where Revit can trim the curves. Unequal distances on adjacent collinear lines raise an exception naming both one-based edges."
+returns: "Closed loop where Revit can trim the curves. At a wall width change, the exception names both collinear edges (one-based) and their offsets in mm. Step the outer face there. Do not make the offsets equal."
 units: "Signed distances in mm, native curves in feet."
 tags: [loop, offset, wall, width, boundary, parallel]
 applies_when: ["Expand an outline by the individual wall widths"]

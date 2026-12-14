@@ -4,6 +4,15 @@
 
 ### Changed
 
+- The README lists verification and limits by feature. `UnionStatus` v6,
+  `OuterBoundary` v7 and `outer-boundary` v5 give advice for plain rings
+  and flag undetermined outlines as incomplete. The probe reports no
+  perimeter failures. Covered wall ends and enclosed cores inside open
+  perimeters are excluded. `LinkedElements` v2 can report unloaded and
+  nested links in `unread`.
+- `OffsetLoopEach` v4, `OffsetLoopEachOn` v3 and `reference-geometry` v6
+  explain the step needed at a wall width change. The error identifies
+  both edges and both offsets in mm.
 - `CircuitLoops` and `BoundaryOffsetsMm` probes measure committed circuits.
   An optional fixture separation line enables the merge checks. Both loop
   helpers and `reference-geometry` v5 explain when new boundaries become visible.

@@ -7,12 +7,12 @@ rules:
   - Walls, room separation lines, linked elements and columns can bound plan circuits and rooms. Read each segment's source. For wall figures, use CircuitLoops with mergeAcrossSeparation or report which separation line split them.
   - Boundaries come at a finish face, centre line or core. Before writing, state which location the task asks for (inner face, centre line or outer face). From Center use BoundaryOffsetsMm and OffsetLoopEach with each wall's width.
   - Offset by the loop's own winding about the plane normal with OffsetLoopOn or OffsetLoopEachOn. Positive offsets go away from each loop's interior. On a hole (outerLoop false) this is toward the room. Never guess the sign.
+  - When adjacent collinear edges have different offsets, the wall width changes there and the outer face needs a step at that point. Do NOT make the offsets equal. The exception names both edges and both offsets in mm.
   - Read the reference in the code that uses it. Never retype measured coordinates in a later call or fill gaps with typed coordinates.
-  - Move, rotate, split or copy the element, set its LocationCurve or offset its curve. Do not delete and recreate it. You lose its id, hosted elements, joins and parameters.
-  - Derive new curves from existing ones. Offset them, copy with a translation, split at a point or parameter or join end to end into a loop. Keep arcs as arcs.
+  - Move, rotate, split or copy the element or set its LocationCurve. Do not delete and recreate it. You lose its id, hosted elements, joins and parameters. Offset, translate, split or join existing curves end to end. Keep arcs as arcs.
   - Select elements by id, level name or category parameters, never by coordinates. Give offsets, distances and sizes as parameters in millimetres with the unit mm.
   - Choose a seed type to duplicate by category. State the expected category of new elements. Build from numbers only if the task supplies them and the model has no location reference. Explain why in considered or context.
   - Before writing, check closure and the expected edge count. Compare the number to create with what the task implies. Explain differences, such as 8 circuits forming 7 wall figures after merging across a separation line.
   - Plan topology and room boundaries do not see elements created earlier in the same code until the change is committed. Return the boundary location, ids used, lengths and areas so the result can be checked.
 helpers: [LocationCurve, WallLines, OffsetLoop, LoopFrom, CurveInfo, AreaM2, LevelByName, ById, DuplicateType, OffsetCurve, SplitCurve, JoinLoop, CopyBy, MoveBy, SetLocationCurve, OffsetLoopEach, TypeOfCategory, RoomLoops, FaceLoops, CircuitLoops, OffsetLoopOn, OffsetLoopEachOn, BoundaryOffsetsMm]
-version: 5
+version: 6
