@@ -14,12 +14,29 @@ from revit_bridge.capabilities.template import CODE
 from revit_bridge.revit import sandbox
 
 from revit_harness import code_literals
+from revit_harness.helpers.manifest import SHIPPED_BODIES
 
 
 MAX_USES = 12
-EXTRA_CHARS = 24_000
+# Six type/level helpers plus six guide choices resolve to at most 80,989 chars
+# including newlines. With an 8,000-char caller, keep a quarter of the cap free.
+EXTRA_CHARS = 112_000
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 _EOL = re.compile(r"\r\n|[\r\n\x85\u2028\u2029]")
+
+
+def _model_effects(words):
+    """Identify direct model edits in the reviewed catalogue. Exclude detached geometry."""
+    writes = {"CopyElements", "Duplicate", "MoveElement", "NewRoom", "SetCompoundStructure", "SetLayers"}
+    effects = set()
+    for prefix, member, after in zip(words, words[1:], words[2:]):
+        if prefix not in (".", "?."):
+            continue
+        if (member in writes and after == "(") or (member == "Curve" and after == "="):
+            effects.add("write")
+        if member == "Delete" and after == "(":
+            effects.add("delete")
+    return tuple(sorted(effects))
 
 
 def _function_body(text):
@@ -105,6 +122,7 @@ class Catalogue:
     def __init__(self, directory: Path):
         self.latest = {}
         self.versions = {}
+        self.effects = {}
         for path in sorted(directory.glob("*.yaml")):
             try:
                 item = Helper.model_validate(yaml.load(path.read_text(encoding="utf-8"), Loader=_Loader))
@@ -127,6 +145,7 @@ class Catalogue:
             self.resolve([item.name], root=item)
             text = item.body[len(item.signature):]
             words = [text[t.start:t.end] for t in code_literals.tokens(text) if t.context == CODE]
+            self.effects[item.name, item.version] = _model_effects(words)
             for i, word in enumerate(words[:-1]):
                 if (word in self.latest and word not in item.needs and words[i + 1] in ("(", "<")
                         and words[i - 1] not in (".", "?.", "::")):
@@ -195,12 +214,25 @@ def pinned(uses):
     return catalogue.resolve(uses)
 
 
-def library(*groups):
-    """A separate host field following the caller's code in a model brief."""
+def _library_row(item, full):
+    row = item.row()
+    key = item.name, item.version
+    digest = hashlib.sha256(item.body.encode()).hexdigest()
+    if full or SHIPPED_BODIES.get(key) != digest:
+        return dict(row, body=item.body)
+    effects = catalogue.effects[key]
+    if effects:
+        # Includes the scope of temporary room cleanup and type-wide changes.
+        row["returns"] = item.returns
+    return dict(row, sha256=digest, effects=list(effects))
+
+
+def library(*groups, full=False):
+    """Monitor evidence by default. The rewrite writer needs the original source."""
     functions = {(h.name, h.version): h for uses in groups for h in catalogue.resolve(uses)}
     if not functions:
         return {}
-    return {"trusted library source": [dict(h.row(), body=h.body) for h in functions.values()]}
+    return {"trusted library source": [_library_row(h, full) for h in functions.values()]}
 
 
 def label(uses):

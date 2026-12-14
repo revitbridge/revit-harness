@@ -806,7 +806,7 @@ individual characters and adjacent pairs. At least half the distinct query
 terms must match. BM25 ranks the matches. See `reference-geometry` for
 combinations and when to write your own code.
 
-The 32,000-character source limit includes every resolved helper once.
+The 120,000-character source limit counts each resolved helper once and leaves 112,000 characters for helpers on a full 8,000-character card.
 `OuterBoundary` v7 and its dependencies take 28,392 characters including
 the eight separating newlines. If combined code is too long, `code_too_long`
 lists the helper body sizes, largest first.

@@ -83,7 +83,8 @@ def messages(spec, result, probes, *, example=None, repair=None):
              "probes": {"source": "Host data read from Revit",
                         "results": list(probes) or "No probe results for this session."},
              "result": result, "expect": [item.model_dump() for item in spec.expect],
-             "helpers": [h.row() for h in helpers.catalogue.latest.values()], **helpers.library(spec.save.uses)}
+             "helpers": [h.row() for h in helpers.catalogue.latest.values()],
+             **helpers.library(spec.save.uses, full=True)}
     if example:
         brief["second_example"] = {key: example[key] for key in ("code", "result")}
     if repair:

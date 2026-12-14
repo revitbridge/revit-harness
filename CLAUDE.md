@@ -37,7 +37,7 @@ uv run revit-harness check --models models.example.yml --harness harness.example
   `considered` when no helper, tool or API example fits. Supply up to 12 names
   in `uses`. Show the caller's numbered body and resolved versions on cards.
   Bind the pins to the card ID. Apply the usual body limits before adding
-  dependencies in order. Limit combined source to 32,000 characters. Review,
+  dependencies in order. Limit combined source to 120,000 characters. Review,
   classify, compile and execute that source, including for probes. Report
   caller lines from one and identify library errors with `in_helper`.
 - Save only the caller template and exact pins including dependencies. Missing
@@ -47,8 +47,9 @@ uv run revit-harness check --models models.example.yml --harness harness.example
   change helpers under the same structural checks.
 - Give the planner and coder rows on request. Give the rewrite writer all
   signatures, summaries and units plus the original library source. Put used
-  signatures, summaries, units and bodies after caller code in monitor briefs
-  under `trusted library source` as host data. Include each name and version
+  signatures, summaries and units after caller code under `trusted library source`
+  in monitor briefs. Show the body hash and model effects for exact shipped
+  pins and the full body for all other helpers. Include each name and version
   once per batch or rewrite. Preserve the author's brace spelling for
   review and mark placeholders in the parameter table. Hash the rendered
   source including helpers. For ambiguous spellings, local packs retain
@@ -269,7 +270,7 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   lacks it. Reads through written code use `harness_code` with `probe: true` and only
   the bridge's `dry_run_code` through the bound port. Require the same secret,
   sandbox and compile checks. Allow 300 caller lines and 20,000 characters
-  for probes. Keep the 400-character line and 32,000-character combined
+  for probes. Keep the 400-character line and 120,000-character combined
   source limits. Refuse careful code before dispatch.
   Only agent probes exempt the exact packaged `CircuitLoops` v1 and v2
   bodies from the deletion check for temporary room cleanup. Check the

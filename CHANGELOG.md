@@ -4,6 +4,7 @@
 
 ### Changed
 
+- Combined source now fits 120,000 characters. The monitor sees hashes and model effects for verified helpers and full source for unverified ones.
 - `harness_tools` with `kind: helpers` lists all names, groups and summaries
   by default. Query by group or Chinese geometry keywords. The
   `reference-geometry` v8 guide starts with helper search and covers

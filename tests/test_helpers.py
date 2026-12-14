@@ -1,6 +1,7 @@
 """One library across MCP, model calls, approved execution, probes and saved packs."""
 import hashlib
 import json
+import re
 
 import pytest
 import yaml
@@ -8,13 +9,14 @@ from revit_bridge.revit import sandbox
 
 from revit_harness import cards, guides, helpers, monitor, written_code
 from revit_harness.generalize_checks import messages
+from revit_harness.helpers.manifest import SHIPPED_BODIES
 from scripts import check_geometry_helpers
 from tests.fake_model import tool_turn
 from tests.fake_revit import COMPILE_ERROR, FakeRevit
 from tests.test_coder import handoff, models_file
 from tests.test_grants_and_review import accepting
 from tests.test_mcp_server import anyio_backend, connect, server
-from tests.test_monitor import APPROVE, brief, monitored, reply
+from tests.test_monitor import APPROVE, REJECT, brief, monitored, reply
 from tests.test_parameterize import param
 from tests.test_probe import TITLE, dry_runs
 from tests.test_generalize import mapping, rewrite, wait
@@ -34,107 +36,36 @@ ROOM_REFERENCE = dict(referenceM2=100.0, levelId=23, exteriorIds=list(range(101,
                       verticesMm=[[0, 0], [10000, 0], [10000, 10000], [0, 10000]])
 
 
-SHIPPED_BODIES = {
-    ("ArcOf", 1): "3ed60059bfd5c404b46ef70d325a5c2b0f20cc870d3ea2b774e4a3f514a94ec5",
-    ("AreaM2", 1): "3caf5877c37a952e3f512cde7442bda27081fb19e5e0d689ea29a37ae0e037d9",
-    ("BoundaryOffsetsMm", 1): "895aadd53cf655da429104651edeb051d7041a25c943f1fa38ad8570fe684005",
-    ("BoundaryOffsetsMm", 2): "89a7f671c8d96c81290c75f2341dabb0eda9cb5c92e867c7951b3162b37faff9",
-    ("BoundaryOffsetsMm", 3): "bce6ab8ae43ef550b6562c2ab5bf8e19cceaefa57df43d85153ebc267e27739e",
-    ("ById", 1): "c89addf452e7d7ad9b8f2094b8393e6e0951475d9ef4422962c27a7197de27b1",
-    ("CircuitLoops", 1): "95e361818ea3cd4383f033e84805e5c30dfa5242e4db06f637ea8045acea3c4f",
-    ("CircuitLoops", 2): "e4fb310378f390842e61d76470ad9427c5679e8cfe8eccaef87789491a370be5",
-    ("CopyBy", 1): "e2341faca9d810247220d35834740c9dd4f76f76b8cae8f3beec2fccedca8abe",
-    ("CurveInfo", 1): "545a6fadeafd50d6b161dca9f1ef3411789768b8e548685578824e1a6e57f3ac",
-    ("DuplicateType", 1): "cd2107feba24912964c6b8cb477b4536607558ced4590da46426a63449256572",
-    ("ElementSolids", 1): "fe4581213815d05d705734e2c0f13264b776a47047eda7d92405b290ff289bb1",
-    ("FaceLoops", 1): "bb298f7714766cffe821484cd7da8031869e096bc338336e74e2fe1ab1501341",
-    ("Ft", 1): "d1d6ed385f703254aba3654e973b732ad862569a9747e81747824d25f2071c5e",
-    ("IdOf", 1): "8a49e90fb14fd7897dfdf4f3da2e646b992c8dd0111c0bca40385d347a6b435e",
-    ("JoinLoop", 1): "6d65d44f3db07f85e7c43ef080db97e37b14d54f38d853b8b4b3130c3e11719d",
-    ("LevelByName", 1): "4ac32d3b79a71f0e2f8b77933e44b494cd8588f8f1355e18c6e56d19eedb9c41",
-    ("LinkedElements", 1): "38f7feb465769aa019320d9e23e82ff3d9b74b83dc945496c22c3aee0c9957e6",
-    ("LinkedElements", 2): "76c64984e2d64f48470646d89573c6ad60c2e449fe5488f6f568fdb7fc83b0ea",
-    ("LocationCurve", 1): "755f510440de9515e41a79bf2be69100d806b92128ce7ab66ca686ed6c0d8fb5",
-    ("LoopFrom", 1): "7913b9a54021e5f35714687feee14f049783e0f31f1efcdb000aea50e9cd675f",
-    ("LoopOf", 1): "a27dbeda31ac8830d75064d063b21026d56d8efb6ba33d6882fb8eece27c4519",
-    ("LoopRoles", 1): "48333d709a49dcffe9ef1266045ca08885d6b250f96ccceb4079f1fa948d6fe0",
-    ("MaterialByName", 1): "5c5729e5f9697a585e42e9f5cd9859767a601da51fc594959d580a533fb48a98",
-    ("Mm", 1): "ed8e4cd0d954ea830505158a2dd2dc5173e6723c7ede15e1963ee51783e1585f",
-    ("MoveBy", 1): "37fe80622d43118235bc3f1c98ebc8853b7b8fb3fa10dbac77fc8f3811775ae9",
-    ("OffsetCurve", 1): "00df2b445b293f69cd75eb9291435fc1387c9c6cfbea6df03fb050ef9a3ac528",
-    ("OffsetLoop", 1): "5051be550ac0f0d6c5dcb4eae838dfa9c4a3ce9674d079c2a5aebec62749159b",
-    ("OffsetLoopEach", 1): "f199c2b2475f0e3eb49998a312e89e63d049fc905122d75578b0b5afa59eb805",
-    ("OffsetLoopEach", 2): "08608a6f5bb77a3c67dcc40871e43a234ff761d213d168c0416bb7a482d64f37",
-    ("OffsetLoopEach", 3): "9c0114d480fa13b3ba2b49c7f0988df1c978301169a0fb85040417a082ebed3f",
-    ("OffsetLoopEach", 4): "9c0114d480fa13b3ba2b49c7f0988df1c978301169a0fb85040417a082ebed3f",
-    ("OffsetLoopEach", 5): "9c0114d480fa13b3ba2b49c7f0988df1c978301169a0fb85040417a082ebed3f",
-    ("OffsetLoopEachOn", 1): "0fb09a4f3dd72cd7779997a5e63496e72c717dc4256f850d7f40efa1de0a8062",
-    ("OffsetLoopEachOn", 2): "fd843af361b47871d201bf7088bc7cff6509875ab738f07df92d359dabf60c17",
-    ("OffsetLoopEachOn", 3): "92949a8a9bc4ac826b5acd09c9b8983bc51c391dfc17dfc525996a69c304ad43",
-    ("OffsetLoopEachOn", 4): "aa52e7a9b1e38543ce5a345d8886fe9e6cb4e488c7fb2c11a7f19cdb8cbedabe",
-    ("OffsetLoopOn", 1): "fd90af5727dcc3753b3d11b94f38815eabff71a2f4b87bacadbba29e88bd3b69",
-    ("OuterBoundary", 1): "99f02b90a44c53e8886456493171f9b50d2819d48e292c4d06573b627ebbc4eb",
-    ("OuterBoundary", 2): "deb55229c3c7625dcbfb8123d4d713a3cdf0d113a112d23ba7ae15504e5fb239",
-    ("OuterBoundary", 3): "8df59729572c02bcaf3eb2a276508f362246cdde82b91484cb3acd9b433c4b27",
-    ("OuterBoundary", 4): "6566813e0fb59aa66158804b4486923eee0441fc3e5b0e5a67c8f30d6af250d9",
-    ("OuterBoundary", 5): "0419bf94ba2f07bc9339d09c9c6d118775281ca37cb1a60f851833a54171ba68",
-    ("OuterBoundary", 6): "1ed91603e49c792e5dfce5a6168fff5fe4984bfa238733ba7044f1260929d40d",
-    ("OuterBoundary", 7): "245abb65ce84e5cb3e14087cfe98619cd594c46e94c5402ca3901194b67fcd84",
-    ("PlanFootprint", 1): "8f89f9919c902a0dab021a024e6ae62c4d01300db7649594a54974af215feb2d",
-    ("PlanFootprint", 2): "a8f84543be0e959cb6586e8c45c72c1e9480ecb360b8ac84a7c23d0f9a41f674",
-    ("Pt", 1): "857ace68767958118791e108142f72bc592b98d671903954ebb2b338807b4f28",
-    ("RoomLoops", 1): "33e2601fb0bbfdcd9401fddf32d142ea696ce27e88f79e0c4c95aeecf2d1c882",
-    ("RoomLoops", 2): "378f04f871886583356191a9a26dd2bff4a17bc613e99983fac59cb28f1bad7c",
-    ("SlabRegions", 1): "ff55980eec258718181276be32a6189f33cc82e6cfb624f075e5b12b97e8cbb2",
-    ("SetLocationCurve", 1): "5d57d495abdfd71a863c5fab44ef636dcaa4aef8e09cdab07ad5fda89a7a02db",
-    ("SetSingleLayer", 1): "4b6221ef621f5ff165351a03a3e29e78f75028295754473b21d6f1c5b6534132",
-    ("SetSingleLayer", 2): "3407736c7b70925f6766443410bee8f9bedcf5dec81383e324d53da90b8c74bb",
-    ("SplitCurve", 1): "12b445b326a3082cd8bada595a42edde227ff9f589fb2bd8e3a14b2cc8f53726",
-    ("TypeByName", 1): "bfbc9e4f128eeaf10cfa66afde40cf3b87c475b81099e5cc6e368b7a062b284c",
-    ("TypeOfCategory", 1): "416994be34dbd7b4cbf8f6517af07b0acad2eb65bf7e8766ed27cf85ce3579db",
-    ("UnionStatus", 1): "f646e42eca948067b37f6c0f7b2e36ab1850c72fd34ad82e758a41878ca5e811",
-    ("UnionStatus", 2): "5cb90630f2336bc17279a5498539f44fed6a7c99129eb0d00442ce10a4148ada",
-    ("UnionStatus", 3): "759b55f238feaeab4a14c24756a3790b453aef7a4ecdf7f51f51d86aa3bb54c7",
-    ("UnionStatus", 4): "f89eaafc477519c5973e76c408f2af4f8ee3531e65419003d26806d803e179df",
-    ("UnionStatus", 5): "d8fded1f647575bba64def44c363237aa41f043fd7b03cce1f5056632e78e6c8",
-    ("UnionStatus", 6): "365f5df8c89ec0f6cc3d5bb15e9920f12201e5ab949e2b082a988ea4188c805f",
-    ("WallLines", 1): "13474c30465ed4c7fca0a509fd93790ed4b3da8a741fb9d1d29a4b2cfebfd8dd",
-    # Geometry base helpers, checked by scripts/check_geometry_helpers.py.
-    ("LoopAreaM2", 1): "76d3d99723cdd993fab20975c2f27e3def8d22a30e8b12a76f86567c07b0249e",
-    ("LoopContains", 1): "17f5d38562190762de8af13f0366cc187992dd3b52e7123dcf2823b70d9f1fa8",
-    ("LoopIslands", 1): "da2fa6d02c6bf3c18ef5b1a3cca4c384e6b4dfe35b0dbff3e4f78dc7b3596bf8",
-    ("CleanLoop", 1): "9c5f541b0406bc4750561d6f2152cd6a8dc5a18f0a8abf037bda9dfe9f092d2e",
-    ("CurveCarriers", 1): "bf373561a42af9c2eccec1984fceba686b0d8450bd1941c44e30fac9ad382656",
-    ("AlignCurves", 1): "b572505e16ac986b37e0307927a8a7d553e62d0e88c9d781eeae1f86761feb05",
-    ("SolidLoops", 1): "206be88d497f38219fd1a6ec7d8767737ddc5f7cac12eb4cd3e3c78ad698ab17",
-    ("RegionBoolean", 1): "df5c8a54b5294c329eaae113d430788635dcde205dc5f9c390cdf5e9630e553b",
-    ("TilingCheck", 1): "caa4bf4b6df4fde614dd9a9fff1d0b2513ceefc7e4706bbc6c58edb20f6fa1fc",
-    ("SharedEdges", 1): "426f381bcec7f80a6848cc91c88207041d90f6982eef4a073e170e8f74b7d84f",
-    ("SplitRegion", 1): "3372b2c822b9f05a92bad7f5e4ece8176691eace41d23592a6e9bed19edfc00d",
-    ("FrameOf", 1): "35b61a25d24b01569fc2fc00aeae7307ecd7ab5025439daccd70e48650544e63",
-    ("SegmentPair", 1): "8ef57ff07637f9590876a5404ebd1dff10b88a93926506c13c85e2f63247f0e0",
-    ("PlaneHit", 1): "ce55a0b8c5c6163c82c3e38a1ad09d2adcb093c372321eccd42ff9ca84dd17f2",
-    ("ProjectToPlane", 1): "3e308eaf566c6b74165a86473e274d3f362b396fbfa5716935145c4d032ebe6c",
-    ("BendAround", 1): "7c82aaf4d501c3b1f1a30bc2192b24e39f66b8af2bd917038ebed63e48d54da6",
-    ("MergeSpans", 1): "134a36e6d3c7f5c9cf0c1083036c771d5932948a1294504808ad862da8cb6bf9",
-    ("ConvexHull", 1): "050f325d6439f0bbec2b9c3501834547e5fa7223b146bdac02d6aea9a1c21ebd",
-    ("MinAreaRect", 1): "cb4041209c294037f3e1ff33a95e6dec32e07c16365bf32c28ebb9738a21c8e7",
-    ("FrameBox", 1): "9acdf462a6864ce0ef68fa9d058e45d080e5a88f6fdeb2a1ef0e5f95d2001fd2",
-    ("CurveSamples", 1): "19dd0b1734cc783cf05d8585f1cf671f335261ce6463cb341a51d5fdcb914546",
-    ("SegmentCrossings", 1): "346ddda661cca83fe7ea1316e1a9b114eecffcc5100e6070afe8d40878fbb109",
-    ("SectionBox", 1): "2b3b5bfc7749c3b081abcbfbd7f5dbaea4bdaa131012bd43f83b69598b372c98",
-    ("ViewFrame", 1): "2a43b8a5b38b41abf2a7075908f515a71172d706aa6b9250e5e2dc3d1b627684",
-    ("FacesAlong", 1): "843a051188df65dd2e7e42169a3368e540a48193b8e383b902087cb41c7d5740",
-    ("DimensionLine", 1): "0bbbf8dc21375c9b2bd16dde04276fd7c514f3e5963187da5b966327aeaa69b0",
-    ("RayHits", 1): "4679a9237acad252a609894da8123fdc48cfb10de25a6063381a36c1699b262c",
-    ("GeometryPoints", 1): "d74f537b8634205b0d2e5b3753fd1c8a7986ceb86aa569ab67e638368a4b3e97",
-    ("ScreenMap", 1): "a1764736ee817f02db147fa0e76811d3c402a2ba7865423f91e22d9e4a1efd5e",
-}
-
-
 def test_every_shipped_helper_body_is_versioned():
     assert {key: hashlib.sha256(helper.body.encode()).hexdigest()
             for key, helper in helpers.catalogue.versions.items()} == SHIPPED_BODIES
+
+
+def test_monitor_effects_cover_every_shipped_model_edit():
+    # Independent inventory of the model mutations in all versions, including
+    # the LocationCurve setter and both temporary-room implementations.
+    edits = {
+        ("CircuitLoops", 1): {"write", "delete"},
+        ("CircuitLoops", 2): {"write", "delete"},
+        ("CopyBy", 1): {"write"},
+        ("DuplicateType", 1): {"write"},
+        ("MoveBy", 1): {"write"},
+        ("SetLocationCurve", 1): {"write"},
+        ("SetSingleLayer", 1): {"write"},
+        ("SetSingleLayer", 2): {"write"},
+    }
+    for key, item in helpers.catalogue.versions.items():
+        source = helpers.Source("", helpers.catalogue.resolve([item.name], root=item))
+        row = helpers.library(source.pins)[LIBRARY][-1]
+        assert (row["name"], row["version"]) == key
+        assert "body" not in row and row["sha256"] == SHIPPED_BODIES[key]
+        assert set(row["effects"]) == edits.get(key, set()), key
+        if re.search(r"\.(?:New\w+|CopyElements?|MoveElements?|Duplicate|Set\w*)\s*\(|\.Curve\s*=(?!=)", item.body):
+            assert "write" in row["effects"], key
+        if re.search(r"\.Delete\s*\(", item.body):
+            assert "delete" in row["effects"], key
+        if key in edits:
+            assert row["returns"] == item.returns
 
 
 def test_by_id_finds_literal_after_document_expression():
@@ -1197,6 +1128,106 @@ async def test_monitor_search_scope(monitored, model):
             assert all("body" not in entry for entry in catalogue)
 
 
+TYPE_HELPERS = ["LevelByName", "TypeByName", "DuplicateType", "SetSingleLayer", "MaterialByName", "Mm"]
+SLAB_HELPERS = ["CircuitLoops", "BoundaryOffsetsMm", "OffsetLoopEach", "SlabRegions"]
+
+
+def guide_combinations():
+    # Cover each rule, plus workflows that span rules or use both guides.
+    for guide in guides.catalogue.values():
+        for rule in guide.rules:
+            names = sorted(set(re.findall(r"\b\w+\b", rule)) & ITEMS.keys())
+            if names:
+                yield pytest.param(names, id=guide.name + "-" + "-".join(names))
+    yield guides.catalogue["outer-boundary"].helpers
+    yield SLAB_HELPERS
+    yield [*SLAB_HELPERS, "TilingCheck", "OuterBoundary"]
+    # Largest dependency union of six guide names alongside TYPE_HELPERS.
+    yield ["OuterBoundary", "SplitRegion", "CircuitLoops", "AlignCurves", "OffsetLoopEach", "SharedEdges"]
+
+
+def full_body(code, size=8000):
+    line = "//" + "x" * 397 + "\n"
+    return (code + "\n" + line * (size // 400 + 1))[:size]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("names", list(guide_combinations()))
+async def test_guide_combinations_fit_a_full_card(server, compiling, revit, names):
+    code = full_body("return document.Title;")
+    uses = list(dict.fromkeys(names + TYPE_HELPERS))
+    source = helpers.Source(code, helpers.catalogue.resolve(uses))
+    assert len(code) == cards.CODE_CARD_CHARS == 8000
+    assert len(source.code) <= cards.COMBINED_CHARS * 0.75
+    async with connect(server()) as client:
+        result = await call(client, "code", **dict(REQUEST, code=code, uses=uses))
+    assert result["card"]["spec"]["save"]["uses"] == source.pins
+    assert checked(revit)[0]["params"]["code"] == source.code
+
+
+@pytest.mark.anyio
+async def test_full_slab_monitor_brief(monitored, model, compiling, revit):
+    host = monitored()
+    host.grants.add("*")
+    model.turns.append(reply(**REJECT))
+    code = full_body("""var level = LevelByName(document, "Level 1");
+var c = CircuitLoops(document, level, SpatialElementBoundaryLocation.Center, true);
+if (!c.complete || !c.wallsOnly) throw new InvalidOperationException();
+var r = SlabRegions(c.loops.Select((loop,i) => {
+    var ids = c.sources[i].Select(s => s.id).ToList();
+    var mm = BoundaryOffsetsMm(document, ids, "exterior", c.loops, i).mm;
+    var widths = ids.Select(id => Mm(((Wall)document.GetElement(id)).Width) / 2).ToList();
+    if (OffsetLoopEach(loop, mm).IsOpen()) throw new InvalidOperationException();
+    return (loop, widths, mm);
+}));
+var type = DuplicateType(TypeByName<FloorType>(document, "Standard"), "Concrete 200");
+SetSingleLayer(type, 200, MaterialByName(document, "Concrete").Id);
+return r.parts.Select(p => Floor.Create(document, p, type.Id, level.Id).Id).ToList();""")
+    uses = SLAB_HELPERS + TYPE_HELPERS
+    args = dict(REQUEST, task="Create seven non-overlapping slabs", name="slab_by_circuit",
+                description="Create one concrete floor per wall circuit.", code=code, uses=uses,
+                expect=[{"category": "OST_Floors", "added": 7}])
+    async with connect(host, accepting([])) as client:
+        result = await call(client, "code", **args)
+    assert result["code"] == "monitor_rejected", result["text"]
+    request, = model.requests
+    data = brief(request)
+    assert monitor._brief_chars(request["messages"]) < 25_000 < monitor.MONITOR_BRIEF_CHARS
+    assert data["code"] == cards.numbered_code(code) and len(code) == 8000
+    combined = checked(revit)[0]["params"]["code"]
+    assert data["rendered_sha256"] == hashlib.sha256(combined.encode()).hexdigest()
+    rows = {h["name"]: h for h in data[LIBRARY]}
+    assert rows.keys() == helpers.Source(code, helpers.catalogue.resolve(uses)).pins.keys()
+    assert all("body" not in row for row in rows.values())
+    assert set(rows["CircuitLoops"]["effects"]) == {"write", "delete"}
+    assert "Temporary rooms" in rows["CircuitLoops"]["returns"]
+    assert rows["SetSingleLayer"]["effects"] == rows["DuplicateType"]["effects"] == ["write"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("version", [1, 2], ids=["changed-body", "unshipped-version"])
+async def test_monitor_shows_unverified_dependency_in_full(monitored, model, compiling, tmp_path, monkeypatch, version):
+    directory = tmp_path / "helpers"
+    directory.mkdir()
+    body = ITEMS["Ft"].body
+    if version == 1:
+        body = body.replace("304.8", "305.0")
+        assert body != ITEMS["Ft"].body
+    write(directory, "Ft", version=version, body=body)
+    write(directory, "Pt")
+    monkeypatch.setattr(helpers, "catalogue", helpers.Catalogue(directory))
+    host = monitored()
+    host.grants.add("*")
+    model.turns.append(reply(**REJECT))
+    async with connect(host, accepting([])) as client:
+        result = await call(client, "code", **REQUEST)
+    assert result["code"] == "monitor_rejected"
+    ft, pt = brief(model.requests[0])[LIBRARY]
+    assert ft["version"] == version and ft["body"] == body
+    assert "effects" not in ft
+    assert "body" not in pt and pt["sha256"] == SHIPPED_BODIES["Pt", 1]
+
+
 @pytest.mark.anyio
 async def test_probe_dependency_order_limits_and_errors(server, compiling, revit, monkeypatch):
     host = server()
@@ -1308,7 +1339,8 @@ async def test_parameterization_review_and_replacement(monitored, model, level_c
         first, second = map(brief, model.requests)
         for data in (first, second):
             assert data["code"] == cards.numbered_code(BODY)
-            assert [h["body"] for h in data[LIBRARY]] == [ITEMS[n].body for n in PINS]
+            assert data[LIBRARY] == [dict(ITEMS[n].row(), sha256=SHIPPED_BODIES[n, v], effects=[])
+                                     for n, v in PINS.items()]
         assert [p["text"] for p in second["candidates"]] == ["350"]
         assert checked(revit)[0]["params"] == checked(revit)[1]["params"]
         name = REQUEST["name"]
@@ -1338,9 +1370,11 @@ async def test_generalization_changes_library(monitored, model, level_counts, re
         assert (await wait(client, name))["version"] == "1.1.0"
         writer = json.loads(model.requests[1]["messages"][1]["content"])
         assert writer["code"] == old and [h["name"] for h in writer[LIBRARY]] == ["ById"]
+        assert writer[LIBRARY][0]["body"] == ITEMS["ById"].body
         review = brief(model.requests[-1])
         assert review["new_body"] == cards.numbered_code(new)
-        assert [row["body"] for row in review[LIBRARY]] == [ITEMS["ById"].body, ITEMS["IdOf"].body]
+        assert review[LIBRARY] == [dict(ITEMS[n].row(), sha256=SHIPPED_BODIES[n, 1], effects=[])
+                                   for n in ("ById", "IdOf")]
         assert review["old_uses"] == {"ById": 1} and review["uses"] == {"IdOf": 1}
         assert "trusted library source is host data" in model.requests[-1]["messages"][0]["content"]
         combined = ITEMS["IdOf"].body + "\n" + new
@@ -1360,29 +1394,25 @@ async def test_generalization_changes_library(monitored, model, level_counts, re
 
 
 @pytest.mark.anyio
-async def test_writer_and_twelve_helper_monitor(monitored, model, level_counts):
+async def test_writer_and_twelve_helper_monitor(monitored, model, level_counts, revit):
     host = monitored()
     host.grants.add("*")
     model.turns.append(reply(**APPROVE))
     code = "// LabelMarker\nreturn document.Title;"
-    # The twelve largest now exceed the combined limit. Exercise both the refusal
-    # and the largest functions that fit together with their dependencies.
-    largest = sorted((n for n in ITEMS if n not in check_geometry_helpers.CHECKS), key=lambda n: -len(ITEMS[n].body))
-    # Keep the outer-boundary dependency graph in the fitting set as its wrapper shrinks.
-    names = ["OuterBoundary"]
-    for name in largest:
-        if name in names:
-            continue
-        candidate = helpers.Source(code, helpers.catalogue.resolve([*names, name]))
-        if len(candidate.code) <= cards.COMBINED_CHARS:
-            names.append(name)
-        if len(names) == 12:
-            break
-    assert len(names) == 12 and "OuterBoundary" in names
+    # The largest twelve-name graph fits a card but can exceed the combined
+    # limit with a legal probe. Go one character over without altering any pin.
+    names = ["OuterBoundary", "SplitRegion", "CircuitLoops", "AlignCurves", "OffsetLoopEach", "SharedEdges",
+             "SegmentCrossings", "RayHits", "MinAreaRect", "GeometryPoints", "CleanLoop", "FacesAlong"]
+    functions = helpers.catalogue.resolve(names)
+    room = cards.COMBINED_CHARS - len(helpers.Source("", functions).code)
+    assert cards.CODE_CARD_CHARS <= room < cards.CODE_PROBE_CHARS
     async with connect(host, accepting([])) as client:
-        too_large = await call(client, "code", **dict(REQUEST, uses=largest[:12], code=code))
+        at_limit = await call(client, "code", **dict(TITLE, uses=names, code=full_body(code, room)))
+        assert at_limit["rolled_back"] and len(dry_runs(revit)[0]["code"]) == cards.COMBINED_CHARS
+        too_large = await call(client, "code", **dict(TITLE, uses=names, code=full_body(code, room + 1)))
         assert too_large["code"] == "code_too_long" and not model.requests
-        for item in helpers.catalogue.resolve(largest[:12]):
+        assert f"{cards.COMBINED_CHARS + 1} characters, limit {cards.COMBINED_CHARS}" in too_large["text"]
+        for item in functions:
             assert f"{item.name} {len(item.body)}" in too_large["text"]
         done = await call(client, "code", **dict(REQUEST, uses=names, code=code))
         spec = cards.CodeSpec.model_validate(done["card"]["spec"])
@@ -1391,9 +1421,11 @@ async def test_writer_and_twelve_helper_monitor(monitored, model, level_counts):
         data = brief(request)
         assert list(data).index("code") < list(data).index(LIBRARY)
         assert {r["name"] for r in data[LIBRARY]} == set(spec.save.uses)
+        assert all("body" not in r for r in data[LIBRARY])
         writer = json.loads(messages(spec, {}, [])[1]["content"])
         assert writer["helpers"] == [h.row() for h in ITEMS.values()]
-        assert writer[LIBRARY] == data[LIBRARY] and not writer["flagged_lines"]
+        assert writer[LIBRARY] == [dict(h.row(), body=h.body) for h in functions]
+        assert not writer["flagged_lines"]
 
 
 @pytest.mark.anyio
