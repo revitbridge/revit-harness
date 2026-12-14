@@ -237,20 +237,66 @@ def test_circuit_sources_survive_reordering_and_describe_original_separators():
     assert "OffsetLoopEach(loop, mm)" in probe and "slab.Volume" in probe
 
 
-def test_wall_figure_check_requires_merge_provenance_and_all_seven_areas():
+@pytest.mark.parametrize("name", ["CircuitLoops", "BoundaryOffsetsMm"])
+def test_circuit_probe_reads_committed_separators_and_checks_sources(name):
     from scripts import check_helpers as checks
 
-    value = dict(complete=True, wallsOnly=False, separationSegments=2, count=7, location="Center",
-                 locationText="loops are at the wall centre line", to="outer", warnings=[],
-                 lineIds=[123], merged=[[2, 4]], reasons=["2 loops share a room separation line 123."],
-                 areasM2=[32.86, 14.26, 16.64, 42.16, 16.64, 17.82, 68.92])
-    assert checks.matches(value, "wall_figures")
-    assert checks.matches(dict(value, areasM2=value["areasM2"][::-1]), "wall_figures")
-    for key, bad in [("complete", False), ("wallsOnly", True), ("separationSegments", 0), ("location", "Finish"),
-                     ("count", 8), ("merged", [[2, 2]]), ("lineIds", []), ("reasons", []),
+    code = checks.request(name, "fixture")["code"]
+    assert "NewRoomBoundaryLines" not in code and "OST_RoomSeparationLines" in code
+    assert "lineIds.Length == 0 ? split" in code and "mergeAcrossSeparation: true" in code
+    assert "split.reasons.Contains" in code and "SetEquals(after)" in code
+    assert "m.loops.Length != m.lineIds.Length + 1" in code and "split.loops.Select(Area)" in code
+
+
+def figure_sample(to, split=False):
+    areas = [32.86, 14.26, 16.64, 42.16, 16.64, 17.82, 68.9137516] if to == "outer" else [30, 12, 15, 40, 15, 16, 65]
+    return dict(complete=True, wallsOnly=not split, separationSegments=4 if split else 0, count=7, location="Center",
+                locationText="loops are at the wall centre line", to=to, warnings=[], lineIds=[12, 34] if split else [],
+                merged=[[1, 8, 9]] if split else [], reasons=[f"2 loops share a room separation line {i}." for i in (12, 34)] if split else [],
+                beforeAreasM2=[10, 12, 15, 40, 15, 16, 65, 8, 12] if split else [30, 12, 15, 40, 15, 16, 65],
+                centreAreasM2=[12, 30, 15, 40, 15, 16, 65], areasM2=areas)
+
+
+@pytest.mark.parametrize("case,to", [("circuits", "centre"), ("wall_figures", "outer")])
+@pytest.mark.parametrize("split", [True, False])
+def test_circuit_areas_and_each_merge(case, to, split):
+    from scripts import check_helpers as checks
+
+    value = figure_sample(to, split)
+    assert checks.matches(value, case)
+    assert checks.matches(dict(value, areasM2=value["areasM2"][::-1]), case)
+    for key, bad in [("complete", False), ("wallsOnly", split), ("separationSegments", 2), ("location", "Finish"),
+                     ("count", 8), ("merged", [[1, 1, 2]]), ("merged", [[1, 8]]), ("lineIds", [1, 1]),
                      ("reasons", ["2 loops share a room separation line 1234."]), ("warnings", ["unresolved"]),
+                     ("beforeAreasM2", []), ("centreAreasM2", [14, 28, 15, 40, 15, 16, 65]),
                      ("areasM2", value["areasM2"][:-1]), ("areasM2", value["areasM2"][:-1] + [68.92 * 1.0051])]:
-        assert checks.difference(dict(value, **{key: bad}), "wall_figures").startswith("value." + key)
+        assert checks.difference(dict(value, **{key: bad}), case).startswith("value." + key)
+    if split:
+        assert not checks.matches(dict(value, merged=[[1, 8], [2, 9]]), case)
+        assert not checks.matches(dict(value, lineIds=[12, 345]), case)
+
+
+def test_no_separators_reports_each_merge_as_not_run(monkeypatch, runner, capsys):
+    from scripts import check_helpers as checks
+
+    class Service:
+        async def code(self, req):
+            to = "centre" if req["task"].endswith("CircuitLoops") else "outer"
+            execution = dict(success=True, rolled_back=True,
+                             result=dict(checkDoc="doc", year="2026", value=figure_sample(to)))
+            yield dict(event="turn_completed", data=dict(state="answered", execution=execution))
+
+    names = ("CircuitLoops", "BoundaryOffsetsMm")
+    monkeypatch.setattr(checks, "CHECKS", {n: checks.CHECKS[n] for n in (*names, "OuterBoundary")})
+    monkeypatch.setattr(helpers.catalogue, "latest", checks.CHECKS)
+    for key in ("EXTRA", "SETUP", "CASES"):
+        monkeypatch.setattr(checks, key, {})
+    assert runner.run(checks.run(Service())) == 0
+    lines = capsys.readouterr().out.splitlines()
+    for name in names:
+        assert any(line.startswith(f"PASS {name} ") for line in lines)
+        assert f"NOT RUN {name}:merge no room separation line in the project" in lines
+        assert not any(line.startswith(f"PASS {name}:merge") for line in lines)
 
 
 def test_any_plane_offsets_follow_winding_and_widths_come_from_the_right_document():
@@ -545,6 +591,18 @@ def test_bridged_outline_checks_turns_in_both_directions_even_if_area_matches(ca
         assert checks.difference(dict(value, verticesMm=wrong), case).startswith("value.verticesMm")
 
 
+def test_straight_bridge_fills_unjoined_corners_and_rejects_a_notch_away_from_the_gap():
+    from scripts import check_helpers as checks
+
+    code = checks.request("straight_bridged", "fixture", ROOM_REFERENCE)["code"]
+    assert "right = left + Ft(400), w = type.Width/2;" in code and "CloseRing(w);" in code
+    assert "Side(P(40,-overhang),P(40,30+overhang))" in code and "Side(P(0,30+overhang),P(0,-overhang))" in code
+    value = boundary_sample("straight")
+    a, b, c, d = value["verticesMm"]
+    value["verticesMm"] = [a, b, c, [100, d[1]], [100, d[1]-100], [0, d[1]-100]]
+    assert checks.difference(value, "straight").startswith("value.verticesMm")
+
+
 @pytest.mark.parametrize("case", ["shortened", "deleted"])
 def test_unbridged_fixture_requires_failure_no_outline_and_every_measured_gap(case):
     from scripts import check_helpers as checks
@@ -653,13 +711,21 @@ def test_boundary_runner_prints_measurements_or_skip_reason(mode, monkeypatch, r
         assert sum(line.startswith("  value.status expected") for line in lines) == (len(checks.BOUNDARIES) if mode == "fail" else 0)
 
 
+def test_copy_by_checks_perpendicular_horizontal_shift_and_unchanged_height():
+    from scripts import check_helpers as checks
+
+    code, _, expected = checks.CHECKS["CopyBy"]
+    assert "LocationCurve(w) is Line" in code and "XYZ.BasisZ.CrossProduct(" in code
+    assert "CopyBy(document, wall.Id, 500 * normal.X, 500 * normal.Y, 0)" in code
+    assert "Mm(shift.DotProduct(normal)), Mm(shift.Z)" in code and expected == [500, 0]
+
+
 @pytest.mark.parametrize("rolled_back", [True, False])
 def test_absent_link_is_never_a_pass(rolled_back, monkeypatch, runner, capsys):
     from scripts import check_helpers as checks
 
     reason = "not verified: no link in the project"
     assert reason in checks.CHECKS["LinkedElements"][0]
-    assert checks.CHECKS["CopyBy"][2] == [500, 500] and "Mm(shift.GetLength())" in checks.CHECKS["CopyBy"][0]
 
     class Service:
         async def code(self, req):

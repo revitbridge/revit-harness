@@ -17,6 +17,7 @@ from tests.fake_model import FAKE_KEY, text_turn, tool_turn
 from tests.fake_revit import WALL, model_handler
 from tests.test_clients import CONVERSATION, GRID_CALL
 from tests.test_grants_and_review import REASON, accepting, identities
+from tests.test_late_forms import conversations
 from tests.test_mcp_server import anyio_backend, connect, server
 from tests.test_project_grants import URI, choose, designer
 from tests.test_tool_search import pack
@@ -123,7 +124,7 @@ async def test_review_whole_code(monitored, model, level_counts, revit, args):
 
 
 async def test_planner_floor_template_and_helper_digest(monitored, model, level_counts, revit):
-    from tests.test_autonomy import AUTO
+    from tests.test_autonomy import AUTO, unattended
 
     host = monitored(planner_code=True)
     walls = {"east": 1663925, "north": 1665800, "west": 1665740, "south": 1665601, "return": 1665678}
@@ -143,6 +144,7 @@ async def test_planner_floor_template_and_helper_digest(monitored, model, level_
                 uses=["LevelByName", "TypeByName", "ById", "Ft"], expect=LEVELS_UNCHANGED)
     model.turns.extend([tool_turn(("write_code", args)), reply(**APPROVE)])
     async with connect(host) as client:
+        await unattended(client)
         card = await call(client, "request", message=args["task"])
         proposed = await call(client, "confirm", **card_ids(card))
         done = await call(client, "confirm", **card_ids(proposed), **AUTO)
@@ -567,15 +569,14 @@ async def test_no_chat_approval_keeps_agent_review_with_configured_monitor(monit
 
 
 @pytest.mark.parametrize("decision", ["once", "conversation"])
-async def test_outstanding_chat_answer_survives_another_rejection(monitored, model, decision):
-    from tests.test_autonomy import AUTO
-
+async def test_outstanding_chat_answer_survives_another_rejection(monitored, model, decision, conversations):
     host = monitored()
     model.turns.append(reply(**REJECT))
     async with connect(host) as client:
         original = await call(client, "call", **DERIVED)
+        conversations[0].conversation_grant = "chat"
         other = await call(client, "call", **DERIVED)
-        assert (await call(client, "confirm", **card_ids(other), **AUTO))["code"] == "monitor_rejected"
+        assert other["code"] == "monitor_rejected"
         done = await call(client, "confirm", **card_ids(original), designer_decision=decision, designer_reply="Yes")
         assert done["chat_approved"] and done["execution"]["success"]
         assert identities() == ["designer:mcp-chat"] and len(model.requests) == 1
@@ -623,7 +624,7 @@ async def test_rejection_projection_ignores_snapshots_but_binds_document_and_exp
 @pytest.mark.parametrize("scope", ["conversation", "project", "autonomy"])
 async def test_missing_batch_expect_refuses_all_before_reads(monitored, model, revit, scope):
     from revit_harness.project_grants import project_from_roots
-    from tests.test_autonomy import AUTO
+    from tests.test_autonomy import AUTO, unattended
     from tests.test_evolution import NAME, install
 
     host = monitored()
@@ -636,6 +637,7 @@ async def test_missing_batch_expect_refuses_all_before_reads(monitored, model, r
     handler = None if scope == "autonomy" else accepting([])
     async with designer(host, handler, uris=[URI]) as client:
         if scope == "autonomy":
+            await unattended(client)
             model.turns.append(reply(**APPROVE))
             card = await call(client, "call", **GRID_CALL)
             assert (await call(client, "confirm", **card_ids(card), **AUTO))["autonomous"]
@@ -648,7 +650,7 @@ async def test_missing_batch_expect_refuses_all_before_reads(monitored, model, r
 
 @pytest.mark.parametrize("scope", ["personal", "conversation", "autonomy"])
 async def test_batch_counts_around_each_dispatch_and_stops_on_mismatch(monitored, model, level_counts, revit, scope):
-    from tests.test_autonomy import AUTO
+    from tests.test_autonomy import AUTO, unattended
     from tests.test_evolution import NAME, install
     from tests.test_write_code import LEVEL_DELETED, MARK
 
@@ -665,6 +667,7 @@ async def test_batch_counts_around_each_dispatch_and_stops_on_mismatch(monitored
         for shown, original in zip(proposal["card"]["entries"], calls, strict=True):
             assert shown["expect"] == original["expect"] and "Expect: " in str(shown["lines"])
         if scope == "autonomy":
+            await unattended(client)
             model.turns.append(reply(**APPROVE))
         done = await call(client, "confirm", **card_ids(proposal), **(AUTO if scope == "autonomy" else {}))
         assert [r["status"] for r in done["results"]] == ["done", "failed", "not_run"], done
@@ -683,7 +686,7 @@ async def test_batch_counts_around_each_dispatch_and_stops_on_mismatch(monitored
 
 
 async def test_batch_expect_cannot_be_bypassed_on_fresh_autonomy_or_later_grant(monitored, model):
-    from tests.test_autonomy import AUTO
+    from tests.test_autonomy import AUTO, unattended
     from tests.test_evolution import NAME, install
 
     host = monitored()
@@ -691,6 +694,7 @@ async def test_batch_expect_cannot_be_bypassed_on_fresh_autonomy_or_later_grant(
     port.new_tools.trust(port.store, NAME)
     calls = [{"tool": NAME, "params": {}}]
     async with connect(host) as client:
+        await unattended(client)
         first = await call(client, "call", calls=calls)
         assert (await call(client, "confirm", **card_ids(first), **AUTO))["code"] == "expect_required"
         for args in ({"calls": calls, "expect": LEVELS_UNCHANGED}, {"calls": [dict(calls[0], expect=[])]},
@@ -705,7 +709,7 @@ async def test_batch_expect_cannot_be_bypassed_on_fresh_autonomy_or_later_grant(
 
 
 async def test_full_size_code_card_keeps_complete_template_and_values(monitored, model, level_counts, revit):
-    from tests.test_autonomy import AUTO
+    from tests.test_autonomy import AUTO, unattended
 
     host = monitored()
     template = ("//" + "a" * 63 + "\n") * 119 + 'return "{p0}{p1}{p2}";'
@@ -716,6 +720,7 @@ async def test_full_size_code_card_keeps_complete_template_and_values(monitored,
         return len(cards.line_json({k: v for k, v in card.items() if k != "confirm"}))
 
     async with connect(host) as client:
+        await unattended(client)
         proposed = await call(client, "code", **args, context="x")
         # Fill the remaining wire capacity with a caller account, measured once in the spec.
         room = cards.CARD_CHARS - size(proposed["card"])

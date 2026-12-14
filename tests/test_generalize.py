@@ -14,7 +14,7 @@ from revit_harness.cards import compact, numbered_code
 from revit_harness.generalize_progress import History, Progress
 from revit_harness.llm import LLMSettings, ModelTarget
 from tests.fake_model import FAKE_KEY, tool_turn
-from tests.test_grants_and_review import accepting
+from tests.test_grants_and_review import accepting, relay
 from tests.test_mcp_server import anyio_backend, connect, server
 from tests.test_monitor import APPROVE, REJECT, brief, monitored, reply
 from tests.test_probe import dry_runs
@@ -189,13 +189,13 @@ async def test_proposal_needs_explicit_acceptance(server, model, level_counts, f
         else:
             proposal = (await call(client, "review_tools"))["tools_to_review"][0]["proposal"]
             assert proposal["limits"] == LIMITS and proposal["generalized"]
-            refused = await call(client, "review_tools", accept_generalized=[NAME], keep=[NAME])
+            refused = await relay(client, accept_generalized=[NAME], keep=[NAME])
             assert refused["code"] == "invalid_arguments"
             assert refused["text"] == ("Call harness_review_tools with accept_generalized for pending proposals first, "
                                        "then after the designer reviews the new versions call harness_review_tools "
                                        "again with keep or discard.")
             assert port.store.load(NAME).version == "1.0.0" and not port.new_tools.kept()
-            result = await call(client, "review_tools", accept_generalized=[NAME])
+            result = await relay(client, accept_generalized=[NAME])
         assert result["generalized"] == result["still_pending"] == [NAME]
         assert port.store.load(NAME).version == "1.1.0" and port.new_tools.pending()[0]["generalized"]
         assert not port.new_tools.kept()
@@ -388,7 +388,7 @@ async def test_foreground_wins(monitored, server, model, level_counts, monkeypat
             path.write_bytes(path.read_bytes() + b"\n# external edit\n")
         elif action == "discard":
             async with connect(other) as second:
-                assert (await call(second, "review_tools", discard=[NAME]))["discarded"] == [NAME]
+                assert (await relay(second, discard=[NAME]))["discarded"] == [NAME]
         else:
             async with connect(other, accepting([])) as second:
                 args = dict(ARGS, replaces=NAME, code="return document.Title;")
@@ -662,11 +662,11 @@ async def test_single_use_replacement_proposal_preserves_kept_restore(server, mo
         assert "claimed_sha256" not in pending and pending["file_sha256"] == claimed["file_sha256"]
         assert (await call(client, "status"))["tool_changes"][-1]["event"] == "needs_designer"
     async with connect(host) as client:
-        assert (await call(client, "review_tools", accept_generalized=[NAME]))["generalized"] == [NAME]
+        assert (await relay(client, accept_generalized=[NAME]))["generalized"] == [NAME]
         assert port.store.load(NAME).version == "1.2.0"
         assert port.new_tools.pending()[0]["restore"]["version"] == "1.0.0"
     async with connect(host, None if relayed else accepting([], {"keep": []})) as client:
-        result = await call(client, "review_tools", **({"discard": [NAME]} if relayed else {}))
+        result = await relay(client, discard=[NAME]) if relayed else await call(client, "review_tools")
         assert result["discarded"] == [NAME] and path.read_bytes() == first
         assert port.store.load(NAME).version == "1.0.0"
         assert host.user_review(NAME)[1] is not relayed

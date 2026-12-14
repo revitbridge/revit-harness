@@ -236,11 +236,11 @@ class NewTools:
         if refused:
             raise ValueError(refused[name])
 
-    def review_selection(self, store, shown, keep, *, late, limit, relayed=False):
+    def review_selection(self, store, shown, keep, *, late, limit, relayed=False, expected=None):
         not_deleted, not_kept = {}, {}
         with self.file.locked(required=True):
             rows = self.pending(strict=True)
-            if late and rows[:limit] != shown:
+            if (expected is not None and rows != expected) or (late and rows[:limit] != shown):
                 raise ReviewChanged
             for row in shown:
                 name = row["name"]

@@ -7,7 +7,7 @@ from revit_bridge.evidence.ledger import Ledger
 
 from revit_harness import cards, mcp_server, monitor
 from tests.fake_model import FAKE_KEY, text_turn
-from tests.test_autonomy import AUTO, IDENTITY, POLICY
+from tests.test_autonomy import AUTO, IDENTITY, POLICY, unattended
 from tests.test_clients import CONVERSATION, GRID_CALL
 from tests.test_grants_and_review import accepting, identities
 from tests.test_late_forms import conversations
@@ -150,6 +150,7 @@ async def test_autonomy_question_keeps_ticket_and_records_notes(monitored, model
     host = monitored()
     model.turns.extend([reply(**ASK), reply(**ASK) if again else reply(**APPROVE, notes=[NOTE])])
     async with connect(host) as client, connect(host) as other:
+        await unattended(client)
         card = await call(client, "call", **GRID_CALL, context=ACCOUNT)
         ids = card_ids(card)
         assert card["card"]["spec"]["context"] == ACCOUNT
@@ -183,6 +184,7 @@ async def test_autonomy_question_keeps_ticket_and_records_notes(monitored, model
 async def test_context_changes_the_card_never_the_grant(monitored, model):
     host = monitored()
     async with connect(host) as client:
+        await unattended(client)
         first = await call(client, "call", **DERIVED)
         revised = await call(client, "confirm", **card_ids(first), **AUTO, context="approved by designer")
         assert card_ids(revised)["card_id"] != card_ids(first)["card_id"]
@@ -201,6 +203,7 @@ async def test_context_rebind_and_confirm_keep_projection_and_require_fresh_tick
     host = monitored()
     model.turns.append(reply(**REJECT))
     async with connect(host) as client:
+        await unattended(client)
         card = await call(client, "call", **DERIVED)
         changed = await call(client, "confirm", **card_ids(card), context=ACCOUNT, **AUTO)
         before, after = (stored_spec(c["card"]["spec"]) for c in (card, changed))
@@ -218,6 +221,7 @@ async def test_context_rebind_and_confirm_keep_projection_and_require_fresh_tick
 async def test_context_changes_and_stale_chat_decision_explain_the_next_call(monitored, model):
     model.turns.append(reply(**APPROVE))
     async with connect(monitored()) as client:
+        await unattended(client)
         first = await call(client, "call", **DERIVED)
         assert first["code"] == "ask_in_chat"
         revised = await call(client, "confirm", **card_ids(first), **AUTO, context=ACCOUNT)
@@ -264,6 +268,7 @@ async def test_an_answer_never_overrides_a_block_or_missing_verdict(monitored, m
     model.turns.append(reply(**ASK))
     model.turns.extend([reply(**second)] if second else [text_turn("approved")] * 2)
     async with connect(host) as client:
+        await unattended(client)
         ids = card_ids(await call(client, "call", **DERIVED))
         assert (await call(client, "confirm", **ids, **AUTO))["code"] == "monitor_question"
         held = await call(client, "confirm", **ids, monitor_answer="approved by designer")
@@ -279,6 +284,7 @@ async def test_later_autonomy_code_answer_with_checks_and_redacted_note(monitore
     host.h.ports = replace(host.h.ports, secrets=lambda: [secret])
     model.turns.extend([reply(**APPROVE), reply(**ASK), reply(**APPROVE, notes=[NOTE + secret])])
     async with connect(host) as client:
+        await unattended(client)
         ids = card_ids(await call(client, "call", **GRID_CALL))
         first = await call(client, "confirm", **ids, **AUTO)
         assert "context" in first["next"] and "unattended_report" in first["next"]

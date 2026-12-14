@@ -8,6 +8,7 @@ from revit_harness import mcp_server
 from revit_harness.cards import stored_spec
 from revit_harness.written_code import hard_coded_targets
 from tests.fake_revit import FakeRevit
+from tests.test_grants_and_review import relay
 from tests.test_mcp_server import anyio_backend, connect, server
 from tests.test_monitor import APPROVE, REJECT, brief, monitored, reply
 from tests.test_write_code import ARGS, DELETING, MARK, accepting, call, checked, compiling, ran
@@ -247,7 +248,7 @@ async def test_single_use_review_inspection_keep_and_duplicate_guard(server, com
     assert row["single_use"] is True and port.new_tools.single_use()[args["name"]] == row["code_sha256"]
     async with connect(server()) as client:
         assert (await call(client, "review_tools"))["tools_to_review"][0]["single_use"] is True
-        assert (await call(client, "review_tools", keep=[args["name"]]))["kept"] == [args["name"]]
+        assert (await relay(client, keep=[args["name"]]))["kept"] == [args["name"]]
         for query in ({}, {"query": "proprietary fixture"}):
             result = await call(client, "tools", **query)
             assert args["name"] not in [r["name"] for r in result["tools"] + result.get("nearest", [])]
@@ -374,7 +375,7 @@ async def test_prior_failure_uses_current_journal_without_retry(server, compilin
 
 @pytest.mark.anyio
 async def test_autonomy_monitor_sees_unverified_check_but_can_approve(monitored, model, compiling, revit):
-    from tests.test_autonomy import AUTO
+    from tests.test_autonomy import AUTO, unattended
     from tests.test_write_batch import card_ids
 
     host = monitored()
@@ -382,6 +383,7 @@ async def test_autonomy_monitor_sees_unverified_check_but_can_approve(monitored,
     original = revit.handler
     live_counts(revit, fail="after")
     async with connect(host) as client:
+        await unattended(client)
         first = await call(client, "code", **ARGS, expect=EXPECT[:1])
         failed = await call(client, "confirm", **card_ids(first), **AUTO)
         assert failed["code"] == "expect_unverified" and failed["autonomous"]

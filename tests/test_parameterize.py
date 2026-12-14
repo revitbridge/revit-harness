@@ -6,7 +6,7 @@ import pytest
 from revit_harness import cards, code_literals, written_code
 from tests.fake_model import FAKE_KEY, text_turn, tool_turn
 from tests.fake_revit import FakeRevit
-from tests.test_autonomy import AUTO
+from tests.test_autonomy import AUTO, unattended
 from tests.test_evolution import EXTEND, NAME, WHY, install
 from tests.test_grants_and_review import accepting, identities
 from tests.test_mcp_server import anyio_backend, connect, server
@@ -65,6 +65,7 @@ async def test_rendered_defaults_are_the_only_executed_body(monitored, model, re
     async with connect(host, accepting([]) if route != "autonomy" else None) as client:
         done = await call(client, "code", **REQUEST, expect=LEVELS_UNCHANGED)
         if route == "autonomy":
+            await unattended(client)
             assert not model.requests
             done = await call(client, "confirm", **card_ids(done), **AUTO)
         saved = done["execution"]["saved_tool"]

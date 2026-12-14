@@ -537,6 +537,12 @@ async def test_review_labels_are_cleaned_and_a_long_list_is_split(server):
     assert "20 new tool(s)" in message and "2 more remain" in message
 
 
+async def relay(client, **choices):
+    listed = await call(client, "review_tools")
+    return await call(client, "review_tools", review_ticket=listed["review_ticket"],
+                      designer_reply="My choices", **choices)
+
+
 async def test_a_client_without_prompts_relays_the_designers_choice(server):
     """Mutations: accept a name that is not awaiting review, apply half of a bad request, or
     drop a tool that was named in neither list."""
@@ -545,13 +551,13 @@ async def test_a_client_without_prompts_relays_the_designers_choice(server):
         assert (await call(client, "review_tools"))["text"] == "There are no new tools to review."
         seed(host, "tool_a", "tool_b", "tool_c")
         listed = await call(client, "review_tools")
-        assert listed["tools_to_review"] == [{"name": n, "description": f"Does {n}."} for n in ("tool_a", "tool_b", "tool_c")]
+        assert listed["tools_to_review"] == [{"name": n, "description": f"Does {n}.", "task": "Task of " + n} for n in ("tool_a", "tool_b", "tool_c")]
         assert "keep and discard" in listed["text"] and listed["still_pending"] == ["tool_a", "tool_b", "tool_c"]
-        unknown = await call(client, "review_tools", keep=["tool_a"], discard=["create_wall", "tool_zz"])
+        unknown = await relay(client, keep=["tool_a"], discard=["create_wall", "tool_zz"])
         assert unknown["code"] == "unknown_tools" and "create_wall, tool_zz" in unknown["text"]
-        both = await call(client, "review_tools", keep=["tool_a"], discard=["tool_a"])
+        both = await relay(client, keep=["tool_a"], discard=["tool_a"])
         assert both["code"] == "invalid_arguments" and stored(host) == {"tool_a", "tool_b", "tool_c"}
-        done = await call(client, "review_tools", keep=["tool_a"], discard=["tool_b", "tool_b"])
+        done = await relay(client, keep=["tool_a"], discard=["tool_b", "tool_b"])
         assert (done["kept"], done["discarded"], done["still_pending"]) == (["tool_a"], ["tool_b"], ["tool_c"])
     assert stored(host) == {"tool_a", "tool_c"} and host.h.ports.revit.store.load("create_wall") is not None
     assert [row["name"] for row in host.h.ports.revit.new_tools.pending()] == ["tool_c"]
@@ -643,7 +649,7 @@ async def test_discard_deletes_only_the_tool_that_was_saved(server, tmp_path):
     assert store.load("create_level").code_template == "return 5;"
     assert store.usage.get("create_level")["failure_count"] == 1
     async with connect(host) as client:
-        done = await call(client, "review_tools", discard=["tool_a", "tool_b", "create_wall", "create_level"])
+        done = await relay(client, discard=["tool_a", "tool_b", "create_wall", "create_level"])
     assert done["discarded"] == ["tool_b", "create_level"] and done["still_pending"] == [] and done["kept"] == []
     assert done["not_deleted"] == {"tool_a": new_tools.NOT_DELETED, "create_wall": new_tools.NOT_DELETED}
     assert "tool_a: changed since it was saved; not deleted" in done["text"]

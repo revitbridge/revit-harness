@@ -6,7 +6,7 @@ returns: "Loops, ordered sources and sourceCounts after merging. Level counts an
 units: "Native boundary curves in feet."
 tags: [level, room, boundary, circuit, plan, loops, walls, coverage, separation, merge, links, center]
 applies_when: ["Find enclosed profiles in a modifiable document"]
-not_for: ["read-only documents"]
+not_for: ["read-only documents", "Plan topology and room boundaries do not see elements created earlier in the same code until the change is committed."]
 needs: [RoomLoops, JoinLoop, Ft]
 body: |-
   (List<CurveLoop> loops, List<List<(ElementId id, ElementId linkElementId, string source, string category, ElementId linkInstanceId)>> sources, bool complete, List<string> reasons, bool wallsOnly, List<Dictionary<string,int>> sourceCounts, int separationSegments, int linkSegments, int otherSegments, List<(int[] loops, long[] lineIds)> merges, string location, string locationText) CircuitLoops(Document d, Level level, SpatialElementBoundaryLocation location = SpatialElementBoundaryLocation.Finish, bool mergeAcrossSeparation = false)

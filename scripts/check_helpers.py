@@ -1,8 +1,10 @@
 """Run with uv run scripts/check_helpers.py on an open small Revit test project.
 
-Include a movable basic wall with a location curve and computed area, a floor type in OST_Floors,
-a level and a material. The fixture has eight circuits, one room separation line and a
-straight exterior corner on the level with the most basic walls. Each probe rolls back.
+Include a movable straight basic wall with computed area, a floor type in OST_Floors
+and a material. The level with the most basic walls has seven wall figures and a
+straight exterior corner. An optional room separation line in the fixture enables
+the merge check for CircuitLoops and BoundaryOffsetsMm. Each such line must split
+a figure on that level into two. Every probe rolls back.
 Ctrl+C stops the run.
 """
 import asyncio
@@ -19,6 +21,10 @@ WALLS = """var wall = new FilteredElementCollector(document).OfClass(typeof(Wall
     .Cast<Wall>().FirstOrDefault(w => w.WallType.Kind == WallKind.Basic && """
 WALL = WALLS + """w.Location is Autodesk.Revit.DB.LocationCurve)
     ?? throw new InvalidOperationException("Need a basic wall with a location curve.");
+"""
+STRAIGHT_WALL = WALLS + """LocationCurve(w) is Line)
+    ?? throw new InvalidOperationException("Need a basic wall with a straight location curve.");
+var normal = XYZ.BasisZ.CrossProduct(((Line)LocationCurve(wall)).Direction).Normalize();
 """
 BASIC = """var basic = new FilteredElementCollector(document).OfClass(typeof(WallType))
     .Cast<WallType>().FirstOrDefault(t => t.Kind == WallKind.Basic)
@@ -48,6 +54,41 @@ if (groups.Length == 2 && groups[0].Count() == groups[1].Count())
 var walls = groups[0];
 var level = (Level)document.GetElement(walls.Key);
 """
+# Measure the committed split at the centre line. Offset only the wall figures.
+CIRCUIT_BASE = FIXTURE_LEVEL + """var rooms = new FilteredElementCollector(document).OfCategory(BuiltInCategory.OST_Rooms).ToElementIds();
+var lineIds = new FilteredElementCollector(document).OfCategory(BuiltInCategory.OST_RoomSeparationLines)
+    .WhereElementIsNotElementType().ToElementIds().Select(id => id.Value).ToArray();
+var split = CircuitLoops(document, level, SpatialElementBoundaryLocation.Center);
+var segments = split.sources.SelectMany((row,i) => row.Where(s => s.source == "separation").Select(s => (loop:i+1, id:s.id.Value))).ToList();
+if (!split.complete || split.wallsOnly != (lineIds.Length == 0) || split.merges.Any()
+    || split.linkSegments != 0 || split.otherSegments != 0 || split.separationSegments != segments.Count
+    || segments.Count != 2 * lineIds.Length || split.reasons.Count != lineIds.Length
+    || lineIds.Any(id => segments.Where(s => s.id == id).Select(s => s.loop).Distinct().Count() != 2
+        || !split.reasons.Contains($"2 loops share a room separation line {id}."))
+    || split.sources.Count != split.loops.Count || split.sourceCounts.Count != split.loops.Count
+    || !split.loops.Select((loop,i) => !loop.IsOpen() && loop.Count() == split.sources[i].Count
+        && split.sourceCounts[i].All(kv => kv.Value == split.sources[i].Count(s => s.source == kv.Key))).All(x => x))
+    throw new InvalidOperationException("Unexpected circuit sources: " + string.Join("; ", split.reasons));
+var result = lineIds.Length == 0 ? split :
+    CircuitLoops(document, level, SpatialElementBoundaryLocation.Center, mergeAcrossSeparation: true);
+if (!result.merges.SelectMany(m => m.lineIds).OrderBy(id => id).SequenceEqual(lineIds.OrderBy(id => id))
+    || result.merges.Any(m => m.loops.Length != m.lineIds.Length + 1
+        || !new HashSet<int>(m.loops).SetEquals(segments.Where(s => m.lineIds.Contains(s.id)).Select(s => s.loop)))
+    || result.sources.SelectMany(row => row).Any(s => s.source != "wall"))
+    throw new InvalidOperationException("Unexpected merge: " + string.Join("; ", result.reasons));
+var after = new FilteredElementCollector(document).OfCategory(BuiltInCategory.OST_Rooms).ToElementIds();
+if (!new HashSet<ElementId>(rooms).SetEquals(after)) throw new InvalidOperationException("Room ids changed.");
+var warnings = new List<string>();
+double Area(CurveLoop loop)
+{
+    var slab = GeometryCreationUtilities.CreateExtrusionGeometry(new[] { loop }, XYZ.BasisZ, Ft(10));
+    return Math.Abs(slab.Volume) / Ft(10) * 0.09290304;
+}
+var centreAreasM2 = result.loops.Select(Area).ToArray();
+"""
+CIRCUIT_RESULT = """var value = new { result.complete, result.wallsOnly, result.reasons, result.separationSegments, result.location,
+    result.locationText, lineIds, merged = result.merges.Select(m => m.loops).ToArray(), count = result.loops.Count,
+    beforeAreasM2 = split.loops.Select(Area).ToArray(), centreAreasM2, areasM2 = Areas(), to, warnings };"""
 # Keep the clean reference in its own rollback probe. Including the circuit helpers
 # in the column case would exceed the combined source limit.
 REFERENCE = FIXTURE_LEVEL + """var rooms = CircuitLoops(document, level, SpatialElementBoundaryLocation.Center);
@@ -152,21 +193,26 @@ var type = exterior[0].WallType;
 XYZ P(double x, double y = 0) => new XYZ(x,y,z);
 Wall Side(XYZ a, XYZ b) => Wall.Create(document,Line.CreateBound(a,b),type.Id,level.Id,10,0,false,false);
 var span = Side(P(0),P(40));
-Side(P(40),P(40,30));
-Side(P(40,30),P(0,30));
-Side(P(0,30),P(0));
-document.Regenerate();
+void CloseRing(double overhang)
+{
+    // Extend only the perpendicular walls to fill the four unjoined corners.
+    Side(P(40,-overhang),P(40,30+overhang));
+    Side(P(40,30),P(0,30));
+    Side(P(0,30+overhang),P(0,-overhang));
+    document.Regenerate();
+}
 """
 REMOVE_SPAN = """WallUtils.DisallowWallJoinAtEnd(span,1);
 ((Autodesk.Revit.DB.LocationCurve)span.Location).Curve = Line.CreateBound(P(0),P(left));
 WallUtils.DisallowWallJoinAtEnd(Side(P(right),P(40)),0);
 document.Regenerate();
 """
-COLUMN_GAP = RING + COLUMN_TYPE + """double left = 12, right = 28;
+COLUMN_GAP = RING + "CloseRing(0);\n" + COLUMN_TYPE + """double left = 12, right = 28;
 var columns = new[] { left,right }.Select(x => document.Create.NewFamilyInstance(P(x),symbol,level,kind).Id.Value.ToString()).ToArray();
 document.Regenerate();
 """ + REMOVE_SPAN + BOUNDARY.replace("referenceM2,", "referenceM2, columns,")
 STRAIGHT = RING + """double left = 20, right = left + Ft(400), w = type.Width/2;
+CloseRing(w);
 referenceM2 = (40+2*w)*(30+2*w)*0.09290304;
 var expectedVerticesMm = new[] { P(-w,-w),P(40+w,-w),P(40+w,30+w),P(-w,30+w) }
     .Select(p => new[] { Mm(p.X),Mm(p.Y) }).ToArray();
@@ -238,42 +284,24 @@ var bottoms = solid.Faces.OfType<PlanarFace>().Where(f => f.FaceNormal.Z < -0.99
 if (bottoms.Count != 1) throw new InvalidOperationException("Expected one bottom face on the test extrusion.");
 var value = FaceLoops(bottoms[0]).Where(x => !x.IsOpen()).Select(x => x.GetExactLength() * 304.8).OrderBy(x => x).ToArray();""",
                   ["LoopOf"], [800, 6000]),
-    "CircuitLoops": (FIXTURE_LEVEL + """var rooms = new FilteredElementCollector(document).OfCategory(BuiltInCategory.OST_Rooms).ToElementIds();
-var result = CircuitLoops(document, level, SpatialElementBoundaryLocation.Center);
-var after = new FilteredElementCollector(document).OfCategory(BuiltInCategory.OST_Rooms).ToElementIds();
-var lines = result.sources.SelectMany(row => row).Where(s => s.source == "separation").Select(s => s.id).Distinct().ToList();
-var value = result.complete && !result.wallsOnly && result.loops.Count == 8 && result.merges.Count == 0
-    && result.separationSegments == 2 && result.linkSegments == 0 && result.otherSegments == 0
-    && result.location == "Center" && result.locationText.Contains("centre line")
-    && lines.Count == 1 && document.GetElement(lines[0]).Category.Id.Value == (long)BuiltInCategory.OST_RoomSeparationLines
-    && result.reasons.Any(r => r.Contains(lines[0].Value.ToString()))
-    && result.loops.Select((loop,i) => !loop.IsOpen() && loop.Count() == result.sources[i].Count
-        && result.sourceCounts[i].All(kv => kv.Value == result.sources[i].Count(s => s.source == kv.Key))).All(x => x)
-    && result.sources.Count == result.loops.Count && new HashSet<ElementId>(rooms).SetEquals(after);""", [], True),
-    "BoundaryOffsetsMm": (FIXTURE_LEVEL + """var result = CircuitLoops(document, level,
-    SpatialElementBoundaryLocation.Center, mergeAcrossSeparation: true);
-var warnings = new List<string>();
-var areas = new List<double>();
-for (int i = 0; i < result.loops.Count; i++)
+    "CircuitLoops": (CIRCUIT_BASE + """var to = "centre";
+double[] Areas() => centreAreasM2;
+""" + CIRCUIT_RESULT, [], "circuits"),
+    "BoundaryOffsetsMm": (CIRCUIT_BASE + """var to = "outer";
+double[] Areas() => result.loops.Select((loop, i) =>
 {
-    var loop = result.loops[i];
     var row = result.sources[i];
     var ids = row.Select(s => s.id).ToList();
     var rings = new[] { loop };
-    var (mm,outerLoop) = BoundaryOffsetsMm(document, ids, "outer", rings, 0, row.Select(s => s.linkElementId).ToList(), warnings);
+    var (mm,outerLoop) = BoundaryOffsetsMm(document, ids, to, rings, 0, row.Select(s => s.linkElementId).ToList(), warnings);
     var inner = BoundaryOffsetsMm(document, ids, "inner", rings, 0).mm;
     if (loop.IsOpen() || row.Count != loop.Count() || row.Any(s => s.source != "wall")
         || result.sourceCounts[i]["wall"] != row.Count || mm.Any(x => x <= 0)
         || !outerLoop || !mm.SequenceEqual(inner.Select(x => -x)) || BoundaryOffsetsMm(document, ids, "centre", rings, 0).mm.Any(x => x != 0))
-        throw new InvalidOperationException("Unexpected merged sources or offsets at loop " + (i+1));
-    var outer = OffsetLoopEach(loop, mm);
-    var slab = GeometryCreationUtilities.CreateExtrusionGeometry(new[] { outer }, XYZ.BasisZ, Ft(10));
-    areas.Add(Math.Abs(slab.Volume) / Ft(10) * 0.09290304);
-}
-var lineIds = result.merges.SelectMany(m => m.lineIds).Distinct().ToArray();
-var value = new { result.complete, result.wallsOnly, result.reasons, result.separationSegments, result.location,
-    result.locationText, lineIds, merged = result.merges.Select(m => m.loops).ToArray(), warnings,
-    count = result.loops.Count, to = "outer", areasM2 = areas };""", ["CircuitLoops", "OffsetLoopEach"], "wall_figures"),
+        throw new InvalidOperationException("Unexpected wall sources or offsets at loop " + (i+1));
+    return Area(OffsetLoopEach(loop, mm));
+}).ToArray();
+""" + CIRCUIT_RESULT, ["CircuitLoops", "OffsetLoopEach"], "wall_figures"),
     "OffsetLoopOn": (WALLS + """w.Location is Autodesk.Revit.DB.LocationCurve lc && lc.Curve is Line);
 var face = ElementSolids(wall, Transform.Identity).SelectMany(s => s.Faces.OfType<PlanarFace>())
     .Where(f => Math.Abs(f.FaceNormal.Z) < 1e-9).OrderByDescending(f => f.Area).FirstOrDefault()
@@ -345,16 +373,13 @@ var arcs = arcLoop.OfType<Arc>().ToList();
 if (arcs.Count != 1) throw new InvalidOperationException("Expected one arc in the offset semicircle.");
 var value = new[] {{ outer.IsOpen() ? -1 : outer.GetExactLength() * 304.8,
     arcLoop.IsOpen() ? -1 : arcs[0].Radius }};""", ["LoopOf"], [7000, 1.1]),
-    "CopyBy": (WALL + """var before = LocationCurve(wall).Evaluate(0.5,true);
-var ids = CopyBy(document, wall.Id, 0, 0, 500);
+    "CopyBy": (STRAIGHT_WALL + """var before = LocationCurve(wall).Evaluate(0.5,true);
+var ids = CopyBy(document, wall.Id, 500 * normal.X, 500 * normal.Y, 0);
 document.Regenerate();
 var copy = ids.Where(id => id != wall.Id).Select(id => document.GetElement(id)).OfType<Wall>().Single();
 var shift = LocationCurve(copy).Evaluate(0.5,true)-before;
-var value = new[] { Mm(shift.GetLength()), Mm(shift.Z) };""", ["LocationCurve", "Mm"], [500, 500]),
-    "MoveBy": (WALLS + """LocationCurve(w) is Line)
-    ?? throw new InvalidOperationException("Need a basic wall with a straight location curve.");
-var before = LocationCurve(wall).GetEndPoint(0);
-var normal = XYZ.BasisZ.CrossProduct(((Line)LocationCurve(wall)).Direction).Normalize();
+var value = new[] { Mm(shift.DotProduct(normal)), Mm(shift.Z) };""", ["LocationCurve", "Mm"], [500, 0]),
+    "MoveBy": (STRAIGHT_WALL + """var before = LocationCurve(wall).GetEndPoint(0);
 MoveBy(document, wall.Id, 100 * normal.X, 100 * normal.Y, 0);
 document.Regenerate();
 var value = (LocationCurve(wall).GetEndPoint(0) - before).DotProduct(normal) * 304.8;""", ["LocationCurve"], 100),
@@ -638,35 +663,49 @@ def boundary_difference(value, case):
 WALL_AREAS = sorted([32.86, 14.26, 16.64, 42.16, 16.64, 17.82, 68.92])
 
 
-def figure_difference(value):
+def figure_difference(value, to):
     if not isinstance(value, dict):
-        return mismatch("value", "merged wall figures", value)
-    for key, expected in dict(complete=True, wallsOnly=False, separationSegments=2, count=7, location="Center",
-                              locationText="loops are at the wall centre line", to="outer", warnings=[]).items():
+        return mismatch("value", "merged circuits", value)
+    lines = value.get("lineIds")
+    if not isinstance(lines, list) or any(type(i) is not int for i in lines) or len(set(lines)) != len(lines):
+        return mismatch("value.lineIds", "distinct fixture line ids", lines)
+    count = len(WALL_AREAS)
+    for key, expected in dict(complete=True, wallsOnly=not lines, separationSegments=2 * len(lines), count=count,
+                              location="Center", locationText="loops are at the wall centre line", to=to, warnings=[]).items():
         if problem := difference(value.get(key), expected, "value." + key):
             return problem
-    lines, merged, reasons = value.get("lineIds"), value.get("merged"), value.get("reasons")
-    if not isinstance(lines, list) or len(lines) != 1 or type(lines[0]) is not int:
-        return mismatch("value.lineIds", "one separation line id", lines)
-    if not isinstance(reasons, list) or not any(isinstance(r, str) and f"room separation line {lines[0]}." in r for r in reasons):
-        return mismatch("value.reasons", f"room separation line {lines[0]}", reasons)
-    if (not isinstance(merged, list) or len(merged) != 1 or not isinstance(merged[0], list) or len(merged[0]) != 2
-            or any(type(i) is not int or not 1 <= i <= 8 for i in merged[0]) or merged[0][0] == merged[0][1]):
-        return mismatch("value.merged", "two distinct original loops", merged)
-    areas = value.get("areasM2")
-    if not isinstance(areas, list) or len(areas) != len(WALL_AREAS) or not all(map(number, areas)):
-        return mismatch("value.areasM2", "seven areas", areas)
-    for i, (area, target) in enumerate(zip(sorted(areas), WALL_AREAS)):
-        if abs(area / target - 1) > 0.005:
-            return mismatch(f"value.areasM2 sorted[{i}]", f"{target} +/- 0.5%", area)
+    reasons = [f"2 loops share a room separation line {i}." for i in lines]
+    actual = value.get("reasons")
+    if not isinstance(actual, list) or len(actual) != len(reasons) or any(r not in actual for r in reasons):
+        return mismatch("value.reasons", reasons, actual)
+    before = value.get("beforeAreasM2")
+    if not isinstance(before, list) or len(before) != count + len(lines) or not all(number(a) and a > 0 for a in before):
+        return mismatch("value.beforeAreasM2", f"{count + len(lines)} positive circuit areas", before)
+    merged = value.get("merged")
+    if not isinstance(merged, list) or any(not isinstance(group, list) or len(group) < 2 for group in merged):
+        return mismatch("value.merged", "groups of original loops", merged)
+    members = [i for group in merged for i in group]
+    if (any(type(i) is not int or not 1 <= i <= len(before) for i in members)
+            or len(set(members)) != len(members) or len(members) - len(merged) != len(lines)):
+        return mismatch("value.merged", "one fewer loop per shared line", merged)
+    expected = [a for i, a in enumerate(before, 1) if i not in members]
+    expected.extend(sum(before[i - 1] for i in group) for group in merged)
+    for key, targets in (("centreAreasM2", sorted(expected)), ("areasM2", WALL_AREAS if to == "outer" else sorted(expected))):
+        areas = value.get(key)
+        if not isinstance(areas, list) or len(areas) != count or not all(number(a) and a > 0 for a in areas):
+            return mismatch("value." + key, "seven positive areas", areas)
+        tolerance = 0.005 if key == "areasM2" and to == "outer" else 1e-9
+        for i, (area, target) in enumerate(zip(sorted(areas), targets)):
+            if abs(area - target) > max(1e-6, target * tolerance):
+                return mismatch(f"value.{key} sorted[{i}]", target, area)
 
 
 def difference(actual, expected, path="value"):
     # Only top-level check labels select special comparisons. Nested strings are data.
     if path == "value" and expected in ("probe", "enclosed", "shortened", "bridged", "straight", "band", "deleted", "column"):
         return boundary_difference(actual, expected)
-    if path == "value" and expected == "wall_figures":
-        return figure_difference(actual)
+    if path == "value" and expected in ("circuits", "wall_figures"):
+        return figure_difference(actual, "centre" if expected == "circuits" else "outer")
     if path == "value" and expected == "reference":
         if not isinstance(actual, dict):
             return mismatch(path, "room reference", actual)
@@ -836,6 +875,8 @@ async def run(service):
             if not isinstance(value, dict):
                 shown["error"] = result.get("errors", receipt.get("error", result.get("text", value)))
         print("FAIL" if problem else "PASS", name, json.dumps(shown, ensure_ascii=True), flush=True)
+        if not problem and name in ("CircuitLoops", "BoundaryOffsetsMm") and not value["lineIds"]:
+            print("NOT RUN", name + ":merge", "no room separation line in the project", flush=True)
         if problem:
             print("  " + problem, flush=True)
             failures += 1

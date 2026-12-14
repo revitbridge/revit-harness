@@ -18,8 +18,54 @@ def fixture(name):
     return json.loads(Path(__file__).with_name(name).read_text(encoding="utf-8"))
 
 
-def before_t53(tools):
+def before_t62(tools):
+    """Check the chat-only additions without changing the earlier tool and opt-out fixtures."""
     prior = deepcopy(tools)
+    chat = "designer_reply" in next(t for t in prior if t.name == "harness_confirm").input_schema["properties"]
+    modes = [t for t in prior if t.name == "harness_mode"]
+    assert len(modes) == int(chat)
+    if not chat:
+        return prior
+    mode, = modes
+    assert mode.input_schema["required"] == ["mode", "mode_ticket"]
+    assert set(mode.input_schema["properties"]) == {"mode", "mode_ticket", "designer_reply", "policy", "shown"}
+    assert mode.input_schema["properties"]["mode"]["enum"] == ["ask", "unattended"]
+    assert "client policy forbids asking" in mode.description and "set shown to true" in mode.description
+    prior.remove(mode)
+    for tool in prior:
+        if tool.name != "harness_dialog":
+            rule = "Only the designer approves a write outside unattended mode."
+            assert rule in tool.description
+            tool.description = tool.description.replace(rule, "Only the designer approves a write.")
+        props = tool.output_schema["properties"]
+        if tool.name in ("harness_status", "harness_call", "harness_request", "harness_code", "harness_confirm"):
+            assert props.pop("mode_notice") == {"type": "string", "maxLength": 600}
+            assert props.pop("mode_ticket") == {"type": "string"}
+        if tool.name == "harness_status":
+            assert props.pop("mode")["enum"] == ["unsettled", "ask", "unattended"]
+            assert props.pop("mode_by")["enum"] == [None, "designer", "agent:policy"]
+            assert props.pop("mode_at")["type"] == ["string", "null"]
+            assert props.pop("mode_shown") == {"type": "boolean"}
+            assert props.pop("tool_reviews")["type"] == "array"
+            report = props["unattended_report"]["properties"]
+            assert report.pop("mode_notice")["maxLength"] == 600
+            assert report.pop("earlier_actions")["type"] == "array"
+            assert report.pop("tools_to_review") == props["tools_to_review"]
+        if tool.name in ("harness_status", "harness_review_tools"):
+            assert props["tools_to_review"]["items"]["properties"].pop("task") == {"type": "string"}
+        if tool.name == "harness_review_tools":
+            assert props.pop("review_ticket") == {"type": "string"}
+            inputs = tool.input_schema["properties"]
+            assert inputs.pop("designer_reply")["maxLength"] == 400
+            assert inputs.pop("review_ticket")["maxLength"] == 128
+            assert "review_ticket and designer_reply" in tool.description and "leave all tools pending" in tool.description
+            tool.description = fixture("mcp_direct_protocol_020.json")["descriptions"][tool.name]
+            tool.input_schema["title"] = "ReviewTools"
+    return prior
+
+
+def before_t53(tools):
+    prior = before_t62(tools)
     chat = "designer_reply" in next(t for t in prior if t.name == "harness_confirm").input_schema["properties"]
     dialogs = [t for t in prior if t.name == "harness_dialog"]
     assert len(dialogs) == int(chat)

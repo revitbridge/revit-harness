@@ -7,7 +7,7 @@ returns: "Loops with parallel ordered sources and outerLoop flags (false for hol
 units: "Native boundary curves in feet, join tolerance 0.1 mm."
 tags: [room, area, space, boundary, walls, finish, center, loops, linked]
 applies_when: ["Read the existing boundary of a spatial element"]
-not_for: ["solid faces"]
+not_for: ["solid faces", "Plan topology and room boundaries do not see elements created earlier in the same code until the change is committed."]
 needs: [JoinLoop, Ft, LoopRoles]
 body: |-
   (List<CurveLoop> loops, List<List<(ElementId id, ElementId linkElementId)>> sources, bool complete, List<string> reasons, List<bool> outerLoop) RoomLoops(SpatialElement room, SpatialElementBoundaryLocation location = SpatialElementBoundaryLocation.Finish)

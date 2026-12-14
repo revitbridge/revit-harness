@@ -4,6 +4,16 @@
 
 ### Changed
 
+- `CircuitLoops` and `BoundaryOffsetsMm` probes measure committed circuits.
+  An optional fixture separation line enables the merge checks. Both loop
+  helpers and `reference-geometry` v5 explain when new boundaries become visible.
+- On direct chat connections without forms, `harness_mode` records the
+  designer's choice or the client's quoted no-ask policy and the agent's
+  statement that it showed the notice. Status reports the mode and pending
+  tools. Unattended reports repeat the notice and list earlier actions.
+- Chat tool review requires a designer reply and a one-time ticket for
+  the listed rows. Unattended sessions leave the tools pending.
+
 - Experimental `UnionStatus` v5 and `OuterBoundary` v6 require an inner
   ring and no free ends, report unread geometry and bridge full wall
   ends only at the designer's stated length. `PlanFootprint` v2 flags
@@ -75,7 +85,7 @@
 - Direct ask mode enables autonomy by default with chat grants and a
   configured monitor. The owner can disable it with `--no-autonomy`.
   The monitor must approve the first card, each renewal and all later
-  changes except ordinary built-in calls without derived values. Runs use `agent:mcp-autonomy`.
+  unattended changes. Runs use `agent:mcp-autonomy`.
 - At save time the monitor can suggest parameters for literals. The harness
   accepts them only after verifying C# token equality at the original
   defaults and repeating the sandbox and compile checks.

@@ -525,8 +525,9 @@ async def test_a_kept_tool_that_deletes_and_a_tool_pending_review_stay_careful(s
 def test_the_instructions_hold_the_six_rules_and_stay_short(chat):
     """Mutations: drop a rule from the instructions, or let them grow past what clients keep."""
     text = mcp_server.instructions_for("direct", chat)
-    approval = (("Only on ask_in_chat", "ask_options", "designer_reply", "Never answer for the designer",
-                 "designer's own choice in the client's form or relayed with designer_decision") if chat else
+    approval = (("Start with harness_status", "mode_notice", "harness_mode", "mode_ticket", "policy forbids asking",
+                 "On ask_in_chat", "ask_options", "designer_reply", "Never answer for the designer",
+                 "Only the designer chooses", "Leave tools pending without a reply or when unattended") if chat else
                 ("Never ask the designer in chat to confirm", "typed confirmation", "covers later runs"))
     assert len(text) < 2500
     report = ("Report the harness's results and checks in text and do not write scripts or render images, "

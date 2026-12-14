@@ -13,6 +13,6 @@ rules:
   - Select elements by id, level name or category parameters, never by coordinates. Give offsets, distances and sizes as parameters in millimetres with the unit mm.
   - Choose a seed type to duplicate by category. State the expected category of new elements. Build from numbers only if the task supplies them and the model has no location reference. Explain why in considered or context.
   - Before writing, check closure and the expected edge count. Compare the number to create with what the task implies. Explain differences, such as 8 circuits forming 7 wall figures after merging across a separation line.
-  - Return the boundary location, ids used, lengths and areas so the result can be checked.
+  - Plan topology and room boundaries do not see elements created earlier in the same code until the change is committed. Return the boundary location, ids used, lengths and areas so the result can be checked.
 helpers: [LocationCurve, WallLines, OffsetLoop, LoopFrom, CurveInfo, AreaM2, LevelByName, ById, DuplicateType, OffsetCurve, SplitCurve, JoinLoop, CopyBy, MoveBy, SetLocationCurve, OffsetLoopEach, TypeOfCategory, RoomLoops, FaceLoops, CircuitLoops, OffsetLoopOn, OffsetLoopEachOn, BoundaryOffsetsMm]
-version: 4
+version: 5

@@ -452,6 +452,11 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   per tool. End the old keep, report it and show the prior version at review.
   Report the last 20 tool changes, including rewrite events and quarantines,
   in `harness_status.tool_changes`.
+- With chat approval and no form, require the designer's own reply and a
+  single-use `review_ticket` bound to the connection and all pending rows
+  before applying a review. Keep the redacted answer in `tool_reviews`.
+  Only the choice fields decide. Leave everything pending when unattended
+  or without a reply and list the tools at task end.
 - Discard requires the saved template digest and, for replacements, the
   exact saved file digest. Restore the last kept version from its
   verified archive across any unreviewed replacements. If the recorded
@@ -613,14 +618,20 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
 - Default to `ask_in_chat` in direct MCP ask mode only, when the client cannot ask
   or answered unseen and the window is unavailable. The owner can disable chat approval
   with `--no-chat-approval` or limit it to one execution with `--no-chat-grant`.
-  Only an agent whose client explicitly says not to ask may use
-  `designer_decision: "autonomy"` after `ask_in_chat`. Quote that policy in
-  `designer_reply`. Require chat grants, a configured monitor and no
+  Without forms, show `mode_notice` from the first status or write-capable
+  call and settle `harness_mode` with its connection's `mode_ticket`. Relay
+  the designer's answer in `designer_reply` for ask or unattended. Only an
+  explicit no-ask policy quoted in `policy` with `shown: true` can replace
+  the initial reply for unattended. Record the statement without claiming
+  to verify display. Announce the mode in chat. Switching modes requires
+  the designer's reply and clears the old grant. Reads and probes stay available.
+  Only settled unattended mode permits `designer_decision: "autonomy"` after
+  `ask_in_chat`. Repeat the mode reply or policy quote in `designer_reply`.
+  Require chat grants, a configured monitor and no
   `--no-autonomy`. Keep the redacted policy quote in the result and
   history. The monitor receives a fixed instruction to judge the change
   and never receives the policy quote. It must approve the exact first card and each
-  renewal, then all further cards except ordinary built-in structured calls
-  without derived values. Require `expect` for code and writing user tools,
+  renewal, then every further unattended card. Require `expect` for code and writing user tools,
   including each such batch entry. A rejection requires a personal answer.
   After monitor unavailability allow at most two identical autonomy
   confirmations on that connection for the same pending card and prompt.
@@ -656,6 +667,9 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   decisions (`once` or `conversation`). Autonomy rows record initial,
   renewed and subsequent runs with `autonomy_policy`, `monitor_reason`
   and `monitor_notes`. At task end show the designer `unattended_report`.
+  Repeat the mode notice first for unattended work. Include a summary of
+  older unattended actions in `earlier_actions`. Both status and the report
+  list pending tools with their names, one-line descriptions and tasks.
   Its `runs` contain this connection's last 50 executions under autonomy,
   monitor review or grants, including agent review under a grant. Count
   omitted runs in `older`. Each spent batch entry has its own row. Include
@@ -663,7 +677,7 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   expectation checks and added, modified and deleted counts. Keep unknown
   counts null when complete document history is unavailable. Reserve the
   `autonomy` access object for call, code and confirm results. On those
-  results `autonomous` marks execution under the client policy, and
+  results `autonomous` marks execution in unattended mode, and
   `agent_reviewed`, `monitor_reviewed` and `chat_approved` are booleans.
 - Once a write starts, let it finish. Retry cancellation of interruptible work
   until the producer exits, including when a stream closes.

@@ -11,7 +11,7 @@ from tests.fake_model import text_turn, tool_turn
 from tests.test_code_entries import BRACE_ARGS, DECLINE, REASON
 from tests.test_command_line import cli
 from tests.test_engine import data, harness
-from tests.test_grants_and_review import seed
+from tests.test_grants_and_review import relay, seed
 from tests.test_lean import run
 from tests.test_mcp_server import anyio_backend, connect, server
 from tests.test_provider_compat import provider
@@ -66,7 +66,7 @@ async def test_harness_tools_marks_excluded_tools_and_tools_awaiting_review(serv
         plain = rows["create_level"]
         assert "excluded" not in plain and "pending_review" not in plain and plain["careful"] is False
         assert sum(1 for row in rows.values() if row.get("pending_review")) <= 1
-        await call(client, "review_tools", keep=["tool_new"])
+        await relay(client, keep=["tool_new"])
         kept = (await call(client, "tools", query="tool_new", limit=1))["tools"][0]
         assert "pending_review" not in kept and "kept" not in kept and kept["careful"] is True
 

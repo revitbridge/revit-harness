@@ -781,7 +781,7 @@ async def test_harness_code_takes_the_same_pipeline_and_a_person_approves(server
     assert row["confirmed_by"] == "designer:mcp" and len(ran(revit)) == 1
     # The record of unreviewed tools is on disk: a new server process still lists it.
     async with connect(server("ask")) as client:
-        assert (await call(client, "status"))["tools_to_review"] == done["new_tools"]
+        assert (await call(client, "status"))["tools_to_review"] == [dict(done["new_tools"][0], task=ARGS["task"])]
 
 
 @pytest.mark.anyio
@@ -831,7 +831,7 @@ async def test_the_code_and_review_tools_have_flat_schemas_and_name_wrong_argume
                                                          "parameters", "session_id", "expect", "replaces", "probe",
                                                          "on_generalizing", "uses"]
         assert code.input_schema["required"] == ["task", "code"]
-        assert list(review.input_schema["properties"]) == ["keep", "discard", "accept_generalized"]
+        assert list(review.input_schema["properties"]) == ["keep", "discard", "accept_generalized", "review_ticket", "designer_reply"]
         wrong = await call(client, "code", task="secret words", snippet="x")
         assert wrong["code"] == "invalid_arguments" and "secret words" not in str(wrong)
         assert "unknown field: snippet" in wrong["text"] and "missing field: code, description, considered" in wrong["text"]

@@ -106,7 +106,7 @@ async def test_exact_tool_names(server):
     async with connect(server()) as client:
         assert {tool.name for tool in (await client.list_tools()).tools} == {
             "harness_call", "harness_request", "harness_answer", "harness_confirm", "harness_decline", "harness_status",
-            "harness_code", "harness_review_tools", "harness_tools", "harness_dialog",
+            "harness_code", "harness_review_tools", "harness_tools", "harness_dialog", "harness_mode",
         }
 
 
@@ -158,7 +158,7 @@ async def test_list_and_status(server, monkeypatch):
                               "designer_reply", "designer_decision"],
                   "decline": ["session_id"], "status": ["session_id"]}
         assert tools["harness_confirm"].input_schema["required"] == ["session_id"]
-        rule = ("Only the designer approves a write. Call harness_call or harness_confirm only for a change the "
+        rule = ("Only the designer approves a write outside unattended mode. Call harness_call or harness_confirm only for a change the "
                 "designer asked for. In harness_call, say which values you derived; never present a derived value "
                 "as stated.")
         for name, keys in fields.items():
@@ -533,7 +533,7 @@ async def test_the_server_starts_without_a_model_and_says_what_is_missing(server
     host = server()
     assert "harness_status" in host.server.instructions and "Do not read the package's source" in host.server.instructions
     async with connect(host) as client:
-        assert len((await client.list_tools()).tools) == 10
+        assert len((await client.list_tools()).tools) == 11
         status = await call(client, "status")
         assert status["revit_reachable"] is True and status["roles"] == {} and status["version"]
         assert status["route"] == "direct" and status["planner_code"] is False
