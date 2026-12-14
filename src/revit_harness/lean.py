@@ -8,7 +8,8 @@ from dataclasses import replace
 from revit_bridge.validators.base import extract_ids
 
 from revit_harness.cards import (
-    CODE_LIMITS, EXPECT_HELP, VALUE_LIMITS, OpenViewAction, OpenViewByIdAction, OpenViewSpec, card_json, escape_controls, view_preview,
+    CODE_LIMITS, EXPECT_HELP, UNATTENDED_LIMITS, VALUE_LIMITS, OpenViewAction, OpenViewByIdAction, OpenViewSpec,
+    card_json, escape_controls, unattended_code, view_preview,
 )
 from revit_harness.context import image_message, image_metadata
 from revit_harness.driver import repeat_advice
@@ -332,8 +333,9 @@ def _offer_expect(tools, *, user_tools):
 
 def write_code_function():
     string = {"type": "string"}
+    limits = UNATTENDED_LIMITS if unattended_code.get() else CODE_LIMITS
     return _function(
-        "write_code", "Propose C# when no installed tool fits. " + VALUE_LIMITS + " " + CODE_LIMITS,
+        "write_code", "Propose C# when no installed tool fits. " + VALUE_LIMITS + " " + limits,
         {"task": string, "code": string, "name": string, "description": string,
          "parameters": {"type": "array", "items": {"type": "object"}}, "considered": {"type": "array", "items": string},
          "uses": {"type": "array", "maxItems": helpers.MAX_USES, "items": string,
@@ -640,7 +642,8 @@ def coder_messages(session, handoff):
             "nearest_tools": handoff["nearest_tools"]}
     if session.request_answers:
         task["designer_answers"] = session.request_answers
-    return [{"role": "system", "content": CODER_INSTRUCTION + guides.advice(session.request_text)},
+    instruction = CODER_INSTRUCTION.replace(CODE_LIMITS, UNATTENDED_LIMITS) if unattended_code.get() else CODER_INSTRUCTION
+    return [{"role": "system", "content": instruction + guides.advice(session.request_text)},
             {"role": "user", "content": task}]
 
 

@@ -13,7 +13,7 @@ from revit_harness.trace import Redactor
 def check_prompt_size(spec, pack, keys, *, structured=False):
     prompt = approval_prompt(spec, pack, Redactor(*keys), structured=structured)
     if prompt is not None:
-        bound_prompt(prompt)
+        bound_prompt(prompt, code=isinstance(spec, CodeSpec))
 
 
 def _prompt_redact(value, redactor):

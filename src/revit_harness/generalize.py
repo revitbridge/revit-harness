@@ -7,6 +7,7 @@ from collections import deque
 from contextlib import contextmanager
 
 from revit_harness import generalize_store as disk, written_code
+from revit_harness.cards import unattended_code
 from revit_harness.code_checks import change_counts
 from revit_harness.generalize_checks import Failed, choose_writer, clean_result, verify
 from revit_harness.generalize_progress import Progress
@@ -73,6 +74,7 @@ class Job:
         self.h = request.host.h
         self.revit = self.h.ports.revit
         self.writer = writer
+        self.unattended = unattended_code.get()
         self.label = request.host.label
         self.name, self.stamp, self.spec = spec.save.name, stamp, spec
         self.author_template = options["author_template"]
@@ -100,7 +102,8 @@ class Job:
     def record(self, **fields):
         row = {"name": self.name, "state": "stored", "version": self.stamp.version, "via": self.writer.via,
                "progress": self.progress.snapshot(), **fields}
-        self.revit.new_tools.changes.append(row)
+        if not self.unattended or fields.get("check") == "dry_run_not_rolled_back":
+            self.revit.new_tools.changes.append(row)
         return row
 
     async def keep_alive(self):
@@ -215,7 +218,11 @@ class Request:
             asyncio.get_running_loop().call_soon(self.returned.set)
 
     def active(self, name):
-        return disk.active(self.host.h.ports.revit.store, name)
+        # A pending unattended proposal must not change any foreground call
+        # into a lineage example or advertise a rewrite outside tool review.
+        data = disk.active(self.host.h.ports.revit.store, name)
+        if data and not data.get("unattended"):
+            return data
 
     def choice(self, name, data):
         key = (self.sid, name)
@@ -235,13 +242,21 @@ class Request:
                 "usable_now": doc == data["document"], "options": OPTIONS, "next": NEXT}
 
     async def submit(self, spec, stamp, execution, probes, options):
-        if QUEUE.halted or not self.host.generalize or not spec.expect or not stamp:
+        if not stamp:
             return False
-        writer = await choose_writer(self.host.h.ports.models, self.sampling)
+        writer = None
+        if self.host.generalize and spec.expect and not QUEUE.halted:
+            writer = await choose_writer(self.host.h.ports.models, self.sampling)
         if not writer or QUEUE.halted:
+            if unattended_code.get():
+                reason = ("generalization_stopped" if QUEUE.halted else "disabled" if not self.host.generalize else
+                          "missing_expect" if not spec.expect else "writer_not_configured")
+                await asyncio.to_thread(disk.unavailable, self.host.h.ports.revit, spec.save.name, stamp, reason)
             return False
         job = Job(self, writer, spec, stamp, execution, probes, options)
         if not await asyncio.to_thread(disk.claim, job):
+            if job.unattended:
+                await asyncio.to_thread(disk.unavailable, job.revit, job.name, stamp, "queue")
             return False
         self.state.jobs.add(job)
         QUEUE.enqueue(job)

@@ -16,7 +16,7 @@ from revit_bridge.snapshot.project import ProjectSnapshot, take_snapshot
 from revit_bridge.spec.models import TaskSpec
 
 from revit_harness import guides, helpers
-from revit_harness.cards import COMBINED_CHARS
+from revit_harness.cards import combined_limit
 from revit_harness.errors import ApiError, revit_unreachable
 from revit_harness.call_timing import timed
 from revit_harness.read_client import StampedClient
@@ -58,8 +58,8 @@ class ApprovedPackStore(ToolStore):
         if body is None or errors or not pins:
             return body, errors
         code = helpers.Source(body, helpers.pinned(pins)).code
-        if len(code) > COMBINED_CHARS:
-            return None, [f"Code with helpers exceeds {COMBINED_CHARS} characters."]
+        if len(code) > combined_limit():
+            return None, [f"Code with helpers exceeds {combined_limit()} characters."]
         return code, []
 
 

@@ -47,12 +47,14 @@ def discard_action(row):
     return "Discard deletes the tool."
 
 
-def review_summary(row):
+def review_summary(row, *, review=False):
     result = {key: row[key] for key in ("name", "description", "single_use", "changed_from",
-                                        "generalized", "limits") if key in row}
+                                        "oversize", "size", "generalized", "limits") if key in row}
+    if review and "rewrite" in row:
+        result["rewrite"] = row["rewrite"]
     if row.get("changed_from"):
         result["discard_action"] = discard_action(row)
-    if proposal := row.get("proposal"):
+    if (review or "rewrite" not in row) and (proposal := row.get("proposal")):
         result["proposal"] = {"description": proposal["save"]["description"], "limits": proposal["limits"],
                               "generalized": True, "status": "needs_designer"}
     return result
@@ -287,7 +289,7 @@ class NewTools:
             return self.add_locked(**fields)
 
     def add_locked(self, *, name: str, description: str, task: str, code: str, single_use=False, changed_from=None,
-                   limits=None, file_sha256=None, restore=None, uses=None):
+                   limits=None, file_sha256=None, restore=None, uses=None, size=None):
         """Replace the pending row while holding the same lock as a designer's keep or discard."""
         row = {"name": name, "description": description, "task": task,
                "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -296,6 +298,8 @@ class NewTools:
             row.update(generalized=True, limits=limits)
         if single_use:
             row["single_use"] = True
+        if size:
+            row.update(oversize=True, size=size)
         if changed_from:
             row["changed_from"] = changed_from
             row["file_sha256"] = file_sha256

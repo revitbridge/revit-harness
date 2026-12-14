@@ -28,7 +28,7 @@ SYSTEM = (
     "Give new parameters defaults. Use {name} bare for "
     "numbers and booleans or inside ordinary string literals. Preserve the return shape. No deletion, dynamic "
     "dispatch or persistent actions. Keep API work short and bounded. No dialogs, user input or I/O. "
-    "Stay within 120 lines, 8000 characters and 400 characters per line. "
+    "Condense the body to fit within 120 lines, 8000 characters and 400 characters per line. "
     "Call base helpers by name and list up to 12 names in uses. Dependencies are automatic. "
     "Return one generalize object, planned_lines first before code, then parameters, an English description and "
     "one English line of limits. Each parameter needs name, type, English description, default and optional unit. "

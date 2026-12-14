@@ -791,6 +791,13 @@ whose current template matches its recorded SHA-256, and
 knows the tool uses `harness_tools` and `harness_call` and never waits on the
 planner.
 
+On one MCP connection you can issue lookups and reads together. Revit reads
+and probes run in arrival order. Writes, confirmations, dialog answers, mode
+changes and tool reviews share a separate queue. Each write keeps its place
+through the final verification count. A duplicate confirmation of a card
+already being confirmed is refused. During a queued operation, status uses
+the last known bridge connection state so it can answer without a live poll.
+
 With `kind: all`, each row identifies a tool, helper or guide in `kind`.
 Use a base helper inside `harness_code` by listing its name in `uses`.
 For a read, set `probe: true`. With `--no-chat-approval` the earlier
@@ -806,7 +813,9 @@ individual characters and adjacent pairs. At least half the distinct query
 terms must match. BM25 ranks the matches. See `reference-geometry` for
 combinations and when to write your own code.
 
-The 120,000-character source limit counts each resolved helper once and leaves 112,000 characters for helpers on a full 8,000-character card.
+Combined source counts each resolved helper once. The limit is 120,000
+characters for ask mode and probes, and 176,000 for unattended writes.
+Both write limits leave 112,000 characters for helpers at maximum caller size.
 `OuterBoundary` v7 and its dependencies take 28,392 characters including
 the eight separating newlines. If combined code is too long, `code_too_long`
 lists the helper body sizes, largest first.
@@ -872,6 +881,7 @@ geometry, declare a string parameter such as `outline`, put the serialized
 coordinates in its default for the first run, and read it with
 `var points = "{outline}";`. Later calls can supply a different outline.
 
+Unattended written code skips the two display limits below.
 Single and batch approval prompts allow up to 30,000 displayed characters,
 including escapes and continuation lines. The card limit is 60,000 JSON
 characters. It counts the display text, values and source evidence. A direct
@@ -913,10 +923,14 @@ Before any card the harness checks, in this order:
 
 1. Keys and size. A request that contains a configured key value, typed
    plainly or spelled with character escapes, is refused
-   (`secret_in_code`). Code of more than 120 lines or 8,000 characters, or
-   with a line over 400 characters, is refused (`code_too_long`). Wrap long
-   lines or move literal data into parameters. Split work into smaller tools
-   when it exceeds the line count or total code size. Line numbers and limits
+   (`secret_in_code`). In ask mode, the card must show the whole body within
+   120 lines, 8,000 characters and 400 characters per line. Probes allow
+   24,000 characters and unattended writes allow 64,000, both without line
+   limits. A `code_too_long` refusal identifies the mode and limit.
+   The monitor measures the complete brief including escapes, numbering
+   and helper evidence. It drops optional history first and rejects the
+   write if required content still exceeds 160,000 characters.
+   Line numbers and limits
    follow C# newlines (CRLF, CR, LF, NEL, line separator and paragraph separator).
    Form feed, vertical tab and U+001C through U+001E appear escaped on their source line.
 2. The duplicate guard. A name that exists is refused. Code that an installed
@@ -976,6 +990,18 @@ at once. A declined or failed run saves nothing. If saving fails, the
 execution report stands and names the failure. The terminal chat prints the
 same line and has no review step of its own; the MCP tool
 `harness_review_tools` is where the designer keeps or discards new tools.
+
+An unattended save above any ask limit carries `oversize: true` and the
+character count, line count and longest line in the review list and
+`unattended_report`. Keeping it preserves the tool. To run it in ask mode,
+first publish a version that fits the card.
+
+For an oversize or single-use unattended save, the background writer queues
+a rewrite when configured. You can continue using the original in unattended
+mode. Check `harness_review_tools` for progress, an unavailable writer, a
+failure reason or a checked proposal. Even after monitor approval, only
+the designer's `accept_generalized` publishes the proposal. The new version
+then awaits a keep or discard decision.
 
 Set `write_code: false` on a profile to turn both routes off for it: the
 planner then gets neither `write_code` nor `no_tool_fits`.

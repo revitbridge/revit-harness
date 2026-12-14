@@ -3,6 +3,7 @@ import hashlib
 import json
 import re
 import unicodedata
+from contextvars import ContextVar
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator
@@ -24,8 +25,12 @@ DESCRIPTION_LIMIT = 500      # characters of a written tool's description
 # A code card shows the caller's whole body and names the library versions.
 CODE_CARD_LINES = 120
 CODE_CARD_CHARS = 8000
-CODE_PROBE_LINES = 300
-CODE_PROBE_CHARS = 20_000
+CODE_PROBE_CHARS = 24_000
+# 75% of the monitor's 160k brief, less 40k for verified helper metadata
+# and 16k for numbering, instructions and other facts. Check the actual brief too.
+CODE_UNATTENDED_CHARS = 64_000
+# Bound by the host for this invocation only. Never take the mode from a spec.
+unattended_code = ContextVar("unattended_code", default=False)
 COMBINED_CHARS = CODE_CARD_CHARS + helpers.EXTRA_CHARS
 CODE_LINE_CHARS = 400
 VALUE_CHARS = 4000
@@ -36,6 +41,8 @@ VALUE_LIMITS = (f"Parameter defaults and supplied values take up to {VALUE_CHARS
                 f"and {CALL_VALUE_CHARS} in total per call.")
 CODE_LIMITS = (f"Written C# allows up to {CODE_CARD_LINES} lines, {CODE_CARD_CHARS} characters "
                f"and {CODE_LINE_CHARS} characters per line.")
+UNATTENDED_LIMITS = (f"Unattended mode allows up to {CODE_UNATTENDED_CHARS} characters of written C# "
+                     "without line limits.")
 WRITTEN_BY_MODEL = "Written by the model"
 CODE_DELETES = "This code deletes"
 CODE_OPAQUE = "This code calls by name at run time: the harness cannot read through it"
@@ -167,6 +174,13 @@ def bound_card(card, *, clean=None):
     # Measure stable proposal data. Confirmation availability belongs to the current host/status.
     measured = {key: value for key, value in card.items() if key != "confirm"}
     spec = measured.get("spec", {})
+    action = spec.get("action", {})
+    if action.get("kind") == "execute_code":
+        if unattended_code.get():
+            return card
+        # A pending unattended proposal can be revisited after a mode change.
+        if problem := code_too_long(action["code"]):
+            raise ApiError(422, "code_too_long", f"Ask mode requires a complete code card: {problem}.")
     if selection := spec.get("selection"):
         # bind_card records provenance when it copies Revit's selection into a picker.
         # Keep all other fields, including the preview, evidence and any caller-supplied IDs.
@@ -183,8 +197,9 @@ def bound_card(card, *, clean=None):
     return card
 
 
-def bound_prompt(prompt):
-    _check_display_size("approval prompt", len(prompt), PROMPT_CHARS)
+def bound_prompt(prompt, *, code=False):
+    if not (code and unattended_code.get()):
+        _check_display_size("approval prompt", len(prompt), PROMPT_CHARS)
     return prompt
 
 
@@ -478,12 +493,18 @@ def csharp_lines(code: str) -> list[str]:
     return lines
 
 
-def code_too_long(code, *, probe=False):
+def combined_limit(*, probe=False):
+    if unattended_code.get() and not probe:
+        return CODE_UNATTENDED_CHARS + helpers.EXTRA_CHARS
+    return COMBINED_CHARS
+
+
+def code_too_long(code, *, probe=False, unattended=False):
     """Check the caller's body before adding any library source."""
-    max_lines, max_chars = (CODE_PROBE_LINES, CODE_PROBE_CHARS) if probe else (CODE_CARD_LINES, CODE_CARD_CHARS)
-    lines = csharp_lines(code)
-    if len(lines) > max_lines:
-        return f"it has {len(lines)} lines; the limit is {max_lines}. Split the work into smaller tools"
+    max_chars = CODE_PROBE_CHARS if probe else CODE_UNATTENDED_CHARS if unattended else CODE_CARD_CHARS
+    lines = [] if probe or unattended else csharp_lines(code)
+    if len(lines) > CODE_CARD_LINES:
+        return f"it has {len(lines)} lines; the limit is {CODE_CARD_LINES}. Split the work into smaller tools"
     if len(code) > max_chars:
         return f"it has {len(code)} characters; the limit is {max_chars}. Split the work into smaller tools"
     for number, line in enumerate(lines, 1):
@@ -541,7 +562,7 @@ class CodeSpec(CardSpec):
 
     @model_validator(mode="after")
     def check_defaults(self):
-        if len(self.source().code) > COMBINED_CHARS:
+        if len(self.source().code) > combined_limit():
             raise ValueError("Combined source exceeds the code limit.")
         defaults = [p.get("default") for p in self.save.parameters]
         problems = value_size_problems((f"the default of parameter {p.get('name')}", p.get("default"))
@@ -557,7 +578,7 @@ class CodeSpec(CardSpec):
     def require_code(cls, action):
         if action.kind != "execute_code" or not (action.code or "").strip():
             raise ValueError("a code card needs execute_code with code")
-        if problem := code_too_long(action.code):
+        if problem := code_too_long(action.code, unattended=unattended_code.get()):
             raise ValueError("a code card shows the whole code: " + problem)
         return action
 

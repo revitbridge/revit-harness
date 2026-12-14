@@ -19,7 +19,9 @@ from revit_harness import auto, helpers, write_batch, written_code
 from revit_harness.call_timing import entry_timing, phase, timed
 from revit_harness.write_batch import BatchSpec, execution_ok
 from revit_harness.batch_results import batch_data, batch_response, json_preview
-from revit_harness.cards import OpenViewSpec, bound_card, line_json, one_line, single_card
+from revit_harness.cards import (
+    CODE_CARD_CHARS, CODE_CARD_LINES, CODE_LINE_CHARS, OpenViewSpec, bound_card, line_json, one_line, single_card,
+)
 from revit_harness.driver import message_language, form_reply, outcome
 from revit_harness.engine import Harness, RunAudit
 from revit_harness.entry import Entry
@@ -67,6 +69,8 @@ BLOCK_REASONS = {
                             "harness's own window"),
     "auto_budget": "the remaining execution budget cannot cover this change",
     "prompt_too_long": "the complete approval prompt does not fit in the harness window",
+    "code_too_long": (f"ask mode requires code within {CODE_CARD_LINES} lines, {CODE_CARD_CHARS} characters "
+                      f"and {CODE_LINE_CHARS} characters per line"),
     "prompt_unsafe": "the server cannot safely display every field of this card",
     "invalid_args": "the complete card or approval prompt exceeds the display limit",
     "invalid_spec": "the server cannot validate this card for execution",

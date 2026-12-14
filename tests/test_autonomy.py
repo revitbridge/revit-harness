@@ -234,7 +234,7 @@ async def test_recorded_quote_inside_a_personal_reply_never_counts(monitored, na
         host.personal_reply(state, "Yes?  nEver   Ask\tStra\u00dfe\n Now", mode_choice=True)
 
 
-async def test_personal_confirmation_rechecks_mode_before_approval(monitored, model, monkeypatch):
+async def test_personal_confirmation_finishes_before_queued_mode_change(monitored, model, monkeypatch):
     host = monitored()
     approve = host.approve
     entered, release = asyncio.Event(), asyncio.Event()
@@ -250,11 +250,14 @@ async def test_personal_confirmation_rechecks_mode_before_approval(monitored, mo
         started = asyncio.create_task(call(client, "confirm", **ids, designer_reply="Run once"))
         try:
             await asyncio.wait_for(entered.wait(), 3)
-            await unattended(client)
+            changing = asyncio.create_task(unattended(client))
+            assert (await call(client, "status"))["mode"] == "unsettled"
+            assert not changing.done()
         finally:
             release.set()
-        assert (await started)["code"] == "policy_connection"
-        assert not identities() and not model.requests and host.service.has_pending_card(ids["session_id"])
+        assert (await started)["execution"]["success"]
+        assert (await changing)["mode"] == "unattended"
+        assert identities() == ["designer:mcp-chat"] and not model.requests
 
 
 async def test_designer_can_change_mode_and_agent_cannot_upgrade_it(monitored, model):
@@ -310,7 +313,7 @@ def test_earlier_actions_bound_storage_and_wire_size(text):
     assert [row["tool"] for row in early] == list(map(str, range(200 - len(early), 200)))
 
 
-async def test_ask_while_the_monitor_is_working_revokes_the_decision(monitored, model, monkeypatch):
+async def test_ask_while_the_monitor_is_working_waits_for_confirmation(monitored, model, monkeypatch):
     host = monitored()
     review = host.monitor_card
     entered, release = asyncio.Event(), asyncio.Event()
@@ -328,10 +331,16 @@ async def test_ask_while_the_monitor_is_working_revokes_the_decision(monitored, 
         started = asyncio.create_task(call(client, "confirm", **ids, **AUTO))
         await asyncio.wait_for(entered.wait(), 3)
         try:
-            await call(client, "mode", mode_ticket=mode["mode_ticket"], mode="ask", designer_reply="Ask me")
+            changing = asyncio.create_task(call(client, "mode", mode_ticket=mode["mode_ticket"],
+                                                mode="ask", designer_reply="Ask me"))
+            assert (await call(client, "status"))["mode"] == "unattended"
+            assert not changing.done()
+            duplicate = await call(client, "confirm", **ids, **AUTO)
+            assert duplicate["code"] == "turn_in_progress" and "already being confirmed" in duplicate["text"]
         finally:
             release.set()
-        assert "execution" not in await started and not identities()
+        assert (await started)["execution"]["success"] and identities() == [IDENTITY]
+        assert (await changing)["mode"] == "ask" and len(model.requests) == 1
         assert (await call(client, "status"))["grant_scope"] == "none"
 
 

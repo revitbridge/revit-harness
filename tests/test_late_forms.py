@@ -617,19 +617,19 @@ async def test_waiting_on_a_replaced_mode_slot_returns_409(server):
 
 
 async def test_concurrent_reviews_in_one_connection_take_turns(server, monkeypatch):
-    """Mutation: remove review_lock and let both calls review the same displayed set concurrently."""
+    """Mutation: let both calls review the same displayed set concurrently."""
     host = server()
     entered = asyncio.Event()
     second = asyncio.Event()
     release = asyncio.Event()
     order = []
-    dispatch = host.dispatch
+    call_lock = host.call_lock
     review_tools = host.review_tools
 
-    async def track(ctx, args, kind):
+    def track(state, params):
         if entered.is_set():
             second.set()
-        return await dispatch(ctx, args, kind)
+        return call_lock(state, params)
 
     async def review(ctx, args):
         order.append("start")
@@ -639,7 +639,7 @@ async def test_concurrent_reviews_in_one_connection_take_turns(server, monkeypat
         order.append("end")
         return result
 
-    monkeypatch.setattr(host, "dispatch", track)
+    monkeypatch.setattr(host, "call_lock", track)
     monkeypatch.setattr(host, "review_tools", review)
     async with connect(host) as client:
         first = asyncio.create_task(call(client, "review_tools"))

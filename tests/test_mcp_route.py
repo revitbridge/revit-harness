@@ -554,10 +554,11 @@ async def test_delegate_running_reservation_can_be_refunded_before_next_confirm(
         await release.wait()
         raise ApiError(503, "revit_unreachable")
 
-    async with connect(host) as client:
+    # A second connection can observe the shared budget while the first owns its write lock.
+    async with connect(host) as client, connect(host) as other:
         with monkeypatch.context() as patch:
             patch.setattr(host.h.ports.revit, "run_pack", hold)
-            running = asyncio.create_task(call(client, "call", tool="create_grid", params={**GRID, "name": "held"}))
+            running = asyncio.create_task(call(other, "call", tool="create_grid", params={**GRID, "name": "held"}))
             try:
                 await asyncio.wait_for(entered.wait(), 3)
                 card = await call(client, "call", tool="create_grid", params=GRID)

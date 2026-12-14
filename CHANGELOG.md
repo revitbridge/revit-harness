@@ -4,7 +4,17 @@
 
 ### Changed
 
-- Combined source now fits 120,000 characters. The monitor sees hashes and model effects for verified helpers and full source for unverified ones.
+- Probes allow 24,000 caller characters and unattended writes allow 64,000,
+  without line limits. Ask cards retain their display limits. Combined source
+  fits 120,000 characters for ask and probes, 176,000 for unattended writes.
+  The monitor sees hashes and model effects for verified helpers and full
+  source for unverified ones. Required evidence must fit in full.
+- Oversize unattended saves report their size and require a version that
+  fits before use in ask mode. Background rewrites of oversize or single-use
+  unattended saves await designer acceptance in `harness_review_tools`.
+- Lookups can run alongside Revit reads and probes, which run in order.
+  Each connection queues writes through verification, including mode changes,
+  tool reviews and dialog answers. Status stays available during a write.
 - `harness_tools` with `kind: helpers` lists all names, groups and summaries
   by default. Query by group or Chinese geometry keywords. The
   `reference-geometry` v8 guide starts with helper search and covers

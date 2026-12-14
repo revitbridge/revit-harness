@@ -15,6 +15,10 @@ from tests.test_mcp_server import anyio_backend, connect, server
 from tests.test_write_code import call
 
 
+SIZE_ADVICE = ("Those card limits apply only in ask mode. Probes allow 24000 characters "
+               "and unattended writes 64000, without line limits.")
+
+
 def fixture(name):
     return json.loads(Path(__file__).with_name(name).read_text(encoding="utf-8"))
 
@@ -34,6 +38,13 @@ def before_t62(tools):
     assert "client policy forbids asking" in mode.description and "set shown to true" in mode.description
     prior.remove(mode)
     for tool in prior:
+        if tool.name == "harness_code":
+            field = tool.input_schema["properties"]["code"]
+            assert field["description"].endswith(" " + SIZE_ADVICE)
+            field["description"] = field["description"].removesuffix(" " + SIZE_ADVICE)
+        if tool.name == "harness_tools":
+            assert SIZE_ADVICE in tool.description
+            tool.description = tool.description.replace(SIZE_ADVICE + " ", "")
         if tool.name != "harness_dialog":
             rule = "Only the designer approves a write outside unattended mode."
             assert rule in tool.description
@@ -55,7 +66,12 @@ def before_t62(tools):
             assert report.pop("earlier_actions")["type"] == "array"
             assert report.pop("tools_to_review") == props["tools_to_review"]
         if tool.name in ("harness_status", "harness_review_tools"):
-            assert props["tools_to_review"]["items"]["properties"].pop("task") == {"type": "string"}
+            fields = props["tools_to_review"]["items"]["properties"]
+            assert fields.pop("task") == {"type": "string"}
+            assert fields.pop("oversize") == {"const": True}
+            assert fields.pop("size")["required"] == ["characters", "lines", "longest_line"]
+            if tool.name == "harness_review_tools":
+                assert fields.pop("rewrite") == {"type": "object"}
         if tool.name == "harness_review_tools":
             assert props.pop("review_ticket") == {"type": "string"}
             inputs = tool.input_schema["properties"]
@@ -155,9 +171,8 @@ def before_t45(tools):
             sentence = "List base helpers with harness_tools (kind helpers) and call one by putting only its name in uses."
             assert (sentence in tool.description) == ("ask_options" in props)
             tool.description = tool.description.replace(sentence + " ", "")
-            limits = "At most 120 lines for a card, 300 for a probe; split larger work into several tools or use helpers."
-            assert (limits in tool.description) == ("ask_options" in props)
-            tool.description = tool.description.replace(limits + " ", "")
+            assert (SIZE_ADVICE in tool.description) == ("ask_options" in props)
+            tool.description = tool.description.replace(SIZE_ADVICE + " ", "")
         if tool.name == "harness_status":
             assert props.pop("helpers")["required"] == ["count", "set"]
             monitor = props.pop("monitor")
@@ -294,6 +309,8 @@ async def test_catalogue_inspection_and_original_listing(server, revit, model):
     async with connect(host, accepting([])) as client:
         listed = await call(client, "tools")
         assert listed.pop("picked_by") == "lexical"
+        assert SIZE_ADVICE in listed["text"]
+        listed["text"] = listed["text"].replace(SIZE_ADVICE + " ", "")
         # Complete wire text for the bridge 0.15 built-ins on feat/chat-approval before T41.
         assert hashlib.sha256(line_json(listed).encode()).hexdigest() == (
             "3aa777c151a6a10eeac6d638f81fd18ceb7c5dc88989f5492c8a7c3bcf222a42")

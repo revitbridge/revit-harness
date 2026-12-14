@@ -6,7 +6,7 @@ import secrets
 import warnings
 from collections import deque
 from datetime import datetime, timezone
-from contextlib import aclosing, asynccontextmanager
+from contextlib import aclosing, asynccontextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Annotated, Literal
@@ -33,8 +33,8 @@ from revit_harness.document_changes import DocumentStamp, read_status
 from revit_harness.code_checks import change_counts, expected_counts, failure_stale
 from revit_harness.driver import raise_for_status, repeat_advice
 from revit_harness.cards import (
-    CODE_CARD_LINES, CODE_LIMITS, CODE_PROBE_LINES, EXPECT_HELP, VALUE_LIMITS, CodeSpec, Expectations, OpenViewSpec,
-    bound_card, bound_prompt,
+    CODE_LIMITS, CODE_PROBE_CHARS, CODE_UNATTENDED_CHARS, EXPECT_HELP, VALUE_LIMITS, CodeSpec, Expectations, OpenViewSpec,
+    bound_card, bound_prompt, code_too_long, unattended_code,
     careful_code, code_deletes, code_lingers, code_opaque, compact, csharp_lines, escape_controls, line_json,
     one_line, positive_zeros, stored_spec, wrapped_field,
 )
@@ -102,14 +102,12 @@ DIRECT_INTRO_020 = (
     "revit-harness runs Revit changes for a designer; each change is a card a person approves. Follow this "
     "protocol; the designer does not need to paste any rules.\n"
 )
-ROUTING = (
+ROUTING_START = (
     "1. Routing. harness_tools lists tools and parameters. Use harness_call when you know the tool. Put the names "
     "of parameters you worked out in derived; never present a derived value as stated. Batch 1-50 built-in reads "
-    "with calls and explicit targets. Send reads first. Put up to 20 writes of the same kind in one calls batch. "
-    "When no tool fits, submit code with harness_code. Use harness_request "
-    "only for a sentence you cannot map to a tool: it asks the harness's own planner, which is slow. Never send "
-    "a request again after a result said not to (planner_budget, no_tool_fits, planner_output_cut). "
+    "with calls and explicit targets. "
 )
+NO_RETRY = "Never send a request again after a result said not to (planner_budget, no_tool_fits, planner_output_cut). "
 ROUTING_END = (
     "Do not read the package's source, import "
     "revit_harness or connect to Revit yourself.\n"
@@ -123,7 +121,13 @@ DIRECT_REVIEW_AND_CODE = (
     "with return; every parameter has a default; list the tools you considered. A successful run saves the code "
     "as a new tool (new_tools in the result): keep going, do not stop to report it.\n"
 )
-DIRECT_ROUTING = DIRECT_INTRO_020 + ROUTING + "harness_status checks the install and the connection. " + ROUTING_END
+ROUTING_020 = ROUTING_START + (
+    "Send reads first. Put up to 20 writes of the same kind in one calls batch. "
+    "When no tool fits, submit code with harness_code. Use harness_request "
+    "only for a sentence you cannot map to a tool: it asks the harness's own planner, which is slow. "
+)
+DIRECT_ROUTING = (DIRECT_INTRO_020 + ROUTING_020 + NO_RETRY
+                  + "harness_status checks the install and the connection. " + ROUTING_END)
 INSTRUCTIONS_020 = DIRECT_ROUTING + DIRECT_APPROVAL + DIRECT_REVIEW_AND_CODE + (
     "5. End of task. If any result carried new_tools, call harness_review_tools once before your final summary, "
     "so the designer chooses which to keep. List every change you approved by review, with its reason.\n"
@@ -142,7 +146,11 @@ INSTRUCTIONS = (
     "Start with harness_status. If mode_notice appears and the task may write, show it in chat and ask before "
     "analysis via the client's question tool or chat unless policy forbids asking. "
     "Then call harness_mode with mode_ticket and announce the mode in chat.\n"
-) + ROUTING + ROUTING_END + CHAT_APPROVAL + (
+) + ROUTING_START + (
+    "You may send lookups and reads together in one step. Writes run one at a time. "
+    "Batch up to 20 writes of one kind in calls. When no tool fits, submit code with harness_code. "
+    "Use harness_request only for a sentence you cannot map to a tool. "
+) + NO_RETRY + ROUTING_END + CHAT_APPROVAL + (
     "3. agent_review_required. Check the exact tool, values and elements against the request. "
     "If they match, call harness_confirm with session_id, card_id, review \"approve\" and a review_reason. "
     "Otherwise call harness_decline and say why.\n"
@@ -229,8 +237,8 @@ HELPERS_MAX = max(100, len(helpers.catalogue.latest))
 HELPER_ADVICE = "Base helpers for written code: harness_tools with kind helpers."
 HELPER_DESCRIPTION = ("List base helpers with harness_tools (kind helpers) and call one by putting only "
                       "its name in uses.")
-CODE_SIZE_ADVICE = (f"At most {CODE_CARD_LINES} lines for a card, {CODE_PROBE_LINES} for a probe; "
-                    "split larger work into several tools or use helpers.")
+CODE_SIZE_ADVICE = (f"Those card limits apply only in ask mode. Probes allow {CODE_PROBE_CHARS} characters "
+                    f"and unattended writes {CODE_UNATTENDED_CHARS}, without line limits.")
 BATCH_EXPECT = "Put expect only inside an entry that calls a user tool; built-in tools take none."
 EXCLUDED_WHY = "excluded by the owner from unattended runs"
 CALL_HELP = "harness_tools lists every installed tool with its declared parameters (pass the tool name as query)."
@@ -442,11 +450,16 @@ class ApprovalConversation:
     dialog_ticket: DialogTicket | None = None
     dialog_times: deque = field(default_factory=deque)
     observations: DialogObservations = field(default_factory=DialogObservations)
-    dialog_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    read_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    write_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    confirming: set[str] = field(default_factory=set)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     pending: types.InputRequiredResult | None = None
     forms: dict = field(default_factory=dict)
-    review_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+    @property
+    def busy(self):
+        return self.write_lock.locked() or self.read_lock.locked()
 
     @property
     def allow_all(self):
@@ -993,7 +1006,9 @@ MODE_FIELDS = {"mode": {"enum": ["unsettled", "ask", "unattended"]},
 MODE_OFFER = {"mode_notice": {"type": "string", "maxLength": 600}, "mode_ticket": {"type": "string"},
               "mode_pending": {"type": "boolean"}}
 PENDING_TOOLS = {"type": "array", "items": {**TOOL_ROWS["items"], "properties": {
-    **TOOL_ROWS["items"]["properties"], "task": {"type": "string"}}}}
+    **TOOL_ROWS["items"]["properties"], "task": {"type": "string"}, "oversize": {"const": True},
+    "size": {"type": "object", "required": ["characters", "lines", "longest_line"],
+             "properties": {key: {"type": "integer"} for key in ("characters", "lines", "longest_line")}}}}}
 
 TURN_RESULT = {
     "type": "object",
@@ -1274,7 +1289,10 @@ class MCPHost:
         if who == AUTONOMY_IDENTITY:
             row.update(mode_by=box["mode_by"], autonomy_policy=box["autonomy_policy"])
         interval = self.h.ports.writes.history.interval(before, after) if isinstance(before, DocumentStamp) else None
-        state.record_action(self.redactor.clean(row), interval)
+        row = self.redactor.clean(row)
+        state.record_action(row, interval)
+        if isinstance(spec, CodeSpec):
+            box["code_run"] = row  # the save and its final template size follow the execution
 
     def record_check(self, spec, tool, when, receipt, before, after, fingerprint):
         key = tool, spec.snapshot_document_id
@@ -1545,7 +1563,10 @@ class MCPHost:
             if self.route == "delegate":
                 description = DELEGATE_DESCRIPTIONS.get(model, description)
             if model is Code and self.chat_approval:
+                schema["properties"]["code"]["description"] += " " + CODE_SIZE_ADVICE
                 description = " ".join((CODE_SIZE_ADVICE, description, HELPER_DESCRIPTION, GUIDE_DESCRIPTION))
+            if model is Tools and self.chat_approval:
+                description = CODE_SIZE_ADVICE + " " + description
             if model not in (Dialog, Mode):
                 description += " " + (CHAT_RULE if self.chat_approval else RULE)
             if model in (Tools, Code, Call):
@@ -1617,8 +1638,10 @@ class MCPHost:
             if self.chat_approval and model in (Mode, Status):
                 props.update(MODE_FIELDS)
             if model is ChatReviewTools:
+                rows = PENDING_TOOLS["items"]
                 props.update(review_ticket={"type": "string"},
-                             tools_to_review={**props["tools_to_review"], **PENDING_TOOLS})
+                             tools_to_review={**props["tools_to_review"], "items": {**rows, "properties": {
+                                 **rows["properties"], "rewrite": {"type": "object"}}}})
             if self.chat_approval and model is Status:
                 report = props["unattended_report"]
                 props.update(tools_to_review=PENDING_TOOLS, tool_reviews={"type": "array", "items": {"type": "object"}},
@@ -1672,16 +1695,56 @@ class MCPHost:
         times = None
         try:
             if params.name != "harness_call" or not self.trace.path:
-                return await self._call_tool(ctx, params)
+                return await self._ordered_call(ctx, params)
             with call_times(self.h.ports.clock) as times:
-                return await self._call_tool(ctx, params)
+                return await self._ordered_call(ctx, params)
         finally:
             self.service.connection.reset(connection)
             self.context.reset(token)
             if times is not None:
                 await asyncio.to_thread(self.trace.record_phases, times)
 
-    async def _call_tool(self, ctx, params):
+    def call_lock(self, state, params):
+        """Choose a FIFO before the first await. A queued read must stay a read."""
+        name, args = params.name, params.arguments or {}
+        if name in ("harness_status", "harness_tools", "harness_decline") or (
+                name == "harness_dialog" and args.get("action") == "status"):
+            return nullcontext()
+        if name in ("harness_request", "harness_answer") or (
+                name == "harness_code" and args.get("probe") is True):
+            return state.read_lock
+        if name == "harness_call" and not params.request_state:
+            rows = args.get("calls", [args])
+            if (isinstance(rows, list) and 0 < len(rows) <= 50 and
+                    all(isinstance(row, dict) and isinstance(row.get("tool"), str)
+                        and isinstance(row.get("params"), dict)
+                        and self.service.read_only_pack(row["tool"], row["params"]) for row in rows)):
+                return state.read_lock
+        return state.write_lock
+
+    async def _ordered_call(self, ctx, params):
+        state = ctx.lifespan_context
+        sid = (params.arguments or {}).get("session_id") if params.name == "harness_confirm" else None
+        if isinstance(sid, str):
+            # One pending card per session. Do not spend its ticket twice, even
+            # if the first confirmation is still waiting behind another write.
+            if sid in state.confirming:
+                return await self._call_tool(ctx, params, duplicate=True)
+            state.confirming.add(sid)
+        try:
+            lock = self.call_lock(state, params)
+            pending = params.name == "harness_dialog" and self.service.card_in_progress(state.connection_id)
+            async with lock:
+                token = unattended_code.set(state.mode.name == "unattended")
+                try:
+                    return await self._call_tool(ctx, params, reading=lock is state.read_lock, pending_at_arrival=pending)
+                finally:
+                    unattended_code.reset(token)
+        finally:
+            if isinstance(sid, str):
+                state.confirming.discard(sid)
+
+    async def _call_tool(self, ctx, params, *, reading=False, duplicate=False, pending_at_arrival=False):
         adapter = self.client_adapter(ctx)
         session_id = None
         scan = None
@@ -1693,6 +1756,9 @@ class MCPHost:
             delegate = {"wrote": False}
         try:
             model = self.inputs.get(params.name)
+            if duplicate:
+                session_id = params.arguments["session_id"]
+                raise ApiError(409, "turn_in_progress", "This card is already being confirmed. Wait for that result.")
             if model is None:
                 raise ApiError(404, "unknown_tool")
             if model is Code and (params.arguments or {}).get("probe") is True:
@@ -1822,7 +1888,9 @@ class MCPHost:
                 args.check_shape()
                 if args.calls:
                     call_kind = self.batch_kind(args.calls)
-                elif self.mode == "ask" and can_ask(ctx) and self.service.read_only_pack(args.tool, args.params):
+                    if reading and call_kind != "read":
+                        raise ApiError(409, "tool_changed", "A queued read is no longer read-only.")
+                elif reading or self.mode == "ask" and can_ask(ctx) and self.service.read_only_pack(args.tool, args.params):
                     call_kind = "read"
             if model is Status:
                 trigger = "status"
@@ -1853,14 +1921,13 @@ class MCPHost:
                     ctx.lifespan_context.observations.refresh(scan, self.h.ports.clock.monotonic())
                     self.asking.get()["dialog_open"] = scan.opened
                 if model is Mode:
-                    async with state.review_lock:
-                        result = self.settle_mode(ctx, args)
+                    result = self.settle_mode(ctx, args)
                 elif choice := await self.generalizing_choice(args, params):
                     result = choice
                 elif not opening and (pending := await self.prepare_approval(ctx, args, call_kind)):
                     return pending
                 elif isinstance(args, Dialog):
-                    result = await self.dialog(ctx, args, ticket)
+                    result = await self.dialog(ctx, args, ticket, pending_at_arrival)
                 else:
                     if not isinstance(args, Probe):
                         self.resume_legacy(ctx, args)
@@ -1901,7 +1968,7 @@ class MCPHost:
                     notes.append("--route delegate is experimental.")
                 if notes:
                     result["notes"] = notes
-                if not scan.opened:
+                if not scan.opened and not state.busy:
                     async with self.h.bound():
                         try:
                             client = await self.h.ports.revit.client()
@@ -2039,7 +2106,7 @@ class MCPHost:
             return "invalid_approval_reply"
         return int(decision)
 
-    async def dialog(self, ctx, args, ticket):
+    async def dialog(self, ctx, args, ticket, pending_at_arrival=False):
         state = ctx.lifespan_context
         ports = self.h.ports
         self.redactor.add(*ports.known_secrets())
@@ -2070,7 +2137,7 @@ class MCPHost:
             if writes:
                 result["unverified_details"] = writes[-5:]
             if state.conversation_grant == "autonomy" or state.mode.name == "unattended":
-                if code in ("dialog_state_unknown", "dialog_busy"):
+                if code == "dialog_state_unknown":
                     return dict(result, state="error", code="dialog_state_unknown", text=message,
                                 cause=(result["revit_dialog"] or {}).get("cause", code),
                                 next="Retry the call once, then continue or report the unknown state to the designer.")
@@ -2101,122 +2168,120 @@ class MCPHost:
         choice = scan.choice(args.choice)
         if not choice or not choice["enabled"]:
             return refuse("invalid_choice", "This choice is missing or disabled.")
-        if state.dialog_lock.locked():
-            return refuse("dialog_busy", "Another answer is in progress.")
+        if len(state.dialog_times) >= 5:
+            return refuse("dialog_rate_limit", "The limit of five answers in 20 minutes has been reached.")
 
-        async with state.dialog_lock:
-            if len(state.dialog_times) >= 5:
-                return refuse("dialog_rate_limit", "The limit of five answers in 20 minutes has been reached.")
+        def save_refusal():
+            pending = pending_at_arrival or self.service.card_in_progress(connection)
+            message = ("A card was pending or running." if pending else
+                       "Unverified writes on this connection prevent the agent from saving.")
+            return refuse("save_after_unverified_write", message)
 
-            def save_refusal():
-                pending = self.service.card_in_progress(connection)
-                message = ("A card is pending or running." if pending else
-                           "Unverified writes on this connection prevent the agent from saving.")
-                return refuse("save_after_unverified_write", message)
-
-            index = args.choice
-            acknowledged = 0
-            identity = DIALOG_IDENTITY
-            generation = state.generation
-            mode = state.mode
-            autonomous = state.conversation_grant == "autonomy" or state.mode.name == "unattended"
-            if args.designer_reply:
-                if (autonomous or issued or not self.chat_fallback() or not ticket or ticket.target != scan.target
-                        or ticket.digest != args.dialog_digest or ticket.choice != index
-                        or not 0 <= now() - ticket.sent <= FORM_LATE_SECONDS):
-                    return refuse("invalid_approval_reply", "No matching one-time dialog request.")
-                acknowledged = ticket.unverified
-                identity = CHAT_IDENTITY
-            else:
-                scope = await self.wide_scope(ctx, 1)
-                # A server-wide tool grant from another connection cannot answer this window.
-                if scope == "conversation" and not state.allow_all:
-                    scope = None
-                if scope == "autonomy" and not self.autonomy()["allowed"]:
-                    scope = None
-                saving = choice["class"] == "saves"
-                if saving and self.service.card_in_progress(connection) and not issued:
-                    return save_refusal()
-                needs_person = (issued or state.live_form((DIALOG_KEY, None)) or not scope
-                                or choice["class"] == "unknown" or saving and writes)
-                if needs_person:
-                    decision = None
-                    if not autonomous and can_ask(ctx) and not state.unshown:
-                        acknowledged = len(writes)
-                        decision = await self.dialog_form(ctx, args, scan, issued)
-                        if isinstance(decision, str):
-                            return refuse(decision, "The client form did not authorize a dialog answer.")
-                    if decision is None:
-                        denied = (save_refusal() if saving and writes else
-                                  refuse("designer_only", "Only the designer can choose this answer."))
-                        if not autonomous and self.chat_fallback():
-                            state.dialog_ticket = DialogTicket(scan.target, args.dialog_digest, index, now(), len(writes))
-                            denied.update(next=DIALOG_ASK, ask_in_chat=DIALOG_ASK)
-                            if denied["code"] == "designer_only":
-                                denied["code"] = "ask_in_chat"
-                        return denied
-                    index = decision
-                    choice = scan.choice(index)
-                    identity = self.service.approvals.confirmed_by
-
-            personal = identity != DIALOG_IDENTITY
-
-            def unsafe_save():
-                return choice["class"] == "saves" and (self.service.card_in_progress(connection)
-                                                       or len(writes) != acknowledged)
-
-            if unsafe_save():
+        index = args.choice
+        if pending_at_arrival and choice["class"] == "saves":
+            return save_refusal()
+        acknowledged = 0
+        identity = DIALOG_IDENTITY
+        generation = state.generation
+        mode = state.mode
+        autonomous = state.conversation_grant == "autonomy" or state.mode.name == "unattended"
+        if args.designer_reply:
+            if (autonomous or issued or not self.chat_fallback() or not ticket or ticket.target != scan.target
+                    or ticket.digest != args.dialog_digest or ticket.choice != index
+                    or not 0 <= now() - ticket.sent <= FORM_LATE_SECONDS):
+                return refuse("invalid_approval_reply", "No matching one-time dialog request.")
+            acknowledged = ticket.unverified
+            identity = CHAT_IDENTITY
+        else:
+            scope = await self.wide_scope(ctx, 1)
+            # A server-wide tool grant from another connection cannot answer this window.
+            if scope == "conversation" and not state.allow_all:
+                scope = None
+            if scope == "autonomy" and not self.autonomy()["allowed"]:
+                scope = None
+            saving = choice["class"] == "saves"
+            if saving and self.service.card_in_progress(connection) and not issued:
                 return save_refusal()
-            if not personal and not budget.reserve():
-                return refuse("grant_budget", "There is no remaining grant capacity.")
-            cancelled = False
+            needs_person = (issued or state.live_form((DIALOG_KEY, None)) or not scope
+                            or choice["class"] == "unknown" or saving and writes)
+            if needs_person:
+                decision = None
+                if not autonomous and can_ask(ctx) and not state.unshown:
+                    acknowledged = len(writes)
+                    decision = await self.dialog_form(ctx, args, scan, issued)
+                    if isinstance(decision, str):
+                        return refuse(decision, "The client form did not authorize a dialog answer.")
+                if decision is None:
+                    denied = (save_refusal() if saving and writes else
+                              refuse("designer_only", "Only the designer can choose this answer."))
+                    if not autonomous and self.chat_fallback():
+                        state.dialog_ticket = DialogTicket(scan.target, args.dialog_digest, index, now(), len(writes))
+                        denied.update(next=DIALOG_ASK, ask_in_chat=DIALOG_ASK)
+                        if denied["code"] == "designer_only":
+                            denied["code"] = "ask_in_chat"
+                    return denied
+                index = decision
+                choice = scan.choice(index)
+                identity = self.service.approvals.confirmed_by
 
-            def guard():
-                return not (cancelled or generation != state.generation or mode is not state.mode or unsafe_save()
-                            or personal and state.conversation_grant == "autonomy")
+        personal = identity != DIALOG_IDENTITY
 
-            def sent():
-                state.observations.answered(scan.record, choice["class"] == "cancel")
-                state.dialog_times.append(now())
-                if personal:
-                    budget.used += 1
+        def unsafe_save():
+            return choice["class"] == "saves" and (self.service.card_in_progress(connection)
+                                                   or len(writes) != acknowledged)
 
-            async def answer():
-                attempted = False
-                try:
-                    after, closed = await dialogs.press(scan, index, ports.known_secrets(), guard, sent)
-                    attempted = after.attempted
-                    result["revit_dialog"] = after.record
-                    state.observations.refresh(after, now())
-                    if not attempted:
-                        if unsafe_save() and after.target == scan.target:
-                            return save_refusal()
-                        if after.record and after.record.get("code") == "dialog_state_unknown":
-                            return refuse("dialog_state_unknown", "The dialog could not be verified.")
-                        return refuse("dialog_changed", "The window, control or permission could not be verified.")
-                    save_chosen = closed and choice["class"] == "saves" and after.record is None
-                    if personal and save_chosen:
-                        del writes[:acknowledged]  # Never acknowledge a later failure with an old answer.
-                    detail = {"title": scan.record["title"], "choice": index, "text": choice["text"],
-                              "class": choice["class"], "reason": self.redactor.clean_text(args.reason)[:300],
-                              "dialog_digest": args.dialog_digest, "dialog_text": scan.record["text"],
-                              "save_chosen": save_chosen, "unverified_writes": len(writes)}
-                    if args.designer_reply:
-                        detail["designer_reply"] = self.redactor.clean_text(args.designer_reply)[:400]
-                    return await self.record_dialog(state, identity, detail, closed, result)
-                finally:
-                    if not personal:
-                        budget.settle(1, int(attempted))
+        if unsafe_save():
+            return save_refusal()
+        if not personal and not budget.reserve():
+            return refuse("grant_budget", "There is no remaining grant capacity.")
+        cancelled = False
 
-            # Cancellation can prevent dispatch. Once invoked, finish verification and accounting.
-            task = asyncio.create_task(answer())
+        def guard():
+            return not (cancelled or generation != state.generation or mode is not state.mode or unsafe_save()
+                        or personal and state.conversation_grant == "autonomy")
+
+        def sent():
+            state.observations.answered(scan.record, choice["class"] == "cancel")
+            state.dialog_times.append(now())
+            if personal:
+                budget.used += 1
+
+        async def answer():
+            attempted = False
             try:
-                return await asyncio.shield(task)
-            except asyncio.CancelledError:
-                cancelled = True
-                with CancelScope(shield=True):
-                    await asyncio.shield(task)
-                raise
+                after, closed = await dialogs.press(scan, index, ports.known_secrets(), guard, sent)
+                attempted = after.attempted
+                result["revit_dialog"] = after.record
+                state.observations.refresh(after, now())
+                if not attempted:
+                    if unsafe_save() and after.target == scan.target:
+                        return save_refusal()
+                    if after.record and after.record.get("code") == "dialog_state_unknown":
+                        return refuse("dialog_state_unknown", "The dialog could not be verified.")
+                    return refuse("dialog_changed", "The window, control or permission could not be verified.")
+                save_chosen = closed and choice["class"] == "saves" and after.record is None
+                if personal and save_chosen:
+                    del writes[:acknowledged]  # Never acknowledge a later failure with an old answer.
+                detail = {"title": scan.record["title"], "choice": index, "text": choice["text"],
+                          "class": choice["class"], "reason": self.redactor.clean_text(args.reason)[:300],
+                          "dialog_digest": args.dialog_digest, "dialog_text": scan.record["text"],
+                          "save_chosen": save_chosen, "unverified_writes": len(writes)}
+                if args.designer_reply:
+                    detail["designer_reply"] = self.redactor.clean_text(args.designer_reply)[:400]
+                return await self.record_dialog(state, identity, detail, closed, result)
+            finally:
+                if not personal:
+                    budget.settle(1, int(attempted))
+
+        # Cancellation can prevent dispatch. Once invoked, finish verification and accounting.
+        task = asyncio.create_task(answer())
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled = True
+            with CancelScope(shield=True):
+                await asyncio.shield(task)
+            raise
 
     async def record_dialog(self, state, identity, detail, closed, result):
         revit = self.h.ports.revit
@@ -2582,7 +2647,7 @@ class MCPHost:
             models = self.h.ports.models
             rows = {} if self.model_error else cli.routing(models.models, models.allow_http, self.h.profile.model)
             try:
-                if self.asking.get().get("dialog_open"):
+                if self.asking.get().get("dialog_open") or ctx.lifespan_context.busy:
                     reachable = self.h.ports.revit.connected
                 else:
                     await self.h.ports.revit.client()
@@ -2620,11 +2685,10 @@ class MCPHost:
                         break
             return result
         if isinstance(args, ReviewTools):
-            async with ctx.lifespan_context.review_lock:
-                try:
-                    return await self.review_tools(ctx, args)
-                except new_tools.ReviewChanged:
-                    return await self.review_tools(ctx, type(args)(), changed=True)
+            try:
+                return await self.review_tools(ctx, args)
+            except new_tools.ReviewChanged:
+                return await self.review_tools(ctx, type(args)(), changed=True)
         sid = getattr(args, "session_id", None)
         before = self.service.turn_count(sid) if sid else 0
         try:
@@ -2811,6 +2875,9 @@ class MCPHost:
                     self.service.grant_budget.renew()
                     self.output.diagnostic(AUTONOMY_NOTICE)
                 if ran and result.get("autonomous"):
+                    saved = result.get("execution", {}).get("saved_tool", {})
+                    if saved.get("oversize") and (row := self.asking.get().get("code_run")):
+                        row.update(oversize=True, size=saved["size"])
                     ctx.lifespan_context.autonomy_runs.append({
                         **self.asking.get()["run"], "session_id": sid, "success": success,
                         "autonomy_policy": result["autonomy_policy"], "monitor_reason": result.get("monitor_reason", ""),
@@ -2968,7 +3035,8 @@ class MCPHost:
             if issue := getattr(tool, "helper_error", None):
                 row["unhealthy"] = issue
             if not builtin:
-                state = "generalizing" if generalize_store.active(revit.store, tool.name) else "stored"
+                active = generalize_store.active(revit.store, tool.name)
+                state = "generalizing" if active and not active.get("unattended") else "stored"
                 row.update(state=state, version=tool.version)
             elif args.wait_s:
                 row.update(state="stored", version=tool.version)
@@ -3006,7 +3074,8 @@ class MCPHost:
         rows = [listing(tool, brief) for tool in (matched if unlimited else matched[:args.limit])]
         kind = "matching" if query or args.names else "installed"
         shown = f"{len(rows)} of {len(matched)} {kind} tools"
-        text = (f"{shown}. {VALUE_LIMITS} {CODE_LIMITS} Call one with harness_call and its declared parameters. "
+        limits = CODE_LIMITS + (" " + CODE_SIZE_ADVICE if self.chat_approval else "")
+        text = (f"{shown}. {VALUE_LIMITS} {limits} Call one with harness_call and its declared parameters. "
                 "If none fits, write the code and submit it with harness_code.")
         if args.kind in ("helpers", "all"):
             label = "helpers" if args.kind == "helpers" else "tools and helpers"
@@ -3045,7 +3114,8 @@ class MCPHost:
             return "This add-in cannot probe. Read the fact with built-in tools or a normal code card."
         if (result.get("code") == "code_too_long" and self.chat_approval
                 and type(self.origin.get(None)) is Code):
-            return "Search harness_tools with kind helpers or split the work. A read-only probe may be longer."
+            return ("Search harness_tools with kind helpers or split the work."
+                    + ("" if unattended_code.get() else " A read-only probe may be longer."))
         if result.get("code") == "auto_budget" and isinstance(self.origin.get(None), Probe):
             return "The unattended execution budget is exhausted. Report this to the designer."
         receipt = result.get("execution") or {}
@@ -3390,12 +3460,37 @@ class MCPHost:
         return Approved(AUTONOMY_IDENTITY, fresh_autonomy=bool(fresh),
                         monitor_notes=tuple(box.get("reviewed", {}).get("monitor_notes", ())))
 
+    def check_card_code(self, spec, pack, session):
+        """A keep cannot enlarge a human-readable card, even after a mode switch."""
+        if isinstance(spec, BatchSpec):
+            for entry in spec.entries:
+                if entry.spec.published:
+                    self.check_card_code(entry.spec, self.h.ports.revit.pack_for(entry.spec), session)
+            return
+        if isinstance(spec, CodeSpec):
+            bodies = [session.author_template or spec.action.code, spec.action.code]
+        elif getattr(spec, "published", None) and pack:
+            bodies = [written_code.review_template(pack)]
+            if pack.parameters and all("default" in p for p in pack.parameters):
+                code, *_ = written_code._render(dict(name=pack.name, code=pack.code_template,
+                                                     template=pack.code_template, parameters=pack.parameters))
+                if code:
+                    bodies.append(code)
+        else:
+            return
+        for body in bodies:
+            if problem := code_too_long(body):
+                raise ApiError(422, "code_too_long", f"Ask mode requires a card-sized tool: {problem}. "
+                               "Only a version within the card limits can run in ask mode.")
+
     @timed("approval")
     async def prompt(self, spec, pack, structured, *, preview_sid=None):
         ctx = self.context.get()
         box = self.asking.get()
         sid = preview_sid or self.session_argument() or box.get("card_session")
-        proposal, _ = self.service.review_context(sid)
+        proposal, session = self.service.review_context(sid)
+        if not unattended_code.get():
+            self.check_card_code(spec, pack, session)
         rejected = proposal.monitor_rejection
         origin = self.origin.get()
         if rejected and not proposal.autonomy_blocked and isinstance(origin, Confirm) and origin.review is not None:
@@ -3417,8 +3512,8 @@ class MCPHost:
             prompt = approval_prompt(spec, pack, self.redactor, structured=structured)
             if prompt is None:
                 return "prompt_unsafe"
-            bound_prompt(prompt)
             code = isinstance(spec, CodeSpec)
+            bound_prompt(prompt, code=code)
             tool = ("open_view" if isinstance(spec, OpenViewSpec) else spec.save.name if code
                     else str(spec.execution_projection()["tool"]))
             status = (None, False) if code or isinstance(spec, OpenViewSpec) else self.user_review(tool)
@@ -3479,7 +3574,7 @@ class MCPHost:
 
         def question(reason=ASK_IN_CHAT):
             blocked = personal or proposal.autonomy_blocked
-            text = bound_prompt(self.redactor.clean_text(prompt))
+            text = bound_prompt(self.redactor.clean_text(prompt), code=isinstance(spec, CodeSpec))
             box["chat_prompt"] = {
                 "text": text, "autonomy": self.autonomy(blocked and not can_repeat(text), tool=None if batch else tool)}
             if state.mode.name != "unattended":
@@ -3541,7 +3636,7 @@ class MCPHost:
 
         if isinstance(origin, ChatConfirm) and origin.designer_decision == "autonomy":
             # An autonomy confirm must never reach a form, window, personal approval or another grant.
-            text = bound_prompt(self.redactor.clean_text(prompt))
+            text = bound_prompt(self.redactor.clean_text(prompt), code=isinstance(spec, CodeSpec))
             blocked = personal and not can_repeat(text)
             if not self.autonomy(blocked, tool=None if batch else tool)["allowed"] or not box["chat_ticket"].autonomy_offered:
                 return question(AUTONOMY_UNAVAILABLE)
@@ -3593,7 +3688,7 @@ class MCPHost:
                 if answer != "unavailable":
                     return None if answer == "yes" else "declined"
             if self.chat_approval:
-                text = bound_prompt(self.redactor.clean_text(prompt))
+                text = bound_prompt(self.redactor.clean_text(prompt), code=isinstance(spec, CodeSpec))
                 if entry := self.chat_reply(spec, tool, text, self.chat_grant and grantable_all):
                     box["chat_approved"] = entry
                     return Approved(CHAT_IDENTITY)
@@ -4069,8 +4164,8 @@ class MCPHost:
         registry = getattr(self.h.ports.revit, "new_tools", None)
         return await asyncio.to_thread(registry.pending) if registry is not None else []
 
-    def review_rows(self, ctx, pending):
-        listed = [new_tools.review_summary(row) for row in pending]
+    def review_rows(self, ctx, pending, *, review=False):
+        listed = [new_tools.review_summary(row, review=review) for row in pending]
         if self.chat_modes(ctx):
             self.redactor.add(*self.h.ports.known_secrets())
             for row, summary in zip(pending, listed):
@@ -4098,10 +4193,31 @@ class MCPHost:
         """The designer keeps or discards newly written tools. Revit is never contacted."""
         pending = await self.pending_tools()
         names = [row["name"] for row in pending]
-        listed = self.review_rows(ctx, pending)
+        listed = self.review_rows(ctx, pending, review=True)
         state = ctx.lifespan_context
 
+        def summary(row):
+            parts = []
+            if row.get("oversize"):
+                size = row["size"]
+                parts.append(f"Oversize: {size['characters']} characters, {size['lines']} lines, "
+                             f"longest line {size['longest_line']}. Cannot run in ask mode.")
+            if rewrite := row.get("rewrite"):
+                if rewrite["state"] == "pending":
+                    parts.append("A condensed version is pending.")
+                elif rewrite["state"] == "needs_designer":
+                    parts.append("A condensed version awaits designer acceptance.")
+                elif rewrite["reason"] == "writer_not_configured":
+                    parts.append("The background writer is not configured.")
+                else:
+                    parts.append(f"Condensed version failed: {rewrite['reason']}.")
+            return " ".join(parts)
+
         def result(text, kept=(), discarded=(), not_deleted=None, restored=(), **extra):
+            if "tools_to_review" in extra:
+                for row in pending:
+                    if detail := summary(row):
+                        text += f" {row['name']}: {detail}"
             settled = {*kept, *discarded, *(not_deleted or {})}
             settled.difference_update(restored)
             left = [name for name in names if name not in settled]
@@ -4172,7 +4288,8 @@ class MCPHost:
         shown = pending[:MAX_REVIEW_TOOLS]
         keys = {f"t{number}": row["name"] for number, row in enumerate(shown, 1)}
         options = [{"const": key, "title": escape_controls(
-            _prompt_redact(f"{row['name']} - " + ("(single use) " if row.get("single_use") else "")
+            _prompt_redact(f"{row['name']} - " + (summary(row) + " " if summary(row) else "")
+                           + ("(single use) " if row.get("single_use") else "")
                            + (f"(changed from version {row['changed_from']}) {new_tools.discard_action(row)} "
                               if row.get("changed_from") else "")
                            + ("(generalized) " + row["limits"] + " " if row.get("generalized") else "")

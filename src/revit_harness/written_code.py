@@ -24,8 +24,9 @@ from revit_bridge.revit import sandbox
 from revit_harness import code_literals, evolution, helpers, monitor
 from revit_harness.approval import check_prompt_size
 from revit_harness.cards import (
-    CODE_CARD_CHARS, CODE_PROBE_CHARS, COMBINED_CHARS, DESCRIPTION_LIMIT, EXPECT_HELP, TASK_LIMIT, CodeSpec,
-    Expectations, _readable, careful_code, code_too_long, one_line, single_card, value_size_problems,
+    CODE_PROBE_CHARS, DESCRIPTION_LIMIT, EXPECT_HELP, TASK_LIMIT, CodeSpec,
+    Expectations, _readable, careful_code, code_too_long, combined_limit, csharp_lines, one_line, single_card,
+    unattended_code, value_size_problems,
 )
 from revit_harness.errors import ApiError
 from revit_harness.lean_spec import ToolOutcome
@@ -36,7 +37,6 @@ from revit_harness.snapshots import project_snapshot
 from revit_harness.trace import readings
 
 
-MAX_CODE_CHARS = CODE_CARD_CHARS  # one limit: the card shows every character it lets through
 MIN_REASON_CHARS = 20             # of a considered entry's reason
 MAX_PARAMETERS = 20
 MAX_CONSIDERED = 20
@@ -135,9 +135,10 @@ def arguments(args, *, client=False, infer=False, probe=False) -> dict:
             if bad:
                 problems.append(f"considered entry {', '.join(map(str, bad))}: each must be 'tool_name: why it does "
                                 f"not fit', with a reason of at least {MIN_REASON_CHARS} characters")
-    if problems and isinstance(code, str) and (long := code_too_long(code, probe=probe)):
+    if problems and isinstance(code, str) and (long := code_too_long(code, probe=probe, unattended=unattended_code.get())):
         # Alone, code that is too long is refused as code_too_long; with other problems it is listed here.
-        problems.append(f"probe is too long: {long}" if probe else f"code cannot be shown whole on a card: {long}")
+        problems.append(f"{_size_mode(probe)}: {long}" if probe or unattended_code.get() else
+                        "code cannot be shown whole on a card: " + long)
     if problems:
         if len(problems) == 1:
             raise ValueError(problems[0] + ".")
@@ -370,13 +371,23 @@ def secret_in(args, secrets) -> bool:
     return any(key in reading for text in texts(args) for reading in readings(text) for key in keys)
 
 
-def _too_long(code: str, *, probe=False) -> ToolOutcome | None:
-    problem = code_too_long(code, probe=probe)
-    if problem is None:
-        return None
+def _size_mode(probe):
     if probe:
-        return refused("code_too_long", f"Probe too long: {problem}.")
-    return refused("code_too_long", f"A code card shows the whole code: {problem}.")
+        return "Read-only probe mode"
+    return "Unattended mode" if unattended_code.get() else "Ask mode (complete code card)"
+
+
+def _too_long(code: str, *, probe=False) -> ToolOutcome | None:
+    if problem := code_too_long(code, probe=probe, unattended=unattended_code.get()):
+        return refused("code_too_long", f"{_size_mode(probe)}: {problem}.")
+
+
+def card_size(*bodies):
+    """Measure author spelling and the first run, never the appended library."""
+    for body in bodies:
+        if code_too_long(body):
+            lines = csharp_lines(body)
+            return {"characters": len(body), "lines": len(lines), "longest_line": max(map(len, lines))}
 
 
 def _candidates(revit, request):
@@ -787,11 +798,15 @@ def _render(request: dict):
             inline = restore(inline)
         code = restore(code)
     values = []
-    if code is not None and not problems and code_too_long(code, probe=request.get("probe", False)):
+    # Prefer the existing string argument binding for large expansions. A line
+    # too long for display alone must never disqualify a probe or unattended run.
+    if code is not None and not problems and parameters and code_too_long(code):
         try:
             bound = _bind_strings(marked, parameters)
         except ValueError as exc:
-            return None, inline, parameters, [], [str(exc)]
+            if _too_long(code, probe=request.get("probe", False)):
+                return None, inline, parameters, [], [str(exc)]
+            bound = marked
         if bound != marked:
             code, _, problems = rendered(bound)
             code = restore(code)
@@ -941,10 +956,12 @@ async def _review(request, *, probe=False) -> RenderedCode | ToolOutcome:
         return long
     source = helpers.Source(code, helpers.pinned(request.get("uses", {})))
     combined = source.code
-    if len(combined) > COMBINED_CHARS:
+    is_probe = request.get("probe", False)
+    limit = combined_limit(probe=is_probe)
+    if len(combined) > limit:
         largest = sorted(source.functions, key=lambda h: len(h.body), reverse=True)
         sizes = ", ".join(f"{h.name} {len(h.body)}" for h in largest)
-        return refused("code_too_long", f"Code with helpers has {len(combined)} characters, limit {COMBINED_CHARS}. "
+        return refused("code_too_long", f"{_size_mode(is_probe)}: code with helpers has {len(combined)} characters, limit {limit}. "
                        f"Caller {len(code)}, helper bodies (plus one newline each) {sizes}. "
                        "Drop unused helpers or split the work.")
     if source.functions and secret_in(combined, current().known_secrets()):
@@ -1191,12 +1208,14 @@ async def save(revit, spec: CodeSpec, *, execution=None, probes=(), author_templ
     saved = spec.save
     registry = getattr(revit, "new_tools", None)
     result = {"name": saved.name, "description": saved.description, "saved": False}
+    template = review_template(saved, offsets) if mapped else author_template or saved.code_template
+    size = card_size(template, spec.action.code) if unattended_code.get() else None
 
     def write():
         store = revit.store
         fixed = single_use if mapped else hard_coded_targets(spec.action.code, saved.parameters)
         if spec.replacement:
-            return evolution.replace_tool(revit, spec, result, single_use=fixed, brace_escapes=offsets)
+            return evolution.replace_tool(revit, spec, result, single_use=fixed, brace_escapes=offsets, size=size)
         with (registry.file.locked(required=True) if registry else nullcontext()), pack_lock(store, saved.name):
             return install(store, fixed)
 
@@ -1216,9 +1235,9 @@ async def save(revit, spec: CodeSpec, *, execution=None, probes=(), author_templ
         result["saved"] = True
         if registry is not None:
             registry.add(name=saved.name, description=saved.description, task=spec.task,
-                         code=saved.code_template, uses=saved.uses, single_use=fixed, locked=True)
+                         code=saved.code_template, uses=saved.uses, single_use=fixed, locked=True, size=size)
             result["review"] = "pending"
-            if fixed:
+            if fixed or size:
                 return evolution.file_stamp(store.path_of(saved.name), "1.0.0")
 
     stamp = None
@@ -1230,6 +1249,8 @@ async def save(revit, spec: CodeSpec, *, execution=None, probes=(), author_templ
         result["review_error"] = _failure(exc)
     if mapped:
         result["parameterized"] = details
+    if size:
+        result.update(oversize=True, size=size)
     if registry is not None:
         event = "replaced" if spec.replacement else "single_use" if result.get("single_use") else "saved"
         registry.changes.append({"event": event, "name": saved.name, "state": "stored",
@@ -1237,15 +1258,21 @@ async def save(revit, spec: CodeSpec, *, execution=None, probes=(), author_templ
                                     if k in result}})
         if mapped:
             registry.changes.append({"event": "parameterized", "name": saved.name, "state": "stored", **details})
-        if result.get("single_use") and execution and (work := generalization.get()):
+        if (size or result.get("single_use")) and execution and (work := generalization.get()):
             try:
                 # Pass the original spelling to the rewrite, keeping any save-time parameters.
-                options["author_template"] = (review_template(saved, offsets) if mapped and author_template
-                                              else author_template or saved.code_template)
-                if await work.submit(spec, stamp, execution, probes, options):
+                options["author_template"] = template
+                if await work.submit(spec, stamp, execution, probes, options) and not unattended_code.get():
                     from revit_harness.generalize import SAVED
                     result.update(state="generalizing", message=SAVED)
             except Exception:
-                registry.changes.append({"event": "generalize_failed", "name": saved.name,
-                                         "state": "stored", "check": "queue"})
+                if unattended_code.get() and stamp:
+                    from revit_harness import generalize_store
+                    try:
+                        await asyncio.to_thread(generalize_store.unavailable, revit, saved.name, stamp, "queue")
+                    except Exception as exc:
+                        result["review_error"] = _failure(exc)
+                else:
+                    registry.changes.append({"event": "generalize_failed", "name": saved.name,
+                                             "state": "stored", "check": "queue"})
     return result

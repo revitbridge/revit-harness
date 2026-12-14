@@ -430,7 +430,7 @@ async def test_personal_dialog_reply_requires_ask_and_cannot_repeat_policy(monit
 
 
 @pytest.mark.parametrize("personal", [True, False])
-async def test_dialog_dispatch_rechecks_mode_after_switch_and_return(monitored, model, monkeypatch, personal):
+async def test_dialog_dispatch_precedes_queued_mode_change(monitored, model, monkeypatch, personal):
     host = monitored()
     async with connect(host) as client:
         if personal:
@@ -455,14 +455,16 @@ async def test_dialog_dispatch_rechecks_mode_after_switch_and_return(monitored, 
         task = asyncio.create_task(answer(client, record, 3, **({"designer_reply": "Dismiss"} if personal else {})))
         try:
             await asyncio.wait_for(entered.wait(), 3)
-            for choice in (("unattended", "ask") if personal else ("ask", "unattended")):
-                mode = await call(client, "mode", mode=choice, mode_ticket=mode["mode_ticket"], designer_reply=choice)
-                assert mode["mode"] == choice
+            choice = "unattended" if personal else "ask"
+            changing = asyncio.create_task(call(client, "mode", mode=choice, mode_ticket=mode["mode_ticket"],
+                                                designer_reply=choice))
+            assert (await call(client, "status"))["mode"] == mode["mode"]
+            assert not changing.done()
         finally:
             release.set()
-        assert (await task)["state"] == "error"
-        assert not tree.clicks and not host.granted_runs
-        assert len(host.h.ports.revit.ledger.recent()) == int(not personal)
+        assert (await task)["success"] and tree.clicks == [(2, 3)]
+        assert (await changing)["mode"] == choice
+        assert len(host.h.ports.revit.ledger.recent()) == 1 + int(not personal)
 
 
 async def test_digest_binds_bounded_text_and_rechecks_before_press(server, conversations):
@@ -558,19 +560,19 @@ async def test_ticket_dialog_form_can_choose_a_different_button_once(server, con
 async def test_autonomy_unknown_state_is_retryable(monitored, model, conversations, cause):
     host = monitored()
     async with connect(host) as client:
-        state = conversations[-1]
         await start_autonomy(client, model)
         tree = attach(host)
         record = await status(client)
         if cause == "dialog_busy":
-            async with state.dialog_lock:
-                results = [await answer(client, record)]
-        else:
-            async def unknown(*args):
-                return revit_dialogs.unknown(cause)
+            first, second = await asyncio.gather(answer(client, record, 3), answer(client, record, 3))
+            assert first["success"] and second["code"] == "dialog_needs_person"
+            assert len(tree.clicks) == 1
+            return
+        async def unknown(*args):
+            return revit_dialogs.unknown(cause)
 
-            host.h.ports.revit.dialogs.read = unknown
-            results = [await call(client, "dialog", action="status"), await answer(client, record)]
+        host.h.ports.revit.dialogs.read = unknown
+        results = [await call(client, "dialog", action="status"), await answer(client, record)]
         for result in results:
             assert result["code"] == "dialog_state_unknown" and result["cause"] == cause
             assert "retry the call once, then continue or report" in result["next"].lower()
@@ -868,7 +870,7 @@ async def test_blocked_connection_cache_short_circuits_before_approval(server, c
         assert (await call(client, "call", **read))["execution"]["success"]
 
 
-async def test_cancelling_before_five_seconds_keeps_write_failure_and_dialog(server, conversations, monkeypatch):
+async def test_queued_dialog_cancel_waits_for_write_failure(server, conversations, monkeypatch):
     host = server()
     tree = attach(host)
     tree.roots[0] = replace(POPUP, title="Conflict")
@@ -890,12 +892,13 @@ async def test_cancelling_before_five_seconds_keeps_write_failure_and_dialog(ser
         try:
             await asyncio.wait_for(sent.wait(), 2)
             record = await status(client)
-            assert (await answer(client, record, 2))["success"]
+            cancelling = asyncio.create_task(answer(client, record, 2))
+            assert await status(client) == record and not cancelling.done()
         finally:
             release.set()
         failed = await writing
         assert failed["code"] == "execution_failed" and not failed["execution"]["success"]
-        assert failed["revit_dialog"] == record and tree.clicks == [(2, 2)]
+        assert (await cancelling)["success"] and tree.clicks == [(2, 2)]
         writes = (await call(client, "status"))["unverified_writes"]
         assert writes["count"] == 1 and "cancelled" in writes["recent"][0]["error"]
 
@@ -980,10 +983,13 @@ async def test_sent_write_finishes_and_attaches_observation(server, monkeypatch,
             assert tree.reads == 1 and not writing.done()
             read = {"tool": "query_levels", "params": {}}
             assert (await call(client, "call", **read))["code"] == "revit_dialog_open"
-            assert (await answer(client, await status(client)))["code"] == "save_after_unverified_write"
+            saving = asyncio.create_task(answer(client, await status(client)))
+            await call(client, "tools", limit=1)
+            assert not saving.done()
         finally:
             release.set()
         result = await writing
+        assert (await saving)["code"] == "save_after_unverified_write"
         assert result["execution"]["success"] is not timeout and result["revit_dialog"]["title"] == REMINDER
         assert result.get("code") != "revit_dialog_open" and tree.reads == 3 + int(timeout)
         assert not tree.clicks

@@ -1249,7 +1249,7 @@ async def test_probe_dependency_order_limits_and_errors(server, compiling, revit
         assert result["rolled_back"] and result["text"].endswith(body + "\nUses helpers: Ft v1, Pt v1, LoopFrom v1, LoopOf v1")
         assert ITEMS["Ft"].body not in str(result)
         assert dry_runs(revit) == [checked(revit)[0]["params"]] == [{"code": expected, "parameters": []}]
-        assert (await call(client, "code", **dict(args, code="//\n" + body)))["code"] == "code_too_long"
+        assert (await call(client, "code", **dict(args, code=body.ljust(24_001))))["code"] == "code_too_long"
         huge = ITEMS["Pt"].model_copy(update={"body": ITEMS["Pt"].body + " " * cards.COMBINED_CHARS})
         monkeypatch.setitem(helpers.catalogue.versions, ("Pt", 1), huge)
         over = await call(client, "code", **args)

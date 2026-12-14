@@ -37,7 +37,8 @@ uv run revit-harness check --models models.example.yml --harness harness.example
   `considered` when no helper, tool or API example fits. Supply up to 12 names
   in `uses`. Show the caller's numbered body and resolved versions on cards.
   Bind the pins to the card ID. Apply the usual body limits before adding
-  dependencies in order. Limit combined source to 120,000 characters. Review,
+  dependencies in order. Limit combined source to 120,000 characters for
+  probes and ask mode, 176,000 for unattended writes. Review,
   classify, compile and execute that source, including for probes. Report
   caller lines from one and identify library errors with `in_helper`.
 - Save only the caller template and exact pins including dependencies. Missing
@@ -269,9 +270,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   the sandbox review and the add-in's compile check; never skip the check when the add-in
   lacks it. Reads through written code use `harness_code` with `probe: true` and only
   the bridge's `dry_run_code` through the bound port. Require the same secret,
-  sandbox and compile checks. Allow 300 caller lines and 20,000 characters
-  for probes. Keep the 400-character line and 120,000-character combined
-  source limits. Refuse careful code before dispatch.
+  sandbox and compile checks. Allow 24,000 caller characters for probes,
+  without line limits. Refuse careful code before dispatch.
   Only agent probes exempt the exact packaged `CircuitLoops` v1 and v2
   bodies from the deletion check for temporary room cleanup. Check the
   caller and dependencies as usual. Background rewrites must pass the
@@ -291,9 +291,14 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   redacted probe results as host data with the planner and the review monitor.
   A code card uses the bridge's `execute_code` action, is a model card, is never
   `traceable` and never runs in the auto, client or never modes or with `run --yes`; under the
-  designer's grant for every change, code that passes every check runs and is reported. A code
-  card shows the whole caller body, up to 120 lines, 8000 characters and 400
-  characters per code line. Require `expect` for `harness_code` and for
+  designer's grant for every change, code that passes every check runs and is reported.
+  In ask mode show the whole caller body, up to 120 lines, 8000 characters
+  and 400 characters per line. Recheck at confirmation and on user tool
+  calls, even after a keep. Allow 64,000 caller characters without line
+  limits on unattended connections. Reserve 25% of the monitor brief plus
+  40,000 characters for verified helper metadata and 16,000 for other facts
+  and formatting. Always measure the actual required brief before review.
+  Require `expect` for `harness_code` and for
   writing user tools on `harness_call` under conversation or project
   grants for every change and under autonomy. Require it for every
   replacement. It is optional for personal approval of a new tool or a
@@ -336,7 +341,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   `    | ` and no number. Preserve escapes, including `\s{N}`, across wraps.
   For singles and batches, cap the displayed prompt at 30,000 characters and the
   measured card at 60,000 JSON characters, including source evidence even when
-  supplied values fit the input limits. Exclude the volatile `confirm` metadata
+  supplied values fit the input limits. Skip both display limits for unattended
+  written code. Exclude the volatile `confirm` metadata
   and Revit's bounded selection IDs in the selection record and its picker binding
   from the card measurement. Measure the preview, count and all caller-supplied
   IDs. Hash and ticket the full spec. A single reviewed structured call can
@@ -374,8 +380,10 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   error. Never put a `yield` inside the deadline in `Turn.completion`.
 - A saved tool serves a need across scenes. Finish parameterization inline
   before the first atomic publication. After a successful written run with
-  passing `expect`, queue a rewrite only if scene literals still make the
-  user tool single-use and a writer is available. Exclude probes and built-ins.
+  passing `expect`, queue a rewrite if a writer is available and the tool
+  is single-use or an unattended save exceeds any ask code limit. Mark
+  oversize saves with the body size in review rows and unattended reports.
+  Exclude probes and built-ins.
   The owner can disable this with `mcp --no-generalize`. Start model work
   after the reply, outside turn budgets. Allow one running job and three
   waiting per process. Drop the oldest excess job and report it. Cancel a
@@ -416,12 +424,15 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   the rollback group. Disclose a changes-only comparison when in-group
   counts are unavailable. Require monitor approval or, without a monitor,
   store a proposal for explicit designer acceptance at tool review.
+  For unattended saves always require designer acceptance, even after
+  monitor approval. Show pending, unavailable, failed and proposed rewrites
+  only in `harness_review_tools`. Keep the original callable without a pause.
   Both paths recheck the published digest under the sibling pack lock,
   use the replacement archive and leave the new tool pending review.
   A discard or intervening replacement supersedes the job.
   Keep the published version available while `generalizing`. Bind user
   calls to its version and file digest and refuse stale cards with
-  `tool_changed`. On first touch offer the agent a choice to reorder work
+  `tool_changed`. For ask-mode jobs on first touch offer a choice to reorder work
   or proceed. A repeat or `on_generalizing: "proceed"` proceeds. Only an
   explicit `harness_tools` request with `names` and `wait_s` waits (1–30
   seconds), without session or Revit locks. For a matching need run the
@@ -531,6 +542,11 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   basis beside the ledger fingerprint. Identify document metadata supplied
   from a snapshot and record its age at dispatch, including on legacy add-ins.
   Mark a reused batch poll with basis `batch`. Omit absent card stamps when serializing.
+- On each MCP connection let local lookups run concurrently. Queue Revit
+  reads and probes in arrival order. Hold one independent write lock across
+  confirmations, writes including verification, dialog answers, mode changes
+  and tool reviews. Refuse a simultaneous duplicate confirmation. Answer
+  status from cached connectivity while the connection is busy.
 - Each route's MCP instructions are the whole operating protocol for the calling agent and stay under
   2500 characters. Preserve the 0.2.0 direct instructions and tool descriptions
   byte for byte with `--no-chat-approval`. Delegate

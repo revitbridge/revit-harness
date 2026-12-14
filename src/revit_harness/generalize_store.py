@@ -7,7 +7,7 @@ import time
 from revit_bridge.jsonfile import LockedJsonFile
 
 from revit_harness import evolution, helpers, written_code
-from revit_harness.cards import Replacement, SavedTool, careful_code, compact
+from revit_harness.cards import Replacement, SavedTool, careful_code, code_too_long, compact
 from revit_harness.generalize_checks import Failed, GENERALIZE_SECONDS
 from revit_harness.new_tools import pack_lock
 from revit_harness.packs import pack_origin, tool_name_problem
@@ -84,6 +84,18 @@ def pending(rows, name):
     return next((row for row in rows if row["name"] == name), None)
 
 
+def unavailable(revit, name, stamp, reason):
+    registry = revit.new_tools
+    with registry.file.locked(required=True), pack_lock(revit.store, name):
+        rows = registry.pending(strict=True)
+        row = pending(rows, name)
+        origin, path = pack_origin(revit.store, name)
+        if (row and not row.get("job") and origin == "user" and path
+                and evolution.file_stamp(path, stamp.version) == stamp):
+            row["rewrite"] = {"state": "failed", "reason": reason}
+            registry.file.write({"tools": rows})
+
+
 def claim(job):
     registry = job.revit.new_tools
     store = job.revit.store
@@ -91,7 +103,7 @@ def claim(job):
         rows = registry.pending(strict=True)
         row = pending(rows, job.name)
         origin, path = pack_origin(store, job.name)
-        if (origin != "user" or not path or not row or not row.get("single_use")
+        if (origin != "user" or not path or not row or not (row.get("single_use") or row.get("oversize"))
                 or path.is_symlink() or evolution.file_stamp(path, job.stamp.version) != job.stamp):
             return False
         file = marker(store, job.name)
@@ -102,6 +114,9 @@ def claim(job):
         data = {"pid": os.getpid(), "start": now, "beat": now, "digest": job.stamp.file_sha256, "token": job.token,
                 "document": job.spec.snapshot_document_id, "scene": scene(job.spec.action.code),
                 "progress": job.progress.snapshot(), "via": job.writer.via}
+        if job.unattended:
+            data["unattended"] = True
+            row["rewrite"] = {"state": "pending"}
         out = file.path.open("x", encoding="utf-8")
         try:
             with out:
@@ -148,7 +163,8 @@ def publish(revit, row, proposal, check=None):
     functions = helpers.pinned(saved.uses)
     code, inline, _, _, problems = written_code._render(
         dict(name=saved.name, code=saved.code_template, template=saved.code_template, parameters=saved.parameters))
-    if problems or code is None:
+    if (problems or code is None or code_too_long(code)
+            or code_too_long(written_code.review_template(saved, proposal.get("brace_escapes")))):
         raise ValueError("Invalid generalized template.")
     for body in dict.fromkeys((saved.code_template, inline, code)):
         source = helpers.Source(body, functions)
@@ -215,12 +231,16 @@ def finish(job, outcome, failure):
                             "limits": limits, "via": job.writer.via}
                 if offsets is not None:
                     proposal["brace_escapes"] = offsets
-                if job.progress.monitor:
+                if job.progress.monitor and not job.unattended:
                     return publish(job.revit, row, proposal, check)
                 check()
                 row["proposal"] = proposal
+                if job.unattended:
+                    row["rewrite"] = {"state": "needs_designer"}
                 return {"event": "needs_designer", "limits": limits}
             except Failed as exc:
+                if job.unattended:
+                    row["rewrite"] = {"state": "failed", "reason": str(exc)}
                 if str(exc) == "superseded":
                     return {"event": "generalize_superseded"}
                 return {"event": "generalize_failed", "check": str(exc)}

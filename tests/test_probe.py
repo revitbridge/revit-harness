@@ -33,20 +33,20 @@ async def test_caller_body_limits_for_probes_and_cards(server, compiling, revit)
         return ("//" + "x" * 397 + "\n") * (chars // 400 - 1) + "return 1; //".ljust(400, "x")
 
     async with connect(server()) as client:
-        for code in ("//\u2028" * 299 + "return 1;", body(20_000)):
+        for code in ("//\u2028" * 301 + "return 1;", body(24_000), "return 1; //".ljust(24_000, "x")):
             result = await call(client, "code", **dict(TITLE, code=code))
             assert result["rolled_back"] and "card" not in result
-        for probe, chars, lines in ((True, 20_000, 300), (False, 8000, 120)):
-            args = TITLE if probe else ARGS
-            for code, limit in (("//\r\n" * lines + "return 1;", lines), (" " + body(chars), chars),
-                                ("return 1; //".ljust(401, "x"), 400)):
-                failed = await call(client, "code", **dict(args, code=code))
-                assert failed["code"] == "code_too_long" and f"limit is {limit}" in failed["text"]
-                if probe:
-                    assert "card" not in failed["text"] and "may be longer" not in failed.get("next", "")
-                else:
-                    assert "harness_tools with kind helpers" in failed["next"] and "probe may be longer" in failed["next"]
-        assert len(checked(revit)) == len(dry_runs(revit)) == 2
+        failed = await call(client, "code", **dict(TITLE, code=" " + body(24_000)))
+        assert failed["code"] == "code_too_long" and "limit is 24000" in failed["text"]
+        assert "probe mode" in failed["text"] and "card" not in failed["text"]
+        assert "may be longer" not in failed.get("next", "")
+        for code, limit in (("//\r\n" * 120 + "return 1;", 120), (" " + body(8000), 8000),
+                            ("return 1; //".ljust(401, "x"), 400)):
+            failed = await call(client, "code", **dict(ARGS, code=code))
+            assert failed["code"] == "code_too_long" and f"limit is {limit}" in failed["text"]
+            assert "Ask mode" in failed["text"]
+            assert "harness_tools with kind helpers" in failed["next"] and "probe may be longer" in failed["next"]
+        assert len(checked(revit)) == len(dry_runs(revit)) == 3
 
 
 @pytest.mark.parametrize("mode,grant", [("ask", False), ("ask", True), ("never", False),
@@ -135,7 +135,7 @@ async def test_probe_cannot_consume_or_replace_an_approval(server, compiling, re
     ({"code": "app.DocumentChanged += Tick; return 0;"}, "probe_refused"),
     ({"code": "Process.Start(\"x\"); return 0;"}, "blocked_code"),
     ({"code": "return 1; //" + FAKE_KEY}, "secret_in_code"),
-    ({"code": "return 1; //" + "x" * 400}, "code_too_long"),
+    ({"code": "return 1; //".ljust(24_001, "x")}, "code_too_long"),
     ({"parameters": [{"name": "p", "type": "string", "default": "x" * 4000}]}, "invalid_args"),
     ({"parameters": [{"name": "n", "type": "int"}]}, "invalid_args"),
 ])

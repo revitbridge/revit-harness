@@ -9,7 +9,7 @@ from revit_harness import helpers
 from revit_harness.call_timing import model_used
 from revit_harness.cards import (
     CodeSpec, OpenViewSpec, code_deletes, code_lingers, code_opaque, code_too_long, compact, csharp_lines,
-    numbered_code,
+    numbered_code, unattended_code,
 )
 from revit_harness.errors import ApiError
 from revit_harness.lean_context import shown_execution
@@ -177,10 +177,8 @@ def _messages(operation, brief, target, *, autonomous=False, rewrite=False):
         system += " You may also pick base helpers by name for use in written code."
     system += " Respond with exactly one monitor function call."
     data = Redactor(*current().known_secrets(), target.api_key).clean({"operation": operation, **brief})
-    # The largest legal card (60,000 wire characters) plus its kept probes fits by construction:
-    # count the whole redacted request including JSON escaping, and admit no history that
-    # would take it over the limit. Installed templates and declarations aren't in the wire bound.
-    # An oversized expansion must fail closed, never trim the card or fall back to agent review.
+    # Measure the actual redacted messages including escaping, numbering and library
+    # evidence. Only history is optional. Never truncate caller code or a helper.
     while True:
         payload = compact(data) + ("\n" + QUESTION if review else "")
         messages = provider_messages([{"role": "system", "content": system},
@@ -426,7 +424,7 @@ def _card_facts(spec, tool, why, *, template=None, batch_entry=False):
         code, _ = ApprovedPackStore(revit.store, pack).render_body(tool, spec.execution_projection()["params"])
         if not code:
             raise ApiError(422, "invalid_spec", "The installed tool could not be rendered for review.")
-        if code_too_long(code):
+        if code_too_long(code, unattended=unattended_code.get()):
             raise OversizedCard
         uses = getattr(pack, "uses", {})
         source = helpers.Source(code, helpers.pinned(uses))

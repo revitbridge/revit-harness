@@ -80,7 +80,8 @@ def _prune(folder, name, restore):
         file.unlink()
 
 
-def replace_tool(revit, spec, result, *, single_use, limits=None, locked=False, before_publish=None, brace_escapes=None):
+def replace_tool(revit, spec, result, *, single_use, limits=None, locked=False, before_publish=None, brace_escapes=None,
+                 size=None):
     """Archive the exact previous bytes before atomically switching the live file."""
     registry = revit.new_tools
     saved = spec.save
@@ -141,6 +142,6 @@ def replace_tool(revit, spec, result, *, single_use, limits=None, locked=False, 
             result["warning"] = "Check the tool usage counters and version archive."
         registry.add_locked(name=name, description=saved.description, task=spec.task, code=saved.code_template,
                             single_use=single_use, changed_from=previous, limits=limits, uses=saved.uses,
-                            file_sha256=stamp.file_sha256, restore=restore)
+                            file_sha256=stamp.file_sha256, restore=restore, size=size)
         result["review"] = "pending"
         return stamp
