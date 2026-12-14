@@ -49,7 +49,9 @@ uv run revit-harness check --models models.example.yml --harness harness.example
   under `trusted library source` as host data. Include each name and version
   once per batch or rewrite. Preserve the author's brace spelling for
   review and mark placeholders in the parameter table. Hash the rendered
-  source including helpers. Rewrite reviews have no question round.
+  source including helpers. For ambiguous spellings, local packs retain
+  `brace_escapes` offsets for display only. Re-escaping the displayed
+  template must reproduce the stored template. Rewrite reviews have no question round.
 - Load the packaged `guides/<name>.yaml` records at startup. Validate every
   helper reference. Use `harness_tools` with `kind: guides` and `names` to get
   rules and helper signatures. Track full reads in `harness_status.guides_read`.
@@ -145,7 +147,9 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   On a missing fact or a value conflict, ask once before execution.
   Give the actual value, conflict and discrepancy in a question of at most
   300 characters. Return `monitor_question` without spending capacity.
-  Submit a corrected card to dismiss the old one, or use `harness_confirm`
+  Correct code in the same session to replace its open monitor question.
+  Never dismiss another session's card automatically. Use `harness_decline`
+  for a separate card the correction replaces, or use `harness_confirm`
   with the same session and card IDs and `monitor_answer` (1-800 characters).
   Probe model facts in that session first. Recheck the original proposal,
   connection, prompt and approval scope. Send the same brief with new host
@@ -624,7 +628,13 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   explicit no-ask policy quoted in `policy` with `shown: true` can replace
   the initial reply for unattended. Record the statement without claiming
   to verify display. Announce the mode in chat. Switching modes requires
-  the designer's reply and clears the old grant. Reads and probes stay available.
+  the designer's reply and clears the old grant. Offer only ask and say why
+  when autonomy is unavailable. Reads and probes stay available.
+  While unattended, refuse personal chat decisions on cards, dialogs and
+  tool reviews with `mode_required`. Require a switch to ask first. A recorded
+  policy quote never counts as a personal answer, even after switching.
+  In ask or unsettled mode, ask the designer about pending tools. Reissue
+  stale review tickets with the current rows.
   Only settled unattended mode permits `designer_decision: "autonomy"` after
   `ask_in_chat`. Repeat the mode reply or policy quote in `designer_reply`.
   Require chat grants, a configured monitor and no
@@ -668,7 +678,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   renewed and subsequent runs with `autonomy_policy`, `monitor_reason`
   and `monitor_notes`. At task end show the designer `unattended_report`.
   Repeat the mode notice first for unattended work. Include a summary of
-  older unattended actions in `earlier_actions`. Both status and the report
+  older unattended actions in `earlier_actions`, retaining the latest 50
+  summaries within 16,000 JSON characters. Both status and the report
   list pending tools with their names, one-line descriptions and tasks.
   Its `runs` contain this connection's last 50 executions under autonomy,
   monitor review or grants, including agent review under a grant. Count
@@ -694,7 +705,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
 - Access the Revit model only through the published `revit_bridge` package.
   Inspect blocking windows out of process in `revit_dialogs.py` on demand,
   after five seconds and on timeout. Require a disabled main window and
-  its system-identified enabled popup. Cache a block per connection for ten
+  its system-identified enabled popup. Refuse any other visible, enabled
+  window owned by that main window as ambiguous. Cache a block per connection for ten
   seconds until an answer or successful reply. Refresh it on new scans.
   Redact and bound data. Bind the digest to the title, bounded text and choices.
   Finish sent writes with the dialog record. Only direct ask with chat

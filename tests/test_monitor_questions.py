@@ -112,7 +112,10 @@ async def test_replay_floor_extent(monitored, model, revit, correct):
         if correct:
             done = await call(client, "call", **dict(floor_card(-9901.8), task="Use the corrected extent."))
             assert done["card"]["card_id"] != ids["card_id"]
-            assert not host.service.has_pending_card(ids["session_id"])
+            assert done["session_id"] != ids["session_id"]
+            assert host.service.has_pending_card(ids["session_id"])
+            assert (await call(client, "status", session_id=ids["session_id"]))["question"] == QUESTION
+            await call(client, "decline", session_id=ids["session_id"])
             assert (await call(client, "confirm", **ids, monitor_answer="Confirm"))["code"] == "invalid_args"
             assert monitor.ANSWER not in brief(model.requests[-1])
         else:
@@ -179,6 +182,22 @@ async def test_autonomy_question_keeps_ticket_and_records_notes(monitored, model
         assert other_status["unattended_report"] == {"runs": [], "older": 0} and "autonomy_runs" not in other_status
         assert (await call(client, "confirm", **ids, monitor_answer="again"))["code"] == "invalid_args"
         assert len(model.requests) == 2 and not host.granted_runs
+
+
+async def test_return_to_unattended_does_not_revive_an_open_question(monitored, model):
+    host = monitored()
+    model.turns.append(reply(**ASK))
+    async with connect(host) as client:
+        mode = await unattended(client)
+        ids = card_ids(await call(client, "call", **GRID_CALL))
+        assert (await call(client, "confirm", **ids, **AUTO))["code"] == "monitor_question"
+        for choice in ("ask", "unattended"):
+            mode = await call(client, "mode", mode_ticket=mode["mode_ticket"], mode=choice, designer_reply=choice)
+            assert mode["mode"] == choice
+        stale = await call(client, "confirm", **ids, monitor_answer="Use the original value")
+        assert stale["code"] == "invalid_args"
+        assert host.service.review_context(ids["session_id"])[0].monitor_question is None
+        assert len(model.requests) == 1 and not identities()
 
 
 async def test_context_changes_the_card_never_the_grant(monitored, model):
@@ -338,18 +357,54 @@ async def test_rejection_closes_open_question_for_personal_decision(monitored, m
         assert done["execution"]["success"] and len(prompts) == 1 and not host.granted_runs
 
 
-async def test_corrected_code_changes_name_and_task(monitored, model, level_counts):
+@pytest.mark.parametrize("same_session", [True, False])
+async def test_corrected_code_changes_name_and_task(monitored, model, level_counts, same_session):
     host = monitored()
     host.grants.add("*")
     model.turns.extend([reply(**ASK), reply(**ASK)])
     async with connect(host, accepting([])) as client:
         first = await call(client, "code", **ARGS, expect=LEVELS_UNCHANGED)
         second = await call(client, "code", **dict(ARGS, name="count_labels", task="Use the updated count",
-                                                  code=ARGS["code"] + "\n// correction"), expect=LEVELS_UNCHANGED)
+                                                  code=ARGS["code"] + "\n// correction"), expect=LEVELS_UNCHANGED,
+                            session_id=first["session_id"] if same_session else None)
         assert first["code"] == second["code"] == "monitor_question"
-        assert not host.service.has_pending_card(first["session_id"])
+        assert (first["session_id"] == second["session_id"]) == same_session
         assert host.service.has_pending_card(second["session_id"])
-        assert (await call(client, "confirm", **card_ids(first), monitor_answer="yes"))["code"] == "invalid_args"
+        current = await call(client, "status", session_id=first["session_id"])
+        assert current["code"] == "monitor_question" and card_ids(current) == card_ids(second if same_session else first)
+        if same_session:
+            assert (await call(client, "confirm", **card_ids(first), monitor_answer="yes"))["code"] == "invalid_args"
+
+
+async def test_identical_calls_keep_each_sessions_open_question(monitored, model):
+    host = monitored()
+    host.grants.add("*")
+    model.turns.extend([reply(**ASK), reply(**ASK)])
+    async with connect(host, accepting([])) as client:
+        first = await call(client, "call", **DERIVED)
+        second = await call(client, "call", **DERIVED)
+        assert first["session_id"] != second["session_id"]
+        for card in (first, second):
+            status = await call(client, "status", session_id=card["session_id"])
+            assert status["code"] == "monitor_question" and card_ids(status) == card_ids(card)
+
+
+async def test_code_correction_preserves_personal_card_and_other_connections_question(monitored, model, level_counts):
+    host = monitored()
+    model.turns.append(reply(**ASK))
+    async with connect(host) as personal, connect(host, accepting([])) as other:
+        card = await call(personal, "code", **ARGS)
+        assert card["code"] == "ask_in_chat"
+        host.grants.add("*")
+        held = await call(other, "code", **ARGS, expect=LEVELS_UNCHANGED)
+        assert held["code"] == "monitor_question"
+        for original in (card, held):
+            sid = original["session_id"]
+            refused = await call(personal, "code", **ARGS, session_id=sid, expect=LEVELS_UNCHANGED)
+            assert refused["code"] == "invalid_args" and "harness_decline" in refused["text"]
+            assert card_ids(await call(personal, "status", session_id=sid)) == card_ids(original)
+        assert (await call(other, "status", session_id=held["session_id"]))["code"] == "monitor_question"
+        assert len(model.requests) == 1 and not identities()
 
 
 async def test_context_refuses_plain_and_escaped_keys(monitored, model, revit):

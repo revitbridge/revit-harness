@@ -72,6 +72,8 @@ class LocalToolStore(ToolStore):
 
     def _to_tool(self, data, usage=None):
         tool = super()._to_tool(data, usage)
+        if "brace_escapes" in data:
+            tool.brace_escapes = data["brace_escapes"]
         if "uses" in data:
             try:
                 tool.uses = {h.name: h.version for h in helpers.pinned(data["uses"])}
@@ -84,27 +86,33 @@ class LocalToolStore(ToolStore):
         return ApprovedPackStore(self, self.load(name)).render(name, params)
 
     def _write_user_pack(self, name, data):
-        if "uses" not in data:
+        if "uses" not in data and "brace_escapes" not in data:
             return super()._write_user_pack(name, data)
         # Preserve pins across ordinary metadata edits, even when a version is missing.
         from revit_harness.new_tools import publish_bytes
-        pack = {k: data[k] for k in (*PACK_FIELDS, "uses") if k in data}
+        pack = {k: data[k] for k in (*PACK_FIELDS, "uses", "brace_escapes") if k in data}
         path = self._tool_path(name)
         publish_bytes(path, yaml.safe_dump(pack, allow_unicode=True, sort_keys=False).encode())
         self.enable(name)
         return path
 
-    def solidify(self, name, *args, uses=None, **kwargs):
+    def solidify(self, name, *args, uses=None, brace_escapes=None, **kwargs):
         # The bridge writes the YAML directly. Expose only the complete, validated file.
         self.user_dir.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=self.user_dir) as staging:
             temporary = ToolStore(user_dir=Path(staging), builtin_dir=self.builtin_dir)
             tool = temporary.solidify(name, *args, **kwargs)
             path = temporary.path_of(name)
+            extra = {}
             if uses:
                 tool.uses = {h.name: h.version for h in helpers.pinned(uses)}
+                extra["uses"] = tool.uses
+            if brace_escapes is not None:
+                tool.brace_escapes = brace_escapes
+                extra["brace_escapes"] = brace_escapes
+            if extra:
                 with path.open("a", encoding="utf-8") as out:
-                    yaml.safe_dump({"uses": tool.uses}, out, sort_keys=False)
+                    yaml.safe_dump(extra, out, sort_keys=False)
             path.replace(self.user_dir / path.name)
         self.enable(name)
         return tool

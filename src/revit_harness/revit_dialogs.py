@@ -192,6 +192,8 @@ class Dialogs:
             window = next((v for v in windows if v.hwnd == popup and v.enabled), None)
             if not window:
                 return unknown("popup_unidentified", pids)
+            if any(v.owner == main.hwnd and v.enabled and v.hwnd != popup for v in windows):
+                return unknown("ambiguous_popup", pids)
             scan.record, buttons = _describe(port, window, stack, Redactor(*secrets).clean_text)
             scan.target = (window.pid, window.hwnd, _hash([window.title, scan.record["text"],
                                                          [(b.text, b.window_close) for b in buttons]]))
@@ -214,6 +216,7 @@ class Dialogs:
         loop = asyncio.get_running_loop()
         done = loop.create_future()
         expired = threading.Event()
+        dispatch_lock = threading.Lock()
         invoked_at = None
 
         def deliver(result):
@@ -251,10 +254,11 @@ class Dialogs:
                             # worker, so a provider that hangs inside Invoke still counts once.
                             if not current_popup():
                                 return
-                            now = time.monotonic()
-                            if expired.is_set() or now >= deadline or invoked_at is not None:
-                                return
-                            invoked_at = now
+                            with dispatch_lock:
+                                now = time.monotonic()
+                                if expired.is_set() or now >= deadline or invoked_at is not None:
+                                    return
+                                invoked_at = now
                             if on_sent:
                                 loop.call_soon_threadsafe(on_sent)
                             press()
@@ -283,8 +287,10 @@ class Dialogs:
         except TimeoutError:
             result = unknown("read_timeout")
         finally:
-            expired.set()
-        result.invoked_at = invoked_at
+            with dispatch_lock:
+                expired.set()
+                attempted_at = invoked_at
+        result.invoked_at = attempted_at
         return result
 
     async def press(self, expected, index, secrets, guard, on_sent=None):
@@ -390,7 +396,11 @@ class Win32:
     def popup(self, main):
         hwnd = self.owner(main.hwnd, 6)  # GW_ENABLEDPOPUP
         if (hwnd and hwnd != main.hwnd and hwnd == self.active_popup(main.hwnd)
-                and not self.enabled(main.hwnd) and self.enabled(hwnd)):
+                and not self.enabled(main.hwnd) and self.visible(hwnd) and self.enabled(hwnd)):
+            # Recheck at dispatch too, including owned windows from a different process.
+            if any(other != hwnd and self.owner(other, 4) == main.hwnd and self.visible(other)
+                   and self.enabled(other) for other in self._handles()):
+                return None
             return hwnd
 
     def _text(self, hwnd):

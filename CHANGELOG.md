@@ -11,8 +11,18 @@
   designer's choice or the client's quoted no-ask policy and the agent's
   statement that it showed the notice. Status reports the mode and pending
   tools. Unattended reports repeat the notice and list earlier actions.
+- Personal chat decisions on cards, dialogs and tool reviews require a
+  switch out of unattended mode. A policy quote cannot serve as the
+  designer's reply. The mode notice explains when only ask is available.
+  Earlier action summaries are limited to 50 rows and 16,000 characters.
 - Chat tool review requires a designer reply and a one-time ticket for
-  the listed rows. Unattended sessions leave the tools pending.
+  the listed rows. Stale tickets return the current list for a fresh
+  decision. Unattended sessions leave the tools pending.
+- Corrected code can replace an open monitor question in its own session.
+  A new session leaves earlier cards pending. Monitor reviews of stored
+  tools and rewrites show C# braces without the bridge's template escapes.
+- Dialog inspection refuses ambiguous owned windows. A press dispatched
+  before a timeout counts as an attempt even if the provider hangs.
 
 - Experimental `UnionStatus` v5 and `OuterBoundary` v6 require an inner
   ring and no free ends, report unread geometry and bridge full wall

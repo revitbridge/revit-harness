@@ -80,7 +80,7 @@ def _prune(folder, name, restore):
         file.unlink()
 
 
-def replace_tool(revit, spec, result, *, single_use, limits=None, locked=False, before_publish=None):
+def replace_tool(revit, spec, result, *, single_use, limits=None, locked=False, before_publish=None, brace_escapes=None):
     """Archive the exact previous bytes before atomically switching the live file."""
     registry = revit.new_tools
     saved = spec.save
@@ -110,6 +110,8 @@ def replace_tool(revit, spec, result, *, single_use, limits=None, locked=False, 
             raise ValueError("; ".join(problems))
         if saved.uses:
             pack["uses"] = saved.uses
+        if brace_escapes is not None:
+            pack["brace_escapes"] = brace_escapes
         content = yaml.safe_dump(pack, allow_unicode=True, sort_keys=False).encode("utf-8")
         folder.mkdir(parents=True, exist_ok=True)
         if path.read_bytes() != original:

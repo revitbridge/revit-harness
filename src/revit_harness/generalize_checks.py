@@ -309,7 +309,7 @@ async def verify(job):
     if job.progress.monitor:
         job.check = "monitor"
         await job.enter("reviewing")
-        old = monitor.code_facts(job.spec.save, job.spec.source())
+        old = monitor.code_facts(job.spec.save, job.spec.source(), template=job.author_template)
         new = monitor.code_facts(saved, rendered.source, template=answer.code)
         brief = {"task": job.spec.task, "old_body": old.pop("code"),
                  **{f"old_{key}": value for key, value in old.items()}, "old_result": job.result,
@@ -323,4 +323,4 @@ async def verify(job):
                                       profile=job.profile, label=job.label, kind="generalize")
         if review is None or review.verdict != "approve":
             raise Failed("monitor")
-    return saved, answer.limits
+    return saved, answer.limits, written_code.brace_escapes(saved, answer.code)

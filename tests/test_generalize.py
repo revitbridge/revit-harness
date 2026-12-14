@@ -9,7 +9,9 @@ import pytest
 from revit_bridge import dry_run
 from revit_bridge.evidence.ledger import Ledger
 
-from revit_harness import generalize, generalize_checks as checks, generalize_store as disk, helpers, mcp_server
+from revit_harness import (
+    generalize, generalize_checks as checks, generalize_store as disk, helpers, mcp_server, written_code,
+)
 from revit_harness.cards import compact, numbered_code
 from revit_harness.generalize_progress import History, Progress
 from revit_harness.llm import LLMSettings, ModelTarget
@@ -201,10 +203,12 @@ async def test_proposal_needs_explicit_acceptance(server, model, level_counts, f
         assert not port.new_tools.kept()
 
 
+@pytest.mark.parametrize("suffix", ["", "var a = new[]{level}; var b = new[]{ level }; "])
 async def test_partial_parameterization_precedes_coder_and_default_dry_run(monitored, model, level_counts,
-                                                                         tmp_path, revit):
+                                                                         tmp_path, revit, suffix):
     from tests.test_parameterize import BODY as original, PARAMS
 
+    original = original.replace("return new", suffix + "return new")
     roles = tmp_path / "roles.yml"
     roles.write_text(roles.read_text(encoding="utf-8").replace(
         "roles: {", "  writer: {base_url: https://fake.example/v1, model: writer, api_key_env: LLM_API_KEY}\n"
@@ -220,6 +224,7 @@ async def test_partial_parameterization_precedes_coder_and_default_dry_run(monit
         assert request["model"] == "writer"
         data = json.loads(request["messages"][1]["content"])
         assert data["code"] == original and data["parameters"] == first.parameters
+        assert written_code.review_template(first) == original.replace('"Concrete"', '"{floorType}"')
         assert first.parameters[0]["default"] == "Concrete" and data["flagged_lines"][0]["line"] == 4
         face = dict(name="face", type="string", description="Wall face", default="Interior")
         return rewrite(code=code, parameters=[*first.parameters, face])
@@ -243,6 +248,25 @@ async def test_partial_parameterization_precedes_coder_and_default_dry_run(monit
         assert review["old_rendered_sha256"] == hashlib.sha256(original.encode()).hexdigest()
         rendered = code.replace("{floorType}", "Concrete").replace("{face}", "Interior")
         assert rendered in dry["code"] and review["rendered_sha256"] == hashlib.sha256(rendered.encode()).hexdigest()
+
+
+async def test_rewrite_review_keeps_braces_in_old_and_new_bodies(monitored, model, level_counts):
+    host = monitored()
+    prefix = 'var s = "{literal}"; var values = new[]{s}; var spaced = new[]{ s }; // {values}\n'
+    original, updated = prefix + BODY, prefix + NEW
+    model.turns.extend([mapping(), rewrite(code=updated), reply(**APPROVE)])
+    async with connect(host, accepting([])) as client:
+        result = await call(client, "code", **dict(ARGS, code=original))
+        assert result["execution"]["saved_tool"]["state"] == "generalizing"
+        assert (await wait(client))["version"] == "1.1.0"
+        review = brief(model.requests[-1])
+        assert review["old_body"] == numbered_code(original)
+        assert review["old_rendered_sha256"] == hashlib.sha256(original.encode()).hexdigest()
+        assert review["new_body"] == numbered_code(updated)
+        rendered, errors = host.h.ports.revit.store.render(NAME, {})
+        assert not errors and rendered != updated
+        assert review["rendered_sha256"] == hashlib.sha256(rendered.encode()).hexdigest()
+        assert written_code.review_template(host.h.ports.revit.store.load(NAME)) == updated
 
 
 async def test_progress_rate_window_lines_and_history():

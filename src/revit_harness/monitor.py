@@ -412,6 +412,7 @@ def _card_facts(spec, tool, why, *, template=None, batch_entry=False):
     elif spec.published:
         from revit_harness.evolution import file_stamp
         from revit_harness.packs import ApprovedPackStore
+        from revit_harness.written_code import review_template
 
         revit = current().revit
         origin, path = revit.pack_origin(tool)
@@ -427,7 +428,8 @@ def _card_facts(spec, tool, why, *, template=None, batch_entry=False):
             raise OversizedCard
         uses = getattr(pack, "uses", {})
         source = helpers.Source(code, helpers.pinned(uses))
-        result.update(code_facts(pack, source, spec.parameters), **_careful_lines(code), description=pack.description)
+        result.update(code_facts(pack, source, spec.parameters, template=review_template(pack)),
+                      **_careful_lines(code), description=pack.description)
         if uses:
             result.update({"uses": uses} if batch_entry else helpers.library(uses))
     else:

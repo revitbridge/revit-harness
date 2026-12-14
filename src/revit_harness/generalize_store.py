@@ -156,7 +156,7 @@ def publish(revit, row, proposal, check=None):
             raise Failed("probe_refused")
     result = {}
     evolution.replace_tool(revit, spec, result, single_use=False, locked=True,
-                           limits=proposal["limits"], before_publish=check)
+                           limits=proposal["limits"], before_publish=check, brace_escapes=proposal.get("brace_escapes"))
     return {"event": "generalized", "state": "stored", "name": row["name"], "generalized": True,
             "limits": proposal["limits"], "via": proposal["via"],
             **{k: result[k] for k in ("version", "changed_from", "keep_ended") if k in result}}
@@ -209,10 +209,12 @@ def finish(job, outcome, failure):
                             "reason": "second_example", "followup": True}
                 if failure:
                     raise Failed(failure)
-                saved, limits = outcome
+                saved, limits, offsets = outcome
                 proposal = {"save": saved.model_dump(), "replacement": job.stamp.model_dump(),
                             "expect": [entry.model_dump() for entry in job.spec.expect],
                             "limits": limits, "via": job.writer.via}
+                if offsets is not None:
+                    proposal["brace_escapes"] = offsets
                 if job.progress.monitor:
                     return publish(job.revit, row, proposal, check)
                 check()

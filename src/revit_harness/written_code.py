@@ -30,7 +30,7 @@ from revit_harness.cards import (
 from revit_harness.errors import ApiError
 from revit_harness.lean_spec import ToolOutcome
 from revit_harness.new_tools import pack_lock, single_use_names
-from revit_harness.packs import STOP_WORDS, pack_origin, ranked_tools, tool_row
+from revit_harness.packs import STOP_WORDS, LocalToolStore, pack_origin, ranked_tools, tool_row
 from revit_harness.ports import code_checker, current, writes_code
 from revit_harness.snapshots import project_snapshot
 from revit_harness.trace import readings
@@ -249,7 +249,7 @@ def plain_braces(code: str, declared) -> tuple[list, list[str]]:
     return sites, []
 
 
-def shielded(code: str, declared) -> tuple[str | None, list[str]]:
+def shielded(code: str, declared, *, offsets=None) -> tuple[str | None, list[str]]:
     """``code`` as a pack template: every brace pair that is plain C# is rewritten so the bridge
     leaves it alone. In code and comments ``{x}`` becomes ``{ x }``; in an ordinary string literal
     the opening brace becomes its unicode escape, which is the same character to the compiler; in
@@ -257,7 +257,7 @@ def shielded(code: str, declared) -> tuple[str | None, list[str]]:
     sites, problems = plain_braces(code, declared)
     if problems:
         return code, []  # unreadable for the lexer: the bridge reports why when it validates the pack
-    parts, position = [], 0
+    parts, position, shift = [], 0, 0
     for start, end, name, context in sites:
         if context in _SPACED:
             text = "{ " + name + " }"
@@ -272,9 +272,66 @@ def shielded(code: str, declared) -> tuple[str | None, list[str]]:
                             "text with string concatenation in an ordinary string literal, or declare "
                             f"{name} as a parameter")
             continue
+        if offsets is not None:
+            offsets.append(start + shift)
+            shift += len(text) - (end - start)
         parts.append(code[position:start] + text)
         position = end
     return (None, problems) if problems else ("".join(parts) + code[position:], [])
+
+
+_SAVED_BRACES = {
+    **dict.fromkeys(_SPACED, re.compile(r"\{ ([A-Za-z_]\w*) \}")),
+    STRING: re.compile(r"\\u007b([A-Za-z_]\w*)\}"),
+    **dict.fromkeys(_INTERPOLATED, re.compile(r'(?<=\{)\{\{""\}([A-Za-z_]\w*)\}')),
+}
+
+
+def brace_escapes(tool, original):
+    """Save offsets only when the author also wrote something that looks like a bridge escape."""
+    if review_template(tool) == (original or tool.code_template):
+        return None
+    offsets = []
+    if original:
+        shielded(original, {p["name"] for p in tool.parameters}, offsets=offsets)
+    return offsets
+
+
+def review_template(tool, offsets=None):
+    """Older packs carry only the escaped template. New ones disambiguate literal spellings."""
+    code = tool.code_template
+    declared = {p["name"] for p in tool.parameters}
+    if offsets is None:
+        offsets = getattr(tool, "brace_escapes", None)
+    if offsets is not None:
+        if not isinstance(offsets, list) or not all(type(i) is int for i in offsets):
+            return code
+        offsets = set(offsets)
+    parts, position = [], 0
+    try:
+        for token in Lexer(code).tokens():
+            pattern = _SAVED_BRACES.get(token.context)
+            if not pattern:
+                continue
+            for match in pattern.finditer(code, token.start, token.end):
+                if match[1] in declared or offsets is not None and match.start() not in offsets:
+                    continue
+                if token.context == STRING:
+                    # A literal backslash before u007b is not a unicode escape.
+                    start = match.start()
+                    while start > token.start and code[start - 1] == "\\":
+                        start -= 1
+                    if (match.start() - start) % 2:
+                        continue
+                parts.extend((code[position:match.start()], "{" + match[1] + "}"))
+                position = match.end()
+    except ValueError:
+        return code
+    if not parts:
+        return code
+    shown = "".join(parts) + code[position:]
+    # Never show a reconstruction that would produce a different installed template.
+    return shown if shielded(shown, declared) == (code, []) else code
 
 
 def _marked(code: str, declared) -> tuple[str, dict[str, str]]:
@@ -1033,7 +1090,7 @@ def _failure(exc: Exception) -> str:
     return one_line(f"{type(exc).__name__}: {detail}", 240)
 
 
-def _substitute(saved, sites, answer):
+def _substitute(saved, sites, answer, offsets):
     """Validate the whole partition before editing. Only lexer offsets and original values enter the template."""
     parameters = list(saved.parameters)
     names = {p["name"] for p in parameters}
@@ -1070,14 +1127,21 @@ def _substitute(saved, sites, answer):
         raise ValueError("Parameter defaults exceed the limit")
     parts = []
     cursor = 0
+    shift = 0
     for index, site in enumerate(sites, 1):
         if index in replacements:
             parts.extend((template[cursor:site.start], replacements[index]))
+            if offsets:
+                # Drop escapes inside a replaced literal and rebase later ones.
+                delta = len(replacements[index]) - (site.end - site.start)
+                offsets = [i if i < site.start + shift else i + delta for i in offsets
+                           if not site.start + shift <= i < site.end + shift]
+                shift += delta
             cursor = site.end
-    return "".join(parts) + template[cursor:], parameters, bool(fixed)
+    return "".join(parts) + template[cursor:], parameters, bool(fixed), offsets
 
 
-async def _parameterize(revit, spec, *, author_template=None, **options):
+async def _parameterize(revit, spec, *, author_template=None, offsets=None, **options):
     saved = spec.save
     remaining = MAX_PARAMETERS - len(saved.parameters)
     if remaining <= 0 or not getattr(current().models, "monitor_configured", False):
@@ -1092,7 +1156,7 @@ async def _parameterize(revit, spec, *, author_template=None, **options):
     answer, _ = await monitor.ask("parameterize", brief, **options)
     if answer is None:
         return None
-    template, parameters, single_use = _substitute(saved, sites, answer)
+    template, parameters, single_use, offsets = _substitute(saved, sites, answer, offsets)
     request = {"name": saved.name, "code": template, "template": template, "parameters": parameters, "uses": saved.uses}
     if secret_in(request, current().known_secrets()):
         return None
@@ -1106,19 +1170,20 @@ async def _parameterize(revit, spec, *, author_template=None, **options):
     candidate = spec.model_copy(update={"save": updated})
     if candidate.replacement:
         await asyncio.to_thread(evolution.recheck, revit, candidate)
-    return candidate, single_use, {"added": [p.name for p in answer.parameters], "left": len(answer.leave)}
+    return candidate, single_use, {"added": [p.name for p in answer.parameters], "left": len(answer.leave)}, offsets
 
 
 async def save(revit, spec: CodeSpec, *, execution=None, probes=(), author_template=None, **options) -> dict:
     """Save code that ran as a user tool and list it for the designer's review. Never raises:
     the execution report stands whatever happens here."""
+    offsets = brace_escapes(spec.save, author_template)
     try:
-        mapped = await _parameterize(revit, spec, author_template=author_template, **options)
+        mapped = await _parameterize(revit, spec, author_template=author_template, offsets=offsets, **options)
     except Exception:
         # Optional enrichment must never lose the already checked tool or the execution receipt.
         mapped = None
     if mapped:
-        spec, single_use, details = mapped
+        spec, single_use, details, offsets = mapped
     saved = spec.save
     registry = getattr(revit, "new_tools", None)
     result = {"name": saved.name, "description": saved.description, "saved": False}
@@ -1127,7 +1192,7 @@ async def save(revit, spec: CodeSpec, *, execution=None, probes=(), author_templ
         store = revit.store
         fixed = single_use if mapped else hard_coded_targets(spec.action.code, saved.parameters)
         if spec.replacement:
-            return evolution.replace_tool(revit, spec, result, single_use=fixed)
+            return evolution.replace_tool(revit, spec, result, single_use=fixed, brace_escapes=offsets)
         with (registry.file.locked(required=True) if registry else nullcontext()), pack_lock(store, saved.name):
             return install(store, fixed)
 
@@ -1137,9 +1202,11 @@ async def save(revit, spec: CodeSpec, *, execution=None, probes=(), author_templ
         if registry is not None:
             registry.untrust(saved.name)  # a fresh pack must not inherit an old keep of the same template
             registry.mark_single_use(saved.name, saved.code_template if fixed else None, uses=saved.uses)
+        extra = {"uses": saved.uses} if saved.uses else {}
+        if offsets is not None and isinstance(store, LocalToolStore):
+            extra["brace_escapes"] = offsets
         store.solidify(name=saved.name, code=saved.code_template, description=saved.description,
-                       parameters=deepcopy(saved.parameters), source_query=spec.task,
-                       **({"uses": saved.uses} if saved.uses else {}))
+                       parameters=deepcopy(saved.parameters), source_query=spec.task, **extra)
         if fixed:
             result["single_use"] = True
         result["saved"] = True
@@ -1168,6 +1235,9 @@ async def save(revit, spec: CodeSpec, *, execution=None, probes=(), author_templ
             registry.changes.append({"event": "parameterized", "name": saved.name, "state": "stored", **details})
         if result.get("single_use") and execution and (work := generalization.get()):
             try:
+                # Pass the original spelling to the rewrite, keeping any save-time parameters.
+                options["author_template"] = (review_template(saved, offsets) if mapped and author_template
+                                              else author_template or saved.code_template)
                 if await work.submit(spec, stamp, execution, probes, options):
                     from revit_harness.generalize import SAVED
                     result.update(state="generalizing", message=SAVED)

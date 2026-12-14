@@ -75,6 +75,7 @@ class Job:
         self.writer = writer
         self.label = request.host.label
         self.name, self.stamp, self.spec = spec.save.name, stamp, spec
+        self.author_template = options["author_template"]
         self.sid, self.turn = options["session_id"], options["turn"]
         self.profile, self.budget = options["profile"], options["budget"]
         self.evidence_id = execution.get("evidence_id")

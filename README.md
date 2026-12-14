@@ -851,6 +851,12 @@ string gets an empty hole after the doubled brace. The first run preserves the
 submitted spelling of those braces. Such text inside a verbatim, raw or character literal cannot be
 kept in a saved tool and is refused with its name (`invalid_tool`).
 
+Monitor reviews of installed tools and rewrites show the author's braces.
+When two spellings would produce the same template, new local packs record
+which positions the harness escaped. Older packs lack that information, so
+the monitor may see an intentionally spaced `{ x }` as `{x}`. The source
+hash always covers the actual rendered code, including helpers.
+
 Problems with the arguments (a missing default, a bad name, a short reason,
 code past the limits) are reported together in one refusal (`invalid_args`),
 numbered.
@@ -1266,6 +1272,8 @@ On Windows, `harness_status` with or without a session includes
 `revit_dialog`. It holds the blocking dialog, `null` if Revit's main
 window is enabled, or a short `dialog_state_unknown` cause. A disabled
 main window must have a visible, enabled popup identified by Windows.
+If another visible, enabled window belongs to that main window, the
+harness reports `dialog_state_unknown` and leaves both windows alone.
 The harness uses the last document
 title reported by the local bridge to distinguish Revit windows. With
 several processes and no unique match, `ambiguous_process` lists the PIDs
@@ -1377,7 +1385,9 @@ in every mode and route and affects only direct ask mode.
 
 Start with `harness_status`. On a client without forms the first status
 and the first write-capable call offer the same `mode_ticket` and
-`mode_notice` while the mode is unsettled. Reads and probes can proceed.
+`mode_notice` while the mode is unsettled. If unattended operation is
+unavailable, the notice explains why and offers only **Ask**. Reads and
+probes can proceed.
 Show the notice in chat, ask with the client's question tool or in chat,
 then call `harness_mode` with the ticket, `mode` and the designer's own
 words or selected label in `designer_reply`. Announce the choice in chat.
@@ -1387,7 +1397,9 @@ words or selected label in `designer_reply`. Announce the choice in chat.
   decide about saving while earlier writes are unverified and can only
   cancel unknown dialogs. New tools wait for the designer. At task end,
   show `harness_status.unattended_report`, including the notice, any
-  `earlier_actions`, recent runs and pending tools.
+  `earlier_actions`, recent runs and pending tools. The report keeps the
+  last 50 runs. It counts all displaced runs in `older` and retains up to
+  50 earlier unattended summaries within 16,000 JSON characters.
 
 Only when the client explicitly forbids approval questions may the agent
 choose unattended on its own. Quote the policy in `policy` and set `shown`
@@ -1401,6 +1413,12 @@ Mode selection authorizes no write. For unattended confirmation after
 `designer_decision: "autonomy"` and the same policy quote or mode reply
 in `designer_reply`. Before settlement, the card still waits for a chat
 answer and autonomy returns `mode_required`.
+
+While unattended, personal chat approvals, dialog answers and tool reviews
+return `mode_required`. First switch to `ask` with `harness_mode` and the
+designer's own reply. Then obtain their separate decision. The connection's
+recorded policy quote cannot stand in for a personal reply, even after a
+mode switch.
 
 For personal approval, show the full card text, offer only `ask_options`
 and wait. Pass the designer's choice in `designer_decision` with their
@@ -1562,10 +1580,13 @@ says how many tools remain outside this review. A legacy retry applies a
 late selection only while the displayed pending rows still match, including
 their names and template digests. Changed rows require a fresh form. An
 expired `input_required` ticket leaves the rows pending for a new review.
-With direct chat approval and no form, list pending tools first. Relay
+With direct chat approval and no form, list pending tools first. In ask
+or unsettled mode, ask the designer about the current list. Relay
 the designer's `keep`, `discard` or `accept_generalized` choices with
 `designer_reply` and the one-time `review_ticket` for that exact list on
-this connection. The words never determine the choice. Status records
+this connection. An expired or stale ticket returns the current pending
+tools and a fresh ticket for a new decision. The words never determine
+the choice. Status records
 redacted answers in `tool_reviews`. In unattended mode or without an answer,
 leave the tools pending and list them in the final report.
 When the client offers a form and then fails to show it, only `keep` from

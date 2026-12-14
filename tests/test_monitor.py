@@ -473,6 +473,33 @@ async def test_review_keeps_authors_braces_and_marks_only_parameters(monitored, 
         assert review["rendered_sha256"] == hashlib.sha256(rendered.encode()).hexdigest()
 
 
+async def test_installed_review_reverses_only_bridge_escapes_and_hashes_rendered_code(monitored, model, level_counts):
+    from revit_harness.written_code import shielded
+    from tests.test_code_entries import BRACES, BRACE_ARGS
+
+    host = monitored()
+    host.grants.add("*")
+    port = host.h.ports.revit
+    name = BRACE_ARGS["name"]
+    code = (r'var literal = "\\u007bslash} { text }"; var verbatim = @"\u007bword}";' + "\n" + BRACES)
+    template, problems = shielded(code, {"label", "factor"})
+    assert not problems and template != code
+    port.store.solidify(name=name, code=template, description=BRACE_ARGS["description"],
+                        parameters=BRACE_ARGS["parameters"])
+    params = {"label": "Z", "factor": 7}
+    rendered, problems = port.store.render(name, params)
+    assert not problems and "{ outer }" in rendered
+    model.turns.append(reply(**REJECT))
+    async with connect(host, accepting([])) as client:
+        result = await call(client, "call", tool=name, params=params, expect=LEVELS_UNCHANGED)
+        assert result["code"] == "monitor_rejected"
+        review = brief(model.requests[0])
+        assert review["code"] == cards.numbered_code(code)
+        assert [p["placeholder"] for p in review["parameters"]] == ["{label}", "{factor}"]
+        assert review["rendered_sha256"] == hashlib.sha256(rendered.encode()).hexdigest()
+        assert port.store.load(name).code_template == template
+
+
 async def test_batch_shares_helper_sources(monitored, model, level_counts):
     host = monitored()
     host.grants.add("*")
