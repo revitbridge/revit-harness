@@ -783,6 +783,22 @@ whose current template matches its recorded SHA-256, and
 knows the tool uses `harness_tools` and `harness_call` and never waits on the
 planner.
 
+For a whole slab, see the advisory `outer-boundary` guide in
+`harness_tools` with `kind: guides`. The experimental `UnionStatus` v4
+reports the original gaps, their end elements and lengths in mm.
+`OuterBoundary` v5 returns enclosed outlines in `outer`. It skips each
+open component and lists its element `ids` and `gaps` in `skippedComponents`.
+Each gap names its end elements `a` and `b` and its `lengthMm`. If no
+outline remains, `failed` is true and `failure` describes the gaps.
+
+Gaps are for the designer to fix. Both helpers leave `gapMm` unset by
+default. Supply it only when the designer explicitly asks to close gaps
+and gives the maximum length. Never choose a length or list it in
+`derived`. Report every bridge in `bridges`, including its end elements
+and length. Longer gaps still cause their components to be skipped.
+`status` and `complete` describe the original perimeter. A bridged
+outline can have `status = "open"`, `complete = false` and `failed = false`.
+
 Each supplied parameter or default can use up to 4000 characters as JSON.
 Each call, including one entry in a batch, can use up to 16000 across its
 effective values. Count the JSON spelling of each value, including string

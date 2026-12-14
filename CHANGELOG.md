@@ -4,6 +4,12 @@
 
 ### Changed
 
+- Experimental `OuterBoundary` v5 and `UnionStatus` v4 leave gaps open by
+  default. Enclosed outlines remain available. `skippedComponents` lists
+  open components and their gaps. When none are enclosed, `failed` is
+  true and `failure` names the gaps. The `outer-boundary` guide v3 requires
+  the designer's request and length before bridging. Report every bridge.
+  Saved tools retain their pinned versions.
 - The monitor trims long reasons, questions and notes and keeps the first
   three notes. Status counts shortened replies in `monitor.trimmed`.
   A malformed verdict gets one retry, as for a timeout.

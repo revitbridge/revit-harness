@@ -19,13 +19,28 @@ GUIDE = guides.catalogue["reference-geometry"]
 
 def test_outer_boundary_is_an_optional_separate_guide():
     outer = guides.catalogue["outer-boundary"]
-    assert GUIDE.version == 3 and outer.version == 2
+    assert GUIDE.version == 3 and outer.version == 3
     assert any("top footprint" in r and "full-height opening" in r for r in outer.rules)
     assert {"CircuitLoops", "FaceLoops", "RoomLoops"} <= set(GUIDE.helpers)
     assert {"OuterBoundary", "UnionStatus", "FaceLoops", "ElementSolids", "LinkedElements"} == set(outer.helpers)
     assert "OuterBoundary" not in GUIDE.helpers and sum("outer-boundary" in rule for rule in GUIDE.rules) == 1
     assert set(outer.helpers + GUIDE.helpers) <= helpers.catalogue.latest.keys()
     assert "Guide outer-boundary" in guides.advice("whole slab gaps linked columns solid union")
+
+
+def test_outer_boundary_advice_requires_the_designers_request_and_length():
+    guide = guides.catalogue["outer-boundary"]
+    advice = guides.advice("whole slab gaps linked columns solid union")
+    assert len(guide.rules) <= 12 and all(len(r) <= 240 for r in guide.rules)
+    assert "600" not in advice
+    for phrase in ("designer to fix", "skip each open component and report its gaps", "Keep enclosed outlines",
+                   "the task fails with the gaps listed", "explicitly asked to close gaps",
+                   "gave the length in their own words", "Never pick a length", "Never list it in derived",
+                   "Report every bridge made"):
+        assert phrase in advice
+    signatures = guide.row(full=True)["signatures"]
+    for name in ("UnionStatus", "OuterBoundary"):
+        assert "double? gapMm = null" in signatures[name]
 
 
 def test_geometry_guide_distinguishes_circuits_from_wall_figures():

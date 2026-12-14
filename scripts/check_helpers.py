@@ -8,6 +8,7 @@ Ctrl+C stops the run.
 import asyncio
 import json
 import math
+import re
 import sys
 
 from revit_harness import cli, helpers, written_code
@@ -136,11 +137,14 @@ double retreat(XYZ dir) => points.Max(p => (p-corner.p).DotProduct(dir)) - Ft(2)
 """
 BOUNDARY = """var result = OuterBoundary(document, level, false);
 var value = new { result.status, result.components, result.complete, result.used, result.skipped,
+    result.failed, result.failure, result.skippedComponents, outerCount = result.outer.Count,
     result.bridges, result.gaps, referenceM2, numbers = result.numbers.Where(kv => kv.Key != "pairs")
         .ToDictionary(kv => kv.Key, kv => kv.Value) };"""
+SHORTENED = CORNER + "double retreat(XYZ dir) => Ft(400);\n" + SHORTEN
 CASES = {
-    "shortened_corner": (CORNER + "double retreat(XYZ dir) => Ft(400);\n" + SHORTEN + BOUNDARY,
-                         ["OuterBoundary", "LocationCurve"], "shortened"),
+    "shortened_corner": (SHORTENED + BOUNDARY, ["OuterBoundary", "LocationCurve"], "shortened"),
+    "shortened_corner_bridged": (SHORTENED + BOUNDARY.replace("level, false)", "level, false, gapMm: 600)"),
+                                 ["OuterBoundary", "LocationCurve"], "bridged"),
     "deleted_wall": (CORNER + "document.Delete(corner.a.wall.Id);\ndocument.Regenerate();\n" + BOUNDARY,
                      ["OuterBoundary", "LocationCurve"], "deleted"),
     "column_corner": (CORNER + COLUMN + SHORTEN + BOUNDARY.replace(
@@ -161,7 +165,8 @@ var value = new FilteredElementCollector(document).OfClass(typeof(RevitLinkInsta
         .WhereElementIsNotElementType().ToElementIds().Count) == rows.Count
     && rows.Select(x => x.key).Distinct().Count() == rows.Count && rows.All(x => x.transform != null);""", [], True),
     "UnionStatus": (FIXTURE_LEVEL + """var probe = UnionStatus(document, level, false);
-var value = new { probe.status, probe.components, probe.skipped, probe.numbers };""", [], "probe"),
+var value = new { probe.status, probe.components, probe.skipped, probe.numbers, probe.failed,
+    probe.failure, probe.skippedComponents, probe.bridges };""", [], "probe"),
     "OuterBoundary": (BOUNDARY, [], "enclosed"),
     "RoomLoops": (FIXTURE_LEVEL + """var circuit = document.get_PlanTopology(level).Circuits.Cast<PlanCircuit>().FirstOrDefault()
     ?? throw new InvalidOperationException("No plan circuit on the fixture level.");
@@ -367,10 +372,58 @@ def number(value):
     return type(value) in (int, float) and math.isfinite(value)
 
 
+def gap_difference(value, case):
+    original = value["numbers"].get("gaps")
+    count = 2 if case == "deleted" else 1
+    if not isinstance(original, list) or len(original) != count:
+        return mismatch("value.numbers.gaps", f"{count} measured gaps", original)
+    rows = []
+    for i, gap in enumerate(original):
+        path = f"value.numbers.gaps[{i}]"
+        if not isinstance(gap, dict) or not all(isinstance(gap.get(k), str) and gap[k] for k in ("a", "b")):
+            return mismatch(path, "element ids at both ends", gap)
+        mm = gap.get("mm")
+        if not number(mm) or mm <= 0:
+            return mismatch(path + ".mm", "positive length", mm)
+        if case != "deleted" and abs(mm - 424) > 5:
+            return mismatch(path + ".mm", "424 +/- 5", mm)
+        rows.append(dict(a=gap["a"], b=gap["b"], lengthMm=mm))
+    if case == "bridged":
+        return difference(value.get("bridges"), rows, "value.bridges")
+    if problem := difference(value.get("gaps"), rows, "value.gaps"):
+        return problem
+    skipped = value.get("skippedComponents")
+    if not isinstance(skipped, list) or not skipped or (case == "shortened" and len(skipped) != 1):
+        return mismatch("value.skippedComponents", "skipped open component(s)", skipped)
+    ids = set()
+    for i, component in enumerate(skipped):
+        path = f"value.skippedComponents[{i}]"
+        keys = component.get("ids") if isinstance(component, dict) else None
+        if not isinstance(keys, list) or not keys or not all(isinstance(k, str) and k for k in keys):
+            return mismatch(path + ".ids", "element ids", keys)
+        ids.update(keys)
+        incident = [g for g in rows if g["a"] in keys or g["b"] in keys]
+        if problem := difference(component.get("gaps"), incident, path + ".gaps"):
+            return problem
+    if any(g[k] not in ids for g in rows for k in ("a", "b")):
+        return mismatch("value.skippedComponents", "all gap ends", skipped)
+    failure = value.get("failure")
+    if not isinstance(failure, str) or not all(word in failure for word in (
+            "perimeter is open", f"({count} gap", "designer's instruction", "length")):
+        return mismatch("value.failure", "open perimeter, gap count and instructions", failure)
+    rows.sort(key=lambda g: g["lengthMm"])
+    for label, gap in (("shortest", rows[0]), ("longest", rows[-1])):
+        match = re.search(rf"{label} ([0-9]+(?:[.,][0-9]+)?) mm between elements (\S+) and ([\d:]+)", failure)
+        if (not match or abs(float(match[1].replace(",", ".")) - gap["lengthMm"]) > 0.01
+                or (match[2], match[3]) != (gap["a"], gap["b"])):
+            return mismatch("value.failure", f"{label} gap with length and end elements", failure)
+
+
 def boundary_difference(value, case):
     if not isinstance(value, dict):
         return mismatch("value", "boundary result", value)
-    status = "open" if case in ("shortened", "deleted") else "enclosed"
+    failed = case in ("shortened", "deleted")
+    status = "open" if failed or case == "bridged" else "enclosed"
     if value.get("status") != status:
         return mismatch("value.status", status, value.get("status"))
     if not isinstance(value.get("components"), list) or not value["components"]:
@@ -399,6 +452,14 @@ def boundary_difference(value, case):
                 return mismatch("value.numbers." + key, expected, n.get(key))
     if case != "deleted" and n.get("outside") != 0:
         return mismatch("value.numbers.outside", 0, n.get("outside"))
+    if value.get("failed") is not failed:
+        return mismatch("value.failed", failed, value.get("failed"))
+    if not failed:
+        for key, expected in (("failure", ""), ("skippedComponents", [])):
+            if value.get(key) != expected:
+                return mismatch("value." + key, expected, value.get(key))
+    if case != "bridged" and value.get("bridges") != []:
+        return mismatch("value.bridges", [], value.get("bridges"))
     if case == "probe":
         if n.get("attempted") != 0:
             return mismatch("value.numbers.attempted", 0, n.get("attempted"))
@@ -412,40 +473,26 @@ def boundary_difference(value, case):
         return mismatch("value.numbers.skipped", 0, n["skipped"])
     if value.get("complete") is not (status == "enclosed"):
         return mismatch("value.complete", status == "enclosed", value.get("complete"))
-    gaps, bridges = value.get("gaps"), value.get("bridges")
-    if not isinstance(gaps, list):
-        return mismatch("value.gaps", "list", gaps)
-    if not isinstance(bridges, list):
-        return mismatch("value.bridges", "list", bridges)
-    for i, bridge in enumerate(bridges):
-        length = bridge.get("lengthMm") if isinstance(bridge, dict) else None
-        if not number(length):
-            return mismatch(f"value.bridges[{i}].lengthMm", "number", length)
-    if case == "deleted":
-        if not any(isinstance(g, dict) and number(g.get("lengthMm")) and g["lengthMm"] > 600 for g in gaps):
-            return mismatch("value.gaps", "at least one lengthMm > 600", gaps)
+    if problem := difference(value.get("outerCount"), 0 if failed else 1, "value.outerCount"):
+        return problem
+    if status == "open":
+        if problem := gap_difference(value, case):
+            return problem
+    if failed:
+        for key, expected in (("outerM2", 0), ("areasM2", []), ("voidsM2", [])):
+            if n.get(key) != expected:
+                return mismatch("value.numbers." + key, expected, n.get(key))
         return None
     for key in ("roomsM2", "hullM2", "gridDifferencePct"):
         if not number(n.get(key)):
             return mismatch("value.numbers." + key, "number", n.get(key))
-    if gaps:
-        return mismatch("value.gaps", [], gaps)
+    if value.get("gaps") != []:
+        return mismatch("value.gaps", [], value.get("gaps"))
     area = n["outerM2"]
     if n.get("areasM2") != [area]:
         return mismatch("value.numbers.areasM2", [area], n.get("areasM2"))
     if not n["roomsM2"] < area <= n["hullM2"] + 1e-6:
         return mismatch("value.numbers.outerM2", f"> {n['roomsM2']} and <= {n['hullM2'] + 1e-6}", area)
-    if case == "shortened":
-        if not isinstance(n.get("gaps"), list) or len(n["gaps"]) != 1:
-            return mismatch("value.numbers.gaps", "one gap", n.get("gaps"))
-        gap = n["gaps"][0]
-        mm = gap.get("mm") if isinstance(gap, dict) else None
-        if not number(mm) or abs(mm - 400) > 150:
-            return mismatch("value.numbers.gaps[0].mm", "400 +/- 150", mm)
-        if not 1 <= len(bridges) <= 2:
-            return mismatch("value.bridges.length", "1 or 2", len(bridges))
-    elif bridges:
-        return mismatch("value.bridges", [], bridges)
     if case == "column":
         column, by_box, used = value.get("columnId"), value.get("columnByBox"), value.get("used")
         if not column or type(by_box) is not bool or not isinstance(used, list) or not any(
@@ -455,8 +502,8 @@ def boundary_difference(value, case):
     reference = value.get("referenceM2")
     if not number(reference) or reference <= 0:
         return mismatch("value.referenceM2", "positive area", reference)
-    tolerance = 0.01 if case == "shortened" else 0.005
-    if abs(area / reference - 1) > tolerance:
+    tolerance = 0.01 if case == "bridged" else 0.005
+    if abs(area - reference) > reference * tolerance:
         return mismatch("value.numbers.outerM2", f"{reference} +/- {tolerance:.1%}", area)
 
 
@@ -488,7 +535,7 @@ def figure_difference(value):
 
 def difference(actual, expected, path="value"):
     # Only top-level check labels select special comparisons. Nested strings are data.
-    if path == "value" and expected in ("probe", "enclosed", "shortened", "deleted", "column"):
+    if path == "value" and expected in ("probe", "enclosed", "shortened", "bridged", "deleted", "column"):
         return boundary_difference(actual, expected)
     if path == "value" and expected == "wall_figures":
         return figure_difference(actual)
@@ -605,7 +652,8 @@ def boundary_report(value, reference):
     numbers = numbers if isinstance(numbers, dict) else {}
     keys = ("attempted", "done", "skipped", "bottomFaces", "seamEdges", "loopCount",
             "elementsCutAtBottom", "footprints", "gaps", "outerM2", "gridDifferencePct", "elapsedMs")
-    return {"status": None, "components": None, "gaps": None, "bridges": None,
+    return {"status": None, "components": None, "gaps": None, "bridges": None, "skippedComponents": None,
+            "failed": None, "failure": None, "outerCount": None,
             "referenceM2": reference["referenceM2"], **row, "numbers": dict.fromkeys(keys) | numbers}
 
 

@@ -53,6 +53,10 @@ uv run revit-harness check --models models.example.yml --harness harness.example
   For geometry changes, read the model reference in the same code that uses it.
   Prefer existing loops. Offset, copy or split the geometry and preserve arcs.
   Use coordinates from the task only if the model has no reference.
+- Experimental `UnionStatus` and `OuterBoundary` skip open components, report
+  their gaps and fail if no outline remains. Pass `gapMm` only when the
+  designer explicitly asks to close gaps and gives the length. Never choose
+  it or list it in `derived`. Report every bridge.
 - Do not ship a helper until `uv run scripts/check_helpers.py` passes on real
   Revit. Record each tested year here. Use a small open test project with a
   basic wall, floor type, level and material. Each helper gets a separate
