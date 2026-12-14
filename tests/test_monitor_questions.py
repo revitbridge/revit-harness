@@ -10,6 +10,7 @@ from tests.fake_model import FAKE_KEY, text_turn
 from tests.test_autonomy import AUTO, IDENTITY, POLICY
 from tests.test_clients import CONVERSATION, GRID_CALL
 from tests.test_grants_and_review import accepting, identities
+from tests.test_late_forms import conversations
 from tests.test_mcp_server import anyio_backend, connect, server
 from tests.test_monitor import APPROVE, DERIVED, REJECT, REVIEW, brief, monitored, reply
 from tests.test_probe import TITLE
@@ -109,7 +110,7 @@ async def test_replay_floor_extent(monitored, model, revit, correct):
         first = brief(model.requests[0])
         assert first[monitor.ACCOUNT] == ACCOUNT and "-10689.8" in str(first["entries"])
         if correct:
-            done = await call(client, "call", **floor_card(-9901.8))
+            done = await call(client, "call", **dict(floor_card(-9901.8), task="Use the corrected extent."))
             assert done["card"]["card_id"] != ids["card_id"]
             assert not host.service.has_pending_card(ids["session_id"])
             assert (await call(client, "confirm", **ids, monitor_answer="Confirm"))["code"] == "invalid_args"
@@ -119,10 +120,13 @@ async def test_replay_floor_extent(monitored, model, revit, correct):
             assert len(model.requests) == 1 and host.service.proposal_instance(ids["session_id"]) is instance
             probe = await call(client, "code", session_id=ids["session_id"], **TITLE)
             assert probe["rolled_back"] and not host.granted_runs
-            done = await call(client, "confirm", **ids, monitor_answer="Confirm x=-10689.8 " + FAKE_KEY)
+            for key in (FAKE_KEY, FAKE_KEY.replace("-", r"\u002d")):
+                refused = await call(client, "confirm", **ids, monitor_answer="Confirm " + key)
+                assert refused["code"] == "secret_in_code" and len(model.requests) == 1
+            done = await call(client, "confirm", **ids, monitor_answer="Confirm x=-10689.8")
             second = brief(model.requests[-1])
             assert second.pop("question") == QUESTION
-            assert second.pop("caller's answer (not verified)") == "Confirm x=-10689.8 [redacted]"
+            assert second.pop("caller's answer (not verified)") == "Confirm x=-10689.8"
             assert "Project1" in str(second.pop("probes")) and second == first
             assert "Return only approve or reject" in model.requests[-1]["messages"][0]["content"]
             assert Ledger().recent()[0]["batch"]["card_id"] == ids["card_id"]
@@ -136,7 +140,8 @@ async def test_replay_floor_extent(monitored, model, revit, correct):
         assert row["monitor_notes"] == ([] if correct else [NOTE])
         assert row["tool"] == "create_floor_by_points" and row["monitor_reason"] == APPROVE["reason"]
         assert row["changes"] == {"added": 1, "modified": 0, "deleted": 0}
-        assert row["task"] == floor_card(0)["task"].replace("\n", " ") and row["checks"] == []
+        assert row["task"] == ("Use the corrected extent." if correct else floor_card(0)["task"].replace("\n", " "))
+        assert row["checks"] == []
         assert datetime.fromisoformat(row["time"]).tzinfo and row["confirmed_by"] == "monitor:mcp-review"
 
 
@@ -145,9 +150,9 @@ async def test_autonomy_question_keeps_ticket_and_records_notes(monitored, model
     host = monitored()
     model.turns.extend([reply(**ASK), reply(**ASK) if again else reply(**APPROVE, notes=[NOTE])])
     async with connect(host) as client, connect(host) as other:
-        card = await call(client, "call", **GRID_CALL, context=ACCOUNT + FAKE_KEY)
+        card = await call(client, "call", **GRID_CALL, context=ACCOUNT)
         ids = card_ids(card)
-        assert card["card"]["spec"]["context"] == ACCOUNT + "[redacted]"
+        assert card["card"]["spec"]["context"] == ACCOUNT
         assert (await call(client, "confirm", **ids, monitor_answer="yes"))["code"] == "invalid_args"
         card = await call(client, "confirm", **ids)
         held = await call(client, "confirm", **ids, **AUTO)
@@ -290,7 +295,7 @@ async def test_later_autonomy_code_answer_with_checks_and_redacted_note(monitore
             assert first[key] == second[key]
         for request in model.requests[-2:]:
             system = request["messages"][0]["content"]
-            assert "Code is shown as its template: a name in braces is a declared parameter" in system
+            assert "Only placeholders explicitly marked in the parameters table" in system
             assert "A parameter's default is not hard-coding." in system
             assert "flagged lists literals the host found in the template that look like scene values." in system
         assert host.granted_runs == 1 and len(ran(revit)) == 1
@@ -300,6 +305,66 @@ async def test_later_autonomy_code_answer_with_checks_and_redacted_note(monitore
         assert row["monitor_notes"] == status["autonomy_runs"][-1]["monitor_notes"] == [NOTE + "[redacted]"]
         assert Ledger().recent()[0]["monitor_notes"] == done["monitor_notes"] == row["monitor_notes"]
         assert row["changes"] == dict.fromkeys(("added", "modified", "deleted"))
+
+
+@pytest.mark.parametrize("kind", ["cached", "limit"])
+async def test_rejection_closes_open_question_for_personal_decision(monitored, model, level_counts, conversations, kind):
+    host = monitored()
+    host.grants.add("*")
+    prompts = []
+    model.turns.append(reply(**ASK))
+    async with connect(host, accepting(prompts)) as client:
+        card = await call(client, "code", **ARGS, expect=LEVELS_UNCHANGED)
+        assert card["code"] == "monitor_question"
+        ids = card_ids(card)
+        state = conversations[-1]
+        spec = cards.CodeSpec.model_validate(card["card"]["spec"])
+        if kind == "cached":
+            state.rejections[host.rejection_key(spec)] = monitor.Review(**REJECT)
+        else:
+            state.code_rejections[spec.save.name] = 3
+        refused = await call(client, "confirm", **ids, monitor_answer="Confirmed")
+        assert refused["code"] == "monitor_rejected"
+        assert host.service.review_context(ids["session_id"])[0].monitor_question is None
+        assert (await call(client, "status", session_id=ids["session_id"])).get("code") != "monitor_question"
+        assert not prompts and len(model.requests) == 1
+        done = await call(client, "confirm", **ids)
+        assert done["execution"]["success"] and len(prompts) == 1 and not host.granted_runs
+
+
+async def test_corrected_code_changes_name_and_task(monitored, model, level_counts):
+    host = monitored()
+    host.grants.add("*")
+    model.turns.extend([reply(**ASK), reply(**ASK)])
+    async with connect(host, accepting([])) as client:
+        first = await call(client, "code", **ARGS, expect=LEVELS_UNCHANGED)
+        second = await call(client, "code", **dict(ARGS, name="count_labels", task="Use the updated count",
+                                                  code=ARGS["code"] + "\n// correction"), expect=LEVELS_UNCHANGED)
+        assert first["code"] == second["code"] == "monitor_question"
+        assert not host.service.has_pending_card(first["session_id"])
+        assert host.service.has_pending_card(second["session_id"])
+        assert (await call(client, "confirm", **card_ids(first), monitor_answer="yes"))["code"] == "invalid_args"
+
+
+async def test_context_refuses_plain_and_escaped_keys(monitored, model, revit):
+    host = monitored()
+    async with connect(host) as client:
+        for args, tool in [(ARGS, "code"), (TITLE, "code"), (DERIVED, "call"), ({"session_id": "test"}, "confirm")]:
+            for key in (FAKE_KEY, FAKE_KEY.replace("-", r"\u002d")):
+                result = await call(client, tool, **args, context=ACCOUNT + key)
+                assert result["code"] == "secret_in_code"
+        assert not revit.requests and not model.requests
+
+
+async def test_opt_out_omits_guide_context_and_dropped_check_hints(server, compiling):
+    host = server(no_chat_approval=True)
+    host.grants.add("*")
+    host.previous_failures[ARGS["name"]] = ([dict(passed=False, actual=0, category="OST_Walls", expected=1)], [])
+    async with connect(host, accepting([])) as client:
+        held = await call(client, "code", **dict(ARGS, code="return new XYZ(2200, 3500, 1800);", parameters=[]),
+                          expect=LEVELS_UNCHANGED)
+        assert held["code"] == "agent_review_required"
+        assert "hint" not in held and "context" not in held["next"]
 
 
 async def test_wide_grant_question_rechecks_on_retry_without_spending_twice(monitored, model):

@@ -31,6 +31,72 @@ VERSIONS = {"SetSingleLayer": 2, "OffsetLoopEach": 2, "UnionStatus": 4, "OuterBo
 ROOM_REFERENCE = dict(referenceM2=100.0, levelId=23, exteriorIds=list(range(101, 115)), width=200 / 304.8)
 
 
+SHIPPED_BODIES = {
+    ("ArcOf", 1): "3ed60059bfd5c404b46ef70d325a5c2b0f20cc870d3ea2b774e4a3f514a94ec5",
+    ("AreaM2", 1): "3caf5877c37a952e3f512cde7442bda27081fb19e5e0d689ea29a37ae0e037d9",
+    ("BoundaryOffsetsMm", 1): "895aadd53cf655da429104651edeb051d7041a25c943f1fa38ad8570fe684005",
+    ("ById", 1): "c89addf452e7d7ad9b8f2094b8393e6e0951475d9ef4422962c27a7197de27b1",
+    ("CircuitLoops", 1): "95e361818ea3cd4383f033e84805e5c30dfa5242e4db06f637ea8045acea3c4f",
+    ("CircuitLoops", 2): "e4fb310378f390842e61d76470ad9427c5679e8cfe8eccaef87789491a370be5",
+    ("CopyBy", 1): "e2341faca9d810247220d35834740c9dd4f76f76b8cae8f3beec2fccedca8abe",
+    ("CurveInfo", 1): "545a6fadeafd50d6b161dca9f1ef3411789768b8e548685578824e1a6e57f3ac",
+    ("DuplicateType", 1): "cd2107feba24912964c6b8cb477b4536607558ced4590da46426a63449256572",
+    ("ElementSolids", 1): "fe4581213815d05d705734e2c0f13264b776a47047eda7d92405b290ff289bb1",
+    ("FaceLoops", 1): "bb298f7714766cffe821484cd7da8031869e096bc338336e74e2fe1ab1501341",
+    ("Ft", 1): "d1d6ed385f703254aba3654e973b732ad862569a9747e81747824d25f2071c5e",
+    ("IdOf", 1): "8a49e90fb14fd7897dfdf4f3da2e646b992c8dd0111c0bca40385d347a6b435e",
+    ("JoinLoop", 1): "6d65d44f3db07f85e7c43ef080db97e37b14d54f38d853b8b4b3130c3e11719d",
+    ("LevelByName", 1): "4ac32d3b79a71f0e2f8b77933e44b494cd8588f8f1355e18c6e56d19eedb9c41",
+    ("LinkedElements", 1): "38f7feb465769aa019320d9e23e82ff3d9b74b83dc945496c22c3aee0c9957e6",
+    ("LocationCurve", 1): "755f510440de9515e41a79bf2be69100d806b92128ce7ab66ca686ed6c0d8fb5",
+    ("LoopFrom", 1): "7913b9a54021e5f35714687feee14f049783e0f31f1efcdb000aea50e9cd675f",
+    ("LoopOf", 1): "a27dbeda31ac8830d75064d063b21026d56d8efb6ba33d6882fb8eece27c4519",
+    ("MaterialByName", 1): "5c5729e5f9697a585e42e9f5cd9859767a601da51fc594959d580a533fb48a98",
+    ("Mm", 1): "ed8e4cd0d954ea830505158a2dd2dc5173e6723c7ede15e1963ee51783e1585f",
+    ("MoveBy", 1): "37fe80622d43118235bc3f1c98ebc8853b7b8fb3fa10dbac77fc8f3811775ae9",
+    ("OffsetCurve", 1): "00df2b445b293f69cd75eb9291435fc1387c9c6cfbea6df03fb050ef9a3ac528",
+    ("OffsetLoop", 1): "5051be550ac0f0d6c5dcb4eae838dfa9c4a3ce9674d079c2a5aebec62749159b",
+    ("OffsetLoopEach", 1): "f199c2b2475f0e3eb49998a312e89e63d049fc905122d75578b0b5afa59eb805",
+    ("OffsetLoopEach", 2): "08608a6f5bb77a3c67dcc40871e43a234ff761d213d168c0416bb7a482d64f37",
+    ("OffsetLoopEachOn", 1): "0fb09a4f3dd72cd7779997a5e63496e72c717dc4256f850d7f40efa1de0a8062",
+    ("OffsetLoopOn", 1): "fd90af5727dcc3753b3d11b94f38815eabff71a2f4b87bacadbba29e88bd3b69",
+    ("OuterBoundary", 1): "99f02b90a44c53e8886456493171f9b50d2819d48e292c4d06573b627ebbc4eb",
+    ("OuterBoundary", 2): "deb55229c3c7625dcbfb8123d4d713a3cdf0d113a112d23ba7ae15504e5fb239",
+    ("OuterBoundary", 3): "8df59729572c02bcaf3eb2a276508f362246cdde82b91484cb3acd9b433c4b27",
+    ("OuterBoundary", 4): "6566813e0fb59aa66158804b4486923eee0441fc3e5b0e5a67c8f30d6af250d9",
+    ("OuterBoundary", 5): "0419bf94ba2f07bc9339d09c9c6d118775281ca37cb1a60f851833a54171ba68",
+    ("PlanFootprint", 1): "8f89f9919c902a0dab021a024e6ae62c4d01300db7649594a54974af215feb2d",
+    ("Pt", 1): "857ace68767958118791e108142f72bc592b98d671903954ebb2b338807b4f28",
+    ("RoomLoops", 1): "33e2601fb0bbfdcd9401fddf32d142ea696ce27e88f79e0c4c95aeecf2d1c882",
+    ("SetLocationCurve", 1): "5d57d495abdfd71a863c5fab44ef636dcaa4aef8e09cdab07ad5fda89a7a02db",
+    ("SetSingleLayer", 1): "4b6221ef621f5ff165351a03a3e29e78f75028295754473b21d6f1c5b6534132",
+    ("SetSingleLayer", 2): "3407736c7b70925f6766443410bee8f9bedcf5dec81383e324d53da90b8c74bb",
+    ("SplitCurve", 1): "12b445b326a3082cd8bada595a42edde227ff9f589fb2bd8e3a14b2cc8f53726",
+    ("TypeByName", 1): "bfbc9e4f128eeaf10cfa66afde40cf3b87c475b81099e5cc6e368b7a062b284c",
+    ("TypeOfCategory", 1): "416994be34dbd7b4cbf8f6517af07b0acad2eb65bf7e8766ed27cf85ce3579db",
+    ("UnionStatus", 1): "f646e42eca948067b37f6c0f7b2e36ab1850c72fd34ad82e758a41878ca5e811",
+    ("UnionStatus", 2): "5cb90630f2336bc17279a5498539f44fed6a7c99129eb0d00442ce10a4148ada",
+    ("UnionStatus", 3): "759b55f238feaeab4a14c24756a3790b453aef7a4ecdf7f51f51d86aa3bb54c7",
+    ("UnionStatus", 4): "f89eaafc477519c5973e76c408f2af4f8ee3531e65419003d26806d803e179df",
+    ("WallLines", 1): "13474c30465ed4c7fca0a509fd93790ed4b3da8a741fb9d1d29a4b2cfebfd8dd",
+}
+
+
+def test_every_shipped_helper_body_is_versioned():
+    assert {key: hashlib.sha256(helper.body.encode()).hexdigest()
+            for key, helper in helpers.catalogue.versions.items()} == SHIPPED_BODIES
+
+
+def test_by_id_finds_literal_after_document_expression():
+    for document in ("wall.Document", "Find(docs[i, j], other)", "Get(new[] { a, b })"):
+        assert written_code.scene_literals(f"ById({document}, 316542)") == {1: ["316542"]}
+        assert not written_code.scene_literals(f"ById({document}, id)")
+
+
+def test_tuple_declaration_and_do_statement():
+    assert helpers.identifiers("(double, double) Pt(int x) => (x, x); do Mm(1); while (again);") == ({"Mm"}, {"Pt"})
+
+
 def test_published_v1_bodies_have_not_changed():
     bodies = "".join(helpers.catalogue.versions[name, 1].body for name in sorted(ORIGINAL))
     assert hashlib.sha256(bodies.encode()).hexdigest() == (
@@ -529,7 +595,9 @@ async def test_temporary_room_cleanup_requires_the_exact_package_pin(server, com
         args = dict(TITLE, uses=["CircuitLoops"])
         assert (await call(client, "code", **args))["rolled_back"]
         assert helper.body in dry_runs(revit)[0]["code"]
-        for body in (statements, "d.Delete(room.Id);", "d.Save();"):
+        pasted = await call(client, "code", **dict(args, code=statements + "\nreturn 1;"))
+        assert pasted["code"] == "helper_name_taken"
+        for body in (statements.replace("CircuitLoops(", "LocalLoops("), "d.Delete(room.Id);", "d.Save();"):
             result = await call(client, "code", **dict(args, code=body + "\nreturn 1;"))
             assert result["code"] == "probe_refused"
         assert len(checked(revit)) == len(dry_runs(revit)) == 1
@@ -736,6 +804,9 @@ async def test_card_hash_saved_pins_upgrade_and_missing(server, level_counts, re
         write(directory, "Ft", version=2, body=ITEMS["Ft"].body.replace("304.8", "304.800"))
         old = write(directory, "Ft", file="Ft@1.yaml")
         monkeypatch.setattr(helpers, "catalogue", helpers.Catalogue(directory))
+        duplicate = await call(client, "code", **dict(REQUEST, name="same_caller"))
+        assert duplicate["code"] == "duplicate_code"
+        assert "different helper versions" in duplicate["text"] and "replaces" in duplicate["text"]
         spec.save.uses["Ft"] = 2
         assert spec.spec_hash() != card["card_id"]
         assert store.render(name, {}) == (combined, [])
@@ -795,7 +866,9 @@ async def test_generalization_changes_library(monitored, model, level_counts, re
         assert writer["code"] == old and [h["name"] for h in writer[LIBRARY]] == ["ById"]
         review = brief(model.requests[-1])
         assert review["new_body"] == cards.numbered_code(new)
-        assert review[LIBRARY]["new"][0]["body"] == ITEMS["IdOf"].body
+        assert [row["body"] for row in review[LIBRARY]] == [ITEMS["ById"].body, ITEMS["IdOf"].body]
+        assert review["old_uses"] == {"ById": 1} and review["uses"] == {"IdOf": 1}
+        assert "trusted library source is host data" in model.requests[-1]["messages"][0]["content"]
         combined = ITEMS["IdOf"].body + "\n" + new
         assert review["rendered_sha256"] == hashlib.sha256(combined.encode()).hexdigest()
         assert ITEMS["IdOf"].body in dry_runs(revit)[-1]["code"]

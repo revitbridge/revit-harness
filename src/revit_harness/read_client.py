@@ -39,6 +39,13 @@ class DialogObservations:
         if 0 <= now - self.observed < DIALOG_CACHE_SECONDS:
             return self.record
 
+    def refresh(self, scan, now, *, blocked=False):
+        """Explicit inspections update an existing block without starting one."""
+        if scan.record is None:
+            self.record = None
+        elif scan.opened and (blocked or self.recent(now)):
+            self.record, self.observed = scan.record, now
+
     def answered(self, record, cancelled):
         self.record = None
         # The window can be answered before the dispatch reaches the five-second check.
@@ -78,13 +85,11 @@ class BridgeWait:
             raise ApiError(409, DIALOG_OPEN, DIALOG_TEXT, revit_dialog=self.record)
 
     def observe(self, scan):
-        if scan.opened:
-            if self.observations:
-                self.observations.record = scan.record
-                self.observations.observed = self.clock.monotonic()
-            if not self.sent_write and self.early:
-                self.blocked = True
-        if (scan.opened and not self.cancelled_dialog) or self.record is None:
+        if self.observations:
+            self.observations.refresh(scan, self.clock.monotonic(), blocked=True)
+        if scan.opened and not self.sent_write and self.early:
+            self.blocked = True
+        if not self.cancelled_dialog:
             self.record = scan.record
 
     async def timeout(self, dialogs):
@@ -119,6 +124,8 @@ class BridgeWait:
                         if self.sent_write:
                             return RevitResponse(success=False, error=DIALOG_TEXT)
                         raise ApiError(409, DIALOG_OPEN, DIALOG_TEXT, revit_dialog=self.record)
+                elif self.observations:
+                    self.observations.refresh(scan, self.clock.monotonic())
             reply = await asyncio.shield(task) if writing else await task
         except asyncio.CancelledError:
             # The bridge wraps some probes in its own five-second wait_for.

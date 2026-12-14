@@ -187,11 +187,12 @@ def pinned(uses):
     return catalogue.resolve(uses)
 
 
-def library(uses):
+def library(*groups):
     """A separate host field following the caller's code in a model brief."""
-    if not uses:
+    functions = {(h.name, h.version): h for uses in groups for h in catalogue.resolve(uses)}
+    if not functions:
         return {}
-    return {"trusted library source": [dict(h.row(), body=h.body) for h in catalogue.resolve(uses)]}
+    return {"trusted library source": [dict(h.row(), body=h.body) for h in functions.values()]}
 
 
 def label(uses):
@@ -245,9 +246,9 @@ def identifiers(code):
         after = words[i + 1] if i + 1 < len(words) else ""
         typed = prev.isidentifier() and prev not in (
             "return", "throw", "new", "await", "ref", "out", "in", "case", "yield", "else", "is", "as",
-            "select", "where", "by", "on", "equals", "orderby", "group", "when")
+            "select", "where", "by", "on", "equals", "orderby", "group", "when", "do")
         # A greater-than sign before a call is also common in length comparisons.
-        if prev in (">", ">>", "]", "?"):
+        if prev in (">", ">>", "]", "?", ")"):
             typed = bool(re.match(r"^(?:<\w+>)?\([^()]*\)(?:where\w+:[\w,]+)?(?:=>|\{)",
                                   "".join(words[i + 1:]))) if after in ("(", "<") else after == "="
         if after == "=>" or typed and after in ("(", "<", "=", ";", ",", ")", "in"):

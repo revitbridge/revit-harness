@@ -22,8 +22,9 @@
   choices or stops without waiting for a person. A ten-second connection
   cache avoids repeated bridge delays.
 - A good write no longer hides earlier unverified writes on the connection.
-  Only a personal dialog answer in chat can clear them. Status lists the
-  last five, and dialog answers and report rows show `saved` and the count.
+  Only the designer's own save choice with verified closure and no following
+  dialog clears them. Status lists the last five, and dialog answers and
+  report rows show `save_chosen` and the count.
 - The monitor checks safety and consistency. The caller owns input values
   and can correct or confirm them before execution. Rejections require
   `destructive`, `out_of_scope`, `irreversible`, `mismatch` or `unsafe_code`.
@@ -38,8 +39,8 @@
 - Blocking Revit dialogs appear on status and bridge timeouts. Reads
   can return early with `revit_dialog_open` while sent writes finish.
   Direct ask mode with chat approval adds `harness_dialog` for one
-  verified choice under a wide grant, autonomy or a personal chat
-  answer. Dialog presses spend grant runs and have separate ledger
+  verified choice under a wide grant, autonomy or a personal form or
+  chat answer. Dialog presses spend grant runs and have separate ledger
   and unattended report rows. Use `scripts/check_dialogs.py` for a
   read-only Windows snapshot.
 

@@ -168,7 +168,7 @@ async def candidate(job, answer):
             rendered.result["error"], "invalid_tool"))
     if written_code._target_sites(rendered.source.body):
         raise Failed("scene_literal")
-    if careful_code(template) or written_code._probe_effect(template):
+    if careful_code(rendered.source.code) or careful_code(template) or written_code._probe_effect(template):
         raise Failed("probe_refused")
     job.check = "compile"
     job.check_cancelled()
@@ -310,15 +310,14 @@ async def verify(job):
         job.check = "monitor"
         await job.enter("reviewing")
         old = monitor.code_facts(job.spec.save, job.spec.source())
-        new = monitor.code_facts(saved, rendered.source)
+        new = monitor.code_facts(saved, rendered.source, template=answer.code)
         brief = {"task": job.spec.task, "old_body": old.pop("code"),
                  **{f"old_{key}": value for key, value in old.items()}, "old_result": job.result,
                  "new_body": new.pop("code"), **new, "new_result": dry, "saving_as_tool": True,
                  "limits": answer.limits, "expect": [item.model_dump() for item in job.spec.expect]}
         if job.spec.save.uses or saved.uses:
-            brief["trusted library source"] = {
-                "old": helpers.library(job.spec.save.uses).get("trusted library source", []),
-                "new": helpers.library(saved.uses).get("trusted library source", [])}
+            brief.update(old_uses=job.spec.save.uses, uses=saved.uses,
+                         **helpers.library(job.spec.save.uses, saved.uses))
         job.check_cancelled()
         review, _ = await monitor.ask("review", brief, session_id=job.sid, turn=job.turn, budget=job.budget,
                                       profile=job.profile, label=job.label, kind="generalize")

@@ -15,7 +15,7 @@ from weakref import WeakValueDictionary
 from anyio import CancelScope
 from revit_bridge.validators.base import extract_ids
 
-from revit_harness import auto, helpers, write_batch
+from revit_harness import auto, helpers, write_batch, written_code
 from revit_harness.call_timing import entry_timing, phase, timed
 from revit_harness.write_batch import BatchSpec, execution_ok
 from revit_harness.batch_results import batch_data, batch_response, json_preview
@@ -1044,6 +1044,8 @@ class Service:
 
     async def _code(self, thread, session, emit, request):
         context = request.pop("context", None)
+        if context and written_code.secret_in(context, thread.harness.ports.known_secrets()):
+            raise ApiError(422, "secret_in_code", "The request contains a configured key value.")
         stream = thread.harness.prepare_code(session, request, profile=thread.profile, run_label=self.run_label)
         result = await self._drive(thread, session, emit, stream, context=context)
         if "card" in result and result["state"] == "card":

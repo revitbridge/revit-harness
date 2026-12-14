@@ -117,8 +117,8 @@ async def test_review_whole_code(monitored, model, level_counts, revit, args):
             assert data["flagged"] == [{"line": 2, "literals": ["7L"]}]
             assert data["careful_lines"] == [{"line": 2, "why": ["deletes"]}]
         else:
-            assert data["parameters"] == [dict(p, unit=None, source="default", value=p["default"])
-                                          for p in args["parameters"]]
+            assert data["parameters"] == [dict(p, placeholder="{" + p["name"] + "}", unit=None,
+                                               source="default", value=p["default"]) for p in args["parameters"]]
             assert 'prefix = "L", count = n * 2' in rendered and not data["flagged"]
 
 
@@ -150,8 +150,8 @@ async def test_planner_floor_template_and_helper_digest(monitored, model, level_
         data = brief(model.requests[1])
         assert data["designer_request"] == args["task"]
         assert data["code"] == cards.numbered_code(code) and not data["flagged"]
-        assert data["parameters"] == [dict(p, unit=p.get("unit"), source="default", value=p["default"])
-                                      for p in parameters]
+        assert data["parameters"] == [dict(p, placeholder="{" + p["name"] + "}", unit=p.get("unit"),
+                                           source="default", value=p["default"]) for p in parameters]
         rendered = checked(revit)[0]["params"]["code"]
         assert 'ById(document, 1663925)' in rendered and 'LevelByName(document, "L1")' in rendered
         assert data["rendered_sha256"] == hashlib.sha256(rendered.encode()).hexdigest()
@@ -454,6 +454,39 @@ async def test_review_renders_saved_tool_and_inputs(monitored, model, level_coun
         assert data["rendered_sha256"] == hashlib.sha256(rendered.encode()).hexdigest()
         assert ran(revit)[0]["params"]["code"] == callback(rendered, expected="doc-1")
         assert "owner allows" not in model.requests[-1]["messages"][0]["content"]
+
+
+async def test_review_keeps_authors_braces_and_marks_only_parameters(monitored, model, level_counts, revit):
+    host = monitored()
+    host.grants.add("*")
+    code = 'var s = "{literal}"; var values = new[]{s};\n' + ARGS["code"]
+    model.turns.append(reply(**REJECT))
+    async with connect(host, accepting([])) as client:
+        held = await call(client, "code", **dict(ARGS, code=code), expect=LEVELS_UNCHANGED)
+        review = brief(model.requests[0])
+        assert review["code"] == cards.numbered_code(code)
+        assert "{literal}" in held["card"]["card"] and "new[]{s}" in held["card"]["card"]
+        assert [p["placeholder"] for p in review["parameters"]] == ["{prefix}", "{factor}"]
+        rendered = checked(revit)[0]["params"]["code"]
+        assert review["rendered_sha256"] == hashlib.sha256(rendered.encode()).hexdigest()
+
+
+async def test_batch_shares_helper_sources(monitored, model, level_counts):
+    host = monitored()
+    host.grants.add("*")
+    port = host.h.ports.revit
+    name = "label_values"
+    port.store.solidify(name=name, code=ARGS["code"], description=ARGS["description"],
+                        parameters=ARGS["parameters"], uses={"Ft": 1, "Pt": 1})
+    port.new_tools.trust(port.store, name)
+    model.turns.append(reply(**REJECT))
+    async with connect(host, accepting([])) as client:
+        await call(client, "call", calls=[dict(tool=name, params={"prefix": label},
+                                              derived=["prefix"], expect=LEVELS_UNCHANGED) for label in ("A", "B")])
+        data = brief(model.requests[-1])
+        assert [h["name"] for h in data["trusted library source"]] == ["Ft", "Pt"]
+        assert len(data["entries"]) == 2
+        assert all(e["uses"] == {"Ft": 1, "Pt": 1} and "trusted library source" not in e for e in data["entries"])
 
 
 async def test_installed_template_distinguishes_literal_id_from_inputs(monitored, model, level_counts):

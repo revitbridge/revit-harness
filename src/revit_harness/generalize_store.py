@@ -7,7 +7,7 @@ import time
 from revit_bridge.jsonfile import LockedJsonFile
 
 from revit_harness import evolution, helpers, written_code
-from revit_harness.cards import Replacement, SavedTool, compact
+from revit_harness.cards import Replacement, SavedTool, careful_code, compact
 from revit_harness.generalize_checks import Failed, GENERALIZE_SECONDS
 from revit_harness.new_tools import pack_lock
 from revit_harness.packs import pack_origin, tool_name_problem
@@ -152,7 +152,7 @@ def publish(revit, row, proposal, check=None):
         raise ValueError("Invalid generalized template.")
     for body in dict.fromkeys((saved.code_template, inline, code)):
         source = helpers.Source(body, functions)
-        if written_code.probe_careful(source) or written_code._probe_effect(source.code):
+        if careful_code(source.code) or written_code._probe_effect(source.code):
             raise Failed("probe_refused")
     result = {}
     evolution.replace_tool(revit, spec, result, single_use=False, locked=True,

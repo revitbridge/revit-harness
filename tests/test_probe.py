@@ -93,9 +93,9 @@ async def test_only_probe_ignores_card_fields_and_preserves_argument_binding(mon
     args = dict(TITLE, code='return "{prefix}";', parameters=[dict(ARGS["parameters"][0], default=value)])
     async with connect(host) as client:
         result = await call(client, "code", **args, name="create_wall", description=0, considered="no",
-                            expect=[], replaces="missing")
+                            expect=[], replaces="missing", context="Not needed on a probe.")
         assert result["state"] == "answered"
-        assert result["ignored"] == ["name", "description", "considered", "expect", "replaces"]
+        assert result["ignored"] == ["name", "description", "considered", "expect", "replaces", "context"]
         body, = dry_runs(revit)
         assert body == checked(revit)[0]["params"]
         assert "parameters[0]" in body["code"] and body["parameters"] == [value]

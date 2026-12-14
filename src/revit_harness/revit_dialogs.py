@@ -43,6 +43,7 @@ KNOWN = {
     },
 }
 CANCEL = {"cancel", "close", "取消", "关闭"}
+ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 
 
 def _caption(text):
@@ -56,9 +57,10 @@ def known_dialog(title):
 def _classify(table, button):
     if button.window_close:
         return "cancel"
-    label = _caption(button.text.strip().splitlines()[0])
-    # The reminder's explicit dismiss rows take precedence over generic cancellation.
-    return table.get(label, "cancel" if label in CANCEL else "unknown")
+    # Only the named reminders have descriptive lines and punctuation variants.
+    if table and (label := _caption(button.text.strip().splitlines()[0])) in table:
+        return table[label]
+    return "cancel" if button.text.translate(ASCII_LOWER) in CANCEL else "unknown"
 
 
 @dataclass(frozen=True)
@@ -135,17 +137,19 @@ def _describe(port, window, stack, clean):
             labels = texts or labels
         except Exception:
             buttons = []
-    if reader := getattr(port, "close_control", None):
-        if close := reader(window):
-            buttons = [*buttons, close]
     if len(buttons) > 64 or any(not b.text.strip() for b in buttons):
         buttons = []
     title = clean(window.title)[:300]
     table = KNOWN.get(_caption(window.title), {})
+    reader = getattr(port, "close_control", None)
+    if reader and len(buttons) < 64 and any(_classify(table, b) in ("cancel", "dismiss") for b in buttons):
+        if close := reader(window):
+            buttons = [*buttons, close]
     choices = [{"index": i, "text": clean(b.text)[:300], "enabled": window.enabled and b.enabled,
                 "class": _classify(table, b)} for i, b in enumerate(buttons, 1)]
-    record = {"process_id": window.pid, "title": title, "text": clean("\n".join(labels))[:1000],
-              "choices": choices, "dialog_digest": _hash([title, choices])}
+    text = clean("\n".join(labels))[:1000]
+    record = {"process_id": window.pid, "title": title, "text": text,
+              "choices": choices, "dialog_digest": _hash([title, text, choices])}
     if not choices:
         record["choices_unreadable"] = True
     return record, buttons
@@ -182,16 +186,20 @@ class Dialogs:
                 return unknown("main_window_unidentified", pids)
             windows = [v for v in windows if v.pid == main.pid and v.hwnd != main.hwnd]
             scan = Scan(pids, selected=main.pid, visible=tuple((v.pid, v.hwnd) for v in windows))
-            front = [v for v in windows if not main.enabled or v.owner == main.hwnd][:3]
-            clean = Redactor(*secrets).clean_text
-            for v in front:
-                record, buttons = _describe(port, v, stack, clean)
-                if scan.record is None:
-                    scan.record = record
-                    scan.target = (v.pid, v.hwnd, _hash([v.title, [(b.text, b.window_close) for b in buttons]]))
-                    controls.extend(buttons)
-                else:
-                    scan.record.setdefault("others", []).append(record)
+            if main.enabled:
+                return scan
+            popup = port.popup(main)
+            window = next((v for v in windows if v.hwnd == popup and v.enabled), None)
+            if not window:
+                return unknown("popup_unidentified", pids)
+            scan.record, buttons = _describe(port, window, stack, Redactor(*secrets).clean_text)
+            scan.target = (window.pid, window.hwnd, _hash([window.title, scan.record["text"],
+                                                         [(b.text, b.window_close) for b in buttons]]))
+
+            def current_popup():
+                return port.popup(main) == window.hwnd
+
+            controls.extend((button, current_popup) for button in buttons)
             return scan
         except Exception as exc:
             return unknown(type(exc).__name__, pids)
@@ -199,7 +207,7 @@ class Dialogs:
     async def read(self, secrets=(), *, timeout=None):
         return await self._worker(secrets, timeout=timeout)
 
-    async def _worker(self, secrets, *, timeout=None, expected=None, index=None, guard=None):
+    async def _worker(self, secrets, *, timeout=None, expected=None, index=None, guard=None, on_sent=None):
         # A provider can ignore Windows timeouts. Keep all COM objects in this
         # bounded daemon worker, even on cancellation or interpreter shutdown.
         deadline = time.monotonic() + min(READ_SECONDS, timeout if timeout is not None else READ_SECONDS)
@@ -220,23 +228,38 @@ class Dialogs:
                     if (expected and result.target == expected.target and result.opened
                             and result.record["dialog_digest"] == expected.record["dialog_digest"]
                             and result.choice(index) and result.choice(index)["enabled"]):
-                        def ready():
+                        button, current_popup = buttons[index - 1]
+
+                        def dispatch(press):
+                            nonlocal invoked_at
                             # Only the owning event loop may inspect live card and grant state.
                             checked = threading.Event()
+                            allowed = False
 
                             def authorize():
-                                nonlocal invoked_at
+                                nonlocal allowed
                                 try:
                                     if not expired.is_set() and time.monotonic() < deadline and guard():
-                                        invoked_at = time.monotonic()
+                                        allowed = True
                                 finally:
                                     checked.set()
 
                             loop.call_soon_threadsafe(authorize)
-                            checked.wait(max(0., deadline - time.monotonic()))
-                            return invoked_at is not None and not expired.is_set() and time.monotonic() < deadline
+                            if not checked.wait(max(0., deadline - time.monotonic())) or not allowed:
+                                return
+                            # Authorization alone is not an attempt. Mark dispatch here, on the
+                            # worker, so a provider that hangs inside Invoke still counts once.
+                            if not current_popup():
+                                return
+                            now = time.monotonic()
+                            if expired.is_set() or now >= deadline or invoked_at is not None:
+                                return
+                            invoked_at = now
+                            if on_sent:
+                                loop.call_soon_threadsafe(on_sent)
+                            press()
 
-                        buttons[index - 1].invoke(ready)
+                        button.invoke(dispatch)
             except Exception as exc:
                 result = unknown(type(exc).__name__)
             finally:
@@ -264,9 +287,9 @@ class Dialogs:
         result.invoked_at = invoked_at
         return result
 
-    async def press(self, expected, index, secrets, guard):
+    async def press(self, expected, index, secrets, guard, on_sent=None):
         """Re-find, validate and invoke once. Only absence of the original window verifies closure."""
-        result = await self._worker(secrets, expected=expected, index=index, guard=guard)
+        result = await self._worker(secrets, expected=expected, index=index, guard=guard, on_sent=on_sent)
         if not result.attempted:
             return result, False
         invoked_at = result.invoked_at
@@ -308,6 +331,7 @@ class Win32:
         self.visible = _function(u, "IsWindowVisible", w.BOOL, w.HWND)
         self.enabled = _function(u, "IsWindowEnabled", w.BOOL, w.HWND)
         self.owner = _function(u, "GetWindow", w.HWND, w.HWND, w.UINT)
+        self.active_popup = _function(u, "GetLastActivePopup", w.HWND, w.HWND)
         self.thread = _function(u, "GetWindowThreadProcessId", w.DWORD, w.HWND, c.POINTER(w.DWORD))
         self.caption = _function(u, "GetWindowTextW", c.c_int, w.HWND, w.LPWSTR, c.c_int)
         self.kind = _function(u, "GetClassNameW", c.c_int, w.HWND, w.LPWSTR, c.c_int)
@@ -363,6 +387,12 @@ class Win32:
                 self.caption(hwnd, title, len(title))
                 yield Window(hwnd, pid, title.value, self.owner(hwnd, 4) or 0, bool(self.enabled(hwnd)))
 
+    def popup(self, main):
+        hwnd = self.owner(main.hwnd, 6)  # GW_ENABLEDPOPUP
+        if (hwnd and hwnd != main.hwnd and hwnd == self.active_popup(main.hwnd)
+                and not self.enabled(main.hwnd) and self.enabled(hwnd)):
+            return hwnd
+
     def _text(self, hwnd):
         # GetWindowText cannot read another process's control text. WM_GETTEXT
         # is marshalled by user32. Abort on a hung recipient.
@@ -383,11 +413,11 @@ class Win32:
             elif name.value.casefold() == "button" and self.style(hwnd, -16) & 15 in (0, 1, 14, 15):
                 text = self._text(hwnd)
 
-                def click(ready, handle=hwnd, label=text):
+                def click(dispatch, handle=hwnd, label=text):
                     if (self.child(window.hwnd, handle) and self.pid(handle) == window.pid
                             and self.visible(handle) and self.enabled(handle) and self.enabled(window.hwnd)
-                            and self._text(handle) == label and ready()):
-                        self.send(handle, 0x00F5, 0, 0, 0x0002, 500, None)  # BM_CLICK
+                            and self._text(handle) == label):
+                        dispatch(lambda: self.send(handle, 0x00F5, 0, 0, 0x0002, 500, None))  # BM_CLICK
 
                 buttons.append(Button(text, bool(self.enabled(hwnd)), click))
         return labels, buttons
@@ -402,9 +432,9 @@ class Win32:
                 menu = self.system_menu(hwnd, False)
                 return menu and not self.menu_state(menu, 0xF060, 0) & 3  # disabled, grayed or absent
 
-        def invoke(ready):
-            if available() and ready():
-                self.send(hwnd, 0x0112, 0xF060, 0, 0x0002, 500, None)  # WM_SYSCOMMAND
+        def invoke(dispatch):
+            if available():
+                dispatch(lambda: self.send(hwnd, 0x0112, 0xF060, 0, 0x0002, 500, None))  # WM_SYSCOMMAND
 
         if available():
             return Button("Close", True, invoke, window_close=True)
@@ -499,12 +529,12 @@ class _Automation:
                 labels.append(text)
                 continue
 
-            def invoke(ready, node=element, label=text):
+            def invoke(dispatch, node=element, label=text):
                 iid = _guid("fb377fbe-8ea6-46d5-9c73-6499642d3059")
                 pattern = self.pointer(node, 14, c.c_int(self.INVOKE_PATTERN), c.cast(iid, c.c_void_p))
                 if (pattern and self.number(node, 28) and not self.number(node, 38)
-                        and self.name(node) == label and ready()):
-                    self.call(pattern, 3)  # IUIAutomationInvokePattern::Invoke
+                        and self.name(node) == label):
+                    dispatch(lambda: self.call(pattern, 3))  # IUIAutomationInvokePattern::Invoke
 
             buttons.append(Button(text, bool(self.number(element, 28)), invoke))
         return labels, buttons

@@ -647,6 +647,7 @@ class Harness:
                 else:
                     execution["saved_tool"] = await written_code.save(
                         self.ports.revit, spec, session_id=session.session_id, turn=session.turns + 1,
+                        author_template=session.author_template,
                         budget=self.options.monitor_budget, profile=self.profile.name, label=run_label, execution=execution,
                         probes=[r["result"] for r in session.executions if r.get("probe") and r.get("success")])
             session.confirmed_spec = spec.model_dump(mode="json")

@@ -577,6 +577,40 @@ async def test_external_effect_in_either_candidate_stops_before_compile(server, 
         assert not host.h.ports.revit.new_tools.pending()[0].get("proposal")
 
 
+async def test_rewrite_question_becomes_a_note(monitored, model, level_counts):
+    host = monitored()
+    model.turns.extend([mapping(), rewrite(), reply(verdict="ask", question="Which wall?",
+                                                   reason="The wall could refer to either extent.")])
+    async with connect(host, accepting([])) as client:
+        await call(client, "code", **ARGS)
+        assert (await wait(client))["version"] == "1.1.0"
+        request = model.requests[-1]
+        schema = request["tools"][0]["function"]["parameters"]["properties"]
+        assert schema["verdict"]["enum"] == ["approve", "reject"] and "question" not in schema
+        assert "Approve with a note" in request["messages"][0]["content"]
+        assert "ask the caller" not in request["messages"][0]["content"]
+
+
+@pytest.mark.parametrize("stage", ["writer", "publish"])
+async def test_circuit_cleanup_is_exempt_only_for_agent_probes(server, model, level_counts, revit, stage):
+    host = server()
+    port = host.h.ports.revit
+    model.turns.append(rewrite(uses=["CircuitLoops"] if stage == "writer" else []))
+    async with connect(host, accepting([])) as client:
+        await call(client, "code", **ARGS)
+        await wait(client)
+        if stage == "writer":
+            assert (await call(client, "status"))["tool_changes"][-1]["check"] == "probe_refused"
+            assert not dry_runs(revit)
+        else:
+            row, = port.new_tools.pending()
+            row["proposal"]["save"]["uses"] = {h.name: h.version for h in helpers.catalogue.resolve(["CircuitLoops"])}
+            port.new_tools.file.write({"tools": [row]})
+            with pytest.raises(ValueError, match="probe_refused"):
+                disk.accept(port, row)
+        assert port.store.load(NAME).version == "1.0.0"
+
+
 @pytest.mark.parametrize("stage", ["probe", "writer", "publish"])
 async def test_refuse_effect_in_pinned_dependency(server, model, level_counts, revit, monkeypatch, stage):
     host = server()

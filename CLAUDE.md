@@ -25,7 +25,9 @@ uv run revit-harness check --models models.example.yml --harness harness.example
 
 - Load only the packaged `helpers/<name>.yaml` catalogue at startup. Reject
   malformed records, duplicate C# names, missing or cyclic dependencies and
-  sandbox failures. Only `OffsetLoop` may prefix `OffsetLoopEach`. Match whole
+  sandbox failures. Allow `OffsetLoop` to prefix `OffsetLoopEach`, `OffsetLoopOn`
+  and `OffsetLoopEachOn`, and `OffsetLoopEach` to prefix `OffsetLoopEachOn`.
+  Reject all other prefix pairs. Match whole
   identifier tokens. Keep each record to a version, signature,
   English summary, returns, units, tags, applicability, exclusions, dependencies,
   minimum Revit year (default 2024), complete local function and short example.
@@ -44,7 +46,10 @@ uv run revit-harness check --models models.example.yml --harness harness.example
 - Give the planner and coder rows on request. Give the rewrite writer all
   signatures, summaries and units plus the original library source. Put used
   signatures, summaries, units and bodies after caller code in monitor briefs
-  under `trusted library source` as host data.
+  under `trusted library source` as host data. Include each name and version
+  once per batch or rewrite. Preserve the author's brace spelling for
+  review and mark placeholders in the parameter table. Hash the rendered
+  source including helpers. Rewrite reviews have no question round.
 - Load the packaged `guides/<name>.yaml` records at startup. Validate every
   helper reference. Use `harness_tools` with `kind: guides` and `names` to get
   rules and helper signatures. Track full reads in `harness_status.guides_read`.
@@ -60,10 +65,7 @@ uv run revit-harness check --models models.example.yml --harness harness.example
 - Do not ship a helper until `uv run scripts/check_helpers.py` passes on real
   Revit. Record each tested year here. Use a small open test project with a
   basic wall, floor type, level and material. Each helper gets a separate
-  rollback-only probe. The original 18 v1 checks passed on Revit 2026
-  (2026.5), but tested `SetSingleLayer` only on a wall. Its v1 floor call
-  failed in use. Verify v2 and the expanded wall and floor checks on Revit
-  before shipping. The new geometry checks also await a real run.
+  rollback-only probe. The helper checks passed on Revit 2026 (2026.5).
   Revit 2024 and 2025 remain unverified. Simulated runs
   cannot establish geometry correctness.
 
@@ -257,6 +259,10 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   sandbox and compile checks. Allow 300 caller lines and 20,000 characters
   for probes. Keep the 400-character line and 32,000-character combined
   source limits. Refuse careful code before dispatch.
+  Only agent probes exempt the exact packaged `CircuitLoops` v1 and v2
+  bodies from the deletion check for temporary room cleanup. Check the
+  caller and dependencies as usual. Background rewrites must pass the
+  careful-code check on the full combined source at review and publication.
   Apply the lexer-based side-effect check to combined source including
   pinned helpers. Return `probe_refused` for operations that can outlive
   rollback, including file and process APIs, saving, exporting, printing,
@@ -670,17 +676,22 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
 - Use httpx for OpenAI-compatible HTTP. Do not use a vendor LLM SDK.
 - Access the Revit model only through the published `revit_bridge` package.
   Inspect blocking windows out of process in `revit_dialogs.py` on demand,
-  after five seconds and on timeout. Cache a block per connection for ten
-  seconds until an answer or successful reply. Redact and bound data.
+  after five seconds and on timeout. Require a disabled main window and
+  its system-identified enabled popup. Cache a block per connection for ten
+  seconds until an answer or successful reply. Refresh it on new scans.
+  Redact and bound data. Bind the digest to the title, bounded text and choices.
   Finish sent writes with the dialog record. Only direct ask with chat
   approval may answer a fresh enabled choice. Wide grants and autonomy
   permit English and Chinese reminder choices and exact cancellations
   (`agent:mcp-dialog`). Check state after cancelling. Autonomy returns
-  `dialog_needs_person` with alternatives or stops without waiting.
-  Block saves during pending or running cards. Only a one-use personal
-  chat answer (`designer:mcp-chat`) clears unverified writes across sessions
-  on this connection. Charge and log each answer with `saved` and the
-  remaining count. Limit to five in 20 minutes. Verify closure without
+  `dialog_needs_person` with alternatives or stops without waiting. On an
+  unknown scan, retry the call once, then continue or report.
+  Block saves during pending or running cards. Ask for personal answers in
+  a client form. Use one-time chat answers only under the card fallback
+  rule. Otherwise the designer answers in Revit. Only a personal save
+  choice with verified closure and no following dialog clears the displayed
+  unverified writes on this connection. Charge and log each sent press with
+  `save_chosen` and the remaining count. Limit to five in 20 minutes. Verify closure without
   simulated input or retries.
   No monitor, planner, coder or probe can answer. Test only with fake windows.
 - Read configured API keys only from the environment. Redact known secrets in files, logs, events and traces.

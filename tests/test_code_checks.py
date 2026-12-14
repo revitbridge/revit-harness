@@ -66,7 +66,9 @@ async def test_wrong_category_and_followup_check(monitored, compiling, revit, mo
         else:
             assert "drops a check" in next_card["hint"]
             assert previous["dropped_checks"] == failed["checks"]
-            assert "a dropped check after a failure as a mismatch" in model.requests[1]["messages"][0]["content"]
+            instruction = model.requests[1]["messages"][0]["content"]
+            assert "Never reject because of history alone" in instruction and "ask once" in instruction
+            assert "a dropped check after a failure as a mismatch" not in instruction
 
 
 def live_counts(revit, *, fail=None):

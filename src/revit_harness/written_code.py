@@ -48,7 +48,7 @@ planner_expect = ContextVar("planner_expect", default=False)
 _EXPECT = TypeAdapter(Expectations)
 FIELDS = ("task", "code", "parameters", "name", "description", "considered", "expect", "uses")
 REQUIRED = ("task", "code", "name", "description", "considered")
-PROBE_IGNORED = ("name", "description", "considered", "expect", "replaces")
+PROBE_IGNORED = ("name", "description", "considered", "expect", "replaces", "context")
 TOOL_NAME = re.compile(r"[a-z][a-z0-9_]{2,63}")
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
 _UTF8_SUFFIX = re.compile(r"[uU]8\b")
@@ -355,9 +355,20 @@ async def _relation(revit, request, session, budget, profile, label):
             if (work := generalization.get()) and work.active(answer.tool):
                 return answer.tool, set(), None
             tool = candidates[answer.tool]
-            return None, set(), refused("duplicate_code", f"Use the installed tool {tool.name}. {answer.why}",
+            return None, set(), refused("duplicate_code", _duplicate_message(tool, request, answer.why),
                                         candidates=[tool_row(tool)])
     return None, set(), None
+
+
+def _duplicate_message(tool, request, why=None):
+    installed, proposed = getattr(tool, "uses", {}) or {}, request.get("uses", {})
+    if installed != proposed and (not why or same_code(tool.code_template or "") == same_code(request["template"])):
+        return (f"The installed tool {tool.name} has identical caller code but different helper versions. "
+                f"Installed: {installed}. Proposed: {proposed}. To change the pins, pass replaces with "
+                f"{tool.name} and omit name.")
+    if why:
+        return f"Use the installed tool {tool.name}. {why}"
+    return f"The installed tool {tool.name} has exactly this code. Use run with it; nothing new is saved."
 
 
 def _guard(revit, request: dict, *, replacement=False, considered=(), lineage=None) -> ToolOutcome | None:
@@ -376,8 +387,7 @@ def _guard(revit, request: dict, *, replacement=False, considered=(), lineage=No
         if replacement and tool.name == name:
             continue
         if same_code(tool.code_template or "") == wanted:
-            return refused("duplicate_code", f"The installed tool {tool.name} has exactly this code. "
-                                             "Use run with it; nothing new is saved.",
+            return refused("duplicate_code", _duplicate_message(tool, request),
                            candidates=[{"name": tool.name, "description": one_line(tool.description, 300)}])
     if replacement:
         return None
@@ -407,28 +417,42 @@ def _code_words(template, tokens):
 
 
 def _literal_element_id(words, literals, opening):
+    """Return the literal's token index, including after a compound ById document expression."""
     method = words[opening - 1]
     if method == "ElementId":
         start = opening - 2
         while start >= 2 and words[start] in (".", "::"):
             start -= 2  # qualified name
         if start < 0 or words[start] != "new":
-            return False
+            return None
     elif method == "ById":
-        if opening + 2 >= len(words) or words[opening + 2] != ",":
-            return False
-        opening += 2
+        depth = 0
+        for pos in range(opening + 1, len(words)):
+            token = words[pos]
+            if token in ("(", "[", "{"):
+                depth += 1
+            elif token in (")", "]", "}"):
+                if not depth:
+                    return None
+                depth -= 1
+            elif token == "," and not depth:
+                opening = pos
+                break
+        else:
+            return None
     elif method != "GetElement":
-        return False
+        return None
     arg = opening + 1
     if arg < len(words) and words[arg] in ("+", "-"):
         arg += 1
     if arg + 1 >= len(words) or words[arg + 1] != ")":
-        return False
+        return None
     if arg in literals:
         # GetElement also accepts a unique ID string. Interpolation may contain a variable.
-        return method == "GetElement" and literals[arg].context in (STRING, "verbatim string literal", "raw string literal")
-    return bool(re.fullmatch(r"(?:\d[\d_]*|0[xX][0-9a-fA-F_]+|0[bB][01_]+)[uUlL]*", words[arg]))
+        if method == "GetElement" and literals[arg].context in (STRING, "verbatim string literal", "raw string literal"):
+            return arg
+    elif re.fullmatch(r"(?:\d[\d_]*|0[xX][0-9a-fA-F_]+|0[bB][01_]+)[uUlL]*", words[arg]):
+        return arg
 
 
 def hard_coded_targets(code, parameters):
@@ -446,9 +470,7 @@ def _target_sites(code, declared=(), *, coordinates_only=False):
     for i, word in enumerate(words):
         previous = words[i - 1] if i else ""
         if word == "(":
-            if not coordinates_only and i and _literal_element_id(words, literals, i):
-                arg = i + (3 if previous == "ById" else 1)
-                arg += words[arg] in ("+", "-")
+            if not coordinates_only and i and (arg := _literal_element_id(words, literals, i)) is not None:
                 if arg not in literals or not any(m[1] in declared for m in PLACEHOLDER_RE.finditer(words[arg])):
                     targets.add(tokens[arg].start)
             groups.append(previous in ("XYZ", "Pt", "LoopOf") or bool(groups and groups[-1]))
@@ -1001,6 +1023,7 @@ async def propose(args, session, *, fingerprint=None, document_id=None, stamp=No
     errors = spec.validation_errors()
     if errors:
         return refused("invalid_spec", one_line("; ".join(e.message for e in errors), 600))
+    session.author_template = request["code"] if request["template"] != request["code"] else None
     return ToolOutcome({"accepted": True, "note": f"The designer sees a code card. A successful run is saved "
                                                   f"as tool {request['name']}."}, spec_event=event)
 
@@ -1054,7 +1077,7 @@ def _substitute(saved, sites, answer):
     return "".join(parts) + template[cursor:], parameters, bool(fixed)
 
 
-async def _parameterize(revit, spec, **options):
+async def _parameterize(revit, spec, *, author_template=None, **options):
     saved = spec.save
     remaining = MAX_PARAMETERS - len(saved.parameters)
     if remaining <= 0 or not getattr(current().models, "monitor_configured", False):
@@ -1062,7 +1085,8 @@ async def _parameterize(revit, spec, **options):
     sites = await asyncio.to_thread(code_literals.candidates, saved.code_template, saved.parameters)
     if not sites:
         return None
-    brief = {"task": spec.task, "description": saved.description, **monitor.code_facts(saved, spec.source()),
+    brief = {"task": spec.task, "description": saved.description,
+             **monitor.code_facts(saved, spec.source(), template=author_template),
              "declared": [p["name"] for p in saved.parameters], "remaining": remaining,
              "candidates": [site.brief for site in sites], **helpers.library(saved.uses)}
     answer, _ = await monitor.ask("parameterize", brief, **options)
@@ -1085,11 +1109,11 @@ async def _parameterize(revit, spec, **options):
     return candidate, single_use, {"added": [p.name for p in answer.parameters], "left": len(answer.leave)}
 
 
-async def save(revit, spec: CodeSpec, *, execution=None, probes=(), **options) -> dict:
+async def save(revit, spec: CodeSpec, *, execution=None, probes=(), author_template=None, **options) -> dict:
     """Save code that ran as a user tool and list it for the designer's review. Never raises:
     the execution report stands whatever happens here."""
     try:
-        mapped = await _parameterize(revit, spec, **options)
+        mapped = await _parameterize(revit, spec, author_template=author_template, **options)
     except Exception:
         # Optional enrichment must never lose the already checked tool or the execution receipt.
         mapped = None
