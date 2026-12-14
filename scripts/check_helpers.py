@@ -239,15 +239,12 @@ CASES = {
                       ["OuterBoundary", "LocationCurve"], "column"),
 }
 SPLIT_EDGE = """var split = LoopOf(0,0,1000,0,2000,0,2000,1000,0,1000);
-var widths = new double[] { 100,200,100,100,100 };
-bool splitRejected = false;
-try { OffsetLoopEach(split,widths); }
-catch (ArgumentException ex) {
-    splitRejected = ex.Message.Contains("Collinear edges 1 and 2") && ex.Message.Contains("100 mm and 200 mm")
-        && ex.Message.Contains("wall width changes") && ex.Message.Contains("outer face needs a step")
-        && ex.Message.Contains("Do NOT make the offsets equal");
-}
-if (!splitRejected) throw new InvalidOperationException("Expected both edges, offsets and the step at the width change.");
+var widths = new double[] { 100,0,100,100,100 };
+var stepped = OffsetLoopEach(split,widths);
+var step = stepped.ElementAt(1);
+if (stepped.IsOpen() || !stepped.HasPlane() || stepped.Count() != 6 ||
+    step.GetEndPoint(0).DistanceTo(Pt(1000,-100)) > 1e-9 || step.GetEndPoint(1).DistanceTo(Pt(1000,0)) > 1e-9)
+    throw new InvalidOperationException("Expected a perpendicular step from 100 mm to the centre line.");
 """
 CHECKS = {
     "PlanFootprint": (WALL + """var z = ((Level)document.GetElement(wall.LevelId)).ProjectElevation;
@@ -477,7 +474,45 @@ bool Check(double step, string kind, double width)
         Math.Abs(plan.slabs.Sum(s => s.Volume)/Ft(50)-width) < 1e-6;
 }
 var value = Check(3,"section",4) && Check(1,"partialTop",2) && Check(0,"section",3.996);"""
-EXTRA = {"footprint_sections": (SECTIONS, ["PlanFootprint"], True)}
+# Independently identify the outside spans on the union of the centre-line figures.
+# The fixture's exterior walls have a single width, as in the room_reference probe.
+SLABS = FIXTURE_LEVEL + """var circuits = CircuitLoops(document, level, SpatialElementBoundaryLocation.Center, mergeAcrossSeparation: true);
+if (!circuits.complete || circuits.loops.Count != 7 || circuits.sources.SelectMany(r => r).Any(s => s.source != "wall"))
+    throw new InvalidOperationException("Expected seven complete wall figures: " + string.Join(", ", circuits.reasons));
+double h = Ft(10);
+Solid Extrude(CurveLoop loop) => GeometryCreationUtilities.CreateExtrusionGeometry(new[] { loop }, XYZ.BasisZ, h);
+double Area(Solid solid) => Math.Abs(solid.Volume) / h * 0.09290304;
+var union = circuits.loops.Select(Extrude).Aggregate((a,b) =>
+    BooleanOperationsUtils.ExecuteBooleanOperation(a,b,BooleanOperationsType.Union));
+var bottom = union.Faces.OfType<PlanarFace>().Single(f => f.FaceNormal.Z < -0.99999999);
+var outline = FaceLoops(bottom).OrderByDescending(l => Area(Extrude(l))).First();
+var widths = new List<double>();
+int shared = 0;
+var slabs = circuits.loops.Select((loop,i) =>
+{
+    var ids = circuits.sources[i].Select(s => s.id).ToList();
+    var mm = BoundaryOffsetsMm(document, ids, "exterior", circuits.loops, i).mm;
+    int k = 0;
+    foreach (var edge in loop)
+    {
+        bool outside = outline.Any(c => c.Distance(edge.Evaluate(0.5,true)) < 1e-6);
+        double half = Mm(((Wall)document.GetElement(ids[k])).Width)/2;
+        if (Math.Abs(mm[k] - (outside ? half : 0)) > 1e-7)
+            throw new InvalidOperationException($"Wrong offset on loop {i+1}, edge {k+1}.");
+        if (outside) widths.Add(half);
+        else shared++;
+        k++;
+    }
+    return Extrude(OffsetLoopEach(loop, mm));
+}).ToList();
+double outlineM2 = Area(Extrude(OffsetLoop(outline, widths.Distinct().Single())));
+var overlapsM2 = new List<double>();
+for (int i = 0; i < slabs.Count; i++)
+    for (int j = i+1; j < slabs.Count; j++)
+        overlapsM2.Add(Area(BooleanOperationsUtils.ExecuteBooleanOperation(slabs[i],slabs[j],BooleanOperationsType.Intersect)));
+var value = new { shared, outlineM2, areasM2 = slabs.Select(Area).ToArray(), overlapsM2 };"""
+EXTRA = {"footprint_sections": (SECTIONS, ["PlanFootprint"], True),
+         "non_overlapping_slabs": (SLABS, ["CircuitLoops", "BoundaryOffsetsMm", "OffsetLoopEach", "FaceLoops", "OffsetLoop"], "slabs")}
 SETUP = {"room_reference": (REFERENCE, ["CircuitLoops", "FaceLoops", "OffsetLoop", "Mm"], "reference")}
 BOUNDARIES = {"OuterBoundary", *CASES}
 
@@ -776,6 +811,18 @@ def difference(actual, expected, path="value"):
         return boundary_difference(actual, expected)
     if path == "value" and expected in ("circuits", "wall_figures"):
         return figure_difference(actual, "centre" if expected == "circuits" else "outer")
+    if path == "value" and expected == "slabs":
+        if not isinstance(actual, dict) or type(actual.get("shared")) is not int or actual["shared"] <= 0:
+            return mismatch(path, "wall figures with shared spans", actual)
+        areas, overlaps, outline = (actual.get(k) for k in ("areasM2", "overlapsM2", "outlineM2"))
+        if not isinstance(areas, list) or len(areas) != 7 or not all(number(a) and a > 0 for a in areas):
+            return mismatch("value.areasM2", "seven positive areas", areas)
+        total = math.fsum(areas)
+        if not number(outline) or outline <= 0 or not total - 0.01 <= outline <= total + 0.01:
+            return mismatch("value.outlineM2", total, outline)
+        if not isinstance(overlaps, list) or len(overlaps) != 21 or not all(number(a) and a == 0 for a in overlaps):
+            return mismatch("value.overlapsM2", "zero overlap for all 21 pairs", overlaps)
+        return None
     if path == "value" and expected == "reference":
         if not isinstance(actual, dict):
             return mismatch(path, "room reference", actual)

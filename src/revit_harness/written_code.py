@@ -942,7 +942,11 @@ async def _review(request, *, probe=False) -> RenderedCode | ToolOutcome:
     source = helpers.Source(code, helpers.pinned(request.get("uses", {})))
     combined = source.code
     if len(combined) > COMBINED_CHARS:
-        return refused("code_too_long", f"Code with helpers exceeds {COMBINED_CHARS} characters.")
+        largest = sorted(source.functions, key=lambda h: len(h.body), reverse=True)
+        sizes = ", ".join(f"{h.name} {len(h.body)}" for h in largest)
+        return refused("code_too_long", f"Code with helpers has {len(combined)} characters, limit {COMBINED_CHARS}. "
+                       f"Caller {len(code)}, helper bodies (plus one newline each) {sizes}. "
+                       "Drop unused helpers or split the work.")
     if source.functions and secret_in(combined, current().known_secrets()):
         return refused("secret_in_code", "The combined source contains a configured key value.")
     if probe and (why := probe_careful(source)):

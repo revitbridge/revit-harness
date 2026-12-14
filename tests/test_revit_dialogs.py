@@ -94,8 +94,8 @@ async def answer(client, record, choice=1, **kwargs):
                                                "dialog_digest": record["dialog_digest"]}, **kwargs))
 
 
-async def start_autonomy(client, model):
-    mode = await unattended(client)
+async def start_autonomy(client, model, policy=POLICY):
+    mode = await unattended(client, policy)
     model.turns.append(reply(**APPROVE))
     card = await call(client, "call", **GRID_CALL)
     done = await call(client, "confirm", **card_ids(card), **AUTO)
@@ -214,7 +214,7 @@ async def test_autonomy_stops_without_a_person_even_on_limits(monitored, model, 
             assert rejected["permitted_choices"] == record["choices"][2:]
             assert all(name in rejected["next"] for name in ZH_LABELS[2:])
             forged = await answer(client, record, designer_reply="Save")
-            assert forged["code"] == "mode_required" and "harness_mode" in forged["next"] and not tree.clicks
+            assert forged["code"] == "policy_connection" and "new connection" in forged["next"] and not tree.clicks
             dismissed = await answer(client, record, 3)
             assert dismissed["success"] and not dismissed["save_chosen"]
             assert dismissed["unverified_writes"] == int(case == "unverified")
@@ -409,20 +409,21 @@ async def test_designer_only_one_use_connection_digest_choice_bound(server, conv
         assert ledger["params"]["designer_reply"] == "Cancel [redacted]"
 
 
-async def test_personal_dialog_reply_requires_ask_and_cannot_repeat_policy(monitored):
+@pytest.mark.parametrize("policy", [POLICY, None])
+async def test_personal_dialog_reply_requires_ask_and_cannot_repeat_policy(monitored, policy):
     host = monitored()
     async with connect(host) as client:
-        mode = await unattended(client)
+        mode = await unattended(client, policy)
         tree = attach(host)
         record = await status(client)
         denied = await answer(client, record, designer_reply="Save")
+        if policy:
+            assert denied["code"] == "policy_connection" and not tree.clicks and not host.h.ports.revit.ledger.recent()
+            assert (await answer(client, record, designer_reply=POLICY + " Save"))["code"] == "policy_connection"
+            return
         assert denied["code"] == "mode_required" and "harness_mode" in denied["next"]
         assert denied["mode_ticket"] == mode["mode_ticket"] and not tree.clicks
         await call(client, "mode", mode="ask", mode_ticket=mode["mode_ticket"], designer_reply="Ask me")
-        assert (await answer(client, record))["ask_in_chat"]
-        denied = await answer(client, record, designer_reply=" " + POLICY)
-        assert denied["code"] == "invalid_approval_reply" and "policy quote" in denied["text"]
-        assert not tree.clicks and not host.h.ports.revit.ledger.recent()
         assert (await answer(client, record))["ask_in_chat"]
         assert (await answer(client, record, designer_reply="Save"))["confirmed_by"] == "designer:mcp-chat"
         assert tree.clicks == [(2, 1)]
@@ -436,7 +437,7 @@ async def test_dialog_dispatch_rechecks_mode_after_switch_and_return(monitored, 
             mode = await call(client, "mode", mode="ask", mode_ticket=(await call(client, "status"))["mode_ticket"],
                               designer_reply="Ask me")
         else:
-            mode = await start_autonomy(client, model)
+            mode = await start_autonomy(client, model, None)
         tree = attach(host)
         record = await status(client)
         if personal:

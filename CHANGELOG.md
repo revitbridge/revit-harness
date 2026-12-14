@@ -4,6 +4,16 @@
 
 ### Changed
 
+- Unattended confirmation uses the connection's mode choice. Omit
+  `designer_reply` for autonomy and supply `context` on the proposal.
+  A connection settled by policy rejects personal replies for its lifetime
+  with `policy_connection`. Personal replies containing the policy quote
+  fail even with changed case, whitespace or surrounding text.
+- `OffsetLoopEach` v5 and `OffsetLoopEachOn` v4 step between collinear
+  offsets, including zero. `BoundaryOffsetsMm` v3 supports `exterior`
+  for the non-overlapping slabs in `reference-geometry` v7. The fixture
+  probe compares seven slab areas with the outline and checks all 21 pairs.
+  Combined source errors list helper sizes.
 - Direct ask mode with chat approval now asks on the first tool call and
   returns the chat notice immediately if the client answers the form unseen.
 - The README lists verification and limits by feature. `UnionStatus` v6,
@@ -12,9 +22,6 @@
   perimeter failures. Covered wall ends and enclosed cores inside open
   perimeters are excluded. `LinkedElements` v2 can report unloaded and
   nested links in `unread`.
-- `OffsetLoopEach` v4, `OffsetLoopEachOn` v3 and `reference-geometry` v6
-  explain the step needed at a wall width change. The error identifies
-  both edges and both offsets in mm.
 - `CircuitLoops` and `BoundaryOffsetsMm` probes measure committed circuits.
   An optional fixture separation line enables the merge checks. Both loop
   helpers and `reference-geometry` v5 explain when new boundaries become visible.
@@ -22,8 +29,8 @@
   designer's choice or the client's quoted no-ask policy and the agent's
   statement that it showed the notice. Status reports the mode and pending
   tools. Unattended reports repeat the notice and list earlier actions.
-- Personal chat decisions on cards, dialogs and tool reviews require a
-  switch out of unattended mode. A policy quote cannot serve as the
+- Personal chat decisions after the designer chooses unattended mode
+  require a switch back to ask. A policy quote cannot serve as the
   designer's reply. The mode notice explains when only ask is available.
   Earlier action summaries are limited to 50 rows and 16,000 characters.
 - Chat tool review requires a designer reply and a one-time ticket for
@@ -85,8 +92,8 @@
   and unattended report rows. Use `scripts/check_dialogs.py` for a
   read-only Windows snapshot.
 
-- Supply up to 1,500 characters of `context` with `harness_call`,
-  `harness_code` or `harness_confirm`. The redacted account is bound to
+- Supply up to 1,500 characters of `context` with `harness_call`
+  or `harness_code`. The redacted account is bound to
   the card ID. A `monitor_question` pauses the card without spending a run.
   Submit a correction or send `monitor_answer` with the session and card
   IDs. The monitor sees new probes and can ask once per card, up to five

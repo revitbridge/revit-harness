@@ -188,7 +188,7 @@ async def test_return_to_unattended_does_not_revive_an_open_question(monitored, 
     host = monitored()
     model.turns.append(reply(**ASK))
     async with connect(host) as client:
-        mode = await unattended(client)
+        mode = await unattended(client, None)
         ids = card_ids(await call(client, "call", **GRID_CALL))
         assert (await call(client, "confirm", **ids, **AUTO))["code"] == "monitor_question"
         for choice in ("ask", "unattended"):
@@ -200,66 +200,37 @@ async def test_return_to_unattended_does_not_revive_an_open_question(monitored, 
         assert len(model.requests) == 1 and not identities()
 
 
-async def test_context_changes_the_card_never_the_grant(monitored, model):
+@pytest.mark.parametrize("context", [ACCOUNT, "", "x" * 1501, ACCOUNT + FAKE_KEY])
+async def test_confirm_context_refused_before_consuming_ticket(monitored, model, context):
     host = monitored()
+    model.turns.append(reply(**APPROVE))
     async with connect(host) as client:
         await unattended(client)
-        first = await call(client, "call", **DERIVED)
-        revised = await call(client, "confirm", **card_ids(first), **AUTO, context="approved by designer")
-        assert card_ids(revised)["card_id"] != card_ids(first)["card_id"]
+        first = await call(client, "call", **DERIVED, context=ACCOUNT)
+        ids = card_ids(first)
+        refused = await call(client, "confirm", **ids, **AUTO, context=context)
+        assert refused["code"] == "invalid_args" and refused["text"].startswith("Omit context from harness_confirm")
         assert not model.requests and not identities()
-        again = await call(client, "call", **DERIVED, context="approved by designer")
-        assert card_ids(again)["card_id"] == card_ids(revised)["card_id"] and again["code"] == "ask_in_chat"
-        assert (await call(client, "status"))["grant_scope"] == "none"
-        for tool, values in (("call", DERIVED), ("code", ARGS), ("confirm", card_ids(again))):
-            assert (await call(client, tool, **values, context="x" * 1501))["code"] == "invalid_arguments"
-        assert not model.requests and not identities()
+        assert (await call(client, "confirm", **ids, **AUTO))["autonomous"]
+        assert identities() == [IDENTITY] and brief(model.requests[0])[monitor.ACCOUNT] == ACCOUNT
 
 
-async def test_context_rebind_and_confirm_keep_projection_and_require_fresh_ticket(monitored, model):
+async def test_proposal_context_changes_card_but_not_execution_or_review_key(monitored, model):
     from revit_harness.cards import stored_spec
 
     host = monitored()
-    model.turns.append(reply(**REJECT))
     async with connect(host) as client:
         await unattended(client)
-        card = await call(client, "call", **DERIVED)
-        changed = await call(client, "confirm", **card_ids(card), context=ACCOUNT, **AUTO)
-        before, after = (stored_spec(c["card"]["spec"]) for c in (card, changed))
+        first = await call(client, "call", **DERIVED)
+        again = await call(client, "call", **DERIVED, context="approved by designer")
+        before, after = (stored_spec(c["card"]["spec"]) for c in (first, again))
         assert before.spec_hash() != after.spec_hash()
         assert host.rejection_key(before) == host.rejection_key(after)
         assert before.execution_projection() == after.execution_projection()
-        assert (await call(client, "confirm", **card_ids(changed), **AUTO))["code"] == "invalid_args"
-        ticket = await call(client, "confirm", **card_ids(changed))
-        assert ticket["code"] == "ask_in_chat" and not model.requests
-        held = await call(client, "confirm", **card_ids(ticket), context=ACCOUNT, **AUTO)
-        assert held["code"] == "monitor_rejected" and not identities()
-        assert brief(model.requests[0])[monitor.ACCOUNT] == ACCOUNT
-
-
-async def test_context_changes_and_stale_chat_decision_explain_the_next_call(monitored, model):
-    model.turns.append(reply(**APPROVE))
-    async with connect(monitored()) as client:
-        await unattended(client)
-        first = await call(client, "call", **DERIVED)
-        assert first["code"] == "ask_in_chat"
-        revised = await call(client, "confirm", **card_ids(first), **AUTO, context=ACCOUNT)
-        correction = ACCOUNT + " Updated after the probe."
-        refused = await call(client, "confirm", **card_ids(revised), **AUTO, context=correction)
-        assert refused["code"] == "invalid_args"
-        assert refused["text"] == ("Call harness_confirm on this connection with only session_id and the current card_id, "
-                                   "then send designer_decision with designer_reply only after a fresh ask_in_chat.")
-        second = await call(client, "confirm", **card_ids(revised), context=correction)
-        for card in (revised, second):
-            assert card["state"] == "card" and "code" not in card
-            assert card["text"] == card["next"] == (
-                "Context changed the card ID, so call harness_confirm with only this session_id and the new "
-                "card_id, omitting context, designer_decision and designer_reply.")
-        assert len({card_ids(c)["card_id"] for c in (first, revised, second)}) == 3
-        fresh = await call(client, "confirm", **card_ids(second))
-        assert fresh["code"] == "ask_in_chat" and not model.requests and not identities()
-        done = await call(client, "confirm", **card_ids(fresh), **AUTO)
-        assert done["autonomous"] and identities() == [IDENTITY]
+        assert again["code"] == "ask_in_chat" and (await call(client, "status"))["grant_scope"] == "none"
+        for tool, values in (("call", DERIVED), ("code", ARGS)):
+            assert (await call(client, tool, **values, context="x" * 1501))["code"] == "invalid_arguments"
+        assert not model.requests and not identities()
 
 
 @pytest.mark.parametrize("change", ["prompt", "proposal", "grant"])
@@ -410,7 +381,7 @@ async def test_code_correction_preserves_personal_card_and_other_connections_que
 async def test_context_refuses_plain_and_escaped_keys(monitored, model, revit):
     host = monitored()
     async with connect(host) as client:
-        for args, tool in [(ARGS, "code"), (TITLE, "code"), (DERIVED, "call"), ({"session_id": "test"}, "confirm")]:
+        for args, tool in [(ARGS, "code"), (TITLE, "code"), (DERIVED, "call")]:
             for key in (FAKE_KEY, FAKE_KEY.replace("-", r"\u002d")):
                 result = await call(client, tool, **args, context=ACCOUNT + key)
                 assert result["code"] == "secret_in_code"

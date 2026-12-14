@@ -154,7 +154,7 @@ async def test_list_and_status(server, monkeypatch):
         review = ["review", "review_reason"]
         fields = {"call": ["tool", "params", "task", "context", "derived", "expect", "calls", "on_generalizing"],
                   "request": ["message", "context", "session_id", "profile", "language"], "answer": ["answers", "session_id"],
-                  "confirm": ["session_id", "card_id", "context", "monitor_answer", *review,
+                  "confirm": ["session_id", "card_id", "monitor_answer", *review,
                               "designer_reply", "designer_decision"],
                   "decline": ["session_id"], "status": ["session_id"]}
         assert tools["harness_confirm"].input_schema["required"] == ["session_id"]

@@ -27,8 +27,8 @@ PINS = {"Ft": 1, "Pt": 1}
 LIBRARY = "trusted library source"
 ORIGINAL = set("ArcOf AreaM2 ById CurveInfo DuplicateType Ft IdOf LevelByName LocationCurve LoopFrom LoopOf "
                "MaterialByName Mm OffsetLoop Pt SetSingleLayer TypeByName WallLines".split())
-VERSIONS = {"SetSingleLayer": 2, "OffsetLoopEach": 4, "OffsetLoopEachOn": 3, "UnionStatus": 6, "OuterBoundary": 7, "LinkedElements": 2,
-            "CircuitLoops": 2, "PlanFootprint": 2, "RoomLoops": 2, "BoundaryOffsetsMm": 2}
+VERSIONS = {"SetSingleLayer": 2, "OffsetLoopEach": 5, "OffsetLoopEachOn": 4, "UnionStatus": 6, "OuterBoundary": 7, "LinkedElements": 2,
+            "CircuitLoops": 2, "PlanFootprint": 2, "RoomLoops": 2, "BoundaryOffsetsMm": 3}
 ROOM_REFERENCE = dict(referenceM2=100.0, levelId=23, exteriorIds=list(range(101, 115)), width=200 / 304.8,
                       verticesMm=[[0, 0], [10000, 0], [10000, 10000], [0, 10000]])
 
@@ -38,6 +38,7 @@ SHIPPED_BODIES = {
     ("AreaM2", 1): "3caf5877c37a952e3f512cde7442bda27081fb19e5e0d689ea29a37ae0e037d9",
     ("BoundaryOffsetsMm", 1): "895aadd53cf655da429104651edeb051d7041a25c943f1fa38ad8570fe684005",
     ("BoundaryOffsetsMm", 2): "89a7f671c8d96c81290c75f2341dabb0eda9cb5c92e867c7951b3162b37faff9",
+    ("BoundaryOffsetsMm", 3): "bce6ab8ae43ef550b6562c2ab5bf8e19cceaefa57df43d85153ebc267e27739e",
     ("ById", 1): "c89addf452e7d7ad9b8f2094b8393e6e0951475d9ef4422962c27a7197de27b1",
     ("CircuitLoops", 1): "95e361818ea3cd4383f033e84805e5c30dfa5242e4db06f637ea8045acea3c4f",
     ("CircuitLoops", 2): "e4fb310378f390842e61d76470ad9427c5679e8cfe8eccaef87789491a370be5",
@@ -65,9 +66,11 @@ SHIPPED_BODIES = {
     ("OffsetLoopEach", 2): "08608a6f5bb77a3c67dcc40871e43a234ff761d213d168c0416bb7a482d64f37",
     ("OffsetLoopEach", 3): "9c0114d480fa13b3ba2b49c7f0988df1c978301169a0fb85040417a082ebed3f",
     ("OffsetLoopEach", 4): "9c0114d480fa13b3ba2b49c7f0988df1c978301169a0fb85040417a082ebed3f",
+    ("OffsetLoopEach", 5): "9c0114d480fa13b3ba2b49c7f0988df1c978301169a0fb85040417a082ebed3f",
     ("OffsetLoopEachOn", 1): "0fb09a4f3dd72cd7779997a5e63496e72c717dc4256f850d7f40efa1de0a8062",
     ("OffsetLoopEachOn", 2): "fd843af361b47871d201bf7088bc7cff6509875ab738f07df92d359dabf60c17",
     ("OffsetLoopEachOn", 3): "92949a8a9bc4ac826b5acd09c9b8983bc51c391dfc17dfc525996a69c304ad43",
+    ("OffsetLoopEachOn", 4): "aa52e7a9b1e38543ce5a345d8886fe9e6cb4e488c7fb2c11a7f19cdb8cbedabe",
     ("OffsetLoopOn", 1): "fd90af5727dcc3753b3d11b94f38815eabff71a2f4b87bacadbba29e88bd3b69",
     ("OuterBoundary", 1): "99f02b90a44c53e8886456493171f9b50d2819d48e292c4d06573b627ebbc4eb",
     ("OuterBoundary", 2): "deb55229c3c7625dcbfb8123d4d713a3cdf0d113a112d23ba7ae15504e5fb239",
@@ -204,7 +207,8 @@ def test_previous_defaults_keep_their_whole_dependency_graph():
     pins = dict.fromkeys(["ElementSolids", "LinkedElements", "FaceLoops", "Ft", "Mm", "LoopFrom", "PlanFootprint"], 1)
     for saved in (dict(pins, UnionStatus=4, OuterBoundary=5), dict(LoopFrom=1, RoomLoops=1, CircuitLoops=2, JoinLoop=1, Ft=1),
                   dict(OffsetLoopEach=2, OffsetLoop=1, Ft=1), dict(OffsetLoopEachOn=1, OffsetLoopOn=1, Ft=1),
-                  dict(BoundaryOffsetsMm=1, Mm=1)):
+                  dict(BoundaryOffsetsMm=1, Mm=1), dict(BoundaryOffsetsMm=2, Mm=1, LoopRoles=1),
+                  dict(OffsetLoopEach=4, OffsetLoopEachOn=3, OffsetLoopOn=1, Ft=1)):
         assert helpers.Source("", helpers.pinned(saved)).pins == saved
 
 
@@ -330,20 +334,56 @@ def test_any_plane_offsets_follow_winding_and_widths_come_from_the_right_documen
     assert "OfType<Arc>()" in checks.CHECKS["OffsetLoopEachOn"][0]
 
 
-def test_collinear_offsets_reject_unequal_neighbours_including_the_wraparound():
+def test_offset_bodies_against_standins(tmp_path):
+    """Compile the exact current and pinned C# locally when an SDK is already installed."""
+    import os
+    from pathlib import Path
+    import shutil
+    import subprocess
+
+    dotnet = shutil.which("dotnet")
+    if not dotnet:
+        pytest.skip("No local .NET SDK")
+    env = dict(os.environ, DOTNET_CLI_TELEMETRY_OPTOUT="1", DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE="1",
+               DOTNET_NOLOGO="1", DOTNET_CLI_HOME=str(tmp_path))
+    version = subprocess.run([dotnet, "--version"], cwd=tmp_path, capture_output=True, text=True, env=env)
+    if version.returncode or int(version.stdout.strip().split(".")[0]) < 6:
+        pytest.skip("Requires a local .NET 6 or newer SDK")
+    major = int(version.stdout.strip().split(".")[0])
+    (tmp_path / "NuGet.Config").write_text("<configuration><packageSources><clear/></packageSources></configuration>")
+    (tmp_path / "Test.csproj").write_text(f"""<Project Sdk="Microsoft.NET.Sdk">
+        <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net{major}.0</TargetFramework>
+        <UseSharedCompilation>false</UseSharedCompilation></PropertyGroup></Project>""")
+    functions = helpers.catalogue.resolve(["LoopOf", "OffsetLoopEach", "BoundaryOffsetsMm"])
+    old = helpers.catalogue.versions["OffsetLoopEachOn", 3].body.replace("OffsetLoopEachOn(", "Previous(")
+    template = Path(__file__).with_name("offset_standins.cs").read_text(encoding="utf-8")
+    code = template.replace("// HELPERS", helpers.Source(old, functions).code)
+    (tmp_path / "Program.cs").write_text(code, encoding="utf-8")
+    run = subprocess.run([dotnet, "run"], cwd=tmp_path, capture_output=True, text=True, env=env, timeout=60)
+    assert run.returncode == 0, run.stdout + run.stderr
+
+
+def test_collinear_offsets_and_non_overlapping_fixture_checks():
     from scripts import check_helpers as checks
 
     assert "OffsetLoopEachOn(loop, mm, XYZ.BasisZ)" in ITEMS["OffsetLoopEach"].body
-    body = ITEMS["OffsetLoopEachOn"].body
-    assert "(i+1) % edges.Length" in body and "mm[i] != mm[j]" in body
-    assert body.index("Collinear edges {i+1} and {j+1}") < body.index("CurveLoop.CreateViaOffset")
-    assert "{mm[i]} mm and {mm[j]} mm" in body and "require equal offsets" not in body
+    assert "Collinear edges" in helpers.catalogue.versions["OffsetLoopEachOn", 3].body
     for name in ("OffsetLoopEach", "OffsetLoopEachOn"):
         code = checks.CHECKS[name][0]
-        assert "100,200" in code and f"{name}(split,widths" in code and "Collinear edges 1 and 2" in code
-        assert "100 mm and 200 mm" in code
-        for phrase in ("wall width changes", "outer face needs a step", "Do NOT make the offsets equal"):
-            assert phrase in code and phrase in body
+        assert "100,0" in code and f"{name}(split,widths" in code and "stepped.Count() != 6" in code
+    req = checks.request("non_overlapping_slabs", "fixture")
+    source = helpers.Source(req["code"], helpers.catalogue.resolve(req["uses"]))
+    assert req["probe"] and len(source.code) <= cards.COMBINED_CHARS
+    assert sandbox.review(source.code) == (True, []) and not written_code.probe_careful(source)
+    assert not written_code._too_long(source.body, probe=True) and not written_code._probe_effect(source.code)
+    for part in ("SpatialElementBoundaryLocation.Center", '"exterior", circuits.loops', "OffsetLoopEach(loop, mm)",
+                 "BooleanOperationsType.Union", "BooleanOperationsType.Intersect", "OffsetLoop(outline"):
+        assert part in source.body
+    value = dict(shared=18, areasM2=[10] * 7, outlineM2=70.01, overlapsM2=[0] * 21)
+    assert checks.matches(value, "slabs")
+    for changes in (dict(shared=0), dict(areasM2=[10] * 6), dict(outlineM2=70.011), dict(overlapsM2=[0] * 20),
+                    dict(overlapsM2=[0] * 20 + [0.001]), dict(areasM2=[float("nan")] * 7)):
+        assert not checks.matches(value | changes, "slabs")
 
 
 def test_room_sources_follow_tolerant_joins_and_offsets_explain_holes():
@@ -1090,7 +1130,10 @@ async def test_probe_dependency_order_limits_and_errors(server, compiling, revit
         assert (await call(client, "code", **dict(args, code="//\n" + body)))["code"] == "code_too_long"
         huge = ITEMS["Pt"].model_copy(update={"body": ITEMS["Pt"].body + " " * cards.COMBINED_CHARS})
         monkeypatch.setitem(helpers.catalogue.versions, ("Pt", 1), huge)
-        assert (await call(client, "code", **args))["code"] == "code_too_long"
+        over = await call(client, "code", **args)
+        assert over["code"] == "code_too_long" and str(cards.COMBINED_CHARS) in over["text"]
+        assert f"Pt {len(huge.body)}" in over["text"] and f"Ft {len(ITEMS['Ft'].body)}" in over["text"]
+        assert over["text"].index("Pt ") < over["text"].index("Ft ")
         assert len(checked(revit)) == 1
 
 
@@ -1248,6 +1291,8 @@ async def test_writer_and_twelve_helper_monitor(monitored, model, level_counts):
     async with connect(host, accepting([])) as client:
         too_large = await call(client, "code", **dict(REQUEST, uses=largest[:12], code=code))
         assert too_large["code"] == "code_too_long" and not model.requests
+        for item in helpers.catalogue.resolve(largest[:12]):
+            assert f"{item.name} {len(item.body)}" in too_large["text"]
         done = await call(client, "code", **dict(REQUEST, uses=names, code=code))
         spec = cards.CodeSpec.model_validate(done["card"]["spec"])
         request = model.requests[0]

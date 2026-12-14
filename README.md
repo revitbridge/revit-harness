@@ -14,9 +14,9 @@ To find out whether an install works, run `revit-harness doctor` (see [Verify an
 | Direct MCP route, ask mode, structured calls, written code with checks | released in 0.2.0 | - | - |
 | Delegate route | experimental | - | No runs with real calling agents |
 | Calling clients | in this branch, tested | Tuned and measured with two agents, a desktop agent that shows no forms and Codex | Antigravity ran through the 0.2.0 route. It has not been optimised or measured for this version. Expect slower or less reliable runs there. |
-| Chat approval, unattended mode with the monitor, mode choice at startup, designer review of tools | in this branch, tested | Unattended runs on one desktop client that shows no forms | Form clients covered by tests only |
+| Chat approval, unattended mode with the monitor, mode choice at startup, designer review of tools | in this branch, tested | Unattended runs on one desktop client that shows no forms | The harness cannot prove a chat-relayed reply came from the designer. The policy checks reduce this risk but cannot eliminate it. Form clients covered by tests only. |
 | Base helpers (catalogue and pins) | in this branch, tested | Checks pass on Revit 2026 (2026.5) | Revit 2024 and 2025 not verified |
-| Room, face and plan circuit loops, offsets | in this branch, tested | Checks pass on Revit 2026.5 | Merge verified only with a room separation line in the project. Plan topology misses elements created in the same uncommitted change. |
+| Room, face and plan circuit loops, offsets | in this branch, tested | Earlier checks passed on Revit 2026.5 | Stepped offsets and non-overlapping slabs still need a real fixture run. Merge verified only with a room separation line in the project. Plan topology misses elements created in the same uncommitted change. |
 | Outer-boundary helpers (`UnionStatus`, `OuterBoundary`, `PlanFootprint`, `ElementSolids`, `LinkedElements`) | experimental, advice only | Reliable only for a plain ring of walls and columns | Unreliable with interior partitions, U or courtyard plans and wall-to-column gaps. Linked models not verified (no linked test model). |
 | Revit dialogs read from outside the process and answered under a grant | in this branch, tested | Fake windows only | No real dialog verified. The known dialog table covers the save reminder in English and Chinese. |
 | Background rewrite of single-use tools (`generalize`) | in this branch, not verified | - | No real run |
@@ -795,6 +795,11 @@ Use a base helper inside `harness_code` by listing its name in `uses`.
 For a read, set `probe: true`. With `--no-chat-approval` the earlier
 listing and call diagnostics are unchanged.
 
+The 32,000-character source limit includes every resolved helper once.
+`OuterBoundary` v7 and its dependencies take 28,392 characters including
+the eight separating newlines. If combined code is too long, `code_too_long`
+lists the helper body sizes, largest first.
+
 For a whole slab, see the advisory `outer-boundary` guide in
 `harness_tools` with `kind: guides`. Experimental `UnionStatus` v6 probes
 contacts. Only exact touch or overlap counts. Without a union the probe
@@ -826,12 +831,19 @@ and length. Longer gaps still cause their components to be skipped.
 
 For a room, `RoomLoops` v2 joins within 0.1 mm and returns `outerLoop`
 flags parallel to the loops. Pass the room's loops and the zero-based
-loop index to `BoundaryOffsetsMm` v2. It returns `mm` in edge order and
+loop index to `BoundaryOffsetsMm` v3. It returns `mm` in edge order and
 `outerLoop` for that loop. "Outer" means away from the loop's own
 interior. For a hole (`outerLoop = false`) this is toward the room.
-For unequal offsets on adjacent collinear lines, the exception names both
-edges (numbered from one) and offsets in mm. The wall width changes there.
-Step the outer face at that point. Do not make the offsets equal.
+
+For one slab per enclosure, ask whether slabs should overlap under shared
+walls if the request leaves this open. The benchmark splits shared walls
+at their centre lines. Pass all the `CircuitLoops` centre-line figures
+(one outer ring each) to `BoundaryOffsetsMm` with `to="exterior"` and the
+index and source IDs of the current loop. The result uses half the wall
+width on exterior spans and zero on shared spans. Split edges at changes
+in sharing. `OffsetLoopEach` v5 and `OffsetLoopEachOn` v4 insert a perpendicular
+step where collinear offsets differ. Check total slab area against the
+building outline and check every pair for overlap.
 
 Each supplied parameter or default can use up to 4000 characters as JSON.
 Each call, including one entry in a batch, can use up to 16000 across its
@@ -1392,7 +1404,9 @@ still applies.
 With `revit-harness mcp`, approval in chat is the default fallback for
 `--confirm ask --route direct`. It applies only if the client cannot show the
 approval form or answers it without showing it. **The calling agent relays
-approval. The harness cannot verify a person typed it.** Use this fallback
+approval. The harness cannot prove a chat-relayed reply came from the
+designer.** The checks below reduce the risk of a fabricated reply but
+cannot eliminate it. Use this fallback
 only with a client and agent you trust to ask the designer.
 
 Owners who want writes refused on clients that show no form can start the
@@ -1425,20 +1439,28 @@ Only when the client explicitly forbids approval questions may the agent
 choose unattended on its own. Quote the policy in `policy` and set `shown`
 to true after displaying the notice. The harness records this statement
 but cannot verify display. Status gives `mode`, `mode_by`, `mode_at`,
-`mode_shown` and the current ticket. A designer reply can switch modes at
-any time. Policy alone cannot override ask.
+`mode_shown` and the current ticket. Policy alone cannot override ask.
+
+When `mode_by` is `agent:policy`, this client declared that it does not ask
+the designer. For the rest of the connection, attempts to relay a mode
+switch, a personal card decision, a dialog answer or a tool review return
+`policy_connection`. The designer starts a new connection to approve in person.
+In any mode, a personal reply containing the stored policy quote is invalid
+even with different casing, whitespace or extra text.
 
 Mode selection authorizes no write. For unattended confirmation after
 `ask_in_chat`, use `harness_confirm` with `session_id`, `card_id`,
-`designer_decision: "autonomy"` and the same policy quote or mode reply
-in `designer_reply`. Before settlement, the card still waits for a chat
-answer and autonomy returns `mode_required`.
+and `designer_decision: "autonomy"`. The harness ignores any `designer_reply`
+on that confirmation. Each monitored run records `mode_by` and the redacted
+policy quote or designer's mode reply from the connection in `autonomy_policy`.
+Before settlement, autonomy returns `mode_required`. Supply optional `context`
+when proposing a change with `harness_call` or `harness_code`. Chat confirmation
+rejects `context` before consuming the ticket.
 
-While unattended, personal chat approvals, dialog answers and tool reviews
-return `mode_required`. First switch to `ask` with `harness_mode` and the
-designer's own reply. Then obtain their separate decision. The connection's
-recorded policy quote cannot stand in for a personal reply, even after a
-mode switch.
+When the designer chose unattended mode, personal chat approvals, dialog
+answers and tool reviews return `mode_required`. First switch to `ask`
+with `harness_mode` and the designer's own reply. Then obtain their
+separate decision.
 
 For personal approval, show the full card text, offer only `ask_options`
 and wait. Pass the designer's choice in `designer_decision` with their

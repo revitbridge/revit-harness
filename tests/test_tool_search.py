@@ -39,6 +39,8 @@ def before_t62(tools):
             assert rule in tool.description
             tool.description = tool.description.replace(rule, "Only the designer approves a write.")
         props = tool.output_schema["properties"]
+        if tool.name in ("harness_call", "harness_code", "harness_confirm"):
+            assert props.pop("mode_by")["enum"] == [None, "designer", "agent:policy"]
         assert props.pop("mode_notice") == {"type": "string", "maxLength": 600}
         assert props.pop("mode_ticket") == {"type": "string"}
         assert props.pop("mode_pending") == {"type": "boolean"}
@@ -119,7 +121,8 @@ def before_t45(tools):
         props = tool.output_schema["properties"]
         assert props.pop("notice") == {"type": "string"}
         if tool.name in ("harness_call", "harness_code", "harness_confirm"):
-            assert inputs.pop("context")["maxLength"] == 1500
+            if tool.name != "harness_confirm" or "designer_reply" not in inputs:
+                assert inputs.pop("context")["maxLength"] == 1500
             assert props.pop("question") == {"type": "string", "maxLength": 300}
             assert props.pop("monitor_notes") == {"type": "array", "maxItems": 3,
                                                   "items": {"type": "string", "maxLength": 200}}
@@ -127,6 +130,13 @@ def before_t45(tools):
                 "destructive", "out_of_scope", "irreversible", "mismatch", "unsafe_code"]
         if tool.name == "harness_confirm":
             assert inputs.pop("monitor_answer")["maxLength"] == 800
+            if "designer_reply" in inputs:
+                assert "context" not in inputs
+                previous = fixture("mcp_direct_protocol.json")["inputs"][tool.name]["properties"]
+                for key, wording in (("designer_reply", "Ignored for autonomy."),
+                                     ("designer_decision", "use autonomy without designer_reply.")):
+                    assert wording in inputs[key]["description"]
+                    inputs[key]["description"] = previous[key]["description"]
         if tool.name == "harness_code":
             uses = inputs.pop("uses")
             assert uses["maxItems"] == 12 and uses["items"] == {"type": "string"}

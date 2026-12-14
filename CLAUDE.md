@@ -139,10 +139,10 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   rejections for a code tool name on this connection, require a designer
   decision for further cards under that name. Do not group built-in calls
   by target.
-  `harness_call`, `harness_code` and `harness_confirm` accept optional
+  `harness_call` and `harness_code` accept optional
   `context` of up to 1,500 characters describing intent, chat decisions
-  and sources. Bind the redacted text to the card ID. Changing the account
-  at confirmation issues a new ID and requires fresh confirmation. Put
+  and sources. Bind the redacted text to the card ID. Reject context on
+  chat confirmation before consuming the ticket. Put
   it after host facts as `caller's account (not verified)`. Neither it
   nor an answer authorizes a write, overrides host facts or grants access.
   Under autonomy or a wide grant suggest adding missing context.
@@ -633,23 +633,27 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   the designer's answer in `designer_reply` for ask or unattended. Only an
   explicit no-ask policy quoted in `policy` with `shown: true` can replace
   the initial reply for unattended. Record the statement without claiming
-  to verify display. Announce the mode in chat. Switching modes requires
-  the designer's reply and clears the old grant. Offer only ask and say why
+  to verify display. Announce the mode in chat. A policy-set connection refuses
+  relayed mode changes, card decisions, dialog answers and tool reviews with
+  `policy_connection` for its lifetime. Personal approval requires a new
+  connection. A designer-set mode can change on the designer's reply and
+  clears the old grant. Offer only ask and say why
   when autonomy is unavailable. Reads and probes stay available.
-  While unattended, refuse personal chat decisions on cards, dialogs and
+  While unattended by designer choice, refuse personal chat decisions on cards, dialogs and
   tool reviews with `mode_required`. Require a switch to ask first. A recorded
-  policy quote never counts as a personal answer, even after switching.
+  policy quote anywhere in a personal reply invalidates it after case and whitespace folding.
   In ask or unsettled mode, ask the designer about pending tools. Reissue
   stale review tickets with the current rows.
   Only settled unattended mode permits `designer_decision: "autonomy"` after
-  `ask_in_chat`. Repeat the mode reply or policy quote in `designer_reply`.
+  `ask_in_chat`. Ignore `designer_reply` on autonomy confirmations. Record
+  `mode_by` and the redacted mode reply or policy quote from the connection.
   Require chat grants, a configured monitor and no
   `--no-autonomy`. Keep the redacted policy quote in the result and
   history. The monitor receives a fixed instruction to judge the change
   and never receives the policy quote. It must approve the exact first card and each
   renewal, then every further unattended card. Require `expect` for code and writing user tools,
   including each such batch entry. A rejection requires a personal answer.
-  After monitor unavailability allow at most two identical autonomy
+  After monitor unavailability allow at most two further autonomy
   confirmations on that connection for the same pending card and prompt.
   Each needs a valid ticket and fresh review. Retrying a later card still
   spends the existing grant. Otherwise require a personal answer. Agent

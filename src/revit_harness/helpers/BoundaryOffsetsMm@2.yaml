@@ -1,0 +1,42 @@
+name: BoundaryOffsetsMm
+version: 2
+status: experimental
+signature: "(List<double> mm, bool outerLoop) BoundaryOffsetsMm(Document d, IList<ElementId> segmentSources, string to, IList<CurveLoop> loops, int loopIndex, IList<ElementId> linkElementIds = null, IList<string> warnings = null)"
+summary: "Experimental: compute wall face offsets by half the wall width from centre lines, with outer away from each loop's own interior and toward the room for a hole."
+returns: "Signed mm in segment order and outerLoop (false for a hole). Outer goes away from the loop's own interior, toward the room for a hole. Supply one room's loops and a zero-based loopIndex."
+units: "Offsets in mm from the wall centre line. Unresolved links give 0 mm and a message in warnings."
+tags: [outer, face, wall, width, offsets, inner, centre, center, links, boundary]
+applies_when: ["Outer face wall width offsets", "Move Centre or Center circuit edges to wall faces"]
+not_for: ["Offsets starting at a finish or core face"]
+needs: [Mm, LoopRoles]
+body: |-
+  (List<double> mm, bool outerLoop) BoundaryOffsetsMm(Document d, IList<ElementId> segmentSources, string to, IList<CurveLoop> loops, int loopIndex, IList<ElementId> linkElementIds = null, IList<string> warnings = null)
+  {
+    if (d == null || segmentSources == null) throw new ArgumentException("Supply a document and segment source ids.");
+    if (loops == null || loopIndex < 0 || loopIndex >= loops.Count || loops[loopIndex].Count() != segmentSources.Count)
+        throw new ArgumentException("Supply the room loops, a valid index and one source per edge of that loop.");
+    if (linkElementIds != null && linkElementIds.Count != segmentSources.Count)
+        throw new ArgumentException("Supply linked ids in the same order and count as segment sources.");
+    int sign = to switch { "outer" => 1, "centre" => 0, "inner" => -1,
+        _ => throw new ArgumentException("Choose outer, centre or inner.") };
+    var offsets = new List<double>();
+    for (int i = 0; i < segmentSources.Count; i++)
+    {
+        var id = segmentSources[i];
+        var linked = linkElementIds?[i];
+        bool hasId = linked != null && linked != ElementId.InvalidElementId;
+        var element = id == null || id == ElementId.InvalidElementId ? null : d.GetElement(id);
+        if (element is RevitLinkInstance || hasId)
+        {
+            element = hasId ? (element as RevitLinkInstance)?.GetLinkDocument()?.GetElement(linked) : null;
+            if (element == null)
+                warnings?.Add($"Segment {i+1} could not resolve link {id?.Value} element {linked?.Value}. Used 0 mm.");
+        }
+        offsets.Add(element is Wall wall ? sign * Mm(wall.Width) / 2 : 0);
+    }
+    return (offsets, LoopRoles(loops)[loopIndex]);
+  }
+example: |-
+  var warnings = new List<string>();
+  var result = BoundaryOffsetsMm(document, row.Select(s => s.id).ToList(), "outer", roomLoops, i, row.Select(s => s.linkElementId).ToList(), warnings);
+  return new { result.mm, result.outerLoop, warnings };

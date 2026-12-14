@@ -112,7 +112,7 @@ async def test_only_the_owner_can_disable_the_chat_protocol(server, capsys):
             field = enabled[name].input_schema["properties"]["designer_reply"]
             assert field["type"] == "string" and (field["minLength"], field["maxLength"]) == (1, 400)
             properties = enabled[name].input_schema["properties"]
-            assert set(properties) == set(tool.input_schema["properties"]) | {"designer_reply", "designer_decision"}
+            assert set(properties) == (set(tool.input_schema["properties"]) - {"context"}) | {"designer_reply", "designer_decision"}
             assert properties["designer_decision"]["enum"] == ["once", "conversation", "autonomy"]
             assert mcp_server.AUTONOMY_HELP in properties["designer_decision"]["description"]
             assert properties["designer_decision"]["default"] == "once"

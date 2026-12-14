@@ -19,7 +19,7 @@ GUIDE = guides.catalogue["reference-geometry"]
 
 def test_outer_boundary_is_an_optional_separate_guide():
     outer = guides.catalogue["outer-boundary"]
-    assert GUIDE.version == 6 and outer.version == 5
+    assert GUIDE.version == 7 and outer.version == 5
     assert any("inner ring" in r and "unread" in r for r in outer.rules)
     assert any("outerLoop false" in r and "toward the room" in r for r in GUIDE.rules)
     assert any("top footprint" in r and "full-height opening" in r for r in outer.rules)
@@ -75,8 +75,9 @@ def test_geometry_guide_distinguishes_circuits_from_wall_figures():
     for phrase in ("room separation lines", "segment's source", "mergeAcrossSeparation", "inner face",
                    "centre line", "outer face", "BoundaryOffsetsMm", "OffsetLoopEach", "wall's width",
                    "winding", "plane normal", "8 circuits", "7 wall figures", "boundary location", "areas",
-                   "wall width changes", "outer face needs a step", "Do NOT make the offsets equal",
-                   "both edges and both offsets in mm"):
+                   "overlap under shared walls", "Ask the designer if unclear", "designer's benchmark",
+                   'all CircuitLoops at Center', 'to="exterior"', "0 on shared edges", "collinear offsets",
+                   "total slab area equals the building outline area", "pairwise overlap is zero"):
         assert phrase in " ".join(GUIDE.rules)
 
 
