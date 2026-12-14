@@ -191,6 +191,8 @@ def _messages(operation, brief, target, *, autonomous=False):
             del data["probes"]
         elif "last_result" in data:
             del data["last_result"]
+        elif "previous_failure" in data:
+            del data["previous_failure"]  # Optional history must never block a new card.
         else:
             return None
 
@@ -331,14 +333,14 @@ async def ask(operation, brief, *, budget=MONITOR_SECONDS, session_id=None, turn
             return answer, cause
 
 
-def review_brief(spec, tool, why, session, *, planner=False, prior_probes=(), dropped=None):
+def review_brief(spec, tool, why, session, *, planner=False, prior_probes=(), previous=None):
     """Keep the requested task and the complete proposed change ahead of optional host history."""
     result = {"task": spec.task}
     if planner and session.request_text:
         result["designer_request"] = session.request_text
     result.update(_card_facts(spec, tool, why))
-    if dropped:
-        result["previous_failure"] = dropped[0] if len(dropped) == 1 else dropped
+    if previous:
+        result["previous_failure"] = previous[0] if len(previous) == 1 else previous
     for record in reversed(session.executions):
         if not record.get("probe") and record["tool"] == tool:
             result["last_result"] = shown_execution(record)

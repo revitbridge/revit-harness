@@ -21,7 +21,7 @@ READ_SECONDS = 1.95  # Leave room to deliver the result within two seconds.
 CLOSE_SECONDS = 5.
 _workers = threading.BoundedSemaphore(4)  # A hung provider must not exhaust the executor.
 
-# Match a specific Revit caption AND a complete control label. Never infer from
+# Match a specific Revit caption AND a complete first line. Never infer from
 # position, a substring, the message body or generic Win32 control IDs.
 KNOWN = {
     "project not saved recently": {
@@ -35,7 +35,30 @@ KNOWN = {
         "do not save and set reminder intervals": "dismiss",
         "cancel": "dismiss",
     },
+    "最近没有保存项目": {
+        "保存项目": "saves",
+        "保存项目并设置提醒间隔": "saves",
+        "不保存文件且设置提醒间隔": "dismiss",
+        "取消": "dismiss",
+    },
 }
+CANCEL = {"cancel", "close", "取消", "关闭"}
+
+
+def _caption(text):
+    return text.strip().rstrip(" \t.,:;!?\u2026\u3002\uff0c\uff1a\uff1b\uff01\uff1f").casefold()
+
+
+def known_dialog(title):
+    return _caption(title) in KNOWN
+
+
+def _classify(table, button):
+    if button.window_close:
+        return "cancel"
+    label = _caption(button.text.strip().splitlines()[0])
+    # The reminder's explicit dismiss rows take precedence over generic cancellation.
+    return table.get(label, "cancel" if label in CANCEL else "unknown")
 
 
 @dataclass(frozen=True)
@@ -53,6 +76,7 @@ class Button:
     text: str
     enabled: bool
     invoke: Callable  # Private, usable only on the worker that found it.
+    window_close: bool = False
 
 
 @dataclass
@@ -111,12 +135,15 @@ def _describe(port, window, stack, clean):
             labels = texts or labels
         except Exception:
             buttons = []
+    if reader := getattr(port, "close_control", None):
+        if close := reader(window):
+            buttons = [*buttons, close]
     if len(buttons) > 64 or any(not b.text.strip() for b in buttons):
         buttons = []
     title = clean(window.title)[:300]
-    table = KNOWN.get(window.title.strip().casefold(), {})
+    table = KNOWN.get(_caption(window.title), {})
     choices = [{"index": i, "text": clean(b.text)[:300], "enabled": window.enabled and b.enabled,
-                "class": table.get(b.text.strip().casefold(), "unknown")} for i, b in enumerate(buttons, 1)]
+                "class": _classify(table, b)} for i, b in enumerate(buttons, 1)]
     record = {"process_id": window.pid, "title": title, "text": clean("\n".join(labels))[:1000],
               "choices": choices, "dialog_digest": _hash([title, choices])}
     if not choices:
@@ -161,7 +188,7 @@ class Dialogs:
                 record, buttons = _describe(port, v, stack, clean)
                 if scan.record is None:
                     scan.record = record
-                    scan.target = (v.pid, v.hwnd, _hash([v.title, [b.text for b in buttons]]))
+                    scan.target = (v.pid, v.hwnd, _hash([v.title, [(b.text, b.window_close) for b in buttons]]))
                     controls.extend(buttons)
                 else:
                     scan.record.setdefault("others", []).append(record)
@@ -285,6 +312,8 @@ class Win32:
         self.caption = _function(u, "GetWindowTextW", c.c_int, w.HWND, w.LPWSTR, c.c_int)
         self.kind = _function(u, "GetClassNameW", c.c_int, w.HWND, w.LPWSTR, c.c_int)
         self.style = _function(u, "GetWindowLongW", w.LONG, w.HWND, c.c_int)
+        self.system_menu = _function(u, "GetSystemMenu", w.HMENU, w.HWND, w.BOOL)
+        self.menu_state = _function(u, "GetMenuState", w.UINT, w.HMENU, w.UINT, w.UINT)
         self.child = _function(u, "IsChild", w.BOOL, w.HWND, w.HWND)
         self.send = _function(u, "SendMessageTimeoutW", c.c_ssize_t, w.HWND, w.UINT, w.WPARAM, w.LPARAM,
                               w.UINT, w.UINT, c.POINTER(c.c_size_t))
@@ -362,6 +391,23 @@ class Win32:
 
                 buttons.append(Button(text, bool(self.enabled(hwnd)), click))
         return labels, buttons
+
+    def close_control(self, window):
+        # Only the window's own enabled SC_CLOSE command. Never infer it from a glyph or position.
+        hwnd = window.hwnd
+
+        def available():
+            if (self.pid(hwnd) == window.pid and self.visible(hwnd) and self.enabled(hwnd)
+                    and self.style(hwnd, -16) & 0x80000):  # WS_SYSMENU
+                menu = self.system_menu(hwnd, False)
+                return menu and not self.menu_state(menu, 0xF060, 0) & 3  # disabled, grayed or absent
+
+        def invoke(ready):
+            if available() and ready():
+                self.send(hwnd, 0x0112, 0xF060, 0, 0x0002, 500, None)  # WM_SYSCOMMAND
+
+        if available():
+            return Button("Close", True, invoke, window_close=True)
 
     def automation(self, window, stack):
         return _Automation(stack).children(window)

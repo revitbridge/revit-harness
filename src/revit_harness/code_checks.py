@@ -1,10 +1,12 @@
 """Count expectations on an approved code or user tool call, including its single ledger record."""
 from collections import Counter
 
+from revit_bridge.execution import document_info
 from revit_bridge.snapshot.query import CATEGORY_RE
 from revit_bridge.validators import Check, ValidationReport, ValidatorError, get_validator
 
 from revit_harness.cards import Added, Deleted
+from revit_harness.call_timing import ExecutionTiming
 from revit_harness.document_changes import document_changes, document_state
 from revit_harness.read_client import ClientAdapter, StampedClient
 
@@ -12,6 +14,27 @@ from revit_harness.read_client import ClientAdapter, StampedClient
 def expected_counts(spec):
     return [{"category": item.category, "expected": item.added if isinstance(item, Added)
              else -item.deleted if isinstance(item, Deleted) else 0} for item in spec.expect or ()]
+
+
+async def failure_fingerprint(client, document_id):
+    """Collect only document metadata and levels on a legacy bridge, after the failed check."""
+    try:
+        info = await document_info(StampedClient(client, expected=document_id), [])
+        return info.get("fingerprint")
+    except Exception:
+        return None  # Missing evidence makes the reminder stale. Keep the execution verdict.
+
+
+def failure_stale(record, spec, history):
+    """Use the card's observation and bounded journal only. Never re-execute to verify a warning."""
+    if record["document_id"] != spec.snapshot_document_id:
+        return True
+    revision = record.get("revision")
+    if not revision:
+        return not record.get("fingerprint") or record["fingerprint"] != spec.snapshot_fingerprint
+    state = spec.snapshot_document_state
+    return (not state or state.watch_id != revision["watch_id"] or state.document_id != record["document_id"]
+            or not history.verifies_write(state, revision["since"], revision["change_seq"]))
 
 
 async def _added_categories(client, writes, before, after):
@@ -91,11 +114,17 @@ class CountedCode(ClientAdapter):
             return await self.client.send_code(code, *args, **kwargs)
         self.pack_dispatch = False
         validator = get_validator("count_delta")
+        # The gate was consumed before these samples. Only the body is a sent write.
+        gate = ExecutionTiming.current.get()
+        if gate:
+            gate.dispatching = False
         try:
             before = [await validator.before(self.client, self.spec, cfg) for cfg in self.configs]
         except Exception as exc:
             self.error = "validator_before_failed"
             raise ValidatorError("Could not read the starting category counts. No code ran.") from exc
+        if gate:
+            gate.dispatching = True
         reply = await self.client.send_code(code, *args, **kwargs)
         if not reply.success:
             return reply

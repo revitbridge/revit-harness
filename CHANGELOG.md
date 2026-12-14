@@ -8,8 +8,16 @@
   three notes. Status counts shortened replies in `monitor.trimmed`.
   A malformed verdict gets one retry, as for a timeout.
 - Failed count checks report up to five changed categories when known.
-  If a later card for the same tool drops a failed check, the caller gets
-  a hint and the monitor sees the earlier failure.
+  The next card and monitor brief show the earlier failure even when
+  the check stays in place. The process remembers 20 tool and document
+  pairs, flags stale evidence and never retries the write.
+- The dialog reader recognises the Chinese save reminder and exact cancel
+  choices on unfamiliar dialogs. Client-policy autonomy returns permitted
+  choices or stops without waiting for a person. A ten-second connection
+  cache avoids repeated bridge delays.
+- A good write no longer hides earlier unverified writes on the connection.
+  Only a personal dialog answer in chat can clear them. Status lists the
+  last five, and dialog answers and report rows show `saved` and the count.
 - The monitor checks safety and consistency. The caller owns input values
   and can correct or confirm them before execution. Rejections require
   `destructive`, `out_of_scope`, `irreversible`, `mismatch` or `unsafe_code`.

@@ -25,6 +25,10 @@ pytestmark = pytest.mark.anyio
 REMINDER = "Project Not Saved Recently"
 LABELS = ["Save the project", "Save the project and set reminder interval",
           "Do not save and set reminder interval", "Cancel"]
+ZH_TITLE = "最近没有保存项目"
+ZH_LABELS = ["保存项目", "保存项目并设置提醒间隔", "不保存文件且设置提醒间隔", "取消"]
+CANCELLATIONS = ["CANCEL", "cLoSe", "取消", "关闭"]
+UNKNOWN = ["OK", "Yes", "No", "确定", "是", "否", "Retry", "Ignore", "Cancel all", "Close and save", "X"]
 REASON = "Keep the approved changes on disk before continuing."
 MAIN = Window(1, 42, "Autodesk Revit 2026 - Project1.rvt - Plan", enabled=False)
 POPUP = Window(2, 42, REMINDER, owner=1)
@@ -78,6 +82,111 @@ async def status(client):
 async def answer(client, record, choice=1, **kwargs):
     return await call(client, "dialog", **dict({"action": "answer", "choice": choice, "reason": REASON,
                                                "dialog_digest": record["dialog_digest"]}, **kwargs))
+
+
+@pytest.mark.parametrize("use_uia", [False, True])
+async def test_reminder_first_line_exact_labels_and_window_close(use_uia):
+    tree = Tree()
+    tree.use_uia = use_uia
+    tree.roots[0] = replace(POPUP, title="  " + ZH_TITLE + "\u3002 ")
+    tree.labels = ["  " + label + "\uff1a  \r\nMore details" for label in ZH_LABELS]
+    tree.labels += ["Close", "Save", ZH_LABELS[0] + " extra"]
+    dialogs = Dialogs(tree)
+    choices = (await dialogs.read()).record["choices"]
+    assert [c["class"] for c in choices] == ["saves", "saves", "dismiss", "dismiss", "cancel", "unknown", "unknown"]
+    assert [c["text"] for c in choices] == tree.labels
+    tree.roots[0] = replace(POPUP, title=REMINDER + "...")
+    tree.labels = ["  " + label + "!\nDescription" for label in LABELS]
+    assert [c["class"] for c in (await dialogs.read()).record["choices"]] == ["saves"] * 2 + ["dismiss"] * 2
+    tree.roots[0] = replace(POPUP, title="Extra " + ZH_TITLE)
+    tree.labels = [label + "\nContinue?" for label in CANCELLATIONS] + UNKNOWN + ZH_LABELS[:3]
+    tree.close_control = lambda window: Button("X", True, lambda ready: None, window_close=True)
+    choices = (await dialogs.read()).record["choices"]
+    assert [c["class"] for c in choices] == ["cancel"] * 4 + ["unknown"] * (len(UNKNOWN) + 3) + ["cancel"]
+
+
+@pytest.mark.parametrize("scope", [None, "chat", "project", "autonomy"])
+async def test_cancel_unknown_dialog_warns_and_records_without_guessing(monitored, conversations, scope):
+    host = monitored()
+    tree = attach(host)
+    tree.roots[0] = replace(POPUP, title="Resolve conflicts")
+    tree.text = "A duplicate type was found."
+    tree.labels = ["OK", "确定", "Cancel\nAbandon the operation", "Close"]
+    tree.disabled.add(4)
+    async with designer(host, choose([], 0), uris=[URI]) as client:
+        state = conversations[-1]
+        if scope == "project":
+            await call(client, "status")
+            host.project_grants.allow(state.project, "test")
+        else:
+            state.conversation_grant = scope
+        record = await status(client)
+        for index in (1, 2):
+            response = await answer(client, record, index)
+            if scope == "autonomy":
+                assert response["code"] == response["stop_code"] == "dialog_needs_person"
+                assert "ask_in_chat" not in str(response)
+                assert response["permitted_choices"] == [record["choices"][2]]
+                assert "Cancel" in response["next"] and "Close" not in response["next"]
+                assert "Do not wait or poll" in response["next"] and state.dialog_ticket is None
+            else:
+                assert response["code"] == "ask_in_chat"
+            assert not tree.clicks
+        result = await answer(client, record, 3)
+        if not scope:
+            assert result["code"] == "ask_in_chat" and not tree.clicks
+            return
+        assert result["success"] and not result["saved"] and result["unverified_writes"] == 0
+        assert all(s in result["text"] for s in ("not recognised", record["title"], tree.text, "abandoned"))
+        assert "Check" in result["next"] and "state" in result["next"] and tree.clicks == [(2, 3)]
+        ledger, = host.h.ports.revit.ledger.recent()
+        row, = (await call(client, "status"))["unattended_report"]["runs"]
+        assert row["class"] == ledger["params"]["class"] == "cancel"
+        assert row["dialog_text"] == tree.text and not row["saved"] and row["unverified_writes"] == 0
+
+
+@pytest.mark.parametrize("case", ["ambiguous", "unreadable", "limit", "budget", "unknown", "unverified", "pending"])
+async def test_autonomy_stops_without_a_person_even_on_limits(monitored, conversations, case):
+    host = monitored()
+    tree = attach(host)
+    tree.roots[0] = replace(POPUP, title=ZH_TITLE)
+    tree.labels = ZH_LABELS.copy()
+    async with connect(host) as client:
+        state = conversations[-1]
+        if case == "pending":
+            await call(client, "call", tool="create_wall", params=WALL)
+        record = await status(client)
+        state.conversation_grant = "autonomy"
+        if case == "ambiguous":
+            tree.roots.append(replace(MAIN, pid=57, hwnd=8))
+        if case == "unreadable":
+            tree.labels = []
+        if case == "limit":
+            state.dialog_times.extend([host.h.ports.clock.monotonic()] * 5)
+        if case == "budget":
+            host.granted_runs = mcp_server.MAX_GRANTED_RUNS
+        if case == "unknown":
+            tree.labels = UNKNOWN
+        if case == "unverified":
+            state.connection_id.unverified("a_tool", "expect_mismatch")
+        current = await call(client, "dialog", action="status")
+        record = current["revit_dialog"] if case != "ambiguous" else record
+        rejected = await answer(client, record)
+        assert rejected["revit_dialog"] == current["revit_dialog"]
+        assert rejected["code"] == "dialog_needs_person" and "ask_in_chat" not in rejected
+        assert "stop the task" in rejected["next"] and "unfinished work" in rejected["next"]
+        assert "Do not wait or poll" in rejected["next"] and not rejected["saved"]
+        assert not tree.clicks and state.dialog_ticket is None
+        if case in ("unverified", "pending"):
+            assert rejected["permitted_choices"] == record["choices"][2:]
+            assert all(name in rejected["next"] for name in ZH_LABELS[2:])
+            forged = await answer(client, record, designer_reply="Save")
+            assert forged["code"] == "dialog_needs_person" and not tree.clicks
+            dismissed = await answer(client, record, 3)
+            assert dismissed["success"] and not dismissed["saved"]
+            assert dismissed["unverified_writes"] == int(case == "unverified")
+        else:
+            assert current["code"] == "dialog_needs_person" and rejected["permitted_choices"] == []
 
 
 async def test_visible_front_three_popup_or_disabled_main_and_ambiguous_processes():
@@ -178,6 +287,8 @@ async def test_wide_grant_choices_ledger_budget_following_dialog(monitored, mode
         assert row["confirmed_by"] == ledger["confirmed_by"] == "agent:mcp-dialog"
         assert row["text"] == ledger["params"]["text"] == choice["text"] and row["title"] == REMINDER
         assert row["class"] == choice["class"] and row["reason"] == REASON + "[redacted]"
+        assert row["saved"] is result["saved"] is (index < 3)
+        assert row["unverified_writes"] == result["unverified_writes"] == 0
         assert FAKE_KEY not in str(ledger)
 
 
@@ -272,7 +383,7 @@ async def test_pending_card_bad_write_and_dismiss(server, conversations):
         record = await status(client)
         assert (await answer(client, record))["code"] == "save_after_unverified_write"
         await call(client, "decline", session_id=card["session_id"])
-        state.connection_id.unverified_write = True
+        state.connection_id.unverified("create_wall", "execution_failed")
         assert (await answer(client, record, 2))["code"] == "save_after_unverified_write"
         assert (await answer(client, record, 4))["success"]
         assert tree.clicks == [(2, 4)]
@@ -301,9 +412,15 @@ async def test_save_guard_tracks_actual_write_outcomes_and_ignores_reads(server,
             assert done["code"] == failure
         await call(client, "call", tool="query_levels", params={})
         record = await status(client)
-        assert (await answer(client, record))["code"] == "save_after_unverified_write"
-        assert (await answer(client, record, designer_reply="Save"))["code"] == "save_after_unverified_write"
-        assert not tree.clicks
+        blocked = await answer(client, record)
+        assert blocked["code"] == "save_after_unverified_write" and blocked["ask_in_chat"]
+        assert not blocked["saved"] and blocked["unverified_writes"] == 1 and not tree.clicks
+        history = (await call(client, "status"))["unverified_writes"]
+        assert history == {"count": 1, "recent": blocked["unverified_details"]}
+        saved = await answer(client, record, designer_reply="Save")
+        assert saved["saved"] and saved["unverified_writes"] == 0 and tree.clicks == [(2, 1)]
+        assert saved["confirmed_by"] == "designer:mcp-chat"
+        assert (await call(client, "status"))["unverified_writes"] == {"count": 0, "recent": []}
 
 
 async def test_change_between_authorization_and_invoke_and_unverified_closure(server, conversations, monkeypatch):
@@ -374,6 +491,126 @@ async def test_early_read_at_five_seconds(server, compiling, monkeypatch, kind):
         assert tree.reads == (2 if kind == "status" else 1) and not tree.clicks
 
 
+@pytest.mark.parametrize("clear", ["answer", "expire"])
+async def test_blocked_connection_cache_short_circuits_before_approval(server, conversations, monkeypatch, clear):
+    host = server()
+    tree = attach(host)
+    bridge = host.h.ports.revit._client
+    original = bridge.send_command
+    calls = []
+    read = {"tool": "query_levels", "params": {}}
+    monkeypatch.setattr(read_client, "CHECK_AFTER", .04)
+    assert read_client.DIALOG_CACHE_SECONDS == 10
+
+    async def blocked(*args, **kwargs):
+        calls.append(args)
+        await asyncio.sleep(60)
+
+    async with connect(host) as client, connect(host) as other:
+        state = conversations[0]
+        state.conversation_grant = "chat"
+        monkeypatch.setattr(bridge, "send_command", blocked)
+        first = await call(client, "call", **read)
+        assert first["code"] == "revit_dialog_open" and len(calls) == tree.reads == 1
+        monkeypatch.setattr(bridge, "send_command", original)
+        for kind, args in [("call", read), ("code", TITLE), ("code", ARGS),
+                           ("call", {"tool": "create_wall", "params": WALL}), ("call", {"calls": [read]})]:
+            blocked_result = await call(client, kind, **args)
+            assert blocked_result["code"] == first["code"] and blocked_result["revit_dialog"] == first["revit_dialog"]
+        assert tree.reads == 1 and not host.granted_runs
+        assert (await call(other, "call", **read))["execution"]["success"]
+        assert (await call(client, "call", **read))["code"] == "revit_dialog_open"
+        if clear == "answer":
+            assert (await answer(client, first["revit_dialog"], 4))["success"]
+        else:
+            state.observations.observed -= 10
+        assert (await call(client, "call", **read))["execution"]["success"]
+
+
+async def test_cancelling_before_five_seconds_keeps_write_failure_and_dialog(server, conversations, monkeypatch):
+    host = server()
+    tree = attach(host)
+    tree.roots[0] = replace(POPUP, title="Conflict")
+    tree.labels = ["Retry", "Cancel"]
+    bridge = host.h.ports.revit._client
+    send = bridge.send_code
+    sent, release = asyncio.Event(), asyncio.Event()
+
+    async def slow(code, *args, **kwargs):
+        if "Wall.Create(" in code:
+            sent.set()
+            await release.wait()
+            return RevitResponse(success=False, error="The operation was cancelled")
+        return await send(code, *args, **kwargs)
+
+    monkeypatch.setattr(bridge, "send_code", slow)
+    async with designer(host, choose([], 1)) as client:
+        writing = asyncio.create_task(call(client, "call", tool="create_wall", params=WALL))
+        try:
+            await asyncio.wait_for(sent.wait(), 2)
+            record = await status(client)
+            assert (await answer(client, record, 2))["success"]
+        finally:
+            release.set()
+        failed = await writing
+        assert failed["code"] == "execution_failed" and not failed["execution"]["success"]
+        assert failed["revit_dialog"] == record and tree.clicks == [(2, 2)]
+        writes = (await call(client, "status"))["unverified_writes"]
+        assert writes["count"] == 1 and "cancelled" in writes["recent"][0]["error"]
+
+
+async def test_confirmed_rollback_and_failed_before_sample_do_not_block_save(server, compiling, revit, monkeypatch):
+    host = server()
+    attach(host)
+    bridge = host.h.ports.revit._client
+    send = bridge.send_code
+
+    async def refused(code, *args, **kwargs):
+        if "Wall.Create(" in code:
+            return RevitResponse(success=False, error="InvalidOperationException: REFUSED: Nothing changed.")
+        return await send(code, *args, **kwargs)
+
+    monkeypatch.setattr(bridge, "send_code", refused)
+    async with connect(host, accepting([])) as client:
+        rollback = await call(client, "call", tool="create_wall", params=WALL)
+        assert rollback["execution"]["refused"]
+        live_counts(revit, fail="before")
+        refused_check = await call(client, "code", **ARGS, expect=[{"category": "OST_Walls", "added": 1}])
+        assert refused_check["execution"]["error"] == "validator_before_failed"
+        assert (await call(client, "status"))["unverified_writes"]["count"] == 0
+
+
+async def test_save_history_survives_success_and_shows_last_five_only(server, compiling, revit, conversations):
+    host = server()
+    tree = attach(host)
+    live_counts(revit)
+    async with connect(host, accepting([])) as client, connect(host) as other:
+        failed = await call(client, "code", **ARGS, expect=[{"category": "OST_Walls", "added": 1}])
+        assert failed["code"] == "expect_mismatch"
+        passed = await call(client, "code", **ARGS, expect=[{"category": "OST_Walls", "unchanged": True}])
+        assert passed["execution"]["success"] and not host.previous_failures
+        state = conversations[0]
+        state.conversation_grant = "chat"
+        record = await status(client)
+        denied = await answer(client, record)
+        assert denied["code"] == "save_after_unverified_write" and denied["unverified_writes"] == 1
+        row, = denied["unverified_details"]
+        assert row["tool"] == ARGS["name"] and row["time"] and row["error"] == "expect_mismatch"
+        for i in range(5):
+            state.connection_id.unverified("tool_" + str(i), "execution_failed")
+        # An old answer cannot clear failures that arrived while the designer was deciding.
+        assert (await answer(client, record, designer_reply="Save"))["code"] == "save_after_unverified_write"
+        denied = await answer(client, record)
+        history = (await call(client, "status", session_id=failed["session_id"]))["unverified_writes"]
+        assert history["count"] == denied["unverified_writes"] == 6
+        assert history["recent"] == denied["unverified_details"]
+        assert [r["tool"] for r in history["recent"]] == ["tool_" + str(i) for i in range(5)]
+        assert (await call(other, "status"))["unverified_writes"]["count"] == 0
+        assert (await answer(client, record, 4))["unverified_writes"] == 6
+        row = (await call(client, "status"))["unattended_report"]["runs"][-1]
+        assert not row["saved"] and row["unverified_writes"] == 6
+
+
 @pytest.mark.parametrize("timeout", [False, True])
 async def test_sent_write_finishes_and_attaches_observation(server, monkeypatch, timeout):
     host = server()
@@ -398,6 +635,8 @@ async def test_sent_write_finishes_and_attaches_observation(server, monkeypatch,
             await asyncio.wait_for(sent.wait(), 2)
             await asyncio.sleep(.15)
             assert tree.reads == 1 and not writing.done()
+            read = {"tool": "query_levels", "params": {}}
+            assert (await call(client, "call", **read))["code"] == "revit_dialog_open"
             assert (await answer(client, await status(client)))["code"] == "save_after_unverified_write"
         finally:
             release.set()
@@ -405,6 +644,12 @@ async def test_sent_write_finishes_and_attaches_observation(server, monkeypatch,
         assert result["execution"]["success"] is not timeout and result["revit_dialog"]["title"] == REMINDER
         assert result.get("code") != "revit_dialog_open" and tree.reads == 3 + int(timeout)
         assert not tree.clicks
+        assert (await call(client, "status"))["unverified_writes"]["count"] == int(timeout)
+        following = await call(client, "call", **read)
+        if timeout:
+            assert following["code"] == "revit_dialog_open"
+        else:
+            assert following["execution"]["success"]  # The in-flight write cleared its observation.
 
 
 async def test_opt_out_timeout_only(server, monkeypatch):

@@ -843,7 +843,7 @@ def test_every_emitted_error_code_is_classified():
         "selection_target", "similar_tools", "unknown_tool", "unsupported_addin", "write_code_off", "unknown_tools",
         "already_initialized", "not_initialized", "look_limit",
         "probe_refused", "probe_unavailable", "dry_run_not_rolled_back",
-        "ambiguous_process", "dialog_state_unknown", "dialog_not_closed",
+        "ambiguous_process", "dialog_state_unknown", "dialog_not_closed", "dialog_needs_person",
     }
     stops = set(mcp_server.DELEGATE_STOPS)
     host_errors = {"revit_unreachable", "snapshot_failed", "turn_error", "bad_reply", "harness_error",

@@ -18,7 +18,7 @@ from revit_harness import evolution, lean, lean_spec, ports, profiles, write_bat
 from revit_harness.approval import check_prompt_size
 from revit_harness.batch_results import batch_data
 from revit_harness.cards import CodeSpec, OpenViewSpec, positive_zeros, single_card, validate_pack_spec
-from revit_harness.code_checks import CountedCode, changed_instead
+from revit_harness.code_checks import CountedCode, changed_instead, failure_fingerprint
 from revit_harness.context import parse_context
 from revit_harness.direct_reads import BuiltinStore, reserve_direct_run, retire_token
 from revit_harness.document_changes import UNSUPPORTED, append_batch_record, document_state, state_evidence
@@ -46,6 +46,8 @@ class RunAudit:
     on_run: Callable | None = None
     notes: tuple[str, ...] = ()
     task: str | None = None
+    track_failures: bool = False
+    fingerprint: str | None = None
 
 
 def _validate_card(session, given, approved_hash=None):
@@ -719,13 +721,16 @@ class Harness:
                     execution = await _run_confirmed_pack(revit, client, session, spec, pack, token, projection,
                                                           on_write_start, batch)
             mismatch = execution.get("error") == "expect_mismatch"
-            if (execution.get("success") or mismatch) and state is not UNSUPPORTED:
+            failed_check = audit.track_failures and (mismatch or execution.get("error") == "expect_unverified")
+            if (execution.get("success") or mismatch or failed_check) and state is not UNSUPPORTED:
                 after = await document_state(client, self.ports.writes)
                 if after is None and batch and batch["index"] < batch["of"]:
                     after = await document_state(client, self.ports.writes)
                 if after is UNSUPPORTED:
                     after = None
                 self.ports.writes.after_write(after)
+            elif failed_check:
+                audit = replace(audit, fingerprint=await failure_fingerprint(client, spec.snapshot_document_id))
             if mismatch:
                 execution["changed_instead"] = await changed_instead(
                     client, self.ports.writes, state, after, execution["checks"])

@@ -22,17 +22,41 @@ from revit_harness.revit_dialogs import Dialogs
 before_background_dry_run = ContextVar("before_background_dry_run", default=None)
 current_wait = ContextVar("bridge_wait", default=None)
 CHECK_AFTER = 5.
+DIALOG_CACHE_SECONDS = 10.
 DIALOG_OPEN = "revit_dialog_open"
 DIALOG_TEXT = "A Revit dialog is blocking the bridge."
+
+
+class DialogObservations:
+    """One MCP connection. Only blocked bridge exchanges populate the short-lived cache."""
+
+    def __init__(self):
+        self.record = None
+        self.observed = 0.
+        self.writing = set()
+
+    def recent(self, now):
+        if 0 <= now - self.observed < DIALOG_CACHE_SECONDS:
+            return self.record
+
+    def answered(self, record, cancelled):
+        self.record = None
+        # The window can be answered before the dispatch reaches the five-second check.
+        for wait in self.writing:
+            wait.record = record
+            wait.cancelled_dialog |= cancelled
 
 
 class BridgeWait:
     """Per invocation, shared with producer tasks and best-effort bridge probes."""
 
-    def __init__(self, secrets, *, early=True):
+    def __init__(self, secrets, *, early=True, observations=None, clock=None):
         self.secrets = secrets
         self.early = early
+        self.observations = observations
+        self.clock = clock
         self.record = None
+        self.cancelled_dialog = False
         self.blocked = self.timed_out = self.sent_write = False
 
     @contextmanager
@@ -43,11 +67,29 @@ class BridgeWait:
         finally:
             current_wait.reset(token)
 
+    def check_cached(self):
+        if self.observations and self.observations.record:
+            record = self.observations.recent(self.clock.monotonic())
+            if record:
+                if not self.cancelled_dialog:
+                    self.record = record
+                self.blocked = True
+        if self.blocked:
+            raise ApiError(409, DIALOG_OPEN, DIALOG_TEXT, revit_dialog=self.record)
+
+    def observe(self, scan):
+        if scan.opened:
+            if self.observations:
+                self.observations.record = scan.record
+                self.observations.observed = self.clock.monotonic()
+            if not self.sent_write and self.early:
+                self.blocked = True
+        if (scan.opened and not self.cancelled_dialog) or self.record is None:
+            self.record = scan.record
+
     async def timeout(self, dialogs):
         self.timed_out = True
-        scan = await dialogs.read(self.secrets())
-        if scan.opened or self.record is None:
-            self.record = scan.record
+        self.observe(await dialogs.read(self.secrets()))
 
     def attach(self, result):
         if self.timed_out or self.record is not None:
@@ -58,23 +100,24 @@ class BridgeWait:
         return result
 
     async def request(self, dialogs, method, args, kwargs, writing):
-        if self.blocked:
-            raise ApiError(409, DIALOG_OPEN, DIALOG_TEXT, revit_dialog=self.record)
+        if self.blocked or writing or self.sent_write:
+            self.check_cached()
         self.sent_write |= writing
         start = asyncio.get_running_loop().time()
         task = asyncio.create_task(method(*args, **kwargs))
+        if writing and self.observations:
+            self.observations.writing.add(self)
         try:
             done, _ = await asyncio.wait([task], timeout=CHECK_AFTER)
             if not done and self.early:
                 scan = await dialogs.read(self.secrets())
-                if scan.opened:
-                    self.record = scan.record
-                    if not writing and not task.done():
+                if scan.opened and (writing or not task.done()):
+                    self.observe(scan)
+                    if not writing:
                         # The bridge discards a cancelled exchange's stream.
                         # A sent write retains its receipt, even on a blocked post-check.
                         if self.sent_write:
                             return RevitResponse(success=False, error=DIALOG_TEXT)
-                        self.blocked = True
                         raise ApiError(409, DIALOG_OPEN, DIALOG_TEXT, revit_dialog=self.record)
             reply = await asyncio.shield(task) if writing else await task
         except asyncio.CancelledError:
@@ -88,11 +131,15 @@ class BridgeWait:
                 await self.timeout(dialogs)
             raise
         finally:
+            if writing and self.observations:
+                self.observations.writing.discard(self)
             if not task.done():
                 if not writing:
                     task.cancel()
                 await asyncio.shield(asyncio.gather(task, return_exceptions=True))
-        if not reply.success and str(reply.error).startswith("Timeout after "):
+        if reply.success and self.observations:
+            self.observations.record = None
+        elif not reply.success and str(reply.error).startswith("Timeout after "):
             await self.timeout(dialogs)
         return reply
 

@@ -282,9 +282,11 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   in the receipt and ledger. On `expect_mismatch` or `expect_unverified`
   the write stands. Never retry, save or queue it
   for review. Report up to five changed categories on a mismatch using
-  verified counts and the write's journal interval. If a later card for
-  that tool drops a failed check, tell the caller and include the check
-  and observed changes as `previous_failure` in the monitor brief.
+  verified counts and the write's journal interval. With chat approval
+  keep the last 20 failures by tool and document in process memory.
+  Show `previous_failure` on later cards and in monitor briefs. Advise a
+  probe unless stale, flag dropped checks and clear on checked success.
+  Never block a card or add a rejection ground for this history.
   Mark parameterless code with literal element IDs or at least
   three coordinates of four or more digits in XYZ calls or array initializers
   as `single_use` in its review row. Keep its
@@ -664,13 +666,18 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
 - Use httpx for OpenAI-compatible HTTP. Do not use a vendor LLM SDK.
 - Access the Revit model only through the published `revit_bridge` package.
   Inspect blocking windows out of process in `revit_dialogs.py` on demand,
-  after five seconds and on timeout. Bound and redact host data. Never
-  abandon a sent write. Only direct ask with chat approval may answer a
-  fresh, enabled choice. A wide grant or autonomy permits known choices
-  (`agent:mcp-dialog`). Otherwise require a one-use personal chat answer
-  (`designer:mcp-chat`). Block saves around pending, running or unverified
-  writes. Limit answers to five per connection in 20 minutes, charge and
-  log each, and verify closure without input simulation or automatic retries.
+  after five seconds and on timeout. Cache a block per connection for ten
+  seconds until an answer or successful reply. Redact and bound data.
+  Finish sent writes with the dialog record. Only direct ask with chat
+  approval may answer a fresh enabled choice. Wide grants and autonomy
+  permit English and Chinese reminder choices and exact cancellations
+  (`agent:mcp-dialog`). Check state after cancelling. Autonomy returns
+  `dialog_needs_person` with alternatives or stops without waiting.
+  Block saves during pending or running cards. Only a one-use personal
+  chat answer (`designer:mcp-chat`) clears unverified writes across sessions
+  on this connection. Charge and log each answer with `saved` and the
+  remaining count. Limit to five in 20 minutes. Verify closure without
+  simulated input or retries.
   No monitor, planner, coder or probe can answer. Test only with fake windows.
 - Read configured API keys only from the environment. Redact known secrets in files, logs, events and traces.
 - Use ASCII typographic symbols in code. Preserve functional Chinese literals.

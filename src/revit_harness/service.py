@@ -8,6 +8,7 @@ from contextlib import aclosing
 from contextvars import ContextVar
 from copy import copy, deepcopy
 from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
 from typing import Literal
 from weakref import WeakValueDictionary
 
@@ -18,7 +19,7 @@ from revit_harness import auto, helpers, write_batch
 from revit_harness.call_timing import entry_timing, phase, timed
 from revit_harness.write_batch import BatchSpec, execution_ok
 from revit_harness.batch_results import batch_data, batch_response, json_preview
-from revit_harness.cards import OpenViewSpec, bound_card, line_json, single_card
+from revit_harness.cards import OpenViewSpec, bound_card, line_json, one_line, single_card
 from revit_harness.driver import message_language, form_reply, outcome
 from revit_harness.engine import Harness, RunAudit
 from revit_harness.entry import Entry
@@ -252,16 +253,21 @@ class Thread:
 @dataclass(eq=False)
 class Connection:
     grant_budget: auto.ExecutionBudget | None = None
-    unverified_write: bool = False
+    unverified_writes: list = field(default_factory=list)
+
+    def unverified(self, tool, error):
+        self.unverified_writes.append(dict(tool=tool, time=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                                           error=one_line(error, 300)))
 
 
 class Service:
     def __init__(self, harness, approvals=Approvals(), *, run_label=None, on_decision=None,
-                 batch_eligibility=None, grant_limit=None, delegate=False, on_run=None):
+                 batch_eligibility=None, grant_limit=None, delegate=False, on_run=None, track_failures=False):
         if isinstance(approvals, str):
             approvals = Approvals(approvals)
         self.on_decision = on_decision
         self.on_run = on_run
+        self.track_failures = track_failures
         self.harness = harness
         self.approvals = approvals
         self.delegate = delegate
@@ -754,7 +760,8 @@ class Service:
             who = self.approvals.call_confirmed_by or who or "designer"
         elif not reason and (not who or not who.strip()):
             raise ApiError(500, "approval_misconfigured", "Model card approval requires a person label.")
-        audit = RunAudit(self.on_run, approval.monitor_notes if approval else (), p.card["spec"].get("task"))
+        audit = RunAudit(self.on_run, approval.monitor_notes if approval else (), p.card["spec"].get("task"),
+                         track_failures=self.track_failures)
         if batch and not reason:
             fresh = who == AUTONOMY_IDENTITY and approval and approval.fresh_autonomy
             return await self._execute_batch(thread, session, batch, who, fresh_autonomy=fresh, audit=audit)
@@ -841,8 +848,14 @@ class Service:
                 self.on_decision("confirm", who)
             rows = await thread.harness.execute_batch(session, card_id, who, self.batch_eligibility,
                                                       thread.mark_write_started, consumed, stop, audit)
-            if connection := self.connection.get():
-                connection.unverified_write = any(row["status"] != "done" for row in rows)
+            if self.track_failures and spent and (connection := self.connection.get()):
+                # Account once, including interruption or a guard failure between spent entries.
+                incomplete = next((row for row in rows if row["status"] != "done"), None)
+                if incomplete:
+                    error = incomplete.get("error", {}).get("error") or "interrupted"
+                    reason = f"Batch entry {incomplete['index']} of {count} failed or did not run. {error}"
+                    clean = Redactor(*thread.harness.ports.known_secrets()).clean_text
+                    connection.unverified(incomplete["tool"], clean(reason))
         finally:
             if budget:
                 budget.settle(count, spent)

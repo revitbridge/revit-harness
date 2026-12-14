@@ -5,6 +5,7 @@ import pytest
 from revit_bridge.evidence.ledger import Ledger
 
 from revit_harness import mcp_server
+from revit_harness.cards import stored_spec
 from revit_harness.written_code import hard_coded_targets
 from tests.fake_revit import FakeRevit
 from tests.test_mcp_server import anyio_backend, connect, server
@@ -54,12 +55,17 @@ async def test_wrong_category_and_followup_check(monitored, compiling, revit, mo
                                expect=walls + floors if keep else walls)
         data = brief(model.requests[1])
         assert next_card["code"] == "monitor_rejected" and len(ran(revit)) == 1
+        previous = next_card["previous_failure"]
+        assert previous == data["previous_failure"]
+        assert previous["tool"] == ARGS["name"] and previous["document_id"] == revit.document_id
+        assert previous["checks"] == failed["checks"] and previous["changed_instead"] == changed
+        assert previous["revision"]["change_seq"] == revit.change_seq and previous["time"]
+        assert previous["expect"] == floors and mcp_server.PREVIOUS_FAILURE_NEXT in next_card["next"]
         if keep:
-            assert "hint" not in next_card and "previous_failure" not in data
+            assert "hint" not in next_card and "dropped_checks" not in previous
         else:
             assert "drops a check" in next_card["hint"]
-            assert data["previous_failure"] == dict(tool=ARGS["name"], check=failed["checks"][0],
-                                                     changed_instead=changed)
+            assert previous["dropped_checks"] == failed["checks"]
             assert "a dropped check after a failure as a mismatch" in model.requests[1]["messages"][0]["content"]
 
 
@@ -280,3 +286,145 @@ async def test_user_write_requires_expect_and_reports_actual_on_card_and_ledger(
         assert done["checks"] == [{"category": "OST_Walls", "expected": 1, "actual": 2, "passed": False}]
         assert samples == ["OST_Walls", "write", "OST_Walls"] and len(ran(revit)) == 1
         assert (await call(client, "confirm", session_id=done["session_id"]))["code"] == "not_ready"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("failure", ["expect_mismatch", "expect_unverified"])
+async def test_user_tool_memory_across_connections_and_only_checked_success_clears(server, compiling, revit, failure):
+    from tests.test_evolution import NAME, install
+    from tests.test_write_batch import card_ids
+
+    host = server()
+    _, path, _ = install(host)
+    template = path.read_bytes()
+    original = revit.handler
+    live_counts(revit, fail="after" if failure == "expect_unverified" else None)
+    args = {"tool": NAME, "params": {}}
+    expect = [{"category": "OST_Walls", "added": 1}]
+    async with connect(host, accepting([])) as client:
+        failed = await call(client, "call", **args, expect=expect)
+        assert failed["code"] == failure and "previous_failure" not in failed
+        assert len(ran(revit)) == 1 and path.read_bytes() == template
+    revit.handler = original
+    live_counts(revit)
+    async with connect(host) as client:
+        issued = await call(client, "call", **args)
+        record = issued["previous_failure"]
+        assert record["error"] == failure and record["checks"] == failed["checks"]
+        assert record["expect"] == expect and record["fingerprint"] and not record.get("stale")
+        assert mcp_server.PREVIOUS_FAILURE_NEXT in issued["next"] and len(ran(revit)) == 1
+        unchecked = await call(client, "confirm", **card_ids(issued), designer_reply="Once")
+        assert unchecked["execution"]["success"] and len(ran(revit)) == 2
+        issued = await call(client, "call", **args, expect=[{"category": "OST_Walls", "unchanged": True}])
+        assert issued["previous_failure"] == record and len(ran(revit)) == 2
+        passed = await call(client, "confirm", **card_ids(issued), designer_reply="Once")
+        assert passed["execution"]["success"] and passed["checks"][0]["passed"]
+        assert "previous_failure" not in await call(client, "call", **args, expect=expect)
+        assert len(ran(revit)) == 3 and not host.previous_failures
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("change", ["unrelated", "document", "watcher", "regression", "removed", "truncated", "gap"])
+async def test_prior_failure_uses_current_journal_without_retry(server, compiling, revit, change):
+    host = server()
+    revit.document_changes = True
+    live_counts(revit)
+    original = revit.handler
+
+    def handler(request):
+        code = request.get("params", {}).get("code", "")
+        if request["method"] == "send_code_to_revit" and MARK in code:
+            revit.outside_edit(added=[777])
+        if "var addedIds =" in code:
+            return revit.code_result(request["id"], ["OST_Doors"])
+        return original(request)
+
+    revit.handler = handler
+    args = dict(ARGS, expect=[{"category": "OST_Walls", "added": 1}])
+    async with connect(host, accepting([])) as client:
+        failed = await call(client, "code", **args)
+        assert failed["code"] == "expect_mismatch" and revit.change_seq == 1
+    if change == "document":
+        revit.switch_document()
+    elif change == "watcher":
+        revit.restart_bridge()
+    elif change == "regression":
+        revit.change_seq = 0
+        revit.events.clear()
+    elif change == "removed":
+        revit.outside_edit(deleted=[777])
+    elif change == "truncated":
+        revit.truncate_event()
+    elif change == "gap":
+        revit.events.clear()
+    else:
+        revit.outside_edit(modified=[778])
+    async with connect(host) as client:
+        card = await call(client, "code", **args)
+        assert card["state"] == "card" and len(ran(revit)) == 1
+        if change == "unrelated":
+            assert not card["previous_failure"].get("stale") and mcp_server.PREVIOUS_FAILURE_NEXT in card["next"]
+        else:
+            assert card["previous_failure"]["stale"] is True and mcp_server.PREVIOUS_FAILURE_NEXT not in card["next"]
+            if change == "document":
+                assert set(card["previous_failure"]) == {"tool", "stale"}
+
+
+@pytest.mark.anyio
+async def test_autonomy_monitor_sees_unverified_check_but_can_approve(monitored, model, compiling, revit):
+    from tests.test_autonomy import AUTO
+    from tests.test_write_batch import card_ids
+
+    host = monitored()
+    model.turns.extend([reply(**APPROVE), reply(**APPROVE)])
+    original = revit.handler
+    live_counts(revit, fail="after")
+    async with connect(host) as client:
+        first = await call(client, "code", **ARGS, expect=EXPECT[:1])
+        failed = await call(client, "confirm", **card_ids(first), **AUTO)
+        assert failed["code"] == "expect_unverified" and failed["autonomous"]
+        assert len(ran(revit)) == 1 and len(model.requests) == 1
+        revit.handler = original
+        live_counts(revit)
+        passed = await call(client, "code", **ARGS, expect=EXPECT[:1])
+        assert passed["execution"]["success"] and passed["autonomous"] and len(ran(revit)) == 2
+        assert passed["previous_failure"] == brief(model.requests[1])["previous_failure"]
+        assert passed["previous_failure"]["error"] == "expect_unverified"
+        assert mcp_server.PREVIOUS_FAILURE_NEXT in passed["next"] and not host.previous_failures
+        assert (await call(client, "status"))["unverified_writes"]["count"] == 1
+
+
+@pytest.mark.anyio
+async def test_last_twenty_failed_tool_document_pairs_only(server, compiling, revit):
+    host = server()
+    live_counts(revit)
+    async with connect(host, accepting([])) as client:
+        failed = await call(client, "code", **ARGS, expect=[{"category": "OST_Walls", "added": 1}])
+    spec = stored_spec(failed["card"]["spec"])
+    for n in [*range(19), 0, 19, 20]:
+        item = spec.model_copy(update={"snapshot_document_id": str(n)})
+        host.record_check(item, ARGS["name"], str(n), failed["execution"], None, None, spec.snapshot_fingerprint)
+    assert [doc for _, doc in host.previous_failures] == [*map(str, range(2, 19)), "0", "19", "20"]
+    assert not server().previous_failures and len(ran(revit)) == 1
+
+
+@pytest.mark.anyio
+async def test_partial_batch_counts_once_and_reports_previous_failure_by_entry(server, revit, compiling):
+    from tests.test_evolution import NAME, install
+    from tests.test_write_batch import card_ids
+
+    host = server()
+    port, _, _ = install(host)
+    port.new_tools.trust(port.store, NAME)
+    live_counts(revit)
+    entry = {"tool": NAME, "params": {}, "expect": EXPECT[:1]}
+    async with connect(host, accepting([])) as client:
+        issued = await call(client, "call", calls=[entry] * 3)
+        partial = await call(client, "confirm", **card_ids(issued))
+        assert [r["status"] for r in partial["results"]] == ["done", "failed", "not_run"]
+        status = await call(client, "status")
+        assert status["unverified_writes"]["count"] == 1
+        assert "expect_mismatch" in status["unverified_writes"]["recent"][0]["error"]
+        issued = await call(client, "call", calls=[entry, entry])
+        assert [f["entry"] for f in issued["previous_failure"]] == [1, 2]
+        assert mcp_server.PREVIOUS_FAILURE_NEXT in issued["next"] and len(ran(revit)) == 2

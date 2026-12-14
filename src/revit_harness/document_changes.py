@@ -64,6 +64,7 @@ class ChangeHistory:
     """Process totals begin at first observation. Missing ring entries have no invented counts."""
     def __init__(self):
         self.latest = None
+        self.oldest_seq = None
         self.cursor = None
         self.total = 0
         self.recent = deque(maxlen=100)
@@ -74,6 +75,7 @@ class ChangeHistory:
         with self._lock:
             previous = self.latest
             self.latest = state.stamp()
+            self.oldest_seq = state.oldest_seq
             if previous is None or previous.watch_id != state.watch_id:
                 self._ambiguous_through.clear()
             if state.same_document(previous) and state.change_seq < previous.change_seq:
@@ -136,6 +138,30 @@ class ChangeHistory:
             rows = [row for index, row in self.recent if start < index <= end]
             if len(rows) == end - start and not any(row["truncated"] for row in rows):
                 return {key: sum(row["counts"][key] for row in rows) for key in ("added", "modified", "deleted")}
+
+    def verifies_write(self, state, start, end):
+        """Check journal continuity and the elements touched by a failed run, without a bridge call."""
+        with self._lock:
+            if (not state.same_document(self.latest) or start is None or not start <= end <= state.change_seq
+                    or self.latest.change_seq < end or self.oldest_seq > start + 1
+                    or state.document_id in self._ambiguous_through):
+                return False
+            affected = set()
+            cursor = start
+            for _, row in self.recent:
+                if (row["watch_id"] != state.watch_id or row["document_id"] != state.document_id
+                        or not start < row["seq"] <= self.latest.change_seq):
+                    continue
+                if (row["seq"] != cursor + 1 or row["truncated"]
+                        or any(len(row[k]) != count for k, count in row["counts"].items())):
+                    return False
+                cursor = row["seq"]
+                ids = row["added"] + row["modified"] + row["deleted"]
+                if cursor <= end:
+                    affected.update(ids)
+                elif not affected.isdisjoint(ids):
+                    return False
+            return cursor == self.latest.change_seq
 
 
 UNSUPPORTED = object()

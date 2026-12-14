@@ -28,6 +28,11 @@ def before_t53(tools):
         for tool in prior:
             if tool.name != "harness_tools":
                 assert tool.output_schema["properties"].pop("revit_dialog") == {"type": ["object", "null"]}
+            if tool.name in ("harness_call", "harness_code", "harness_confirm"):
+                assert tool.output_schema["properties"].pop("previous_failure") == {"type": ["object", "array"]}
+            if tool.name == "harness_status":
+                history = tool.output_schema["properties"].pop("unverified_writes")
+                assert history["required"] == ["count", "recent"] and history["properties"]["recent"]["maxItems"] == 5
     enabled = "guides_read" in next(t for t in prior if t.name == "harness_status").output_schema["properties"]
     for tool in prior:
         props = tool.output_schema["properties"]
