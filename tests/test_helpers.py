@@ -992,7 +992,11 @@ async def test_single_layer_saves_v2_and_renders_existing_v1(server, compiling, 
 async def test_mcp_catalogue_and_status(server, model, revit):
     host = server()
     async with connect(host) as client:
+        first = await call(client, "tools", query="wall")
+        assert first["mode_notice"] and first["mode_pending"] is True
         plain = await call(client, "tools", query="wall")
+        assert "mode_notice" not in plain and plain["mode_ticket"] == first["mode_ticket"]
+        assert plain["tools"] == first["tools"]
         assert cards.line_json(plain) == cards.line_json(await call(client, "tools", query="wall", kind="tools"))
         assert (await call(client, "tools", query="zzxq"))["next"].endswith(
             "Base helpers for written code: harness_tools with kind helpers.")

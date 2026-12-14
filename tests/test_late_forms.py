@@ -12,10 +12,10 @@ from revit_harness import cli, mcp_server
 from revit_harness.project_grants import ProjectGrants, project_from_roots
 from tests.fake_model import tool_turn
 from tests.test_grants_and_review import accepting, identities, seed, stored
-from tests.test_mcp_server import LEVEL_FORM, _form_then_card, anyio_backend, connect, server
+from tests.test_mcp_server import LEVEL_FORM, _form_then_card, anyio_backend, ask_each_then, connect, server
 from tests.test_project_grants import LEVEL, MODE, URI, designer
 from tests.test_write_batch import card_ids, entries, floors
-from tests.test_write_code import call
+from tests.test_write_code import call, compiling
 
 
 pytestmark = pytest.mark.anyio
@@ -65,7 +65,7 @@ async def test_keep_at_146_seconds_uses_only_the_displayed_set(server, monkeypat
     clock = loop.time
     offset = 0
     monkeypatch.setattr(loop, "time", lambda: clock() + offset)
-    async with designer(host, answer) as client:
+    async with designer(host, ask_each_then(answer)) as client:
         first = asyncio.create_task(call(client, "review_tools"))
         await answer.shown.wait()
         offset = 120
@@ -120,7 +120,7 @@ async def test_retries_wait_on_one_listener_until_its_original_late_deadline(ser
     clock = loop.time
     offset = 0
     monkeypatch.setattr(loop, "time", lambda: clock() + offset)
-    async with designer(host, answer) as client:
+    async with designer(host, ask_each_then(answer)) as client:
         assert (await call(client, "review_tools"))["next"] == mcp_server.FORM_OPEN
         offset = 1790
         assert (await call(client, "review_tools"))["next"] == mcp_server.FORM_OPEN
@@ -482,32 +482,56 @@ assert store.revoke(project.digest) == 1
         assert not store.entries() and not identities()
 
 
-async def test_reads_tools_and_status_pass_a_held_mode_form_while_writes_still_wait(server):
-    """Mutations: open setup for a read, queue a read behind setup, or let another grant bypass the held form."""
+async def test_reads_tools_and_status_pass_a_held_mode_form_while_writes_still_wait(server, compiling):
+    """A read must neither queue behind setup nor let a later grant bypass the held form."""
+    from tests.test_probe import TITLE
+
     host = server(form_wait=.05)
     answer = Delayed({MODE: mcp_server.ASK_EACH})
     async with designer(host, answer, uris=[URI]) as client:
         read = {"tool": "query_levels", "params": {}}
-        assert (await call(client, "call", **read))["execution"]["success"] and not answer.prompts
+        start = await call(client, "call", **read)
+        assert start["execution"]["success"] and start["mode_pending"] and "still open" in start["next"]
         assert (await call(client, "call", **LEVEL))["next"] == mcp_server.FORM_OPEN
         host.grants.add("*")
-        assert (await call(client, "call", **read))["execution"]["success"]
-        assert (await call(client, "tools", limit=1))["tools"]
-        assert (await call(client, "status"))["revit_reachable"]
+        host.form_wait = 10
+        for tool, args, key in (("call", read, "execution"), ("tools", {"limit": 1}, "tools"),
+                                ("status", {}, "revit_reachable"), ("code", TITLE, "rolled_back")):
+            result = await asyncio.wait_for(call(client, tool, **args), 3)
+            assert result[key] and result["mode_pending"] and result["mode_ticket"] == start["mode_ticket"]
+            assert "mode_notice" not in result
+        host.form_wait = .05
         assert (await call(client, "call", **LEVEL))["next"] == mcp_server.FORM_OPEN
-        assert len(answer.prompts) == 1 and identities() == ["host:read-only"] * 2
+        assert len(answer.prompts) == 1 and identities() == [None, "host:read-only", "host:read-only"]
 
 
-async def test_single_read_rechecks_eligibility_after_skipping_setup(server, monkeypatch):
-    """Mutation: let a pack classified as a direct read turn into a write after bypassing the mode form."""
-    host = server()
+async def test_status_timeout_returns_content_and_collects_the_late_mode_once(server):
+    host = server(form_wait=.05)
+    answer = Delayed({MODE: mcp_server.ALLOW_CONVERSATION})
+    async with designer(host, answer, uris=[URI]) as client:
+        status = await asyncio.wait_for(call(client, "status"), 3)
+        assert status["revit_reachable"] and status["next"] == mcp_server.FORM_OPEN
+        assert status["mode_pending"] is True and "mode_notice" not in status and status["grant_scope"] == "none"
+        host.form_wait = 10
+        again = await asyncio.wait_for(call(client, "status"), 3)
+        assert again["mode_ticket"] == status["mode_ticket"] and again["mode_pending"]
+        await answer.deliver(client)
+        settled = await call(client, "status")
+        assert "mode_pending" not in settled and "mode_notice" not in settled
+        assert settled["grant_scope"] == "conversation" and len(answer.prompts) == 1
+
+
+@pytest.mark.parametrize("opt_out", [False, True])
+async def test_single_read_rechecks_eligibility_after_preflight(server, monkeypatch, opt_out):
+    """Mutation: let a pack classified as a direct read turn into a write."""
+    host = server(no_chat_approval=opt_out, form_wait=.05)
     # Simulate a pack which passed preflight before the installed definition changed.
     monkeypatch.setattr(host.service, "read_only_pack", lambda tool, params: True)
     answer = Delayed({})
     async with designer(host, answer) as client:
         refused = await call(client, "call", **LEVEL)
         assert refused["code"] == "invalid_args" and "no longer a direct built-in read" in refused["text"]
-        assert not answer.prompts and not identities()
+        assert len(answer.prompts) == int(not opt_out) and not identities()
 
 
 async def test_selection_target_read_opens_the_mode_form_before_refusal(server):

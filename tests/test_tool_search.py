@@ -10,6 +10,7 @@ from revit_bridge.evidence.ledger import Ledger
 
 from revit_harness.cards import EXPECT_HELP, line_json
 from revit_harness.packs import ranked_tools, tool_words
+from tests.test_grants_and_review import accepting
 from tests.test_mcp_server import anyio_backend, connect, server
 from tests.test_write_code import call
 
@@ -38,9 +39,9 @@ def before_t62(tools):
             assert rule in tool.description
             tool.description = tool.description.replace(rule, "Only the designer approves a write.")
         props = tool.output_schema["properties"]
-        if tool.name in ("harness_status", "harness_call", "harness_request", "harness_code", "harness_confirm"):
-            assert props.pop("mode_notice") == {"type": "string", "maxLength": 600}
-            assert props.pop("mode_ticket") == {"type": "string"}
+        assert props.pop("mode_notice") == {"type": "string", "maxLength": 600}
+        assert props.pop("mode_ticket") == {"type": "string"}
+        assert props.pop("mode_pending") == {"type": "boolean"}
         if tool.name == "harness_status":
             assert props.pop("mode")["enum"] == ["unsettled", "ask", "unattended"]
             assert props.pop("mode_by")["enum"] == [None, "designer", "agent:policy"]
@@ -268,7 +269,7 @@ async def test_t41_extends_the_frozen_protocol(server, opt_out):
 @pytest.mark.anyio
 async def test_catalogue_inspection_and_original_listing(server, revit, model):
     host = server()
-    async with connect(host) as client:
+    async with connect(host, accepting([])) as client:
         listed = await call(client, "tools")
         assert listed.pop("picked_by") == "lexical"
         # Complete wire text for the bridge 0.15 built-ins on feat/chat-approval before T41.
@@ -319,7 +320,7 @@ async def test_catalogue_floor_nearest_health_and_brief(server, monkeypatch):
               pack("invalid", tags=["seam"], validation_errors=["bad slot"]),
               pack("excluded", source_query="seam weld", not_for=["SEAM weld"])]
     monkeypatch.setattr(store, "list_tools", lambda: [first, *broken, pack("copper"), pack("iron"), pack("gold")])
-    async with connect(host) as client:
+    async with connect(host, accepting([])) as client:
         brief = {"name": "joint", "description": "Seam weld", "params": ["width", "height", "level?", "label?"],
                  "writes": True, "careful": True, "runs": 9, "failures": 1, "state": "stored", "version": "0.0.0"}
         for query in ("seam weld copper iron", "seam weld copper iron copper copper"):
@@ -340,7 +341,7 @@ async def test_catalogue_floor_nearest_health_and_brief(server, monkeypatch):
 
 @pytest.mark.anyio
 async def test_size_hint_only_for_large_catalogue(server):
-    async with connect(server()) as client:
+    async with connect(server(), accepting([])) as client:
         full = await call(client, "tools", query="create", limit=50)
         assert len(line_json(full)) > 20_000
         assert full["next"] == "Use detail brief to scan and names to read full parameters."

@@ -4,6 +4,8 @@
 
 ### Changed
 
+- Direct ask mode with chat approval now asks on the first tool call and
+  returns the chat notice immediately if the client answers the form unseen.
 - The README lists verification and limits by feature. `UnionStatus` v6,
   `OuterBoundary` v7 and `outer-boundary` v5 give advice for plain rings
   and flag undetermined outlines as incomplete. The probe reports no

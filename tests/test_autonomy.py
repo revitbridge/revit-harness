@@ -2,8 +2,10 @@
 import asyncio
 from dataclasses import replace
 from datetime import datetime
+from types import SimpleNamespace
 
 import pytest
+from mcp import types
 
 from revit_harness import cli, engine, mcp_server
 from revit_harness.errors import ApiError
@@ -16,6 +18,8 @@ from tests.test_late_forms import conversations
 from tests.test_mcp_route import grid_card
 from tests.test_mcp_server import anyio_backend, connect, server
 from tests.test_monitor import APPROVE, DERIVED, REJECT, REVIEW, brief, monitored, reply
+from tests.test_project_grants import MODE, choose, designer
+from tests.test_unshown_prompts import threshold
 from tests.test_write_batch import card_ids, entries, floors
 from tests.test_write_code import ARGS, LEVELS_UNCHANGED, call, checked, compiling, level_counts, ran
 
@@ -37,14 +41,19 @@ async def unattended(client, policy=POLICY):
 @pytest.mark.parametrize("tool,arguments", [
     ("call", GRID_CALL), ("call", {"calls": [GRID_CALL]}), ("code", ARGS), ("request", {"message": "Read levels"}),
 ])
-async def test_mode_notice_on_first_write_path_and_first_status_only(monitored, compiling, model, tool, arguments):
+async def test_mode_notice_on_first_read_and_reminders_until_settled(monitored, compiling, model, tool, arguments):
     from tests.test_probe import TITLE
 
     async with connect(monitored()) as client:
         read = dict(tool="query_levels", params={})
-        for name, args in (("call", read), ("call", dict(calls=[read])), ("code", TITLE)):
+        start = await call(client, "call", **read)
+        assert start["mode_pending"] is True and start["mode_notice"] == mcp_server.MODE_NOTICE
+        assert "before analysing" in start["next"] and "read-only" in start["next"]
+        for name, args in (("call", read), ("call", dict(calls=[read])), ("code", TITLE), ("tools", {})):
             done = await call(client, name, **args)
-            assert done["state"] == "answered" and "mode_notice" not in done and "mode_ticket" not in done
+            assert "mode_notice" not in done
+            assert done["tools"] if name == "tools" else done["state"] == "answered"
+            assert done["mode_pending"] is True and done["mode_ticket"] == start["mode_ticket"]
         model.turns.extend([text_turn("Done.")] * 2)
         first = await call(client, tool, **arguments)
         assert first["mode_notice"] == mcp_server.MODE_NOTICE and "harness_mode" in first["next"]
@@ -52,12 +61,106 @@ async def test_mode_notice_on_first_write_path_and_first_status_only(monitored, 
         status = await call(client, "status")
         assert status["mode_ticket"] == first["mode_ticket"] and status["mode_notice"] == first["mode_notice"]
         assert status["mode"] == "unsettled" and status["mode_by"] is status["mode_at"] is None
-        assert not status["mode_shown"] and "mode_notice" not in await call(client, "status")
+        again = await call(client, "status")
+        assert not status["mode_shown"] and "mode_notice" not in again
+        assert again["mode_pending"] is True and again["mode_ticket"] == start["mode_ticket"]
         notice = status["mode_notice"]
         assert notice.isascii() and len(notice) <= 600
         for text in ("Ask", "Unattended", "wait for your answer", "separate monitor", "five blocking grounds",
                      "save the project", "unverified", "only cancel", "keep or discard", "counts older"):
             assert text in notice
+
+
+@pytest.mark.parametrize("protocol", ["legacy", "2026-07-28"])
+@pytest.mark.parametrize("action", ["cancel", "decline"])
+async def test_unseen_mode_form_falls_back_on_first_status_and_skips_card_forms(server, threshold, protocol, action):
+    host, forms = server(), []
+    async with designer(host, choose(forms, action), protocol=protocol) as client:
+        first = await call(client, "status")
+        assert first["revit_reachable"] and first["mode"] == "unsettled" and first["mode_pending"] is True
+        assert "unavailable" in first["mode_notice"] and "before analysing" in first["next"]
+        assert "read-only" in first["next"] and "harness_mode" in first["next"]
+        assert [list(fields) for fields in forms] == [[MODE]]
+        for name in ("tools", "status"):
+            result = await call(client, name)
+            assert result["mode_pending"] is True and result["mode_ticket"] == first["mode_ticket"]
+            assert "mode_notice" not in result
+        card = await call(client, "call", **GRID_CALL)
+        asked(card)
+        assert card["mode_ticket"] == first["mode_ticket"] and not identities()
+        settled = await call(client, "mode", mode="ask", mode_ticket=first["mode_ticket"], designer_reply="Ask me")
+        assert settled["mode"] == "ask" and "mode_pending" not in settled
+        later = await call(client, "call", **GRID_CALL)
+        asked(later)
+        assert "mode_pending" not in later and len(forms) == 1
+    async with designer(host, choose(forms, 0), protocol=protocol) as other:
+        assert "mode_notice" not in await call(other, "status")
+        assert len(forms) == 2
+
+
+@pytest.mark.parametrize("protocol", ["legacy", "2026-07-28"])
+async def test_opt_out_keeps_the_first_form_on_the_write(server, threshold, protocol):
+    forms = []
+    async with designer(server(no_chat_approval=True), choose(forms, "cancel"), protocol=protocol) as client:
+        for name in ("status", "tools"):
+            result = await call(client, name)
+            assert not forms and not {"mode_notice", "mode_pending", "mode_ticket"} & result.keys()
+        done = await call(client, "call", **GRID_CALL)
+        assert done["execution"]["success"] and [list(fields) for fields in forms] == [[MODE], ["decision"]]
+
+
+@pytest.mark.parametrize("protocol", ["legacy", "2026-07-28"])
+async def test_mode_cancel_at_the_threshold_is_the_designers(server, threshold, protocol):
+    host, forms = server(), []
+    now = 100.
+    host.h.ports = replace(host.h.ports, clock=SimpleNamespace(monotonic=lambda: now))
+
+    async def answer(ctx, params):
+        nonlocal now
+        fields = params.requested_schema["properties"]
+        forms.append(list(fields))
+        if MODE in fields:
+            now += mcp_server.UNSHOWN_SECONDS
+            return types.ElicitResult(action="cancel")
+        return types.ElicitResult(action="accept", content={"decision": "once"})
+
+    async with designer(host, answer, protocol=protocol) as client:
+        status = await call(client, "status")
+        assert forms == [[MODE]] and status["grant_scope"] == "none"
+        assert not {"mode_notice", "mode_pending", "mode_ticket"} & status.keys()
+        assert (await call(client, "call", **GRID_CALL))["execution"]["success"]
+        assert forms == [[MODE], ["decision"]]
+
+
+@pytest.mark.parametrize("protocol", ["legacy", "2026-07-28"])
+async def test_first_tools_call_settles_form_before_status(server, threshold, protocol):
+    forms = []
+    async with designer(server(), choose(forms, 1), protocol=protocol) as client:
+        tools = await call(client, "tools")
+        assert tools["tools"] and [list(fields) for fields in forms] == [[MODE]]
+        status = await call(client, "status")
+        assert status["grant_scope"] == "conversation"
+        for result in (tools, status, await call(client, "call", **GRID_CALL)):
+            assert not {"mode_notice", "mode_pending", "mode_ticket"} & result.keys()
+        assert len(forms) == 1
+
+
+async def test_open_mode_ticket_does_not_block_status_or_reads(server, threshold):
+    async with designer(server(), choose([], 0), protocol="2026-07-28") as client:
+        first = await client.session.call_tool("harness_status", {}, allow_input_required=True)
+        assert list(first.input_requests) == [MODE]
+        status = await call(client, "status")
+        assert status["revit_reachable"] and status["mode_pending"] is True
+        assert "mode_notice" not in status and "still open" in status["next"]
+        read = await call(client, "call", tool="query_levels", params={})
+        assert read["execution"]["success"] and read["mode_ticket"] == status["mode_ticket"]
+        denied = await call(client, "mode", mode="ask", mode_ticket=status["mode_ticket"], designer_reply="Ask")
+        assert denied["code"] == "approval_mode_pending"
+        reply = types.ElicitResult(action="cancel")
+        done = await client.session.call_tool("harness_status", {}, request_state=first.request_state,
+                                              input_responses={MODE: reply})
+        assert done.structured_content["mode_ticket"] == status["mode_ticket"]
+        assert done.structured_content["mode_notice"]
 
 
 async def test_unsettled_confirmation_needs_display_and_policy_on_this_connection(monitored, model):

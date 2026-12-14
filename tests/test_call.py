@@ -457,12 +457,15 @@ async def test_batch_runs_past_ten_reads(server):
 
 
 @pytest.mark.anyio
-async def test_read_batch_skips_the_approval_mode_form_on_first_call(server):
-    """B7: open the approval-mode form for the first batch on an ask-mode connection."""
+@pytest.mark.parametrize("opt_out", [False, True])
+async def test_first_read_batch_opens_only_the_chat_enabled_mode_form(server, opt_out):
     forms = []
-    async with designer(server(), choose(forms, 0)) as client:
+    async with designer(server(no_chat_approval=opt_out), choose(forms, 0)) as client:
         result = await call(client, "call", calls=[{"tool": "query_levels", "params": {}}])
-    assert not forms and result["results"][0]["execution"]["success"]
+        assert [list(fields) for fields in forms] == ([] if opt_out else [["approval_mode"]])
+        status = await call(client, "status")
+    assert len(forms) == int(not opt_out) and result["results"][0]["execution"]["success"]
+    assert not {"mode_pending", "mode_notice", "mode_ticket"} & status.keys()
 
 
 @pytest.mark.anyio

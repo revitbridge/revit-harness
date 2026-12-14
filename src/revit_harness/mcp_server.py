@@ -78,9 +78,9 @@ MODE_NOTICE = (
     "I can only cancel unknown Revit dialogs. New tools wait for you to keep or discard them. "
     "The final report lists recent actions and counts older ones."
 )
-MODE_NEXT = ("Show mode_notice in chat and settle the mode with harness_mode before proceeding. "
-             "Ask with the client's question tool or in chat unless its policy forbids asking. "
-             "Tell the designer which mode applies.")
+MODE_TIMING = "Settle the mode now, before analysing the task. A read-only task needs no mode."
+MODE_NEXT = ("Show mode_notice in chat. Ask with the client's question tool or in chat unless its policy forbids asking. "
+             "Call harness_mode with mode_ticket and tell the designer which mode applies.")
 LEAVE_TOOLS = "Leave these for the designer. List them in your final report."
 ASK_TOOLS = ("Ask the designer which tools to keep, discard or accept for fresh review. "
              "Relay their choices with review_ticket and designer_reply in harness_review_tools. "
@@ -136,8 +136,9 @@ DROPPED_HINT = "This card drops a check that failed earlier for the same tool, s
 PREVIOUS_FAILURE_NEXT = ("An earlier run of this tool failed its check and its changes are still in the model "
                          "unless they were removed. Probe for what it left before running again.")
 INSTRUCTIONS = (
-    "Start with harness_status. If mode_notice appears, show it in chat and ask via the client's question tool "
-    "or chat unless policy forbids asking. Then call harness_mode with mode_ticket and announce the mode in chat.\n"
+    "Start with harness_status. If mode_notice appears and the task may write, show it in chat and ask before "
+    "analysis via the client's question tool or chat unless policy forbids asking. "
+    "Then call harness_mode with mode_ticket and announce the mode in chat.\n"
 ) + ROUTING + ROUTING_END + CHAT_APPROVAL + (
     "3. agent_review_required. Check the exact tool, values and elements against the request. "
     "If they match, call harness_confirm with session_id, card_id, review \"approve\" and a review_reason. "
@@ -416,7 +417,7 @@ class ApprovalConversation:
     roots_digest: str | None = None
     roots_known: bool = False
     generation: int = 0
-    asked: bool = False
+    asked: bool = False  # Form setup is complete. A client that answered unseen still needs a chat choice.
     mode: OperatingMode = field(default_factory=OperatingMode)
     # Only the initial mode can be set by policy. Remember that quote across all later switches.
     policy_quote: str | None = field(default=None, repr=False)
@@ -426,7 +427,7 @@ class ApprovalConversation:
     conversation_grant: Literal["form", "chat", "autonomy"] | None = None
     autonomy_policy: str | None = None
     autonomy_runs: list = field(default_factory=list)
-    unshown: bool = False  # the client answered a card prompt without showing it
+    unshown: bool = False  # the client answered a prompt without showing it
     chat_tickets: dict[str, ChatTicket] = field(default_factory=dict)  # one per live session on this connection
     dialog_ticket: DialogTicket | None = None
     dialog_times: deque = field(default_factory=deque)
@@ -974,7 +975,8 @@ AUTONOMY = {"type": "object", "required": ["allowed", "why"],
 MODE_FIELDS = {"mode": {"enum": ["unsettled", "ask", "unattended"]},
                "mode_by": {"enum": [None, "designer", "agent:policy"]},
                "mode_at": {"type": ["string", "null"]}, "mode_shown": {"type": "boolean"}}
-MODE_OFFER = {"mode_notice": {"type": "string", "maxLength": 600}, "mode_ticket": {"type": "string"}}
+MODE_OFFER = {"mode_notice": {"type": "string", "maxLength": 600}, "mode_ticket": {"type": "string"},
+              "mode_pending": {"type": "boolean"}}
 PENDING_TOOLS = {"type": "array", "items": {**TOOL_ROWS["items"], "properties": {
     **TOOL_ROWS["items"]["properties"], "task": {"type": "string"}}}}
 
@@ -1359,6 +1361,15 @@ class MCPHost:
         state = ctx.lifespan_context
         return self.chat_approval and (state.mode.name != "unsettled" or state.unshown or not can_ask(ctx))
 
+    def mode_form_open(self, state):
+        """Reads can collect a late answer, but must not queue behind another call's form."""
+        if state.lock.locked():
+            return True
+        if form := state.live_form((MODE_KEY, None)):
+            return not form.task.done()
+        ticket = state.pending and self.issued.get(state.pending.request_state)
+        return ticket is not None and not ticket.expired()
+
     def reply_text(self, text):
         self.redactor.add(*self.h.ports.known_secrets())
         return escape_controls(_prompt_redact(text, self.redactor), max_length=400)
@@ -1400,9 +1411,16 @@ class MCPHost:
         return dict(session_id=None, state="answered", text=f"Mode set to {args.mode}.", usage=[],
                     next=f"Tell the designer in chat that the mode is {args.mode}.", **state.mode.status())
 
-    def mode_notice(self, ctx, result, trigger):
+    def mode_notice(self, ctx, result, trigger, *, timed_out=False):
         state = ctx.lifespan_context
-        if not self.chat_modes(ctx):
+        if not self.chat_approval:
+            return
+        chat = self.chat_modes(ctx)
+        if state.mode.name == "unsettled" and (chat or not state.asked):
+            result.update(mode_pending=True, mode_ticket=state.mode.ticket)
+        if not chat:
+            if not state.asked and (timed_out or (trigger == "status" and self.mode_form_open(state))):
+                result["next"] = " ".join(filter(None, (FORM_OPEN, result.get("next"))))
             return
         if trigger == "status":
             result.update(state.mode.status())
@@ -1423,7 +1441,7 @@ class MCPHost:
             guidance = ('Show mode_notice in chat. Only ask mode is available. Call harness_mode with mode "ask" '
                         "and the designer's own reply. Without that reply, leave changes pending.")
         result.update(mode_notice=notice, mode_ticket=state.mode.ticket)
-        result["next"] = " ".join(filter(None, (guidance, result.get("next"))))
+        result["next"] = " ".join(filter(None, (MODE_TIMING, guidance, result.get("next"))))
 
     def drop_chat_tickets(self, sid):
         if not self.chat_approval:
@@ -1559,7 +1577,7 @@ class MCPHost:
             if self.chat_approval and model is Status:
                 props["unverified_writes"] = {"type": "object", "required": ["count", "recent"], "properties": {
                     "count": {"type": "integer"}, "recent": {"type": "array", "maxItems": 5}}}
-            if self.chat_approval and model in (Call, Code, Request, ChatConfirm, Status, Mode):
+            if self.chat_approval:
                 props.update(MODE_OFFER)
             if self.chat_approval and model in (Mode, Status):
                 props.update(MODE_FIELDS)
@@ -1629,6 +1647,7 @@ class MCPHost:
         delegate = None
         state = ctx.lifespan_context
         trigger = None
+        mode_timed_out = False
         if self.route == "delegate" and params.name in ("harness_request", "harness_answer"):
             delegate = {"wrote": False}
         try:
@@ -1755,14 +1774,24 @@ class MCPHost:
                 trigger = "status"
             elif model in (Request, Code) or (model is Call and call_kind == "write"):
                 trigger = "write"
-            elif (model is Call and not args.calls and self.chat_modes(ctx) and state.mode.name == "unsettled"
-                  and not self.service.read_only_pack(args.tool)):
+            elif (model is Call and not args.calls and self.chat_approval and call_kind != "read"
+                  and state.mode.name == "unsettled" and (can_ask(ctx) or not self.service.read_only_pack(args.tool))):
                 trigger = "write"
+            elif not state.asked and not state.notices:
+                trigger = "first"
             session_id = getattr(args, "session_id", None)
             retry, asking = self.retry.set(params), self.asking.set({
                 "delegate_request": delegate, "chat_ticket": ticket, "answering": exchange})
             origin = self.origin.set(args)
             try:
+                opening = self.chat_approval and not state.asked and not self.chat_modes(ctx)
+                if opening:
+                    if pending := await self.prepare_approval(ctx, args, call_kind, opening=True):
+                        return pending
+                    mode_timed_out = self.asking.get().get("form_open", False)
+                    # A setup reply cannot also answer a tool review or a card.
+                    if (params.input_responses or {}).keys() & {MODE_KEY, ROOTS_KEY}:
+                        self.retry.set(None)
                 if isinstance(args, (Call, Code, Confirm, Request, Answer)):
                     current_wait.get().check_cached()
                 if isinstance(args, Status):
@@ -1774,7 +1803,7 @@ class MCPHost:
                         result = self.settle_mode(ctx, args)
                 elif choice := await self.generalizing_choice(args, params):
                     result = choice
-                elif pending := await self.prepare_approval(ctx, args, call_kind):
+                elif not opening and (pending := await self.prepare_approval(ctx, args, call_kind)):
                     return pending
                 elif isinstance(args, Dialog):
                     result = await self.dialog(ctx, args, ticket)
@@ -1882,7 +1911,7 @@ class MCPHost:
                     result["next"] = "Use harness_dialog for a permitted choice. " + DIALOG_STOP
             if model is ChatConfirm and state.unshown and "ask_options" in result:
                 trigger = "write"
-            self.mode_notice(ctx, result, trigger)
+            self.mode_notice(ctx, result, trigger, timed_out=mode_timed_out)
             result = self.redactor.clean(result)
             if result.get("code") == AUTONOMY_UNAVAILABLE and "autonomy" not in result:
                 result["autonomy"] = self.autonomy()
@@ -2310,7 +2339,7 @@ class MCPHost:
         state.roots_known = True
 
     @timed("approval")
-    async def prepare_approval(self, ctx, args, call_kind):
+    async def prepare_approval(self, ctx, args, call_kind, *, opening=False):
         """Return input_required before any service or planner work, or let the invocation proceed."""
         state = ctx.lifespan_context
         params = self.retry.get()
@@ -2341,9 +2370,14 @@ class MCPHost:
             if key == MODE_KEY and (issued.expired() or key not in responses):
                 raise ApiError(408, "approval_mode_unanswered", MODE_UNANSWERED)
             reply = responses.get(key)
-        if isinstance(args, (Tools, ReviewTools, Decline)) or call_kind == "read":
+            if opening and key == MODE_KEY:
+                self.asking.get()["reply_seconds"] = self.h.ports.clock.monotonic() - issued.sent
+        read = opening and (call_kind == "read" or isinstance(args, (Tools, Status)))
+        if not opening and (isinstance(args, (Tools, ReviewTools, Decline)) or call_kind == "read"):
             return None
-        asks = self.mode == "ask" and can_ask(ctx)
+        if read and key != MODE_KEY and self.mode_form_open(state):
+            return None
+        asks = self.mode == "ask" and can_ask(ctx) and not self.chat_modes(ctx)
         if not asks and not isinstance(args, Status):
             return None
         caps = ctx.session.client_capabilities
@@ -2368,7 +2402,10 @@ class MCPHost:
             if roots is None:
                 state.drop((MODE_KEY, None))
             self.set_project(state, roots)
-        if not asks or call_kind or not isinstance(args, (Request, Call, Code)):
+        if not asks or (not opening and (call_kind or not isinstance(args, (Request, Call, Code)))):
+            return None
+        # A concurrent call may have started the form while we were resolving roots.
+        if read and key != MODE_KEY and self.mode_form_open(state):
             return None
         async with state.lock:
             if state.pending is None and key != MODE_KEY:
@@ -2381,6 +2418,10 @@ class MCPHost:
             while True:
                 try:
                     return await self.choose_mode(ctx, args, reply if key == MODE_KEY else None)
+                except FormStillOpen:
+                    if read:
+                        return None
+                    raise ApiError(408, "approval_mode_unanswered", FORM_OPEN) from None
                 except GrantChanged:
                     # The late answer was collected but its grant changed during the wait.
                     continue
@@ -2435,12 +2476,10 @@ class MCPHost:
             try:
                 reply = await self.wait_form(ctx, (MODE_KEY, None), {"scope": scope, "choices": choices},
                                              message, schema)
-            except FormStillOpen:
-                raise ApiError(408, "approval_mode_unanswered", FORM_OPEN) from None
+            except (FormStillOpen, ApiError):
+                raise
             except TimeoutError:
                 raise ApiError(408, "approval_mode_unanswered", MODE_UNANSWERED) from None
-            except ApiError:
-                raise
             except NoBackChannelError:
                 request = types.ElicitRequest(params=types.ElicitRequestFormParams(message=message, requested_schema=schema))
                 state.pending = self.issue(entry, request, MODE_KEY)
@@ -2461,7 +2500,10 @@ class MCPHost:
                                                     or state.project != project or state.roots_digest != roots):
             raise ApiError(409, "invalid_approval_reply", "Approval setup changed. Retry the original call.")
         answer = form_replies(reply, {MODE_KEY: choices})
-        if answer == ["2"]:
+        seconds = self.asking.get().pop("reply_seconds", 0.)
+        if self.chat_approval and reply is not None and not_shown(reply, seconds):
+            state.unshown = True
+        elif answer == ["2"]:
             state.conversation_grant = "form"
         elif answer == ["3"] and project == state.project and state.generation == entry["generation"]:
             init = ctx.session.client_params

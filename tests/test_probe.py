@@ -71,7 +71,8 @@ async def test_probe_is_only_a_read(server, compiling, model, revit, monkeypatch
         assert result["state"] == "answered" and result["probe"] and result["rolled_back"]
         assert result["execution"]["result"] == "Project1" and result["execution"]["success"]
         assert not {"card", "confirm", "form", "new_tools", "granted", "monitor", "ignored"} & result.keys()
-        assert not forms and not host.granted_runs and not model.requests
+        expected = [[mcp_server.MODE_KEY]] if host.chat_approval and not grant else []
+        assert [list(fields) for fields in forms] == expected and not host.granted_runs and not model.requests
         assert not host.service.has_pending_card(result["session_id"])
         assert version == host.h.ports.writes.read_version()
         assert not port.new_tools.pending() and not port.new_tools.changes

@@ -14,7 +14,7 @@ from revit_harness import cli, mcp_server, new_tools
 from revit_harness.cards import Selection, AssistantSelection
 from revit_harness.errors import ApiError
 from tests.fake_model import FAKE_KEY, tool_turn
-from tests.test_mcp_server import approval_options, TIMEOUT_NEXT, anyio_backend, call, connect, server
+from tests.test_mcp_server import approval_options, TIMEOUT_NEXT, anyio_backend, ask_each_then, call, connect, server
 
 pytestmark = pytest.mark.anyio
 GRID = {"name": "D2", "start_x": 2, "start_y": 0, "end_x": 5000, "end_y": 3000}
@@ -326,6 +326,7 @@ async def test_expired_review_ticket_cannot_keep_or_discard(server):
         async def review(**retry):
             return await client.session.call_tool("harness_review_tools", {}, allow_input_required=True, **retry)
 
+        await call(client, "status")
         first = await review()
         key = mcp_server.REVIEW_KEY
         assert key in first.input_requests
@@ -581,7 +582,10 @@ async def test_a_2026_client_consumes_one_form_and_rejects_stale_tickets(server)
             return await client.session.call_tool("harness_review_tools", {}, allow_input_required=True,
                                                   request_state=state, input_responses=responses)
 
-        first = await review()
+        setup = await review()
+        assert list(setup.input_requests) == [mcp_server.MODE_KEY]
+        first = await review(setup.request_state, {mcp_server.MODE_KEY: types.ElicitResult(
+            action="accept", content={mcp_server.MODE_KEY: mcp_server.ASK_EACH})})
         assert isinstance(first, types.InputRequiredResult)
         form = first.input_requests[mcp_server.REVIEW_KEY].params.requested_schema["properties"]
         assert list(form) == ["keep"] and form["keep"]["default"] == ["t1", "t2"]
@@ -616,7 +620,7 @@ async def test_one_sdk_elicitation_can_discard_every_displayed_tool(server, prot
         _validate_rendered_properties(params.requested_schema)
         return types.ElicitResult(action="accept", content={"keep": []})
 
-    async with Client(host.server, mode=protocol, elicitation_callback=discard_all) as client:
+    async with Client(host.server, mode=protocol, elicitation_callback=ask_each_then(discard_all)) as client:
         result = (await client.call_tool("harness_review_tools", {})).structured_content
     assert len(prompts) == 1
     assert result["discarded"] == ["tool_a", "tool_b"] and not stored(host) and not host.h.ports.revit.new_tools.kept()

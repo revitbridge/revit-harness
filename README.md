@@ -1400,11 +1400,14 @@ server with `revit-harness mcp --no-chat-approval`. The card stays pending
 with `client_cannot_ask` or `client_did_not_show`. This option is accepted
 in every mode and route and affects only direct ask mode.
 
-Start with `harness_status`. On a client without forms the first status
-and the first write-capable call offer the same `mode_ticket` and
-`mode_notice` while the mode is unsettled. If unattended operation is
-unavailable, the notice explains why and offers only **Ask**. Reads and
-probes can proceed.
+Start with `harness_status`. In direct ask mode with chat approval, the
+first tool call offers the approval-mode form unless a grant already applies.
+If the client cannot ask or answers unseen, that same result includes
+`mode_notice` and `mode_ticket`. If unattended operation is
+unavailable, the notice explains why and offers only **Ask**.
+Settle the mode before analysing a task that may write. Read-only tasks
+need no mode. While the choice is pending, reads, probes, `harness_tools`
+and `harness_status` still work and return `mode_pending: true` with the same ticket.
 Show the notice in chat, ask with the client's question tool or in chat,
 then call `harness_mode` with the ticket, `mode` and the designer's own
 words or selected label in `designer_reply`. Announce the choice in chat.
@@ -1456,12 +1459,11 @@ longer card the harness then returns `prompt_too_long` and keeps the card pendin
 
 ### Automatic execution
 
-In `--confirm ask` mode, the first planner request, single structured write or
-written-code request in a conversation asks how to approve changes before the
-work begins. Direct built-in reads, singly or in a batch, skip this form even
-while it is open. The client's form offers **Ask each time**, **Allow everything in this
+With `--confirm ask` on the delegate route or with `--no-chat-approval`,
+the first planner request, single structured write or written-code request
+triggers the mode form. The client's form offers **Ask each time**, **Allow everything in this
 conversation**, and **Allow everything in this project** when the client supplies
-project folders. Closing or declining selects **Ask each time** and continues the
+project folders. A designer closing or declining the form selects **Ask each time** and continues the
 request. The conversation remembers that answer. A stored project grant skips
 the question on the next connection. Clients without forms skip this setup.
 Chat approval can only approve one card at a time.
@@ -1474,8 +1476,9 @@ A different change-capable call arriving while the choice is pending returns
 `approval_mode_pending` with a `next` instruction.
 
 The owner can set `mcp --form-wait SECONDS` for all client forms. The default
-is 120 seconds and 0 disables the deadline. An unanswered approval-mode form
-returns `approval_mode_unanswered` before planning. On an `input_required`
+is 120 seconds and 0 disables the deadline. If the mode form stays open,
+status returns its usual content and reports the open form in `next`.
+Requests that need the answer return `approval_mode_unanswered` before planning. On an `input_required`
 client the next call gets a fresh form after the ticket expires. An unanswered
 card prompt returns a pending card with reason `approval_unanswered`. Questions
 and tool reviews also stay pending.

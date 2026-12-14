@@ -568,9 +568,11 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   protocol 2026-07-28, an `input_required` result for later ones. A single-choice
   task clarification form is asked the same way and never approves. A card approval
   has one decision field for decline, execute once and any eligible grant choices.
-  In ask mode prompt once before the first request, single structured write or written
-  code card when no grant applies, before planning. Probes, single direct built-in reads
-  and read batches skip approval setup even while a mode form is open.
+  In direct ask mode with chat approval and no grant, offer the mode form on
+  the first tool call, including status. This is the only prompt status may open.
+  Otherwise in ask mode, prompt before the first request, single structured
+  write or written code card when no grant applies. While a mode form is open,
+  let reads, probes, tool searches and status proceed without another wait.
   Only the designer's approval-mode form can create a project grant. Decline or close means
   ask each time. Resolve the complete project from client-declared file roots. Offer the project
   choice only for eligible roots and a writable store. Exclude the user's home, shallow
@@ -624,8 +626,10 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
 - Default to `ask_in_chat` in direct MCP ask mode only, when the client cannot ask
   or answered unseen and the window is unavailable. The owner can disable chat approval
   with `--no-chat-approval` or limit it to one execution with `--no-chat-grant`.
-  Without forms, show `mode_notice` from the first status or write-capable
-  call and settle `harness_mode` with its connection's `mode_ticket`. Relay
+  If forms are unavailable or the client answers the mode form unseen under
+  the same timing rule as cards, return `mode_notice` on that first call.
+  Repeat `mode_pending: true` and the connection's `mode_ticket` until the
+  designer answers the form or the caller settles `harness_mode`. Relay
   the designer's answer in `designer_reply` for ask or unattended. Only an
   explicit no-ask policy quoted in `policy` with `shown: true` can replace
   the initial reply for unattended. Record the statement without claiming

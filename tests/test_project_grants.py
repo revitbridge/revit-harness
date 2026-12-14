@@ -238,7 +238,7 @@ async def test_initialize_and_list_roots_probe():
 
 @pytest.mark.parametrize("choice,scope", [(0, "none"), (1, "conversation"), (2, "project"),
                                           ("decline", "none"), ("cancel", "none")])
-async def test_first_change_asks_once_before_planning(server, model, choice, scope):
+async def test_first_status_asks_once_before_planning(server, model, choice, scope):
     """Mutations: plan before choosing, default to a grant, or hide the full project path."""
     host, forms = server(), []
     pick = choose(forms, choice)
@@ -250,9 +250,10 @@ async def test_first_change_asks_once_before_planning(server, model, choice, sco
 
     async with designer(host, answer, uris=[URI]) as client:
         status = await call(client, "status")
-        assert (status["grant_scope"], status["project_label"]) == ("none", "Studio")
-        await call(client, "tools")
-        assert not forms
+        assert (status["grant_scope"], status["project_label"]) == (scope, "Studio")
+        assert not {"mode_notice", "mode_pending", "mode_ticket"} & status.keys()
+        assert [list(f) for f in forms] == [[MODE]]
+        assert "mode_notice" not in await call(client, "tools")
         card = await grid_card(client, model)
         sid = card["session_id"]
         assert (await call(client, "status", session_id=sid))["grant_scope"] == scope

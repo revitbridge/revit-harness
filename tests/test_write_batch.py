@@ -21,7 +21,7 @@ from tests.fake_revit import SNAPSHOT_RESULT
 from tests.test_document_changes import CAPS, CHANGES, CODE, FLOOR, STATE, change_snapshot_fingerprint, floors
 from tests.test_grants_and_review import accepting
 from tests.test_lean import run
-from tests.test_mcp_server import anyio_backend, approval_options, call, connect, server
+from tests.test_mcp_server import anyio_backend, approval_options, ask_each_then, call, connect, server
 from tests.test_project_grants import URI, designer
 
 
@@ -102,7 +102,7 @@ async def test_strictest_entry_controls_entire_batch_approval(server, revit, sco
     calls = entries()
     if derived:
         calls[1]["derived"] = ["width"]
-    async with designer(host, accepting(prompts), uris=[URI]) as client:
+    async with designer(host, ask_each_then(accepting(prompts)), uris=[URI]) as client:
         card = await call(client, "call", calls=calls)
         ids = card_ids(card)
         assert not Ledger().recent()
