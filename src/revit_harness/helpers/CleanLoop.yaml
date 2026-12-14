@@ -1,0 +1,64 @@
+name: CleanLoop
+version: 1
+signature: "CurveLoop CleanLoop(IEnumerable<Curve> curves, double tolMm = 1, XYZ normal = null)"
+summary: "Clean one loop of lines and arcs by dropping edges up to the tolerance, joining and snapping ends, merging collinear lines and co-circular arcs and fixing the winding."
+returns: "A closed CurveLoop. Spikes that double back vanish. Steps longer than tolMm, such as a 100 mm jog where a wall's offset changes, are kept. With a normal the loop is counterclockwise about it; null keeps the joined direction. Throws when the curves do not close or the loop collapses."
+units: "Tolerance in mm for dropped edges, end snapping and how far a merged vertex may lie off the new line or circle. Native curves in feet."
+tags: [clean, loop, collinear, merge, snap, close, winding, simplify, short edges, spike]
+applies_when: ["Tidy a boundary before an offset or extrusion", "Merge split collinear edges of a loop"]
+not_for: ["several loops sharing edges"]
+needs: [Ft, JoinLoop, LoopFrom, LoopAreaM2]
+body: |-
+  CurveLoop CleanLoop(IEnumerable<Curve> curves, double tolMm = 1, XYZ normal = null)
+  {
+    if (curves == null || !(tolMm >= 0) || double.IsInfinity(tolMm))
+        throw new ArgumentException("CleanLoop: supply curves and a finite non-negative tolerance in mm.");
+    double tol = Ft(tolMm);
+    var input = curves.ToList();
+    int bad = input.FindIndex(c => !(c is Line || c is Arc) || !c.IsBound);
+    if (bad >= 0) throw new ArgumentException($"CleanLoop: curve {bad + 1} is not a bounded line or arc.");
+    var kept = input.Where(c => c.Length > tol).ToList();
+    List<Curve> e;
+    try { e = JoinLoop(kept, tolMm).ToList(); }
+    catch (ArgumentException ex)
+    { throw new ArgumentException($"CleanLoop: {ex.Message} {input.Count - kept.Count} edges of {tolMm} mm or less were dropped first."); }
+    Curve Make(Curve like, XYZ a, XYZ b, XYZ on) => like is Line ? Line.CreateBound(a, b) : (Curve)Arc.Create(a, b, on);
+    try
+    {
+        for (bool changed = true; changed && e.Count > 1;)
+        {
+            changed = false;
+            for (int i = 0; i < e.Count; i++)
+            {
+                Curve c = e[i], d = e[(i + 1) % e.Count];
+                XYZ a = c.GetEndPoint(0), m = c.GetEndPoint(1), b = d.GetEndPoint(1), ab = b - a;
+                // Two lines whose shared vertex lies within tolerance of one line, or two arcs on one circle.
+                bool lines = c is Line && d is Line && (ab.GetLength() <= tol || ab.CrossProduct(m - a).GetLength() <= tol * ab.GetLength());
+                bool arcs = c is Arc p && d is Arc q && ab.GetLength() > tol && p.Center.DistanceTo(q.Center) <= tol
+                    && Math.Abs(p.Radius - q.Radius) <= tol && p.Normal.DotProduct(q.Normal) > 0 && (c.Length + d.Length) / p.Radius < 2 * Math.PI - 1e-6;
+                if (!lines && !arcs) continue;
+                var rest = Enumerable.Range(2, e.Count - 2).Select(k => e[(i + k) % e.Count]).ToList();
+                if (ab.GetLength() > tol) rest.Insert(0, Make(c, a, b, m));
+                else if (rest.Count > 0) rest[0] = Make(rest[0], a, rest[0].GetEndPoint(1), rest[0].Evaluate(0.5, true));
+                e = rest;
+                changed = true;
+                break;
+            }
+        }
+    }
+    catch (Autodesk.Revit.Exceptions.ArgumentException ex)
+    { throw new ArgumentException("CleanLoop: an edge became shorter than Revit's short-curve limit of about 0.8 mm. Raise tolMm. " + ex.Message); }
+    if (e.Count < 2 || e.Count == 2 && e.All(x => x is Line))
+        throw new ArgumentException($"CleanLoop: the loop collapses to {e.Count} edges and no area at {tolMm} mm.");
+    var loop = LoopFrom(e);
+    if (normal != null || loop.HasPlane())
+    {
+        double area = LoopAreaM2(loop, normal);
+        if (Math.Abs(area) < 1e-8) throw new ArgumentException("CleanLoop: the loop encloses no area" + (normal != null ? " about the normal." : "."));
+        if (area < 0) loop.Flip();
+    }
+    return loop;
+  }
+example: |-
+  var clean = CleanLoop(roomLoop, 1, XYZ.BasisZ);
+  return clean.Count();

@@ -1,0 +1,24 @@
+name: PlaneHit
+version: 1
+signature: "XYZ PlaneHit(XYZ a, XYZ b, Plane plane, bool bounded = true)"
+summary: "Intersect the segment or infinite line through two points with a plane."
+returns: "The intersection point, or null when the line is parallel to the plane (including lying in it) or, with bounded, when the segment from a to b does not reach the plane."
+units: "Native feet."
+tags: [plane, intersect, segment, line, hit, cross, level, section, cut]
+applies_when: ["Where a segment or line crosses a plane", "Point where a pipe crosses a level"]
+not_for: ["projecting along a direction"]
+needs: []
+body: |-
+  XYZ PlaneHit(XYZ a, XYZ b, Plane plane, bool bounded = true)
+  {
+    if (a == null || b == null || plane == null || a.DistanceTo(b) < 1e-9) throw new ArgumentException("PlaneHit: supply two distinct points and a plane.");
+    var n = plane.Normal;
+    double den = (b - a).DotProduct(n);
+    if (Math.Abs(den) < 1e-12 * a.DistanceTo(b)) return null;
+    double t = (plane.Origin - a).DotProduct(n) / den;
+    if (bounded && (t < -1e-9 || t > 1 + 1e-9)) return null;
+    return a + (b - a) * t;
+  }
+example: |-
+  var at = PlaneHit(pipe.GetEndPoint(0), pipe.GetEndPoint(1), Plane.CreateByNormalAndOrigin(XYZ.BasisZ, new XYZ(0, 0, level.Elevation)));
+  return at == null ? null : new { x = Mm(at.X), y = Mm(at.Y) };

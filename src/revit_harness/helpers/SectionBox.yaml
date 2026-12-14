@@ -1,0 +1,39 @@
+name: SectionBox
+version: 1
+signature: "BoundingBoxXYZ SectionBox(IEnumerable<XYZ> points, XYZ look, XYZ up = null, double marginMm = 300, double? nearMm = null, double? farMm = null)"
+summary: "Build the oriented box that creates a section looking along a horizontal or inclined direction at given points, with margins, cut plane position and far clip depth."
+returns: "A BoundingBoxXYZ whose Transform has BasisZ opposite to look (toward the viewer, as the API says the section's view direction is BasisZ and View.ViewDirection points toward the viewer), BasisY the part of up perpendicular to look and BasisX = BasisY x BasisZ (right on screen, as in View.CropBox). The origin lies on the cut plane, centred on the points, so Max.Z is 0 and Min.Z is minus the far clip depth. Pass it to ViewSection.CreateSection; this helper creates nothing. To read an existing section back, call FrameBox(null, null, section.CropBox)."
+units: "Native points in feet, distances in mm. nearMm is how far in front of the nearest point the cut plane lies (default marginMm; negative cuts into the points). farMm is the far clip depth behind the cut plane (default to the farthest point plus marginMm). up defaults to +Z and must not be parallel to look."
+tags: [section, section box, create section, crop, far clip, view direction, look, elevation, cut plane, bounding box]
+applies_when: ["Box for a section looking at elements from a direction", "Section along a stair run or wall with margins and far clip"]
+not_for: ["creating the view"]
+needs: [Ft]
+body: |-
+  BoundingBoxXYZ SectionBox(IEnumerable<XYZ> points, XYZ look, XYZ up = null, double marginMm = 300, double? nearMm = null, double? farMm = null)
+  {
+    var pts = points?.Where(p => p != null).ToList();
+    if (pts == null || pts.Count == 0 || look == null || look.GetLength() < 1e-12 || !(marginMm >= 0)) throw new ArgumentException("SectionBox: supply points, a nonzero look direction and a non-negative margin in mm.");
+    var z = -look.Normalize();
+    var w = up ?? XYZ.BasisZ;
+    var y = w - z * w.DotProduct(z);
+    if (y.GetLength() < 1e-6 * Math.Max(w.GetLength(), 1e-12)) throw new ArgumentException("SectionBox: up is parallel to the look direction. Pass an up direction across it.");
+    y = y.Normalize();
+    var x = y.CrossProduct(z);
+    double m = Ft(marginMm);
+    double u0 = pts.Min(p => p.DotProduct(x)), u1 = pts.Max(p => p.DotProduct(x)), v0 = pts.Min(p => p.DotProduct(y)), v1 = pts.Max(p => p.DotProduct(y));
+    double d0 = pts.Min(p => p.DotProduct(z)), d1 = pts.Max(p => p.DotProduct(z));
+    double cut = d1 + (nearMm.HasValue ? Ft(nearMm.Value) : m), depth = farMm.HasValue ? Ft(farMm.Value) : cut - d0 + m;
+    if (depth < Ft(1)) throw new ArgumentException($"SectionBox: the far clip depth of {Math.Round(depth * 304.8, 1)} mm is too small. Revit needs the near and far bounds apart.");
+    var t = Transform.Identity;
+    t.Origin = x * ((u0 + u1) / 2) + y * ((v0 + v1) / 2) + z * cut;
+    t.BasisX = x;
+    t.BasisY = y;
+    t.BasisZ = z;
+    double hw = (u1 - u0) / 2 + m, hh = (v1 - v0) / 2 + m;
+    var box = new BoundingBoxXYZ { Transform = t, Min = new XYZ(-hw, -hh, -depth), Max = new XYZ(hw, hh, 0) };
+    for (int i = 0; i < 3; i++) { box.set_MinEnabled(i, true); box.set_MaxEnabled(i, true); }
+    return box;
+  }
+example: |-
+  var box = SectionBox(GeometryPoints(new object[] { stairs }).points, runDirection, XYZ.BasisZ, 500);
+  return ViewSection.CreateSection(document, sectionTypeId, box).Id;

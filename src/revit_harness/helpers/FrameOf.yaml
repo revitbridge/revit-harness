@@ -1,0 +1,34 @@
+name: FrameOf
+version: 1
+signature: "Transform FrameOf(XYZ origin, XYZ direction, XYZ up = null)"
+summary: "Build a right-handed local frame at a point with its X axis along a direction and its Z axis as close to an up vector as possible, with a stable fallback when they are parallel."
+returns: "A Transform with BasisX along direction, BasisZ the part of up perpendicular to it and BasisY = BasisZ x BasisX. When direction is within about 0.01 degrees of up, Z falls back to world Y, or world X for a direction along Y. frame.Inverse.OfPoint gives local coordinates in feet; FrameBox measures points in the frame."
+units: "Native feet. Up defaults to world Z."
+tags: [frame, local, axes, transform, perpendicular, direction, coordinate system, run, pipe axis, orient]
+applies_when: ["Local coordinate frame along a stair run, pipe or wall", "Stable perpendicular direction to a vector"]
+not_for: ["view right and up directions"]
+needs: []
+body: |-
+  Transform FrameOf(XYZ origin, XYZ direction, XYZ up = null)
+  {
+    if (origin == null || direction == null || direction.GetLength() < 1e-12) throw new ArgumentException("FrameOf: supply an origin and a nonzero direction.");
+    var x = direction.Normalize();
+    var u = up ?? XYZ.BasisZ;
+    if (u.GetLength() < 1e-12) throw new ArgumentException("FrameOf: supply a nonzero up vector.");
+    var z = u - x * u.DotProduct(x);
+    if (z.GetLength() < 1e-6 * u.GetLength())
+    {
+        var f = Math.Abs(x.Y) < 0.9 ? XYZ.BasisY : XYZ.BasisX;
+        z = f - x * f.DotProduct(x);
+    }
+    z = z.Normalize();
+    var t = Transform.Identity;
+    t.Origin = origin;
+    t.BasisX = x;
+    t.BasisY = z.CrossProduct(x);
+    t.BasisZ = z;
+    return t;
+  }
+example: |-
+  var frame = FrameOf(run.GetEndPoint(0), run.GetEndPoint(1) - run.GetEndPoint(0));
+  return frame.Inverse.OfPoint(point);

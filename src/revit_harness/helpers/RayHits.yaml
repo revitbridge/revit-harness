@@ -1,0 +1,55 @@
+name: RayHits
+version: 1
+signature: "(List<(ElementId id, ElementId linkedId, double mm, XYZ point, XYZ normal)> hits, double? nearestMm, string view) RayHits(Document d, XYZ origin, XYZ direction, View3D view = null, IList<BuiltInCategory> categories = null, ICollection<ElementId> ids = null, double maxMm = 0, bool links = true)"
+summary: "Cast a ray from a point and list the faces it hits in a 3D view, nearest first, with element, link, distance, point and face normal, filtered by categories or element ids."
+returns: "Face hits sorted by distance: the host element or link instance id, the element id inside the link (InvalidElementId for host hits), the distance from origin, the hit point and the face's world normal (null when it cannot be read). nearestMm is the clear distance to the first hit, null when nothing is hit within maxMm. view names the 3D view used. Only what that view shows can be hit: hidden elements and categories, its section box and phase filter apply. With links, ids must name link instances to match linked hits, while categories are tested against the linked elements themselves."
+units: "Native points in feet, distances in mm. maxMm 0 means no limit. ids, when given, take precedence over categories. Without a view, the first non-template 3D view is used, preferring {3D} and orthographic views."
+tags: [ray, reference intersector, hit, clearance, distance, above, below, ceiling, height, cast, nearest, links]
+applies_when: ["Clear height or distance from a point to the next element along a direction", "Find what lies above or below a point"]
+not_for: ["solid clash detection"]
+needs: [Mm, Ft]
+body: |-
+  (List<(ElementId id, ElementId linkedId, double mm, XYZ point, XYZ normal)> hits, double? nearestMm, string view) RayHits(Document d, XYZ origin, XYZ direction, View3D view = null, IList<BuiltInCategory> categories = null, ICollection<ElementId> ids = null, double maxMm = 0, bool links = true)
+  {
+    if (d == null || origin == null || direction == null || direction.GetLength() < 1e-12 || maxMm < 0) throw new ArgumentException("RayHits: supply a document, an origin, a nonzero direction and maxMm >= 0.");
+    var v = view ?? new FilteredElementCollector(d).OfClass(typeof(View3D)).Cast<View3D>().Where(x => !x.IsTemplate)
+        .OrderBy(x => x.IsPerspective ? 1 : 0).ThenBy(x => x.Name == "{3D}" ? 0 : 1).FirstOrDefault();
+    if (v == null || v.IsTemplate) throw new InvalidOperationException("RayHits: no usable 3D view. Pass a non-template View3D or create one with View3D.CreateIsometric inside the transaction.");
+    var ri = ids != null && ids.Count > 0 ? new ReferenceIntersector(ids, FindReferenceTarget.Face, v)
+        : categories != null && categories.Count > 0 ? new ReferenceIntersector(new ElementMulticategoryFilter(categories.ToList()), FindReferenceTarget.Face, v)
+        : new ReferenceIntersector(v);
+    ri.TargetType = FindReferenceTarget.Face;
+    ri.FindReferencesInRevitLinks = links;
+    var hits = new List<(ElementId id, ElementId linkedId, double mm, XYZ point, XYZ normal)>();
+    foreach (var rc in ri.Find(origin, direction.Normalize()).OrderBy(x => x.Proximity))
+    {
+        double mm = Mm(rc.Proximity);
+        if (maxMm > 0 && mm > maxMm) break;
+        var r = rc.GetReference();
+        var e = d.GetElement(r.ElementId);
+        var link = e as RevitLinkInstance;
+        bool linked = link != null && r.LinkedElementId != ElementId.InvalidElementId;
+        var owner = linked ? link.GetLinkDocument()?.GetElement(r.LinkedElementId) : e;
+        XYZ normal = null;
+        try
+        {
+            // The face may be in the element's own, its family's or the link's coordinates: use the transform that puts it on the hit point.
+            if (owner?.GetGeometryObjectFromReference(linked ? r.CreateReferenceInLink() : r) is Face f)
+            {
+                var outer = linked ? link.GetTotalTransform() : Transform.Identity;
+                var inner = owner is Instance inst ? inst.GetTotalTransform() : Transform.Identity;
+                foreach (var t in new[] { outer, outer.Multiply(inner) })
+                {
+                    var hit = f.Project(t.Inverse.OfPoint(r.GlobalPoint));
+                    if (hit != null && hit.Distance < Ft(0.5)) { normal = t.OfVector(f.ComputeNormal(hit.UVPoint)).Normalize(); break; }
+                }
+            }
+        }
+        catch (Autodesk.Revit.Exceptions.ApplicationException) { }
+        hits.Add((r.ElementId, linked ? r.LinkedElementId : ElementId.InvalidElementId, mm, r.GlobalPoint, normal));
+    }
+    return (hits, hits.Count > 0 ? hits[0].mm : (double?)null, $"{v.Name} (id {v.Id})");
+  }
+example: |-
+  var up = RayHits(document, point, XYZ.BasisZ, null, new[] { BuiltInCategory.OST_Ceilings, BuiltInCategory.OST_Floors });
+  return new { clearMm = up.nearestMm, up.view };

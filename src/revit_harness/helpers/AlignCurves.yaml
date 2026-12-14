@@ -1,0 +1,114 @@
+name: AlignCurves
+version: 1
+signature: "(List<List<Curve>> curves, List<CurveLoop> loops, int moved, double maxMoveMm, int collapsed) AlignCurves(IEnumerable<IEnumerable<Curve>> sets, double tolMm, IList<XYZ> points = null, IList<Curve> references = null, IList<XYZ> axes = null)"
+summary: "Bring nearly aligned lines and arcs of several loops or curve sets into exact alignment within a tolerance so joins, booleans and offsets do not fail on slivers or tiny gaps."
+returns: "Aligned curves per set in input order, and a CurveLoop per set where its curves still chain closed (else null). Ends within tolMm become one point, near-collinear lines share one line, near-axis lines become exact, ends snap to reference points and curves, and near-co-circular arcs share one circle, so shared edges of neighbouring loops end up identical. Steps longer than tolMm, such as a 100 mm jog, stay. Reports moved ends, the largest move and edges of tolMm or less that collapsed. Throws, naming the curve, set and place, if any end or arc midpoint would move more than tolMm, an edge longer than tolMm would collapse, or an edge would fall below Revit's short-curve limit of about 0.8 mm."
+units: "Tolerance in mm, native points and curves in feet. Axes default to world X, Y and Z; pass an empty list to keep directions."
+tags: [align, snap, tolerance, sliver, gap, collinear, axis, ends, shared edges, reference, coincide, neighbours]
+applies_when: ["Snap nearly coincident edges of neighbouring rooms before a boolean", "Snap boundary ends onto wall faces or centre lines within a tolerance"]
+not_for: ["moves larger than the tolerance"]
+needs: [Ft, Mm, LoopFrom, CurveCarriers]
+body: |-
+  (List<List<Curve>> curves, List<CurveLoop> loops, int moved, double maxMoveMm, int collapsed) AlignCurves(IEnumerable<IEnumerable<Curve>> sets, double tolMm, IList<XYZ> points = null, IList<Curve> references = null, IList<XYZ> axes = null)
+  {
+    if (sets == null || !(tolMm > 0) || double.IsInfinity(tolMm)) throw new ArgumentException("AlignCurves: supply curve sets and a positive finite tolerance in mm.");
+    double tol = Ft(tolMm), slack = tol + 1e-9;
+    var input = sets.Select(s => s?.ToList() ?? throw new ArgumentException("AlignCurves: a curve set is null.")).ToList();
+    var all = input.SelectMany((s, i) => s.Select((c, k) => (c, i, k))).ToList();
+    var refs = references ?? new List<Curve>();
+    foreach (var x in all)
+        if (!(x.c is Line || x.c is Arc) || !x.c.IsBound) throw new ArgumentException($"AlignCurves: curve {x.k + 1} of set {x.i + 1} is not a bounded line or arc.");
+    var car = CurveCarriers(all.Select(x => x.c).ToList(), tolMm, refs, axes);
+    string Name(int q) => $"curve {all[q].k + 1} of set {all[q].i + 1}";
+    string At(XYZ p) => $"({Math.Round(Mm(p.X), 1)}, {Math.Round(Mm(p.Y), 1)}, {Math.Round(Mm(p.Z), 1)}) mm";
+    (XYZ o, XYZ d) L(int q) => (car[q].origin, car[q].direction);
+    (XYZ c, double r, XYZ n) K(int q) => (car[q].origin, car[q].radius, car[q].direction);
+    XYZ OnCircle((XYZ c, double r, XYZ n) k, XYZ p) { var w = p - k.c; w = w - k.n * w.DotProduct(k.n); return w.GetLength() < 1e-12 ? p : k.c + w.Normalize() * k.r; }
+    XYZ Meet((XYZ o, XYZ d) a, (XYZ o, XYZ d) b)
+    {
+        var w = a.o - b.o; double c = a.d.DotProduct(b.d), p = a.d.DotProduct(w), q = b.d.DotProduct(w), den = 1 - c * c;
+        return (a.o + a.d * ((c * q - p) / den) + b.o + b.d * ((q - c * p) / den)) / 2;
+    }
+    XYZ Cut((XYZ o, XYZ d) l, (XYZ c, double r, XYZ n) k, XYZ near)
+    {
+        var f = l.o - k.c; double b = l.d.DotProduct(f), disc = b * b - f.DotProduct(f) + k.r * k.r;
+        if (disc < 0) return null;
+        double t0 = -b - Math.Sqrt(disc), t1 = -b + Math.Sqrt(disc), t = (near - l.o).DotProduct(l.d);
+        return l.o + l.d * (Math.Abs(t0 - t) < Math.Abs(t1 - t) ? t0 : t1);
+    }
+    // Ends within tolerance, with the reference points, form one vertex.
+    var pts = all.SelectMany(x => new[] { x.c.GetEndPoint(0), x.c.GetEndPoint(1) }).ToList();
+    int count = pts.Count;
+    pts.AddRange(points ?? new List<XYZ>());
+    var vertex = Enumerable.Range(0, pts.Count).ToArray();
+    int V(int q) => vertex[q] == q ? q : vertex[q] = V(vertex[q]);
+    var byX = Enumerable.Range(0, pts.Count).OrderBy(q => pts[q].X).ToArray();
+    for (int i = 0; i < byX.Length; i++)
+        for (int j = i + 1; j < byX.Length && pts[byX[j]].X - pts[byX[i]].X <= tol; j++)
+            if (pts[byX[i]].DistanceTo(pts[byX[j]]) <= tol) vertex[V(byX[i])] = V(byX[j]);
+    var target = new Dictionary<int, XYZ>();
+    int moved = 0;
+    double most = 0;
+    foreach (var g in Enumerable.Range(0, pts.Count).GroupBy(V).ToList())
+    {
+        var ends = g.Where(q => q < count).ToList();
+        if (ends.Count == 0) continue;
+        var mean = ends.Aggregate(XYZ.Zero, (s, q) => s + pts[q]) / ends.Count;
+        var ls = ends.Where(q => all[q / 2].c is Line).GroupBy(q => car[q / 2].group).Select(x => L(x.First() / 2)).ToList();
+        var cs = ends.Where(q => all[q / 2].c is Arc).GroupBy(q => car[q / 2].group).Select(x => K(x.First() / 2)).ToList();
+        foreach (var r in refs)
+        {
+            var hit = r.Project(mean);
+            if (hit == null || hit.Distance > tol) continue;
+            if (r is Line rl) ls.Add((rl.GetEndPoint(0), rl.Direction));
+            else if (r is Arc ra) cs.Add((ra.Center, ra.Radius, ra.Normal));
+        }
+        // Candidates in order of preference. The first that keeps every end within tolerance wins.
+        var options = g.Where(q => q >= count).Select(q => pts[q]).ToList();
+        options.AddRange(from a in ls from b in ls where a.d.CrossProduct(b.d).GetLength() > 1e-6
+                         orderby -a.d.CrossProduct(b.d).GetLength() select Meet(a, b));
+        options.AddRange(from l in ls from k in cs let p = Cut(l, k, mean) where p != null select p);
+        options.AddRange(cs.Select(k => OnCircle(k, mean)));
+        options.AddRange(ls.Select(l => l.o + l.d * (mean - l.o).DotProduct(l.d)));
+        options.Add(mean);
+        var best = options.FirstOrDefault(p => ends.All(q => pts[q].DistanceTo(p) <= slack));
+        if (best == null)
+        {
+            int worst = ends.OrderByDescending(q => pts[q].DistanceTo(options[0])).First();
+            throw new ArgumentException($"AlignCurves: end {worst % 2 + 1} of {Name(worst / 2)} at {At(pts[worst])} would move {Math.Round(Mm(pts[worst].DistanceTo(options[0])), 2)} mm, more than {tolMm} mm. Lower the tolerance or fix it there.");
+        }
+        foreach (int q in ends) { double mv = pts[q].DistanceTo(best); if (mv > 1e-9) moved++; most = Math.Max(most, mv); }
+        target[g.Key] = best;
+    }
+    var result = input.Select(s => new List<Curve>()).ToList();
+    int collapsed = 0;
+    for (int q = 0; q < all.Count; q++)
+    {
+        var c = all[q].c;
+        XYZ a = target[V(2 * q)], b = target[V(2 * q + 1)];
+        if (a.DistanceTo(b) < 1e-9)
+        {
+            if (c.Length > tol) throw new ArgumentException($"AlignCurves: {Name(q)} at {At(a)} is {Math.Round(Mm(c.Length), 2)} mm long and would collapse. Only edges of {tolMm} mm or less may.");
+            collapsed++;
+            continue;
+        }
+        if (a.DistanceTo(b) < Ft(0.8)) throw new ArgumentException($"AlignCurves: {Name(q)} at {At(a)} would be {Math.Round(Mm(a.DistanceTo(b)), 2)} mm, below Revit's short-curve limit of about 0.8 mm.");
+        if (c is Arc arc)
+        {
+            // A midpoint fixed by the shared circle and the chord makes coincident arcs identical.
+            var k = K(q);
+            var h = (a + b) / 2 - k.c;
+            h = h - k.n * h.DotProduct(k.n);
+            var mid = h.GetLength() < tol ? OnCircle(k, c.Evaluate(0.5, true)) : k.c + h.Normalize() * (c.Length / arc.Radius > Math.PI ? -k.r : k.r);
+            if (mid.DistanceTo(c.Evaluate(0.5, true)) > slack)
+                throw new ArgumentException($"AlignCurves: the middle of {Name(q)} at {At(mid)} would move more than {tolMm} mm.");
+            result[all[q].i].Add(Arc.Create(a, b, mid));
+        }
+        else result[all[q].i].Add(Line.CreateBound(a, b));
+    }
+    var loops = result.Select(s => { try { return LoopFrom(s); } catch (Exception) { return null; } }).ToList();
+    return (result, loops, moved, Mm(most), collapsed);
+  }
+example: |-
+  var aligned = AlignCurves(rooms.loops, 2, null, wallFaceLines);
+  return new { aligned.moved, aligned.maxMoveMm, aligned.collapsed, closed = aligned.loops.Count(l => l != null) };

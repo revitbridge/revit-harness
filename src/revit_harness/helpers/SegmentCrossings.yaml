@@ -1,0 +1,54 @@
+name: SegmentCrossings
+version: 1
+signature: "List<(int a, int b, XYZ point, string kind, double gapMm)> SegmentCrossings(IList<Line> lines, double tolMm = 1, XYZ normal = null)"
+summary: "Find all pairs of line segments that cross, touch or overlap when seen along a normal, such as in plan, by a sweep over sorted extents."
+returns: "One row per meeting pair with zero-based indices a < b, the meeting point on segment a, kind cross (they meet at a point, ends included) or overlap (collinear and sharing more than tolMm, the point is the middle of the shared part), and gapMm, how far b lies from a along the normal there: positive above, negative below, about 0 when they really meet. Rows are sorted by a, then b."
+units: "Native lines in feet, tolerance and gap in mm. The normal defaults to +Z, which compares the segments in plan. Segments shorter than the tolerance once projected, such as vertical ones in plan, are not compared. Lines only: sample arcs first."
+tags: [crossings, intersections, sweep, segments, clash, plan, overlap, pairs, pipes, lines, crossing points]
+applies_when: ["Find where pipes, ducts or walls cross in plan", "All pairwise intersections of many line segments"]
+not_for: ["arcs"]
+needs: [Ft, Mm, SegmentPair]
+body: |-
+  List<(int a, int b, XYZ point, string kind, double gapMm)> SegmentCrossings(IList<Line> lines, double tolMm = 1, XYZ normal = null)
+  {
+    if (lines == null || lines.Any(l => l == null || !l.IsBound) || !(tolMm > 0)) throw new ArgumentException("SegmentCrossings: supply bounded lines and a positive tolerance in mm.");
+    if (lines.Count > 20000) throw new ArgumentException("SegmentCrossings: more than 20000 lines.");
+    var n = (normal ?? XYZ.BasisZ).Normalize();
+    XYZ u = (Math.Abs(n.Z) < 0.9 ? XYZ.BasisZ : XYZ.BasisX).CrossProduct(n).Normalize(), v = n.CrossProduct(u);
+    double tol = Ft(tolMm);
+    XYZ Flat(XYZ p) => p - n * p.DotProduct(n);
+    var seg = lines.Select(l => (a: Flat(l.GetEndPoint(0)), b: Flat(l.GetEndPoint(1)))).ToList();
+    var lo = seg.Select(s => Math.Min(s.a.DotProduct(u), s.b.DotProduct(u))).ToList();
+    var hi = seg.Select(s => Math.Max(s.a.DotProduct(u), s.b.DotProduct(u))).ToList();
+    var order = Enumerable.Range(0, seg.Count).Where(i => seg[i].a.DistanceTo(seg[i].b) > tol).OrderBy(i => lo[i]).ToList();
+    var found = new List<(int a, int b, XYZ point, string kind, double gapMm)>();
+    var active = new List<int>();
+    foreach (int j in order)
+    {
+        // Keep only segments still reaching this one's start along u; compare when their v ranges meet too.
+        active = active.Where(i => hi[i] >= lo[j] - tol).ToList();
+        double v0 = Math.Min(seg[j].a.DotProduct(v), seg[j].b.DotProduct(v)), v1 = Math.Max(seg[j].a.DotProduct(v), seg[j].b.DotProduct(v));
+        foreach (int i in active)
+        {
+            if (Math.Max(seg[i].a.DotProduct(v), seg[i].b.DotProduct(v)) < v0 - tol || Math.Min(seg[i].a.DotProduct(v), seg[i].b.DotProduct(v)) > v1 + tol) continue;
+            int a = Math.Min(i, j), b = Math.Max(i, j);
+            var r = SegmentPair(seg[a].a, seg[a].b, seg[b].a, seg[b].b, tolMm);
+            if (!r.meets) continue;
+            bool overlap = false;
+            if (r.relation == "collinear")
+            {
+                // Collinear segments that share only an end within the tolerance merely touch.
+                XYZ d = (seg[a].b - seg[a].a).Normalize();
+                double len = (seg[a].b - seg[a].a).GetLength(), p0 = (seg[b].a - seg[a].a).DotProduct(d), p1 = (seg[b].b - seg[a].a).DotProduct(d);
+                overlap = Math.Min(len, Math.Max(p0, p1)) - Math.Max(0, Math.Min(p0, p1)) > tol;
+            }
+            XYZ pa = lines[a].Evaluate(r.s, true), pb = lines[b].Evaluate(r.t, true);
+            found.Add((a, b, pa, overlap ? "overlap" : "cross", Mm((pb - pa).DotProduct(n))));
+        }
+        active.Add(j);
+    }
+    return found.OrderBy(f => f.a).ThenBy(f => f.b).ToList();
+  }
+example: |-
+  var hits = SegmentCrossings(pipes.Select(p => (Line)((LocationCurve)p.Location).Curve).ToList());
+  return hits.Select(h => new { h.a, h.b, h.kind, h.gapMm });
