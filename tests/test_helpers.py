@@ -120,11 +120,11 @@ SHIPPED_BODIES = {
     ("FrameBox", 1): "9acdf462a6864ce0ef68fa9d058e45d080e5a88f6fdeb2a1ef0e5f95d2001fd2",
     ("CurveSamples", 1): "19dd0b1734cc783cf05d8585f1cf671f335261ce6463cb341a51d5fdcb914546",
     ("SegmentCrossings", 1): "346ddda661cca83fe7ea1316e1a9b114eecffcc5100e6070afe8d40878fbb109",
-    ("SectionBox", 1): "d0d63a97562aa1cc3b3971edf1edb3a91aba452dfd2e5760320d99df19d053f6",
+    ("SectionBox", 1): "2b3b5bfc7749c3b081abcbfbd7f5dbaea4bdaa131012bd43f83b69598b372c98",
     ("ViewFrame", 1): "2a43b8a5b38b41abf2a7075908f515a71172d706aa6b9250e5e2dc3d1b627684",
     ("FacesAlong", 1): "843a051188df65dd2e7e42169a3368e540a48193b8e383b902087cb41c7d5740",
     ("DimensionLine", 1): "0bbbf8dc21375c9b2bd16dde04276fd7c514f3e5963187da5b966327aeaa69b0",
-    ("RayHits", 1): "5439176174ef79f901845941c9a8c7a991a6648387f855b31a289608f7573a0f",
+    ("RayHits", 1): "4679a9237acad252a609894da8123fdc48cfb10de25a6063381a36c1699b262c",
     ("GeometryPoints", 1): "d74f537b8634205b0d2e5b3753fd1c8a7986ceb86aa569ab67e638368a4b3e97",
     ("ScreenMap", 1): "a1764736ee817f02db147fa0e76811d3c402a2ba7865423f91e22d9e4a1efd5e",
 }

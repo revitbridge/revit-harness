@@ -47,7 +47,13 @@ def test_check_request_passes_probe_review(name):
     assert sandbox.review(source.code) == (True, [])
     assert not written_code.probe_careful(source) and not written_code._probe_effect(source.code)
     assert source.code.isascii() and checks.CHECKS[name][2] > 0
+    # Only calls of Check count, not helpers ending in Check, such as TilingCheck.
+    assert checks.CHECKS[name][2] <= request["code"].count("\nCheck(") + request["code"].count(" Check(")
     assert 'if (checkDoc != "doc-1") return new { changed = true };' in request["code"]
+
+
+def test_fewest_checks_ignore_helper_names_ending_in_check():
+    assert checks.CHECKS["TilingCheck"][2] == 5 and checks.probe("TilingCheck(x); Check(a); TilingCheck(y);")[2] == 1
 
 
 @pytest.mark.anyio
@@ -81,8 +87,10 @@ def test_runner_prints_pass_fail_and_not_run(runner, capsys):
     lines = capsys.readouterr().out.splitlines()
     assert lines[0] == "Revit 2026" and lines[1] == 'PASS LoopAreaM2 {"failed": [], "checks": 9}'
     assert lines[2] == "NOT RUN FacesAlong no straight basic wall in the project"
-    assert lines[3].startswith("FAIL RegionBoolean ") and lines[4] == '  value.failed expected [], actual ["union"]'
-    assert lines[5].startswith("FAIL SolidLoops ") and lines[6] == '  value.checks expected "at least 5", actual 1'
+    # A failing line names what failed, also when every check that ran passed.
+    assert lines[3] == 'FAIL RegionBoolean (value.failed expected [], actual ["union"]) {"failed": ["union"], "checks": 14}'
+    assert lines[4] == 'FAIL SolidLoops (value.checks expected "at least 5", actual 1) {"failed": [], "checks": 1}'
+    assert len(lines) == 5
     assert [r["uses"][0] for r in service.requests] == names
     assert "checkDoc !=" not in service.requests[0]["code"]
     assert all('if (checkDoc != "doc")' in r["code"] for r in service.requests[1:])

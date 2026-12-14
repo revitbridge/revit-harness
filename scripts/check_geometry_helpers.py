@@ -13,6 +13,7 @@ Ctrl+C stops the run.
 """
 import asyncio
 import json
+import re
 import sys
 
 from revit_harness import cli, helpers
@@ -20,6 +21,7 @@ from revit_harness.service import Service
 
 
 PRE = """var fails = new List<string>();
+var info = new List<string>();
 int checks = 0;
 void Check(bool ok, string what) { checks++; if (!ok) fails.Add(what); }
 bool Near(double a, double b, double tol = 1e-6) => Math.Abs(a - b) <= tol * Math.Max(1, Math.Abs(b));
@@ -29,7 +31,7 @@ CurveLoop Rect(double x0, double y0, double x1, double y1) => CurveLoop.Create(n
     Line.CreateBound(Mp(x1, y1), Mp(x0, y1)), Line.CreateBound(Mp(x0, y1), Mp(x0, y0)) });
 """
 RETURN = """
-var value = new { failed = fails, checks };
+var value = new { failed = fails, checks, info };
 return new { checkDoc, year = document.Application.VersionNumber, value };"""
 
 
@@ -64,7 +66,8 @@ def block(*lines):
 
 def probe(body, uses=(), conditional=0):
     """A probe body, the other helpers it calls and the fewest checks it runs."""
-    return body, list(uses), body.count("Check(") - conditional
+    # Count calls of Check itself, not of helpers whose names end in Check, such as TilingCheck.
+    return body, list(uses), len(re.findall(r"(?<![\w.])Check\(", body)) - conditional
 
 
 AREA = [block("""var sq = Rect(0, 0, 10, 5);
@@ -428,18 +431,18 @@ Check(touch.Count == 3 && touch.All(r => r.kind == "cross"), "ends touching coun
 
 SECTION = [block("""var pts = new List<XYZ> { Mp(0,0,0), Mp(4,1,3), Mp(2,2,1) };
 var b = SectionBox(pts, XYZ.BasisY, null, 500);
-Check(b.Transform.BasisZ.IsAlmostEqualTo(-XYZ.BasisY) && b.Transform.BasisY.IsAlmostEqualTo(XYZ.BasisZ) && b.Transform.BasisX.IsAlmostEqualTo(XYZ.BasisX), "looking north: right is east");
-Check(Near(b.Max.Z, 0) && Near(b.Min.Z * 0.3048, -(2 + 1)) && Near(b.Transform.Origin.Y * 0.3048, -0.5), "cut 0.5 m in front, far to the back plus margin");
+Check(b.Transform.BasisZ.IsAlmostEqualTo(XYZ.BasisY) && b.Transform.BasisY.IsAlmostEqualTo(XYZ.BasisZ) && b.Transform.BasisX.IsAlmostEqualTo(-XYZ.BasisX), "box looks along BasisZ: " + b.Transform.BasisX + " " + b.Transform.BasisZ);
+Check(Near(b.Min.Z, 0) && Near(b.Max.Z * 0.3048, 2 + 1) && Near(b.Transform.Origin.Y * 0.3048, -0.5), "cut 0.5 m in front at Min.Z, far to the back plus margin");
 Check(Near((b.Max.X - b.Min.X) * 0.3048, 5) && Near((b.Max.Y - b.Min.Y) * 0.3048, 4) && Enumerable.Range(0, 3).All(i => b.get_MinEnabled(i) && b.get_MaxEnabled(i)), "extents with margins");
 var c = SectionBox(pts, new XYZ(1, 0, -1), null, 0, -500, 1000);
-Check(Near(c.Min.Z * 0.3048, -1) && c.Transform.BasisY.Z > 0 && Near(c.Transform.BasisZ.DotProduct(new XYZ(1, 0, -1).Normalize()), -1), "inclined look, cut into the points");
+Check(Near(c.Min.Z, 0) && Near(c.Max.Z * 0.3048, 1) && c.Transform.BasisY.Z > 0 && Near(c.Transform.BasisZ.DotProduct(new XYZ(1, 0, -1).Normalize()), 1) && Near(c.Transform.Origin.DotProduct(new XYZ(1, 0, -1).Normalize()) * 0.3048, 0.5), "inclined look, cut into the points");
 bool threw = false; try { SectionBox(pts, XYZ.BasisZ); } catch (ArgumentException) { threw = true; }
 Check(threw, "vertical look needs an up");"""), SECTION_TYPE, block(f"""// Revit's own reading of the box: the section looks north, so right is east and the view direction points back south.
 var view = ViewSection.CreateSection(document, sectionType.Id, {NORTH});
 document.Regenerate();
 Check(view.ViewDirection.IsAlmostEqualTo(-XYZ.BasisY), "view direction toward the viewer: " + view.ViewDirection);
 Check(view.RightDirection.IsAlmostEqualTo(XYZ.BasisX) && view.UpDirection.IsAlmostEqualTo(XYZ.BasisZ), "right east, up Z: " + view.RightDirection + " " + view.UpDirection);
-Check(Near(view.Origin.Y * 0.3048, -0.5), "origin on the cut plane 0.5 m in front: " + view.Origin);
+Check(view.Origin.IsAlmostEqualTo(Mp(-0.5, -0.5, -0.5)), "origin at the crop's bottom-left corner on the cut plane 0.5 m in front: " + view.Origin);
 var crop = FrameBox(null, null, view.CropBox);
 Check(Near(crop.sizeMm.X, 5000) && Near(crop.sizeMm.Y, 4000), "crop size: " + crop.sizeMm);
 Check(Near(crop.centre.X * 0.3048, 2) && Near(crop.centre.Z * 0.3048, 1.5), "crop centre: " + crop.centre);
@@ -509,7 +512,12 @@ else
     Check(r.hits[0].id == wall.Id && r.hits[0].linkedId == ElementId.InvalidElementId, "the wall, not a link");
     Check(r.hits.Count >= 2 && Near(r.hits[1].mm - r.hits[0].mm, wall.Width * 304.8), "in and out a wall width apart: " + string.Join(", ", r.hits.Select(h => Math.Round(h.mm, 2))));
     Check(r.nearestMm == r.hits[0].mm && r.hits[0].point.IsAlmostEqualTo(origin - n * (r.hits[0].mm / 304.8)), "distance and point agree");
-    Check(r.hits[0].normal != null && r.hits[0].normal.DotProduct(n) > 0.999, "the face normal points back at the ray: " + r.hits[0].normal);
+    Check(r.hits[0].normal != null && r.hits[0].normal.DotProduct(n) > 0.999, "the face normal points back at the ray: " + r.hits[0].normal + " " + r.hits[0].note);
+    Check(r.hits.All(h => (h.normal == null) == (h.note != null)), "a missing normal has a reason: " + string.Join("; ", r.hits.Select(h => h.note)));
+    // What Revit itself returned, to show where repeated hits come from.
+    info.Add("merged " + r.merged);
+    var raw = new ReferenceIntersector(ids, FindReferenceTarget.Face, v3) { FindReferencesInRevitLinks = true }.Find(origin, -n).OrderBy(x => x.Proximity);
+    info.AddRange(raw.Select(x => Math.Round(x.Proximity * 304.8, 2) + " mm " + x.GetReference().ElementReferenceType + " " + x.GetReference().ConvertToStableRepresentation(document)));
     Check(RayHits(document, origin, -n, v3, null, ids, r.hits[0].mm + 1).hits.Count == 1, "maxMm stops after the first face");
     Check(RayHits(document, origin, n, v3, null, ids).nearestMm == null, "a ray pointing away hits nothing");
     Check(r.view.Contains(v3.Name), "the given view: " + r.view);
@@ -635,9 +643,9 @@ async def run(service, names=None):
             continue
         problem = problem or difference(value, CHECKS[name][2])
         shown = payload.get("value", result.get("errors", receipt.get("error", result.get("text"))))
-        print("FAIL" if problem else "PASS", name, json.dumps(shown, ensure_ascii=True), flush=True)
+        # A failing line names what failed before the probe's own output.
+        print(f"FAIL {name} ({problem})" if problem else f"PASS {name}", json.dumps(shown, ensure_ascii=True), flush=True)
         if problem:
-            print("  " + problem, flush=True)
             failures += 1
             if (payload.get("changed") or result.get("code") in ("dry_run_not_rolled_back", "revit_unreachable",
                                                                 "probe_unavailable", "unsupported_addin")
