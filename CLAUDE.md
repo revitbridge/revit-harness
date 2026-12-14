@@ -59,13 +59,16 @@ uv run revit-harness check --models models.example.yml --harness harness.example
   Prefer existing loops. Offset, copy or split the geometry and preserve arcs.
   Use coordinates from the task only if the model has no reference.
 - Experimental `UnionStatus` and `OuterBoundary` skip open components, report
-  their gaps and fail if no outline remains. Pass `gapMm` only when the
+  their gaps and fail if no outline remains. Enclosure requires an inner
+  ring and no free ends. Report `unread` with reasons and mark incomplete
+  whenever input or contact information was dropped. Pass `gapMm` only when the
   designer explicitly asks to close gaps and gives the length. Never choose
   it or list it in `derived`. Report every bridge.
 - Do not ship a helper until `uv run scripts/check_helpers.py` passes on real
   Revit. Record each tested year here. Use a small open test project with a
   basic wall, floor type, level and material. Each helper gets a separate
-  rollback-only probe. The helper checks passed on Revit 2026 (2026.5).
+  rollback-only probe. The earlier helper checks passed on Revit 2026 (2026.5).
+  The latest geometry revisions and added cases still need real-machine checks.
   Revit 2024 and 2025 remain unverified. Simulated runs
   cannot establish geometry correctness.
 

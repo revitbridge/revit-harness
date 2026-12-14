@@ -1,8 +1,9 @@
 name: OffsetLoopEachOn
-version: 1
+version: 2
+status: experimental
 signature: "CurveLoop OffsetLoopEachOn(CurveLoop loop, IList<double> mm, XYZ normal)"
-summary: "Offset each edge on any plane by its own distance, reversing signs for clockwise winding about the normal so positive mm is outward."
-returns: "Offset loop including arcs where Revit can trim the offset curves. Pass null for the loop's own normal."
+summary: "Experimental: offset each edge on any plane by its own distance, reversing signs for clockwise winding about the normal so positive mm is outward."
+returns: "Closed loop where Revit can trim the curves. Unequal distances on adjacent collinear lines raise an exception naming both one-based edges. Pass null for the loop's own normal."
 units: "One signed distance per edge in mm, native curves in feet."
 tags: [offset, loop, edge, normal, plane, arc, section, profile, winding]
 applies_when: ["Vary the offsets of individual edges in a planar profile"]
@@ -12,7 +13,8 @@ body: |-
   CurveLoop OffsetLoopEachOn(CurveLoop loop, IList<double> mm, XYZ normal)
   {
     if (loop == null || loop.IsOpen() || !loop.Any()) throw new ArgumentException("An open or empty loop cannot be offset.");
-    if (mm == null || mm.Count != loop.Count() || mm.Any(x => double.IsNaN(x) || double.IsInfinity(x)))
+    var edges = loop.ToArray();
+    if (mm == null || mm.Count != edges.Length || mm.Any(x => double.IsNaN(x) || double.IsInfinity(x)))
         throw new ArgumentException("Supply one finite distance in mm per edge in loop order.");
     if (mm.All(x => x == mm[0])) return OffsetLoopOn(loop, mm[0], normal);
     if (!loop.HasPlane()) throw new ArgumentException("Cannot offset a non-planar loop.");
@@ -20,6 +22,13 @@ body: |-
     normal = (normal ?? axis).Normalize();
     if (normal.IsZeroLength() || normal.CrossProduct(axis).GetLength() > 1e-9)
         throw new ArgumentException("Supply a nonzero normal parallel to the loop's plane normal, or null.");
+    for (int i = 0; i < edges.Length; i++)
+    {
+        int j = (i+1) % edges.Length;
+        if (mm[i] != mm[j] && edges[i] is Line a && edges[j] is Line b &&
+            a.Direction.CrossProduct(b.Direction).GetLength() <= 1e-9)
+            throw new ArgumentException($"Collinear edges {i+1} and {j+1} require equal offsets.");
+    }
     double sign = loop.IsCounterclockwise(normal) ? 1 : -1;
     return CurveLoop.CreateViaOffset(loop, mm.Select(x => sign * Ft(x)).ToList(), normal);
   }

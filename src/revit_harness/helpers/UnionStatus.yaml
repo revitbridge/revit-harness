@@ -1,26 +1,28 @@
 name: UnionStatus
-version: 4
+version: 5
 status: experimental
-signature: "(string status, List<object> components, List<(int i, int j, XYZ a, XYZ b, double mm)> gaps, List<(string key, Solid solid, List<XYZ[]> rings, bool byBox, string footprint, bool cutAtBottom)> parts, List<List<int>> groups, List<string> skipped, Dictionary<string, object> numbers, List<int> used, List<CurveLoop> outer, List<(CurveLoop loop, double areaM2)> voids, List<object> bridges, List<object> remaining, List<object> skippedComponents, bool failed, string failure) UnionStatus(Document d, Level level, bool includeLinks = false, double touchMm = 1, Func<Solid,Solid,Solid> unite = null, double? gapMm = null)"
+signature: "(string status, List<object> components, List<(int i, int j, XYZ a, XYZ b, double mm)> gaps, List<(string key, Solid solid, List<XYZ[]> rings, bool byBox, string footprint, bool cutAtBottom, bool partialTop)> parts, List<List<int>> groups, List<string> skipped, Dictionary<string, object> numbers, List<int> used, List<CurveLoop> outer, List<(CurveLoop loop, double areaM2)> voids, List<object> bridges, List<object> remaining, List<object> skippedComponents, bool failed, string failure, List<string> unread) UnionStatus(Document d, Level level, bool includeLinks = false, double touchMm = 1, Func<Solid,Solid,Solid> unite = null, double? gapMm = null)"
 summary: "Experimental: probe footprint contacts and all perimeter gaps without bridging by default."
-returns: "Original status and gaps, components, parts, measurements, enclosed loops, bridges and remaining gaps. skippedComponents lists ids and gaps. No enclosed outline means failed with a failure message. OuterBoundary supplies the union operation."
+returns: "Pre-bridge status, gaps, components, enclosed loops, bridges and skippedComponents. An outline needs an inner ring and no free ends. unread lists omitted input and contact errors. No outline means failed with a reason. OuterBoundary supplies solid union."
 units: "Contact tolerance touchMm, optional designer-specified gapMm and gap lengths in mm, areas in m2, native points and solids in feet."
 tags: [outer, boundary, whole, slab, gaps, linked, columns, solid, union, walls, enclosed, open]
 applies_when: ["Assess gaps at linked columns before solid union for a whole slab"]
 not_for: ["mesh outlines"]
-needs: [PlanFootprint, LinkedElements, FaceLoops, Ft, Mm, LoopFrom]
+needs: [PlanFootprint, LinkedElements, FaceLoops, Ft, Mm]
 body: |-
-  (string status, List<object> components, List<(int i, int j, XYZ a, XYZ b, double mm)> gaps, List<(string key, Solid solid, List<XYZ[]> rings, bool byBox, string footprint, bool cutAtBottom)> parts, List<List<int>> groups, List<string> skipped, Dictionary<string, object> numbers, List<int> used, List<CurveLoop> outer, List<(CurveLoop loop, double areaM2)> voids, List<object> bridges, List<object> remaining, List<object> skippedComponents, bool failed, string failure) UnionStatus(Document d, Level level, bool includeLinks = false, double touchMm = 1, Func<Solid,Solid,Solid> unite = null, double? gapMm = null)
+  (string status, List<object> components, List<(int i, int j, XYZ a, XYZ b, double mm)> gaps, List<(string key, Solid solid, List<XYZ[]> rings, bool byBox, string footprint, bool cutAtBottom, bool partialTop)> parts, List<List<int>> groups, List<string> skipped, Dictionary<string, object> numbers, List<int> used, List<CurveLoop> outer, List<(CurveLoop loop, double areaM2)> voids, List<object> bridges, List<object> remaining, List<object> skippedComponents, bool failed, string failure, List<string> unread) UnionStatus(Document d, Level level, bool includeLinks = false, double touchMm = 1, Func<Solid,Solid,Solid> unite = null, double? gapMm = null)
   {
     var start = DateTime.UtcNow;
     if (!(touchMm >= 0) || double.IsInfinity(touchMm)) throw new ArgumentException("Invalid contact distance.");
     if (gapMm is double limit && (!(limit >= 0) || double.IsInfinity(limit))) throw new ArgumentException("Invalid bridge limit.");
     double tol = Ft(touchMm), z = level.ProjectElevation, eps = Ft(0.1);
     const double coincident = 1e-9;
-    var parts = new List<(string key, Solid solid, List<XYZ[]> rings, bool byBox, string footprint, bool cutAtBottom)>();
+    var parts = new List<(string key, Solid solid, List<XYZ[]> rings, bool byBox, string footprint, bool cutAtBottom, bool partialTop)>();
     var boxes = new List<(XYZ lo, XYZ hi)>();
     var elements = new List<Element>();
     var skipped = new List<string>();
+    var unread = new List<string>();
+    var samples = new List<XYZ>();
     int vertices = 0;
     List<PlanarFace> Bottom(Solid s) => s.Faces.OfType<PlanarFace>()
       .Where(f => f.FaceNormal.Z < -0.99999999 && Math.Abs(f.Origin.Z-z) < 1e-6).ToList();
@@ -31,38 +33,43 @@ body: |-
       foreach (var c in cats)
       {
         foreach (var e in new FilteredElementCollector(d).OfCategory(c).WhereElementIsNotElementType())
-          if (e.LevelId == level.Id || e.LevelId == ElementId.InvalidElementId || c != BuiltInCategory.OST_Walls)
-            yield return (e, Transform.Identity, e.Id.Value.ToString());
+          yield return (e, Transform.Identity, e.Id.Value.ToString());
         if (includeLinks) foreach (var row in LinkedElements(d, c)) yield return row;
       }
     }
+    string Limit() => parts.Count >= 256 ? "256 pieces" : vertices > 2048 ? "2048 vertices" : null;
     foreach (var (e, t, key) in Candidates())
     {
-      if (parts.Count >= 256 || vertices > 2048) { skipped.Add(key + " and later elements: probe limit"); break; }
+      if (Limit() != null) { unread.Add(key + " and later: " + Limit()); break; }
       try
       {
         var box = e.get_BoundingBox(null);
-        if (box == null) { skipped.Add(key + ": no bounding box"); continue; }
+        if (box == null) { unread.Add(key + ": no bounding box"); continue; }
         var a = box.Min;
         var b = box.Max;
         if ((e.Document != d || e.LevelId != level.Id) &&
           (t.OfPoint(a).Z > z + tol || t.OfPoint(b).Z <= z + tol && t.OfPoint(a).Z < z - tol)) continue;
-        var (slabs,footprint,cutAtBottom) = PlanFootprint(e,t,z);
+        var (slabs,footprint,cutAtBottom,partialTop) = PlanFootprint(e,t,z);
         foreach (var s in slabs)
         {
-          var faces = Bottom(s);
-          var rings = faces.SelectMany(FaceLoops).Select(Points).ToList();
-          if (!rings.Any() || rings.Any(r => r.Length < 3)) { skipped.Add(key + ": invalid base"); continue; }
+          var rings = Bottom(s).SelectMany(FaceLoops).Select(Points).ToList();
+          if (!rings.Any() || rings.Any(r => r.Length < 3)) { unread.Add(key + ": invalid base"); continue; }
           vertices += rings.Sum(r => r.Length);
-          if (vertices > 2048 || parts.Count >= 256) { skipped.Add(key + ": probe limit"); break; }
-          parts.Add((key,s,rings,footprint == "box",footprint,cutAtBottom));
+          if (Limit() != null) { unread.Add(key + ": " + Limit()); break; }
           var pts = rings.SelectMany(r => r).ToList();
-          boxes.Add((new XYZ(pts.Min(p => p.X),pts.Min(p => p.Y),z), new XYZ(pts.Max(p => p.X),pts.Max(p => p.Y),z+Ft(50))));
+          // Scan between vertex rows so the sample cannot land on a horizontal edge.
+          var ys = pts.Select(p => p.Y).Distinct().OrderBy(h => h).ToArray();
+          double y = ys.Zip(ys.Skip(1),(a,b) => (span:b-a,mid:(a+b)/2)).OrderByDescending(r => r.span).FirstOrDefault().mid;
+          var xs = Scan(rings,y);
+          if (xs.Length < 2 || xs.Length%2 != 0) { unread.Add(key + ": invalid base"); continue; }
+          samples.Add(new XYZ((xs[0]+xs[1])/2,y,z));
+          parts.Add((key,s,rings,footprint == "box",footprint,cutAtBottom,partialTop));
+          boxes.Add((new XYZ(pts.Min(p => p.X),ys[0],z), new XYZ(pts.Max(p => p.X),ys.Last(),z+Ft(50))));
           elements.Add(e);
         }
       }
       catch (Autodesk.Revit.Exceptions.RegenerationFailedException) { throw; }
-      catch (Exception ex) { skipped.Add(key + ": " + ex.Message); }
+      catch (Exception ex) { unread.Add(key + ": footprint: " + ex.Message); }
     }
     // Shortest plan distance between base segments.
     (XYZ a, XYZ b, double dist) Nearest(List<XYZ[]> left, List<XYZ[]> right)
@@ -96,8 +103,6 @@ body: |-
             return (point, point, 0);
           }
         }
-        Project(x+u/2, y+v/2, p,q,a,b,false);
-        Project(p+a/2, q+b/2, x,y,u,v,true);
         Project(x,y,p,q,a,b,false);
         Project(p,q,x,y,u,v,true);
       }
@@ -111,13 +116,13 @@ body: |-
       var (lo, hi) = boxes[i];
       var (low, high) = boxes[j];
       if (hi.X + tol < low.X || hi.Y + tol < low.Y || high.X + tol < lo.X || high.Y + tol < lo.Y) continue;
-      // A contact candidate can still have a positive gap.
       double dist = Nearest(parts[i].rings, parts[j].rings).dist;
       bool touch = dist <= coincident;
       if (!touch && hi.X >= low.X && hi.Y >= low.Y && high.X >= lo.X && high.Y >= lo.Y)
       {
         try { touch = BooleanOperationsUtils.ExecuteBooleanOperation(parts[i].solid, parts[j].solid, BooleanOperationsType.Intersect).Volume != 0; }
-        catch (Exception ex) { skipped.Add(parts[i].key + "/" + parts[j].key + ": " + ex.Message); }
+        catch (Autodesk.Revit.Exceptions.RegenerationFailedException) { throw; }
+        catch (Exception ex) { unread.Add(parts[i].key + "/" + parts[j].key + ": intersection: " + ex.Message); }
       }
       if (touch) { adjacency[i].Add(j); adjacency[j].Add(i); }
       pairs.Add(new { a = parts[i].key, b = parts[j].key, relation = touch ? "touching_or_overlapping" : dist <= tol ? "near" : "apart" });
@@ -157,7 +162,7 @@ body: |-
       }
       solids.Add(current);
     }
-    // Signed distances along a plan line through the box centre or wall cap.
+    double[] Scan(List<XYZ[]> rings,double y) => rings.SelectMany(r => Crossings(r,new XYZ(0,y,z),XYZ.BasisX)).OrderBy(x => x).ToArray();
     IEnumerable<double> Crossings(XYZ[] poly, XYZ origin, XYZ x)
     {
       var y = XYZ.BasisZ.CrossProduct(x);
@@ -174,7 +179,7 @@ body: |-
     var components = new List<object>();
     var outer = new List<(int u, CurveLoop loop, double areaM2, XYZ[] points, List<int> group, List<(CurveLoop loop,double areaM2)> holes)>();
     var open = new HashSet<int>();
-    var ends = new List<(int index, XYZ[] edge)>();
+    var ends = new List<(int index, XYZ[] edge, XYZ axis)>();
     string[] Ids(int u) => Enumerable.Range(0,n).Where(i => owner[i] == u).Select(i => parts[i].key).Distinct().ToArray();
     bool Read()
     {
@@ -189,20 +194,17 @@ body: |-
         var g = used.Where(i => owner[i] == u).ToList();
         var ids = Ids(u);
         if (g.Count != owner.Count(v => v == u)) open.Add(u);
-        var loops = new List<(CurveLoop loop, double areaM2, XYZ[] points)>();
+        var loops = new List<(CurveLoop loop, double areaM2, XYZ[] points, bool ccw)>();
         try
         {
-          bool individual = unite == null;
-          var faces = individual ? g.SelectMany(i => Bottom(parts[i].solid)).ToList() : Bottom(solids[u]);
+          var faces = unite == null ? g.SelectMany(i => Bottom(parts[i].solid)).ToList() : Bottom(solids[u]);
           if (faces.Count == 0) throw new InvalidOperationException("No horizontal bottom face.");
           bottomFaces += faces.Count;
           var edges = new List<(Curve c, XYZ a, XYZ b, int face)>();
-          for (int k = 0; k < faces.Count; k++)
-          foreach (var loop in FaceLoops(faces[k])) foreach (var c in loop)
-            edges.Add((c,c.GetEndPoint(0),c.GetEndPoint(1),k));
+          for (int k = 0; k < faces.Count; k++) foreach (var loop in FaceLoops(faces[k]))
+          foreach (var c in loop) edges.Add((c,c.GetEndPoint(0),c.GetEndPoint(1),k));
           if (edges.Count == 0) throw new InvalidOperationException("Bottom face has no edge loops.");
           if (edges.Count > 2048) throw new InvalidOperationException("Too many base edges.");
-          // Before union a long straight edge can meet several shorter ones at a T.
           var rim = new List<(Curve c, XYZ a, XYZ b, int face)>();
           void Add(Curve c, XYZ a, XYZ b, int face)
           {
@@ -214,7 +216,7 @@ body: |-
           }
           foreach (var (c,a,b,face) in edges)
           {
-            if (!individual || !(c is Line line)) { Add(c,a,b,face); continue; }
+            if (unite != null || !(c is Line line)) { Add(c,a,b,face); continue; }
             var last = a;
             foreach (var p in edges.Where(e => e.face != face && line.Distance(e.a) <= coincident)
               .Select(e => e.a).OrderBy(p => p.DistanceTo(a)))
@@ -240,35 +242,38 @@ body: |-
               end = rim[k].b;
               rim[k] = default;
             }
-            // The rim is already ordered. Validate closure without snapping ends.
-            var loop = LoopFrom(chain);
+            var loop = CurveLoop.Create(chain);
             var p = Points(loop);
             double twice = 0;
             for (int i = 2; i < p.Length; i++)
               twice += (p[i-1]-p[0]).CrossProduct(p[i]-p[0]).Z;
-            loops.Add((loop,Math.Abs(twice)*0.04645152,p));
+            loops.Add((loop,Math.Abs(twice)*0.04645152,p,twice > 0));
           }
         }
         catch (Exception ex) { skipped.Add("Bottom face: " + ex.Message); open.Add(u); }
         loops.Sort((a,b) => b.areaM2.CompareTo(a.areaM2));
         loopCount += loops.Count;
         var main = loops.FirstOrDefault();
-        var min = new[] { g.Min(i => boxes[i].lo.X), g.Min(i => boxes[i].lo.Y), g.Min(i => boxes[i].lo.Z) };
-        var max = new[] { g.Max(i => boxes[i].hi.X), g.Max(i => boxes[i].hi.Y), g.Max(i => boxes[i].hi.Z) };
-        components.Add(new { ids, count = ids.Length, needsUnion = g.Count > 1, main.areaM2,
-          voidM2 = loops.Skip(1).Sum(x => x.areaM2), minMm = min.Select(Mm).ToArray(), maxMm = max.Select(Mm).ToArray() });
+        var min = new[] { g.Min(i => boxes[i].lo.X), g.Min(i => boxes[i].lo.Y), z };
+        var max = new[] { g.Max(i => boxes[i].hi.X), g.Max(i => boxes[i].hi.Y), z+Ft(50) };
+        var inner = loops.Where(x => x.ccw != main.ccw && x.areaM2 > 0 && Contains(main.points,x.points[0]))
+          .Select(x => (x.loop,x.areaM2)).ToList();
+        if (loops.Count > inner.Count + 1) open.Add(u);
+        components.Add(new { ids, innerRings = inner.Count, count = ids.Length, needsUnion = g.Count > 1, main.areaM2,
+          voidM2 = inner.Sum(x => x.areaM2), minMm = min.Select(Mm).ToArray(), maxMm = max.Select(Mm).ToArray() });
         if (main.loop == null) { open.Add(u); continue; }
-        outer.Add((u,main.loop,main.areaM2,main.points,g,loops.Skip(1).Select(x => (x.loop,x.areaM2)).ToList()));
+        outer.Add((u,main.loop,main.areaM2,main.points,g,inner));
       }
       outer.Sort((a,b) => b.areaM2.CompareTo(a.areaM2));
-      bool Inside(XYZ[] plan,int i) => Crossings(plan,(boxes[i].lo+boxes[i].hi)/2,XYZ.BasisX).Count(t => t > 0)%2 == 1;
+      bool Contains(XYZ[] plan,XYZ p) => Crossings(plan,p,XYZ.BasisX).Count(t => t > 0)%2 == 1;
+      bool Inside(XYZ[] plan,int i) => Contains(plan,samples[i]);
       // Ignore interior groups, but test each building against its own outline.
       outer = outer.Where(x => !outer.Any(y => y.areaM2 > x.areaM2 && x.group.All(i => Inside(y.points,i)))).ToList();
       foreach (var main in outer)
       {
         var missed = main.group.Where(i => !Inside(main.points,i)).Select(i => parts[i].key).Distinct().Count();
         outside += missed;
-        if (missed > 0) open.Add(main.u);
+        if (main.holes.Count == 0 || missed > 0) open.Add(main.u);
         // A free cap turns the trace back. At least one flank must face outside.
         var trace = main.loop.ToArray();
         for (int k = 0; k < trace.Length; k++)
@@ -287,7 +292,7 @@ body: |-
             if (!(elements[i] is Wall w) || Math.Abs(cap.Length-w.Width) > eps) continue;
             if (!parts[i].rings.Any(r => r.Any(p => p.DistanceTo(a) <= eps) && r.Any(p => p.DistanceTo(b) <= eps))) continue;
             if (adjacency[i].Any(j => Nearest(new List<XYZ[]> { edge },parts[j].rings).dist <= coincident)) continue;
-            ends.Add((i,edge));
+            ends.Add((i,edge,prev));
             break;
           }
         }
@@ -300,7 +305,7 @@ body: |-
     var bridges = new List<object>();
     var pending = new List<(int i,int j,object gap)>();
     var details = new List<string>();
-    var lengths = new List<double>();
+    double total = 0, longest = 0;
     int freeEnds = ends.Count;
     var options = new List<(int u, int v, XYZ a, XYZ b, double mm)>();
     for (int u = 0; u < ends.Count; u++) for (int v = 0; v < u; v++)
@@ -310,18 +315,15 @@ body: |-
       if (dist > coincident) options.Add((u,v,a,b,Mm(dist)));
     }
     var matched = new HashSet<int>();
-    foreach (var (u,v,a,b,mm) in options.OrderBy(x => x.mm))
-    {
-      if (matched.Contains(u) || matched.Contains(v)) continue;
-      matched.Add(u);
-      matched.Add(v);
-      gaps.Add((ends[u].index,ends[v].index,a,b,mm));
-    }
     void Unpaired(int i) => pending.Add((i,i,new { a = parts[i].key, reason = "Unpaired outer end" }));
-    for (int k = 0; k < ends.Count; k++)
-      if (!matched.Contains(k)) Unpaired(ends[k].index);
-    foreach (var (i,j,a,b,mm) in gaps)
+    foreach (var (l,r,a,b,mm) in options.OrderBy(x => x.mm))
     {
+      if (matched.Contains(l) || matched.Contains(r)) continue;
+      matched.Add(l);
+      matched.Add(r);
+      var (i,left,x) = ends[l];
+      var (j,right,y) = ends[r];
+      gaps.Add((i,j,a,b,mm));
       var row = new { a = parts[i].key, b = parts[j].key, lengthMm = mm };
       void LeaveOpen()
       {
@@ -334,12 +336,15 @@ body: |-
       { LeaveOpen(); continue; }
       try
       {
-        var axis = (b-a).Normalize();
-        var side = XYZ.BasisZ.CrossProduct(axis)*Ft(10);
-        var p = a + z*XYZ.BasisZ - axis*Ft(5);
-        var q = b + z*XYZ.BasisZ + axis*Ft(5);
-        var corners = new[] { p-side,q-side,q+side,p+side };
-        var loop = CurveLoop.Create(corners.Select((c,k) => (Curve)Line.CreateBound(c,corners[(k+1)%4])).ToList());
+        // Two convex quads share the miter at a square turn.
+        var p = left[0]; var q = left[1];
+        var s = right[1]; var t = right[0];
+        double dot = x.DotProduct(y);
+        if (new[] { s-p,t-q }.Any(dv => dv.DotProduct(x) <= 0 || dv.DotProduct(y) >= 0))
+        { LeaveOpen(); continue; }
+        XYZ Turn(XYZ c, XYZ d) => c + x*(d-c).DotProduct(x);
+        var corners = Math.Abs(dot) > 1e-6 ? new[] { p,q,t,s } : new[] { p,q,Turn(q,t),t,s,Turn(p,s) };
+        var loop = CurveLoop.Create(corners.Select((c,k) => (Curve)Line.CreateBound(c,corners[(k+1)%corners.Length])).ToList());
         var bridge = GeometryCreationUtilities.CreateExtrusionGeometry(new[] { loop },XYZ.BasisZ,Ft(50));
         var result = Unite(solids[u],bridge,"bridge " + row.a);
         if (result != null && u != v) result = Unite(result,solids[v],"bridge " + row.b);
@@ -351,14 +356,16 @@ body: |-
           for (int k = 0; k < n; k++) if (owner[k] == v) owner[k] = u;
         }
         bridges.Add(row);
-        lengths.Add(mm);
+        total += mm;
+        longest = mm;
       }
       catch (Exception ex) { LeaveOpen(); skipped.Add("Bridge: " + ex.Message); }
     }
+    for (int k = 0; k < ends.Count; k++)
+      if (!matched.Contains(k)) Unpaired(ends[k].index);
     if (bridges.Count > 0 && !Read())
       foreach (var end in ends)
         if (!pending.Any(p => p.i == end.index || p.j == end.index)) Unpaired(end.index);
-    // A gap can span two groups. Use their owners after any successful unions.
     foreach (var p in pending) { open.Add(owner[p.i]); open.Add(owner[p.j]); }
     var skippedComponents = open.Select(u => new { ids = Ids(u),
       gaps = pending.Where(p => owner[p.i] == u || owner[p.j] == u).Select(p => p.gap).ToList() }).Cast<object>().ToList();
@@ -370,6 +377,7 @@ body: |-
     var range = count == 0 ? "0 measured gaps" :
       $"{count} gap{(count == 1 ? "" : "s")}, shortest {details[0]}, longest {details[count-1]}";
     string failure = failed ? $"The model's perimeter is open ({range}) and closing gaps requires the designer's instruction and a length." : "";
+    if (failed && unread.Count > 0) failure += " Unread: " + string.Join("; ",unread);
     // Independent grid estimate, before bridging.
     double? Grid()
     {
@@ -383,42 +391,32 @@ body: |-
       for (int row = (int)((boxes[i].lo.Y - y0) / cell); row < h && y0 + row*cell <= boxes[i].hi.Y; row++)
       {
         double y = y0 + (row + 0.5) * cell;
-        var xs = new List<double>();
-        foreach (var r in parts[i].rings)
-        {
-          var p = r.Last();
-          foreach (var q in r)
-          {
-            if ((p.Y > y) != (q.Y > y)) xs.Add(p.X + (y-p.Y)*(q.X-p.X)/(q.Y-p.Y));
-            p = q;
-          }
-        }
-        xs.Sort();
-        for (int k = 1; k < xs.Count; k += 2)
+        var xs = Scan(parts[i].rings,y);
+        for (int k = 1; k < xs.Length; k += 2)
           for (int x = (int)Math.Ceiling((xs[k-1]-x0)/cell-0.5); x0+(x+0.5)*cell < xs[k]; x++)
             busy[row*w+x] = true;
       }
-      var queue = new int[busy.Length];
-      int head = 0, tail = 0;
-      void Visit(int k) { if (!busy[k]) { busy[k] = true; queue[tail++] = k; } }
+      var queue = new Queue<int>();
+      int filled = busy.Length;
+      void Visit(int k) { if (!busy[k]) { busy[k] = true; queue.Enqueue(k); filled--; } }
       Visit(0);
-      while (head < tail)
+      while (queue.Count > 0)
       {
-        int k = queue[head++];
+        int k = queue.Dequeue();
         if (k % w > 0) Visit(k-1);
         if (k % w < w-1) Visit(k+1);
         if (k >= w) Visit(k-w);
         if (k < busy.Length-w) Visit(k+w);
       }
-      return (busy.Length-tail)*0.01;
+      return filled*0.01;
     }
     var grid = Grid();
     double area = outer.Sum(o => o.areaM2);
-    var footprints = parts.Select(p => new { id = p.key, p.footprint, p.byBox, p.cutAtBottom }).Distinct().ToArray();
+    var footprints = parts.Select(p => new { id = p.key, p.footprint, p.byBox, p.cutAtBottom, p.partialTop }).Distinct().ToArray();
     var numbers = new Dictionary<string, object> {
       ["footprints"] = footprints, ["elementsCutAtBottom"] = footprints.Count(p => p.cutAtBottom),
       ["attempted"] = attempted, ["done"] = done, ["skipped"] = attempted-done,
-      ["bridgeCount"] = bridges.Count, ["bridgeTotalMm"] = lengths.Sum(), ["bridgeLongestMm"] = lengths.DefaultIfEmpty().Max(),
+      ["bridgeCount"] = bridges.Count, ["bridgeTotalMm"] = total, ["bridgeLongestMm"] = longest,
       ["pairs"] = pairs, ["freeEnds"] = freeEnds, ["outside"] = outside,
       ["gaps"] = gaps.Select(p => new { a = parts[p.i].key, b = parts[p.j].key, p.mm }).ToArray(),
       ["gridM2"] = grid, ["gridDifferencePct"] = area > 0 ? 100*(grid-area)/area : (double?)null,
@@ -428,8 +426,8 @@ body: |-
       ["elapsedMs"] = (DateTime.UtcNow-start).TotalMilliseconds
     };
     return (status,components,gaps,parts,groups,skipped,numbers,used,outer.Select(x => x.loop).ToList(),holes,bridges,
-      pending.Select(p => p.gap).ToList(),skippedComponents,failed,failure);
+      pending.Select(p => p.gap).ToList(),skippedComponents,failed,failure,unread);
   }
 example: |-
   var probe = UnionStatus(document, level, true);
-  return new { probe.status, probe.components, probe.skippedComponents, probe.failed, probe.failure, gaps = probe.numbers["gaps"], probe.numbers };
+  return new { probe.status, probe.components, probe.skippedComponents, probe.failed, probe.failure, probe.unread, gaps = probe.numbers["gaps"], probe.numbers };

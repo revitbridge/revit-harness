@@ -4,6 +4,16 @@
 
 ### Changed
 
+- Experimental `UnionStatus` v5 and `OuterBoundary` v6 require an inner
+  ring and no free ends, report unread geometry and bridge full wall
+  ends only at the designer's stated length. `PlanFootprint` v2 flags
+  partial tops and compares the mid-height section.
+- `RoomLoops` v2 joins within 0.1 mm. It and `BoundaryOffsetsMm` v2 use
+  `LoopRoles` v1 to distinguish holes. `OffsetLoopEach` v3 and
+  `OffsetLoopEachOn` v2 name adjacent collinear edges with unequal offsets.
+- Mixed catalogue rows identify their kind and explain helper usage.
+  Calling a helper as a tool gives instructions for `harness_code`.
+  These hints are disabled with `--no-chat-approval`.
 - Experimental `OuterBoundary` v5 and `UnionStatus` v4 leave gaps open by
   default. Enclosed outlines remain available. `skippedComponents` lists
   open components and their gaps. When none are enclosed, `failed` is

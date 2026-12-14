@@ -2,7 +2,7 @@ name: LinkedElements
 version: 1
 status: experimental
 signature: "IEnumerable<(Element element, Transform transform, string key)> LinkedElements(Document d, BuiltInCategory c)"
-summary: "Experimental: enumerate instances of a category in loaded links with their host transforms and stable link and element ids."
+summary: "Experimental: read only loaded links placed directly in the host document, excluding nested links, with host transforms and stable ids."
 returns: "Element, transform and linkInstanceId:elementId for each instance."
 units: "Native transforms in feet."
 tags: [linked, columns, walls, category, transform]

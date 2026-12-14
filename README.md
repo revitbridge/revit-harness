@@ -783,13 +783,22 @@ whose current template matches its recorded SHA-256, and
 knows the tool uses `harness_tools` and `harness_call` and never waits on the
 planner.
 
+With `kind: all`, each row identifies a tool, helper or guide in `kind`.
+Use a base helper inside `harness_code` by listing its name in `uses`.
+For a read, set `probe: true`. With `--no-chat-approval` the earlier
+listing and call diagnostics are unchanged.
+
 For a whole slab, see the advisory `outer-boundary` guide in
-`harness_tools` with `kind: guides`. The experimental `UnionStatus` v4
+`harness_tools` with `kind: guides`. The experimental `UnionStatus` v5
 reports the original gaps, their end elements and lengths in mm.
-`OuterBoundary` v5 returns enclosed outlines in `outer`. It skips each
+`OuterBoundary` v6 requires an inner ring and no free wall ends. A wall
+band ending at columns can be open with zero measured gaps. It skips each
 open component and lists its element `ids` and `gaps` in `skippedComponents`.
 Each gap names its end elements `a` and `b` and its `lengthMm`. If no
-outline remains, `failed` is true and `failure` describes the gaps.
+outline remains in `outer`, `failed` is true and `failure` describes the
+gaps and any read errors. Check `unread` for dropped inputs and contact
+errors. Any entry makes `complete` false. Check `partialTop` for stepped
+or cut tops. The larger of the top and mid-height section is used.
 
 Gaps are for the designer to fix. Both helpers leave `gapMm` unset by
 default. Supply it only when the designer explicitly asks to close gaps
@@ -798,6 +807,14 @@ and gives the maximum length. Never choose a length or list it in
 and length. Longer gaps still cause their components to be skipped.
 `status` and `complete` describe the original perimeter. A bridged
 outline can have `status = "open"`, `complete = false` and `failed = false`.
+
+For a room, `RoomLoops` v2 joins within 0.1 mm and returns `outerLoop`
+flags parallel to the loops. Pass the room's loops and the zero-based
+loop index to `BoundaryOffsetsMm` v2. It returns `mm` in edge order and
+`outerLoop` for that loop. "Outer" means away from the loop's own
+interior. For a hole (`outerLoop = false`) this is toward the room.
+The per-edge offset helpers reject unequal distances on adjacent
+collinear lines and identify both edges, numbered from one.
 
 Each supplied parameter or default can use up to 4000 characters as JSON.
 Each call, including one entry in a batch, can use up to 16000 across its

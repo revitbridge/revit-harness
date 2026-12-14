@@ -19,7 +19,9 @@ GUIDE = guides.catalogue["reference-geometry"]
 
 def test_outer_boundary_is_an_optional_separate_guide():
     outer = guides.catalogue["outer-boundary"]
-    assert GUIDE.version == 3 and outer.version == 3
+    assert GUIDE.version == 4 and outer.version == 4
+    assert any("inner ring" in r and "unread" in r for r in outer.rules)
+    assert any("outerLoop false" in r and "toward the room" in r for r in GUIDE.rules)
     assert any("top footprint" in r and "full-height opening" in r for r in outer.rules)
     assert {"CircuitLoops", "FaceLoops", "RoomLoops"} <= set(GUIDE.helpers)
     assert {"OuterBoundary", "UnionStatus", "FaceLoops", "ElementSolids", "LinkedElements"} == set(outer.helpers)

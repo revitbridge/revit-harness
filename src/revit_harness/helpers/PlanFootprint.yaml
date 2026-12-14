@@ -1,16 +1,16 @@
 name: PlanFootprint
-version: 1
+version: 2
 status: experimental
-signature: "(List<Solid> slabs, string footprint, bool cutAtBottom) PlanFootprint(Element e, Transform t, double z)"
-summary: "Experimental: project the top faces to level elevation, falling back to the largest sampled horizontal section or the plan box."
-returns: "Thin solids, footprint kind (top, section or box) and whether the measured bottom is smaller than the top."
+signature: "(List<Solid> slabs, string footprint, bool cutAtBottom, bool partialTop) PlanFootprint(Element e, Transform t, double z)"
+summary: "Experimental: compare a partial top with the mid-height section and report the larger footprint, sampling sections when no flat top exists."
+returns: "Thin solids, footprint kind (top, partialTop, section or box), cutAtBottom and partialTop. A partial top is flagged even when the mid-height section is no larger."
 units: "Host elevation z in feet, extrusion 50 mm, area tolerance 1 square mm."
 tags: [walls, doors, openings, columns, footprint, plan, section]
 applies_when: ["Read a level footprint without floor-height door cuts"]
 not_for: ["Exact outlines of tapered or stepped elements"]
 needs: [ElementSolids, FaceLoops, Ft]
 body: |-
-  (List<Solid> slabs, string footprint, bool cutAtBottom) PlanFootprint(Element e, Transform t, double z)
+  (List<Solid> slabs, string footprint, bool cutAtBottom, bool partialTop) PlanFootprint(Element e, Transform t, double z)
   {
     var solids = ElementSolids(e,t);
     var up = XYZ.BasisZ;
@@ -24,15 +24,19 @@ body: |-
       double lo = heights[0], hi = heights.Last();
       var planes = solids.SelectMany(s => s.Faces.OfType<PlanarFace>()).ToList();
       var top = planes.Where(f => f.FaceNormal.Z > 0.99999999 && Math.Abs(f.Origin.Z-hi) < 1e-6).ToList();
-      if (top.Count > 0)
-      {
-        double bottom = planes.Where(f => f.FaceNormal.Z < -0.99999999 && Math.Abs(f.Origin.Z-lo) < 1e-6).Sum(f => f.Area);
-        return (Project(top),"top",bottom + Ft(1)*Ft(1) < top.Sum(f => f.Area));
-      }
-      // Probe intervals between changes of profile, with a fixed budget for complex families.
-      var cuts = heights.Zip(heights.Skip(1),(a,b) => (a+b)/2).Take(9)
-        .Concat(new[] { 0.001, 0.25, 0.5, 0.75, 0.999 }.Select(r => lo+r*(hi-lo))).Distinct();
-      double best = 0;
+      double areaTop = top.Sum(f => f.Area), eps = Ft(1)*Ft(1);
+      var bases = planes.Where(f => f.FaceNormal.Z < -0.99999999 && Math.Abs(f.Origin.Z-lo) < 1e-6);
+      double bottom = bases.Sum(f => f.Area), best = 0;
+      bool cut = bottom + eps < areaTop;
+      if (areaTop > 0 && planes.Count == solids.Sum(s => s.Faces.Size) &&
+          planes.Count(f => f.FaceNormal.Z > 1e-8) == top.Count)
+        return (Project(top),"top",cut,false);
+      double mid = (lo+hi)/2;
+      var cuts = new[] { mid }.Concat(heights.Zip(heights.Skip(1),(a,b) => (a+b)/2).Take(9))
+        .Concat(new[] { 0.001, 0.25, 0.75, 0.999 }.Select(r => lo+r*(hi-lo))).Distinct();
+      // A stepped face or wider base can reveal a partial top even above the middle cut.
+      double extent = planes.Where(f => Math.Abs(f.FaceNormal.Z) > 0.99999999)
+        .GroupBy(f => (f.Origin.Z,f.FaceNormal.Z)).Select(g => g.Sum(f => f.Area)).DefaultIfEmpty().Max();
       List<Solid> section = null;
       foreach (double h in cuts)
       {
@@ -43,13 +47,17 @@ body: |-
             .Where(s => s != null).SelectMany(s => s.Faces.OfType<PlanarFace>())
             .Where(f => f.FaceNormal.Z < -0.99999999 && Math.Abs(f.Origin.Z-h) < 1e-6).ToList();
           double area = caps.Sum(f => f.Area);
-          if (area > best) { section = Project(caps); best = area; }
+          extent = Math.Max(extent,area);
+          if (area > best && (areaTop == 0 || h == mid && area > areaTop + eps)) { section = Project(caps); best = area; }
+          if (areaTop > 0 && (heights.Length == 2 || extent > areaTop + eps)) break;
         }
         catch (Autodesk.Revit.Exceptions.RegenerationFailedException) { throw; }
         catch (Autodesk.Revit.Exceptions.InvalidOperationException) { }
         catch (Autodesk.Revit.Exceptions.ArgumentException) { }
       }
-      if (section != null) return (section,"section",false);
+      bool partial = areaTop > 0 && extent > areaTop + eps;
+      if (section != null) return (section,"section",cut,partial);
+      if (areaTop > 0) return (Project(top),partial ? "partialTop" : "top",cut,partial);
     }
     var box = e.get_BoundingBox(null) ?? throw new InvalidOperationException("No plan box.");
     var a = box.Min;
@@ -57,8 +65,8 @@ body: |-
     var p = new[] { a,new XYZ(b.X,a.Y,a.Z),new XYZ(b.X,b.Y,a.Z),new XYZ(a.X,b.Y,a.Z) }
       .Select(t.OfPoint).Select(q => new XYZ(q.X,q.Y,z)).ToArray();
     var loop = CurveLoop.Create(p.Select((q,i) => (Curve)Line.CreateBound(q,p[(i+1)%4])).ToList());
-    return (new List<Solid> { Slab(new[] { loop }) },"box",false);
+    return (new List<Solid> { Slab(new[] { loop }) },"box",false,false);
   }
 example: |-
   var plan = PlanFootprint(wall, Transform.Identity, level.ProjectElevation);
-  return new { plan.footprint, plan.cutAtBottom };
+  return new { plan.footprint, plan.cutAtBottom, plan.partialTop };

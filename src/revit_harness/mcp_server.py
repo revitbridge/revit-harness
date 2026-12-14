@@ -1052,7 +1052,8 @@ class MCPHost:
         self.mode = options.confirm
         self.chat_approval = built.chat_approval
         self.guide_catalogue = self.chat_approval or self.route == "delegate"
-        self.result_hints = self.guide_catalogue and not getattr(options, "no_chat_approval", False)
+        self.helper_hints = not getattr(options, "no_chat_approval", False)
+        self.result_hints = self.guide_catalogue and self.helper_hints
         self.chat_grant = built.chat_grant
         self.no_autonomy = getattr(options, "no_autonomy", False)
         self.generalize = not getattr(options, "no_generalize", False)
@@ -1435,6 +1436,16 @@ class MCPHost:
                 model = Probe
             if model is Call and self.chat_approval and {"calls", "expect"}.issubset(params.arguments or {}):
                 raise ApiError(422, "invalid_args", BATCH_EXPECT)
+            if model is Call and self.helper_hints:
+                # Catch even a bare {"tool": "WallLines"} before validating required params.
+                request = params.arguments or {}
+                rows = request.get("calls")
+                for i, row in enumerate(rows if isinstance(rows, list) else [request], 1):
+                    name = row.get("tool") if isinstance(row, dict) else None
+                    if isinstance(name, str) and name in helpers.catalogue.latest:
+                        where = f"Entry {i}: " if isinstance(rows, list) else ""
+                        raise ApiError(422, "invalid_args", f"{where}{name} is a base helper, not a tool. "
+                                       f"Use it inside harness_code by listing {name} in uses. For a read, set probe: true.")
             # A cached block is not an attempt to answer the card. Preserve the one-time ticket.
             if model is ChatConfirm:
                 current_wait.get().check_cached()
@@ -2576,15 +2587,22 @@ class MCPHost:
         records = self.review_records()
         pending, _ = records
 
+        mixed = self.helper_hints and args.kind == "all" and not catalogue
+
         def listing(tool, brief):
             if isinstance(tool, (helpers.Helper, guides.Guide)):
                 full = bool(args.names or picks is not None and isinstance(tool, helpers.Helper)
                             or "detail" in args.model_fields_set and args.detail == "full")
-                return tool.row(full=full and not catalogue and not brief)
+                row = tool.row(full=full and not catalogue and not brief)
+                if mixed and isinstance(tool, helpers.Helper):
+                    row["usage"] = "list in uses of harness_code"
+                return row
             status = self.user_review(tool.name, records)
             why = self.careful(None, tool.name, status)
             builtin = status == (None, False)  # Only built-ins need neither a keep nor additional review.
             row = {**tool_row(tool), "writes": not (builtin and tool.read_only), "careful": why is not None}
+            if mixed:
+                row["kind"] = "tool"
             if issue := getattr(tool, "helper_error", None):
                 row["unhealthy"] = issue
             if not builtin:

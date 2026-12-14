@@ -6,7 +6,7 @@ rules:
   - For enclosed walls try plan circuits first. Reuse room, area or face loops. Skip custom loop finders and planar graphs when Revit supplies loops. For incomplete coverage you may see the outer-boundary guide or ask the designer.
   - Walls, room separation lines, linked elements and columns can bound plan circuits and rooms. Read each segment's source. For wall figures, use CircuitLoops with mergeAcrossSeparation or report which separation line split them.
   - Boundaries come at a finish face, centre line or core. Before writing, state which location the task asks for (inner face, centre line or outer face). From Center use BoundaryOffsetsMm and OffsetLoopEach with each wall's width.
-  - Offset by the loop's own winding about the plane normal with OffsetLoopOn or OffsetLoopEachOn. Positive offsets go outward. Never guess the sign.
+  - Offset by the loop's own winding about the plane normal with OffsetLoopOn or OffsetLoopEachOn. Positive offsets go away from each loop's interior. On a hole (outerLoop false) this is toward the room. Never guess the sign.
   - Read the reference in the code that uses it. Never retype measured coordinates in a later call or fill gaps with typed coordinates.
   - Move, rotate, split or copy the element, set its LocationCurve or offset its curve. Do not delete and recreate it. You lose its id, hosted elements, joins and parameters.
   - Derive new curves from existing ones. Offset them, copy with a translation, split at a point or parameter or join end to end into a loop. Keep arcs as arcs.
@@ -15,4 +15,4 @@ rules:
   - Before writing, check closure and the expected edge count. Compare the number to create with what the task implies. Explain differences, such as 8 circuits forming 7 wall figures after merging across a separation line.
   - Return the boundary location, ids used, lengths and areas so the result can be checked.
 helpers: [LocationCurve, WallLines, OffsetLoop, LoopFrom, CurveInfo, AreaM2, LevelByName, ById, DuplicateType, OffsetCurve, SplitCurve, JoinLoop, CopyBy, MoveBy, SetLocationCurve, OffsetLoopEach, TypeOfCategory, RoomLoops, FaceLoops, CircuitLoops, OffsetLoopOn, OffsetLoopEachOn, BoundaryOffsetsMm]
-version: 3
+version: 4

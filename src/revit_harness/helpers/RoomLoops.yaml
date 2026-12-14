@@ -1,15 +1,16 @@
 name: RoomLoops
-version: 1
-signature: "(List<CurveLoop> loops, List<List<(ElementId id, ElementId linkElementId)>> sources, bool complete, List<string> reasons) RoomLoops(SpatialElement room, SpatialElementBoundaryLocation location = SpatialElementBoundaryLocation.Finish)"
-summary: "Read closed room or area boundaries with the host and linked element ids of each segment in order."
-returns: "Loops and parallel sources by loop and edge. For a link, id identifies its instance. Missing or broken boundaries give complete=false and reasons."
-units: "Native boundary curves in feet."
+version: 2
+status: experimental
+signature: "(List<CurveLoop> loops, List<List<(ElementId id, ElementId linkElementId)>> sources, bool complete, List<string> reasons, List<bool> outerLoop) RoomLoops(SpatialElement room, SpatialElementBoundaryLocation location = SpatialElementBoundaryLocation.Finish)"
+summary: "Experimental: read closed room or area boundaries, outerLoop flags and ordered host and linked segment ids."
+returns: "Loops with parallel ordered sources and outerLoop flags (false for holes). For a link, id identifies its instance. Missing or broken boundaries give complete=false and reasons."
+units: "Native boundary curves in feet, join tolerance 0.1 mm."
 tags: [room, area, space, boundary, walls, finish, center, loops, linked]
 applies_when: ["Read the existing boundary of a spatial element"]
 not_for: ["solid faces"]
-needs: [LoopFrom]
+needs: [JoinLoop, Ft, LoopRoles]
 body: |-
-  (List<CurveLoop> loops, List<List<(ElementId id, ElementId linkElementId)>> sources, bool complete, List<string> reasons) RoomLoops(SpatialElement room, SpatialElementBoundaryLocation location = SpatialElementBoundaryLocation.Finish)
+  (List<CurveLoop> loops, List<List<(ElementId id, ElementId linkElementId)>> sources, bool complete, List<string> reasons, List<bool> outerLoop) RoomLoops(SpatialElement room, SpatialElementBoundaryLocation location = SpatialElementBoundaryLocation.Finish)
   {
     var loops = new List<CurveLoop>();
     var sources = new List<List<(ElementId, ElementId)>>();
@@ -22,8 +23,15 @@ body: |-
         {
             try
             {
-                var loop = LoopFrom(edges.Select(s => s.GetCurve()).ToList());
-                var ids = edges.Select(s => (s.ElementId, s.LinkElementId)).ToList();
+                var input = edges.Select(s => (curve: s.GetCurve(), s.ElementId, s.LinkElementId)).ToList();
+                var loop = JoinLoop(input.Select(s => s.curve), 0.1);
+                // Match after snapping, reversal or reordering. Fail on ambiguous provenance.
+                double tol = Ft(0.1);
+                bool Same(Curve a, Curve b) => a.Evaluate(0.5,true).DistanceTo(b.Evaluate(0.5,true)) <= tol &&
+                    Enumerable.Range(0,2).Any(i => a.GetEndPoint(0).DistanceTo(b.GetEndPoint(i)) <= tol &&
+                        a.GetEndPoint(1).DistanceTo(b.GetEndPoint(1-i)) <= tol);
+                var ids = loop.Select(c => input.Single(s => Same(c,s.curve)))
+                    .Select(s => (s.ElementId,s.LinkElementId)).ToList();
                 loops.Add(loop);
                 sources.Add(ids);
                 if (ids.Any(p => p.ElementId == ElementId.InvalidElementId)) reasons.Add("Boundary without a source element.");
@@ -31,8 +39,8 @@ body: |-
             catch (Exception ex) { reasons.Add("Invalid boundary: " + ex.Message); }
         }
     }
-    return (loops, sources, reasons.Count == 0, reasons);
+    return (loops, sources, reasons.Count == 0, reasons, LoopRoles(loops));
   }
 example: |-
   var result = RoomLoops(room, SpatialElementBoundaryLocation.Center);
-  return new { result.complete, result.reasons, count = result.loops.Count };
+  return new { result.complete, result.reasons, result.outerLoop };

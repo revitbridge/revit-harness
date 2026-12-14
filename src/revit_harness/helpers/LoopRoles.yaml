@@ -1,0 +1,32 @@
+name: LoopRoles
+version: 1
+status: experimental
+signature: "List<bool> LoopRoles(IList<CurveLoop> loops)"
+summary: "Experimental: classify horizontal room boundaries by nesting depth independently of order and winding."
+returns: "One outerLoop flag per loop, true for an outside boundary or island and false for a hole."
+units: "Native curves in feet."
+tags: [room, boundary, hole, nesting, outer]
+applies_when: ["Choose a side for offsets of a room with holes"]
+not_for: ["Intersecting or touching rings"]
+needs: []
+body: |-
+  List<bool> LoopRoles(IList<CurveLoop> loops)
+  {
+    var rings = loops.Select(loop => loop.SelectMany(c => c.Tessellate().Skip(1)).ToArray()).ToArray();
+    bool Inside(XYZ p, XYZ[] ring)
+    {
+        bool inside = false;
+        var a = ring.Last();
+        foreach (var b in ring)
+        {
+            if ((a.Y > p.Y) != (b.Y > p.Y) && p.X < a.X + (p.Y-a.Y)*(b.X-a.X)/(b.Y-a.Y))
+                inside = !inside;
+            a = b;
+        }
+        return inside;
+    }
+    return rings.Select(r => rings.Count(other => other != r && Inside(r[0],other)) % 2 == 0).ToList();
+  }
+example: |-
+  var outerLoop = LoopRoles(roomLoops);
+  return outerLoop;
