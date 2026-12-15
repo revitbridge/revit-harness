@@ -311,8 +311,12 @@ def test_offset_bodies_against_standins(tmp_path):
     dotnet = shutil.which("dotnet")
     if not dotnet:
         pytest.skip("No local .NET SDK")
+    # A fresh DOTNET_CLI_HOME makes the SDK treat every run as its first and, on Windows,
+    # append <home>\.dotnet\tools to the user's PATH in the registry. Switch that off.
     env = dict(os.environ, DOTNET_CLI_TELEMETRY_OPTOUT="1", DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE="1",
-               DOTNET_NOLOGO="1", DOTNET_CLI_HOME=str(tmp_path))
+               DOTNET_NOLOGO="1", DOTNET_CLI_HOME=str(tmp_path), DOTNET_ADD_GLOBAL_TOOLS_TO_PATH="0",
+               DOTNET_SKIP_FIRST_TIME_EXPERIENCE="1", DOTNET_GENERATE_ASPNET_CERTIFICATE="false")
+    before = user_path()
     version = subprocess.run([dotnet, "--version"], cwd=tmp_path, capture_output=True, text=True, env=env)
     if version.returncode or int(version.stdout.strip().split(".")[0]) < 6:
         pytest.skip("Requires a local .NET 6 or newer SDK")
@@ -330,7 +334,21 @@ def test_offset_bodies_against_standins(tmp_path):
     (tmp_path / "Program.cs").write_text(code, encoding="utf-8")
     run = subprocess.run([dotnet, "run"], cwd=tmp_path, capture_output=True, encoding="utf-8", errors="replace",
                          env=env, timeout=60)
+    assert user_path() == before, "the .NET SDK changed the user's PATH"
     assert run.returncode == 0, run.stdout + run.stderr
+
+
+def user_path():
+    """The user's stored PATH on Windows, read only; None elsewhere."""
+    import sys
+    if sys.platform != "win32":
+        return None
+    import winreg
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
+        try:
+            return winreg.QueryValueEx(key, "Path")[0]
+        except FileNotFoundError:
+            return None
 
 
 def test_collinear_offsets_and_non_overlapping_fixture_checks():
