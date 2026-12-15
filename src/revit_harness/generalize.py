@@ -49,7 +49,9 @@ class Queue:
     def advance(self):
         if not self.halted and self.running is None and self.waiting:
             self.running = self.waiting.popleft()
-            self.running.task = asyncio.create_task(self.running.run(), context=contextvars.Context())
+            context = contextvars.Context()
+            context.run(unattended_code.set, self.running.unattended)
+            self.running.task = asyncio.create_task(self.running.run(), context=context)
 
     def halt(self):
         self.halted = True
@@ -158,8 +160,8 @@ class Job:
             failure = self.check
         if failure == "dry_run_not_rolled_back":
             QUEUE.halt()
-            self.owner.background_notice = (f"A background check may have left changes in the model: {self.name}. "
-                                            "Tell the designer.")
+            instruction = "Include this in the final report." if self.unattended else "Tell the designer."
+            self.owner.background_notice = f"A background check may have left changes in the model: {self.name}. {instruction}"
             self.output.diagnostic(self.owner.background_notice)
             self.cancelled = None  # Preserve the safety failure even if shutdown overlapped dispatch.
         await self.complete(outcome, self.cancelled or failure)
@@ -246,7 +248,7 @@ class Request:
             return False
         writer = None
         if self.host.generalize and spec.expect and not QUEUE.halted:
-            writer = await choose_writer(self.host.h.ports.models, self.sampling)
+            writer = await choose_writer(self.host.h.ports.models, None if unattended_code.get() else self.sampling)
         if not writer or QUEUE.halted:
             if unattended_code.get():
                 reason = ("generalization_stopped" if QUEUE.halted else "disabled" if not self.host.generalize else

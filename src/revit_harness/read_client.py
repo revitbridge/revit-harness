@@ -89,7 +89,7 @@ class BridgeWait:
             self.observations.refresh(scan, self.clock.monotonic(), blocked=True)
         if scan.opened and not self.sent_write and self.early:
             self.blocked = True
-        if not self.cancelled_dialog:
+        if not self.cancelled_dialog and (not self.sent_write or scan.record is not None):
             self.record = scan.record
 
     async def timeout(self, dialogs):

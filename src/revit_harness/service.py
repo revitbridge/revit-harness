@@ -21,6 +21,7 @@ from revit_harness.write_batch import BatchSpec, execution_ok
 from revit_harness.batch_results import batch_data, batch_response, json_preview
 from revit_harness.cards import (
     CODE_CARD_CHARS, CODE_CARD_LINES, CODE_LINE_CHARS, OpenViewSpec, bound_card, line_json, one_line, single_card,
+    unattended_code,
 )
 from revit_harness.driver import message_language, form_reply, outcome
 from revit_harness.engine import Harness, RunAudit
@@ -28,6 +29,7 @@ from revit_harness.entry import Entry
 from revit_harness.errors import ApiError, turn_in_progress
 from revit_harness.code_checks import change_counts
 from revit_harness.events import Event
+from revit_harness.lean import planner_exclusions
 from revit_harness.lean_spec import (
     check_batch_entry, load_pack, require_stated_write, stored_spec, targets_current_selection,
 )
@@ -173,6 +175,8 @@ class Proposal:
     blocked_connection: object | None = None
     failed_prompt_connection: object | None = None
     caller_code: bool = False
+    declined: bool = False
+    host_block_mode: bool | None = None
     monitor_rejection: str | None = None
     monitor_unavailable: str | None = None
     monitor_question: MonitorQuestion | None = None
@@ -256,6 +260,7 @@ class Thread:
 
 @dataclass(eq=False)
 class Connection:
+    mode_generation: int = 0
     grant_budget: auto.ExecutionBudget | None = None
     unverified_writes: list = field(default_factory=list)
 
@@ -402,13 +407,26 @@ class Service:
     def has_thread(self, thread_id: str) -> bool:
         return self._peek_session(thread_id) is not None
 
-    def proposal_instance(self, thread_id):
+    def pending_proposal(self, thread_id):
         thread = self.threads.get(thread_id)
-        return thread.proposal.instance if thread and thread.proposal else None
+        return thread.proposal if thread else None
+
+    def proposal_instance(self, thread_id):
+        proposal = self.pending_proposal(thread_id)
+        return proposal.instance if proposal else None
 
     def review_context(self, thread_id):
         """The current proposal owns review state, even across connections and ticket invalidations."""
         return self.threads[thread_id].proposal, self._peek_session(thread_id)
+
+    def clear_reviews(self, connection):
+        """Discard only the review continuations belonging to this connection."""
+        for thread in self.threads.values():
+            if proposal := thread.proposal:
+                if proposal.monitor_question and proposal.monitor_question.connection is connection:
+                    proposal.monitor_question = None
+                if proposal.autonomy_retry and proposal.autonomy_retry.connection is connection:
+                    proposal.autonomy_retry = None
 
     def invalidate_proposal_tickets(self, thread_id):
         """Keep the card ready, but invalidate any ticket already taken by a waiting call."""
@@ -585,7 +603,7 @@ class Service:
             session.ready_card = (session.ready_card[0], deepcopy(session.spec))
         return card
 
-    async def _drive(self, thread, session, emit, stream, *, structured=False, context=None):
+    async def _drive(self, thread, session, emit, stream, *, structured=False, context=None, mode_generation=None):
         events = []
         previous = thread.proposal
         previous_card = session.ready_card
@@ -607,6 +625,10 @@ class Service:
                 thread.proposal = previous
         latest = {event.name: event.data for event in events}
         if "spec" in latest and "error" not in latest:
+            if mode_generation is not None and self.connection.get().mode_generation != mode_generation:
+                session.ready_card = session.spec = None
+                session.model_card = False
+                raise ApiError(409, "card_changed", "The mode changed during planning. Start a fresh request.")
             result = self._publish(thread, session, Proposal(latest["spec"], session.language, structured), events)
         else:
             result = self._snapshot(thread, session, events)
@@ -621,13 +643,18 @@ class Service:
         profile = self._profile(profile) if requested else thread.profile
         language = (language or thread.harness.language) if requested else thread.language
         before = session.turns
+        connection = self.connection.get()
+        generation = connection.mode_generation if connection is not None else None
         stream = thread.harness.message(session, text, answers=answers, context=context,
-                                         profile=profile, unattended=self.unattended,
+                                         profile=profile, unattended=self.unattended or unattended_code.get(),
                                          language=message_language(text, session.language if answers is not None else language),
                                          run_label=self.run_label)
+        exclusions = planner_exclusions.set(self.excluded_tools()) if unattended_code.get() else None
         try:
-            return await self._drive(thread, session, emit, stream)
+            return await self._drive(thread, session, emit, stream, mode_generation=generation)
         finally:
+            if exclusions is not None:
+                planner_exclusions.reset(exclusions)
             # The planner starts a numbered turn only after its profile's model resolves.
             if requested and session.turns != before:
                 thread.profile, thread.language = profile, language
@@ -702,6 +729,8 @@ class Service:
         if self.on_decision:
             self.on_decision("decline", None)
         await thread.harness.decline(session)
+        if thread.proposal:
+            thread.proposal.declined = True
         thread.proposal = None
         return self._snapshot(thread, session) | {"text": "Card declined."}
 
@@ -902,7 +931,7 @@ class Service:
             if changes := failure["error"].get("changed_instead"):
                 summary["text"] += " changed instead: " + ", ".join(changes)
             remaining = " " + entry_outcome(failed + 1, count, "not run") if failed < count else ""
-            summary.update(state="partial", next=f"Entry {failed} ran. Check the category counts with the designer "
+            summary.update(state="partial", next=f"Entry {failed} ran. Inspect the category counts and the model "
                            f"before correcting the change. Do not repeat the write.{remaining}")
         elif failed:
             remaining = " " + entry_outcome(failed + 1, count, "not run") if failed < count else ""

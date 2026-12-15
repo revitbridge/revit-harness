@@ -974,7 +974,7 @@ async def test_batch_all_choice_charges_only_later_granted_entries(server, revit
         first = await call(client, "confirm", **card_ids(await call(client, "call", calls=entries())))
         second = await call(client, "confirm", **card_ids(await call(client, "call", calls=entries())))
         assert first["state"] == second["state"] == "answered" and second["granted"]
-        assert "granted" not in first and host.grants == {"*"} and len(prompts) == 1 and host.granted_runs == 2
+        assert "granted" not in first and not host.grants and len(prompts) == 1 and host.granted_runs == 2
         assert [r["confirmed_by"] for r in Ledger().recent()] == ["designer:mcp-call-grant"] * 2 + ["designer:mcp-call"] * 2
 
 

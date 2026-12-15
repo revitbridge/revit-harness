@@ -1,4 +1,4 @@
-"""Out-of-process Revit dialog inspection. No bridge calls or desktop input."""
+"""Out-of-process Revit dialog inspection. One verified action per request, without bridge calls."""
 from __future__ import annotations
 
 import asyncio
@@ -52,6 +52,14 @@ def _caption(text):
 
 def known_dialog(title):
     return _caption(title) in KNOWN
+
+
+def save_prompt(record):
+    """Treat even an unclassified Save As window as a save prompt for Esc."""
+    return (known_dialog(record["title"]) or any(c["class"] == "saves" for c in record["choices"])
+            or any(word in text.casefold() for text in (record["title"], record["text"],
+                                                        *(c["text"] for c in record["choices"]))
+                   for word in ("save", "保存", "另存")))
 
 
 def _classify(table, button):
@@ -163,7 +171,7 @@ class Dialogs:
         self.host = host
         self.document = None
 
-    def _scan(self, secrets, stack, controls):
+    def _scan(self, secrets, stack, controls, *, escape=False):
         if self.host.casefold() not in ("127.0.0.1", "localhost", "::1"):
             return unknown("nonlocal_bridge")
         if self.port is None and sys.platform != "win32":
@@ -195,13 +203,29 @@ class Dialogs:
             if any(v.owner == main.hwnd and v.enabled and v.hwnd != popup for v in windows):
                 return unknown("ambiguous_popup", pids)
             scan.record, buttons = _describe(port, window, stack, Redactor(*secrets).clean_text)
-            scan.target = (window.pid, window.hwnd, _hash([window.title, scan.record["text"],
+            scan.target = (window.pid, window.hwnd, _hash([main.hwnd, window.title, scan.record["text"],
                                                          [(b.text, b.window_close) for b in buttons]]))
 
             def current_popup():
                 return port.popup(main) == window.hwnd
 
-            controls.extend((button, current_popup) for button in buttons)
+            if escape:
+                def invoke(dispatch):
+                    handle = None
+
+                    def activate():
+                        nonlocal handle
+                        if not port.activate(main):
+                            return False
+                        handle = port.foreground()
+                        return (handle in (main.hwnd, window.hwnd) and port.pid(handle) == main.pid
+                                and current_popup() and port.foreground() == handle)
+
+                    dispatch(lambda: port.escape(handle), activate)
+
+                controls.append((Button("Esc", True, invoke), current_popup))
+            else:
+                controls.extend((button, current_popup) for button in buttons)
             return scan
         except Exception as exc:
             return unknown(type(exc).__name__, pids)
@@ -227,13 +251,14 @@ class Dialogs:
             try:
                 with ExitStack() as stack:
                     buttons = []
-                    result = self._scan(secrets, stack, buttons)
+                    escape = index == "escape"
+                    result = self._scan(secrets, stack, buttons, escape=escape)
                     if (expected and result.target == expected.target and result.opened
                             and result.record["dialog_digest"] == expected.record["dialog_digest"]
-                            and result.choice(index) and result.choice(index)["enabled"]):
-                        button, current_popup = buttons[index - 1]
+                            and (escape or result.choice(index) and result.choice(index)["enabled"])):
+                        button, current_popup = buttons[0 if escape else index - 1]
 
-                        def dispatch(press):
+                        def dispatch(press, final_check=None):
                             nonlocal invoked_at
                             # Only the owning event loop may inspect live card and grant state.
                             checked = threading.Event()
@@ -252,7 +277,7 @@ class Dialogs:
                                 return
                             # Authorization alone is not an attempt. Mark dispatch here, on the
                             # worker, so a provider that hangs inside Invoke still counts once.
-                            if not current_popup():
+                            if not current_popup() or final_check and not final_check():
                                 return
                             with dispatch_lock:
                                 now = time.monotonic()
@@ -299,6 +324,12 @@ class Dialogs:
         if not result.attempted:
             return result, False
         invoked_at = result.invoked_at
+        if index == "escape":
+            result = await self.read(secrets)
+            result.invoked_at = invoked_at
+            closed = (result.selected == expected.selected and result.record is None
+                      and expected.target[:2] not in result.visible)
+            return result, closed
         deadline = invoked_at + CLOSE_SECONDS
         while True:
             result = await self.read(secrets, timeout=deadline - time.monotonic())
@@ -337,6 +368,9 @@ class Win32:
         self.visible = _function(u, "IsWindowVisible", w.BOOL, w.HWND)
         self.enabled = _function(u, "IsWindowEnabled", w.BOOL, w.HWND)
         self.owner = _function(u, "GetWindow", w.HWND, w.HWND, w.UINT)
+        self.set_foreground = _function(u, "SetForegroundWindow", w.BOOL, w.HWND)
+        self.foreground = _function(u, "GetForegroundWindow", w.HWND)
+        self.post = _function(u, "PostMessageW", w.BOOL, w.HWND, w.UINT, w.WPARAM, w.LPARAM)
         self.active_popup = _function(u, "GetLastActivePopup", w.HWND, w.HWND)
         self.thread = _function(u, "GetWindowThreadProcessId", w.DWORD, w.HWND, c.POINTER(w.DWORD))
         self.caption = _function(u, "GetWindowTextW", c.c_int, w.HWND, w.LPWSTR, c.c_int)
@@ -347,6 +381,14 @@ class Win32:
         self.child = _function(u, "IsChild", w.BOOL, w.HWND, w.HWND)
         self.send = _function(u, "SendMessageTimeoutW", c.c_ssize_t, w.HWND, w.UINT, w.WPARAM, w.LPARAM,
                               w.UINT, w.UINT, c.POINTER(c.c_size_t))
+
+    def activate(self, main):
+        return self.pid(main.hwnd) == main.pid and self.set_foreground(main.hwnd)
+
+    def escape(self, hwnd):
+        # Target the verified window directly. Global keyboard input could land in a different application.
+        if self.post(hwnd, 0x0100, 0x1B, 0x00010001):  # WM_KEYDOWN, VK_ESCAPE
+            self.post(hwnd, 0x0101, 0x1B, 0xC0010001)   # WM_KEYUP
 
     def processes(self):
         k = self.kernel

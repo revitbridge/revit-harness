@@ -261,7 +261,7 @@ async def test_shown_forms_still_decide_and_can_grant(server, model, threshold, 
         result = await call(client, "confirm", **ids, designer_reply="yes")
         assert result["confirm"]["reason"] == "declined" and not identities()
         assert (await call(client, "confirm", **ids))["execution"]["success"]
-    assert len(designer.asked) == 2 and host.grants == {"*"} and not host.chat_approved
+    assert len(designer.asked) == 2 and not host.grants and not host.chat_approved
     assert identities() == ["designer:mcp"]
 
 

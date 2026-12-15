@@ -54,6 +54,21 @@ async def server(tmp_path, monkeypatch, revit):
                       json=False, debug=False)
         options = SimpleNamespace(**(fields | overrides))
         host = MCPHost(options, Output(options, Redactor()))
+        # Older tests explicitly seed "*" to simulate a form grant on each fake connection.
+        # Production stores only per-tool grants in host.grants.
+        client_adapter = host.client_adapter
+
+        def with_seeded_grant(ctx):
+            state = ctx.lifespan_context
+            if "*" in host.grants and state.mode.name == "unsettled" and not state.allow_all:
+                state.conversation_grant = "form"
+                state.seeded_grant = True
+            elif "*" not in host.grants and getattr(state, "seeded_grant", False):
+                state.conversation_grant = None
+                state.seeded_grant = False
+            return client_adapter(ctx)
+
+        host.client_adapter = with_seeded_grant
         hosts.append(host)
         return host
 

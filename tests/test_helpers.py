@@ -30,7 +30,7 @@ PINS = {"Ft": 1, "Pt": 1}
 LIBRARY = "trusted library source"
 ORIGINAL = set("ArcOf AreaM2 ById CurveInfo DuplicateType Ft IdOf LevelByName LocationCurve LoopFrom LoopOf "
                "MaterialByName Mm OffsetLoop Pt SetSingleLayer TypeByName WallLines".split())
-VERSIONS = {"SetSingleLayer": 2, "OffsetLoopEach": 5, "OffsetLoopEachOn": 4, "UnionStatus": 6, "OuterBoundary": 7, "LinkedElements": 2,
+VERSIONS = {"SetSingleLayer": 2, "OffsetLoopEach": 5, "OffsetLoopEachOn": 4, "UnionStatus": 7, "OuterBoundary": 7, "LinkedElements": 2,
             "CircuitLoops": 2, "PlanFootprint": 2, "RoomLoops": 2, "BoundaryOffsetsMm": 3}
 ROOM_REFERENCE = dict(referenceM2=100.0, levelId=23, exteriorIds=list(range(101, 115)), width=200 / 304.8,
                       verticesMm=[[0, 0], [10000, 0], [10000, 10000], [0, 10000]])
@@ -125,7 +125,7 @@ def test_boundary_checks_fit_and_keep_deletion_out_of_caller_probes():
         elif name in check_helpers.CASES:
             pins["LocationCurve"] = 1
             assert "var ends = exterior.Where" in source.body
-        assert req["probe"] and source.pins == dict(pins, LinkedElements=2, PlanFootprint=2, UnionStatus=6, OuterBoundary=7)
+        assert req["probe"] and source.pins == dict(pins, LinkedElements=2, PlanFootprint=2, UnionStatus=7, OuterBoundary=7)
         arg = ", gapMm: 600" if name.endswith("_bridged") else ""
         assert f"OuterBoundary(document, level, false{arg});" in source.body
         assert "r.failed, r.failure, r.skippedComponents, outerCount = r.outer.Count" in source.body
@@ -590,7 +590,7 @@ def boundary_sample(case):
         extra.update(remaining=[], gapCount=0)
     advice = ("The outline was computed but on a level with interior partitions or several parts this helper cannot tell a "
               "missing exterior span from a designed recess, so check the outline against the walls before using it, "
-              "use room or circuit loops, or ask the designer.")
+              "or use room or circuit loops. In ask mode ask the designer if unclear. When unattended use the default or choose and report every assumption.")
     return dict(status=status, components=components, confidence="simple" if case == "straight" else "undetermined",
                 advice="" if case == "straight" else advice, complete=False, skipped=[], unread=[], columns=ids[:2],
                 columnId="42", columnByBox=False, used=[] if failed else [{"id": "42", "byBox": False}],

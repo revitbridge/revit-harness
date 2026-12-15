@@ -158,7 +158,7 @@ async def test_unavailable_or_failed_rewrite_survives_reconnect(monitored, model
     async with connect(host) as client:
         await unattended(client)
         await save(client, model, dict(ARGS, code="// LabelMarker\n" + "//\n" * 120 + "return document.Title;"),
-                   following=[rewrite(code=BODY)] if why == "invalid_tool" else [])
+                   following=[rewrite(code=BODY + "x" * cards.CODE_UNATTENDED_CHARS)] if why == "invalid_tool" else [])
         await wait(client)
     async with connect(host) as client:
         status = await call(client, "status")

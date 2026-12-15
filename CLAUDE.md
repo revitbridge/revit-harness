@@ -141,9 +141,10 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   across the model, swallowing write exceptions or fixed element IDs or
   coordinates in reusable code without parameters). Missing or unknown
   rejection grounds make the reply malformed. After three monitor
-  rejections for a code tool name on this connection, require a designer
-  decision for further cards under that name. Do not group built-in calls
-  by target.
+  rejections on this connection for either the save name or the normalized
+  token sequence of the body, stop autonomous resubmission. Renaming,
+  spacing and comments do not reset the body count. Keep host size blocks
+  out of rejection memory. Do not group built-in calls by target.
   `harness_call` and `harness_code` accept optional
   `context` of up to 1,500 characters describing intent, chat decisions
   and sources. Bind the redacted text to the card ID. Reject context on
@@ -151,7 +152,11 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   it after host facts as `caller's account (not verified)`. Neither it
   nor an answer authorizes a write, overrides host facts or grants access.
   Under autonomy or a wide grant suggest adding missing context.
-  On a missing fact or a value conflict, ask once before execution.
+  A monitor may ask its caller about a missing fact or value conflict
+  once before execution. In unattended mode restrict this to checkable
+  facts. Answer from the task, probes or documented defaults. Count a
+  question only on delivery. Drop open questions when their mode or scope
+  changes or a grant runs out. Decline and submit a new card if needed.
   Give the actual value, conflict and discrepancy in a question of at most
   300 characters. Return `monitor_question` without spending capacity.
   Correct code in the same session to replace its open monitor question.
@@ -394,7 +399,9 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Remove only the owning job's marker and `claimed_sha256` on exit.
   Preserve the replacement's `file_sha256` and restore metadata.
   Check cancellation at every stage and before model or Revit calls.
-  Use client sampling only if declared and supported without deprecation
+  Carry each saved job's unattended code limits into the worker. Skip
+  client sampling for unattended jobs. For other jobs use client sampling
+  only if declared and supported without deprecation
   on this protocol, with no context or tools. Otherwise use the configured
   coder, then planner. Never use the monitor to write. Allow 120 seconds
   per writer request. In `generalize_checks.messages`, build exactly one
@@ -544,8 +551,12 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Mark a reused batch poll with basis `batch`. Omit absent card stamps when serializing.
 - On each MCP connection let local lookups run concurrently. Queue Revit
   reads and probes in arrival order. Hold one independent write lock across
-  confirmations, writes including verification, dialog answers, mode changes
-  and tool reviews. Refuse a simultaneous duplicate confirmation. Answer
+  confirmations, writes including verification, mode changes and tool
+  reviews. Serialize dialog answers with each other and mode changes.
+  A dialog can block a running write, so its answer must be able to
+  proceed. Open mode forms before joining the read queue. Recheck the
+  connection mode before publishing a planner card. Refuse a simultaneous
+  duplicate confirmation. Report a queued decline as `declined_while_queued`. Answer
   status from cached connectivity while the connection is busy.
 - Each route's MCP instructions are the whole operating protocol for the calling agent and stay under
   2500 characters. Preserve the 0.2.0 direct instructions and tool descriptions
@@ -607,7 +618,9 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   valid unexpired rows and match revocations only against those rows. A corrupt
   pending marker withholds all grants. Omit the project option if the marker is
   corrupt or unwritable. Revoke-all replaces a corrupt marker under the writer
-  lock and removes the grant rows. Conversation and project grants for everything use the existing
+  lock and removes the grant rows. Only per-tool grants are process-wide.
+  Keep every conversation-wide grant, including the form's `all`, on
+  its connection. Conversation and project grants for everything use the existing
   careful-card checks and per-connection run limit. Bound client form waits and open form
   tickets to `FORM_WAIT_SECONDS` (120 by default,
   owner flag `mcp --form-wait`, 0 disables). A timeout leaves the decision pending.
@@ -646,45 +659,64 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
 - Default to `ask_in_chat` in direct MCP ask mode only, when the client cannot ask
   or answered unseen and the window is unavailable. The owner can disable chat approval
   with `--no-chat-approval` or limit it to one execution with `--no-chat-grant`.
-  If forms are unavailable or the client answers the mode form unseen under
-  the same timing rule as cards, return `mode_notice` on that first call.
-  Repeat `mode_pending: true` and the connection's `mode_ticket` until the
-  designer answers the form or the caller settles `harness_mode`. Relay
-  the designer's answer in `designer_reply` for ask or unattended. Only an
-  explicit no-ask policy quoted in `policy` with `shown: true` can replace
-  the initial reply for unattended. Record the statement without claiming
-  to verify display. Announce the mode in chat. A policy-set connection refuses
-  relayed mode changes, card decisions, dialog answers and tool reviews with
-  `policy_connection` for its lifetime. Personal approval requires a new
-  connection. A designer-set mode can change on the designer's reply and
-  clears the old grant. Offer only ask and say why
-  when autonomy is unavailable. Reads and probes stay available.
-  While unattended by designer choice, refuse personal chat decisions on cards, dialogs and
-  tool reviews with `mode_required`. Require a switch to ask first. A recorded
-  policy quote anywhere in a personal reply invalidates it after case and whitespace folding.
+  Offer Unattended on the mode form with the same notice when autonomy
+  is available. Match repeatable owner flag `mcp --unattended-client NAME`
+  by trimmed, case-folded client name. Settle a matching connection at
+  first call with `mode_by: "owner:policy"` and no form or pending notice.
+  Diagnose an ineffective flag and its reason at startup.
+  If forms are unavailable or answered unseen, return `mode_notice` on
+  the first call and repeat `mode_pending` and `mode_ticket` until settled.
+  Show the notice before analysis. For a client running without approval
+  prompts (never, full access or auto-approve) or reporting a never-ask
+  choice, ask nothing. Use `harness_mode` immediately with the ticket,
+  unattended mode, `policy` quoting the setting and `shown: true`. If
+  unavailable, reads work and writes need ask mode or a monitor. Only
+  prompting clients ask and relay the answer in `designer_reply`.
+  Treat client policy statements in either field as `agent:policy`.
+  Record display as reported. Announce the mode. A policy-set connection
+  refuses personal decisions and switches for its lifetime with
+  `policy_connection`. Reject a recorded policy quote anywhere in a
+  personal reply on any connection after case and whitespace folding.
+  A designer-set mode may change on a new personal choice. Each change
+  invalidates this connection's grant, chat, proposal, review and dialog
+  tickets and open monitor exchanges. Bind tickets to their issuing mode.
+  Returning the current mode with its ticket succeeds without changing it.
+  Use `chat_modes_unavailable` for a form-only route and
+  `mode_notice_required` for a missing notice.
+  In unattended mode ask the designer nothing until the final report.
+  Use documented defaults or decide, and list every assumption. For floors
+  bounded by walls use exterior edges at the walls' outer face, split
+  shared walls at the centre line and avoid slab overlap. Pass the mode
+  to the planner and omit its ask tool. Skip client forms when unattended
+  or previously unshown. Leave tool reviews pending. On personal decisions
+  in designer-set unattended mode return `mode_required` with the unattended
+  action for the card, dialog or review.
   In ask or unsettled mode, ask the designer about pending tools. Reissue
   stale review tickets with the current rows.
   Only settled unattended mode permits `designer_decision: "autonomy"` after
-  `ask_in_chat`. Ignore `designer_reply` on autonomy confirmations. Record
+  `autonomy_ready`. Ignore `designer_reply` on autonomy confirmations. Record
   `mode_by` and the redacted mode reply or policy quote from the connection.
   Require chat grants, a configured monitor and no
   `--no-autonomy`. Keep the redacted policy quote in the result and
   history. The monitor receives a fixed instruction to judge the change
   and never receives the policy quote. It must approve the exact first card and each
   renewal, then every further unattended card. Require `expect` for code and writing user tools,
-  including each such batch entry. A rejection requires a personal answer.
+  including each such batch entry. Refuse excluded tools before card
+  preparation. Correct a rejected card and submit the change for fresh
+  review or decline it, continue and list skipped work in the final report.
   After monitor unavailability allow at most two further autonomy
   confirmations on that connection for the same pending card and prompt.
   Each needs a valid ticket and fresh review. Retrying a later card still
-  spends the existing grant. Otherwise require a personal answer. Agent
+  spends the existing grant. Clear stale retries and remove the block on
+  approval. When retries run out, decline, continue and report. Agent
   review cannot release the card. Record these runs
   as `agent:mcp-autonomy`, never as the designer. This policy lasts only on
   that connection for up to `MAX_GRANTED_RUNS` later runs.
-  Otherwise show the full text in chat and ask the designer to choose from
+  In ask mode show the full text in chat and ask the designer to choose from
   `ask_options` using a client question tool (on dsh, `ask_user_question`) or plain chat.
   Never answer for the designer. Use `harness_decline` for decline. Approval requires
   a later `harness_confirm` with a one-time ticket bound to the connection, session,
-  proposal, card and exact prompt. Keep the designer's words or selected label in
+  operating mode, proposal, card and exact prompt. Keep the designer's words or selected label in
   `designer_reply`, redacted. Reply text never decides. Execute as `designer:mcp-chat`.
   Only use `once` (default) or `conversation` when the designer answered this card. The latter also
   grants every change on this connection, subject to the usual review and run limits.
@@ -745,13 +777,21 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   (`agent:mcp-dialog`). Check state after cancelling. Autonomy returns
   `dialog_needs_person` with alternatives or stops without waiting. On an
   unknown scan, retry the call once, then continue or report.
-  Block saves during pending or running cards. Ask for personal answers in
+  In unattended mode permit cancellation and dismissal even before a
+  grant or during renewal. Allow `escape` only on a fresh one-use scan
+  bound to the digest and target, with the caller's reason why no answer
+  or save is needed. Never on a save prompt with unverified writes.
+  Activate the Revit main window, verify the process and foreground
+  popup or main window, send one Esc and rescan. Report any remaining
+  or following dialog. Stop and report if no permitted action can close it.
+  Block saves during pending or running cards. Only in ask mode seek personal answers in
   a client form. Use one-time chat answers only under the card fallback
   rule. Otherwise the designer answers in Revit. Only a personal save
   choice with verified closure and no following dialog clears the displayed
-  unverified writes on this connection. Charge and log each sent press with
-  `save_chosen` and the remaining count. Limit to five in 20 minutes. Verify closure without
-  simulated input or retries.
+  unverified writes on this connection. Log each sent press, including Esc,
+  with `save_chosen` and the remaining count. Limit to five in 20 minutes.
+  Personal answers spend no grant capacity. Verify closure with no further
+  input or automatic retries.
   No monitor, planner, coder or probe can answer. Test only with fake windows.
 - Read configured API keys only from the environment. Redact known secrets in files, logs, events and traces.
 - Use ASCII typographic symbols in code. Preserve functional Chinese literals.

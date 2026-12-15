@@ -533,7 +533,7 @@ async def test_mcp_the_designer_can_grant_every_tool_but_not_deletions(server, m
         assert (await wall(client))["confirm"]["reason"] == "declined" and not host.grants
         offered = approval_options(asked[0])
         assert "all" in offered and "tool" not in offered  # the model chose these values
-        assert (await wall(client))["execution"]["success"] and host.grants == {mcp_server.ALL_TOOLS}
+        assert (await wall(client))["execution"]["success"] and not host.grants
         # The fake returns one element id for every wall, so a later receipt may fail validation;
         # what matters is that the write is sent without a prompt.
         assert "execution" in await wall(client) and len(asked) == 2 and len(writes(revit)) == 2

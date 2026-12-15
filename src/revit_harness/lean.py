@@ -3,6 +3,7 @@ import asyncio
 import json
 import re
 from contextlib import AsyncExitStack, aclosing
+from contextvars import ContextVar
 from dataclasses import replace
 
 from revit_bridge.validators.base import extract_ids
@@ -16,7 +17,8 @@ from revit_harness.driver import repeat_advice
 from revit_harness.errors import ApiError
 from revit_harness.events import TOOL_ERROR_TEXT, Event
 from revit_harness.lean_context import (
-    READ_CHARS, SHARED_VIEW_GUIDANCE, SHARED_VIEW_ID_GUIDANCE, WRITE_CODE_GUIDANCE, Reads, call_digest, compact,
+    READ_CHARS, SHARED_VIEW_GUIDANCE, SHARED_VIEW_ID_GUIDANCE, UNATTENDED_CHOICES, UNATTENDED_VIEWS,
+    WRITE_CODE_GUIDANCE, Reads, call_digest, compact,
     earlier_run, index, one_line, pack_line, shown_execution,
 )
 from revit_harness.lean_spec import ToolOutcome, bind_card, prepare_pack, read_prepared, targets_current_selection
@@ -374,7 +376,7 @@ def _helper_search(args):
 
 
 def functions(shortened, *, can_look=False, can_open_view=False, can_list_views=False, can_open_by_id=False,
-              can_write_code=False, can_decline_code=False, can_handoff=False):
+              can_write_code=False, can_decline_code=False, can_handoff=False, unattended=False):
     string, obj = {"type": "string"}, {"type": "object"}
     questions = DesignerForm.model_json_schema()
     kinds = ["levels", "family_types", "counts", "elements"]
@@ -384,22 +386,24 @@ def functions(shortened, *, can_look=False, can_open_view=False, can_list_views=
         query_help += (" views: list openable views by exact name, type, level and id; optional type (e.g. FloorPlan) "
                        "and name_contains filters. Use this for view names; do not use list_elements or "
                        "get_element_parameters for views. If truncated, narrow the matched list with a filter. "
-                       + (SHARED_VIEW_ID_GUIDANCE if can_open_by_id else SHARED_VIEW_GUIDANCE))
+                       + (UNATTENDED_VIEWS if unattended else SHARED_VIEW_ID_GUIDANCE if can_open_by_id else SHARED_VIEW_GUIDANCE))
     tools = [
         _function("run", "Read or propose one installed tool. " + VALUE_LIMITS,
                   {"tool": string, "params": obj, "task": string, "repeat": {"type": "boolean"}},
                   required=["tool", "params", "task"]),
         _function("query", query_help, {"kind": {"enum": kinds, "type": "string"}, "args": obj}),
-        {"type": "function", "function": {"name": "ask", "description": "Show a choice form. Give option values from Revit reads; omit labels.",
-                                         "parameters": questions}},
     ]
+    if not unattended:
+        tools.append({"type": "function", "function": {
+            "name": "ask", "description": "Show a choice form. Give option values from Revit reads; omit labels.",
+            "parameters": questions}})
     if can_open_view:
         if can_open_by_id:
             tool = _function("open_view", "Give exactly one of name or view_id. First use query(kind='views') unless "
                              "the designer gave an exact name. Only use ids returned by a views query. Never guess. "
-                             + SHARED_VIEW_ID_GUIDANCE, {"name": string, "view_id": {"type": "integer"}}, required=[])
+                             + (UNATTENDED_VIEWS if unattended else SHARED_VIEW_ID_GUIDANCE), {"name": string, "view_id": {"type": "integer"}}, required=[])
         else:
-            source = ("First use query(kind='views') unless the designer gave an exact name. "
+            source = UNATTENDED_VIEWS if unattended else ("First use query(kind='views') unless the designer gave an exact name. "
                       "If several views fit, use ask with their exact names as option values. Exclude shared_names."
                       if can_list_views else "Ask the designer for the exact name.")
             tool = _function("open_view", "Propose activating an existing view by exact name. " + source + " Never guess.",
@@ -559,6 +563,9 @@ async def _no_tool_fits(args, session, fact_sources=None):
     return ToolOutcome({"accepted": True}, no_tool_event=found)
 
 
+planner_exclusions = ContextVar("planner_exclusions", default=())
+
+
 async def _dispatch(name, args, run, reads, lines, shortened, can_write_code=False, can_decline_code=False,
                     fact_sources=None):
     session = run.session
@@ -609,6 +616,8 @@ async def _dispatch(name, args, run, reads, lines, shortened, can_write_code=Fal
         outcome.result = _project(outcome.result)
         return outcome
     if name == "ask":
+        if unattended_code.get():
+            raise ValueError(UNATTENDED_CHOICES)
         form = DesignerForm.model_validate(args)
         for question in form.questions:
             views = [session.queried_views.get(o.value) if type(o.value) is int else None for o in question.options]
@@ -642,7 +651,9 @@ def coder_messages(session, handoff):
             "nearest_tools": handoff["nearest_tools"]}
     if session.request_answers:
         task["designer_answers"] = session.request_answers
-    instruction = CODER_INSTRUCTION.replace(CODE_LIMITS, UNATTENDED_LIMITS) if unattended_code.get() else CODER_INSTRUCTION
+    instruction = CODER_INSTRUCTION
+    if unattended_code.get():
+        instruction = instruction.replace(CODE_LIMITS, UNATTENDED_LIMITS) + " " + UNATTENDED_CHOICES
     return [{"role": "system", "content": instruction + guides.advice(session.request_text)},
             {"role": "user", "content": task}]
 
@@ -735,7 +746,7 @@ async def planner(run, target, text, attachments):
     model_writes = code_enabled and session.entry.planner_code
     # Older embedding ports may resolve every role to their planner. A coder opts in.
     can_handoff = model_writes and getattr(current().models, "coder_configured", False)
-    capabilities = dict(can_look=can_look, can_open_view=view_opener(revit) is not None, can_list_views=can_list,
+    capabilities = dict(unattended=unattended_code.get(), can_look=can_look, can_open_view=view_opener(revit) is not None, can_list_views=can_list,
                         can_open_by_id=can_open_by_id, can_handoff=can_handoff,
                         can_write_code=model_writes and not can_handoff,
                         can_decline_code=code_enabled and not session.entry.planner_code)
@@ -824,6 +835,11 @@ async def planner(run, target, text, attachments):
             shown = shown_arguments(call.arguments, args)
             yield run.tool_event(role, ident, call.name, shown, "running")
             start = current().clock.monotonic()
+            if unattended_code.get() and isinstance(args, dict):
+                name = {"run": args.get("tool"), "open_view": "open_view",
+                        "write_code": args.get("name") or args.get("replaces")}.get(call.name)
+                if isinstance(name, str) and name.casefold() in planner_exclusions.get():
+                    raise ApiError(403, "excluded_tool", "The owner excludes this tool from unattended execution.")
             try:
                 if role == CODER and (len(calls) != 1 or call.name not in ("write_code", "harness_tools")):
                     raise ValueError("The coder must make exactly one write_code or harness_tools call.")
@@ -900,7 +916,8 @@ async def planner(run, target, text, attachments):
         if not calls:
             if run.repeated and not run.fresh:
                 yield await run.only_repeated()
-                yield Event("token", " " + repeat_advice(session.chinese, attached=not run.options.delegate))
+                if not unattended_code.get():
+                    yield Event("token", " " + repeat_advice(session.chinese, attached=not run.options.delegate))
             return
         if terminal:
             if found := terminal.no_tool_event:

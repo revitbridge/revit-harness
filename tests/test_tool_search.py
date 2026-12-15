@@ -35,7 +35,7 @@ def before_t62(tools):
     assert mode.input_schema["required"] == ["mode", "mode_ticket"]
     assert set(mode.input_schema["properties"]) == {"mode", "mode_ticket", "designer_reply", "policy", "shown"}
     assert mode.input_schema["properties"]["mode"]["enum"] == ["ask", "unattended"]
-    assert "client policy forbids asking" in mode.description and "set shown to true" in mode.description
+    assert "without approval prompts" in mode.description and "shown true" in mode.description
     prior.remove(mode)
     for tool in prior:
         if tool.name == "harness_code":
@@ -51,13 +51,13 @@ def before_t62(tools):
             tool.description = tool.description.replace(rule, "Only the designer approves a write.")
         props = tool.output_schema["properties"]
         if tool.name in ("harness_call", "harness_code", "harness_confirm"):
-            assert props.pop("mode_by")["enum"] == [None, "designer", "agent:policy"]
+            assert props.pop("mode_by")["enum"] == [None, "designer", "agent:policy", "owner:policy"]
         assert props.pop("mode_notice") == {"type": "string", "maxLength": 600}
         assert props.pop("mode_ticket") == {"type": "string"}
         assert props.pop("mode_pending") == {"type": "boolean"}
         if tool.name == "harness_status":
             assert props.pop("mode")["enum"] == ["unsettled", "ask", "unattended"]
-            assert props.pop("mode_by")["enum"] == [None, "designer", "agent:policy"]
+            assert props.pop("mode_by")["enum"] == [None, "designer", "agent:policy", "owner:policy"]
             assert props.pop("mode_at")["type"] == ["string", "null"]
             assert props.pop("mode_shown") == {"type": "boolean"}
             assert props.pop("tool_reviews")["type"] == "array"

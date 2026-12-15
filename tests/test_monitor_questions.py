@@ -227,7 +227,7 @@ async def test_proposal_context_changes_card_but_not_execution_or_review_key(mon
         assert before.spec_hash() != after.spec_hash()
         assert host.rejection_key(before) == host.rejection_key(after)
         assert before.execution_projection() == after.execution_projection()
-        assert again["code"] == "ask_in_chat" and (await call(client, "status"))["grant_scope"] == "none"
+        assert again["code"] == "autonomy_ready" and (await call(client, "status"))["grant_scope"] == "none"
         for tool, values in (("call", DERIVED), ("code", ARGS)):
             assert (await call(client, tool, **values, context="x" * 1501))["code"] == "invalid_arguments"
         assert not model.requests and not identities()

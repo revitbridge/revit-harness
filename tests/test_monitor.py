@@ -695,6 +695,7 @@ async def test_batch_counts_around_each_dispatch_and_stops_on_mismatch(monitored
             assert shown["expect"] == original["expect"] and "Expect: " in str(shown["lines"])
         if scope == "autonomy":
             await unattended(client)
+            assert (await call(client, "confirm", **card_ids(proposal)))["code"] == "autonomy_ready"
             model.turns.append(reply(**APPROVE))
         done = await call(client, "confirm", **card_ids(proposal), **(AUTO if scope == "autonomy" else {}))
         assert [r["status"] for r in done["results"]] == ["done", "failed", "not_run"], done

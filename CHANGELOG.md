@@ -4,6 +4,24 @@
 
 ### Changed
 
+- Clients with approval prompts disabled settle unattended on the first
+  call. The repeatable owner flag `mcp --unattended-client NAME` sets
+  matching connections to `owner:policy`. The mode form also offers
+  Unattended when available. Modes distinguish `chat_modes_unavailable`
+  and `mode_notice_required` and invalidate prior decisions on a change.
+- Unattended cards use `autonomy_ready`. The planner uses task facts,
+  documented defaults and its own choices, with all assumptions listed in
+  the final report. Blocked cards can be corrected or declined without
+  prompting anyone. Background jobs carry the same code limits and avoid
+  client sampling. The wall-bounded floor default is in `reference-geometry`
+  v9, with related advice in `outer-boundary` v6 and `UnionStatus` v7.
+- The unattended dialog handler accepts a single `escape` on a verified
+  popup when no save or other answer is needed. It checks the foreground
+  process, records the press and rescans. Personal answers spend no grant
+  runs. A queued confirmation can report `declined_while_queued`.
+- All-tools conversation grants stay on one connection. Monitor questions,
+  retry state and host size limits no longer strand cards after a change
+  of scope, mode or budget. Only delivered questions spend a slot.
 - Probes allow 24,000 caller characters and unattended writes allow 64,000,
   without line limits. Ask cards retain their display limits. Combined source
   fits 120,000 characters for ask and probes, 176,000 for unattended writes.
@@ -13,8 +31,9 @@
   fits before use in ask mode. Background rewrites of oversize or single-use
   unattended saves await designer acceptance in `harness_review_tools`.
 - Lookups can run alongside Revit reads and probes, which run in order.
-  Each connection queues writes through verification, including mode changes,
-  tool reviews and dialog answers. Status stays available during a write.
+  Each connection queues writes through verification, mode changes and
+  tool reviews. Dialog answers can unblock a running write. Pending mode
+  forms leave reads free. A mode change invalidates an in-flight plan.
 - `harness_tools` with `kind: helpers` lists all names, groups and summaries
   by default. Query by group or Chinese geometry keywords. The
   `reference-geometry` v8 guide starts with helper search and covers
@@ -31,7 +50,7 @@
   for the non-overlapping slabs in `reference-geometry` v7. The fixture
   probe compares seven slab areas with the outline and checks all 21 pairs.
   Combined source errors list helper sizes.
-- Direct ask mode with chat approval now asks on the first tool call and
+- Direct ask mode with chat approval starts mode setup on the first tool call and
   returns the chat notice immediately if the client answers the form unseen.
 - The README lists verification and limits by feature. `UnionStatus` v6,
   `OuterBoundary` v7 and `outer-boundary` v5 give advice for plain rings
@@ -93,8 +112,8 @@
 - The monitor checks safety and consistency. The caller owns input values
   and can correct or confirm them before execution. Rejections require
   `destructive`, `out_of_scope`, `irreversible`, `mismatch` or `unsafe_code`.
-  After three rejections for the same code tool name on a connection,
-  the designer decides further submissions.
+  After three rejections on a connection for the same code tool name or
+  normalized body, unattended callers stop resubmitting it and report it.
 - Reviews and save-time parameterization now get three times the monitor
   budget (60 seconds by default) at every brief size. Both can extend an
   active stream once and retry a timeout or transient transport failure once.

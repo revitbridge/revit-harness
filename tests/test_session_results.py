@@ -525,22 +525,23 @@ async def test_a_kept_tool_that_deletes_and_a_tool_pending_review_stay_careful(s
 def test_the_instructions_hold_the_six_rules_and_stay_short(chat):
     """Mutations: drop a rule from the instructions, or let them grow past what clients keep."""
     text = mcp_server.instructions_for("direct", chat)
-    approval = (("Start with harness_status", "mode_notice", "harness_mode", "mode_ticket", "policy forbids asking",
-                 "On ask_in_chat", "ask_options", "designer_reply", "Never answer for the designer",
-                 "Only the designer chooses", "Leave tools pending without a reply or when unattended") if chat else
-                ("Never ask the designer in chat to confirm", "typed confirmation", "covers later runs"))
+    approval = (("Start with harness_status", "mode_notice", "harness_mode", "mode_ticket", "Without approval prompts",
+                 "ask_in_chat", "ask_options", "designer_reply", "never answer for the designer",
+                 "Leave tools pending unattended", "autonomy_ready", "report every assumption", "use harness_code",
+                 "only for unmapped sentences", "saves a new tool. Continue.", "call harness_review_tools once") if chat else
+                ("Never ask the designer in chat to confirm", "typed confirmation", "covers later runs",
+                 "submit code with harness_code", "only for a sentence you cannot map", "saves the code as a new tool",
+                 "do not stop to report it", "call harness_review_tools once before your final summary"))
     assert len(text) < 2500
     report = ("Report the harness's results and checks in text and do not write scripts or render images, "
               "plots or files to illustrate or re-check them unless the designer asks.")
     assert (report in text) == chat
     guide = "Before writing code that creates or changes geometry, read reference-geometry with harness_tools (kind guides)."
     assert (guide in text) == chat
-    for phrase in ("harness_tools lists", "Use harness_call", "Batch 1-50", "derived", "submit code with harness_code",
-                   "only for a sentence you cannot map", "Never send a request again",          # 1 routing
+    for phrase in ("harness_tools lists", "Use harness_call", "Batch 1-50", "derived", "Never send a request again",          # 1 routing
                    *approval,                                                                  # 2 approval
                    "agent_review_required", 'review "approve" and a review_reason', "harness_decline",  # 3 review
-                   "C# method body", "saves the code as a new tool", "do not stop to report it",  # 4 code
-                   "call harness_review_tools once before your final summary",                   # 5 end of task
+                   "C# method body", "harness_review_tools",
                    "Report element ids", "do not invent", "declared units"):                     # 6 results
         assert phrase in text, phrase
     assert [text.index(f"{n}. ") for n in range(1, 7)] == sorted(text.index(f"{n}. ") for n in range(1, 7))

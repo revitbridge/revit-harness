@@ -67,7 +67,10 @@ async def test_rendered_defaults_are_the_only_executed_body(monitored, model, re
         if route == "autonomy":
             await unattended(client)
             assert not model.requests
-            done = await call(client, "confirm", **card_ids(done), **AUTO)
+            ids = card_ids(done)
+            assert (await call(client, "confirm", **ids, **AUTO))["code"] == "invalid_args"
+            assert (await call(client, "confirm", **ids))["code"] == "autonomy_ready"
+            done = await call(client, "confirm", **ids, **AUTO)
         saved = done["execution"]["saved_tool"]
         names = [p["name"] for p in PARAMS]
         assert saved["parameterized"] == {"added": names, "left": 0} and "single_use" not in saved

@@ -1,5 +1,5 @@
 name: UnionStatus
-version: 6
+version: 7
 group: loops
 status: experimental
 signature: "(string status, List<object> components, List<(int i, int j, XYZ a, XYZ b, double mm)> gaps, List<(string key, Solid solid, List<XYZ[]> rings, bool byBox, string footprint, bool cutAtBottom, bool partialTop)> parts, List<List<int>> groups, List<string> skipped, Dictionary<string, object> numbers, List<int> used, List<CurveLoop> outer, List<(CurveLoop loop, double areaM2)> voids, List<object> bridges, List<object> remaining, List<object> skippedComponents, bool failed, string failure, List<string> unread, string confidence, string advice, bool complete) UnionStatus(Document d, Level level, bool includeLinks = false, double touchMm = 1, Func<Solid,Solid,Solid> unite = null, double? gapMm = null)"
@@ -420,7 +420,7 @@ body: |-
    bool failed = unite != null && outer.Count == 0;
    bool simple = components.Count == 1 && innerRings == 1 && unread.Count == 0;
    bool complete = simple && status == "enclosed" && skipped.Count == 0 && skippedComponents.Count == 0 && !failed;
-   string advice = simple ? "" : "The outline was computed but on a level with interior partitions or several parts this helper cannot tell a missing exterior span from a designed recess, so check the outline against the walls before using it, use room or circuit loops, or ask the designer.";
+   string advice = simple ? "" : "The outline was computed but on a level with interior partitions or several parts this helper cannot tell a missing exterior span from a designed recess, so check the outline against the walls before using it, or use room or circuit loops. In ask mode ask the designer if unclear. When unattended use the default or choose and report every assumption.";
    int count = details.Count;
    var range = count == 0 ? "0 measured gaps" :
     $"{count} gap{(count == 1 ? "" : "s")}, shortest {details[0]}, longest {details[count-1]}";

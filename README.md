@@ -792,8 +792,10 @@ knows the tool uses `harness_tools` and `harness_call` and never waits on the
 planner.
 
 On one MCP connection you can issue lookups and reads together. Revit reads
-and probes run in arrival order. Writes, confirmations, dialog answers, mode
-changes and tool reviews share a separate queue. Each write keeps its place
+and probes run in arrival order even while a mode form is open. Writes,
+confirmations, mode changes and tool reviews share a separate queue.
+Dialog answers can unblock a running write. They serialize with one
+another and mode changes. Each write keeps its place
 through the final verification count. A duplicate confirmation of a card
 already being confirmed is refused. During a queued operation, status uses
 the last known bridge connection state so it can answer without a live poll.
@@ -997,7 +999,9 @@ character count, line count and longest line in the review list and
 first publish a version that fits the card.
 
 For an oversize or single-use unattended save, the background writer queues
-a rewrite when configured. You can continue using the original in unattended
+a rewrite when configured. Unattended jobs use the configured writer
+and the same code limits without requesting client sampling.
+You can continue using the original in unattended
 mode. Check `harness_review_tools` for progress, an unavailable writer, a
 failure reason or a checked proposal. Even after monitor approval, only
 the designer's `accept_generalized` publishes the proposal. The new version
@@ -1283,7 +1287,7 @@ The ledger records the execution route in `confirmed_by`.
 | `designer:mcp` | Model proposal or dialog choice approved in the MCP `ask` prompt. |
 | `designer:mcp-call` | Structured MCP call approved in the `ask` prompt. |
 | `designer:mcp-chat` | Designer's one-time card approval or dialog answer relayed by the calling agent in chat. |
-| `agent:mcp-dialog` | Calling agent used a permitted save, dismissal or cancellation under a grant for every change or active autonomy. |
+| `agent:mcp-dialog` | Calling agent used a permitted save, dismissal or cancellation under a wide grant or unattended mode, or Esc while unattended. |
 | `designer:mcp-grant` | Model proposal run without a prompt under a grant the designer gave. |
 | `designer:mcp-call-grant` | Structured MCP call run without a prompt under the grant for every change. |
 | `designer:mcp-project-grant` | Model or written-code card run under the remembered project grant. |
@@ -1391,12 +1395,18 @@ the caller can dismiss the reminder, save when eligible or cancel even
 an unrecognised dialog. Check the state after cancelling. The operation
 that raised the dialog may have been abandoned. The monitor cannot answer.
 
-Under active autonomy `harness_dialog` never asks in chat. On
-`dialog_needs_person`, use one of the enabled `permitted_choices` named
-in `next`. If there are none, stop and report the dialog, its text and
-unfinished work to the designer. Do not wait or poll. This also applies
-to ambiguous processes, unreadable choices and exhausted limits. On
-`dialog_state_unknown`, retry the call once, then continue or report.
+In unattended mode cancellation and dismissal work before the first
+monitored run and during renewal. Inspect `harness_dialog` with
+`action: "status"`. When no answer or save is needed, use
+`choice: "escape"` with the current digest and a reason explaining why.
+The ticket works once on that popup. Unverified writes rule out Esc on
+a save prompt. The harness activates the main Revit window, verifies
+the foreground window and process, sends one Esc and rescans. It reports
+a remaining or following dialog without repeating the press.
+On `dialog_needs_person`, use a permitted reminder choice, cancellation
+or Esc as listed in `next`. If none applies, stop and report the dialog,
+its text and unfinished work. Do not wait or poll. On
+`dialog_state_unknown`, retry once, then continue or report.
 
 Outside autonomy, the designer chooses an enabled button or declines
 in the client's form. Only if the client cannot ask or answered unseen
@@ -1417,9 +1427,9 @@ includes up to five rows. Once no card is pending or running, the designer
 can personally choose to save. Only that choice with verified closure
 and no following dialog clears the entries covered by the decision.
 
-The harness invokes one button, checks for closure for up to five seconds
-and reports any following dialog separately. Each invocation spends one
-grant run and appears in the ledger and `unattended_report`. The answer
+The harness checks closure and reports following dialogs. Each sent action
+counts toward the dialog limit and appears in the ledger. Personal
+answers spend no grant runs. The answer
 and report row include the remaining `unverified_writes` count. `save_chosen`
 is true for a `saves` choice with verified closure and no following dialog.
 It cannot establish
@@ -1460,41 +1470,45 @@ with `client_cannot_ask` or `client_did_not_show`. This option is accepted
 in every mode and route and affects only direct ask mode.
 
 Start with `harness_status`. In direct ask mode with chat approval, the
-first tool call offers the approval-mode form unless a grant already applies.
-If the client cannot ask or answers unseen, that same result includes
-`mode_notice` and `mode_ticket`. If unattended operation is
-unavailable, the notice explains why and offers only **Ask**.
-Settle the mode before analysing a task that may write. Read-only tasks
-need no mode. While the choice is pending, reads, probes, `harness_tools`
-and `harness_status` still work and return `mode_pending: true` with the same ticket.
-Show the notice in chat, ask with the client's question tool or in chat,
-then call `harness_mode` with the ticket, `mode` and the designer's own
-words or selected label in `designer_reply`. Announce the choice in chat.
+owner can repeat `mcp --unattended-client NAME` for clients that run
+without prompts. The first call settles matching names (ignoring case
+and surrounding whitespace) with `mode_by: "owner:policy"` and no form
+or pending notice. The same autonomy requirements apply. Startup
+diagnostics explain any ineffective setting.
+
+Otherwise the mode form offers **Unattended** when available. Without
+forms or on an unseen reply, show `mode_notice` before analysis and use
+`mode_ticket` with `harness_mode`. While pending, reads, probes, tool
+searches and status still work. A client without approval prompts
+(never, full access, auto-approve or a never-ask note) selects unattended
+immediately without a question. Quote the setting in `policy` with
+`shown: true`. If unavailable, reads still work. Writes need ask mode or
+a monitor. Only prompting clients ask via a question tool or chat and
+pass the designer's own answer in `designer_reply`. Announce the mode.
 
 - **Ask** shows each change in chat and waits for the designer's answer.
 - **Unattended** sends every change to the monitor. The agent cannot
-  decide about saving while earlier writes are unverified and can only
-  cancel unknown dialogs. New tools wait for the designer. At task end,
+  save with unverified writes. Ask nothing until the final report.
+  Use documented defaults or decide and list every assumption. Floors
+  bounded by walls default to outer faces at exterior edges and centre
+  lines at shared walls, with no overlaps. New tools stay pending. At task end,
   show `harness_status.unattended_report`, including the notice, any
   `earlier_actions`, recent runs and pending tools. The report keeps the
   last 50 runs. It counts all displaced runs in `older` and retains up to
   50 earlier unattended summaries within 16,000 JSON characters.
 
-Only when the client explicitly forbids approval questions may the agent
-choose unattended on its own. Quote the policy in `policy` and set `shown`
-to true after displaying the notice. The harness records this statement
-but cannot verify display. Status gives `mode`, `mode_by`, `mode_at`,
-`mode_shown` and the current ticket. Policy alone cannot override ask.
-
-When `mode_by` is `agent:policy`, this client declared that it does not ask
+The harness records the reported display of the notice. Status gives
+`mode`, `mode_by`, `mode_at`, `mode_shown` and the current ticket.
+A policy statement in the reply field also counts as `agent:policy`.
+Both `agent:policy` and `owner:policy` mean the client does not prompt
 the designer. For the rest of the connection, attempts to relay a mode
 switch, a personal card decision, a dialog answer or a tool review return
 `policy_connection`. The designer starts a new connection to approve in person.
-In any mode, a personal reply containing the stored policy quote is invalid
+On any connection, a personal reply containing a stored policy quote is invalid
 even with different casing, whitespace or extra text.
 
 Mode selection authorizes no write. For unattended confirmation after
-`ask_in_chat`, use `harness_confirm` with `session_id`, `card_id`,
+`autonomy_ready`, use `harness_confirm` with `session_id`, `card_id`,
 and `designer_decision: "autonomy"`. The harness ignores any `designer_reply`
 on that confirmation. Each monitored run records `mode_by` and the redacted
 policy quote or designer's mode reply from the connection in `autonomy_policy`.
@@ -1503,9 +1517,18 @@ when proposing a change with `harness_call` or `harness_code`. Chat confirmation
 rejects `context` before consuming the ticket.
 
 When the designer chose unattended mode, personal chat approvals, dialog
-answers and tool reviews return `mode_required`. First switch to `ask`
-with `harness_mode` and the designer's own reply. Then obtain their
-separate decision.
+answers and tool reviews return `mode_required`. Follow the unattended
+instructions for that operation. A mode change invalidates old tickets
+and pending review questions on the connection. The current mode is
+idempotent. A missing notice returns `mode_notice_required`. A form-only
+route returns `chat_modes_unavailable`.
+
+Correct rejected code or values and submit the changed card for review.
+After three rejections for one name or normalized code body, stop
+submitting that code. Decline uncorrectable cards and those with no
+monitor retries left, continue other work and list them in the final
+report. List excluded tools for ask mode. A confirmation overtaken by
+a decline returns `declined_while_queued`.
 
 For personal approval, show the full card text, offer only `ask_options`
 and wait. Pass the designer's choice in `designer_decision` with their
@@ -1574,7 +1597,7 @@ and `/media/<user>/<volume>` are also ineligible.
 The project option requires a writable grant store outside Git checkouts.
 A grant applies to the complete set of roots, including in a
 multi-folder workspace. `harness_status` reports `grant_scope` as `none`,
-`conversation` or `project`, and `project_label` as the folder names or `null`.
+`conversation`, `project` or `autonomy`, and `project_label` as the folder names or `null`.
 
 Grants expire 30 days after creation. Run `revit-harness grants` to list
 active grants with the hash prefix, folder label, client, creation and expiry.
@@ -1618,7 +1641,9 @@ the current prompt again, even if a grant is now available.
   structured `harness_call`, or written code for automatic execution. The
   designer approves each structured write, including its marked derived values.
   Tools on the exclusion list are never granted.
-- **Every change.** A conversation or project grant also covers values the
+- **Every change.** A conversation grant, including a form decision for
+  all tools, applies only to that connection. Only per-tool grants are shared
+  process-wide. A conversation or project grant also covers values the
   model chose, structured calls and newly written code that passed the sandbox
   review and the compile check. The harness checks types, units and Revit
   choices. Ordinary cards run immediately under the grant.
@@ -1660,7 +1685,7 @@ refused before anything was sent to Revit does not count.
 
 When the designer's whole request is done, the agent summarises what was
 done, lists every change it approved with its reason, and calls
-`harness_review_tools`. A client that can show a form asks the designer there,
+`harness_review_tools`. In ask mode a client that supports forms asks the designer there,
 in one **Keep these tools** list of up to 20 tools, all selected by default,
 whatever the call passed. Unselecting a displayed tool discards it. The form
 says how many tools remain outside this review. A legacy retry applies a

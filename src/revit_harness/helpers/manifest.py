@@ -64,6 +64,7 @@ SHIPPED_BODIES = {
     ("UnionStatus", 4): "f89eaafc477519c5973e76c408f2af4f8ee3531e65419003d26806d803e179df",
     ("UnionStatus", 5): "d8fded1f647575bba64def44c363237aa41f043fd7b03cce1f5056632e78e6c8",
     ("UnionStatus", 6): "365f5df8c89ec0f6cc3d5bb15e9920f12201e5ab949e2b082a988ea4188c805f",
+    ("UnionStatus", 7): "a7579c8065166fa4b96271d9eed088066876a8687915fb2ffd00c24b8e188b94",
     ("WallLines", 1): "13474c30465ed4c7fca0a509fd93790ed4b3da8a741fb9d1d29a4b2cfebfd8dd",
     # Geometry base helpers, checked by scripts/check_geometry_helpers.py.
     ("LoopAreaM2", 1): "76d3d99723cdd993fab20975c2f27e3def8d22a30e8b12a76f86567c07b0249e",
