@@ -211,11 +211,12 @@ async def test_harness_tools_lists_tools_and_parameters_without_a_model(server, 
     assert host.model_error
     async with connect(host) as client:
         tool = {tool.name: tool for tool in (await client.list_tools()).tools}["harness_tools"]
-        assert list(tool.input_schema["properties"]) == ["query", "limit", "names", "detail", "task", "wait_s", "kind"]
-        assert tool.input_schema["properties"]["kind"]["default"] == "tools"
+        assert list(tool.input_schema["properties"]) == ["query", "limit", "names", "detail", "task", "wait_s", "kind",
+                                                        "session_id", "on_generalizing"]
+        assert "default" not in tool.input_schema["properties"]["kind"]
         assert "required" not in tool.input_schema
         assert tool.annotations.read_only_hint is True and tool.annotations.destructive_hint is False
-        assert "No model is asked" in tool.description
+        assert "Only task may ask a configured monitor" in tool.description
         assert tool.output_schema["oneOf"] == [
             {"required": ["tools", "total", "matched", "text"]},
             {"required": ["text", "mode_notice", "mode_ticket", "mode_pending"]},
@@ -233,7 +234,7 @@ async def test_harness_tools_lists_tools_and_parameters_without_a_model(server, 
         names = [row["name"] for row in found["tools"]]
         assert names[0] == "get_element_parameters" and "set_parameter" not in names[:1]
         reader = found["tools"][0]
-        assert set(reader) == {"name", "description", "writes", "careful", "parameters"}
+        assert set(reader) == {"name", "description", "writes", "careful", "parameters", "origin"}
         assert reader["writes"] is False and reader["careful"] is False and len(reader["description"]) <= 300
         for parameter in reader["parameters"]:
             assert {"name", "type", "required"} <= set(parameter) <= {"name", "type", "required", "unit", "default", "description"}
@@ -246,7 +247,7 @@ async def test_harness_tools_lists_tools_and_parameters_without_a_model(server, 
         assert setter["careful"] is True and setter["careful_reason"] == mcp_server.CAREFUL["set_parameter"]
         assert len(by_name) == min(50, listed["total"])
         assert (await call(client, "tools", query="zzzz qqqq"))["tools"] == []
-        for bad in ({"limit": 0}, {"limit": 51}, {"limit": "5"}, {"query": "x" * 201}, {"session_id": "s"}):
+        for bad in ({"limit": 0}, {"limit": 1.5}, {"limit": "five"}, {"limit": True}):
             assert (await call(client, "tools", **bad))["code"] == "invalid_arguments", bad
         assert len(revit.requests) == before and not model.requests
 

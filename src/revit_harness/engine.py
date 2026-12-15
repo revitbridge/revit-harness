@@ -342,9 +342,9 @@ async def _drive(profile, options, session, message, attachments, *, answers=Non
         try:
             verified = DesignerAnswers.model_validate(answers).verified_items(pending)
         except ValidationError:
-            raise ApiError(422, "invalid_answers") from None
+            raise _answer_error(pending) from None
         if verified is None:
-            raise ApiError(422, "invalid_answers", "answers must match this session's open form")
+            raise _answer_error(pending)
     try:
         models = current().models
         target = await models.resolve_entry(profile.model) if profile.model else await models.resolve("planner")
@@ -376,15 +376,28 @@ async def _drive(profile, options, session, message, attachments, *, answers=Non
             yield deepcopy(frame)
 
 
+def _answer_error(form, question=None, reason=""):
+    questions = (form or {}).get("questions", [])
+    if not questions:
+        return ApiError(422, "invalid_answers", "No open question. Check the session before answering.")
+    prompts = []
+    for q in [question] if question else questions:
+        labels = ", ".join(f"{i}. {o['label']}" for i, o in enumerate(q["options"], 1))
+        extra = " or free text" if q.get("allow_other") else ""
+        prompts.append(f"{q['id']} ({q['text']}): {labels}{extra}")
+    return ApiError(422, "invalid_answers", reason + f"Supply one reply per question ({len(questions)} total). "
+                    "Use a label or option number. " + " | ".join(prompts))
+
+
 def answers_for(form: dict, replies: list[str]) -> dict:
     """Match displayed labels or one-based option numbers, preserving typed values."""
     questions = (form or {}).get("questions", [])
     if not questions or len(replies) != len(questions):
-        raise ApiError(422, "invalid_answers", "Supply one reply per question.")
+        raise _answer_error(form)
     items = []
     for question, reply in zip(questions, replies):
         if not isinstance(reply, str) or not reply.strip():
-            raise ApiError(422, "invalid_answers", "An answer cannot be empty.")
+            raise _answer_error(form, question, "An answer cannot be empty. ")
         options = question["options"]
         labels = [o["label"] for o in options]
         numbered = {str(i): option for i, option in enumerate(options, 1)}
@@ -395,12 +408,12 @@ def answers_for(form: dict, replies: list[str]) -> dict:
             option = numbered.get(choice)
             if option is None and choice in labels:
                 if labels.count(choice) != 1:
-                    raise ApiError(422, "invalid_answers", "That label occurs twice. Use an option number.")
+                    raise _answer_error(form, question, "That label occurs twice. Use an option number. ")
                 option = options[labels.index(choice)]
             if option is None and choice and question.get("allow_other"):
                 option = {"label": choice, "value": choice}
             if option is None:
-                raise ApiError(422, "invalid_answers", f"Choose a displayed option for {question['id']}.")
+                raise _answer_error(form, question)
             items.append({"id": question["id"], **option})
     answers = {"ask_id": form["ask_id"], "items": items}
     try:
@@ -408,7 +421,7 @@ def answers_for(form: dict, replies: list[str]) -> dict:
     except ValidationError:
         verified = None
     if verified is None:
-        raise ApiError(422, "invalid_answers", "The replies do not match the open form.")
+        raise _answer_error(form)
     # Use the verified display options (deduplicated by typed value) on the wire.
     answers["items"] = [{k: item[k] for k in ("id", "label", "value")} for item in verified]
     return answers

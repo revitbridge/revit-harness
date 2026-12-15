@@ -51,8 +51,9 @@ async def test_defaults_available_through_the_catalogue(server):
 
 def test_outer_boundary_is_an_optional_separate_guide():
     outer = guides.catalogue["outer-boundary"]
-    assert GUIDE.version == 10 and outer.version == 7
+    assert GUIDE.version == 10 and outer.version == 8
     assert any("inner ring" in r and "unread" in r for r in outer.rules)
+    assert any("min_void_m2" in r and "Omit unit" in r for r in outer.rules)
     assert any("outerLoop false" in r and "toward the room" in r for r in GUIDE.rules)
     assert any("top footprint" in r and "full-height opening" in r for r in outer.rules)
     assert {"CircuitLoops", "FaceLoops", "RoomLoops"} <= set(GUIDE.helpers)
@@ -155,7 +156,8 @@ async def test_guides_are_local_and_status_tracks_full_reads(monitored, model, r
     async with connect(host) as client:
         listed = await call(client, "tools", kind="guides")
         assert listed["tools"] == [g.row() for g in guides.catalogue.values()]
-        assert listed["text"] == "\n".join(f"{g.name} - {g.summary}" for g in guides.catalogue.values())
+        assert listed["text"].splitlines()[:-1] == [f"{g.name} - {g.summary}" for g in guides.catalogue.values()]
+        assert 'names: ["reference-geometry"]' in listed["text"]
         assert GUIDE.row() in (await call(client, "tools", kind="all"))["tools"]
         for kind in ("all", "guides"):
             hits = await call(client, "tools", kind=kind, query="offset wall line")

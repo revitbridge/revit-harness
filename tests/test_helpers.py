@@ -1030,8 +1030,8 @@ async def test_mcp_catalogue_and_status(server, model, revit):
         assert len(cards.line_json(listed)) < 16_000
         assert (await call(client, "tools", kind="helpers", detail="brief"))["tools"] == listed["tools"]
         assert (await call(client, "tools", kind="helpers", limit=len(ITEMS)))["tools"] == listed["tools"]
-        assert "maximum limit is 100" in (await call(client, "tools", kind="helpers", limit=101))["text"]
-        assert (await call(client, "tools", kind="helpers", detail="full", limit=51))["code"] == "invalid_arguments"
+        assert "shown (limit clamped to 100)" in (await call(client, "tools", kind="helpers", limit=101))["text"]
+        assert len((await call(client, "tools", kind="helpers", detail="full", limit=51))["tools"]) == 50
         assert (await call(client, "tools", kind="helpers", limit=50))["tools"] == listed["tools"][:50]
         hits = await call(client, "tools", query="wall lines", kind="helpers", detail="full")
         assert hits["tools"][0] == ITEMS["WallLines"].row(True)
@@ -1075,7 +1075,7 @@ async def test_brief_helper_groups_and_chinese_keywords(server, model, revit):
         assert not model.requests and not revit.requests
     async with connect(server(no_chat_approval=True)) as client:
         assert (await call(client, "tools", kind="helpers"))["tools"] == [h.row() for h in ITEMS.values()][:20]
-        assert (await call(client, "tools", kind="helpers", limit=51))["code"] == "invalid_arguments"
+        assert len((await call(client, "tools", kind="helpers", limit=51))["tools"]) == 50
 
 
 @pytest.mark.anyio
@@ -1350,7 +1350,8 @@ async def test_parameterization_review_and_replacement(monitored, model, level_c
         assert result["execution"]["success"] and brief(model.requests[-1])[LIBRARY] == first[LIBRARY]
         model.turns.append(reply(**APPROVE))
         changed = dict(REQUEST, replaces=name, code="// LabelMarker\nreturn Mm({x});", uses=["Mm"],
-                       parameters=store.load(name).parameters)
+                       parameters=[{k: v for k, v in p.items() if k not in ("source", "required")}
+                                   for p in store.load(name).parameters])
         result = await call(client, "code", **changed)
         assert result["execution"]["saved_tool"]["replaced"], result
         assert store.load(name).uses == {"Mm": 1}

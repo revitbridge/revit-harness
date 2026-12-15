@@ -8,11 +8,11 @@ from revit_harness.session import MAX_MESSAGE_CHARS
 
 def repeat_advice(chinese=False, *, attached=True):
     if not attached:
-        return ("该工具已运行过\u3002如需再次运行\uff0c请明确提出\u3002" if chinese else
-                "This tool already ran. Ask explicitly to run it again.")
+        return ("该工具已运行过\u3002如需再次运行\uff0c请用 harness_call 调用该工具\u3002" if chinese else
+                "This tool already ran. Call the tool with harness_call to run it again.")
     if chinese:
-        return "已附上先前的结果\u3002如需再次运行该工具\uff0c请明确提出\u3002"
-    return "The earlier result is attached. If you want to run the tool again, ask explicitly."
+        return "已附上先前的结果\u3002如需再次运行该工具\uff0c请用 harness_call 调用该工具\u3002"
+    return "The earlier result is attached. Call the tool with harness_call to run it again."
 
 
 def selection_preview(ids, chinese):

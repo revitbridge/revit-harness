@@ -147,8 +147,13 @@ async def write(job, repair):
 async def candidate(job, answer):
     spec = job.spec
     job.check = "structural"
+    # A rewrite may echo the bridge metadata from the installed table in its brief.
+    parameters = [dict(p) for p in answer.parameters]
+    for p in parameters:
+        if p.get("source") == "default" and p.get("required") is False:
+            del p["source"], p["required"]
     request = written_code.arguments({"name": job.name, "task": spec.task, "considered": [], "code": answer.code,
-                                      "description": answer.description, "parameters": answer.parameters,
+                                      "description": answer.description, "parameters": parameters,
                                       "uses": answer.uses}, client=True)
     stamp, _, _ = await asyncio.to_thread(evolution.extension_target, ports.current().revit, job.name, job.name,
                                            request["parameters"], allow_single=True, preserve_defaults=True)

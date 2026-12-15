@@ -23,9 +23,110 @@ def fixture(name):
     return json.loads(Path(__file__).with_name(name).read_text(encoding="utf-8"))
 
 
+def before_t72(tools):
+    """Verify the new contract separately. Opt-out must pass the historical checks unmodified."""
+    prior = deepcopy(tools)
+    by_name = {t.name: t for t in prior}
+    if "derived" not in by_name["harness_code"].input_schema["properties"]:
+        return prior
+    old = fixture("mcp_direct_protocol.json")["inputs"]
+    chat = "harness_mode" in by_name
+    for name, keys in (("code", ["derived"]), ("call", ["session_id"]), ("answer", ["designer_reply"]),
+                       ("confirm", ["on_generalizing"]), ("tools", ["session_id", "on_generalizing"])):
+        tool = by_name["harness_" + name]
+        for key in keys:
+            assert "Ignored" in tool.input_schema["properties"].pop(key)["description"]
+        if name != "code":
+            assert tool.output_schema["properties"].pop("ignored") == {"type": "array", "items": {"type": "string"}}
+    for tool in prior:
+        fields = tool.input_schema["properties"]
+        props = tool.output_schema["properties"]
+        previous = old.get(tool.name, {}).get("properties", {})
+        if tool.name == "harness_decline":
+            for key in ("reason", "designer_reply", "card_id"):
+                assert fields.pop(key)["description"]
+            assert props.pop("reason") == props.pop("designer_reply") == {"type": "string"}
+        if tool.name == "harness_status":
+            assert props.pop("declines")["maxItems"] == 50
+        if tool.name == "harness_request":
+            raw, text = fields["context"]["anyOf"]
+            assert text == {"type": "string", "maxLength": 4000}
+            fields["context"] = raw
+        if tool.name == "harness_answer":
+            assert fields["answers"]["items"]["anyOf"] == [{"type": "string"}, {"type": "integer"}]
+            fields["answers"]["items"] = {"type": "string"}
+        if tool.name == "harness_confirm":
+            reason = fields["review_reason"]
+            assert fields.pop("reason")["anyOf"] == reason["anyOf"]
+            assert reason["anyOf"][0] == {"type": "string", "minLength": 20, "maxLength": 500}
+            fields["review_reason"] = previous["review_reason"]
+        if tool.name in ("harness_call", "harness_code", "harness_confirm") and "context" in fields:
+            context = fields["context"]
+            assert "maxLength" not in context and "1,500" in context["description"]
+            assert ("Changing it on confirm" in context["description"]) != chat
+            context["maxLength"] = 1500
+            context["description"] = (context["description"].split(" Changing it")[0].split(" Text beyond")[0]
+                                      + " Changing it on confirm issues a new card ID.")
+            if tool.name != "harness_code":
+                assert props.pop("cut") == {"const": True}
+        if tool.name in ("harness_code", "harness_call"):
+            wording = fields["expect"]["description"]
+            assert all(s in wording for s in ("conversation", "project", "autonomy", "replaces", "background rewrite"))
+            if tool.name == "harness_call":
+                entry = tool.input_schema["$defs"]["BatchCall"]["properties"]["expect"]
+                assert entry["description"] == wording
+                fields["expect"]["description"] = ("For a single writing user tool. Required under "
+                                                   "conversation or project grants and autonomy. " + EXPECT_HELP)
+                entry["description"] = fields["expect"]["description"].replace("a single", "this")
+                assert "20,000" in fields["calls"]["description"] and "200,000" in fields["calls"]["description"]
+                fields["calls"]["description"] = previous["calls"]["description"]
+            else:
+                fields["expect"]["description"] = previous["expect"]["description"]
+        if tool.name in ("harness_tools", "harness_code"):
+            guide = 'Before geometry edits or creation, call harness_tools with names: ["reference-geometry"].'
+            assert guide in tool.description and SIZE_ADVICE in tool.description
+            tool.description = tool.description.replace(guide + " ", "")
+            if not chat:
+                tool.description = tool.description.replace(SIZE_ADVICE + " ", "")
+        if tool.name == "harness_code":
+            for sentence in ("Names such as Mm, Ft, Pt and ById are reserved base helpers. List them in uses "
+                             "instead of declaring your own functions with these names.",
+                             "Every default in written code counts as the agent's."):
+                assert sentence in tool.description
+                tool.description = tool.description.replace(sentence + " ", "")
+            if not chat:
+                helper = "List base helpers with harness_tools (kind helpers) and call one by putting only its name in uses."
+                assert helper in tool.description
+                tool.description = tool.description.replace(helper + " ", "")
+            assert "20,000" in fields["probe"]["description"]
+            assert "90%" in fields["description"]["description"]
+            assert fields["parameters"]["maxItems"] == fields["considered"]["maxItems"] == 20
+            assert fields["considered"]["items"]["maxLength"] == 400
+            for key in ("description", "name", "considered"):
+                assert "(required unless probe: true)" in fields[key]["description"]
+            for key in ("description", "name", "considered", "parameters", "probe", "code"):
+                fields[key] = previous[key]
+            if chat:
+                fields["code"]["description"] += " " + SIZE_ADVICE
+        if tool.name == "harness_tools":
+            assert props.pop("cut") == {"const": True}
+            assert "Only task may ask a configured monitor" in tool.description
+            tool.description = tool.description.replace("Only task may ask a configured monitor", "No model is asked")
+            for key in ("tools", "nearest"):
+                assert props[key]["items"]["oneOf"][0]["properties"].pop("origin")["enum"] == ["builtin", "user"]
+            assert fields["kind"]["enum"][-3:] == ["tool", "helper", "guide"]
+            del fields["kind"]["enum"][-3:]
+            fields["kind"]["default"] = "tools"
+            assert "100" in fields["limit"]["description"] and "clamped" in fields["limit"]["description"]
+            fields["limit"]["description"] = previous["limit"]["description"] + " Brief helper lists default to all."
+            for key in ("query", "task", "names"):
+                fields[key] = previous[key]
+    return prior
+
+
 def before_t62(tools):
     """Check the chat-only additions without changing the earlier tool and opt-out fixtures."""
-    prior = deepcopy(tools)
+    prior = before_t72(tools)
     chat = "designer_reply" in next(t for t in prior if t.name == "harness_confirm").input_schema["properties"]
     modes = [t for t in prior if t.name == "harness_mode"]
     assert len(modes) == int(chat)
@@ -109,10 +210,6 @@ def before_t53(tools):
         props = tool.output_schema["properties"]
         if tool.name in ("harness_call", "harness_code", "harness_confirm"):
             assert props.pop("hint", None) == ({"type": "string"} if enabled else None)
-        if tool.name == "harness_code":
-            sentence = "Before geometry edits or creation, read reference-geometry with harness_tools (kind guides)."
-            assert (sentence in tool.description) == ("ask_options" in props)
-            tool.description = tool.description.replace(sentence + " ", "")
         if enabled and tool.name == "harness_status":
             assert props.pop("guides_read") == {"type": "array", "items": {"type": "string"}}
             assert props.pop("helpers_used") == {"type": "object", "additionalProperties": {"type": "integer"}}
@@ -317,10 +414,12 @@ async def test_catalogue_inspection_and_original_listing(server, revit, model):
         assert listed.pop("picked_by") == "lexical"
         assert SIZE_ADVICE in listed["text"]
         listed["text"] = listed["text"].replace(SIZE_ADVICE + " ", "")
+        for row in listed["tools"]:
+            assert row.pop("origin") == "builtin"
         # Complete wire text for the bridge 0.15 built-ins on feat/chat-approval before T41.
         assert hashlib.sha256(line_json(listed).encode()).hexdigest() == (
             "3aa777c151a6a10eeac6d638f81fd18ceb7c5dc88989f5492c8a7c3bcf222a42")
-        assert (await call(client, "tools", limit=3))["tools"] == listed["tools"][:3]
+        assert (await call(client, "tools", limit=3))["tools"] == [dict(r, origin="builtin") for r in listed["tools"][:3]]
         for query in ("create_floor_by_points", "  CREATE floor   BY_points "):
             exact = await call(client, "tools", query=query, detail="brief")
             assert exact["matched"] == 1 and len(exact["tools"]) == 1
@@ -366,7 +465,7 @@ async def test_catalogue_floor_nearest_health_and_brief(server, monkeypatch):
               pack("excluded", source_query="seam weld", not_for=["SEAM weld"])]
     monkeypatch.setattr(store, "list_tools", lambda: [first, *broken, pack("copper"), pack("iron"), pack("gold")])
     async with connect(host, accepting([])) as client:
-        brief = {"name": "joint", "description": "Seam weld", "params": ["width", "height", "level?", "label?"],
+        brief = {"name": "joint", "origin": "user", "description": "Seam weld", "params": ["width", "height", "level?", "label?"],
                  "writes": True, "careful": True, "runs": 9, "failures": 1, "state": "stored", "version": "0.0.0"}
         for query in ("seam weld copper iron", "seam weld copper iron copper copper"):
             result = await call(client, "tools", query=query, detail="brief")
@@ -394,7 +493,7 @@ async def test_size_hint_only_for_large_catalogue(server):
         assert "next" not in await call(client, "tools", limit=50)
         brief = await call(client, "tools", query="create", limit=50, detail="brief")
         assert "next" not in brief and len(line_json(brief)) < 20_000
-        assert all(set(row) == {"name", "description", "params", "writes", "careful"} for row in brief["tools"])
+        assert all(set(row) == {"name", "origin", "description", "params", "writes", "careful"} for row in brief["tools"])
         assert [r["name"] for r in brief["tools"]] == [r["name"] for r in full["tools"]]
 
 
@@ -405,11 +504,11 @@ def test_blank_not_for_cannot_hide_a_tool():
 
 
 @pytest.mark.anyio
-async def test_limit_error_names_maximum_and_expect_error_names_proposal_tools(server):
+async def test_limit_clamps_and_expect_error_names_proposal_tools(server):
     from revit_harness.mcp_server import TOOLS_MAX
 
     async with connect(server()) as client:
         bad = await call(client, "tools", limit=TOOLS_MAX + 1)
-        assert str(TOOLS_MAX) in bad["text"] and "maximum" in bad["text"]
+        assert len(bad["tools"]) == TOOLS_MAX and f"{TOOLS_MAX} of {bad['matched']} shown" in bad["text"]
         bad = await call(client, "confirm", session_id="unused", expect=[])
         assert "expect belongs on harness_call or harness_code" in bad["text"]

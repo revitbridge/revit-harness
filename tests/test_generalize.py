@@ -366,6 +366,8 @@ async def test_wait_times_out_without_locking_and_returns_early(server, model, l
         await asyncio.wait_for(entered.wait(), 3)
         listed = await call(client, "tools", query=NAME)
         assert listed["state"] == "choice" and listed["tools"][0]["state"] == "generalizing"
+        assert "on_generalizing" not in str(listed) and "point 5" not in str(listed)
+        assert "harness_call" in listed["next"] and "wait_s" in listed["next"]
         for args in ({"wait_s": 1}, {"wait_s": 31, "names": [NAME]}, {"wait_s": 0, "names": [NAME]}):
             assert (await call(client, "tools", **args))["state"] == "error"
         start = time.monotonic()

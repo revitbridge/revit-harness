@@ -97,7 +97,9 @@ async def test_structural_gate(server, revit, compiling, kind, hint):
         result = await call(client, "code", **args)
     assert result["code"] == "not_an_extension" and hint in result["text"].lower()
     assert "replaces" in result["text"] and "replaces" in result["next"]
-    assert "new name" not in result["text"] + result["next"] and not checked(revit) and not ran(revit)
+    assert ("new name" in result["text"]) == (kind in ("single", "builtin"))
+    assert "Pass replaces with the existing" not in result["text"] + result["next"]
+    assert not checked(revit) and not ran(revit)
     if kind == "default":
         assert "An added parameter needs a default." in result["text"] and "offset" not in result["text"]
     assert path.read_bytes() == original and not identities()

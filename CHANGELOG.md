@@ -4,6 +4,15 @@
 
 ### Changed
 
+- MCP reports ignored carry-over fields and cuts long advisory text.
+  Exact names retrieve full tool, helper and guide rows. Tool rows identify
+  their origin. Search limits clamp to the catalogue's maximum.
+- Written code exposes parameter and review limits. The harness infers
+  parameter types from defaults and reports independent pack and argument
+  problems together. Declines can include the card ID, reason and designer reply.
+- Rollback probes check executable tokens for document deletion and external
+  effects. A refusal identifies the token and line. Grant review and
+  background rewrites retain their conservative checks.
 - On direct chat connections the first tool call returns one mode
   question before doing any work, including on clients with forms. Answer
   `harness_mode` with `mode` and `mode_ticket`, then retry the task call.

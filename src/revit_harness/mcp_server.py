@@ -24,6 +24,7 @@ from revit_harness import (
     __version__, cli, code_literals, generalize, generalize_store, guides, helpers, monitor, new_tools, window, written_code,
 )
 from revit_harness.approval import _prompt_field, _prompt_redact, approval_prompt
+from revit_harness.batch_results import BATCH_ENTRY_CHARS, BATCH_RESULT_CHARS
 from revit_harness.call_timing import call_times, entry_timing, phase, timed
 from revit_harness.clients import MONITOR_REVIEW, ClientAdapter, adapter_for
 from revit_harness.config_file import ConfigError
@@ -42,19 +43,19 @@ from revit_harness.errors import ApiError
 from revit_harness.events import TOOL_ERROR_TEXT
 from revit_harness.llm import LLMError
 from revit_harness.models import configured_keys, short_key_notes
-from revit_harness.packs import ranked_tools, tool_row
+from revit_harness.packs import ranked_tools, tool_name_problem, tool_row
 from revit_harness.project_grants import GrantChanged, Project, ProjectGrants, project_from_roots
 from revit_harness.read_client import BridgeWait, DIALOG_OPEN, DialogObservations, current_wait
 from revit_harness.revit_dialogs import known_dialog, save_prompt
 from revit_harness.service import (
     AGENT_REVIEW_IDENTITY, AUTONOMY_IDENTITY, BLOCK_REASONS, CALL_GRANT_IDENTITY, CALL_PROJECT_GRANT_IDENTITY, CHAT_IDENTITY,
     GRANT_IDENTITY, MONITOR_REVIEW_IDENTITY, PROBE_ADVICE, PROJECT_GRANT_IDENTITY, Approvals, Approved, AutonomyRetry,
-    Connection, DIALOG_IDENTITY, MonitorQuestion, Service, refused_read,
+    PROBE_RESULT_CHARS, Connection, DIALOG_IDENTITY, MonitorQuestion, Service, refused_read,
 )
 from revit_harness.session import MAX_MESSAGE_CHARS
 from revit_harness.trace import Redactor
 from revit_harness.write_batch import BatchSpec, execution_ok
-from revit_harness.written_code import MIN_REASON_CHARS, PROBE_IGNORED
+from revit_harness.written_code import MIN_REASON_CHARS, PROBE_IGNORED, integer_value
 
 
 RULE = ("Only the designer approves a write. Call harness_call or harness_confirm only for a change the "
@@ -129,11 +130,9 @@ INSTRUCTIONS_020 = DIRECT_ROUTING + DIRECT_APPROVAL + DIRECT_REVIEW_AND_CODE + (
     "6. Results. Report element ids and what the harness returned; do not invent values. Give values in each "
     "tool's declared units. Every result that needs a next step says so in its next field."
 )
-GUIDE_ADVICE = ("Before writing code that creates or changes geometry, read reference-geometry "
-                "with harness_tools (kind guides).")
-GUIDE_DESCRIPTION = "Before geometry edits or creation, read reference-geometry with harness_tools (kind guides)."
+GUIDE_ADVICE = 'Before geometry edits or creation, call harness_tools with names: ["reference-geometry"].'
 COORDINATE_HINT = ("These values look like coordinates typed from the model, so derive them from the elements "
-                   "as shown in the reference-geometry guide.")
+                   'as shown by harness_tools with names: ["reference-geometry"].')
 DROPPED_HINT = "This card drops a check that failed earlier for the same tool, so explain why in the code and description."
 PREVIOUS_FAILURE_NEXT = ("An earlier run of this tool failed its check and its changes are still in the model "
                          "unless they were removed. Probe for what it left before running again.")
@@ -233,7 +232,15 @@ HELPER_DESCRIPTION = ("List base helpers with harness_tools (kind helpers) and c
                       "its name in uses.")
 CODE_SIZE_ADVICE = (f"Those card limits apply only in ask mode. Probes allow {CODE_PROBE_CHARS} characters "
                     f"and unattended writes {CODE_UNATTENDED_CHARS}, without line limits.")
-BATCH_EXPECT = "Put expect only inside an entry that calls a user tool; built-in tools take none."
+BATCH_EXPECT = "Put expect inside each writing user tool entry of calls. Built-in tools ignore it."
+EXPECT_USAGE = ("For written code and writing user tools, include expect under conversation or project grants "
+                "for every change and under autonomy. Every replaces needs expect. A background rewrite is queued "
+                "only with expect. Built-ins ignore it. " + EXPECT_HELP)
+CODE_DEFAULTS = "Every default in written code counts as the agent's."
+HELPER_NAMES = ("Names such as Mm, Ft, Pt and ById are reserved base helpers. List them in uses "
+                "instead of declaring your own functions with these names.")
+ASCII_RULE = "Write in English (at least 90% of letters must be ASCII)."
+CONTEXT_CHARS, QUERY_CHARS, SEARCH_TASK_CHARS = 1500, 200, 600
 EXCLUDED_WHY = "excluded by the owner from unattended runs"
 CALL_HELP = "harness_tools lists every installed tool with its declared parameters (pass the tool name as query)."
 NO_TOOL_HOW = (" Write the C# for this yourself and submit it with harness_code. List each tool in nearest_tools "
@@ -302,6 +309,7 @@ AGENT_REVIEW_HOW = (
 REVIEW_HELP = ("Only for a card returned as agent_review_required: \"approve\", after you checked it against "
                "the designer's request. Ignored for every other card.")
 REASON_HELP = "With review: why the designer's request calls for this change, in 20 to 500 characters."
+INVALID_REASON = "Supply review_reason in 20 to 500 characters after trimming whitespace."
 FORM_KEY = "choose"
 FORM_MESSAGE = "revit-harness needs a choice before it can continue."
 MAX_OPEN_PROMPTS = 64
@@ -472,6 +480,7 @@ class ApprovalConversation:
     mode: OperatingMode = field(default_factory=OperatingMode)
     review_ticket: ReviewTicket | None = None
     tool_reviews: list = field(default_factory=list)
+    declines: deque = field(default_factory=lambda: deque(maxlen=REPORT_LIMIT))
     conversation_grant: Literal["form", "chat", "autonomy"] | None = None
     autonomy_runs: list = field(default_factory=list)
     unshown: bool = False  # the client answered a prompt without showing it
@@ -733,7 +742,7 @@ class BatchCall(Arguments):
                                  "conversation or project grants and autonomy. " + EXPECT_HELP)
 
 
-CallerContext = Annotated[str, Field(max_length=1500, description=(
+CallerContext = Annotated[str, Field(description=(
     "The designer's request in your words, decisions in chat and the probes or reads behind your values. "
     "Unverified. Changing it on confirm issues a new card ID."))]
 
@@ -818,7 +827,7 @@ class Tools(Arguments):
     """List the installed tools with their declared parameters, to choose one for harness_call or to fill
     considered for harness_code. No model is asked, Revit is not contacted and nothing is written."""
 
-    query: str | None = Field(None, max_length=200, description="Optional words to match against tool names and "
+    query: str | None = Field(None, description="Optional words to match against tool names and "
                               "descriptions; the best matches come first. Omit to list tools by name.")
     limit: int = Field(TOOLS_LIMIT, ge=1, json_schema_extra={"maximum": TOOLS_MAX},
                        description=f"How many tools to return, 1 to {TOOLS_MAX}. Default {TOOLS_LIMIT}.")
@@ -827,7 +836,7 @@ class Tools(Arguments):
         description="Inspect these names in order with full parameters. Omit query. Unknown names appear in unknown.")
     detail: Literal["brief", "full"] = Field("full", description="Use brief to scan parameter names. Exact names "
                                             "and names always return full parameters.")
-    task: str | None = Field(None, max_length=600, description="Designer request in any language. A configured "
+    task: str | None = Field(None, description="Designer request in any language. A configured "
                              "monitor can pick up to three installed tools.")
     wait_s: int | None = Field(None, ge=1, le=30, description="With names, wait up to 30 seconds for generalization.")
     kind: Literal["tools", "helpers", "guides", "all"] = Field("tools", description="Search installed tools, base "
@@ -893,7 +902,8 @@ class Confirm(Existing):
     monitor_answer: str = Field(default_factory=str, min_length=1, max_length=800,
                                 description="Only for monitor_question on this session and card. Name any probe.")
     review: Literal["approve"] | None = Field(None, description=REVIEW_HELP + " Needs card_id.")
-    review_reason: str | None = Field(None, max_length=2000, description=REASON_HELP)
+    review_reason: str | None = Field(None, min_length=REVIEW_REASON_CHARS[0], max_length=REVIEW_REASON_CHARS[1],
+                                      description=REASON_HELP)
 
 
 class ChatConfirm(Confirm):
@@ -914,6 +924,10 @@ class ChatConfirm(Confirm):
 
 class Decline(Existing):
     """Dismiss the pending card and return the session state. Dismissing a card does not execute it."""
+
+    card_id: str | None = Field(None, description="If supplied, dismiss only this card.")
+    reason: str | None = Field(None, description="Why you are declining this card.")
+    designer_reply: str | None = Field(None, exclude=True, description="The designer's reply, recorded redacted.")
 
 
 class Status(Arguments):
@@ -1170,6 +1184,100 @@ STATUS_RESULT = {
 }
 
 
+# Carry-over fields do not participate in a proposal, a ticket or a review.
+IGNORED_FIELDS = {
+    Code: {"derived": CODE_DEFAULTS},
+    Call: {"session_id": "Each call gets a new session."},
+    Answer: {"designer_reply": "Use answers for the open questions."},
+    Tools: {"session_id": "Lookups are independent of sessions.", "on_generalizing": "This is a lookup."},
+    Confirm: {"on_generalizing": "The pending card already identifies its version."},
+}
+
+
+def input_contract(model, schema, *, frozen, chat):
+    """Describe the wire format, including normalization before strict validation.
+    Keep the legacy direct opt-out catalogue byte-compatible."""
+    fields = schema["properties"]
+    if frozen:
+        # Restore Pydantic's key order too. Clients cache the serialized declaration.
+        if "context" in fields and model is not Request:
+            fields["context"] = dict(sorted({**fields["context"], "maxLength": CONTEXT_CHARS}.items()))
+        if model is Tools:
+            for key, size in (("query", QUERY_CHARS), ("task", SEARCH_TASK_CHARS)):
+                choices = fields[key]["anyOf"]
+                choices[0] = {"maxLength": size, **choices[0]}
+        if model is Confirm:
+            reason = fields["review_reason"]["anyOf"][0]
+            reason.pop("minLength")
+            reason["maxLength"] = 2000
+        if model is Decline:
+            schema["properties"] = {"session_id": fields["session_id"]}
+        return
+    for key, why in IGNORED_FIELDS.get(Confirm if model is ChatConfirm else model, {}).items():
+        fields[key] = {"description": "Ignored. " + why, "type": "string"}
+        if key == "derived":
+            fields[key].update(NAMES)
+    if model in (Call, Code, Confirm):
+        context = fields["context"]
+        if chat:
+            context["description"] = context["description"].split(" Changing it")[0]
+        context["description"] += f" Text beyond {CONTEXT_CHARS:,} characters is cut."
+    if model in (Call, Code):
+        fields["expect"]["description"] = EXPECT_USAGE
+    if issubclass(model, Confirm):
+        fields["reason"] = {**fields["review_reason"], "title": "Reason", "description": "Alias of review_reason. " + REASON_HELP}
+    if model is Request:
+        raw = fields["context"]
+        fields["context"] = {"title": "Context", "anyOf": [raw, {"type": "string", "maxLength": 4000}],
+                             "description": "Raw items for this turn or a string for one text item."}
+    if model is Answer:
+        fields["answers"]["items"] = {"anyOf": [{"type": "string"}, {"type": "integer"}]}
+    if model is Tools:
+        fields["query"]["description"] += f" Cut after {QUERY_CHARS} characters. Exact names return the full row."
+        fields["task"]["description"] += f" Cut after {SEARCH_TASK_CHARS} characters."
+        fields["names"]["description"] += " Omit kind to check tools, helpers and guides. " + GUIDE_ADVICE
+        kind = fields["kind"]
+        kind.pop("default", None)
+        kind["enum"] += [k[:-1] for k in kind["enum"] if k != "all"]
+        fields["limit"].update(maximum=HELPERS_MAX, description=(
+            f"1 to {HELPERS_MAX} for all and brief helper lists, 1 to {TOOLS_MAX} otherwise. "
+            f"Larger limits are clamped. Default {TOOLS_LIMIT}. Brief helper lists default to all."))
+    if model is Call:
+        fields["calls"]["description"] += (f" Results are cut at {BATCH_ENTRY_CHARS:,} JSON characters per entry "
+                                            f"and {BATCH_RESULT_CHARS:,} per batch. Put task and context at the top level.")
+        schema["$defs"]["BatchCall"]["properties"]["expect"]["description"] = EXPECT_USAGE
+    if model is Code:
+        fields["code"]["description"] += " " + HELPER_NAMES
+        for key in ("name", "description", "considered"):
+            fields[key]["description"] += " (required unless probe: true)"
+        fields["name"]["description"] += " Omit when using replaces."
+        fields["description"]["description"] += " " + ASCII_RULE
+        considered = fields["considered"]
+        considered["maxItems"] = written_code.MAX_CONSIDERED
+        considered["items"]["maxLength"] = written_code.CONSIDERED_CHARS
+        considered["description"] += (f" Up to {written_code.MAX_CONSIDERED} entries of "
+                                       f"{written_code.CONSIDERED_CHARS} characters each.")
+        types = [*written_code.PARAMETER_TYPES, *written_code.TYPE_ALIASES]
+        fields["parameters"].update(maxItems=written_code.MAX_PARAMETERS, items={
+            "type": "object", "additionalProperties": False, "required": ["name", "default"],
+            "properties": {
+                "name": {"type": "string", "pattern": r"^[A-Za-z_]\w*$"},
+                "type": {"type": "string", "enum": types, "description": "Inferred from default if omitted."},
+                "description": {"type": "string", "description": ASCII_RULE},
+                "default": {"type": ["string", "number", "boolean"], "description": "Put lists in one string."},
+                "unit": {"type": "string", "enum": ["mm", "m", "feet"], "description": written_code.UNIT_HELP},
+            }}, description=(
+                f"Up to {written_code.MAX_PARAMETERS} parameters. Every parameter needs a default for this run. "
+                + CODE_DEFAULTS + " Use string, double, int or bool. Also accept number, float, integer, boolean, "
+                "long and int64 (int), str (string). Omit type to infer it from the JSON default. Put lists in one "
+                "string. " + written_code.UNIT_HELP + " " + ASCII_RULE + " " + VALUE_LIMITS))
+        fields["probe"]["description"] += (
+            f" Results are cut at {PROBE_RESULT_CHARS:,} characters. Refuses Revit document deletion, file and "
+            "process APIs, save, export, print, open, close, new or copied documents, posted commands, "
+            "application settings or events, worksharing checkout and sync, reloads, file loads and model path "
+            "or transmission writes. Sandbox and compile checks still apply.")
+
+
 def can_ask(ctx):
     caps = ctx.session.client_capabilities
     elicitation = caps.elicitation if caps else None
@@ -1177,43 +1285,130 @@ def can_ask(ctx):
     return elicitation is not None and (elicitation.form is not None or elicitation.url is None)
 
 
+def normalize_arguments(model, supplied, revit, ignored):
+    """Translate wire conveniences on a copy without changing retry arguments."""
+    args = supplied.copy()
+    base = Code if model is Probe else Confirm if model is ChatConfirm else model
+    for key in IGNORED_FIELDS.get(base, ()):
+        if key in args:
+            ignored.append(key)
+            del args[key]
+    if base is Confirm:
+        if args.get("designer_decision") == "decline":
+            raise ApiError(422, "invalid_args", "For decline call harness_decline with session_id, the displayed "
+                           "card_id and optional reason or designer_reply. Omit designer_decision.")
+        if "reason" in args:
+            if "review_reason" in args and args["reason"] != args["review_reason"]:
+                raise ApiError(422, "invalid_args", "Send just review_reason. Its alias reason must agree.")
+            args["review_reason"] = args.pop("reason")
+    elif model is Request:
+        context = args.get("context")
+        if isinstance(context, str):
+            args["context"] = [{"type": "text", "text": context}]
+        elif isinstance(context, list):
+            args["context"] = [dict(row, ids=list(map(integer_value, row["ids"])))
+                               if isinstance(row, dict) and row.get("type") == "elements"
+                               and isinstance(row.get("ids"), list) else row for row in context]
+    elif model is Answer and isinstance(args.get("answers"), list):
+        args["answers"] = [str(integer_value(v)) if type(v) is int or type(v) is float and v.is_integer() else v
+                           for v in args["answers"]]
+    elif model is Tools:
+        for key in ("limit", "wait_s"):
+            if key in args:
+                args[key] = integer_value(args[key])
+        if args.get("kind") in ("tool", "helper", "guide"):
+            args["kind"] += "s"
+    elif model is Dialog and "choice" in args:
+        args["choice"] = integer_value(args["choice"])
+
+    packs = {}
+
+    def checks(row):
+        if not isinstance(row, dict):
+            return row
+        row = row.copy()
+        if model is Call and isinstance(row.get("params"), dict) and not tool_name_problem(row.get("tool")):
+            # Only coerce declared integers. Numeric strings may be exact level or type names.
+            params, name = row["params"], row["tool"]
+            converted = {k: n for k, v in params.items() if (n := integer_value(v)) is not v}
+            if converted:
+                if name not in packs:
+                    pack = revit.store.load(name)
+                    packs[name] = {p["name"] for p in pack.parameters
+                                   if p.get("type") in ("int", "integer")} if pack else set()
+                row["params"] = params | {k: v for k, v in converted.items() if k in packs[name]}
+        if "expect" not in row:
+            return row
+        if model is Call and isinstance(row.get("tool"), str) and revit.pack_origin(row["tool"])[0] == "builtin":
+            del row["expect"]
+            if "expect" not in ignored:
+                ignored.append("expect")
+        elif isinstance(row["expect"], list):
+            row["expect"] = [{k: integer_value(v) if k in ("added", "deleted") else v for k, v in item.items()}
+                             if isinstance(item, dict) else item for item in row["expect"]]
+        return row
+
+    if model is Call and "calls" in args:
+        if isinstance(args["calls"], list) and len(args["calls"]) <= 50:
+            args["calls"] = [checks(row) for row in args["calls"]]
+    elif model in (Code, Call):
+        args = checks(args)
+    return args
+
+
 EXPECT_ON_PROPOSAL = "expect belongs on harness_call or harness_code, never harness_confirm."
 FIELD_HINTS = {
-    Tools: {"limit": f"The maximum limit is {TOOLS_MAX}."},
+    Request: {"task": "Use message for the designer's words."},
+    ReviewTools: {"names": "Use keep, discard or accept_generalized for the designer's choices."},
     Confirm: {"expect": EXPECT_ON_PROPOSAL},
-    ChatConfirm: {"expect": EXPECT_ON_PROPOSAL},
     Call: {"expect": EXPECT_HELP, "derived": "derived is a list of parameter names.",
-           "parameters": "Put the tool's values in params."},
-    Code: {"considered": "considered is a list of strings, each 'tool_name: why it does not fit', "
+           "parameters": "Put the tool's values in params.",
+           "uses": "List helper names in uses on harness_code.",
+           "considered": "List tools considered on harness_code.",
+           "repeat": "Omit repeat. Call the tool with harness_call to run it again."},
+    Code: {"params": "Use parameters for the parameter definitions.",
+           "considered": "considered is a list of strings, each 'tool_name: why it does not fit', "
                          f"with a reason of at least {MIN_REASON_CHARS} characters.", "expect": EXPECT_HELP},
 }
 
 
 def argument_error(exc, model, *, chat_approval=False):
     """Name the fields that are wrong and the ones the tool takes. Never echo a value."""
-    unknown, missing, wrong = [], [], []
+    unknown, missing, wrong, details = [], [], [], []
     for issue in exc.errors(include_input=False, include_url=False):
         name = str(issue["loc"][0]) if issue["loc"] else "arguments"
         group = unknown if issue["type"] == "extra_forbidden" else missing if issue["type"] == "missing" else wrong
         if name not in group:
             group.append(name)
+        if group is wrong:
+            # Only schema-owned diagnostics. Union tag errors can contain raw input.
+            message = issue["msg"] if issue["type"] != "union_tag_invalid" else (
+                "Use one of " + issue["ctx"]["expected_tags"])
+            path = ".".join(map(str, issue["loc"]))
+            if name == "expect":
+                continue  # EXPECT_HELP covers the three alternative shapes.
+            detail = f"{path}: {message}."
+            if detail not in details:
+                details.append(detail)
     parts = [f"{label}: {', '.join(names[:8])}" for label, names in
              (("unknown field", unknown), ("missing field", missing), ("wrong type or value in", wrong)) if names]
     example = ('For example, use "considered": ["create_wall: cannot create a curved floor"].'
                if chat_approval and model is Code and "considered" in missing else None)
-    return argument_message(model, parts, [*unknown, *wrong], example)
+    return argument_message(model, parts, [*unknown, *wrong], example, details=details)
 
 
-def argument_message(model, parts, fields, extra_hint=None):
+def argument_message(model, parts, fields, extra_hint=None, *, details=()):
     required = [name for name, field in model.model_fields.items() if field.is_required()]
     optional = [name for name in model.model_fields if name not in required]
     takes = "This tool takes " + ", ".join(required + [name + " (optional)" for name in optional]) + "."
-    hints = [hint for name, hint in FIELD_HINTS.get(model, {}).items() if name in fields]
+    hints = [hint for cls in model.__mro__ for name, hint in FIELD_HINTS.get(cls, {}).items() if name in fields]
     if extra_hint:
         hints.append(extra_hint)
-    suffix = ". " + " ".join([takes, *hints])
-    limit = 600 - len(suffix) if hints else None
-    return (escape_controls("; ".join(parts), max_length=limit) + suffix)[:600]
+    suffix = " ".join([*details[:4], *hints])
+    if len(takes) + len(suffix) > 490:
+        takes = ""
+    tail = ". " + " ".join(filter(None, (takes, suffix)))
+    return (escape_controls("; ".join(parts), max_length=max(100, 600 - len(tail))) + tail)[:600]
 
 
 def error_result(session_id, exc, output):
@@ -1232,8 +1427,8 @@ class MCPHost:
         self.route = built.route
         self.mode = options.confirm
         self.chat_approval = built.chat_approval
-        self.guide_catalogue = self.chat_approval or self.route == "delegate"
         self.helper_hints = not getattr(options, "no_chat_approval", False)
+        self.guide_catalogue = self.helper_hints or self.route == "delegate"
         self.result_hints = self.guide_catalogue and self.helper_hints
         self.chat_grant = built.chat_grant
         self.no_autonomy = getattr(options, "no_autonomy", False)
@@ -1543,14 +1738,18 @@ class MCPHost:
                     shapes["BatchCall"]["properties"]["expect"]["items"] = schema["properties"]["expect"]["items"]
                 if not shapes:
                     del schema["$defs"]
+            frozen = self.route == "direct" and not self.helper_hints
+            input_contract(model, schema, frozen=frozen, chat=self.chat_approval)
             description = " ".join(schema.pop("description").split())
             if self.route == "delegate":
                 description = DELEGATE_DESCRIPTIONS.get(model, description)
-            if model is Code and self.chat_approval:
+            if model is Code and not frozen:
                 schema["properties"]["code"]["description"] += " " + CODE_SIZE_ADVICE
-                description = " ".join((CODE_SIZE_ADVICE, description, HELPER_DESCRIPTION, GUIDE_DESCRIPTION))
-            if model is Tools and self.chat_approval:
-                description = CODE_SIZE_ADVICE + " " + description
+                description = " ".join((CODE_SIZE_ADVICE, description, HELPER_DESCRIPTION, HELPER_NAMES,
+                                        CODE_DEFAULTS, GUIDE_ADVICE))
+            if model is Tools and not frozen:
+                description = description.replace("No model is asked", "Only task may ask a configured monitor")
+                description = CODE_SIZE_ADVICE + " " + description + " " + GUIDE_ADVICE
             if model is Dialog and ctx.lifespan_context.mode.name == "ask":
                 schema["properties"]["choice"] = {"type": "integer", "title": "Choice",
                                                   "description": "Enabled choice index."}
@@ -1661,6 +1860,21 @@ class MCPHost:
                     if self.guide_catalogue:
                         kinds.append(GUIDE_ROW)
                     props[key] = {**rows, "items": {"oneOf": kinds}}
+            if not frozen:
+                if model in (*IGNORED_FIELDS, ChatConfirm):
+                    props["ignored"] = NAMES
+                if model in (Call, Code, Tools, Confirm):
+                    props["cut"] = {"const": True}
+                if model is Tools:
+                    for key in ("tools", "nearest"):
+                        rows = props[key]
+                        pack, *others = rows["items"]["oneOf"]
+                        pack = {**pack, "properties": {**pack["properties"], "origin": {"enum": ["builtin", "user"]}}}
+                        props[key] = {**rows, "items": {"oneOf": [pack, *others]}}
+                if model is Decline:
+                    props.update(reason={"type": "string"}, designer_reply={"type": "string"})
+                if model is Status:
+                    props["declines"] = {"type": "array", "maxItems": REPORT_LIMIT, "items": {"type": "object"}}
             if self.guide_catalogue and model is Status:
                 props["guides_read"] = NAMES
                 props["helpers_used"] = {"type": "object", "additionalProperties": {"type": "integer"}}
@@ -1761,6 +1975,8 @@ class MCPHost:
         adapter = self.client_adapter(ctx)
         session_id = None
         scan = None
+        ignored = []
+        cut = False
         delegate = None
         state = ctx.lifespan_context
         if self.route == "delegate" and params.name in ("harness_request", "harness_answer"):
@@ -1777,7 +1993,7 @@ class MCPHost:
                 raise ApiError(404, "unknown_tool")
             if model is Code and (params.arguments or {}).get("probe") is True:
                 model = Probe
-            if model is Call and self.chat_approval and {"calls", "expect"}.issubset(params.arguments or {}):
+            if model is Call and {"calls", "expect"}.issubset(params.arguments or {}):
                 raise ApiError(422, "invalid_args", BATCH_EXPECT)
             if model is Call and self.helper_hints:
                 # Catch even a bare {"tool": "WallLines"} before validating required params.
@@ -1827,6 +2043,7 @@ class MCPHost:
                     supplied = params.arguments.get("session_id")
                     session_id = supplied if isinstance(supplied, str) else None
                     raise ApiError(403, AUTONOMY_UNAVAILABLE, access["why"])
+            supplied_args = normalize_arguments(model, supplied_args, self.h.ports.revit, ignored)
             try:
                 with phase("prepare"):
                     args = model.model_validate(supplied_args)
@@ -1838,6 +2055,10 @@ class MCPHost:
                 if model is Call and "calls" in (params.arguments or {}):
                     errors = exc.errors(include_input=False, include_url=False)
                     fields = {part for issue in errors for part in issue["loc"]}
+                    if any(len(e["loc"]) == 3 and e["loc"][0] == "calls" and e["loc"][2] in ("task", "context")
+                           for e in errors):
+                        raise ApiError(422, "invalid_args", "Entries take tool, params, derived, expect. "
+                                       "Put task and context at the top level.") from None
                     if fields.intersection(FIELD_HINTS[model]):
                         # Keep entry paths, without including caller-supplied tool names.
                         parts = [".".join(map(str, issue["loc"])) + ": " + issue["msg"] for issue in errors]
@@ -1858,6 +2079,16 @@ class MCPHost:
                         issues.append(f"{label}: {issue['msg']}")
                     raise ApiError(422, "invalid_args", "; ".join(issues)) from None
                 detail = argument_error(exc, model, chat_approval=self.chat_approval)
+                if issubclass(model, Confirm) and any(
+                        issue["loc"] == ("review_reason",) for issue in exc.errors(include_input=False)):
+                    raise ApiError(422, "invalid_args", INVALID_REASON) from None
+                if (model in (Code, Probe) and isinstance(supplied_args.get("code"), str)
+                        and len(supplied_args["code"]) <= CODE_UNATTENDED_CHARS
+                        and not written_code.secret_in(supplied_args, self.h.ports.known_secrets())):
+                    problems = await asyncio.to_thread(written_code.wire_problems, supplied_args["code"],
+                                                       supplied_args.get("parameters"), probe=model is Probe)
+                    if problems:
+                        detail += " " + one_line("; ".join(problems), 1200)
                 if model is ChatConfirm and {"designer_reply", "designer_decision"}.intersection(params.arguments or {}):
                     raise ApiError(422, "invalid_args", detail) from None
                 raise ApiError(422, "invalid_arguments", context_error(exc, detail) if model is Request else detail) from None
@@ -1875,7 +2106,21 @@ class MCPHost:
                     raise ApiError(422, "secret_in_code", "The request contains a configured key value.")
                 self.redactor.add(*keys)
             if isinstance(args, (Call, Code, Confirm)) and args.context:
-                args.context = self.redactor.clean_text(args.context.strip())[:1500]
+                clean = self.redactor.clean_text(args.context.strip())
+                cut = max(len(args.context), len(clean)) > CONTEXT_CHARS
+                args.context = clean[:CONTEXT_CHARS]
+            if model is Tools:
+                for key, size in (("query", QUERY_CHARS), ("task", SEARCH_TASK_CHARS)):
+                    value = getattr(args, key)
+                    if value and len(value) > size:
+                        setattr(args, key, value[:size])
+                        cut = True
+            if isinstance(args, Confirm) and "review_reason" in args.model_fields_set:
+                self.redactor.add(*self.h.ports.known_secrets())
+                reason = escape_controls(_prompt_redact(" ".join((args.review_reason or "").split()), self.redactor))
+                if not REVIEW_REASON_CHARS[0] <= len(reason) <= REVIEW_REASON_CHARS[1]:
+                    raise ApiError(422, "invalid_args", INVALID_REASON)
+                args.review_reason = reason
             exchange = None
             if isinstance(args, Confirm) and "monitor_answer" in args.model_fields_set:
                 pending = self.service.pending_decision(args.session_id)
@@ -2007,6 +2252,8 @@ class MCPHost:
                         result["tool_reviews"] = list(state.tool_reviews)
                     if pending:
                         result["unattended_report"]["tools_to_review"] = result["tools_to_review"]
+                if state.declines:
+                    result["declines"] = list(state.declines)
                 if self.agent_reviewed:
                     result["agent_reviewed"] = list(self.agent_reviewed)
                 if self.monitor_reviewed:
@@ -2026,8 +2273,11 @@ class MCPHost:
                     result["text"] += "\n" + generalize.RAN
             if model is Probe:
                 result["probe"] = True
-                if ignored := [k for k in PROBE_IGNORED if k in params.arguments]:
-                    result["ignored"] = ignored
+                ignored.extend(k for k in PROBE_IGNORED if k in params.arguments)
+            if ignored:
+                result["ignored"] = ignored
+            if cut:
+                result["cut"] = True
             if delegate is not None:
                 result.update(delegate)
                 self.delegate_next(result, ctx.lifespan_context.connection_id)
@@ -2780,7 +3030,7 @@ class MCPHost:
             work = written_code.generalization.get()
             for row in result["tools"]:
                 if row.get("state") == "generalizing" and (data := await asyncio.to_thread(work.active, row["name"])):
-                    if choice := work.choice(row["name"], data):
+                    if choice := work.choice(row["name"], data, listing=True):
                         result.update(choice)
                         break
             return result
@@ -2817,9 +3067,17 @@ class MCPHost:
                         self.asking.get()["monitor_question"] = exchange.question
                         result.update(confirm={"allowed": False}, refusal=MONITOR_QUESTION)
             elif isinstance(args, Decline):
-                pending = self.service.pending_decision(sid) if self.route == "delegate" else None
+                pending = self.service.pending_decision(sid)
+                if args.card_id is not None and (not pending or pending.kind != "card" or pending.ident != args.card_id):
+                    raise ApiError(409, "card_changed", "card_id does not match. Check harness_status and decline "
+                                   "only the current card with its session_id and card_id.")
                 result = await self.service.dismiss(sid, allow_form=self.route == "delegate")
-                if pending and pending.reason in BLOCK_REASONS:
+                notes = {k: self.reply_text(value) for k in ("reason", "designer_reply")
+                         if (value := getattr(args, k)) is not None}
+                if notes:
+                    result.update(notes)
+                    ctx.lifespan_context.declines.append({"session_id": sid, "card_id": pending.ident, **notes})
+                if self.route == "delegate" and pending and pending.reason in BLOCK_REASONS:
                     result.update(self.report_block(pending.reason, pending))
                 ctx.lifespan_context.drop((APPROVAL_KEY, sid))
                 ctx.lifespan_context.drop((FORM_KEY, sid))
@@ -2843,10 +3101,6 @@ class MCPHost:
                         if not (wide or entry.expect):
                             continue
                         origin, path = self.h.ports.revit.pack_origin(entry.tool)
-                        if entry.expect and origin == "builtin":
-                            if self.chat_approval:
-                                raise ApiError(422, "invalid_args", BATCH_EXPECT)
-                            raise ApiError(422, "invalid_args", f"{index} ({entry.tool}): expect is for user tools.")
                         if wide and origin == "user" and path and not entry.expect:
                             raise ApiError(422, "expect_required", f"Entry {index} ({entry.tool}) requires expect.")
                     stream = (self.service.read_batch(args.calls) if call_kind == "read" else
@@ -3037,18 +3291,17 @@ class MCPHost:
             elif result.get("state") == "form":
                 result["next"] = "Use harness_answer from the task and defaults or choose. Report every assumption."
             elif result.get("repeated_run"):
-                result["next"] = "Use the earlier result. Repeat only if the task requires another run."
+                result["next"] = repeat_advice()
         result["usage"] = self.trace.totals(sid, after_turn=before if not isinstance(args, Status) else 0) if sid else []
         return result
 
     async def select_tools(self, args):
-        maximum = HELPERS_MAX if not self.chat_opt_out and args.brief_helpers else TOOLS_MAX
-        if args.limit > maximum:
-            raise ApiError(422, "invalid_arguments", argument_message(
-                Tools, ["wrong type or value in: limit"], [], f"The maximum limit is {maximum}."))
         if args.names and args.query is not None:
             raise ApiError(422, "invalid_arguments", "Use names or query, not both.")
+        exact_reference = (args.query or "").strip().casefold()
         if (args.task and args.kind != "guides" and not args.names
+                and not (args.kind in ("helpers", "all") and any(
+                    name.casefold() == exact_reference for name in (*helpers.catalogue.latest, *guides.catalogue)))
                 and getattr(self.h.ports.models, "monitor_configured", False)):
             catalogue = await asyncio.to_thread(self.tools, args, catalogue=True)
             async with self.h.bound():
@@ -3079,12 +3332,15 @@ class MCPHost:
     def tools(self, args, *, catalogue=False, picks=None):
         """The installed tools as a calling agent needs them. Reads pack files only."""
         revit = self.h.ports.revit
+        implicit = args.names and "kind" not in args.model_fields_set
+        if implicit:
+            args = args.model_copy(update={"kind": "all"})
         installed = revit.store.list_tools() if args.kind in ("tools", "all") else []
         single = new_tools.single_use_names(getattr(revit, "new_tools", None), revit.store, installed)
         if args.kind in ("helpers", "all"):
             installed = [*installed, *helpers.catalogue.latest.values()]
         # Guide selection is lexical even when a monitor picks tools from the same query.
-        include_guides = args.kind == "guides" or args.kind == "all" and self.guide_catalogue
+        include_guides = args.kind == "guides" or args.kind == "all" and (self.guide_catalogue or bool(implicit))
         if include_guides and not catalogue:
             installed = [*installed, *guides.catalogue.values()]
         query = " ".join((args.query or (args.task if not args.names else "") or "").split())
@@ -3119,11 +3375,11 @@ class MCPHost:
         records = self.review_records()
         pending, _ = records
 
-        mixed = self.helper_hints and args.kind == "all" and not catalogue
+        mixed = self.helper_hints and args.kind == "all" and not implicit and not catalogue
 
         def listing(tool, brief):
             if isinstance(tool, (helpers.Helper, guides.Guide)):
-                full = bool(args.names or picks is not None and isinstance(tool, helpers.Helper)
+                full = bool(args.names or tool is exact or picks is not None and isinstance(tool, helpers.Helper)
                             or "detail" in args.model_fields_set and args.detail == "full")
                 if brief and isinstance(tool, helpers.Helper) and not self.chat_opt_out and not catalogue:
                     row = tool.brief()
@@ -3135,7 +3391,8 @@ class MCPHost:
             status = self.user_review(tool.name, records)
             why = self.careful(None, tool.name, status)
             builtin = status == (None, False)  # Only built-ins need neither a keep nor additional review.
-            row = {**tool_row(tool), "writes": not (builtin and tool.read_only), "careful": why is not None}
+            row = {**tool_row(tool), "origin": "builtin" if builtin else "user",
+                   "writes": not (builtin and tool.read_only), "careful": why is not None}
             if mixed:
                 row["kind"] = "tool"
             if issue := getattr(tool, "helper_error", None):
@@ -3177,20 +3434,29 @@ class MCPHost:
         scan = not self.chat_opt_out and args.brief_helpers
         brief = (scan or args.detail == "brief") and not (args.names or exact) and picks is None
         unlimited = args.names or picks is not None or scan and "limit" not in args.model_fields_set
-        rows = [listing(tool, brief) for tool in (matched if unlimited else matched[:args.limit])]
+        maximum = HELPERS_MAX if not self.chat_opt_out and (scan or args.kind == "all") else TOOLS_MAX
+        limit = min(args.limit, maximum)
+        rows = [listing(tool, brief) for tool in (matched if unlimited else matched[:limit])]
         kind = "matching" if query or args.names else "installed"
-        shown = f"{len(rows)} of {len(matched)} {kind} tools"
-        limits = CODE_LIMITS + (" " + CODE_SIZE_ADVICE if self.chat_approval else "")
+        count = f"{len(rows)} of {len(matched)}"
+        clamped = f"{count} shown (limit clamped to {maximum})" if args.limit > maximum else ""
+        shown = clamped or f"{count} {kind} tools"
+        limits = CODE_LIMITS + (" " + CODE_SIZE_ADVICE if self.guide_catalogue else "")
         text = (f"{shown}. {VALUE_LIMITS} {limits} Call one with harness_call and its declared parameters. "
                 "If none fits, write the code and submit it with harness_code.")
         if args.kind in ("helpers", "all"):
             label = "helpers" if args.kind == "helpers" else "tools and helpers"
             if include_guides:
                 label = "tools, helpers and guides"
-            text = (f"{len(rows)} of {len(matched)} {kind} {label}. Call helpers in written code and list "
+            shown = clamped or f"{count} {kind} {label}"
+            text = (f"{shown}. Call helpers in written code and list "
                     "their names in uses. Use detail full or names for source and examples.")
         if args.kind == "guides":
             text = "\n".join(f"{row['name']} - {row['summary']}" for row in rows) or "No matching guides."
+        if any(r.get("kind") == "guide" and r["name"] == "reference-geometry" and "rules" not in r for r in rows):
+            text += "\n" + GUIDE_ADVICE
+        if clamped and args.kind == "guides":
+            text = clamped + ". " + text
         result = {"tools": rows, "total": len(installed), "matched": len(matched), "text": text, **extra}
         if search and not matched:
             result.update(none_fit=True, nearest=[listing(tool, True) for tool in search.nearest],
@@ -3229,8 +3495,9 @@ class MCPHost:
             return PROBE_ADVICE
         if result.get("code") == "expect_required":
             return "Submit the change again with expect on harness_call or harness_code. " + EXPECT_HELP
-        if result.get("code") == "not_an_extension":
-            return "Pass replaces with the existing tool's name and omit name."
+        if result.get("code") in ("not_an_extension", "invalid_answers") or (
+                result.get("code") == "code_too_long" and "replaces:" in result.get("text", "")):
+            return result["text"]
         if result.get("ask_options") and result.get("code") != ASK_IN_CHAT:
             return "Ask the designer with ask_options. " + self.context.get().lifespan_context.adapter.next_chat()
         if result.get("code") == MONITOR_REJECTED:
@@ -3605,7 +3872,9 @@ class MCPHost:
         for body in bodies:
             if problem := code_too_long(body):
                 raise ApiError(422, "code_too_long", f"Ask mode requires a card-sized tool: {problem}. "
-                               "Only a version within the card limits can run in ask mode.")
+                               "Only a version within the card limits can run in ask mode. "
+                               + (f"Submit a shorter one with harness_code, replaces: {pack.name} and expect."
+                                  if not isinstance(spec, CodeSpec) else "Shorten the code and resubmit it."))
 
     async def current_question(self, ctx, proposal, count):
         question = proposal.monitor_question
@@ -4309,9 +4578,7 @@ class MCPHost:
         origin = self.origin.get()
         if not isinstance(origin, Confirm) or origin.review != "approve" or origin.card_id is None:
             return None
-        reason = escape_controls(_prompt_redact(" ".join((origin.review_reason or "").split()), self.redactor))
-        low, high = REVIEW_REASON_CHARS
-        return reason if low <= len(reason) <= high else None
+        return origin.review_reason
 
     def review_facts(self, spec, tool, why):
         """What the harness knows about a careful card, for the agent that reviews it."""

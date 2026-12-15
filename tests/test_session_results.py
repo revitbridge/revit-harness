@@ -536,7 +536,7 @@ def test_the_instructions_hold_the_six_rules_and_stay_short(chat):
     report = ("Report the harness's results and checks in text and do not write scripts or render images, "
               "plots or files to illustrate or re-check them unless the designer asks.")
     assert (report in text) == chat
-    guide = "Before writing code that creates or changes geometry, read reference-geometry with harness_tools (kind guides)."
+    guide = 'Before geometry edits or creation, call harness_tools with names: ["reference-geometry"].'
     assert (guide in text) == chat
     for phrase in ("harness_tools lists", "Use harness_call", "Batch 1-50", "derived", "Never send a request again",          # 1 routing
                    *approval,                                                                  # 2 approval

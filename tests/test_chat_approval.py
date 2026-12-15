@@ -69,8 +69,19 @@ async def test_only_direct_ask_exposes_chat(server, mode, route):
             assert ("designer_reply" in confirm.description) == active
             if not opt_out:
                 default = tools
-            elif mode != "ask" or route != "direct":
+            elif route != "direct":
                 assert tools == default
+            elif mode != "ask":
+                # The opt-out keeps the old direct catalogue even outside ask mode.
+                baseline = json.loads(DIRECT_020.read_text(encoding="utf-8"))["descriptions"]
+                assert [t.name for t in tools] == [t.name for t in default]
+                for tool in tools:
+                    if tool.name in ("harness_code", "harness_tools"):
+                        assert tool.description == baseline[tool.name]
+                        enhanced = next(t for t in default if t.name == tool.name)
+                        assert mcp_server.CODE_SIZE_ADVICE in enhanced.description
+                    else:
+                        assert tool.description == next(t.description for t in default if t.name == tool.name)
 
 
 async def test_only_the_owner_can_disable_the_chat_protocol(server, capsys):
@@ -90,6 +101,12 @@ async def test_only_the_owner_can_disable_the_chat_protocol(server, capsys):
     async with connect(server(no_chat_approval=True)) as client:
         assert (await client.initialize()).instructions == baseline["instructions"]
         disabled = {t.name: t for t in (await client.list_tools()).tools}
+        for name in ("harness_code", "harness_call", "harness_confirm"):
+            context = disabled[name].input_schema["properties"]["context"]
+            assert list(context) == ["description", "maxLength", "title", "type"]
+        for key in ("query", "task"):
+            field = disabled["harness_tools"].input_schema["properties"][key]["anyOf"][0]
+            assert list(field) == ["maxLength", "type"]
         assert (await call(client, "status"))["chat_approval"] is False
         assert (await call(client, "status", no_chat_approval=True))["code"] == "invalid_arguments"
         assert (await call(client, "status", chat_approval=True))["code"] == "invalid_arguments"

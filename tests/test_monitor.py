@@ -396,7 +396,10 @@ async def test_selection_is_catalogue_only(monitored, model, revit):
         assert fallback["picked_by"] == "lexical" and fallback["tools"][0]["name"] == "create_wall"
         empty = await call(client, "tools", task=task)
         assert not empty["tools"] and empty["none_fit"] and empty["picked_by"] == "monitor"
-        assert (await call(client, "tools", task="x" * 601))["code"] == "invalid_arguments"
+        model.turns.append(reply(picks=[], none_fit=True))
+        cut = await call(client, "tools", task="x" * 601)
+        assert cut["cut"] and cut["picked_by"] == "monitor"
+        assert brief(model.requests[-1])["task"] == "x" * 600
     assert not revit.requests and not host.service.threads and not Ledger().recent()
 
 
@@ -726,15 +729,17 @@ async def test_batch_expect_cannot_be_bypassed_on_fresh_autonomy_or_later_grant(
         await unattended(client)
         first = await call(client, "call", calls=calls)
         assert (await call(client, "confirm", **card_ids(first), **AUTO))["code"] == "expect_required"
-        for args in ({"calls": calls, "expect": LEVELS_UNCHANGED}, {"calls": [dict(calls[0], expect=[])]},
-                     {"calls": [dict(GRID_CALL, expect=LEVELS_UNCHANGED)]},
-                     {"calls": [{"tool": "query_levels", "params": {}, "expect": LEVELS_UNCHANGED}]}):
+        for args in ({"calls": calls, "expect": LEVELS_UNCHANGED}, {"calls": [dict(calls[0], expect=[])]}):
             assert (await call(client, "call", **args))["code"] == "invalid_args"
+        for builtin in (GRID_CALL, {"tool": "query_levels", "params": {}}):
+            result = await call(client, "call", calls=[dict(builtin, expect=LEVELS_UNCHANGED)])
+            assert result["ignored"] == ["expect"] and "checks" not in result
+            assert result["state"] == ("card" if builtin is GRID_CALL else "answered")
     async with connect(host, accepting([])) as client:
         card = await call(client, "call", calls=calls)
         host.grants.add("*")
         assert (await call(client, "confirm", **card_ids(card)))["code"] == "expect_required"
-    assert not identities() and not model.requests
+    assert identities() == ["host:read-only"] and not model.requests
 
 
 async def test_full_size_code_card_keeps_complete_template_and_values(monitored, model, level_counts, revit):

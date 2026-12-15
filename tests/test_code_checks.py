@@ -157,8 +157,8 @@ async def test_bad_expect_is_refused_before_any_card(server, compiling, revit):
     async with connect(host, accepting(prompts)) as client:
         for invalid in (None, [], EXPECT * 2, "OST_Walls", [{}], [{"added": 2}],
                         [dict(EXPECT[0], category="Walls")], [dict(EXPECT[0], category="OST_Walls\n")],
-                        [dict(EXPECT[0], added=-1)], [dict(EXPECT[0], added=True)], [dict(EXPECT[0], added="2")],
-                        [dict(EXPECT[0], deleted=0)], [dict(EXPECT[0], extra=True)], [dict(EXPECT[1], deleted=1.0)],
+                        [dict(EXPECT[0], added=-1)], [dict(EXPECT[0], added=True)], [dict(EXPECT[0], added="two")],
+                        [dict(EXPECT[0], deleted=0)], [dict(EXPECT[0], extra=True)], [dict(EXPECT[1], deleted=1.5)],
                         [dict(EXPECT[2], unchanged=False)], [dict(EXPECT[2], unchanged=1)]):
             result = await call(client, "code", **ARGS, expect=invalid)
             assert result["code"] == "invalid_arguments" and "expect" in result["text"], invalid

@@ -19,8 +19,7 @@ RAN = "a generalized version is being prepared; this code was run and not stored
 OPTIONS = {
     "wait": "Do other parts of the task first if the order allows, then come back. Check with harness_status "
             "(tool_changes) or call harness_tools with names and wait_s.",
-    "proceed": "If this step cannot wait, repeat the same call with on_generalizing: 'proceed' and it runs now "
-               "as described in point 5.",
+    "proceed": "To use the current version now, repeat this call with on_generalizing: 'proceed'.",
 }
 NEXT = "Decide from your own plan: reorder and wait if other work is independent of this tool, otherwise proceed."
 HEARTBEAT_SECONDS = 25
@@ -226,7 +225,7 @@ class Request:
         if data and not data.get("unattended"):
             return data
 
-    def choice(self, name, data):
+    def choice(self, name, data, *, listing=False):
         key = (self.sid, name)
         if self.proceed or key in self.state.choices:
             return
@@ -241,7 +240,9 @@ class Request:
         return {"session_id": self.sid, "state": "choice", "code": "tool_generalizing", "tool": name,
                 "text": f"A generalized version of {name} is being prepared.", "usage": [],
                 "elapsed_s": progress["elapsed_s"], "progress": progress,
-                "usable_now": doc == data["document"], "options": OPTIONS, "next": NEXT}
+                "usable_now": doc == data["document"],
+                "options": {"wait": OPTIONS["wait"]} if listing else OPTIONS,
+                "next": ("Call the published tool with harness_call when needed. " + OPTIONS["wait"]) if listing else NEXT}
 
     async def submit(self, spec, stamp, execution, probes, options):
         if not stamp:

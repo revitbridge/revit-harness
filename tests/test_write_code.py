@@ -829,7 +829,7 @@ async def test_the_code_and_review_tools_have_flat_schemas_and_name_wrong_argume
             assert tool.annotations.destructive_hint is True and tool.annotations.read_only_hint is False
         assert list(code.input_schema["properties"]) == ["task", "context", "code", "name", "description", "considered",
                                                          "parameters", "session_id", "expect", "replaces", "probe",
-                                                         "on_generalizing", "uses"]
+                                                         "on_generalizing", "uses", "derived"]
         assert code.input_schema["required"] == ["task", "code"]
         assert list(review.input_schema["properties"]) == ["keep", "discard", "accept_generalized", "review_ticket", "designer_reply"]
         wrong = await call(client, "code", task="secret words", snippet="x")
@@ -892,7 +892,10 @@ async def test_deleting_code_under_the_wide_grant_needs_the_agents_review(server
         for bad in ({}, {"review": "approve"}, {"review": "approve", "review_reason": "too short"},
                     {"review": "approve", "review_reason": "x" * 501}, {"review_reason": reason}):
             again = await call(client, "confirm", session_id=sid, card_id=card_id, **bad)
-            assert again["confirm"]["reason"] == "agent_review_required" and "review" in again
+            if "review" in bad and "review_reason" in bad:
+                assert again["code"] == "invalid_args" and "20 to 500" in again["text"]
+            else:
+                assert again["confirm"]["reason"] == "agent_review_required" and "review" in again
         missing = await call(client, "confirm", session_id=sid, review="approve", review_reason=reason)
         assert missing["confirm"]["reason"] == "agent_review_required"
         stale = await call(client, "confirm", session_id=sid, card_id="other", review="approve", review_reason=reason)

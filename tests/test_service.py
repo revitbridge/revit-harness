@@ -270,9 +270,9 @@ def test_float_for_integer_cli(cli, revit):
 
 
 @pytest.mark.anyio
-async def test_float_for_integer_mcp(server, revit):
+async def test_fractional_float_for_integer_mcp(server, revit):
     async with connect(server("client")) as client:
-        result = await call(client, "call", tool="delete_elements_by_category", params={"category": "OST_Walls", "delta": 3.0})
+        result = await call(client, "call", tool="delete_elements_by_category", params={"category": "OST_Walls", "delta": 3.5})
     assert result["code"] == "invalid_args" and "delta expects" in result["text"]
     assert not revit.requests and not Ledger().recent()
 

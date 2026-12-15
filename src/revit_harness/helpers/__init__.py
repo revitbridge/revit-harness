@@ -200,8 +200,11 @@ class Catalogue:
             visiting.remove(name)
             ordered[name] = item
 
+        # Only caller-supplied lists are forgiving. Stored pins and library
+        # dependencies must still match the exact C# names and versions.
+        names = {} if pinned or root else {name.casefold(): name for name in self.latest}
         for name in uses:
-            visit(name)
+            visit(names.get(name.strip().casefold(), name))
         return tuple(ordered.values())
 
 

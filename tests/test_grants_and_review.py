@@ -128,16 +128,18 @@ async def test_a_careful_tool_under_the_wide_grant_waits_for_the_agents_review(s
         assert held["confirm"]["how"] == mcp_server.AGENT_REVIEW_HOW and "execution" not in held
         assert held["review"]["tool"] == "create_grid" and held["review"]["why"] == "deletes"
         assert held["review"]["params"]["name"] == '"D2"' and held["review"]["task"] == "One grid"
-        for bad in ({"review": "approve"}, {"review": "approve", "review_reason": "ok"}):
-            assert (await call(client, "confirm", session_id=sid, card_id=card_id, **bad))["confirm"]["reason"] == \
-                "agent_review_required"
+        again = await call(client, "confirm", session_id=sid, card_id=card_id, review="approve")
+        assert again["confirm"]["reason"] == "agent_review_required"
+        bad = await call(client, "confirm", session_id=sid, card_id=card_id, review="approve", review_reason="ok")
+        assert bad["code"] == "invalid_args" and "20 to 500" in bad["text"]
         assert (await call(client, "confirm", session_id=sid, review="approve", review_reason=REASON)
                 )["confirm"]["reason"] == "agent_review_required"  # the card id is part of a review
         assert (await call(client, "confirm", session_id=sid, card_id="x" * 64, review="approve", review_reason=REASON)
                 )["confirm"]["reason"] == "card_changed"
         assert not Ledger().recent() and not prompts and host.granted_runs == 0
         done = await call(client, "confirm", session_id=sid, card_id=card_id, review="approve",
-                          review_reason="  " + REASON + "\n")
+                          reason="  " + REASON + "\n", on_generalizing="proceed")
+        assert done["ignored"] == ["on_generalizing"]
         assert done["execution"]["success"] and done["agent_reviewed"] is True and not prompts
         listed, = (await call(client, "status"))["agent_reviewed"]
         assert (listed["tool"], listed["why"], listed["reason"], listed["session_id"]) == ("create_grid", "deletes", REASON, sid)

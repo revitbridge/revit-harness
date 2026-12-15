@@ -553,7 +553,8 @@ Group 1 to 50 direct built-in reads in one MCP call. For example:
 ```
 
 The batch can include a top-level `task` description. Only the entries in
-`calls` determine what runs. Each entry takes `tool`, `params` and an optional `derived` list. Geometry
+`calls` determine what runs. Each entry takes `tool`, `params` and an optional
+`derived` list. Built-ins ignore `expect` and report it in `ignored`. Geometry
 accepts one explicit integer ID. The pack can also read a current selection
 of 1 to 50 elements through a selection-target card. `get_element_parameters`
 takes one explicit integer ID. Read batches require explicit targets. A writer,
@@ -704,7 +705,21 @@ function. An MCP client can call `harness_code` with code its own agent wrote.
 Both give a task, the code, optional parameters, a snake_case name and a
 description for the tool the code is saved as, and `considered`: the installed
 tools the author looked at, each as `tool_name: why it does not fit` with a
-reason of at least 20 characters.
+reason of at least 20 characters. Give up to 20 entries of at most 400
+characters each. Omit the name for an extension with `replaces`. Include
+`expect` for every replacement and for user writes under conversation
+grants, project grants or autonomy. Only submissions with `expect` can
+queue a background rewrite.
+
+For `harness_code`, use English for tool and parameter descriptions
+(at least 90% of letters must be ASCII). Give up to 20 parameters, each
+with a name and default. Omit `type` to infer it from the JSON default,
+or specify `string`, `double`, `int` or `bool`. The harness accepts `str`,
+`float`, `number`, `integer`, `long`, `int64` and `boolean` as aliases.
+Put a list in one string. Only numeric lengths take `unit` (`mm`, `m`, `feet`).
+For areas, volumes, angles and counts, omit `unit` and use names such as
+`min_void_m2` and `angle_deg`. Every default counts as the agent's.
+The harness ignores `derived` on written code, including probes.
 
 In `run`, `chat`, `bench` and `mcp --route delegate`, harness-written code is
 enabled when the profile and add-in support it. With the default settings
@@ -771,6 +786,8 @@ result. A call that requires a card still produces one. When the planner finishe
 after just the reminder, the result includes `repeated_run: true`,
 `earlier_result` and guidance for requesting the repeat explicitly. On the
 delegate route this attachment contains the tool name and success flag.
+An MCP caller can use `harness_call` to run the tool again. The `repeat`
+flag belongs to the internal planner.
 
 The shared write counter advances on every execution attempt except a direct
 read, including failed attempts. An overlapping or intervening write prevents
@@ -778,10 +795,14 @@ a reminder. The counter cannot see hand edits in Revit or writes through
 other programs connected to the same Revit, including the revit-bridge MCP
 server, a web host and the CLI.
 
-The MCP tool `harness_tools` lists the installed tools without asking a model
-or contacting Revit: `query` (optional words matched against names and
-descriptions, best match first) and `limit` (default 20, at most 50). Each row
-has `name`, `description`, `writes`, `careful` (with `careful_reason`),
+The MCP tool `harness_tools` lists installed tools locally. An optional
+`query` matches names and descriptions, best match first. Only `task` can
+ask a configured monitor to pick tools. Text beyond 200 characters in
+`query`, 600 in `task` or 1,500 in advisory card `context` is cut and
+reported with `cut: true`. The default limit is 20. Larger requests are
+clamped to 50, or 100 for `kind: all` and brief helper lists. The result
+says how many rows it shows. Each installed row has `origin` (`builtin`
+or `user`), `name`, `description`, `writes`, `careful` (with `careful_reason`),
 `excluded: true` for a tool on the owner's exclusion list, `pending_review:
 true` for a newly written tool awaiting review, `kept: true` for a user tool
 whose current template matches its recorded SHA-256, and
@@ -801,9 +822,18 @@ already being confirmed is refused. During a queued operation, status uses
 the last known bridge connection state so it can answer without a live poll.
 
 With `kind: all`, each row identifies a tool, helper or guide in `kind`.
-Use a base helper inside `harness_code` by listing its name in `uses`.
-For a read, set `probe: true`. With `--no-chat-approval` the earlier
-listing and call diagnostics are unchanged.
+Singular `tool`, `helper` and `guide` also work. Omit `kind` with `names`
+to look across all three. Exact names return full rows. Before geometry
+work, ask for `names: ["reference-geometry"]`. List helper names in
+`uses` (case-insensitive). Names such as `Mm`, `Ft`, `Pt` and `ById` are reserved.
+The direct route with `--no-chat-approval` retains the 0.2.0 instructions
+and tool descriptions.
+
+For a rollback read, set `probe: true` and give `task` and `code`. Results
+are cut at 20,000 characters. Probes check executable tokens for document
+deletion and effects that can outlive rollback, including file and process
+access, saving and exporting. A `probe_refused` result names the token and
+line. Sandbox review and compile checks still apply.
 
 Before writing a geometry algorithm, use `harness_tools` with `kind: helpers`.
 Omit `limit` and `detail` to see every name, group and one-line summary.
@@ -917,9 +947,8 @@ which positions the harness escaped. Older packs lack that information, so
 the monitor may see an intentionally spaced `{ x }` as `{x}`. The source
 hash always covers the actual rendered code, including helpers.
 
-Problems with the arguments (a missing default, a bad name, a short reason,
-code past the limits) are reported together in one refusal (`invalid_args`),
-numbered.
+Independent argument and pack problems are reported together in one
+numbered refusal (`invalid_args`).
 
 Before any card the harness checks, in this order:
 
@@ -935,13 +964,7 @@ Before any card the harness checks, in this order:
    Line numbers and limits
    follow C# newlines (CRLF, CR, LF, NEL, line separator and paragraph separator).
    Form feed, vertical tab and U+001C through U+001E appear escaped on their source line.
-2. The duplicate guard. A name that exists is refused. Code that an installed
-   tool already has, compared with whitespace collapsed, is refused whatever
-   name it is given. Tools that may already
-   do the task are looked up with the bridge's `match_tool` and `search` and
-   by shared words; any that is not listed in `considered` sends the call back
-   with the candidates' names and descriptions.
-3. The harness treats an empty or whitespace-only parameter `unit` as omitted.
+2. The harness treats an empty or whitespace-only parameter `unit` as omitted.
    It validates the bridge pack and renders its first run with the declared
    defaults. If filling string placeholders would exceed the code
    limits, the first-run body can read strings from the add-in's argument
@@ -951,8 +974,13 @@ Before any card the harness checks, in this order:
    function or static lambda is refused with its parameter name. The same body and
    arguments go to the compiler check and execution.
    The saved pack uses the declared placeholders for later calls.
-4. The bridge's sandbox review of the saved pack rendered with its defaults
+3. The bridge's sandbox review of the saved pack rendered with its defaults
    and of the first-run body when its rendering differs.
+4. The duplicate guard checks existing names and compares code with
+   whitespace collapsed. To extend a user tool, use `replaces` and `expect`.
+   The harness looks for candidates with `match_tool`, `search` and shared
+   words. It returns the names and descriptions of missing candidates
+   so you can add them to `considered`.
 5. A compile check in Revit that runs nothing. An add-in that cannot compile
    without running gets no `write_code`, and `harness_code` is refused.
 
@@ -1334,7 +1362,10 @@ refuses a stale card with `card_changed` before the prompt. A chat approval
 requires the ID and asks again if the card or prompt changed.
 
 Reuse the returned session ID for each follow-up. Sessions live in the
-server's memory. `harness_decline` dismisses a card. Only the delegate route
+server's memory. `harness_decline` dismisses a card. Pass `card_id` to
+protect against a changed card. Optional `reason` and `designer_reply`
+are redacted and recorded in `harness_status` for the most recent 50
+annotated declines on the connection. Only the delegate route
 also closes an open question form when the session has no card. `harness_status` takes
 an ID for the pending work and session usage totals, or no arguments for
 model routing, key availability, Revit reachability and the confirmation
@@ -1671,7 +1702,8 @@ parameters, the element count where the card gives it, the flagged lines of
 code, and why it is careful. The agent checks it against the designer's
 request and approves it only with `harness_confirm`: the `session_id`, the
 `card_id`, `review: "approve"` and a `review_reason` of 20
-to 500 characters. `harness_call` and `harness_code` take no review. Otherwise
+to 500 characters. `reason` is an alias for `review_reason`.
+`harness_call` and `harness_code` take no review. Otherwise
 the agent calls `harness_decline`. Without that grant `review` does nothing: the
 designer is asked as before.
 

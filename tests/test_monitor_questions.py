@@ -229,7 +229,8 @@ async def test_proposal_context_changes_card_but_not_execution_or_review_key(mon
         assert before.execution_projection() == after.execution_projection()
         assert again["code"] == "autonomy_ready" and (await call(client, "status"))["grant_scope"] == "none"
         for tool, values in (("call", DERIVED), ("code", ARGS)):
-            assert (await call(client, tool, **values, context="x" * 1501))["code"] == "invalid_arguments"
+            trimmed = await call(client, tool, **values, context="x" * 1501)
+            assert trimmed["cut"] is True and trimmed["card"]["spec"]["context"] == "x" * 1500
         assert not model.requests and not identities()
 
 

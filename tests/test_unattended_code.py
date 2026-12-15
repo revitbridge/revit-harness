@@ -171,3 +171,4 @@ async def test_unavailable_or_failed_rewrite_survives_reconnect(monitored, model
         assert (await relay(client, keep=[NAME]))["kept"] == [NAME]
         refused = await call(client, "call", tool=NAME, params={})
         assert refused["code"] == "code_too_long" and "120" in refused["text"]
+        assert all(s in refused["text"] for s in ("harness_code", f"replaces: {NAME}", "expect"))

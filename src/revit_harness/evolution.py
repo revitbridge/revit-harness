@@ -11,6 +11,9 @@ from revit_harness.new_tools import code_digest, pack_lock, publish_bytes, singl
 from revit_harness.packs import healthy, pack_origin, tool_name_problem
 
 
+MISSING_DEFAULT = "An added parameter needs a default. For replaces, supply a default for every parameter."
+
+
 def file_stamp(path, version):
     return Replacement(version=version, file_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
 
@@ -19,40 +22,40 @@ def extension_target(revit, name, submitted, parameters, *, allow_single=False, 
     """The same structural checks for explicit and monitor-suggested targets."""
     store = revit.store
     if tool_name_problem(name):
-        raise ValueError("The target must be an installed user tool.")
+        raise ValueError("The target must be an installed user tool. Use harness_tools to find its exact name for replaces.")
     origin, path = pack_origin(store, name)
     if origin != "user":
-        raise ValueError("A built-in tool cannot be replaced.")
+        raise ValueError("A built-in tool cannot be replaced. Submit a new tool under a new name without replaces.")
     if path is None or path.is_symlink() or path.resolve().parent != store.user_dir.resolve():
-        raise ValueError("The target must be an installed user tool.")
+        raise ValueError("The target must be an installed user tool. Use harness_tools to find its exact name for replaces.")
     original = path.read_bytes()
     old = store.load(name)
     if (old is None or old.name != name or not healthy(old) or not SEMVER_RE.fullmatch(old.version)
             or not isinstance(old.code_template, str) or not old.code_template.strip()):
-        raise ValueError("The target is unhealthy or unreadable.")
+        raise ValueError("The target is unhealthy or unreadable. Repair it before using replaces.")
     if not getattr(revit, "new_tools", None):
-        raise ValueError("The user tool review store is unavailable.")
+        raise ValueError("The user tool review store is unavailable. Restore it before using replaces.")
     if not allow_single and old.name in single_use_names(revit.new_tools, store, [old]):
-        raise ValueError("A single-use tool cannot be extended.")
+        raise ValueError("A single-use tool cannot be extended. Submit a new tool under a new name without replaces.")
     if submitted is not None and submitted != name:
-        raise ValueError("The submitted name must match the target name or be omitted.")
+        raise ValueError("The submitted name must match replaces. Omit name.")
     table = normalize_pack({"parameters": parameters})["parameters"]
     added = {p["name"]: p for p in table}
     if len(added) != len(table):
-        raise ValueError("Parameter names must be unique.")
+        raise ValueError("Use unique parameter names and keep the originals for replaces.")
     for param in old.parameters:
         key = param["name"]
         if key not in added:
-            raise ValueError(f"Missing original parameter {key}.")
+            raise ValueError(f"Missing original parameter {key}. For replaces, include it with its original type and unit.")
         new = added.pop(key)
         for field in (("type", "unit", "default") if preserve_defaults else ("type", "unit")):
             if param.get(field) != new.get(field):
-                raise ValueError(f"Parameter {key} changed {field}.")
+                raise ValueError(f"Parameter {key} changed {field}. For replaces, restore the original {field}.")
     for param in added.values():
         if param.get("default") is None:
-            raise ValueError("An added parameter needs a default.")
+            raise ValueError(MISSING_DEFAULT)
     if original != path.read_bytes():
-        raise ValueError("The target changed during review.")
+        raise ValueError("The target changed during review. Inspect the current version with harness_tools before retrying replaces.")
     stamp = Replacement(version=old.version, file_sha256=hashlib.sha256(original).hexdigest())
     return stamp, path, original
 

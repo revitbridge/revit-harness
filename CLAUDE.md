@@ -148,8 +148,9 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   spacing and comments do not reset the body count. Keep host size blocks
   out of rejection memory. Do not group built-in calls by target.
   `harness_call` and `harness_code` accept optional
-  `context` of up to 1,500 characters describing intent, chat decisions
-  and sources. Bind the redacted text to the card ID. Reject context on
+  `context` describing intent, chat decisions and sources. Redact it,
+  keep the first 1,500 characters and report `cut: true` on truncation.
+  Bind that text to the card ID. Reject context on
   chat confirmation before consuming the ticket. Put
   it after host facts as `caller's account (not verified)`. Neither it
   nor an answer authorizes a write, overrides host facts or grants access.
@@ -232,8 +233,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   tools, code and dry runs. Keep complete supplied params and derived marks
   and complete display lines on a proposal of at most 60,000 JSON characters.
   Put optional `expect` inside each writing user tool entry of
-  `harness_call.calls`. Refuse a top-level batch `expect` and checks on
-  built-ins. Under a wide conversation or project grant or autonomy,
+  `harness_call.calls`. Refuse a top-level batch `expect`. Ignore `expect`
+  on built-ins and report it in `ignored`. Under a wide conversation or project grant or autonomy,
   reject the whole batch with `expect_required` before any entry runs
   if a user tool lacks checks. Recheck at confirmation, including the
   first autonomy decision. Show each expectation on the card, in the
@@ -278,7 +279,10 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   lacks it. Reads through written code use `harness_code` with `probe: true` and only
   the bridge's `dry_run_code` through the bound port. Require the same secret,
   sandbox and compile checks. Allow 24,000 caller characters for probes,
-  without line limits. Refuse careful code before dispatch.
+  without line limits. Check executable tokens for document deletion
+  and effects that survive rollback. Give the token and physical line.
+  The bridge sandbox reserves the word `dynamic`. Rename a simple local
+  of that name only for a probe, before sandbox review and compilation.
   Only agent probes exempt the exact packaged `CircuitLoops` v1 and v2
   bodies from the deletion check for temporary room cleanup. Check the
   caller and dependencies as usual. Background rewrites must pass the
@@ -452,14 +456,17 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   output rate and measured durations of stages still ahead. Mark both
   queued and outcome rows `finished` with zero remaining time on completion.
 - `harness_tools` reads local pack and review metadata. It never touches
-  Revit, session history or the ledger. Only a supplied `task` (up to 600 characters
-  in any language) and a configured monitor allow a model request. Send the
+  Revit, session history or the ledger. Cut `query` at 200 characters and
+  `task` at 600, reporting `cut: true`. Only a supplied `task` and a configured
+  monitor allow a model request. Send the
   healthy brief catalogue, using the top 80 by lexical rank when it exceeds
   40,000 characters. Return up to three installed picks in full with
   `picked_by: "monitor"`. Without a task or usable monitor return the lexical
   result with `picked_by: "lexical"`. List by name without a query. Inspect
   one exact name or 1-20 ordered `names` in full, flag single-use packs and
-  return unknown names. For word queries rank eligible packs with BM25 over
+  return unknown names. With `names` and no `kind`, include tools, helpers and guides.
+  Label installed rows with their origin. Clamp limits and show the counts.
+  For word queries rank eligible packs with BM25 over
   English words, CJK characters and bigrams. Require half the distinct terms,
   skip single-use packs and count unhealthy and `not_for` exclusions. Offer
   `detail: brief` for scanning and suggest it above 20,000 JSON characters.
@@ -467,6 +474,10 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
 - Keep `harness_code` tool and parameter descriptions in English. Require at
   least 90 percent ASCII letters among letters. Save the designer's original
   task in `source_query`. Never translate requests in harness code.
+  Accept up to 20 parameters with scalar defaults and up to 20 entries
+  in `considered` of 400 characters each. Infer missing types from defaults.
+  Every written default is the agent's. Merge pack and argument problems
+  before comparing with installed code. Keep bridge metadata out of writer inputs.
   Accept `replaces` for an installed user tool. Without it, ask a configured
   monitor to compare similar user tools' parameter tables and bodies.
   `same` points to the installed tool, `new` accounts for the compared user
@@ -517,8 +528,9 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   order across the groups. The session keeps their parameters and results (bounded, redacted,
   marked as host data) and shows them to the planner on every later turn. For the same tool,
   values, selection and project fingerprint as a successful execution, remind the planner
-  once per turn with `already_ran` and the earlier result. An explicit `repeat: true` or a
-  second identical proposal in the same turn bypasses the reminder. Direct readers run
+  once per turn with `already_ran` and the earlier result. Only the internal
+  planner can override this reminder on its next proposal. On MCP, call the tool
+  with `harness_call` to run it again. Direct readers run
   again and supply the next reminder's result. Calls requiring a card produce one.
   Every non-direct-read attempt in any session
   advances the shared write counter before execution, including attempts that fail.
@@ -704,7 +716,9 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   that connection for up to `MAX_GRANTED_RUNS` later runs.
   On `ask_in_chat` in ask mode show the full card text and ask the designer to choose from
   `ask_options` using a client question tool (on dsh, `ask_user_question`) or plain chat.
-  Never answer for the designer. Use `harness_decline` for decline. Approval requires
+  Never answer for the designer. Use `harness_decline` for decline.
+  Check a supplied card ID before dismissing. Store optional reason and
+  designer reply redacted in this connection's last 50 annotated declines. Approval requires
   a later `harness_confirm` with a one-time ticket bound to the connection, session,
   operating mode, proposal, card and exact prompt. Keep the designer's words or selected label in
   `designer_reply`, redacted. Reply text never decides. Execute as `designer:mcp-chat`.

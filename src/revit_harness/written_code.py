@@ -24,8 +24,8 @@ from revit_bridge.revit import sandbox
 from revit_harness import code_literals, evolution, helpers, monitor
 from revit_harness.approval import check_prompt_size
 from revit_harness.cards import (
-    CODE_PROBE_CHARS, DESCRIPTION_LIMIT, EXPECT_HELP, TASK_LIMIT, CodeSpec,
-    Expectations, _readable, careful_code, code_too_long, combined_limit, csharp_lines, one_line, single_card,
+    CODE_PROBE_CHARS, CODE_UNATTENDED_CHARS, DESCRIPTION_LIMIT, EXPECT_HELP, TASK_LIMIT, CodeSpec,
+    Expectations, _readable, code_too_long, combined_limit, csharp_lines, one_line, single_card,
     unattended_code, value_size_problems,
 )
 from revit_harness.errors import ApiError
@@ -40,6 +40,13 @@ from revit_harness.trace import readings
 MIN_REASON_CHARS = 20             # of a considered entry's reason
 MAX_PARAMETERS = 20
 MAX_CONSIDERED = 20
+CONSIDERED_CHARS = 400
+PARAMETER_TYPES = ("string", "double", "int", "bool", "number", "float", "integer", "boolean")
+TYPE_ALIASES = {"long": "int", "int64": "int", "str": "string"}
+DEFAULT_TYPES = {bool: "bool", int: "int", float: "double", str: "string"}
+PARAMETER_KEYS = ("name", "type", "description", "default", "unit")
+UNIT_HELP = ("Use unit only for numeric lengths in mm, m or feet. For areas, volumes, angles and counts, "
+             "omit unit and put the unit in the name, e.g. area_m2 or angle_deg.")
 MAX_CANDIDATES = 5
 MAX_DIAGNOSTICS = 8
 generalization = ContextVar("generalization", default=None)
@@ -61,9 +68,68 @@ def refused(code: str, message: str, **extra) -> ToolOutcome:
     return ToolOutcome({"error": code, "message": message, **extra})
 
 
+def integer_value(value):
+    """Accept integer spellings without truncating fractional inputs or converting bools."""
+    if type(value) is float and value.is_integer():
+        return int(value)
+    if isinstance(value, str) and re.fullmatch(r"[+-]?[0-9]+(?:\.0+)?", value.strip()):
+        try:
+            return int(value.partition(".")[0])
+        except ValueError:
+            pass  # An overlong integer is still invalid.
+    return value
+
+
 def _english(text):
     letters = sum(ch.isalpha() for ch in text)
     return 10 * sum(ch.isascii() and ch.isalpha() for ch in text) >= 9 * letters
+
+
+def _parameters(parameters, problems, *, client, extending):
+    """Apply aliases before pure pack validation, even when another field failed on the wire."""
+    parameters = [] if parameters is None else parameters
+    if (not isinstance(parameters, list) or len(parameters) > MAX_PARAMETERS
+            or not all(isinstance(item, dict) for item in parameters)):
+        problems.append(f"parameters must be a list of at most {MAX_PARAMETERS} parameter objects")
+        return []
+    parameters = [item.copy() for item in parameters]
+    defaults = []
+    for number, item in enumerate(parameters, 1):
+        if isinstance(item.get("unit"), str) and not item["unit"].strip():
+            del item["unit"]
+        # A name is echoed only when it is a plain identifier; anything else is named by position.
+        label = item.get("name") if isinstance(item.get("name"), str) and _IDENTIFIER.fullmatch(item["name"]) else None
+        label = f"parameter {label}" if label else f"parameter {number}"
+        if client:
+            for key in sorted(item.keys() - set(PARAMETER_KEYS)):
+                problems.append(f"{label}: omit unsupported key {key}. Use only {', '.join(PARAMETER_KEYS)}")
+        if "type" not in item and type(item.get("default")) in DEFAULT_TYPES:
+            item["type"] = DEFAULT_TYPES[type(item["default"])]
+        if isinstance(item.get("type"), str):
+            kind = item["type"].strip().lower()
+            item["type"] = TYPE_ALIASES.get(kind, kind)
+        if "type" in item and item["type"] not in PARAMETER_TYPES:
+            problems.append(f"{label}: use type string, double, int or bool. Put a list in one string")
+            item.pop("type")
+        if item.get("unit") is not None and item["unit"] not in ("mm", "m", "feet"):
+            problems.append(f"{label}: {UNIT_HELP.rstrip('.')}")
+            item.pop("unit")
+        if "description" in item and not isinstance(item["description"], str):
+            problems.append(f"{label}: give description as English text")
+        if client and isinstance(item.get("description"), str) and not _english(item["description"]):
+            problems.append(f"Write the description of {label} in English (at least 90% of letters must be ASCII)")
+        if "default" not in item or item["default"] is None:
+            if not extending:
+                problems.append(f"{label} needs a default: the first run uses the defaults")
+            continue
+        if item.get("type") in ("int", "integer"):
+            item["default"] = integer_value(item["default"])
+        if type(item["default"]) not in DEFAULT_TYPES:
+            problems.append(f"{label}: use a string, number or boolean default. Put a list in one string")
+            continue
+        defaults.append((f"the default of {label}", item["default"]))
+    problems.extend(value_size_problems(defaults))
+    return parameters
 
 
 def arguments(args, *, client=False, infer=False, probe=False) -> dict:
@@ -78,7 +144,9 @@ def arguments(args, *, client=False, infer=False, probe=False) -> dict:
     required = ("task", "code") if probe else REQUIRED
     missing = [key for key in required if key not in args and not (key == "name" and extending)]
     if unknown or missing:
-        problems.append(f"write_code takes {', '.join(FIELDS)} (parameters and expect are optional). "
+        tool = "harness_code" if client else "write_code"
+        fields = (*FIELDS, "replaces", "probe", "session_id", "context", "on_generalizing") if client else FIELDS
+        problems.append(f"{tool} takes {', '.join(fields)} (parameters and expect are optional). "
                         f"Unknown: {', '.join(map(str, unknown[:8])) or 'none'}. Missing: {', '.join(missing) or 'none'}")
     task, code, name, description = (args.get(key) for key in ("task", "code", "name", "description"))
     if "task" in args and (not isinstance(task, str) or not one_line(task, TASK_LIMIT)):
@@ -95,28 +163,7 @@ def arguments(args, *, client=False, infer=False, probe=False) -> dict:
     elif client and isinstance(description, str) and not _english(description):
         problems.append("Write description in English (at least 90% of letters must be ASCII). "
                         "Keep the designer's original words in task")
-    parameters = args.get("parameters")
-    parameters = [] if parameters is None else parameters
-    if (not isinstance(parameters, list) or len(parameters) > MAX_PARAMETERS
-            or not all(isinstance(item, dict) for item in parameters)):
-        problems.append(f"parameters must be a list of at most {MAX_PARAMETERS} parameter objects")
-    else:
-        parameters = [item.copy() for item in parameters]
-        defaults = []
-        for number, item in enumerate(parameters, 1):
-            if isinstance(item.get("unit"), str) and not item["unit"].strip():
-                del item["unit"]
-            # A name is echoed only when it is a plain identifier; anything else is named by position.
-            label = item.get("name") if isinstance(item.get("name"), str) and _IDENTIFIER.fullmatch(item["name"]) else None
-            label = f"parameter {label}" if label else f"parameter {number}"
-            if client and isinstance(item.get("description"), str) and not _english(item["description"]):
-                problems.append(f"Write the description of {label} in English (at least 90% of letters must be ASCII)")
-            if "default" not in item or item["default"] is None:
-                if not extending:
-                    problems.append(f"{label} needs a default: the first run uses the defaults")
-                continue
-            defaults.append((f"the default of {label}", item["default"]))
-        problems.extend(value_size_problems(defaults))
+    parameters = _parameters(args.get("parameters"), problems, client=client, extending=extending)
     expect = None
     if "expect" in args:
         try:
@@ -126,8 +173,9 @@ def arguments(args, *, client=False, infer=False, probe=False) -> dict:
     considered = args.get("considered")
     if "considered" in args:
         if (not isinstance(considered, list) or len(considered) > MAX_CONSIDERED
-                or not all(isinstance(item, str) and len(item) <= 400 for item in considered)):
-            problems.append("considered must be a list of 'tool_name: why it does not fit' strings")
+                or not all(isinstance(item, str) and len(item) <= CONSIDERED_CHARS for item in considered)):
+            problems.append(f"considered takes at most {MAX_CONSIDERED} 'tool_name: why it does not fit' strings "
+                            f"of at most {CONSIDERED_CHARS} characters each")
         else:
             bad = [number for number, item in enumerate(considered, 1)
                    if not item.partition(":")[1] or not item.partition(":")[0].strip()
@@ -139,6 +187,9 @@ def arguments(args, *, client=False, infer=False, probe=False) -> dict:
         # Alone, code that is too long is refused as code_too_long; with other problems it is listed here.
         problems.append(f"{_size_mode(probe)}: {long}" if probe or unattended_code.get() else
                         "code cannot be shown whole on a card: " + long)
+    if problems and client and isinstance(code, str) and code.strip() and len(code) <= CODE_UNATTENDED_CHARS:
+        # Retain independent template and pack diagnostics even when another field is invalid.
+        problems.extend(pack_problems(code, parameters, probe=probe))
     if problems:
         if len(problems) == 1:
             raise ValueError(problems[0] + ".")
@@ -423,39 +474,42 @@ async def _relation(revit, request, session, budget, profile, label):
             if (work := generalization.get()) and work.active(answer.tool):
                 return answer.tool, set(), None
             tool = candidates[answer.tool]
-            return None, set(), refused("duplicate_code", _duplicate_message(tool, request, answer.why),
+            return None, set(), refused("duplicate_code", _duplicate_message(tool, request, answer.why, client=True),
                                         candidates=[tool_row(tool)])
     return None, set(), None
 
 
-def _duplicate_message(tool, request, why=None):
+def _duplicate_message(tool, request, why=None, *, client=False):
     installed, proposed = getattr(tool, "uses", {}) or {}, request.get("uses", {})
     if installed != proposed and (not why or same_code(tool.code_template or "") == same_code(request["template"])):
         return (f"The installed tool {tool.name} has identical caller code but different helper versions. "
                 f"Installed: {installed}. Proposed: {proposed}. To change the pins, pass replaces with "
                 f"{tool.name} and omit name.")
+    run = "harness_call" if client else "run"
     if why:
-        return f"Use the installed tool {tool.name}. {why}"
-    return f"The installed tool {tool.name} has exactly this code. Use run with it; nothing new is saved."
+        return f"Use {run} with the installed tool {tool.name}. {why}"
+    return f"The installed tool {tool.name} has exactly this code. Use {run} with it. Nothing new is saved."
 
 
-def _guard(revit, request: dict, *, replacement=False, considered=(), lineage=None) -> ToolOutcome | None:
+def _guard(revit, request: dict, *, client=False, replacement=False, considered=(), lineage=None) -> ToolOutcome | None:
     """Refuse a name that exists, code an installed tool already has, and any likely duplicate
     the caller did not list in ``considered``."""
+    run, write = ("harness_call", "harness_code") if client else ("run", "write_code")
     name = request["name"]
     store = revit.store
     tools = store.list_tools()
     if not replacement and name != lineage and (store.path_of(name) is not None or
                             any(tool.name.casefold() == name.casefold() for tool in tools)):
-        return refused("name_taken", f"A tool named {name} exists. Use run with it if it does the task, "
-                                     "or call write_code again with another name.")
+        extend = (f" To extend a user tool, pass replaces: {name} and expect, and omit name." if client else "")
+        return refused("name_taken", f"A tool named {name} exists. Use {run} with it if it does the task, "
+                                     f"or call {write} with another name." + extend)
     tools = _reusable(revit, tools)
     wanted = same_code(request.get("template") or request["code"])
     for tool in tools:
         if replacement and tool.name == name:
             continue
         if same_code(tool.code_template or "") == wanted:
-            return refused("duplicate_code", _duplicate_message(tool, request),
+            return refused("duplicate_code", _duplicate_message(tool, request, client=client),
                            candidates=[{"name": tool.name, "description": one_line(tool.description, 300)}])
     if replacement:
         return None
@@ -465,7 +519,7 @@ def _guard(revit, request: dict, *, replacement=False, considered=(), lineage=No
     if unseen:
         return refused(
             "similar_tools",
-            "These installed tools may already do this. Use run with one of them, or call write_code again "
+            f"These installed tools may already do this. Use {run} with one of them, or call {write} again "
             "and list each of them in considered as 'tool_name: why it does not fit'.",
             candidates=[{"name": tool.name, "description": one_line(tool.description, 300)} for tool in unseen])
     return None
@@ -767,6 +821,39 @@ class _RenderStore(ToolStore):
         return self.tool if name == self.tool.name else None
 
 
+def _pack(name, template, parameters):
+    return normalize_pack({"schema_version": PACK_SCHEMA_VERSION, "version": "1.0.0",
+                           "name": name, "code_template": template, "parameters": parameters})
+
+
+def wire_problems(code, parameters, *, probe=False):
+    """Include independent parameter and template errors in a schema refusal."""
+    problems = []
+    rows = _parameters(parameters, problems, client=True, extending=False)
+    return problems + pack_problems(code, rows, probe=probe)
+
+
+def pack_problems(code, parameters, *, probe=False):
+    """Run only the pure checks on usable fields of an otherwise malformed request."""
+    if not isinstance(parameters, list):
+        parameters = []
+    rows = []
+    for item in parameters[:MAX_PARAMETERS]:
+        if not isinstance(item, dict):
+            continue
+        row = {k: v for k, v in item.items() if k in PARAMETER_KEYS}
+        if not isinstance(row.get("name"), str) or not _IDENTIFIER.fullmatch(row["name"]):
+            row["name"] = ""
+        if not isinstance(row.get("unit"), str):
+            row.pop("unit", None)
+        rows.append(row)
+    declared = {p["name"] for p in rows}
+    template, problems = shielded(code, declared) if not probe else (None, [])
+    if template is None:
+        template, _ = _marked(code, declared)
+    return problems + validate_pack(_pack("probe", template, rows))
+
+
 def _render(request: dict):
     """Validate and render the defaults in memory. Preserve plain C# braces in the first run.
     Only a proposed tool also has a shielded template to check for later runs."""
@@ -774,9 +861,7 @@ def _render(request: dict):
     marked, markers = _marked(request["code"], declared)
 
     def rendered(template):
-        data = normalize_pack({"schema_version": PACK_SCHEMA_VERSION, "version": "1.0.0",
-                               "name": request.get("name", "probe"), "code_template": template,
-                               "parameters": request["parameters"]})
+        data = _pack(request.get("name") or "probe", template, request["parameters"])
         if errors := validate_pack(data):
             return None, [], ["invalid capability pack: " + "; ".join(errors)]
         tool = SolidifiedTool(**data)
@@ -829,7 +914,8 @@ def _check_request(args, *, probe=False):
         return problem
     _, taken = helpers.identifiers(args["code"])
     if taken:
-        return refused("helper_name_taken", "Rename this declaration. Reserved base helper: " + ", ".join(sorted(taken)))
+        return refused("helper_name_taken", "Reserved base helper: " + ", ".join(sorted(taken))
+                       + ". Rename your function or list it in uses instead of declaring it.")
 
 
 @dataclass
@@ -852,7 +938,7 @@ class _ProbeLexer(Lexer):
 
     def _hole_end(self, pos, dollars, verbatim, quotes):
         end = super()._hole_end(pos, dollars, verbatim, quotes)
-        self.expressions.append(self.code[pos:end - dollars])
+        self.expressions.append((pos, self.code[pos:end - dollars]))
         return end
 
 
@@ -871,34 +957,47 @@ _ASSIGNMENTS = {"=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=
 
 
 def probe_careful(source):
-    """Only a resolved package pin can account for temporary room cleanup.
-
-    Keep caller text (including pasted library source) and all dependencies under
-    the usual check. The sandbox and external-effect lexer still see every line.
-    """
-    rest = tuple(h for h in source.functions if not (
-        h.name == "CircuitLoops" and h.version in (1, 2)
-        and h is helpers.catalogue.versions.get(("CircuitLoops", h.version))))
-    return careful_code(helpers.Source(source.body, rest).code)
+    """Test the deletion rule in isolation, with the same pins as an agent probe."""
+    return _probe_effect(source.code, source=source, deletion_only=True)
 
 
-def _probe_effect(code):
-    # Tokenize only executable spans, preserving separators and skipping comments, strings and directives.
-    # Decode identifier escapes after lexing so escaped quotes in string data cannot create code.
+def _probe_effect(code, *, source=None, deletion_only=False):
+    """Inspect executable tokens, including interpolation expressions. Map diagnostics
+    back to the caller or the helper that owns the physical line."""
     lexer = _ProbeLexer(code)
+    lines = [m.end() for m in re.finditer(r"\r\n|[\r\n\x85\u2028\u2029]", code)]
+    words, locations = [], []
     try:
         spans = list(lexer.tokens())
-        words = []
-        for body, parts in [(code, spans), *((expr, Lexer(expr).tokens()) for expr in lexer.expressions)]:
+        for offset, body, parts in [(0, code, spans), *((pos, expr, Lexer(expr).tokens())
+                                                      for pos, expr in lexer.expressions)]:
             for part in parts:
                 if part.context != CODE:
                     continue
+                # Decode identifier escapes only after separating comments and literals.
                 text = _readable(body[part.start:part.end])
-                words.extend(text[t.start:t.end].removeprefix("@") for t in code_literals.tokens(text))
+                first = bisect.bisect_right(lines, offset + part.start) + 1
+                breaks = [m.end() for m in re.finditer(r"\r\n|[\r\n\x85\u2028\u2029]", text)]
+                for token in code_literals.tokens(text):
+                    words.append(text[token.start:token.end].removeprefix("@"))
+                    locations.append(first + bisect.bisect_right(breaks, token.start))
             words.append(";")
-    except (ValueError, RecursionError):
-        return "code whose effects cannot be checked"
+            locations.append(None)
+    except (ValueError, RecursionError) as exc:
+        pos = getattr(exc, "pos", 0)
+        token = ascii(code[pos:pos + 1]) if pos < len(code) else "end of source"
+        return f"unreadable code (token {token}, line {bisect.bisect_right(lines, pos) + 1}). Correct the C# syntax"
 
+    def location(i):
+        row = {"line": locations[i]}
+        return source.diagnostic(row) if source else row
+
+    def effect(why, i):
+        row = location(i)
+        helper = f" in helper {row['in_helper']}" if "in_helper" in row else ""
+        return f"{why} (token {words[i]}{helper}, line {row['line']})"
+
+    documents = {"document", "Document", "doc", "d"}
     aliases = _APPLICATIONS | {"app", "uiapp", "uiApp", "application", "uiApplication"}
     assigned = set()
     targets = []
@@ -911,19 +1010,42 @@ def _probe_effect(code):
             continue
         previous = words[i - 1] if i else ""
         following = words[i + 1]
+        if source:
+            if word == "Document" and following.isidentifier():
+                documents.add(following)
+            if word == "=" and previous.isidentifier():
+                # Direct copies and Revit's .Document property both yield a document.
+                end = i + 1
+                while end + 2 < len(words) and words[end + 1] in (".", "?.") and words[end + 2].isidentifier():
+                    end += 2
+                if (end == i + 1 and following in documents) or words[end] == "Document":
+                    documents.add(previous)
+            if word == "Delete" and previous in (".", "?."):
+                receiver = i - 2
+                while receiver >= 0 and words[receiver] in ("!", ")"):
+                    receiver -= 1
+                if receiver >= 0 and words[receiver] in documents:
+                    helper = location(i).get("in_helper")
+                    # Only the actual packaged objects may clean up temporary rooms.
+                    if not (helper == "CircuitLoops" and any(
+                            h.name == helper and h.version in (1, 2)
+                            and h is helpers.catalogue.versions.get((helper, h.version)) for h in source.functions)):
+                        return effect("Revit document deletion", i)
+        if deletion_only:
+            continue
         if word in _EXTERNAL_TYPES or word == "GetTempFileName" or (word == "IO" and previous in (".", "::")):
-            return "file or process APIs"
+            return effect("file or process APIs", i)
         if previous in (".", "?.", "::"):
             if (word in _EXTERNAL_CALLS or word.startswith(("Export", "Reload"))
                     or words[i - 2] == "ModelPathUtils" and word.startswith(
                         ("Write", "Save", "Copy", "Move", "Delete", "Create", "Set", "Rename", "Replace", "Upload"))):
-                return "an operation outside the rollback transaction"
+                return effect("an operation outside the rollback transaction", i)
         # A parenthesized lvalue or tuple may contain the target at any depth.
         if word == "(":
             targets.append(False)
         elif word == ")" and targets and targets.pop():
             if following in _ASSIGNMENTS:
-                return "an application setting change"
+                return effect("an application setting change", i + 1)
             if targets:
                 targets[-1] = True
         if word in _APPLICATIONS and following.isidentifier():
@@ -941,7 +1063,34 @@ def _probe_effect(code):
                 targets[-1] = True
             setter = following == "(" and word.startswith(("set_", "Set"))
             if following in _ASSIGNMENTS or setter or prefix:
-                return "an application setting change"
+                return effect("an application setting change", i)
+
+
+def _probe_local(code):
+    """The bridge reserves 'dynamic' even as a local name. Rename only a simple
+    declared local and unambiguous references. Review and compile the same body."""
+    if "dynamic" not in code or "_local0" in _readable(code):
+        return code
+    try:
+        tokens = [t for t in code_literals.tokens(code) if t.context == CODE]
+    except (ValueError, RecursionError):
+        return code  # Keep malformed source intact for the sandbox and compiler.
+    words = [code[t.start:t.end] for t in tokens]
+    sites = [i for i, word in enumerate(words) if word in ("dynamic", "@dynamic")]
+    if not sites:
+        return code
+    first = sites[0]
+    if not (first and words[first - 1] in ("var", "bool", "int", "long", "float", "double", "string", "object")
+            and words[first + 1:first + 2] == ["="]):
+        return code
+    for i in sites[1:]:
+        if (words[i - 1] not in ("return", "=", "+", "-", "*", "/", "!", "&&", "||", "=>")
+                or i + 1 == len(words) or words[i + 1].isidentifier()):
+            return code  # ambiguous type, projected name or member
+    for i in reversed(sites):
+        t = tokens[i]
+        code = code[:t.start] + "_local0" + code[t.end:]
+    return code
 
 
 async def _review(request, *, probe=False) -> RenderedCode | ToolOutcome:
@@ -954,9 +1103,11 @@ async def _review(request, *, probe=False) -> RenderedCode | ToolOutcome:
     # A rewrite also needs probe safety checks, but must still fit on a card.
     if long := _too_long(code, probe=request.get("probe", False)):
         return long
+    is_probe = request.get("probe", False)
+    if is_probe:
+        code, inline = _probe_local(code), _probe_local(inline)
     source = helpers.Source(code, helpers.pinned(request.get("uses", {})))
     combined = source.code
-    is_probe = request.get("probe", False)
     limit = combined_limit(probe=is_probe)
     if len(combined) > limit:
         largest = sorted(source.functions, key=lambda h: len(h.body), reverse=True)
@@ -966,18 +1117,17 @@ async def _review(request, *, probe=False) -> RenderedCode | ToolOutcome:
                        "Drop unused helpers or split the work.")
     if source.functions and secret_in(combined, current().known_secrets()):
         return refused("secret_in_code", "The combined source contains a configured key value.")
-    if probe and (why := probe_careful(source)):
-        return refused("probe_refused", f"A probe is for reading. It cannot run {why}.", reason=why)
-    for body in dict.fromkeys((helpers.Source(inline, source.functions).code, combined)):
-        safe, warnings = await asyncio.to_thread(sandbox.review, body)
+    for body in dict.fromkeys((inline, source.body)):
+        candidate = helpers.Source(body, source.functions)
+        safe, warnings = await asyncio.to_thread(sandbox.review, candidate.code)
         if not safe:
             return refused("blocked_code", "The sandbox review refused this code: " + one_line("; ".join(warnings), 600))
-        if probe and (why := _probe_effect(body)):
-            return refused("probe_refused", f"A probe is for reading. It cannot run {why}.", reason=why)
+        if probe and (why := await asyncio.to_thread(_probe_effect, candidate.code, source=candidate)):
+            return refused("probe_refused", f"A probe cannot run {why}. Remove this operation and retry.", reason=why)
     return RenderedCode(source, parameters, values)
 
 
-async def _compile(rendered: RenderedCode) -> ToolOutcome | None:
+async def _compile(rendered: RenderedCode, *, client=False) -> ToolOutcome | None:
     checker = code_checker(current().revit)
     if checker is None:
         return refused("unsupported_addin", CANNOT_COMPILE)
@@ -1001,8 +1151,9 @@ async def _compile(rendered: RenderedCode) -> ToolOutcome | None:
         if missing:
             hints.insert(0, "Add these base helper names to uses: " + ", ".join(missing))
         defect = next((d["in_helper"] for d in rows if d.get("in_helper") and d.get("severity") == "error"), None)
+        write = "harness_code" if client else "write_code"
         message = (f"Base helper {defect} failed to compile. This is a harness defect." if defect else
-                   "The code does not compile. Fix it and call write_code again.")
+                   f"The code does not compile. Fix it and call {write} again.")
         return refused("compile_failed", message, diagnostics=[_diagnostic(d) for d in rows[:MAX_DIAGNOSTICS]],
                        hints=hints, **({"in_helper": defect} if defect else {}),
                        **({"missing_helpers": missing} if missing else {}))
@@ -1010,13 +1161,14 @@ async def _compile(rendered: RenderedCode) -> ToolOutcome | None:
 
 async def prepare_probe(args) -> RenderedCode | ToolOutcome:
     """Check a read without consulting installed tools or constructing an executable card."""
-    request = arguments({k: v for k, v in args.items() if k not in PROBE_IGNORED}, client=True, probe=True)
+    request = await asyncio.to_thread(arguments, {k: v for k, v in args.items() if k not in PROBE_IGNORED},
+                                      client=True, probe=True)
     if problem := _check_request(args, probe=True):
         return problem
     rendered = await _review(request, probe=True)
     if isinstance(rendered, ToolOutcome):
         return rendered
-    return await _compile(rendered) or rendered
+    return await _compile(rendered, client=True) or rendered
 
 
 async def propose(args, session, *, fingerprint=None, document_id=None, stamp=None, client_options=None,
@@ -1024,13 +1176,19 @@ async def propose(args, session, *, fingerprint=None, document_id=None, stamp=No
     """Run the guard and the checks. A refusal is a tool result; success carries the card's event."""
     client = client_options is not None
     infer = client and getattr(current().models, "monitor_configured", False)
-    request = arguments(args, client=client, infer=infer)
+    request = await asyncio.to_thread(arguments, args, client=client, infer=infer)
     if problem := _check_request(args):
         return problem
     declared = {item.get("name") for item in request["parameters"] if isinstance(item.get("name"), str)}
     request["template"], unkept = shielded(request["code"], declared)
     if unkept:
-        return refused("invalid_tool", one_line("; ".join(unkept), 1200))
+        return refused("invalid_tool", one_line("; ".join(pack_problems(request["code"], request["parameters"])), 1200))
+    if client and args.get("replaces") and any(p.get("default") is None for p in request["parameters"]):
+        return refused("not_an_extension", evolution.MISSING_DEFAULT)
+    # Validate the submitted pack before even a monitor-assisted duplicate comparison.
+    rendered = await _review(request)
+    if isinstance(rendered, ToolOutcome):
+        return rendered
     revit = current().revit
     target = args.get("replaces") if client else None
     work = generalization.get()
@@ -1053,10 +1211,11 @@ async def propose(args, session, *, fingerprint=None, document_id=None, stamp=No
             replacement, _, _ = await asyncio.to_thread(evolution.extension_target, revit, target, request["name"],
                                                         request["parameters"], allow_single=active_replacement)
         except (ValueError, OSError) as exc:
-            return refused("not_an_extension", one_line(exc, 300) + " Pass replaces with the existing tool's name and omit name.")
+            return refused("not_an_extension", one_line(exc, 400) if isinstance(exc, ValueError) else
+                           "Cannot read the installed tool. Check its file and retry when readable.")
         request["name"] = target
         if not request["expect"]:
-            return refused("expect_required", "Replacing a tool requires an expected count change.")
+            return refused("expect_required", "Every replaces requires expect. " + EXPECT_HELP)
     if not request["name"]:
         raise ValueError("Give name for a new tool or replaces for an extension.")
     if any(p.get("default") is None for p in request["parameters"]):
@@ -1064,12 +1223,9 @@ async def propose(args, session, *, fingerprint=None, document_id=None, stamp=No
     revit.require_tool_name(request["name"])
     if not await writes_code(revit):
         return refused("unsupported_addin", CANNOT_COMPILE)
-    if duplicate := await asyncio.to_thread(_guard, revit, request, replacement=bool(replacement), considered=considered,
-                                           lineage=lineage):
+    if duplicate := await asyncio.to_thread(_guard, revit, request, client=client, replacement=bool(replacement),
+                                           considered=considered, lineage=lineage):
         return duplicate
-    rendered = await _review(request)
-    if isinstance(rendered, ToolOutcome):
-        return rendered
     spec = CodeSpec(task=request["task"], parameters=[], card_hint=session.entry.card_hint, replacement=replacement,
                     generalizing=lineage, active_replacement=active_replacement,
                     lineage_token=work.lineage_token if lineage else None,
@@ -1085,7 +1241,7 @@ async def propose(args, session, *, fingerprint=None, document_id=None, stamp=No
                                    "run": "confirm", "run_reason": "lean_needs_person"})
     except ApiError as exc:
         return refused(exc.payload["error"], str(exc))
-    if failure := await _compile(rendered):
+    if failure := await _compile(rendered, client=client):
         return failure
     if fingerprint is None:
         entry = await project_snapshot(fresh=True)

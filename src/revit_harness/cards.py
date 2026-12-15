@@ -435,7 +435,7 @@ def _readable(code):
 
 
 def careful_code(code):
-    """One classification for both a code card under a grant and a rollback-only probe."""
+    """Conservative classification for grant review and background rewrites."""
     return ("code that deletes" if code_deletes(code) else
             "code the harness cannot read through" if code_opaque(code) else
             "code that keeps running after this run" if code_lingers(code) else None)

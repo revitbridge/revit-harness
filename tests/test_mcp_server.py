@@ -177,11 +177,11 @@ async def test_list_and_status(server, monkeypatch):
     async with connect(server()) as client:
         tools = {tool.name: tool for tool in (await client.list_tools()).tools}
         review = ["review", "review_reason"]
-        fields = {"call": ["tool", "params", "task", "context", "derived", "expect", "calls", "on_generalizing"],
-                  "request": ["message", "context", "session_id", "profile", "language"], "answer": ["answers", "session_id"],
+        fields = {"call": ["tool", "params", "task", "context", "derived", "expect", "calls", "on_generalizing", "session_id"],
+                  "request": ["message", "context", "session_id", "profile", "language"], "answer": ["answers", "session_id", "designer_reply"],
                   "confirm": ["session_id", "card_id", "monitor_answer", *review,
-                              "designer_reply", "designer_decision"],
-                  "decline": ["session_id"], "status": ["session_id"]}
+                              "designer_reply", "designer_decision", "reason", "on_generalizing"],
+                  "decline": ["session_id", "card_id", "designer_reply", "reason"], "status": ["session_id"]}
         assert tools["harness_confirm"].input_schema["required"] == ["session_id"]
         rule = ("Only the designer approves a write outside unattended mode. Call harness_call or harness_confirm only for a change the "
                 "designer asked for. In harness_call, say which values you derived; never present a derived value "
@@ -750,12 +750,13 @@ async def test_considered_example_and_batch_expect_placement(server, opt_out, re
         missing = await call(client, "code", task="test", code="return 1;", description="Read one value.")
         assert missing["code"] == "invalid_arguments" and "missing field: considered" in missing["text"]
         assert ('"considered": ["create_wall: cannot create a curved floor"]' in missing["text"]) is not opt_out
-        for batch in ({"calls": [entry], "expect": expect}, {"calls": [dict(entry, expect=expect)]},
-                      {"calls": [entry], "expect": []}, {"calls": [dict(entry, expect=[])]}):
-            result = await call(client, "call", **batch)
-            assert result["code"] == "invalid_args"
-            assert ("only inside an entry that calls a user tool; built-in tools take none" in result["text"]) is not opt_out
+        for checks in (expect, []):
+            result = await call(client, "call", calls=[entry], expect=checks)
+            assert result["code"] == "invalid_args" and "inside each writing user tool entry" in result["text"]
         assert not revit.requests
+        for checks in (expect, []):
+            result = await call(client, "call", calls=[dict(entry, expect=checks)])
+            assert result["ignored"] == ["expect"] and result["results"][0]["execution"]["success"]
 
 
 YES = {"accept-yes": ("accept", {"decision": "once"})}
