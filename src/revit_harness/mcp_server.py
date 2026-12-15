@@ -1802,7 +1802,7 @@ class MCPHost:
                 output = {**output, "properties": {**output["properties"], "checks": COUNT_CHECKS}}
             if model is Code:
                 output = {**output, "properties": {**output["properties"], "probe": {"type": "boolean"},
-                          "rolled_back": {"type": "boolean"}, "ignored": NAMES, "cut": {"const": True},
+                          "rolled_back": {"type": "boolean"}, "uses_added": NAMES, "ignored": NAMES, "cut": {"const": True},
                           "changes": {"type": "object", "properties": {
                               k: {"type": ["integer", "null"]} for k in ("added", "modified", "deleted")}}}}
             if model in (Call, Code, Confirm, ChatConfirm):
@@ -3286,6 +3286,8 @@ class MCPHost:
                 self.refund()  # refused before anything was sent to Revit
             sid = getattr(exc, "thread_id", sid)
             result = error_result(sid, exc, self.output)
+            if isinstance(args, Code) and (added := result["errors"][0].pop("uses_added", None)):
+                result["uses_added"] = added
             if result["code"] in ("invalid_approval_reply", "form_limit"):
                 result["next"] = result["text"]
             if result["code"] in ("excluded_tool", "lean_needs_person"):

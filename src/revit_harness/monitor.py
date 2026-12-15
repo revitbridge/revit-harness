@@ -144,11 +144,12 @@ REQUESTS = {
                           "tools in order of fit. Return no picks and none_fit true if none fits."),
     "relation": (Relation, "Compare the submitted parameters and body to the candidates. Identify the existing "
                            "tool if this is the same operation or an extension of it. Use null for a new operation."),
-    "parameterize": (Parameterization, "Name reusable inputs in English. Prefer type name, level name, thickness, "
-                     "counts and offsets. Use at most remaining new parameters. Leave raw coordinate lists if they "
-                     "would exceed that limit. Use each index exactly once in candidates or leave. Group only equal "
-                     "values of the same type with the same meaning. Use unique non-keyword identifiers, English "
-                     "descriptions, and an empty unit. Never supply code or defaults."),
+    "parameterize": (Parameterization, "Only propose model names in lookups or name comparisons, quantities with "
+                     "units in task or code, creation counts, element IDs and coordinates. Leave booleans, helper "
+                     "options, unitless arithmetic, indices, trivial loop bounds, tolerances, exception text, return "
+                     "labels, enums and API constants unchanged. Use each index once in candidates or leave, group "
+                     "only equal values of identical type and meaning, and use at most remaining unique non-keyword "
+                     "English names with English descriptions, empty units and no code or defaults."),
 }
 
 

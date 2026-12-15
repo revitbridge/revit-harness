@@ -200,19 +200,22 @@ async def candidate(job, answer):
     if problems or code_too_long(answer.code) or written_code._check_request(request):
         raise Failed("invalid_tool")
     # Check the exact saved template, including ordinary C# braces escaped for the bridge.
-    job.check = "sandbox"
     request.update(code=template, template=template)
-    rendered = await written_code._review(request, probe=True)
-    if isinstance(rendered, written_code.ToolOutcome):
-        raise Failed({"blocked_code": "sandbox", "probe_refused": "probe_refused"}.get(
-            rendered.result["error"], "invalid_tool"))
-    if code_too_long(rendered.source.body):
-        raise Failed("invalid_tool")
-    if refused_source(rendered.source) or refused_source(helpers.Source(template, rendered.source.functions)):
-        raise Failed("probe_refused")
-    job.check = "compile"
-    job.check_cancelled()
-    failure = await written_code._compile(rendered)
+    for attempt in range(2):
+        job.check = "sandbox"
+        rendered = await written_code._review(request, probe=True)
+        if isinstance(rendered, written_code.ToolOutcome):
+            raise Failed({"blocked_code": "sandbox", "probe_refused": "probe_refused"}.get(
+                rendered.result["error"], "invalid_tool"))
+        if code_too_long(rendered.source.body):
+            raise Failed("invalid_tool")
+        if refused_source(rendered.source) or refused_source(helpers.Source(template, rendered.source.functions)):
+            raise Failed("probe_refused")
+        job.check = "compile"
+        job.check_cancelled()
+        failure = await written_code._compile(rendered)
+        if attempt or not written_code.retry_helpers(request, answer.uses, failure):
+            break
     if failure:
         if failure.result["error"] == "compile_failed" and not failure.result.get("in_helper"):
             hints = failure.result["hints"][:1] if failure.result.get("missing_helpers") else []

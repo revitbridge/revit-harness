@@ -546,6 +546,7 @@ class CodeSpec(CardSpec):
     """A card for code the model wrote: the bridge's ``execute_code`` action plus the tool it is
     saved as. The action's code is the template rendered with the declared defaults."""
     save: SavedTool
+    uses_added: list[str] = Field(default_factory=list, exclude_if=lambda v: not v)
     replacement: Replacement | None = None
     generalizing: str | None = None
     lineage_token: str | None = None
@@ -622,7 +623,7 @@ class CodeSpec(CardSpec):
         for line in numbered:
             fields.extend(wrapped_field(line))
         if self.save.uses:
-            fields.append(tidy(helpers.label(self.save.uses)))
+            fields.append(tidy(helpers.label(self.save.uses, self.uses_added)))
         if self.save.parameters:
             items = [f"{escape_controls(tidy(str(p.get('name'))))}="
                      + escaped_prefix(tidy(json.dumps(p.get("default"), ensure_ascii=False)), json_spaces=True)[0]

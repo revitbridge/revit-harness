@@ -82,7 +82,8 @@ def test_decoded_string_equality(name):
 @pytest.mark.anyio
 async def test_mapping_decodes_escaped_name_and_filters_noise(monitored, model, level_counts):
     host = monitored()
-    code = ('// LabelMarker\nvar name = "floor-150mm"; double tolerance = 0.05; if (Math.Abs(diff) > 1e-6) '
+    code = ('// LabelMarker\nvar name = types.Single(t => t.Name == "floor-150mm"); '
+            'double tolerance = 0.05; if (Math.Abs(diff) > 1e-6) '
             'throw new InvalidOperationException("Wrong type"); return name;')
     model.turns.append(reply(parameters=[param("typeName", "string", 1)], leave=[]))
     async with connect(host, accepting([])) as client:
@@ -97,10 +98,12 @@ async def test_guard_defaults_persist_and_writer_condenses_only(monitored, model
     host = monitored()
     code = ("// LabelMarker\nint count={expected_regions};\nif (count < 1 || count > 12 || regions.Count != count || "
             "Math.Abs(t.outlineM2-{expected_area})>1e-6) throw new Exception(\"Check regions\");\n"
+            'if (document.Title != "{modelName}") return null;\n'
             "return regions.Count;\n" + "//\n" * 120)
     params = [dict(name="expected_regions", type="int", default=7),
-              dict(name="expected_area", type="double", default=200.913462513)]
-    flags = [{"name": p["name"], "line": 3} for p in params]
+              dict(name="expected_area", type="double", default=200.913462513),
+              dict(name="modelName", type="string", default="wallkit-small-fixture")]
+    flags = [{"name": p["name"], "line": line} for p, line in zip(params, (3, 3, 4))]
     async with connect(host) as client:
         await unattended(client)
         await save(client, model, dict(ARGS, code=code, parameters=params),

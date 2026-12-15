@@ -22,7 +22,7 @@ from revit_bridge.capabilities import (
 from revit_bridge.capabilities.template import CODE, PLACEHOLDER_RE, STRING, Lexer
 from revit_bridge.revit import sandbox
 
-from revit_harness import code_literals, evolution, helpers, monitor
+from revit_harness import code_literals, evolution, helpers, monitor, scene_inputs
 from revit_harness.approval import check_prompt_size
 from revit_harness.cards import (
     CODE_CARD_CHARS, CODE_CARD_LINES, CODE_LINE_CHARS, CODE_PROBE_CHARS, CODE_UNATTENDED_CHARS, DESCRIPTION_LIMIT,
@@ -198,16 +198,38 @@ def arguments(args, *, client=False, infer=False, probe=False) -> dict:
     uses = args.get("uses", [])
     if not isinstance(uses, list):
         raise ValueError("uses must be a list of helper names.")
-    try:
-        pins = {h.name: h.version for h in helpers.catalogue.resolve(uses)}
-    except ValueError as exc:
-        raise ApiError(422, "invalid_arguments", str(exc)) from None
-    request = {"task": one_line(task, TASK_LIMIT), "code": code, "parameters": parameters, "uses": pins}
+    request = {"task": one_line(task, TASK_LIMIT), "code": code, "parameters": parameters}
+    calls = helpers.identifiers(code)[0] if client and len(code) <= CODE_UNATTENDED_CHARS else ()
+    _complete_uses(request, uses, calls)
     if probe:
         request["probe"] = True
     else:
         request.update(name=name, description=" ".join(description.split()), considered=considered, expect=expect)
     return request
+
+
+def _complete_uses(request, supplied, names):
+    """Count direct calls against the limit before expanding transitive dependencies."""
+    listed = {n.strip().casefold() for n in supplied if isinstance(n, str)}
+    added = [name for name in names if name.casefold() not in listed]
+    completed = [*supplied, *added]
+    try:
+        request["uses"] = {h.name: h.version for h in helpers.catalogue.resolve(completed)}
+    except ValueError as exc:
+        message = str(exc)
+        if len(completed) > helpers.MAX_USES and added and all(isinstance(n, str) for n in supplied):
+            message += ". Completed uses: " + ", ".join(completed)
+        raise ApiError(422, "invalid_arguments", message) from None
+    if added:
+        request.setdefault("uses_added", []).extend(added)
+
+
+def retry_helpers(request, supplied, failure):
+    """Retry only compiler-identified missing names, once at the call site."""
+    if not failure or not (missing := failure.result.get("missing_helpers")):
+        return False
+    _complete_uses(request, [*supplied, *request.get("uses_added", [])], missing)
+    return True
 
 
 def similar_tools(store: ToolStore, tools, request: dict) -> list:
@@ -717,15 +739,17 @@ def scene_literals(code, declared=(), *, parameters=()):
 
 
 def scene_defaults(code, parameters):
-    """Report numeric inputs used solely as checks on model measurements, including simple local aliases."""
+    """Report checks on model measurements and exit guards on document identity."""
     names = {p["name"] for p in parameters if type(p.get("default")) in (int, float)
              and not re.search(r"toler|(?:^|_)(?:tol|eps|epsilon)(?:$|_)", p["name"], re.I)}
+    strings = {p["name"] for p in parameters if isinstance(p.get("default"), str)}
+    starts = [m.end() for m in re.finditer(r"\r\n|[\r\n\x85\u2028\u2029]", code)]
+    used = scene_inputs.Caller(code).identity_defaults(strings, starts) if strings else {}
     if not names:
-        return []
+        return [{"name": name, "line": line} for name, line in used.items()]
     spans = [t for t in code_literals.tokens(code) if t.context == CODE]
     words = [code[t.start:t.end] for t in spans]
-    starts = [m.end() for m in re.finditer(r"\r\n|[\r\n\x85\u2028\u2029]", code)]
-    aliases, used, other = {}, {}, set()
+    aliases, other = {}, set()
     depth = guard = clause_start = 0
     for i, word in enumerate(words):
         if word == "(":
@@ -761,7 +785,8 @@ def scene_defaults(code, parameters):
                  for j, w in enumerate(clause, left) if j != i):
             used.setdefault(name, bisect.bisect_right(starts, spans[i].start) + 1)
         # Range checks on the same input are still guards, not uses in the generated geometry.
-    return [{"name": name, "line": line} for name, line in used.items() if name not in other]
+    return [{"name": name, "line": line} for name, line in sorted(used.items(), key=lambda item: item[1])
+            if name not in other]
 
 
 def scene_pattern(code):
@@ -797,14 +822,7 @@ def _constant_literals(template, tokens):
     words, literals = _code_words(template, tokens)
 
     # Matching groups let a delimiter inside a nested expression stay local to it.
-    stack, ends, parent = [], {}, {}
-    for i, word in enumerate(words):
-        if stack:
-            parent[i] = stack[-1]
-        if word in ("(", "[", "{"):
-            stack.append(i)
-        elif word in (")", "]", "}") and stack:
-            ends[stack.pop()] = i
+    ends, parent = code_literals.groups(words)
 
     def until(start, delimiters):
         end = start
@@ -1050,23 +1068,11 @@ class RenderedCode:
     source: helpers.Source
     parameters: list[dict]
     values: list
+    uses_added: tuple[str, ...] = ()
 
     @property
     def code(self):
         return self.source.code
-
-
-class _ProbeLexer(Lexer):
-    """The bridge normally treats a whole interpolated literal as opaque. Also visit its expressions."""
-
-    def __init__(self, code):
-        super().__init__(code)
-        self.expressions = []
-
-    def _hole_end(self, pos, dollars, verbatim, quotes):
-        end = super()._hole_end(pos, dollars, verbatim, quotes)
-        self.expressions.append((pos, self.code[pos:end - dollars]))
-        return end
 
 
 _EXTERNAL_CALLS = frozenset("""
@@ -1098,7 +1104,7 @@ def room_cleanup(helper):
 def _probe_effect(code, *, source=None, deletion_only=False):
     """Inspect executable tokens, including interpolation expressions. Map diagnostics
     back to the caller or the helper that owns the physical line."""
-    lexer = _ProbeLexer(code)
+    lexer = code_literals.ExpressionLexer(code)
     lines = [m.end() for m in re.finditer(r"\r\n|[\r\n\x85\u2028\u2029]", code)]
     words, locations = [], []
     try:
@@ -1256,7 +1262,7 @@ async def _review(request, *, probe=False) -> RenderedCode | ToolOutcome:
             return refused("blocked_code", "The sandbox review refused this code: " + one_line("; ".join(warnings), 600))
         if probe and (why := await asyncio.to_thread(_probe_effect, candidate.code, source=candidate)):
             return refused("probe_refused", f"A probe cannot run {why}. Remove this operation and retry.", reason=why)
-    return RenderedCode(source, parameters, values)
+    return RenderedCode(source, parameters, values, tuple(request.get("uses_added", ())))
 
 
 async def _compile(rendered: RenderedCode, *, client=False) -> ToolOutcome | None:
@@ -1275,11 +1281,15 @@ async def _compile(rendered: RenderedCode, *, client=False) -> ToolOutcome | Non
         source = rendered.source
         rows = [source.diagnostic(d) for d in check.get("diagnostics") or [] if isinstance(d, dict)]
         rows.sort(key=lambda d: d.get("severity") != "error")
-        calls, _ = helpers.identifiers(source.body)
-        # The compiler can also identify a method group or a call inside an interpolation.
-        calls.update(d["symbol"] for d in rows if d.get("id") == "CS0103" and isinstance(d.get("symbol"), str)
-                     and d["symbol"] in helpers.catalogue.latest and not d.get("in_helper") and not d.get("in_wrapper"))
-        missing = sorted(calls - source.pins.keys())
+        # A method group, for example, has no call parentheses in the caller.
+        pins = source.pins
+        missing = []
+        for row in rows:
+            if row.get("id") != "CS0103" or row.get("in_helper") or row.get("in_wrapper"):
+                continue
+            name = row.get("symbol")
+            if isinstance(name, str) and name in helpers.catalogue.latest and name not in pins and name not in missing:
+                missing.append(name)
         if missing:
             hints.insert(0, "Add these base helper names to uses: " + ", ".join(missing))
         defect = next((d["in_helper"] for d in rows if d.get("in_helper") and d.get("severity") == "error"), None)
@@ -1297,10 +1307,13 @@ async def prepare_probe(args) -> RenderedCode | ToolOutcome:
                                       client=True, probe=True)
     if problem := _check_request(args, probe=True):
         return problem
-    rendered = await _review(request, probe=True)
-    if isinstance(rendered, ToolOutcome):
-        return rendered
-    return await _compile(rendered, client=True) or rendered
+    for attempt in range(2):
+        rendered = await _review(request, probe=True)
+        failure = rendered if isinstance(rendered, ToolOutcome) else await _compile(rendered, client=True)
+        if attempt or not retry_helpers(request, args.get("uses", []), failure):
+            if failure and request.get("uses_added"):
+                failure.result["uses_added"] = request["uses_added"]
+            return failure or rendered
 
 
 def _required_brief(request, rendered, lineage, context, designer_request):
@@ -1324,6 +1337,19 @@ async def propose(args, session, *, fingerprint=None, document_id=None, stamp=No
     request = await asyncio.to_thread(arguments, args, client=client, infer=infer)
     if problem := _check_request(args):
         return problem
+    for attempt in range(2):
+        result = await _proposal(args, session, request.copy(), client_options=client_options, infer=infer,
+                                 fingerprint=fingerprint, document_id=document_id, stamp=stamp,
+                                 context=context, profile=profile, label=label)
+        if attempt or not client or not retry_helpers(request, args.get("uses", []), result):
+            if not result.spec_event and request.get("uses_added"):
+                result.result["uses_added"] = request["uses_added"]
+            return result
+
+
+async def _proposal(args, session, request, *, client_options, infer, fingerprint, document_id, stamp,
+                    context, profile, label):
+    client = client_options is not None
     declared = {item.get("name") for item in request["parameters"] if isinstance(item.get("name"), str)}
     original = request["code"]
     if unattended_code.get():
@@ -1393,6 +1419,7 @@ async def propose(args, session, *, fingerprint=None, document_id=None, stamp=No
                                            considered=considered, lineage=lineage):
         return duplicate
     spec = CodeSpec(task=request["task"], parameters=[], card_hint=session.entry.card_hint, replacement=replacement,
+                    uses_added=list(rendered.uses_added),
                     generalizing=lineage, active_replacement=active_replacement,
                     lineage_token=work.lineage_token if lineage else None,
                     action={"kind": "execute_code", "code": rendered.source.body, "code_parameters": rendered.values},
@@ -1442,7 +1469,7 @@ def _failure(exc: Exception) -> str:
     return one_line(f"{type(exc).__name__}: {detail}", 240)
 
 
-def _substitute(saved, sites, answer, offsets):
+def _substitute(saved, sites, answer, offsets, grounds, dropped, targets):
     """Validate the whole partition before editing. Only lexer offsets and original values enter the template."""
     parameters = list(saved.parameters)
     names = {p["name"] for p in parameters}
@@ -1452,8 +1479,9 @@ def _substitute(saved, sites, answer, offsets):
     if sorted(indices) != list(range(1, len(sites) + 1)):
         raise ValueError("Missing, repeated or unknown literal")
     template = saved.code_template
-    fixed = _target_sites(template, names)
+    fixed = targets.copy()
     replacements = {}
+    added = []
     for param in answer.parameters:
         name = param.name
         if (not _IDENTIFIER.fullmatch(name) or name in names or name in code_literals.KEYWORDS
@@ -1461,13 +1489,18 @@ def _substitute(saved, sites, answer, offsets):
             raise ValueError("Invalid parameter name or description")
         names.add(name)
         value = sites[param.candidates[0] - 1].value
+        if any(sites[i-1].kind != param.type or sites[i-1].value != value for i in param.candidates):
+            raise ValueError("Incompatible literals")
+        if ground := next((grounds[i] for i in param.candidates if grounds[i]), None):
+            if len(dropped) < 5:
+                dropped.append({"name": name, "ground": ground})
+            continue
+        added.append(name)
         declaration = {"name": name, "type": param.type, "description": param.description, "default": value}
         # Token equality proves the literal value, never the unit a future caller should supply.
         parameters.append(declaration)
         for index in param.candidates:
             site = sites[index - 1]
-            if site.kind != param.type or site.value != value:
-                raise ValueError("Incompatible literals")
             slot = "{" + name + "}"
             if param.type == "string":
                 slot = '"' + slot + '"'
@@ -1475,6 +1508,8 @@ def _substitute(saved, sites, answer, offsets):
                 slot = "+" + slot  # The bridge omits explicit unary plus on a positive default.
             replacements[index] = slot
             fixed.difference_update(range(site.start, site.end))
+    if not added:
+        return None
     if value_size_problems((p["name"], p["default"]) for p in parameters):
         raise ValueError("Parameter defaults exceed the limit")
     parts = []
@@ -1490,17 +1525,22 @@ def _substitute(saved, sites, answer, offsets):
                            if not site.start + shift <= i < site.end + shift]
                 shift += delta
             cursor = site.end
-    return "".join(parts) + template[cursor:], parameters, bool(fixed), offsets
+    details = {"added": added, "left": len(sites) - len(replacements)}
+    return "".join(parts) + template[cursor:], parameters, bool(fixed), offsets, details
 
 
-async def _parameterize(revit, spec, *, author_template=None, offsets=None, **options):
+async def _parameterize(revit, spec, *, dropped, author_template=None, offsets=None, **options):
     saved = spec.save
     remaining = MAX_PARAMETERS - len(saved.parameters)
     if remaining <= 0 or not getattr(current().models, "monitor_configured", False):
         return None
     sites = await asyncio.to_thread(code_literals.candidates, saved.code_template, saved.parameters)
-    if not sites or not (_target_sites(saved.code_template, {p["name"] for p in saved.parameters})
-                         or any(code_literals.scene_input(site) for site in sites)):
+    if not sites:
+        return None
+    targets = _target_sites(saved.code_template, {p["name"] for p in saved.parameters})
+    grounds = await asyncio.to_thread(scene_inputs.grounds, saved.code_template, sites, spec.task,
+                                      helpers.pinned(saved.uses), targets)
+    if not targets and not any(code_literals.scene_input(site) for site in sites) and all(grounds.values()):
         return None
     brief = {"task": spec.task, "description": saved.description,
              **monitor.code_facts(saved, spec.source(), template=author_template),
@@ -1511,7 +1551,10 @@ async def _parameterize(revit, spec, *, author_template=None, offsets=None, **op
         raise ValueError("No mapping proved")
     if not answer.parameters:
         return None
-    template, parameters, single_use, offsets = _substitute(saved, sites, answer, offsets)
+    reduced = _substitute(saved, sites, answer, offsets, grounds, dropped, targets)
+    if not reduced:
+        return None
+    template, parameters, single_use, offsets, details = reduced
     request = {"name": saved.name, "code": template, "template": template, "parameters": parameters, "uses": saved.uses}
     if secret_in(request, current().known_secrets()):
         raise ValueError("Invalid mapping")
@@ -1525,7 +1568,7 @@ async def _parameterize(revit, spec, *, author_template=None, offsets=None, **op
     candidate = spec.model_copy(update={"save": updated})
     if candidate.replacement:
         await asyncio.to_thread(evolution.recheck, revit, candidate)
-    return candidate, single_use, {"added": [p.name for p in answer.parameters], "left": len(answer.leave)}, offsets
+    return candidate, single_use, details, offsets
 
 
 async def save(revit, spec: CodeSpec, *, execution=None, probes=(), author_template=None, **options) -> dict:
@@ -1544,8 +1587,10 @@ async def save(revit, spec: CodeSpec, *, execution=None, probes=(), author_templ
                 author_template = folded
     offsets = brace_escapes(spec.save, author_template)
     outcome = "nothing_to_add"
+    dropped = []
     try:
-        mapped = await _parameterize(revit, spec, author_template=author_template, offsets=offsets, **options)
+        mapped = await _parameterize(revit, spec, dropped=dropped, author_template=author_template, offsets=offsets,
+                                     **options)
     except Exception:
         # Optional enrichment must never lose the already checked tool or the execution receipt.
         mapped = None
@@ -1626,6 +1671,7 @@ async def save(revit, spec: CodeSpec, *, execution=None, probes=(), author_templ
         event = "replaced" if spec.replacement else "single_use" if result.get("single_use") else "saved"
         registry.changes.append({"event": event, "name": saved.name, "state": "stored",
                                  "parameterization": outcome,
+                                 **({"parameterization_dropped": dropped} if dropped else {}),
                                  **{k: result[k] for k in ("version", "changed_from", "keep_ended", "single_use")
                                     if k in result}})
         if mapped:

@@ -237,8 +237,9 @@ def library(*groups, full=False):
     return {"trusted library source": [_library_row(h, full) for h in functions.values()]}
 
 
-def label(uses):
-    return "Uses helpers: " + ", ".join(f"{name} v{version}" for name, version in uses.items())
+def label(uses, added=()):
+    line = "Uses helpers: " + ", ".join(f"{name} v{version}" for name, version in uses.items())
+    return line + (" (added by the harness: " + ", ".join(added) + ")" if added else "")
 
 
 @dataclass(frozen=True)
@@ -266,35 +267,57 @@ class Source:
         return dict(row, line=line)
 
 
-def identifiers(code):
-    """Recognize unqualified uses and declarations outside comments and string data."""
+def _code_words(code):
+    """Keep interpolation expressions in source order. Do not decode escapes in string data."""
     from revit_harness.cards import _readable
 
+    lexer = code_literals.ExpressionLexer(code)
+    for span in lexer.tokens():
+        if span.context == CODE:
+            part = _readable(code[span.start:span.end])
+            yield from (part[t.start:t.end] for t in code_literals.tokens(part) if t.context == CODE)
+        elif span.context.endswith("literal"):
+            yield '""'
+            end = span.start
+            for start, expression in sorted(lexer.expressions):
+                if start >= end:  # Nested holes belong to the recursive scan.
+                    yield from _code_words(expression)
+                    yield '""'
+                    end = start + len(expression)
+            lexer.expressions.clear()
+
+
+def identifiers(code):
+    """Unqualified calls in first-use order and caller declarations, even after a call."""
     try:
-        words = [code[t.start:t.end] for t in code_literals.tokens(code) if t.context == CODE]
-        if any(not w.isascii() or w == "\\" for w in words):
-            decoded = _readable(code)
-            words = [decoded[t.start:t.end] for t in code_literals.tokens(decoded) if t.context == CODE]
+        words = list(_code_words(code))
     except (ValueError, RecursionError):
-        return set(), set()  # Template validation and compilation own malformed C#.
-    calls, declarations = set(), set()
+        return {}.keys(), set()  # Template validation and compilation own malformed C#.
+    calls, declarations = {}, set()
+    ends, parent = code_literals.groups(words)
     for i, word in enumerate(words):
         name = word.removeprefix("@")
         if name not in catalogue.latest:
             continue
         prev = words[i - 1] if i else ""
-        if prev in (".", "?.", "::"):
+        if prev in (".", "?.", "::", "new"):
             continue
         after = words[i + 1] if i + 1 < len(words) else ""
+        opening = code_literals.call_open(words, i)
         typed = prev.isidentifier() and prev not in (
             "return", "throw", "new", "await", "ref", "out", "in", "case", "yield", "else", "is", "as",
             "select", "where", "by", "on", "equals", "orderby", "group", "when", "do")
         # A greater-than sign before a call is also common in length comparisons.
-        if prev in (">", ">>", "]", "?", ")"):
-            typed = bool(re.match(r"^(?:<\w+>)?\([^()]*\)(?:where\w+:[\w,]+)?(?:=>|\{)",
-                                  "".join(words[i + 1:]))) if after in ("(", "<") else after == "="
-        if after == "=>" or typed and after in ("(", "<", "=", ";", ",", ")", "in"):
+        if prev in (">", ">>", ">>>", "]", "?", ")"):
+            typed = (words[ends[opening] + 1:ends[opening] + 2] in (["=>"], ["{"], ["where"])
+                     if opening in ends else after in ("=", ";", ",", ")", "in"))
+        group = parent.get(i)
+        lambda_arg = (prev in ("(", ",") and after in (",", ")") and group in ends
+                      and words[ends[group] + 1:ends[group] + 2] == ["=>"])
+        if after == "=>" or lambda_arg or typed and (opening or after in ("=", ";", ",", ")", "in")):
             declarations.add(name)
-        elif after in ("(", "<"):
-            calls.add(name)
-    return calls, declarations
+        elif opening:
+            calls[name] = None
+    for name in declarations:
+        calls.pop(name, None)
+    return calls.keys(), declarations

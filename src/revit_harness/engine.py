@@ -567,6 +567,8 @@ class Harness:
             if rendered.source.functions:
                 receipt["code"] = rendered.source.body
                 receipt["uses"] = rendered.source.pins
+            if rendered.uses_added:
+                receipt["uses_added"] = list(rendered.uses_added)
             receipt = positive_zeros(Redactor(*current().known_secrets()).clean(receipt))
             if receipt.get("success") is True and receipt.get("rolled_back") is True:
                 spec = {"action": {"kind": "probe"}, "task": request["task"], "parameters": rendered.parameters}

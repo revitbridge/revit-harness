@@ -35,7 +35,10 @@ uv run revit-harness check --models models.example.yml --harness harness.example
 - Before writing geometry code, list helpers or query a group with
   `harness_tools` and `kind: helpers`. Give the helper and reason in
   `considered` when no helper, tool or API example fits. Supply up to 12 names
-  in `uses`. Show the caller's numbered body and resolved versions on cards.
+  in `uses`. Append missing base calls in first-use order before applying
+  that limit, skipping caller declarations. Retry checks once for missing
+  helpers named by CS0103. Report `uses_added` and mark those names beside
+  the resolved versions on cards. Show the caller's numbered body.
   Bind the pins to the card ID. Apply the usual body limits before adding
   dependencies in order. Limit combined source to 120,000 characters for
   probes and ask mode, 176,000 for unattended writes. Review,
@@ -347,13 +350,20 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   saved row regardless of parameter count. Include numeric defaults used
   as IDs there. Keep the digest in `single_use_tools.json` and omit these
   tools from duplicates except during active generalization.
-  Only ask for optional parameterization with scene inputs. Exclude
-  exception messages and tolerances. Prove token equality at defaults
-  with strings compared by decoded value. Repeat sandbox and compile
-  checks. Preserve the original on failure. Report `parameterization` in
+  Ask for optional parameterization only with scene inputs. Keep model
+  names in lookups or comparisons, quantities with units, creation counts,
+  element IDs and coordinates.
+  Drop flags, helper options, unitless arithmetic, indices, tolerances,
+  messages, labels and constants per parameter. Report up to five names
+  and grounds in `tool_changes.parameterization_dropped`.
+  Prove token equality at defaults with strings compared by decoded
+  value. Repeat sandbox and compile checks. Preserve the original on
+  failure. Report `parameterization` in
   `tool_changes` as `applied`, `nothing_to_add` or `not_proven_equal`.
-  Flag measurement-only guards as `scene_default` with name and line in
-  review, unattended reports and writer briefs. Preserve the defaults.
+  Flag measurement-only guards and inputs used only to throw or return
+  early on document, project or active view identity checks as
+  `scene_default` with name and line in review, unattended reports and
+  writer briefs. Preserve the defaults.
   Return measured counts instead of asserting them through defaults.
   If a new review row fails, retry under the same locks then remove
   the fresh pack if the retry fails.

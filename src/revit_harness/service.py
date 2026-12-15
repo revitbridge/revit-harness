@@ -1069,6 +1069,8 @@ class Service:
             result.update(state="answered", text=text)
         if receipt.get("uses"):
             result["text"] += "\n" + receipt["code"] + "\n" + helpers.label(receipt["uses"])
+        if added := receipt.pop("uses_added", None):
+            result["uses_added"] = added
         value = line_json(receipt.get("result"))
         if len(value) > PROBE_RESULT_CHARS:
             receipt["result"] = json_preview(value, PROBE_RESULT_CHARS - 2)
@@ -1087,6 +1089,8 @@ class Service:
             prepared = result["card"]
             result = await self._approve(thread, session, emit)
             result.setdefault("card", prepared)
+            if added := prepared["spec"].get("uses_added"):
+                result["uses_added"] = added
         return result
 
     def read_only_pack(self, tool, params=None):

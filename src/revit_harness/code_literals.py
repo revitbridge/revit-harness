@@ -24,6 +24,53 @@ _STRINGS = (STRING, "verbatim string literal", "raw string literal")
 _COMMENTS = ("line comment", "block comment")
 
 
+class ExpressionLexer(Lexer):
+    """The bridge treats an interpolated string as opaque. Collect its executable holes too."""
+
+    def __init__(self, code):
+        super().__init__(code)
+        self.expressions = []
+
+    def _hole_end(self, pos, dollars, verbatim, quotes):
+        end = super()._hole_end(pos, dollars, verbatim, quotes)
+        self.expressions.append((pos, self.code[pos:end - dollars]))
+        return end
+
+
+def groups(words):
+    """Match nested delimiters in a token stream with opaque strings and comments."""
+    stack, ends, parent = [], {}, {}
+    for i, word in enumerate(words):
+        if stack:
+            parent[i] = stack[-1]
+        if word in ("(", "[", "{"):
+            stack.append(i)
+        elif word in (")", "]", "}") and stack:
+            ends[stack.pop()] = i
+    return ends, parent
+
+
+def call_open(words, i):
+    """Opening parenthesis after a method name and optional generic type arguments."""
+    j = i + 1
+    if words[j:j + 1] == ["<"]:
+        depth = 1
+        j += 1
+        while j < len(words) and depth > 0:
+            part = words[j]
+            if part == "<":
+                depth += 1
+            elif part in (">", ">>", ">>>"):
+                depth -= len(part)
+            elif not (part.removeprefix("@").isidentifier() or part in (".", "::", ",", "?", "[", "]", "(", ")")):
+                return None
+            j += 1
+        if depth or j == i + 3:
+            return None
+    if words[j:j + 1] == ["("]:
+        return j
+
+
 def _number_end(code, pos, end):
     """The bridge yields whole code spans. Keep numeric suffixes and exponent signs together."""
     def consume(i, chars):

@@ -835,7 +835,11 @@ With `kind: all`, each row identifies a tool, helper or guide in `kind`.
 Singular `tool`, `helper` and `guide` also work. Omit `kind` with `names`
 to look across all three. Exact names return full rows. Before geometry
 work, ask for `names: ["reference-geometry"]`. List helper names in
-`uses` (case-insensitive). Names such as `Mm`, `Ft`, `Pt` and `ById` are reserved.
+`uses` (case-insensitive). For probes and cards, `harness_code` appends
+missing base helper calls in first-use order, up to 12 names in total
+before dependencies. It reports additions in `uses_added` and marks them
+beside the resolved versions on the card. Names such as `Mm`, `Ft`, `Pt`
+and `ById` are reserved.
 The direct route with `--no-chat-approval` retains the 0.2.0 instructions
 and tool descriptions.
 

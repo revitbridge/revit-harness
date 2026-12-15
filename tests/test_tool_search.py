@@ -284,6 +284,7 @@ def before_t45(tools):
         if tool.name == "harness_code":
             uses = inputs.pop("uses")
             assert uses["maxItems"] == 12 and uses["items"] == {"type": "string"}
+            assert props.pop("uses_added") == {"type": "array", "items": {"type": "string"}}
             sentence = "List base helpers with harness_tools (kind helpers) and call one by putting only its name in uses."
             assert (sentence in tool.description) == ("ask_options" in props)
             tool.description = tool.description.replace(sentence + " ", "")

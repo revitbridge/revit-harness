@@ -17,7 +17,7 @@ from tests.test_write_code import ARGS, LEVELS_UNCHANGED, MARK, call, checked, c
 
 
 BODY = ('// ' + MARK + ' 7777 "comment"\n'
-        'var typeName = "Concrete"; var level = "Level 1";\n'
+        'var typeName = types.First(t => t.Name == "Concrete"); var level = levels.First(l => l.Name == "Level 1");\n'
         'var thickness = 150.0 / 304.8; var structural = true;\n'
         'return new XYZ(-200, 300, 300);')
 REQUEST = dict(ARGS, code=BODY, parameters=[])
@@ -73,8 +73,8 @@ async def test_rendered_defaults_are_the_only_executed_body(monitored, model, re
             done = await call(client, "confirm", **ids, **AUTO)
         assert "execution" in done, done
         saved = done["execution"]["saved_tool"]
-        names = [p["name"] for p in PARAMS]
-        assert saved["parameterized"] == {"added": names, "left": 0} and "single_use" not in saved
+        names = [p["name"] for p in PARAMS if p["type"] != "bool"]
+        assert saved["parameterized"] == {"added": names, "left": 1} and "single_use" not in saved
         assert len(model.requests) == 1 + (route != "personal")
         data = brief(model.requests[-1])
         assert data["operation"] == "parameterize" and data["task"] == REQUEST["task"]
@@ -86,18 +86,19 @@ async def test_rendered_defaults_are_the_only_executed_body(monitored, model, re
         store = host.h.ports.revit.store
         tool = store.load(NAME)
         assert [p["name"] for p in tool.parameters] == names
-        assert [p["default"] for p in tool.parameters] == ["Concrete", "Level 1", 150.0, True, -200, 300]
+        assert [p["default"] for p in tool.parameters] == ["Concrete", "Level 1", 150.0, -200, 300]
         assert all("unit" not in p for p in tool.parameters)
         assert '"{floorType}"' in tool.code_template and "XYZ({x}, {yz}, {yz})" in tool.code_template
         rendered, errors = store.render(NAME, {})
         assert BODY in ran(revit)[0]["params"]["code"]
         assert not errors and code_literals.same_tokens(BODY, rendered)
         assert checked(revit)[1]["params"] == {"code": rendered, "parameters": []}
-        edited, errors = store.render(NAME, {"x": 22, "structural": False, "levelName": "Roof"})
-        assert not errors and 'level = "Roof"' in edited and "XYZ(22," in edited and "structural = false" in edited
+        edited, errors = store.render(NAME, {"x": 22, "levelName": "Roof"})
+        assert not errors and 'l.Name == "Roof"' in edited and "XYZ(22," in edited and "structural = true" in edited
         status = await call(client, "status")
         assert not status["tools_to_review"][0].get("single_use")
-        assert status["tool_changes"][-1] == {"event": "parameterized", "name": NAME, "added": names, "left": 0,
+        assert status["tool_changes"][0]["parameterization_dropped"] == [{"name": "structural", "ground": "bool"}]
+        assert status["tool_changes"][-1] == {"event": "parameterized", "name": NAME, "added": names, "left": 1,
                                               "state": "stored"}
 
 
@@ -107,7 +108,7 @@ async def test_save_mapping_recovers_on_one_retry_without_replaying_write(monito
     model.turns.extend([{"hang": True}, reply(parameters=PARAMS, leave=[])])
     async with connect(host, accepting([])) as client:
         done = await call(client, "code", **REQUEST)
-        assert done["execution"]["saved_tool"]["parameterized"]["left"] == 0
+        assert done["execution"]["saved_tool"]["parameterized"]["left"] == 1
         assert len(ran(revit)) == 1 and len(model.requests) == 2
         assert model.requests[0] == model.requests[1]
         assert [r["outcome"] for r in host.trace.rows] == ["timeout", "ok"]
@@ -183,7 +184,7 @@ async def test_partial_mapping_preserves_single_use_id(monitored, model, compili
         args = dict(REQUEST, code="var id = new ElementId({source});\n" + BODY,
                     parameters=[dict(name="source", type="int", default=42)])
         saved = (await call(client, "code", **args))["execution"]["saved_tool"]
-        assert saved["single_use"] and saved["parameterized"]["left"] == len(left)
+        assert saved["single_use"] and saved["parameterized"]["left"] == len(left) + 1
         assert (await call(client, "tools", query=NAME))["tools"][0]["single_use"]
 
 
@@ -191,7 +192,7 @@ async def test_partial_mapping_preserves_single_use_id(monitored, model, compili
 @pytest.mark.parametrize("keep_id", [True, False])
 async def test_fixed_id_and_unrelated_literal(monitored, model, compiling, keep_id):
     host = monitored()
-    args = dict(REQUEST, code='var x = new ElementId({source}); return "Roof";',
+    args = dict(REQUEST, code='var x = new ElementId({source}); return document.ActiveView.Name == "Roof";',
                 parameters=[dict(name="source", type="int", default=1234)])
     params = [param("levelName", "string", 1)] if keep_id else []
     model.turns.append(reply(parameters=params, leave=[] if keep_id else [1]))
@@ -207,7 +208,7 @@ async def test_replacement_rechecks_enriched_declaration(monitored, model, level
     host = monitored()
     port, path, folder = install(host)
     original = path.read_bytes()
-    args = dict(EXTEND, code=EXTEND["code"].replace(" + {offset}", " + {offset} + 42 + 55"))
+    args = dict(EXTEND, code="var widthMm = 42; var depthMm = 55;\n" + EXTEND["code"])
     if kind == "limit":
         monkeypatch.setattr(written_code, "MAX_PARAMETERS", len(EXTEND["parameters"]) + 1)
     model.turns.append(reply(parameters=[param("prefix" if kind == "existing" else "extra", "int", 1),
@@ -222,7 +223,7 @@ async def test_replacement_rechecks_enriched_declaration(monitored, model, level
         assert len(ran(revit)) == 1
         if kind == "success":
             assert saved["parameterized"]["added"] == ["extra", "bonus"]
-            assert tool.code_template.endswith("{offset} + {extra} + {bonus} };")
+            assert tool.code_template.startswith("var widthMm = {extra}; var depthMm = {bonus};")
             assert [p["default"] for p in tool.parameters][-2:] == [42, 55]
         else:
             assert "parameterized" not in saved and tool.code_template == args["code"]
@@ -241,7 +242,7 @@ async def test_probe_never_requests_parameters(monitored, model, compiling, revi
 async def test_planner_save_reuses_existing_argument_binding(monitored, model, compiling, revit):
     host = monitored(planner_code=True)
     outline = "1.25,2.75;" * 56
-    args = dict(ARGS, code='// ' + MARK + '\nvar height = 42; return "{prefix}";',
+    args = dict(ARGS, code='// ' + MARK + '\nvar heightMm = 42; return "{prefix}";',
                 parameters=[dict(ARGS["parameters"][0], default=outline)])
     model.turns.extend([tool_turn(("write_code", args)), reply(parameters=[param("count", "int", 1)], leave=[])])
     async with connect(host, accepting([])) as client:

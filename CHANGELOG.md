@@ -4,6 +4,11 @@
 
 ### Changed
 
+- T75 filters proposed parameters by their literal sites and reports up
+  to five dropped names and grounds in `parameterization_dropped`.
+  `harness_code` completes missing base helper calls in `uses` and reports
+  `uses_added`. Document identity guards now flag `scene_default` without
+  changing saved values.
 - T73 wraps long C# lines, flags scene-specific defaults and catches fixed
   IDs and coordinates before review. Tool search shows oversize saves.
   Duplicate checks compare descriptions and past tasks. Review shows why

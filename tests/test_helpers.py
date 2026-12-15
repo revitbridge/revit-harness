@@ -1279,7 +1279,7 @@ async def test_probe_dependency_order_limits_and_errors(server, compiling, revit
 
 
 @pytest.mark.anyio
-async def test_compile_locations_and_missing_hint(server, compiling, revit):
+async def test_compile_locations_after_helper_completion(server, compiling, revit):
     original = revit.handler
     errors = []
 
@@ -1291,11 +1291,13 @@ async def test_compile_locations_and_missing_hint(server, compiling, revit):
     revit.handler = fail
     async with connect(server()) as client:
         count = len(ITEMS["Ft"].body.splitlines())
-        errors.extend([dict(COMPILE_ERROR, line=count + 2), dict(COMPILE_ERROR, line=count + 3, in_wrapper=True)])
+        combined = count + len(ITEMS["Pt"].body.splitlines())
+        errors.extend([dict(COMPILE_ERROR, line=combined + 2), dict(COMPILE_ERROR, line=combined + 3, in_wrapper=True)])
         result = await call(client, "code", **dict(TITLE, code="// Pt(0,0)\r\nreturn Pt(10,20);", uses=["Ft"]))
         data = result["errors"][0]
-        assert result["code"] == "compile_failed" and "Pt" in data["hints"][0] and "uses" in data["hints"][0]
-        assert data["diagnostics"][0].startswith("line 2,") and f"line {count + 3}," in data["diagnostics"][1]
+        assert result["code"] == "compile_failed" and "missing_helpers" not in data
+        assert data["diagnostics"][0].startswith("line 2,") and f"line {combined + 3}," in data["diagnostics"][1]
+        assert ITEMS["Pt"].body in checked(revit)[0]["params"]["code"]
         errors[:] = [dict(COMPILE_ERROR, line=count + 1)]
         result = await call(client, "code", **TITLE, uses=["Pt"])
         assert result["errors"][0]["in_helper"] == "Pt" and "harness defect" in result["text"]
@@ -1382,7 +1384,7 @@ async def test_generalization_changes_library(monitored, model, level_counts, re
     host = monitored()
     old = "// LabelMarker\nreturn ById(document, {source_id})?.Name;"
     new = "return IdOf(document.ActiveView);"
-    model.turns.extend([rewrite(code=new, uses=["IdOf"]), reply(**APPROVE)])
+    model.turns.extend([rewrite(code=new), reply(**APPROVE)])
     async with connect(host, accepting([])) as client:
         result = await call(client, "code", **dict(REQUEST, code=old, parameters=[ID], uses=["ById"]))
         assert result["execution"]["saved_tool"]["single_use"]
