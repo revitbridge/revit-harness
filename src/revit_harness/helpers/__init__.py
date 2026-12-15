@@ -14,12 +14,11 @@ from revit_bridge.capabilities.template import CODE
 from revit_bridge.revit import sandbox
 
 from revit_harness import code_literals
-from revit_harness.helpers.manifest import SHIPPED_BODIES
+from revit_harness.helpers.manifest import REVIEWED, SHIPPED_BODIES
 
 
 MAX_USES = 12
-# Six type/level helpers plus six guide choices resolve to at most 80,989 chars
-# including newlines. With an 8,000-char caller, keep a quarter of the cap free.
+# test_writer_and_twelve_helper_monitor measures a 12-name closure with all source separators.
 EXTRA_CHARS = 112_000
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 _EOL = re.compile(r"\r\n|[\r\n\x85\u2028\u2029]")
@@ -223,7 +222,7 @@ def _library_row(item, full):
     digest = hashlib.sha256(item.body.encode()).hexdigest()
     if full or SHIPPED_BODIES.get(key) != digest:
         return dict(row, body=item.body)
-    effects = catalogue.effects[key]
+    effects = REVIEWED[key][1]
     if effects:
         # Includes the scope of temporary room cleanup and type-wide changes.
         row["returns"] = item.returns

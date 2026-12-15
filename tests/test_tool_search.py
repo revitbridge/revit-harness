@@ -16,7 +16,8 @@ from tests.test_write_code import call
 
 
 SIZE_ADVICE = ("Those card limits apply only in ask mode. Probes allow 24000 characters "
-               "and unattended writes 64000, without line limits.")
+               "and unattended writes 64000, without line limits. Above 120 lines or 8000 characters "
+               "after wrapping, saved tools are callable only unattended until condensed.")
 
 
 def fixture(name):
@@ -42,6 +43,14 @@ def before_t72(tools):
         fields = tool.input_schema["properties"]
         props = tool.output_schema["properties"]
         previous = old.get(tool.name, {}).get("properties", {})
+        if tool.name == "harness_review_tools":
+            assert "designer" in fields.pop("retry")["description"]
+            assert props.pop("retried")["type"] == "array"
+        if tool.name == "harness_code":
+            assert "literal element ids" in fields["code"]["description"]
+            assert "Return measured counts" in fields["parameters"]["description"]
+            assert props.pop("oversize") == {"const": True}
+            assert props.pop("size")["type"] == "object"
         if tool.name == "harness_decline":
             for key in ("reason", "designer_reply", "card_id"):
                 assert fields.pop(key)["description"]
@@ -113,7 +122,10 @@ def before_t72(tools):
             assert "Only task may ask a configured monitor" in tool.description
             tool.description = tool.description.replace("Only task may ask a configured monitor", "No model is asked")
             for key in ("tools", "nearest"):
-                assert props[key]["items"]["oneOf"][0]["properties"].pop("origin")["enum"] == ["builtin", "user"]
+                installed = props[key]["items"]["oneOf"][0]["properties"]
+                assert installed.pop("oversize") == {"const": True}
+                assert installed.pop("size")["type"] == "object"
+                assert installed.pop("origin")["enum"] == ["builtin", "user"]
             assert fields["kind"]["enum"][-3:] == ["tool", "helper", "guide"]
             del fields["kind"]["enum"][-3:]
             fields["kind"]["default"] = "tools"
@@ -175,6 +187,7 @@ def before_t62(tools):
         if tool.name in ("harness_status", "harness_review_tools"):
             fields = props["tools_to_review"]["items"]["properties"]
             assert fields.pop("task") == {"type": "string"}
+            assert fields.pop("scene_default")["items"]["required"] == ["name", "line"]
             assert fields.pop("oversize") == {"const": True}
             assert fields.pop("size")["required"] == ["characters", "lines", "longest_line"]
             if tool.name == "harness_review_tools":

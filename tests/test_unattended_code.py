@@ -7,7 +7,7 @@ import pytest
 
 from revit_harness import cards, generalize, helpers, monitor
 from tests.test_autonomy import AUTO, unattended, unattended_card
-from tests.test_generalize import ARGS, NAME, NEW, mapping, pause, rewrite, wait
+from tests.test_generalize import ARGS, NAME, NEW, pause, rewrite, wait
 from tests.test_grants_and_review import relay
 from tests.test_mcp_server import anyio_backend, connect, server
 from tests.test_monitor import APPROVE, brief, monitored, reply
@@ -23,9 +23,11 @@ async def save(client, model, args=LARGE, *, following=()):
     model.turns.extend([reply(**APPROVE), *following])
     card = await call(client, "code", **args)
     assert card["state"] == "card", card["text"][:400]
+    if len(args["code"]) > 8000:
+        assert card["oversize"] and "only unattended until condensed" in card["text"]
     ids = unattended_card(card)
     done = await call(client, "confirm", **ids, **AUTO)
-    assert done["autonomous"] and done["execution"]["saved_tool"]["saved"], done.get("text", "")[:300]
+    assert done.get("autonomous") and done["execution"]["saved_tool"]["saved"], str({k:v for k,v in done.items() if k not in ("text","card","ask_in_chat")})[:700]
     assert "condens" not in str(done).lower() and "generalized version" not in done["text"]
     return done
 
@@ -83,9 +85,8 @@ async def test_required_code_overflow_fails_closed(monitored, model, level_count
     body = "// LabelMarker\n" + "\t" * 42_000 + "return document.Title;"
     async with connect(monitored()) as client:
         await unattended(client)
-        ids = unattended_card(await call(client, "code", **dict(ARGS, code=body)))
-        blocked = await call(client, "confirm", **ids, **AUTO)
-        assert blocked["code"] == "monitor_rejected" and blocked["reason"] == monitor.TOO_LARGE
+        blocked = await call(client, "code", **dict(ARGS, code=body))
+        assert blocked["code"] == "code_too_long" and "160000" in blocked["text"] and not checked(revit)
         assert not model.requests and not ran(revit)
 
 
@@ -98,7 +99,7 @@ async def test_only_review_describes_unattended_rewrite(monitored, model, level_
     async with connect(host) as client:
         mode = await unattended(client, None)
         if single:
-            model.turns.extend([reply(**APPROVE), mapping()])
+            model.turns.extend([reply(**APPROVE)])
             ids = unattended_card(await call(client, "code", **args))
             done = await call(client, "confirm", **ids, **AUTO)
             assert done["execution"]["saved_tool"]["single_use"]
@@ -109,7 +110,7 @@ async def test_only_review_describes_unattended_rewrite(monitored, model, level_
             assert "condens" not in done["next"] and "generalized version" not in done["text"]
             assert generalize.QUEUE.running.name == NAME
             row, = port.new_tools.pending()
-            assert row["rewrite"] == {"state": "pending"}
+            assert row["rewrite"]["state"] == "pending"
             if not single:
                 assert row["oversize"] and row["size"] == {"characters": len(BODY), "lines": 3, "longest_line": 8502}
             status = await call(client, "status")
@@ -166,8 +167,9 @@ async def test_unavailable_or_failed_rewrite_survives_reconnect(monitored, model
         assert row["oversize"] and row["size"]["lines"] == 122 and "rewrite" not in row
         assert "condensed" not in json.dumps(status).lower() and "generalize_failed" not in str(status)
         review = await call(client, "review_tools")
-        assert review["tools_to_review"][0]["rewrite"] == {"state": "failed", "reason": why}
-        assert ("not configured" if missing else f"failed: {why}") in review["text"]
+        info = review["tools_to_review"][0]["rewrite"]
+        assert info["state"] == "failed" and info["reason"] == ("io" if why == "queue" else why)
+        assert ("not configured" if missing else "permissions" if why == "queue" else "invalid tool") in review["text"]
         assert (await relay(client, keep=[NAME]))["kept"] == [NAME]
         refused = await call(client, "call", tool=NAME, params={})
         assert refused["code"] == "code_too_long" and "120" in refused["text"]

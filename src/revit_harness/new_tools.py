@@ -49,7 +49,7 @@ def discard_action(row):
 
 def review_summary(row, *, review=False):
     result = {key: row[key] for key in ("name", "description", "single_use", "changed_from",
-                                        "oversize", "size", "generalized", "limits") if key in row}
+                                        "oversize", "size", "generalized", "limits", "scene_default") if key in row}
     if review and "rewrite" in row:
         result["rewrite"] = row["rewrite"]
     if row.get("changed_from"):
@@ -289,11 +289,15 @@ class NewTools:
             return self.add_locked(**fields)
 
     def add_locked(self, *, name: str, description: str, task: str, code: str, single_use=False, changed_from=None,
-                   limits=None, file_sha256=None, restore=None, uses=None, size=None):
+                   limits=None, file_sha256=None, restore=None, uses=None, size=None, scene_default=None, rewrite=None):
         """Replace the pending row while holding the same lock as a designer's keep or discard."""
         row = {"name": name, "description": description, "task": task,
                "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                "code_sha256": code_digest(code, uses), "state": "stored"}
+        if scene_default:
+            row["scene_default"] = scene_default
+        if rewrite:
+            row["rewrite"] = rewrite
         if limits is not None:
             row.update(generalized=True, limits=limits)
         if single_use:

@@ -220,9 +220,9 @@ async def test_chat_confirmation_reports_mismatch(server, compiling, revit):
     "new XYZ(1234, -2_000.5, 3000d)", "XYZ(1000,0,0); XYZ(1001,1002,0)",
     "new[] {1234, 5678, 9012}", "double[,] a = {{ 1234, 5678 }, { 9012, 0 }}",
 ])
-def test_single_use_literals_only_without_parameters(body):
+def test_single_use_literals_regardless_of_parameters(body):
     assert hard_coded_targets(body, [])
-    assert not hard_coded_targets(body, ARGS["parameters"])
+    assert hard_coded_targets(body, ARGS["parameters"])
 
 
 @pytest.mark.parametrize("body", [
@@ -239,7 +239,7 @@ def test_no_fixed_targets(body):
 async def test_single_use_review_inspection_keep_and_duplicate_guard(server, compiling, revit):
     host = server()
     args = dict(DELETING, name="aaa_fixed_target", task="Isolate a proprietary fixture",
-                description="Isolates a proprietary fixture.", code="// LabelMarker\nreturn document.GetElement(new ElementId(42));")
+                description="Isolates a proprietary fixture.", code="// LabelMarker\nreturn document.GetElement(new ElementId({id}));")
     async with connect(host, accepting([])) as client:
         done = await call(client, "code", **args)
         assert done["execution"]["success"] and done["new_tools"][0]["single_use"] is True
@@ -254,7 +254,7 @@ async def test_single_use_review_inspection_keep_and_duplicate_guard(server, com
             assert args["name"] not in [r["name"] for r in result["tools"] + result.get("nearest", [])]
         inspected = await call(client, "tools", names=[args["name"]])
         assert inspected["tools"][0]["single_use"] is True
-        for code in (args["code"], args["code"].replace("42", "43")):
+        for code in (args["code"], args["code"] + " // second"):
             proposed = await call(client, "code", **dict(args, name="aaa_other_target", code=code))
             assert proposed["code"] == "ask_in_chat", proposed
         assert (await call(client, "code", **args))["code"] == "name_taken"

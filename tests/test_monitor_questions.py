@@ -396,6 +396,8 @@ async def test_opt_out_omits_guide_context_and_dropped_check_hints(server, compi
     async with connect(host, accepting([])) as client:
         held = await call(client, "code", **dict(ARGS, code="return new XYZ(2200, 3500, 1800);", parameters=[]),
                           expect=LEVELS_UNCHANGED)
+        assert held["code"] == "scene_literal" and "hint" not in held
+        held = await call(client, "code", **ARGS, expect=LEVELS_UNCHANGED)
         assert held["code"] == "agent_review_required"
         assert "hint" not in held and "context" not in held["next"]
 
@@ -457,12 +459,18 @@ async def test_report_bounds_per_connection_and_per_executed_entry(monitored, re
 async def test_reusable_coordinates_rejection_cap_and_designer_override(monitored, model, level_counts, revit):
     host = monitored()
     model.turns.extend([reply(**dict(REJECT, grounds="unsafe_code",
-                                   reason="The saved tool hard-codes XYZ coordinates without parameters."))] * 3)
+                                   reason="The proposed changes use an unfiltered loop over the entire model."))] * 3)
     async with connect(host) as client:
         first = await call(client, "call", **GRID_CALL)
         await call(client, "confirm", **card_ids(first), **CONVERSATION)
+        raw = "// LabelMarker\nvar p = new XYZ(1200, 2200, 3300);\nreturn p.X;"
+        refused = await call(client, "code", **dict(ARGS, code=raw, parameters=[]),
+                             expect=LEVELS_UNCHANGED, context=ACCOUNT)
+        assert refused["code"] == "scene_literal" and not model.requests and not ran(revit)
+        assert all(value in refused["text"] for value in ("line 2", "1200", "2200", "3300"))
+        # A refusal before review does not count towards the three monitor rejections.
         for i in range(4):
-            code = f"// LabelMarker\nvar p = new XYZ({1200 + i}, 2200, 3300);\nreturn p.X;"
+            code = f"// LabelMarker\nvar p = new XYZ({120 + i}, 220, 330);\nreturn p.X;"
             held = await call(client, "code", **dict(ARGS, code=code, parameters=[]),
                               expect=LEVELS_UNCHANGED, context=ACCOUNT)
             assert held["code"] == "monitor_rejected" and not ran(revit)
@@ -470,7 +478,7 @@ async def test_reusable_coordinates_rejection_cap_and_designer_override(monitore
                 assert held["grounds"] == "unsafe_code"
                 data = brief(model.requests[-1])
                 assert data[monitor.ACCOUNT] == ACCOUNT and data["saving_as_tool"]
-                assert data["flagged"] == [{"line": 2, "literals": [str(1200 + i), "2200", "3300"]}]
+                assert data["flagged"] == [] and not data["single_use"]
         assert len(model.requests) == 3 and "designer must decide" in held["next"] and "ask_options" in held["next"]
         assert [o["decision"] for o in held["ask_options"]] == ["once", "decline"]
         model.turns.append(reply(parameters=[], leave=[1, 2, 3]))

@@ -19,7 +19,7 @@ from tests.test_mcp_server import anyio_backend, connect, server
 from tests.test_monitor import APPROVE, REJECT, brief, monitored, reply
 from tests.test_parameterize import param
 from tests.test_probe import TITLE, dry_runs
-from tests.test_generalize import mapping, rewrite, wait
+from tests.test_generalize import ID, rewrite, wait
 from tests.test_write_code import ARGS, LEVELS_UNCHANGED, call, checked, compiling, level_counts, ran
 
 
@@ -59,6 +59,7 @@ def test_monitor_effects_cover_every_shipped_model_edit():
         row = helpers.library(source.pins)[LIBRARY][-1]
         assert (row["name"], row["version"]) == key
         assert "body" not in row and row["sha256"] == SHIPPED_BODIES[key]
+        assert tuple(row["effects"]) == helpers.catalogue.effects[key]
         assert set(row["effects"]) == edits.get(key, set()), key
         if re.search(r"\.(?:New\w+|CopyElements?|MoveElements?|Duplicate|Set\w*)\s*\(|\.Curve\s*=(?!=)", item.body):
             assert "write" in row["effects"], key
@@ -1361,15 +1362,15 @@ async def test_parameterization_review_and_replacement(monitored, model, level_c
 @pytest.mark.anyio
 async def test_generalization_changes_library(monitored, model, level_counts, revit):
     host = monitored()
-    old = "// LabelMarker\nreturn ById(document, 7001)?.Name;"
+    old = "// LabelMarker\nreturn ById(document, {source_id})?.Name;"
     new = "return IdOf(document.ActiveView);"
-    model.turns.extend([mapping(), rewrite(code=new, uses=["IdOf"]), reply(**APPROVE)])
+    model.turns.extend([rewrite(code=new, uses=["IdOf"]), reply(**APPROVE)])
     async with connect(host, accepting([])) as client:
-        result = await call(client, "code", **dict(REQUEST, code=old, uses=["ById"]))
+        result = await call(client, "code", **dict(REQUEST, code=old, parameters=[ID], uses=["ById"]))
         assert result["execution"]["saved_tool"]["single_use"]
         name = REQUEST["name"]
         assert (await wait(client, name))["version"] == "1.1.0"
-        writer = json.loads(model.requests[1]["messages"][1]["content"])
+        writer = json.loads(model.requests[0]["messages"][1]["content"])
         assert writer["code"] == old and [h["name"] for h in writer[LIBRARY]] == ["ById"]
         assert writer[LIBRARY][0]["body"] == ITEMS["ById"].body
         review = brief(model.requests[-1])
@@ -1405,7 +1406,10 @@ async def test_writer_and_twelve_helper_monitor(monitored, model, level_counts, 
     names = ["OuterBoundary", "SplitRegion", "CircuitLoops", "AlignCurves", "OffsetLoopEach", "SharedEdges",
              "SegmentCrossings", "RayHits", "MinAreaRect", "GeometryPoints", "CleanLoop", "FacesAlong"]
     functions = helpers.catalogue.resolve(names)
-    room = cards.COMBINED_CHARS - len(helpers.Source("", functions).code)
+    library_size = len(helpers.Source("", functions).code)
+    assert library_size == 100_283 == sum(len(h.body) + 1 for h in functions)
+    assert library_size <= helpers.EXTRA_CHARS
+    room = cards.COMBINED_CHARS - library_size
     assert cards.CODE_CARD_CHARS <= room < cards.CODE_PROBE_CHARS
     async with connect(host, accepting([])) as client:
         at_limit = await call(client, "code", **dict(TITLE, uses=names, code=full_body(code, room)))
@@ -1424,7 +1428,8 @@ async def test_writer_and_twelve_helper_monitor(monitored, model, level_counts, 
         assert {r["name"] for r in data[LIBRARY]} == set(spec.save.uses)
         assert all("body" not in r for r in data[LIBRARY])
         writer = json.loads(messages(spec, {}, [])[1]["content"])
-        assert writer["helpers"] == [h.row() for h in ITEMS.values()]
+        assert {h.name for h in functions} <= {h["name"] for h in writer["helpers"]}
+        assert len(writer["helpers"]) <= len(functions) + 6
         assert writer[LIBRARY] == [dict(h.row(), body=h.body) for h in functions]
         assert not writer["flagged_lines"]
 

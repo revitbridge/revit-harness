@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from revit_harness import generalize_store as disk, written_code
 from revit_harness.cards import unattended_code
 from revit_harness.code_checks import change_counts
-from revit_harness.generalize_checks import Failed, choose_writer, clean_result, verify
+from revit_harness.generalize_checks import WRITER_TOKENS, Failed, choose_writer, clean_result, verify
 from revit_harness.generalize_progress import Progress
 
 
@@ -89,9 +89,24 @@ class Job:
         self.followup = self.finishing = self.sent = False
         self.dispatched = False
         self.example = self.task = self.cancelled = None
-        self.check = "writer"
+        self.shown = None
+        self.retried = False
+        self.check = "provider_error"
         self.details = {}
-        self.progress = self.estimate()
+        self.progress = self.estimate() if writer else None
+
+    def metrics(self):
+        if not self.writer:
+            return {"via": None, "model": None, "ms": 0}
+        return {"via": self.writer.via, "model": self.progress.model,
+                "ms": int(1000 * (self.progress.clock() - self.progress.started))}
+
+    def inputs(self):
+        return {"stamp": self.stamp.model_dump(), "document": self.spec.snapshot_document_id,
+                "body": self.spec.action.code, "expect": [e.model_dump() for e in self.spec.expect],
+                "execution": {"result": self.result, "changes": self.changes, "evidence_id": self.evidence_id},
+                "probes": self.probes, "unattended": self.unattended, "retried": self.retried,
+                "second": self.example}
 
     def estimate(self):
         target = self.writer.target
@@ -101,7 +116,7 @@ class Job:
                         monitor=getattr(self.h.ports.models, "monitor_configured", False))
 
     def record(self, **fields):
-        row = {"name": self.name, "state": "stored", "version": self.stamp.version, "via": self.writer.via,
+        row = {"name": self.name, "state": "stored", "version": self.stamp.version, **self.metrics(),
                "progress": self.progress.snapshot(), **fields}
         if not self.unattended or fields.get("check") == "dry_run_not_rolled_back":
             self.revit.new_tools.changes.append(row)
@@ -112,8 +127,8 @@ class Job:
             await asyncio.sleep(HEARTBEAT_SECONDS)
             try:
                 await asyncio.to_thread(disk.update_stage, self)
-            except (Failed, OSError):
-                self.stop("superseded")
+            except (Failed, OSError) as exc:
+                self.stop("io" if isinstance(exc, OSError) else "superseded")
                 return
 
     def check_cancelled(self):
@@ -152,11 +167,13 @@ class Job:
         except asyncio.CancelledError:
             failure = "cancelled"
         except TimeoutError:
-            failure = "timeout"
+            failure = "provider_error"
+        except OSError:
+            failure = "io"
         except Failed as exc:
             failure = str(exc)
         except Exception:
-            failure = self.check
+            failure = "provider_error" if self.check == "writer" else self.check
         if failure == "dry_run_not_rolled_back":
             QUEUE.halt()
             instruction = "Include this in the final report." if self.unattended else "Tell the designer."
@@ -171,8 +188,9 @@ class Job:
         await asyncio.gather(self.heartbeat, return_exceptions=True)
         try:
             fields = await asyncio.to_thread(disk.finish, self, outcome, failure)
-        except Exception:
-            fields = {"event": "generalize_failed", "check": "publication"}
+        except Exception as exc:
+            reason = "io" if isinstance(exc, OSError) else "publication"
+            fields = {"event": "generalize_failed", "check": reason, "cause": disk.failed(reason)["cause"]}
         follow = fields.pop("followup", False)
         self.progress.history.finish(fields["event"] == "generalized")
         self.progress.enter("finished")
@@ -192,11 +210,12 @@ class Job:
 
 
 async def shutdown(state):
-    while state.jobs:
-        jobs = tuple(state.jobs)
-        for job in jobs:
-            job.stop("cancelled")
-        await asyncio.gather(*(job.task for job in jobs), return_exceptions=True)
+    jobs = tuple(state.jobs)
+    for job in jobs:
+        job.stop("cancelled")
+    if jobs:
+        # Never cancel a dispatched rollback check. An interrupted process leaves its durable claim.
+        await asyncio.wait([job.task for job in jobs], timeout=1)
 
 
 class Request:
@@ -244,22 +263,60 @@ class Request:
                 "options": {"wait": OPTIONS["wait"]} if listing else OPTIONS,
                 "next": ("Call the published tool with harness_call when needed. " + OPTIONS["wait"]) if listing else NEXT}
 
+    async def recover(self):
+        try:
+            rows = await asyncio.to_thread(disk.reconcile, self.host.h.ports.revit)
+            for row in rows:
+                if len(QUEUE.waiting) >= 3:
+                    break
+                await self.retry(row, automatic=True)
+        except (OSError, ValueError):
+            self.host.output.diagnostic("Could not reconcile pending tool rewrites. Check the review store.")
+
+    async def retry(self, row, *, automatic=False):
+        if not self.host.generalize or QUEUE.halted or not row.get("retry_inputs"):
+            return False
+        data = row["retry_inputs"]
+        token = unattended_code.set(bool(data.get("unattended")))
+        try:
+            writer = await choose_writer(self.host.h.ports.models, None if unattended_code.get() else self.sampling)
+            if not writer:
+                return False
+            spec, stamp, template = await asyncio.to_thread(disk.restore, self.host.h.ports.revit, row)
+            options = dict(session_id=secrets.token_hex(16), turn=1, author_template=template,
+                           profile=self.host.h.profile.name, budget=self.host.h.options.monitor_budget)
+            async with self.host.h.bound():
+                job = Job(self, writer, spec, stamp, data["execution"], data["probes"], options)
+            job.example = data.get("second")
+            job.shown = row
+            job.retried = automatic or data.get("retried", False)
+            return await self.queue(job)
+        except (ValueError, OSError, TypeError, KeyError, AttributeError):
+            return False
+        finally:
+            unattended_code.reset(token)
+
     async def submit(self, spec, stamp, execution, probes, options):
         if not stamp:
             return False
-        writer = None
+        job = None
         if self.host.generalize and spec.expect and not QUEUE.halted:
             writer = await choose_writer(self.host.h.ports.models, None if unattended_code.get() else self.sampling)
-        if not writer or QUEUE.halted:
-            if unattended_code.get():
-                reason = ("generalization_stopped" if QUEUE.halted else "disabled" if not self.host.generalize else
-                          "missing_expect" if not spec.expect else "writer_not_configured")
-                await asyncio.to_thread(disk.unavailable, self.host.h.ports.revit, spec.save.name, stamp, reason)
+            job = Job(self, writer, spec, stamp, execution, list(self.state.probes) or probes, options)
+        if job is None or not job.writer or QUEUE.halted:
+            reason = ("generalization_stopped" if QUEUE.halted else "disabled" if not self.host.generalize else
+                      "missing_expect" if not spec.expect else "writer_not_configured")
+            await asyncio.to_thread(disk.unavailable, self.host.h.ports.revit, spec.save.name, stamp, reason, job)
             return False
-        job = Job(self, writer, spec, stamp, execution, probes, options)
-        if not await asyncio.to_thread(disk.claim, job):
-            if job.unattended:
-                await asyncio.to_thread(disk.unavailable, job.revit, job.name, stamp, "queue")
+        return await self.queue(job)
+
+    async def queue(self, job):
+        try:
+            if not await asyncio.to_thread(disk.claim, job):
+                return False
+        except OSError:
+            await asyncio.to_thread(disk.unavailable, job.revit, job.name, job.stamp, "io", job)
+            job.record(event="generalize_failed", check="io", cause="io")
             return False
         self.state.jobs.add(job)
         QUEUE.enqueue(job)

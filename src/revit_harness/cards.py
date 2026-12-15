@@ -42,7 +42,8 @@ VALUE_LIMITS = (f"Parameter defaults and supplied values take up to {VALUE_CHARS
 CODE_LIMITS = (f"Written C# allows up to {CODE_CARD_LINES} lines, {CODE_CARD_CHARS} characters "
                f"and {CODE_LINE_CHARS} characters per line.")
 UNATTENDED_LIMITS = (f"Unattended mode allows up to {CODE_UNATTENDED_CHARS} characters of written C# "
-                     "without line limits.")
+                     "without line limits. Above 120 lines or 8000 characters after wrapping, a saved tool "
+                     "is callable only unattended until condensed.")
 WRITTEN_BY_MODEL = "Written by the model"
 CODE_DELETES = "This code deletes"
 CODE_OPAQUE = "This code calls by name at run time: the harness cannot read through it"

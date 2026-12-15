@@ -17,10 +17,10 @@ To find out whether an install works, run `revit-harness doctor` (see [Verify an
 | Chat approval, unattended mode with the monitor, mode choice at startup, designer review of tools | in this branch, tested | Unattended runs on one desktop client that shows no forms | The harness cannot prove a chat-relayed reply came from the designer. The client chooses the mode. The new startup exchange and form clients are covered by tests only. |
 | Base helpers (catalogue and pins) | in this branch, tested | Checks pass on Revit 2026 (2026.5) | Revit 2024 and 2025 not verified |
 | Base geometry helpers | in this branch, tested | 29 real-machine checks passed on Revit 2026.5. Revit 2024 and 2025 compile only. | `RayHits` depends on the 3D view's visibility. `RegionBoolean` uses Revit's solid booleans and advises `AlignCurves` on failure. `SegmentCrossings` handles lines only. `ScreenMap` needs the view open in a window. |
-| Room, face and plan circuit loops, offsets | in this branch, tested | Earlier checks passed on Revit 2026.5 | Stepped offsets and non-overlapping slabs still need a real fixture run. Merge verified only with a room separation line in the project. Plan topology misses elements created in the same uncommitted change. |
+| Room, face and plan circuit loops, offsets | in this branch, tested | The `SlabRegions` helper check and two runs producing seven non-overlapping slabs passed on Revit 2026.5 | `SlabRegions` and `BoundaryOffsetsMm` remain experimental by owner decision. Stepped offsets still need a fixture run. Merge verified only with a room separation line in the project. Plan topology misses elements created in the same uncommitted change. |
 | Outer-boundary helpers (`UnionStatus`, `OuterBoundary`, `PlanFootprint`, `ElementSolids`, `LinkedElements`) | experimental, advice only | Reliable only for a plain ring of walls and columns | Unreliable with interior partitions, U or courtyard plans and wall-to-column gaps. Linked models not verified (no linked test model). |
 | Revit dialogs read from outside the process and answered under a grant | in this branch, tested | Fake windows only | No real dialog verified. The known dialog table covers the save reminder in English and Chinese. |
-| Background rewrite of single-use tools (`generalize`) | in this branch, not verified | - | No real run |
+| Background rewrite of single-use and oversize tools (`generalize`) | tested with simulated replies | One real attempt ended at the writer output limit | No successful real rewrite yet |
 | Guides | advice only | - | Advisory text for the calling agent, including `outer-boundary` |
 
 ## Install
@@ -719,7 +719,12 @@ or specify `string`, `double`, `int` or `bool`. The harness accepts `str`,
 Put a list in one string. Only numeric lengths take `unit` (`mm`, `m`, `feet`).
 For areas, volumes, angles and counts, omit `unit` and use names such as
 `min_void_m2` and `angle_deg`. Every default counts as the agent's.
-The harness ignores `derived` on written code, including probes.
+The harness reports unused fields in `ignored`. Written code ignores
+`derived`. Probes also ignore `name`, `description`, `considered`, `expect`,
+`replaces` and `context`.
+Return measured counts and areas. Avoid asserting them through parameter
+defaults. A default used only to check a model measurement is flagged in
+`scene_default` with the parameter name and guard line. Its value is preserved.
 
 In `run`, `chat`, `bench` and `mcp --route delegate`, harness-written code is
 enabled when the profile and add-in support it. With the default settings
@@ -812,6 +817,11 @@ whose current template matches its recorded SHA-256, and
 knows the tool uses `harness_tools` and `harness_call` and never waits on the
 planner.
 
+A lookup or `harness_call` ignores a carried-over `session_id`.
+`harness_tools` and `harness_confirm` ignore `on_generalizing`.
+`harness_answer` uses `answers` (including integer option numbers) and
+ignores `designer_reply`. These fields appear in `ignored`.
+
 On one MCP connection you can issue lookups and reads together. Revit reads
 and probes run in arrival order while a mode choice is pending. Writes,
 confirmations, mode changes and tool reviews share a separate queue.
@@ -833,7 +843,10 @@ For a rollback read, set `probe: true` and give `task` and `code`. Results
 are cut at 20,000 characters. Probes check executable tokens for document
 deletion and effects that can outlive rollback, including file and process
 access, saving and exporting. A `probe_refused` result names the token and
-line. Sandbox review and compile checks still apply.
+line. Sandbox review and compile checks still apply. For probes and
+rewrite checks, only the exact shipped `CircuitLoops` v1 and v2 pins may
+delete their temporary room. A published tool using them still needs a
+careful card.
 
 Before writing a geometry algorithm, use `harness_tools` with `kind: helpers`.
 Omit `limit` and `detail` to see every name, group and one-line summary.
@@ -848,8 +861,9 @@ combinations and when to write your own code.
 Combined source counts each resolved helper once. The limit is 120,000
 characters for ask mode and probes, and 176,000 for unattended writes.
 Both write limits leave 112,000 characters for helpers at maximum caller size.
-`OuterBoundary` v7 and its dependencies take 28,392 characters including
-the eight separating newlines. If combined code is too long, `code_too_long`
+`OuterBoundary` v7 with `UnionStatus` v8 and its other dependencies takes
+28,413 characters including eight separating newlines. The largest current
+12-name combination takes 100,283 characters including separators. If combined code is too long, `code_too_long`
 lists the helper body sizes, largest first.
 
 For a whole slab, see the advisory `outer-boundary` guide in
@@ -958,9 +972,11 @@ Before any card the harness checks, in this order:
    120 lines, 8,000 characters and 400 characters per line. Probes allow
    24,000 characters and unattended writes allow 64,000, both without line
    limits. A `code_too_long` refusal identifies the mode and limit.
-   The monitor measures the complete brief including escapes, numbering
-   and helper evidence. It drops optional history first and rejects the
-   write if required content still exceeds 160,000 characters.
+   In unattended mode the harness measures the required monitor evidence
+   before compilation, including escapes, line numbers, helper evidence and
+   the flagged lines. It reports the measured size above 120,000 characters.
+   The full monitor limit is 160,000 characters. Optional history drops first.
+   Rewrite review must fit both the original and the proposed body.
    Line numbers and limits
    follow C# newlines (CRLF, CR, LF, NEL, line separator and paragraph separator).
    Form feed, vertical tab and U+001C through U+001E appear escaped on their source line.
@@ -976,11 +992,22 @@ Before any card the harness checks, in this order:
    The saved pack uses the declared placeholders for later calls.
 3. The bridge's sandbox review of the saved pack rendered with its defaults
    and of the first-run body when its rendering differs.
-4. The duplicate guard checks existing names and compares code with
-   whitespace collapsed. To extend a user tool, use `replaces` and `expect`.
-   The harness looks for candidates with `match_tool`, `search` and shared
-   words. It returns the names and descriptions of missing candidates
-   so you can add them to `considered`.
+4. A tool to be saved must select by name, level or category read from the
+   model. `scene_literal` identifies fixed element IDs and coordinate groups
+   before a monitor call. Use `LevelByName`, `TypeByName`, `MaterialByName`,
+   a declared input or a value read in this code. Probes are exempt.
+   The duplicate guard checks names and identical code with whitespace
+   collapsed. It ranks descriptions against descriptions and tasks against
+   saved queries using BM25, including adjacent Chinese character pairs.
+   A monitor can judge a candidate `same`, `new` or `extension`. For `same`
+   use the existing tool or explain in `considered` why it cannot do the job.
+   `new` accounts for the compared tools. A suggested extension that fails
+   the compatibility checks can proceed under its own new name.
+   To explicitly extend a user tool, pass its name as `harness_code.replaces`,
+   omit `name` and supply `expect`. Preserve parameter names, types and units.
+   Give new parameters defaults. An incompatible explicit replacement fails.
+   After a checked success the old version is archived and the minor version
+   advances. Review the new version even if you kept its predecessor.
 5. A compile check in Revit that runs nothing. An add-in that cannot compile
    without running gets no `write_code`, and `harness_code` is refused.
 
@@ -996,7 +1023,14 @@ spaces, its one-based number right-aligned to the width of the last number,
 a colon and a space, as in `  12: return count;`. A wrapped line continues
 with four spaces, a vertical bar and a space (`    | `). Only the first
 segment has a number. Tabs expand to four-column stops for display.
-`spec.action.code` carries the executed body with its original whitespace.
+`spec.action.code` carries the actual first-run body. In unattended mode,
+before rendering, the harness can split lines over 400 characters between
+C# tokens if the tokens stay identical and the result fits the ask limits.
+It never splits a literal, comment or interpolation. Compilation, the source
+hash and execution use the rendered body with the exact helper pins. Saving
+can also wrap the template after verifying the first-run tokens. The pack
+stores that template with declared placeholders, escaped braces and pins.
+A save never changes the execution record.
 Code excerpts in agent review use the same numbering. Code that may delete
 also shows `This code deletes`. Code that calls by name at run time (reflection, a
 delegate made from a name, an expression tree, `dynamic`, a Revit command
@@ -1021,19 +1055,31 @@ execution report stands and names the failure. The terminal chat prints the
 same line and has no review step of its own; the MCP tool
 `harness_review_tools` is where the designer keeps or discards new tools.
 
-An unattended save above any ask limit carries `oversize: true` and the
-character count, line count and longest line in the review list and
-`unattended_report`. Keeping it preserves the tool. To run it in ask mode,
-first publish a version that fits the card.
+Only a save over 120 lines or 8,000 characters after wrapping counts as
+`oversize`. The unattended proposal, `harness_tools`, duplicate candidates,
+review and `unattended_report` show `oversize: true` and `size` with
+`characters`, `lines` and `longest_line`. It is callable only unattended until
+condensed. An indivisible line over 400 still fails ask display checks.
+A numeric default used as an element ID makes the tool `single_use` even
+with other parameters. Optional parameterization runs only for scene inputs.
+`tool_changes` reports `parameterization` as `applied`, `nothing_to_add` or
+`not_proven_equal`. The last outcome keeps the original template.
 
-For an oversize or single-use unattended save, the background writer queues
-a rewrite when configured. Unattended jobs use the configured writer
-and the same code limits without requesting client sampling.
-You can continue using the original in unattended
-mode. Check `harness_review_tools` for progress, an unavailable writer, a
-failure reason or a checked proposal. Even after monitor approval, only
-the designer's `accept_generalized` publishes the proposal. The new version
-then awaits a keep or discard decision.
+With a passing `expect` and an available writer, a single-use or oversize
+save can queue a rewrite. If only size matters, the writer just condenses
+the code. Unattended jobs skip client sampling. Their checked proposals
+require the designer's `accept_generalized` even with monitor approval.
+The new version then awaits a keep or discard decision.
+
+Check `harness_review_tools` for progress and next steps, including unattended
+failures. The `rewrite` row reports `state`, writer route `via`, `model` and
+elapsed `ms`. A failure includes `reason` and a `cause` of `output_cut`,
+`provider_error`, `invalid_reply`, `io`, `brief_too_large` or `refused_check`.
+A restart can retry a cancelled job, a cut or a provider failure once.
+In ask mode the designer can choose `retry: ["tool_name"]` for a failed
+job with saved inputs. The result lists jobs queued in `retried`.
+Recovery requires the same saved pack and checks the original document
+before a rollback probe. It never repeats the original write.
 
 Set `write_code: false` on a profile to turn both routes off for it: the
 planner then gets neither `write_code` nor `no_tool_fits`.

@@ -167,7 +167,7 @@ DELEGATE_HOST_FAILURES = frozenset({
     "turn_error", "views_read_failed",
 })
 DELEGATE_RETRY = frozenset({
-    "tool_changed", "tool_generalizing",
+    "tool_changed", "tool_generalizing", "scene_literal",
     "approval_mode_pending", "approval_mode_unanswered", "card_changed", "document_changed", "form_changed",
     "expect_required", "form_limit", "images_disabled", "invalid_answers", "invalid_approval_reply", "invalid_arguments",
     "invalid_message", "invalid_spec", "lean_needs_person", "no_open_form", "selection_changed",
@@ -231,7 +231,9 @@ HELPER_ADVICE = "Base helpers for written code: harness_tools with kind helpers.
 HELPER_DESCRIPTION = ("List base helpers with harness_tools (kind helpers) and call one by putting only "
                       "its name in uses.")
 CODE_SIZE_ADVICE = (f"Those card limits apply only in ask mode. Probes allow {CODE_PROBE_CHARS} characters "
-                    f"and unattended writes {CODE_UNATTENDED_CHARS}, without line limits.")
+                    f"and unattended writes {CODE_UNATTENDED_CHARS}, without line limits. "
+                    "Above 120 lines or 8000 characters after wrapping, saved tools are callable only unattended "
+                    "until condensed.")
 BATCH_EXPECT = "Put expect inside each writing user tool entry of calls. Built-in tools ignore it."
 EXPECT_USAGE = ("For written code and writing user tools, include expect under conversation or project grants "
                 "for every change and under autonomy. Every replaces needs expect. A background rewrite is queued "
@@ -457,6 +459,7 @@ class OperatingMode:
 @dataclass(eq=False)
 class ApprovalConversation:
     jobs: set = field(default_factory=set)
+    probes: deque = field(default_factory=lambda: deque(maxlen=5))
     background_notice: str | None = None
     choices: set = field(default_factory=set)
     matches: dict = field(default_factory=dict)
@@ -599,7 +602,9 @@ def sampling_writer(ctx):
     async def sample(messages):
         user = types.SamplingMessage(role="user", content=types.TextContent(text=messages[1]["content"]))
         result = await send(messages=[user], system_prompt=messages[0]["content"], include_context="none",
-                            max_tokens=8192)
+                            max_tokens=generalize.WRITER_TOKENS)
+        if getattr(result, "stop_reason", None) in ("maxTokens", "max_tokens", "length"):
+            raise generalize.Failed("output_cut")
         return result.content.text
     return sample
 
@@ -855,6 +860,7 @@ class ReviewTools(Arguments):
 
     keep: list[str] | None = Field(None, description="Names the designer keeps. Used only when the client cannot show the form.")
     discard: list[str] | None = Field(None, description="Names the designer discards. Used only when the client cannot show the form.")
+    retry: list[str] | None = Field(None, description="Failed rewrites the designer chooses to retry in ask mode.")
     accept_generalized: list[str] | None = Field(None, description="Generalized proposals the designer accepts. "
                                                  "Used only when the client cannot show the form.")
 
@@ -1057,6 +1063,7 @@ MODE_OFFER = {"mode_notice": {"type": "string", "maxLength": 600}, "mode_ticket"
               "mode_pending": {"type": "boolean"}}
 PENDING_TOOLS = {"type": "array", "items": {**TOOL_ROWS["items"], "properties": {
     **TOOL_ROWS["items"]["properties"], "task": {"type": "string"}, "oversize": {"const": True},
+    "scene_default": {"type": "array", "items": {"type": "object", "required": ["name", "line"]}},
     "size": {"type": "object", "required": ["characters", "lines", "longest_line"],
              "properties": {key: {"type": "integer"} for key in ("characters", "lines", "longest_line")}}}}}
 
@@ -1199,6 +1206,8 @@ def input_contract(model, schema, *, frozen, chat):
     Keep the legacy direct opt-out catalogue byte-compatible."""
     fields = schema["properties"]
     if frozen:
+        if model is ReviewTools:
+            fields.pop("retry", None)
         # Restore Pydantic's key order too. Clients cache the serialized declaration.
         if "context" in fields and model is not Request:
             fields["context"] = dict(sorted({**fields["context"], "maxLength": CONTEXT_CHARS}.items()))
@@ -1247,7 +1256,8 @@ def input_contract(model, schema, *, frozen, chat):
                                             f"and {BATCH_RESULT_CHARS:,} per batch. Put task and context at the top level.")
         schema["$defs"]["BatchCall"]["properties"]["expect"]["description"] = EXPECT_USAGE
     if model is Code:
-        fields["code"]["description"] += " " + HELPER_NAMES
+        fields["code"]["description"] += (" In saved tools select by name, level or category read from the "
+                                            "model and never use literal element ids or coordinates. " + HELPER_NAMES)
         for key in ("name", "description", "considered"):
             fields[key]["description"] += " (required unless probe: true)"
         fields["name"]["description"] += " Omit when using replaces."
@@ -1268,6 +1278,7 @@ def input_contract(model, schema, *, frozen, chat):
                 "unit": {"type": "string", "enum": ["mm", "m", "feet"], "description": written_code.UNIT_HELP},
             }}, description=(
                 f"Up to {written_code.MAX_PARAMETERS} parameters. Every parameter needs a default for this run. "
+                "Return measured counts. Do not assert them through defaults. "
                 + CODE_DEFAULTS + " Use string, double, int or bool. Also accept number, float, integer, boolean, "
                 "long and int64 (int), str (string). Omit type to infer it from the JSON default. Put lists in one "
                 "string. " + written_code.UNIT_HELP + " " + ASCII_RULE + " " + VALUE_LIMITS))
@@ -1479,8 +1490,16 @@ class MCPHost:
             self.unattended_clients.clear()
         self.server = Server("revit-harness", version=__version__,
                              instructions=instructions_for(self.route, self.chat_approval),
-                             on_list_tools=self.list_tools, on_call_tool=self.call_tool, lifespan=approval_conversation,
+                             on_list_tools=self.list_tools, on_call_tool=self.call_tool, lifespan=self.lifespan,
                              on_roots_list_changed=roots_changed)
+
+    @asynccontextmanager
+    async def lifespan(self, server):
+        async with approval_conversation(server) as state:
+            request = generalize.Request(self, state, None)
+            with request.bound():
+                await request.recover()
+            yield state
 
     @property
     def granted_runs(self):
@@ -1829,6 +1848,10 @@ class MCPHost:
                                        {"required": ["text", "mode_notice", "mode_ticket", "mode_pending"]}]
             if self.chat_approval and model in (Mode, Status):
                 props.update(MODE_FIELDS)
+            if not frozen and model is Code:
+                props.update(oversize={"const": True}, size={"type": "object"})
+            if not frozen and issubclass(model, ReviewTools):
+                props.update(retried=NAMES)
             if model is ChatReviewTools:
                 rows = PENDING_TOOLS["items"]
                 props.update(review_ticket={"type": "string"},
@@ -1856,7 +1879,10 @@ class MCPHost:
                                          "group": {"type": "string"}}}
                 for key in ("tools", "nearest"):
                     rows = props[key]
-                    kinds = [rows["items"]["oneOf"][0], helper]
+                    installed = rows["items"]["oneOf"][0]
+                    installed = {**installed, "properties": {**installed["properties"],
+                                 "oversize": {"const": True}, "size": {"type": "object"}}}
+                    kinds = [installed, helper]
                     if self.guide_catalogue:
                         kinds.append(GUIDE_ROW)
                     props[key] = {**rows, "items": {"oneOf": kinds}}
@@ -2015,7 +2041,7 @@ class MCPHost:
             if state.mode.name == "unattended" and (
                 model in (Dialog, ChatConfirm, ChatReviewTools) and "designer_reply" in supplied_args
                 or model is ChatConfirm and supplied_args.get("designer_decision") in ("once", "conversation")
-                or model is ChatReviewTools and any(supplied_args.get(k) for k in ("keep", "discard", "accept_generalized"))
+                or model is ChatReviewTools and any(supplied_args.get(k) for k in ("keep", "discard", "accept_generalized", "retry"))
             ):
                 if model is ChatConfirm and isinstance(supplied_args.get("session_id"), str):
                     session_id = supplied_args["session_id"]
@@ -3185,6 +3211,9 @@ class MCPHost:
             if checks := (result.get("execution") or {}).get("checks"):
                 result["checks"] = checks
             if card := result.get("card"):
+                if size := self.asking.get().get("proposal_size"):
+                    if "execution" not in result:
+                        result.update(oversize=True, size=size)
                 if (self.previous_failures and "dropped_checks" not in self.asking.get()
                         and isinstance(args, (Call, Code, Request, Answer)) and result["state"] == "card"):
                     # Planner and batch proposals can return before a confirmation prompt.
@@ -3234,8 +3263,8 @@ class MCPHost:
                     self.output.diagnostic(AUTONOMY_NOTICE)
                 if ran and result.get("autonomous"):
                     saved = result.get("execution", {}).get("saved_tool", {})
-                    if saved.get("oversize") and (row := self.asking.get().get("code_run")):
-                        row.update(oversize=True, size=saved["size"])
+                    if row := self.asking.get().get("code_run"):
+                        row.update({key: saved[key] for key in ("oversize", "size", "scene_default") if key in saved})
                     ctx.lifespan_context.autonomy_runs.append({
                         **self.asking.get()["run"], "session_id": sid, "success": success,
                         "autonomy_policy": result["autonomy_policy"], "monitor_reason": result.get("monitor_reason", ""),
@@ -3401,6 +3430,8 @@ class MCPHost:
                 active = generalize_store.active(revit.store, tool.name)
                 state = "generalizing" if active and not active.get("unattended") else "stored"
                 row.update(state=state, version=tool.version)
+                if not getattr(tool, "helper_error", None):
+                    row.update(written_code.size_fields(tool))
             elif args.wait_s:
                 row.update(state="stored", version=tool.version)
             if brief:
@@ -3920,6 +3951,11 @@ class MCPHost:
             if prompt is None:
                 return "prompt_unsafe"
             code = isinstance(spec, CodeSpec)
+            if code and unattended_code.get() and not spec.generalizing:
+                template = session.author_template or spec.save.code_template
+                if warning := written_code.size_warning(template, spec.action.code):
+                    prompt += "\n" + warning
+                    box["proposal_size"] = written_code.card_size(template, spec.action.code)
             bound_prompt(prompt, code=code)
             tool = ("open_view" if isinstance(spec, OpenViewSpec) else spec.save.name if code
                     else str(spec.execution_projection()["tool"]))
@@ -4649,15 +4685,35 @@ class MCPHost:
                 size = row["size"]
                 parts.append(f"Oversize: {size['characters']} characters, {size['lines']} lines, "
                              f"longest line {size['longest_line']}. Cannot run in ask mode.")
+            if row.get("scene_default"):
+                parts.append("Check scene defaults " + ", ".join(
+                    f"{d['name']} on line {d['line']}" for d in row["scene_default"]) + ".")
             if rewrite := row.get("rewrite"):
                 if rewrite["state"] == "pending":
                     parts.append("A condensed version is pending.")
                 elif rewrite["state"] == "needs_designer":
                     parts.append("A condensed version awaits designer acceptance.")
-                elif rewrite["reason"] == "writer_not_configured":
-                    parts.append("The background writer is not configured.")
-                else:
-                    parts.append(f"Condensed version failed: {rewrite['reason']}.")
+                elif rewrite["state"] == "failed":
+                    why = rewrite.get("reason")
+                    detail = {
+                        "output_cut": "The writer ran out of output tokens.",
+                        "provider_error": "The model provider failed or timed out.",
+                        "invalid_reply": "The model returned an invalid reply.",
+                        "io": "Could not read or write the rewrite files. Check storage and permissions.",
+                        "brief_too_large": "The review exceeds the size limit. Shorten the tool.",
+                        "cancelled": "The rewrite was interrupted.",
+                        "document_changed": "The original document is no longer active. Reopen it first.",
+                        "writer_not_configured": "The background writer is not configured.",
+                        "disabled": "Background rewriting is disabled.",
+                        "missing_expect": "The original run had no expectation checks.",
+                        "dry_run_not_rolled_back": "Rollback was not confirmed. Check the model before continuing.",
+                    }.get(why, f"The rewrite failed the {str(why).replace('_', ' ')} check.")
+                    if row.get("retry_inputs"):
+                        detail += (" Leave pending for designer review." if state.mode.name == "unattended" else
+                                   " The designer can choose retry in harness_review_tools.")
+                    else:
+                        detail += " Submit a revised tool with expect if needed."
+                    parts.append(detail)
             return " ".join(parts)
 
         def result(text, kept=(), discarded=(), not_deleted=None, restored=(), **extra):
@@ -4675,7 +4731,8 @@ class MCPHost:
 
         keep, discard = (list(dict.fromkeys(given or [])) for given in (args.keep, args.discard))
         accept = set(args.accept_generalized or ())
-        relayed = bool(keep or discard or accept)
+        retry = set(args.retry or ())
+        relayed = bool(keep or discard or accept or retry)
         chat = self.chat_review(ctx)
         asks = can_ask(ctx) and not chat
         if chat:
@@ -4695,8 +4752,12 @@ class MCPHost:
                 token = secrets.token_urlsafe(24)
                 state.review_ticket = ReviewTicket(token, rows_hash, now)
                 return result(text + "Only the designer may choose keep and discard. Relay their choices with review_ticket "
-                              "and designer_reply, including for accept_generalized.", review_ticket=token,
+                              "and designer_reply, including for accept_generalized or retry.", review_ticket=token,
                               tools_to_review=listed, next=ASK_TOOLS)
+        retryable = {row["name"] for row in pending if row.get("retry_inputs") and self.generalize
+                     and row.get("rewrite", {}).get("state") == "failed" and self.mode == "ask"}
+        if retry and (not retry <= retryable or retry.intersection(keep + discard) or retry & accept):
+            raise ApiError(422, "invalid_arguments", "Choose retry alone for a failed rewrite with saved inputs.")
         proposals = {row["name"]: row for row in pending if row.get("proposal")}
         if accept and (not accept <= proposals.keys() or accept.intersection(keep + discard)):
             raise ApiError(422, "invalid_arguments", "Call harness_review_tools with accept_generalized for pending "
@@ -4704,7 +4765,7 @@ class MCPHost:
                            "again with keep or discard.")
         earlier = ctx.lifespan_context.forms.get((REVIEW_KEY, None))
         if earlier and earlier.invocation == invocation_key(args) and earlier.binding["rows"] != pending[:MAX_REVIEW_TOOLS]:
-            keep, discard, accept = [], [], set()  # Relayed names belong to the previous review.
+            keep, discard, accept, retry = [], [], set(), set()  # Relayed names belong to the previous review.
             relayed = False
         if relayed:
             unknown = [name for name in (*keep, *discard) if name not in names]
@@ -4714,12 +4775,13 @@ class MCPHost:
             if both := [name for name in keep if name in discard]:
                 raise ApiError(422, "invalid_arguments", "Both kept and discarded: " + ", ".join(both[:20]))
             if not asks:
-                outcome = await self.apply_review(pending, keep, discard, result, accept=accept, chat=chat)
+                outcome = await self.apply_review(pending, keep, discard, result, accept=accept, chat=chat, retry=retry)
                 if chat:
                     state.tool_reviews.append(dict(time=datetime.now(timezone.utc).isoformat(timespec="seconds"),
                                                    designer_reply=reply_text,
                                                    kept=outcome["kept"], discarded=outcome["discarded"],
-                                                   generalized=outcome.get("generalized", [])))
+                                                   generalized=outcome.get("generalized", []),
+                                                   **({"retried": outcome["retried"]} if retry else {})))
                 return outcome
         if not pending:
             ctx.lifespan_context.drop((REVIEW_KEY, None))
@@ -4740,12 +4802,18 @@ class MCPHost:
                            + (f"(changed from version {row['changed_from']}) {new_tools.discard_action(row)} "
                               if row.get("changed_from") else "")
                            + ("(generalized) " + row["limits"] + " " if row.get("generalized") else "")
-                           + row["description"], self.redactor), max_length=1150 if row.get("generalized") else 200)}
+                           + row["description"], self.redactor), max_length=1150 if row.get("generalized") or row.get("rewrite") else 200)}
                    for key, row in zip(keys, shown)]
         schema = {"type": "object", "required": ["keep"], "properties": {"keep": {
             "type": "array", "title": "Keep these tools", "items": {"anyOf": options}, "default": list(keys)}}}
         message = (f"revit-harness saved {len(shown)} new tool(s) while it worked. "
                    "Unselect a tool to discard it.")
+        retries = {k: n for k, n in keys.items() if n in retryable}
+        if retries:
+            message += " Retry leaves the original pending and overrides keep or discard."
+            schema["properties"]["retry"] = {
+                "type": "array", "title": "Retry failed rewrites", "default": [],
+                "items": {"anyOf": [{"const": k, "title": n} for k, n in retries.items()]}}
         candidates = {key: proposals[name]["proposal"] for key, name in keys.items() if name in proposals}
         if candidates:
             message += " Choosing a generalized version overrides keep or discard and leaves it pending fresh review."
@@ -4796,25 +4864,28 @@ class MCPHost:
         content = getattr(reply, "content", None)
         selected = content.get("keep") if isinstance(content, dict) else None
         publish = content.get("generalize", []) if isinstance(content, dict) else []
+        chosen = content.get("retry", []) if isinstance(content, dict) else []
         if (getattr(reply, "action", None) != "accept" or not isinstance(selected, list)
+                or not isinstance(chosen, list) or any(not isinstance(k, str) or k not in retries for k in chosen)
                 or (ctx.protocol_version < "2026-07-28" and content.keys() - schema["properties"].keys())
                 or not isinstance(publish, list) or any(not isinstance(key, str) or key not in candidates for key in publish)
                 or any(not isinstance(key, str) or key not in keys for key in selected)):
             return result("The designer did not choose. Nothing changed.", tools_to_review=listed)
         note = "The designer chose in the form; keep and discard from the call were not used." if relayed else None
-        return await self.apply_review(pending, [n for k, n in keys.items() if k in selected and k not in publish],
-                                       [n for k, n in keys.items() if k not in selected and k not in publish], result,
-                                       designer_form=True, note=note, accept={keys[k] for k in publish})
+        return await self.apply_review(pending, [n for k, n in keys.items() if k in selected and k not in publish and k not in chosen],
+                                       [n for k, n in keys.items() if k not in selected and k not in publish and k not in chosen], result,
+                                       designer_form=True, note=note, accept={keys[k] for k in publish},
+                                       retry={keys[k] for k in chosen})
 
     async def apply_review(self, pending, keep, discard, result, *, designer_form=False, chat=False, note=None,
-                           accept=(), **extra):
+                           accept=(), retry=(), **extra):
         """Drop the reviewed rows. A discarded tool's pack is deleted only while it is still the
         tool that was saved; a pack someone replaced, or a built-in of that name, is left alone."""
         revit = self.h.ports.revit
         rows = {row["name"]: row for row in pending}
 
         def work():
-            if designer_form and not accept:
+            if designer_form and not accept and not retry:
                 return revit.new_tools.review_selection(revit.store, pending[:MAX_REVIEW_TOOLS], keep,
                                                        late=late, limit=MAX_REVIEW_TOOLS)
             if late and revit.new_tools.pending(strict=True)[:MAX_REVIEW_TOOLS] != pending[:MAX_REVIEW_TOOLS]:
@@ -4835,6 +4906,13 @@ class MCPHost:
 
         late = self.asking.get().pop("late_answer", False)
         left, not_kept = await asyncio.to_thread(work)
+        if retry:
+            extra["retried"] = []
+            for name in sorted(retry):
+                if await written_code.generalization.get().retry(rows[name]):
+                    extra["retried"].append(name)
+                else:
+                    not_kept[name] = "Could not retry. Check the writer and review the current tool again."
         if not_kept:
             extra["not_kept"] = not_kept
             keep = [name for name in keep if name not in not_kept]
@@ -4843,6 +4921,8 @@ class MCPHost:
         parts = [label + ": " + ", ".join(names) for label, names in (("Kept", keep), ("Discarded", gone)) if names]
         if restored:
             parts.append("Restored for fresh review: " + ", ".join(restored))
+        if extra.get("retried"):
+            parts.append("Queued for retry: " + ", ".join(extra["retried"]))
         if extra.get("generalized"):
             parts.append("Published for fresh review: " + ", ".join(extra["generalized"]))
         parts += [f"{name}: {why}" for name, why in (left | not_kept).items()]

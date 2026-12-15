@@ -571,9 +571,11 @@ class Harness:
             if receipt.get("success") is True and receipt.get("rolled_back") is True:
                 spec = {"action": {"kind": "probe"}, "task": request["task"], "parameters": rendered.parameters}
                 remember_execution(session, receipt, version, spec=spec, direct_read=True)
+                if work := written_code.generalization.get():
+                    work.state.probes.append(session.executions[-1]["result"])
             return receipt
 
-    async def prepare_code(self, session, request, *, profile: HarnessProfile | str | None = None, run_label=None):
+    async def prepare_code(self, session, request, *, context=None, profile: HarnessProfile | str | None = None, run_label=None):
         """Check code a client wrote and prepare its card. The card is
         a model card: only a person, or the designer's grant for every tool, lets it run."""
         if not self._profile(profile).write_code:
@@ -587,7 +589,7 @@ class Harness:
             session.ready_card = session.spec = session.confirmed_spec = session.pending_form = None
             session.model_card = False
             try:
-                result = await written_code.propose(request, session, client_options=self.options,
+                result = await written_code.propose(request, session, client_options=self.options, context=context,
                                                     profile=self._profile(profile).name, label=run_label)
             except ValueError as exc:
                 raise ApiError(422, "invalid_args", str(exc)) from None

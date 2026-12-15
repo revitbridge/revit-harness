@@ -292,7 +292,7 @@ def healthy(tool):
     return isinstance(tool, (helpers.Helper, guides.Guide)) or tool.failure_count < 2 and not tool.validation_errors
 
 
-def ranked_tools(tools, query: str, *, triggers_only=False) -> ToolSearch:
+def ranked_tools(tools, query: str, *, triggers_only=False, field=None) -> ToolSearch:
     """BM25 over the eligible packs, breaking ties by name. Only positive scores are suggestions."""
     wanted = set(tool_words(query))
     folded = query.casefold()
@@ -304,7 +304,13 @@ def ranked_tools(tools, query: str, *, triggers_only=False) -> ToolSearch:
                 or any(phrase.casefold() in folded for phrase in getattr(tool, "not_for", ()) or () if phrase.strip())):
             hidden += 1
             continue
-        counts = Counter(tool_words(" ".join(tool.when))) if triggers_only else _frequencies(tool)
+        if field:
+            counts = Counter(tool_words(getattr(tool, field, None) or ""))
+            # One common word is weak evidence even in a short description.
+            if len(wanted.intersection(counts)) < 2 and len(wanted) > 1:
+                continue
+        else:
+            counts = Counter(tool_words(" ".join(tool.when))) if triggers_only else _frequencies(tool)
         frequency.update(counts.keys())
         documents.append((tool, counts))
     n = len(documents)

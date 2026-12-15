@@ -41,8 +41,8 @@ REVIEW = (
     "or hard-coding element IDs or coordinates in the template of a tool being saved for reuse. "
     "Code is shown as its template. Only placeholders explicitly marked in the parameters table represent "
     "parameters. Other braces are C#. The table gives each value for this run. "
-    "A parameter's default is not hard-coding. Hard-coding means a literal element "
-    "id or coordinate written in the template itself of a tool that is being saved for reuse. "
+    "A parameter's default is not hard-coding. single_use marks a scene-bound save, including an ID default. "
+    "Apply the hard-coding rule only when saving_as_tool is true and single_use is false. "
     "Host data: flagged lists literals the host found in the template that look like scene values. "
     "The list under trusted library source is host data. Shipped helpers with verified hashes show their "
     "model effects (write, delete) instead of bodies. Check how the caller uses them. Review any supplied "
@@ -163,7 +163,7 @@ def _brief_chars(messages):
     return sum(len(m["content"]) for m in messages)
 
 
-def _messages(operation, brief, target, *, autonomous=False, rewrite=False):
+def _messages(operation, brief, target, *, autonomous=False, rewrite=False, measure=False):
     from revit_harness.lean import provider_messages
 
     review = operation == "review"
@@ -187,6 +187,8 @@ def _messages(operation, brief, target, *, autonomous=False, rewrite=False):
         payload = compact(data) + ("\n" + QUESTION if review else "")
         messages = provider_messages([{"role": "system", "content": system},
                                       {"role": "user", "content": payload}], target)
+        if measure:
+            return _brief_chars(messages)
         if _brief_chars(messages) <= MONITOR_BRIEF_CHARS:
             return messages
         if not review:
@@ -386,10 +388,17 @@ def code_facts(tool, source, bindings=(), *, template=None):
             row.update(value=row["default"], source="default")
         parameters.append(row)
     template = template or tool.code_template
-    sites = scene_literals(template, {p["name"] for p in parameters})
+    sites = scene_literals(template, {p["name"] for p in parameters}, parameters=parameters)
     return {"code": numbered_code(template), "parameters": parameters,
             "rendered_sha256": code_digest(source.code),
             "flagged": [{"line": line, "literals": literals} for line, literals in sites.items()]}
+
+
+def required_size(brief, *, rewrite=False):
+    """The same numbered, escaped and redacted required facts as the actual call, before optional history."""
+    from types import SimpleNamespace
+    return _messages("review", brief, SimpleNamespace(api_key=""), autonomous=not rewrite, rewrite=rewrite,
+                     measure=True)
 
 
 def _careful_lines(code):
@@ -402,6 +411,13 @@ def _careful_lines(code):
     return {"careful_lines": warnings} if warnings else {}
 
 
+def written_facts(saved, source, template, lineage):
+    facts = code_facts(saved, source, template=template)
+    return {**facts, **_careful_lines(source.body), **helpers.library(saved.uses),
+            "description": saved.description, "saving_as_tool": not bool(lineage),
+            "single_use": bool(not lineage and facts["flagged"])}
+
+
 def _card_facts(spec, tool, why, *, template=None, batch_entry=False):
     result = {"tool": tool, "why": why}
     if getattr(spec, "kind", None) == "batch":
@@ -410,9 +426,7 @@ def _card_facts(spec, tool, why, *, template=None, batch_entry=False):
     elif isinstance(spec, OpenViewSpec):
         result["view"] = spec.execution_projection()
     elif isinstance(spec, CodeSpec):
-        result.update(code_facts(spec.save, spec.source(), template=template), **_careful_lines(spec.action.code),
-                      **helpers.library(spec.save.uses), description=spec.save.description,
-                      saving_as_tool=not bool(spec.generalizing))
+        result.update(written_facts(spec.save, spec.source(), template, spec.generalizing))
     elif spec.published:
         from revit_harness.evolution import file_stamp
         from revit_harness.packs import ApprovedPackStore

@@ -25,21 +25,19 @@ from tests.test_write_code import LEVELS_UNCHANGED, call, checked, compiling, le
 
 pytestmark = pytest.mark.anyio
 NAME = "survey_boundary"
-BODY = "// LabelMarker\nreturn document.GetElement(new ElementId(7001));"
-ARGS = dict(task="Survey the courtyard boundary", name=NAME, code=BODY, parameters=[],
+ID = dict(name="source_id", type="int", default=7001, description="Source id")
+BODY = "// LabelMarker\nreturn document.GetElement(new ElementId({source_id}));"
+EXECUTED = BODY.replace("{source_id}", "7001")
+ARGS = dict(task="Survey the courtyard boundary", name=NAME, code=BODY, parameters=[ID],
             description="Surveys the courtyard boundary.", expect=LEVELS_UNCHANGED,
             considered=["elsewhere: PRIVATE_REASON could never fit this task"])
 NEW = "return new FilteredElementCollector(document).OfClass(typeof(Wall)).FirstElement();"
 LIMITS = "Only the first wall is returned."
-ANSWER = dict(planned_lines=2, code=NEW, parameters=[], description="Surveys a wall.", limits=LIMITS)
+ANSWER = dict(planned_lines=2, code=NEW, parameters=[ID], description="Surveys a wall.", limits=LIMITS)
 
 
 def rewrite(**changes):
     return tool_turn(("generalize", ANSWER | changes), usage={"prompt_tokens": 15, "completion_tokens": 20})
-
-
-def mapping():
-    return reply(parameters=[], leave=[1])
 
 
 async def wait(client, name=NAME, seconds=4):
@@ -70,7 +68,7 @@ async def test_success_after_response_with_host_probes_and_repair(monitored, mod
         order.append("writer")
         return rewrite(code="return undefined_name;")
 
-    model.turns.extend([mapping(), writer, rewrite(), reply(**APPROVE)])
+    model.turns.extend([writer, rewrite(), reply(**APPROVE)])
     async with connect(host, accepting([])) as client:
         probe = await call(client, "code", task="Read the title", code="return document.Title;", probe=True)
         sid = probe["session_id"]
@@ -86,18 +84,20 @@ async def test_success_after_response_with_host_probes_and_repair(monitored, mod
         original = (await wait(client))
         assert original["version"] == "1.1.0" and not original.get("single_use"), port.new_tools.changes
         assert order == ["result", "writer"]
-        assert len(model.requests) == 4
+        assert len(model.requests) == 3
         assert len(ran(revit)) == 1 and len(checked(revit)) == 4
         assert len(dry_runs(revit)) == 2 and "HarnessCount0" in dry_runs(revit)[-1]["code"]
         assert not revit.events
         execution = result["execution"]
-        data = {"task": ARGS["task"], "description": ARGS["description"], "code": BODY, "parameters": [],
+        data = {"task": ARGS["task"], "description": ARGS["description"], "code": BODY,
+                "parameters": [dict(ID, source="default", required=False)],
                 "flagged_lines": [{"line": 2, "text": BODY.splitlines()[1]}],
-                "probes": {"source": "Host data read from Revit", "results": [json.dumps("Project1")]},
+                "scene_default": [], "probes": {"source": "Host data read from Revit", "results": [json.dumps("Project1")]},
                 "result": execution["result"], "expect": LEVELS_UNCHANGED,
-                "helpers": [h.row() for h in helpers.catalogue.latest.values()]}
-        for i in (1, 2):
-            if i == 2:
+                "helpers": json.loads(model.requests[0]["messages"][1]["content"])["helpers"], "executed_body": EXECUTED}
+        assert len(data["helpers"]) <= checks.EXTRA_HELPERS
+        for i in (0, 1):
+            if i == 1:
                 candidate = "return undefined_name;"
                 diagnostics = json.loads(model.requests[i]["messages"][1]["content"])["diagnostics"]
                 assert len(diagnostics) == 1 and "CS0103" in diagnostics[0]
@@ -106,10 +106,10 @@ async def test_success_after_response_with_host_probes_and_repair(monitored, mod
             assert request["messages"] == [{"role": "system", "content": checks.SYSTEM},
                                            {"role": "user", "content": compact(data)}]
             assert "PRIVATE_" not in json.dumps(request) and request["model"] == "planner"
-        review = brief(model.requests[3])
+        review = brief(model.requests[2])
         assert review["operation"] == "review" and review["old_body"] == numbered_code(BODY)
         assert review["new_body"] == numbered_code(NEW) and review["saving_as_tool"]
-        assert review["old_flagged"] == [{"line": 2, "literals": ["7001"]}] and not review["flagged"]
+        assert review["old_flagged"] == [{"line": 2, "literals": ["{source_id}"]}] and not review["flagged"]
         assert review["old_result"] == execution["result"] and review["new_result"]["rolled_back"]
         status = await call(client, "status")
         changes = status["tool_changes"]
@@ -134,7 +134,7 @@ async def test_failed_checks_never_replace(failure, monitored, model, level_coun
     host = monitored()
     port = host.h.ports.revit
     old = []
-    bodies = {"scene_literal": BODY, "sandbox": 'return System.IO.File.ReadAllText("x");',
+    bodies = {"scene_literal": EXECUTED, "sandbox": 'return System.IO.File.ReadAllText("x");',
               "probe_refused": "return document.Delete(document.ActiveView.Id);", "compile": "return undefined_name;"}
 
     def writer(request):
@@ -143,7 +143,7 @@ async def test_failed_checks_never_replace(failure, monitored, model, level_coun
             return rewrite(parameters=[{"name": "face", "type": "string", "description": "Wall face"}])
         return rewrite(code=bodies.get(failure, NEW))
 
-    model.turns.extend([mapping(), writer, writer if failure == "compile" else reply(**REJECT)])
+    model.turns.extend([writer, writer if failure == "compile" else reply(**REJECT)])
     run = port.dry_run_code
 
     async def dry(code, params):
@@ -167,7 +167,7 @@ async def test_failed_checks_never_replace(failure, monitored, model, level_coun
         assert last["event"] == "generalize_failed" and last["check"] == failure, last
         assert OLD_PRIVATE not in str(last) and "code" not in last
         assert old[0] == port.store.path_of(NAME).read_bytes() and not disk.marker(port.store, NAME).path.exists()
-        assert len(model.requests) == (3 if failure in ("monitor", "compile") else 2)
+        assert len(model.requests) == (2 if failure in ("monitor", "compile") else 1)
         assert len(ran(revit)) == 1
 
 
@@ -208,7 +208,7 @@ async def test_partial_parameterization_precedes_coder_and_default_dry_run(monit
                                                                          tmp_path, revit, suffix):
     from tests.test_parameterize import BODY as original, PARAMS
 
-    original = original.replace("return new", suffix + "return new")
+    original = original.replace("return new", suffix + "var source = new ElementId({source_id}); return new")
     roles = tmp_path / "roles.yml"
     roles.write_text(roles.read_text(encoding="utf-8").replace(
         "roles: {", "  writer: {base_url: https://fake.example/v1, model: writer, api_key_env: LLM_API_KEY}\n"
@@ -223,9 +223,9 @@ async def test_partial_parameterization_precedes_coder_and_default_dry_run(monit
         assert first.version == "1.0.0" and '"{floorType}"' in first.code_template
         assert request["model"] == "writer"
         data = json.loads(request["messages"][1]["content"])
-        assert data["code"] == original and data["parameters"] == first.parameters
+        assert data["code"] == written_code.review_template(first) and data["parameters"] == first.parameters
         assert written_code.review_template(first) == original.replace('"Concrete"', '"{floorType}"')
-        assert first.parameters[0]["default"] == "Concrete" and data["flagged_lines"][0]["line"] == 4
+        assert first.parameters[1]["default"] == "Concrete" and data["flagged_lines"][0]["line"] == 4
         face = dict(name="face", type="string", description="Wall face", default="Interior")
         return rewrite(code=code, parameters=[*first.parameters, face])
 
@@ -235,17 +235,17 @@ async def test_partial_parameterization_precedes_coder_and_default_dry_run(monit
         assert result["execution"]["saved_tool"]["parameterized"]["added"] == ["floorType"]
         assert (await wait(client))["version"] == "1.1.0", port.new_tools.changes
         assert port.new_tools.changes[-1]["via"] == "coder"
-        assert [p["default"] for p in port.store.load(NAME).parameters] == ["Concrete", "Interior"]
+        assert [p["default"] for p in port.store.load(NAME).parameters] == [7001, "Concrete", "Interior"]
         dry, = dry_runs(revit)
         assert '"Concrete"' in dry["code"] and '"Interior"' in dry["code"]
         assert len(model.requests) == 3
         review = brief(model.requests[-1])
         assert review["old_body"] == numbered_code(original.replace('"Concrete"', '"{floorType}"'))
         assert review["new_body"] == numbered_code(code)
-        assert review["old_parameters"] == review["parameters"][:1]
+        assert review["old_parameters"] == review["parameters"][:2]
         assert [(p["default"], p["value"], p["source"]) for p in review["parameters"]] == [
-            ("Concrete", "Concrete", "default"), ("Interior", "Interior", "default")]
-        assert review["old_rendered_sha256"] == hashlib.sha256(original.encode()).hexdigest()
+            (7001, 7001, "default"), ("Concrete", "Concrete", "default"), ("Interior", "Interior", "default")]
+        assert review["old_rendered_sha256"] == hashlib.sha256(original.replace("{source_id}", "7001").encode()).hexdigest()
         rendered = code.replace("{floorType}", "Concrete").replace("{face}", "Interior")
         assert rendered in dry["code"] and review["rendered_sha256"] == hashlib.sha256(rendered.encode()).hexdigest()
 
@@ -254,14 +254,14 @@ async def test_rewrite_review_keeps_braces_in_old_and_new_bodies(monitored, mode
     host = monitored()
     prefix = 'var s = "{literal}"; var values = new[]{s}; var spaced = new[]{ s }; // {values}\n'
     original, updated = prefix + BODY, prefix + NEW
-    model.turns.extend([mapping(), rewrite(code=updated), reply(**APPROVE)])
+    model.turns.extend([rewrite(code=updated), reply(**APPROVE)])
     async with connect(host, accepting([])) as client:
         result = await call(client, "code", **dict(ARGS, code=original))
         assert result["execution"]["saved_tool"]["state"] == "generalizing"
         assert (await wait(client))["version"] == "1.1.0"
         review = brief(model.requests[-1])
         assert review["old_body"] == numbered_code(original)
-        assert review["old_rendered_sha256"] == hashlib.sha256(original.encode()).hexdigest()
+        assert review["old_rendered_sha256"] == hashlib.sha256(original.replace("{source_id}", "7001").encode()).hexdigest()
         assert review["new_body"] == numbered_code(updated)
         rendered, errors = host.h.ports.revit.store.render(NAME, {})
         assert not errors and rendered != updated
@@ -386,7 +386,7 @@ async def test_wait_times_out_without_locking_and_returns_early(server, model, l
 async def test_card_against_previous_version_does_not_run(monitored, model, level_counts, revit, monkeypatch):
     host = monitored()
     entered, release = pause(monkeypatch)
-    model.turns.extend([mapping(), rewrite(), reply(**APPROVE)])
+    model.turns.extend([rewrite(), reply(**APPROVE)])
     async with connect(host, accepting([])) as main, connect(host) as other:
         await call(main, "code", **ARGS)
         await asyncio.wait_for(entered.wait(), 3)
@@ -404,7 +404,7 @@ async def test_foreground_wins(monitored, server, model, level_counts, monkeypat
     host, other = monitored(), server()
     port = host.h.ports.revit
     entered, release = pause(monkeypatch)
-    model.turns.extend([mapping(), rewrite(), reply(**APPROVE)])
+    model.turns.extend([rewrite(), reply(**APPROVE)])
     async with connect(host, accepting([])) as client:
         await call(client, "code", **ARGS)
         await asyncio.wait_for(entered.wait(), 3)
@@ -435,11 +435,11 @@ async def test_other_scene_only_one_followup(server, model, level_counts, monkey
     async with connect(host, accepting([])) as client:
         await call(client, "code", **ARGS)
         await asyncio.wait_for(entered.wait(), 3)
-        different = dict(ARGS, name="second_boundary", code=BODY.replace("7001", "9001"))
+        different = dict(ARGS, name="second_boundary", code=EXECUTED.replace("7001", "9001"))
         assert (await call(client, "code", **different))["state"] == "choice"
         assert len(ran(revit)) == 1
         for n in ("9001", "9002"):
-            result = await call(client, "code", **dict(different, code=BODY.replace("7001", n)))
+            result = await call(client, "code", **dict(different, code=EXECUTED.replace("7001", n)))
             assert result["generalizing"] == NAME and "new_tools" not in result
         assert not host.h.ports.revit.store.path_of(different["name"])
         release.set()
@@ -508,7 +508,8 @@ async def test_no_job(server, model, level_counts, monkeypatch, reason):
 
 def distinct(n):
     return dict(ARGS, name=f"unique_{n}", task=f"Inspect special object {n}", description=f"Object {n}.",
-                code=f"// LabelMarker\nvar obj{n} = new ElementId({n + 500}); return obj{n};")
+                code=f"// LabelMarker\nvar obj{n} = new ElementId({{source_id}}); return obj{n};",
+                parameters=[dict(ID, default=n + 500)])
 
 
 async def test_one_running_three_waiting_and_shutdown(server, model, level_counts, monkeypatch):
@@ -551,7 +552,7 @@ async def test_queued_other_scene_across_two_hosts_and_exclusive_takeover(server
         competing.token = "competing"
         assert not disk.claim(competing)
         assert not disk.live({"pid": 2147483647, "start": time.time()})
-        code = BODY.replace("7001", "7111")
+        code = EXECUTED.replace("7001", "7111")
         done = await call(second, "code", **dict(ARGS, code=code, name="new_boundary"), on_generalizing="proceed")
         assert done["generalizing"] == NAME and not store.path_of("new_boundary")
         release.set()
@@ -567,7 +568,7 @@ async def test_monitor_includes_hidden_lineage_before_execution(monitored, model
     host = monitored()
     entered, _ = pause(monkeypatch)
     decision = reply(relation=relation, tool=NAME, why="Same wall survey in a different view.")
-    model.turns.extend([mapping(), decision])
+    model.turns.extend([decision])
     async with connect(host, accepting([])) as client:
         await call(client, "code", **ARGS)
         await asyncio.wait_for(entered.wait(), 3)
@@ -578,7 +579,7 @@ async def test_monitor_includes_hidden_lineage_before_execution(monitored, model
         assert len(ran(revit)) == 1 and len(checked(revit)) == 1
         now = await call(client, "code", **args)
         assert now["generalizing"] == NAME and not host.h.ports.revit.store.path_of("boundary")
-        assert len(model.requests) == 2
+        assert len(model.requests) == 1
 
 
 async def test_changes_only_and_signed_in_group_comparisons(server):
@@ -605,7 +606,7 @@ async def test_external_effect_in_either_candidate_stops_before_compile(server, 
 
 async def test_rewrite_question_becomes_a_note(monitored, model, level_counts):
     host = monitored()
-    model.turns.extend([mapping(), rewrite(), reply(verdict="ask", question="Which wall?",
+    model.turns.extend([rewrite(), reply(verdict="ask", question="Which wall?",
                                                    reason="The wall could refer to either extent.")])
     async with connect(host, accepting([])) as client:
         await call(client, "code", **ARGS)
@@ -617,24 +618,24 @@ async def test_rewrite_question_becomes_a_note(monitored, model, level_counts):
         assert "ask the caller" not in request["messages"][0]["content"]
 
 
-@pytest.mark.parametrize("stage", ["writer", "publish"])
-async def test_circuit_cleanup_is_exempt_only_for_agent_probes(server, model, level_counts, revit, stage):
+@pytest.mark.parametrize("version", [1, 2])
+async def test_circuit_cleanup_is_exempt_for_rewrite_but_still_careful(server, model, level_counts, revit, version):
     host = server()
     port = host.h.ports.revit
-    model.turns.append(rewrite(uses=["CircuitLoops"] if stage == "writer" else []))
+    model.turns.append(rewrite(uses=["CircuitLoops"]))
     async with connect(host, accepting([])) as client:
         await call(client, "code", **ARGS)
         await wait(client)
-        if stage == "writer":
-            assert (await call(client, "status"))["tool_changes"][-1]["check"] == "probe_refused"
-            assert not dry_runs(revit)
-        else:
-            row, = port.new_tools.pending()
-            row["proposal"]["save"]["uses"] = {h.name: h.version for h in helpers.catalogue.resolve(["CircuitLoops"])}
-            port.new_tools.file.write({"tools": [row]})
-            with pytest.raises(ValueError, match="probe_refused"):
-                disk.accept(port, row)
-        assert port.store.load(NAME).version == "1.0.0"
+        row, = port.new_tools.pending()
+        assert dry_runs(revit) and row["proposal"]["save"]["uses"]["CircuitLoops"] == 2
+        root = helpers.catalogue.versions["CircuitLoops", version]
+        pins = {h.name: h.version for h in helpers.catalogue.resolve(["CircuitLoops"], root=root)}
+        row["proposal"]["save"]["uses"] = pins
+        port.new_tools.file.write({"tools": [row]})
+        disk.accept(port, row)
+        assert port.store.load(NAME).version == "1.1.0"
+        port.new_tools.trust(port.store, NAME, pending=port.new_tools.pending()[0])
+        assert host.careful(None, NAME) == "code that deletes"
 
 
 @pytest.mark.parametrize("stage", ["probe", "writer", "publish"])
@@ -748,7 +749,7 @@ async def test_predispatch_refusal_allows_second_scene(server, model, level_coun
         await call(client, "code", **ARGS)
         await asyncio.wait_for(entered.wait(), 3)
         job = generalize.QUEUE.running
-        disk.contribute(port.store, NAME, job.token, BODY.replace("7001", "9001"), "doc", None)
+        disk.contribute(port.store, NAME, job.token, EXECUTED.replace("7001", "9001"), "doc", None)
         release.set()
         await wait(client)
         status = await call(client, "status")
@@ -780,7 +781,7 @@ async def test_unconfirmed_rollback_warns_once_and_stops_all_jobs(server, model,
         await asyncio.wait_for(entered.wait(), 3)
         await call(second, "code", **distinct(1))
         job = generalize.QUEUE.running
-        disk.contribute(port.store, NAME, job.token, BODY.replace("7001", "9001"), "doc", None)
+        disk.contribute(port.store, NAME, job.token, EXECUTED.replace("7001", "9001"), "doc", None)
         queued, = generalize.QUEUE.waiting
         release.set()
         await asyncio.wait_for(job.task, 4)

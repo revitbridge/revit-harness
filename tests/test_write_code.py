@@ -29,8 +29,8 @@ ARGS = {"task": "Count the levels and label the count", "code": CODE, "name": "l
                        {"name": "factor", "type": "int", "description": "multiplier", "default": 2}],
         "considered": ["count_by_level: counts one category per level and cannot label"]}
 DELETING = {**ARGS, "name": "drop_marked", "task": "Drop the marked levels",
-            "description": "Drops marked levels. No inputs. Returns the count.", "parameters": [], "considered": [],
-            "code": "// " + MARK + "\nvar gone = document.Delete(new ElementId(7L));\nreturn gone.Count;"}
+            "description": "Drops marked levels. Takes an ID. Returns the count.", "parameters": [{"name": "id", "type": "int", "default": 7}], "considered": [],
+            "code": "// " + MARK + "\nvar gone = document.Delete(new ElementId({id}));\nreturn gone.Count;"}
 LEVELS_UNCHANGED = [{"category": "OST_Levels", "unchanged": True}]
 LEVEL_DELETED = [{"category": "OST_Levels", "deleted": 1}]
 
@@ -70,7 +70,7 @@ def level_counts(revit, compiling):
         code = request.get("params", {}).get("code", "")
         if (request["method"] == "send_code_to_revit" and
                 'Enum.Parse(typeof(BuiltInCategory), "OST_Levels")' in code and "GetElementCount" in code):
-            return revit.code_result(request["id"], len(LEVELS_RESULT) - len(ran(revit, DELETING["code"])))
+            return revit.code_result(request["id"], len(LEVELS_RESULT) - len(ran(revit, DELETING["code"].replace("{id}", "7"))))
         return original(request)
 
     revit.handler = handler
@@ -162,7 +162,7 @@ def test_written_code_runs_after_approval_is_saved_and_a_later_run_uses_the_tool
 
 
 @pytest.mark.anyio
-async def test_newly_saved_code_stays_careful_when_pending_write_fails(server, monkeypatch, level_counts):
+async def test_newly_saved_code_rolls_back_when_pending_write_fails(server, monkeypatch, level_counts):
     """Mutations: trust absence from pending, or let a fresh save inherit a previous identical keep."""
     host = server("ask")
     revit = host.h.ports.revit
@@ -177,10 +177,9 @@ async def test_newly_saved_code_stays_careful_when_pending_write_fails(server, m
     async with connect(host, accepting([])) as client:
         done = await reviewed_code(client, **ARGS, expect=LEVELS_UNCHANGED)
         saved = done["execution"]["saved_tool"]
-        assert saved["saved"] and "simulated pending write failure" in saved["review_error"]
+        assert not saved["saved"] and "simulated pending write failure" in saved["error"]
         assert not revit.new_tools.pending() and not revit.new_tools.kept()
-        proposed = await call(client, "call", tool=name, params={}, expect=LEVELS_UNCHANGED)
-        assert proposed["confirm"]["reason"] == "agent_review_required" and "execution" not in proposed
+        assert revit.store.path_of(name) is None
 
 
 def test_the_harness_refuses_a_duplicate_tool(harness, runner, model, revit, local):
@@ -677,9 +676,9 @@ def test_a_code_card_shows_the_whole_code_and_keeps_its_lines_apart():
 
 
 REFLECTED = ('typeof(Document).GetMethod("De" + "lete", new[] { typeof(ElementId) })'
-             '.Invoke(document, new object[] { new ElementId(7L) });')
+             '.Invoke(document, new object[] { document.ActiveView.Id });')
 EXPRESSED = ('var call = System.Linq.Expressions.Expression.Call(System.Linq.Expressions.Expression.Constant(document), '
-             '"De" + "lete", null, System.Linq.Expressions.Expression.Constant(new ElementId(7L)));')
+             '"De" + "lete", null, System.Linq.Expressions.Expression.Constant(document.ActiveView.Id));')
 
 
 @pytest.mark.parametrize("code,opaque", [
@@ -831,7 +830,8 @@ async def test_the_code_and_review_tools_have_flat_schemas_and_name_wrong_argume
                                                          "parameters", "session_id", "expect", "replaces", "probe",
                                                          "on_generalizing", "uses", "derived"]
         assert code.input_schema["required"] == ["task", "code"]
-        assert list(review.input_schema["properties"]) == ["keep", "discard", "accept_generalized", "review_ticket", "designer_reply"]
+        assert list(review.input_schema["properties"]) == ["keep", "discard", "retry", "accept_generalized",
+                                                          "review_ticket", "designer_reply"]
         wrong = await call(client, "code", task="secret words", snippet="x")
         assert wrong["code"] == "invalid_arguments" and "secret words" not in str(wrong)
         assert "unknown field: snippet" in wrong["text"] and "missing field: code, description, considered" in wrong["text"]
@@ -884,7 +884,7 @@ async def test_deleting_code_under_the_wide_grant_needs_the_agents_review(server
         assert "This code deletes" in held["card"]["card"].splitlines()
         assert "harness_decline" in held["confirm"]["how"] and "review_reason" in held["confirm"]["how"]
         assert held["review"]["why"] == "code that deletes" and held["review"]["tool"] == "write_code"
-        assert held["review"]["lines"] == ["  2: var gone = document.Delete(new ElementId(7L));"]
+        assert held["review"]["lines"] == ["  2: var gone = document.Delete(new ElementId(7));"]
         assert (held["review"]["session_id"], held["review"]["card_id"]) == (held["session_id"], held["card"]["card_id"])
         assert "harness_confirm" in held["confirm"]["how"] and "card_id" in held["confirm"]["how"]
         assert not ran(revit) and not prompts and host.granted_runs == 0
@@ -957,7 +957,7 @@ HIDDEN = {**DELETING, "name": "tidy_marked", "task": "Tidy the marked group",
 @pytest.mark.parametrize("body,why,line", [
     (REFLECTED, "code the harness cannot read through", cards.CODE_OPAQUE),
     (EXPRESSED, "code the harness cannot read through", cards.CODE_OPAQUE),
-    ("var group = document.GetElement(new ElementId(7L)) as Group;\ngroup.UngroupMembers();",
+    ("var group = document.GetElement(document.ActiveView.Id) as Group;\ngroup.UngroupMembers();",
      "code that deletes", cards.CODE_DELETES),
 ])
 async def test_code_that_can_hide_a_deletion_never_runs_unseen(body, why, line, server, revit, level_counts):
@@ -1092,7 +1092,7 @@ def test_the_guards_for_commands_by_id_and_code_that_keeps_running(code, deletes
      "code the harness cannot read through", cards.CODE_OPAQUE),
     ('var command = (PostableCommand)Enum.Parse(typeof(PostableCommand), "Del" + "ete");',
      "code the harness cannot read through", cards.CODE_OPAQUE),
-    ("var assembly = document.GetElement(new ElementId(7L)) as AssemblyInstance;\nassembly.Disassemble();",
+    ("var assembly = document.GetElement(document.ActiveView.Id) as AssemblyInstance;\nassembly.Disassemble();",
      "code that deletes", cards.CODE_DELETES),
     ("document.Application.DocumentChanged += (sender, args) => { };",
      "code that keeps running after this run", cards.CODE_LINGERS),

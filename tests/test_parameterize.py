@@ -19,7 +19,7 @@ from tests.test_write_code import ARGS, LEVELS_UNCHANGED, MARK, call, checked, c
 BODY = ('// ' + MARK + ' 7777 "comment"\n'
         'var typeName = "Concrete"; var level = "Level 1";\n'
         'var thickness = 150.0 / 304.8; var structural = true;\n'
-        'return new XYZ(-2000, 3000, 3000);')
+        'return new XYZ(-200, 300, 300);')
 REQUEST = dict(ARGS, code=BODY, parameters=[])
 
 
@@ -71,6 +71,7 @@ async def test_rendered_defaults_are_the_only_executed_body(monitored, model, re
             assert (await call(client, "confirm", **ids, **AUTO))["code"] == "invalid_args"
             assert (await call(client, "confirm", **ids))["code"] == "autonomy_ready"
             done = await call(client, "confirm", **ids, **AUTO)
+        assert "execution" in done, done
         saved = done["execution"]["saved_tool"]
         names = [p["name"] for p in PARAMS]
         assert saved["parameterized"] == {"added": names, "left": 0} and "single_use" not in saved
@@ -80,12 +81,12 @@ async def test_rendered_defaults_are_the_only_executed_body(monitored, model, re
         assert data["description"] == REQUEST["description"] and data["code"][1].startswith("  2: var typeName")
         assert data["remaining"] == written_code.MAX_PARAMETERS and not data["declared"]
         assert [c["text"] for c in data["candidates"]] == ['"Concrete"', '"Level 1"', "150.0", "true",
-                                                          "-2000", "3000", "3000"]
+                                                          "-200", "300", "300"]
         assert len(checked(revit)) == 2 and len(ran(revit)) == len(identities()) == 1
         store = host.h.ports.revit.store
         tool = store.load(NAME)
         assert [p["name"] for p in tool.parameters] == names
-        assert [p["default"] for p in tool.parameters] == ["Concrete", "Level 1", 150.0, True, -2000, 3000]
+        assert [p["default"] for p in tool.parameters] == ["Concrete", "Level 1", 150.0, True, -200, 300]
         assert all("unit" not in p for p in tool.parameters)
         assert '"{floorType}"' in tool.code_template and "XYZ({x}, {yz}, {yz})" in tool.code_template
         rendered, errors = store.render(NAME, {})
@@ -150,7 +151,7 @@ async def test_invalid_mapping_is_discarded_whole(monitored, model, compiling, r
 
         def changed(request):
             code, *rest = original(request)
-            return (code.replace("3000", "4000") if ran(revit) else code, *rest)
+            return (code.replace("300", "400") if ran(revit) else code, *rest)
 
         monkeypatch.setattr(written_code, "_render", changed)
     elif kind == "over_limit":
@@ -162,23 +163,26 @@ async def test_invalid_mapping_is_discarded_whole(monitored, model, compiling, r
     async with connect(host, accepting([])) as client:
         done = await call(client, "code", **REQUEST)
         saved = done["execution"]["saved_tool"]
-        assert saved["saved"] and saved["single_use"] and "parameterized" not in saved
+        assert saved["saved"] and "single_use" not in saved and "parameterized" not in saved
         assert len(checked(revit)) == (2 if kind == "compile" else 1)
         assert len(model.requests) == (2 if kind == "timeout" else 1)
         assert len(ran(revit)) == 1
         tool = host.h.ports.revit.store.load(NAME)
         assert tool.code_template == BODY and not tool.parameters
-        assert [r["event"] for r in (await call(client, "status"))["tool_changes"]] == ["single_use"]
+        change, = (await call(client, "status"))["tool_changes"]
+        assert change["event"] == "saved" and change["parameterization"] == "not_proven_equal"
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("left", [[5], [6, 7], [5, 6, 7]])
-async def test_partial_coordinate_group_stays_single_use(monitored, model, compiling, left):
+async def test_partial_mapping_preserves_single_use_id(monitored, model, compiling, left):
     host = monitored()
     params = [p for p in PARAMS if p["candidates"][0] not in left]
     model.turns.append(reply(parameters=params, leave=left))
     async with connect(host, accepting([])) as client:
-        saved = (await call(client, "code", **REQUEST))["execution"]["saved_tool"]
+        args = dict(REQUEST, code="var id = new ElementId({source});\n" + BODY,
+                    parameters=[dict(name="source", type="int", default=42)])
+        saved = (await call(client, "code", **args))["execution"]["saved_tool"]
         assert saved["single_use"] and saved["parameterized"]["left"] == len(left)
         assert (await call(client, "tools", query=NAME))["tools"][0]["single_use"]
 
@@ -187,13 +191,14 @@ async def test_partial_coordinate_group_stays_single_use(monitored, model, compi
 @pytest.mark.parametrize("keep_id", [True, False])
 async def test_fixed_id_and_unrelated_literal(monitored, model, compiling, keep_id):
     host = monitored()
-    args = dict(REQUEST, code='var x = new ElementId(1234); return "Roof";')
-    params = [param("levelName", "string", 2)] if keep_id else [param("target", "int", 1)]
-    model.turns.append(reply(parameters=params, leave=[1 if keep_id else 2]))
+    args = dict(REQUEST, code='var x = new ElementId({source}); return "Roof";',
+                parameters=[dict(name="source", type="int", default=1234)])
+    params = [param("levelName", "string", 1)] if keep_id else []
+    model.turns.append(reply(parameters=params, leave=[] if keep_id else [1]))
     async with connect(host, accepting([])) as client:
         saved = (await call(client, "code", **args))["execution"]["saved_tool"]
-        assert saved["parameterized"]["left"] == 1
-        assert bool(saved.get("single_use")) == keep_id
+        assert ("parameterized" in saved) == keep_id
+        assert saved["single_use"]
 
 
 @pytest.mark.anyio
@@ -236,7 +241,7 @@ async def test_probe_never_requests_parameters(monitored, model, compiling, revi
 async def test_planner_save_reuses_existing_argument_binding(monitored, model, compiling, revit):
     host = monitored(planner_code=True)
     outline = "1.25,2.75;" * 56
-    args = dict(ARGS, code='// ' + MARK + '\nvar n = 42; return "{prefix}";',
+    args = dict(ARGS, code='// ' + MARK + '\nvar height = 42; return "{prefix}";',
                 parameters=[dict(ARGS["parameters"][0], default=outline)])
     model.turns.extend([tool_turn(("write_code", args)), reply(parameters=[param("count", "int", 1)], leave=[])])
     async with connect(host, accepting([])) as client:

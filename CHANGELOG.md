@@ -4,43 +4,22 @@
 
 ### Changed
 
-- MCP reports ignored carry-over fields and cuts long advisory text.
-  Exact names retrieve full tool, helper and guide rows. Tool rows identify
-  their origin. Search limits clamp to the catalogue's maximum.
-- Written code exposes parameter and review limits. The harness infers
-  parameter types from defaults and reports independent pack and argument
-  problems together. Declines can include the card ID, reason and designer reply.
-- Rollback probes check executable tokens for document deletion and external
-  effects. A refusal identifies the token and line. Grant review and
-  background rewrites retain their conservative checks.
-- On direct chat connections the first tool call returns one mode
-  question before doing any work, including on clients with forms. Answer
-  `harness_mode` with `mode` and `mode_ticket`, then retry the task call.
-  Reads, probes, lookups and status can proceed with `mode_pending`.
-  The repeatable owner flag `mcp --unattended-client NAME` still starts
-  matching connections unattended with `mode_by: "owner:policy"`.
-- Client answers record `mode_by: "client"`. Code that branched on
-  `designer` or `agent:policy` should handle `client` and use `mode`
-  to determine behavior. Optional reply, policy and display fields are
-  for the record only. Removed `policy_connection`, `chat_modes_unavailable`
-  and `mode_notice_required`. A mode change invalidates prior tickets.
-  An unavailable unattended choice returns `autonomy_unavailable` with
-  the reason and identifies ask as available.
-- Unattended cards use `autonomy_ready`. The planner uses task facts,
-  documented defaults and its own choices, with all assumptions listed in
-  the final report. Blocked cards can be corrected or declined without
-  prompting anyone. Background jobs carry the same code limits and avoid
-  client sampling.
-- `harness_tools` lists the short `defaults` guide under `kind: guides`.
-  It is read on request and never injected. `reference-geometry` v10,
-  `outer-boundary` v7 and `UnionStatus` v8 point to it.
-- The unattended dialog handler accepts a single `escape` on a verified
-  popup when no save or other answer is needed. It checks the foreground
-  process, records the press and rescans. Personal answers spend no grant
-  runs. A queued confirmation can report `declined_while_queued`.
-- All-tools conversation grants stay on one connection. Monitor questions,
-  retry state and host size limits no longer strand cards after a change
-  of scope, mode or budget. Only delivered questions spend a slot.
+- T73 wraps long C# lines, flags scene-specific defaults and catches fixed
+  IDs and coordinates before review. Tool search shows oversize saves.
+  Duplicate checks compare descriptions and past tasks. Review shows why
+  a rewrite failed and lets the designer retry it. Interrupted jobs and
+  temporary writer failures can retry once after restart.
+- T72 reports ignored fields and shortened text, returns exact catalogue
+  rows with tool origins, and groups argument and pack errors. Written
+  parameters can infer types from defaults. Declines can include a card ID,
+  reason and designer reply. Rollback refusals identify the token and line.
+- T71 asks once per connection for the mode. Answer with `harness_mode`
+  and `mode_ticket`. Reads can continue while the choice is pending.
+  Client choices report `mode_by: "client"` and the repeatable
+  `--unattended-client` option reports `mode_by: "owner:policy"`.
+  Unattended runs report assumptions and can send one Esc to a verified
+  popup. The `defaults` guide is available on request. Queued confirmations
+  report intervening declines and personal approvals preserve grant runs.
 - Probes allow 24,000 caller characters and unattended writes allow 64,000,
   without line limits. Ask cards retain their display limits. Combined source
   fits 120,000 characters for ask and probes, 176,000 for unattended writes.

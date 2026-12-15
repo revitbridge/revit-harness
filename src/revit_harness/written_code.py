@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import bisect
+import hashlib
 import re
 import secrets
 from copy import deepcopy
@@ -24,14 +25,15 @@ from revit_bridge.revit import sandbox
 from revit_harness import code_literals, evolution, helpers, monitor
 from revit_harness.approval import check_prompt_size
 from revit_harness.cards import (
-    CODE_PROBE_CHARS, CODE_UNATTENDED_CHARS, DESCRIPTION_LIMIT, EXPECT_HELP, TASK_LIMIT, CodeSpec,
+    CODE_CARD_CHARS, CODE_CARD_LINES, CODE_LINE_CHARS, CODE_PROBE_CHARS, CODE_UNATTENDED_CHARS, DESCRIPTION_LIMIT,
+    EXPECT_HELP, TASK_LIMIT, CodeSpec, SavedTool, careful_code,
     Expectations, _readable, code_too_long, combined_limit, csharp_lines, one_line, single_card,
     unattended_code, value_size_problems,
 )
 from revit_harness.errors import ApiError
 from revit_harness.lean_spec import ToolOutcome
 from revit_harness.new_tools import pack_lock, single_use_names
-from revit_harness.packs import STOP_WORDS, LocalToolStore, pack_origin, ranked_tools, tool_row
+from revit_harness.packs import LocalToolStore, pack_origin, ranked_tools, tool_row, tool_words
 from revit_harness.ports import code_checker, current, writes_code
 from revit_harness.snapshots import project_snapshot
 from revit_harness.trace import readings
@@ -61,7 +63,6 @@ _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
 _UTF8_SUFFIX = re.compile(r"[uU]8\b")
 CANNOT_COMPILE = ("This Revit add-in cannot compile code without running it, so written code cannot be checked. "
                   "Nothing was proposed. Use an installed tool, or tell the designer the add-in needs an update.")
-_STOP_WORDS = STOP_WORDS
 
 
 def refused(code: str, message: str, **extra) -> ToolOutcome:
@@ -209,32 +210,27 @@ def arguments(args, *, client=False, infer=False, probe=False) -> dict:
     return request
 
 
-def _words(text: str) -> set[str]:
-    return set(re.findall(r"[a-z0-9]+|[\u3400-\u9fff]", text.casefold())) - _STOP_WORDS
-
-
 def similar_tools(store: ToolStore, tools, request: dict) -> list:
-    """Tools that may already do the task, best first, at most ``MAX_CANDIDATES``.
-
-    The bridge's ``match_tool`` gives its one best match for the task and for the description,
-    and nothing when two tools score alike. ``search`` matches only a whole phrase, so it is
-    asked for the name. The word overlap below covers the cases both leave out: a tool that
-    shares at least two words and most of the task's words is a candidate."""
+    """Rank like fields independently, so a foreign-language task cannot dilute the description."""
     spaced = (request["name"] or "").replace("_", " ")
     eligible = {tool.name for tool in tools}
     found = {}
+    users = [t for t in tools if pack_origin(store, t.name)[0] == "user"]
+    for field, query in (("description", request["description"]), ("source_query", request["task"])):
+        if not query:
+            continue
+        for tool in ranked_tools(users, query, field=field).nearest:
+            found.setdefault(tool.name, tool)
     for text in (request["task"], request["description"]):
         tool = store.match_tool(text) if text else None
         if tool is not None and tool.name in eligible:
             found.setdefault(tool.name, tool)
-    wanted = _words(request["task"] + " " + spaced)
-    ranked = []
-    for tool in tools:
-        hits = len(wanted & _words(" ".join([tool.name, tool.display_name, tool.description, *tool.applies_when])))
-        if hits >= 2 and hits >= 0.6 * len(wanted):
-            ranked.append((-hits, tool.name, tool))
-    for _, _, tool in sorted(ranked)[:3]:
-        found.setdefault(tool.name, tool)
+    # Built-ins have no author query. Retain the bridge catalogue fallback for ambiguous names.
+    wanted = set(tool_words(request["task"] + " " + spaced))
+    for tool in ranked_tools([t for t in tools if t not in users], request["task"] + " " + spaced).matches:
+        hits = wanted.intersection(tool_words(" ".join([tool.name, tool.display_name, tool.description, *tool.applies_when])))
+        if len(hits) >= max(2, .6 * len(wanted)):
+            found.setdefault(tool.name, tool)
     for query in (request["name"], spaced) if request["name"] else ():
         for tool in store.search(query):
             if tool.name in eligible:
@@ -263,7 +259,7 @@ def nearest_tools(revit, request_text: str, reason: str, named) -> list[dict]:
     search = ranked_tools(tools, (request_text or "") + " " + reason)
     for tool in search.matches or search.nearest:
         found.setdefault(tool.name, tool)
-    return [tool_row(tool) for tool in list(found.values())[:MAX_CANDIDATES]]
+    return [{**tool_row(tool), **size_fields(tool)} for tool in list(found.values())[:MAX_CANDIDATES]]
 
 
 def same_code(code: str) -> str:
@@ -436,9 +432,42 @@ def _too_long(code: str, *, probe=False) -> ToolOutcome | None:
 def card_size(*bodies):
     """Measure author spelling and the first run, never the appended library."""
     for body in bodies:
-        if code_too_long(body):
-            lines = csharp_lines(body)
+        lines = csharp_lines(body)
+        if len(body) > CODE_CARD_CHARS or len(lines) > CODE_CARD_LINES:
             return {"characters": len(body), "lines": len(lines), "longest_line": max(map(len, lines))}
+
+
+def wrapped(code):
+    if len(code) > CODE_CARD_CHARS:
+        return code
+    try:
+        result = code_literals.wrap(code, CODE_LINE_CHARS)
+        if not code_too_long(result):
+            return result
+    except (ValueError, RecursionError):
+        pass  # Leave malformed input to validation.
+    return code
+
+
+def installed_size(tool):
+    template = review_template(tool)
+    if size := card_size(template):
+        return size
+    if tool.parameters and all("default" in p for p in tool.parameters):
+        body, *_ = _render(dict(name=tool.name, code=tool.code_template, template=tool.code_template,
+                                parameters=tool.parameters))
+        if body:
+            return card_size(body)
+
+
+def size_fields(tool):
+    if size := installed_size(tool):
+        return {"oversize": True, "size": size}
+    return {}
+
+
+def _listed(request):
+    return {item.partition(":")[0].strip().casefold() for item in request["considered"]}
 
 
 def _candidates(revit, request):
@@ -453,12 +482,14 @@ def _candidates(revit, request):
 
 async def _relation(revit, request, session, budget, profile, label):
     candidates = await asyncio.to_thread(_candidates, revit, request)
+    listed = _listed(request)
+    candidates = {name: tool for name, tool in candidates.items() if name.casefold() not in listed}
     if not candidates:
         return None, set(), None
     submitted = {key: request[key] for key in ("name", "description", "task", "parameters", "code")}
     brief = {"submitted": {**submitted, **helpers.library(request["uses"])},
              "candidates": [{"name": t.name, "description": t.description, "parameters": t.parameters,
-                             "code": t.code_template, **helpers.library(getattr(t, "uses", {}))}
+                             "code": t.code_template, **size_fields(t), **helpers.library(getattr(t, "uses", {}))}
                             for t in candidates.values()]}
     answer, _ = await monitor.ask("relation", brief, session_id=session.session_id, turn=session.turns,
                                   budget=budget, profile=profile, label=label)
@@ -474,8 +505,10 @@ async def _relation(revit, request, session, budget, profile, label):
             if (work := generalization.get()) and work.active(answer.tool):
                 return answer.tool, set(), None
             tool = candidates[answer.tool]
+            if not unattended_code.get() and installed_size(tool):
+                return None, {tool.name}, None
             return None, set(), refused("duplicate_code", _duplicate_message(tool, request, answer.why, client=True),
-                                        candidates=[tool_row(tool)])
+                                        candidates=[{**tool_row(tool), **size_fields(tool)}])
     return None, set(), None
 
 
@@ -504,16 +537,19 @@ def _guard(revit, request: dict, *, client=False, replacement=False, considered=
         return refused("name_taken", f"A tool named {name} exists. Use {run} with it if it does the task, "
                                      f"or call {write} with another name." + extend)
     tools = _reusable(revit, tools)
+    if not unattended_code.get():
+        tools = [tool for tool in tools if pack_origin(store, tool.name)[0] != "user" or not installed_size(tool)]
     wanted = same_code(request.get("template") or request["code"])
     for tool in tools:
         if replacement and tool.name == name:
             continue
         if same_code(tool.code_template or "") == wanted:
             return refused("duplicate_code", _duplicate_message(tool, request, client=client),
-                           candidates=[{"name": tool.name, "description": one_line(tool.description, 300)}])
+                           candidates=[{"name": tool.name, "description": one_line(tool.description, 300),
+                                        **size_fields(tool)}])
     if replacement:
         return None
-    listed = {item.partition(":")[0].strip().casefold() for item in request["considered"]}
+    listed = _listed(request)
     listed.update(name.casefold() for name in considered)
     unseen = [tool for tool in similar_tools(store, tools, request) if tool.name.casefold() not in listed]
     if unseen:
@@ -521,7 +557,8 @@ def _guard(revit, request: dict, *, client=False, replacement=False, considered=
             "similar_tools",
             f"These installed tools may already do this. Use {run} with one of them, or call {write} again "
             "and list each of them in considered as 'tool_name: why it does not fit'.",
-            candidates=[{"name": tool.name, "description": one_line(tool.description, 300)} for tool in unseen])
+            candidates=[{"name": tool.name, "description": one_line(tool.description, 300),
+                         **size_fields(tool)} for tool in unseen])
     return None
 
 
@@ -538,7 +575,7 @@ def _code_words(template, tokens):
     return words, literals
 
 
-def _literal_element_id(words, literals, opening):
+def _literal_element_id(words, opening):
     """Return the literal's token index, including after a compound ById document expression."""
     method = words[opening - 1]
     if method == "ElementId":
@@ -564,36 +601,75 @@ def _literal_element_id(words, literals, opening):
             return None
     elif method != "GetElement":
         return None
-    arg = opening + 1
-    if arg < len(words) and words[arg] in ("+", "-"):
-        arg += 1
-    if arg + 1 >= len(words) or words[arg + 1] != ")":
+    return opening + 1
+
+
+def _id_value(words, literals, pos, declared, defaults, aliases, method=None):
+    """Resolve a single simple expression. Never infer an id from an unrelated number in the statement."""
+    depth = 0
+    while pos < len(words):
+        if words[pos] in ("+", "-"):
+            pos += 1
+        elif words[pos] == "(":
+            if (pos + 2 < len(words) and words[pos + 1] in ("int", "long", "Int32", "Int64", "uint", "short")
+                    and words[pos + 2] == ")"):
+                pos += 3
+            else:
+                pos += 1
+                depth += 1
+        else:
+            break
+    if pos >= len(words):
         return None
-    if arg in literals:
-        # GetElement also accepts a unique ID string. Interpolation may contain a variable.
-        if method == "GetElement" and literals[arg].context in (STRING, "verbatim string literal", "raw string literal"):
-            return arg
-    elif re.fullmatch(r"(?:\d[\d_]*|0[xX][0-9a-fA-F_]+|0[bB][01_]+)[uUlL]*", words[arg]):
-        return arg
+    word = words[pos]
+    end = pos + 1
+    if word == "{" and words[pos + 2:pos + 3] == ["}"]:
+        name = words[pos + 1]
+        if type(defaults.get(name)) not in (int, float):
+            return None
+        end += 2
+    elif pos in literals:
+        if method not in (None, "GetElement") or literals[pos].context not in (
+                STRING, "verbatim string literal", "raw string literal"):
+            return None
+        if any(m[1] in declared for m in PLACEHOLDER_RE.finditer(word)):
+            return None
+    elif not re.fullmatch(r"(?:\d[\d_]*|0[xX][0-9a-fA-F_]+|0[bB][01_]+)[uUlL]*", word):
+        if word not in aliases:
+            return None
+        pos = aliases[word]
+    if depth and words[end:end + depth] != [")"] * depth:
+        return None
+    end += depth
+    if end < len(words) and words[end] in ((")",) if method else (";", ",")):
+        return pos
 
 
 def hard_coded_targets(code, parameters):
-    """Identify fixed IDs or groups of large coordinates in an unparameterized body."""
-    return not parameters and bool(_target_sites(code))
+    return bool(_target_sites(code, {p["name"] for p in parameters}, parameters=parameters))
 
 
-def _target_sites(code, declared=(), *, coordinates_only=False):
-    """Remember all originally flagged positions so a partially mapped group stays single-use."""
+def _target_sites(code, declared=(), *, coordinates_only=False, parameters=()):
+    """Include numeric id defaults only when classifying a save, never as literals in a rewrite template."""
     tokens = [t for t in code_literals.tokens(code) if t.context == CODE or t.context.endswith("literal")]
     words = [code[t.start:t.end] for t in tokens]
     literals = {i: token for i, token in enumerate(tokens) if token.context != CODE}
+    defaults = {p["name"]: p.get("default") for p in parameters}
+    aliases = {}
     groups = []
     targets, coordinates = set(), set()
     for i, word in enumerate(words):
         previous = words[i - 1] if i else ""
+        if word == "=" and previous.isidentifier() and not coordinates_only:
+            value = _id_value(words, literals, i + 1, declared, defaults, aliases)
+            if value is None:
+                aliases.pop(previous, None)
+            else:
+                aliases[previous] = value
         if word == "(":
-            if not coordinates_only and i and (arg := _literal_element_id(words, literals, i)) is not None:
-                if arg not in literals or not any(m[1] in declared for m in PLACEHOLDER_RE.finditer(words[arg])):
+            if not coordinates_only and i and (start := _literal_element_id(words, i)) is not None:
+                arg = _id_value(words, literals, start, declared, defaults, aliases, previous)
+                if arg is not None:
                     targets.add(tokens[arg].start)
             groups.append(previous in ("XYZ", "Pt", "LoopOf") or bool(groups and groups[-1]))
         elif word == "{":
@@ -623,9 +699,9 @@ def flagged_coordinates(template):
         return False
 
 
-def scene_literals(code, declared=()):
+def scene_literals(code, declared=(), *, parameters=()):
     """Group the detector's exact tokens by one-based C# line, in source order."""
-    sites = _target_sites(code, declared)
+    sites = _target_sites(code, declared, parameters=parameters)
     if not sites:
         return {}
     starts = [0, *(m.end() for m in re.finditer(r"\r\n|[\r\n\x85\u2028\u2029]", code))]
@@ -633,8 +709,59 @@ def scene_literals(code, declared=()):
     for token in code_literals.tokens(code):
         if token.start in sites:
             number = bisect.bisect_right(starts, token.start)
-            lines.setdefault(number, []).append(code[token.start:token.end])
+            value = code[token.start:token.end]
+            if value == "{" and (slot := PLACEHOLDER_RE.match(code, token.start)):
+                value = slot[0]
+            lines.setdefault(number, []).append(value)
     return lines
+
+
+def scene_defaults(code, parameters):
+    """Report numeric inputs used solely as checks on model measurements, including simple local aliases."""
+    names = {p["name"] for p in parameters if type(p.get("default")) in (int, float)
+             and not re.search(r"toler|(?:^|_)(?:tol|eps|epsilon)(?:$|_)", p["name"], re.I)}
+    if not names:
+        return []
+    spans = [t for t in code_literals.tokens(code) if t.context == CODE]
+    words = [code[t.start:t.end] for t in spans]
+    starts = [m.end() for m in re.finditer(r"\r\n|[\r\n\x85\u2028\u2029]", code)]
+    aliases, used, other = {}, {}, set()
+    depth = guard = clause_start = 0
+    for i, word in enumerate(words):
+        if word == "(":
+            depth += 1
+            if i and words[i-1] == "if":
+                guard, clause_start = depth, i + 1
+        elif word == ")":
+            if depth == guard:
+                guard = 0
+            depth -= 1
+        if word in ("||", "&&"):
+            clause_start = i + 1
+        if word in names and i and words[i-1] == "{" and words[i+1:i+2] == ["}"]:
+            if i >= 3 and words[i-2] == "=" and words[i+2:i+3] == [";"]:
+                aliases[words[i-3]] = word
+                continue
+            name = word
+        elif word in aliases and words[i-1] != ".":
+            name = aliases[word]
+        else:
+            continue
+        if not guard:
+            other.add(name)
+            continue
+        left = clause_start
+        right = i
+        while right + 1 < len(words) and words[right+1] not in ("||", "&&", ";", "throw"):
+            right += 1
+        clause = words[left:right+1]
+        if not any(w in ("==", "!=", "<", ">", "<=", ">=") for w in clause):
+            other.add(name)
+        elif any(re.search(r"count|length|area|width|height|volume|perimeter|distance|m2|m3|asdouble", w, re.I)
+                 for j, w in enumerate(clause, left) if j != i):
+            used.setdefault(name, bisect.bisect_right(starts, spans[i].start) + 1)
+        # Range checks on the same input are still guards, not uses in the generated geometry.
+    return [{"name": name, "line": line} for name, line in used.items() if name not in other]
 
 
 def scene_pattern(code):
@@ -961,6 +1088,13 @@ def probe_careful(source):
     return _probe_effect(source.code, source=source, deletion_only=True)
 
 
+def room_cleanup(helper):
+    key = (helper.name, helper.version)
+    return (helper.name == "CircuitLoops" and helper.version in (1, 2)
+            and helper is helpers.catalogue.versions.get(key)
+            and helpers.SHIPPED_BODIES.get(key) == hashlib.sha256(helper.body.encode()).hexdigest())
+
+
 def _probe_effect(code, *, source=None, deletion_only=False):
     """Inspect executable tokens, including interpolation expressions. Map diagnostics
     back to the caller or the helper that owns the physical line."""
@@ -1027,9 +1161,7 @@ def _probe_effect(code, *, source=None, deletion_only=False):
                 if receiver >= 0 and words[receiver] in documents:
                     helper = location(i).get("in_helper")
                     # Only the actual packaged objects may clean up temporary rooms.
-                    if not (helper == "CircuitLoops" and any(
-                            h.name == helper and h.version in (1, 2)
-                            and h is helpers.catalogue.versions.get((helper, h.version)) for h in source.functions)):
+                    if not (helper == "CircuitLoops" and any(room_cleanup(h) for h in source.functions)):
                         return effect("Revit document deletion", i)
         if deletion_only:
             continue
@@ -1171,8 +1303,21 @@ async def prepare_probe(args) -> RenderedCode | ToolOutcome:
     return await _compile(rendered, client=True) or rendered
 
 
+def _required_brief(request, rendered, lineage, context, designer_request):
+    saved = SavedTool(name=request["name"] or lineage or "", description=request["description"],
+                      code_template=request["template"], parameters=rendered.parameters, uses=rendered.source.pins)
+    brief = {"task": request["task"], "tool": saved.name, "why": careful_code(rendered.source.code) or "written code",
+             "expect": [item.model_dump() for item in request["expect"] or ()],
+             **monitor.written_facts(saved, rendered.source, request["code"], lineage)}
+    if context:
+        brief[monitor.ACCOUNT] = context
+    if designer_request:
+        brief["designer_request"] = designer_request
+    return monitor.required_size(brief)
+
+
 async def propose(args, session, *, fingerprint=None, document_id=None, stamp=None, client_options=None,
-                  profile=None, label=None) -> ToolOutcome:
+                  context=None, profile=None, label=None) -> ToolOutcome:
     """Run the guard and the checks. A refusal is a tool result; success carries the card's event."""
     client = client_options is not None
     infer = client and getattr(current().models, "monitor_configured", False)
@@ -1180,6 +1325,9 @@ async def propose(args, session, *, fingerprint=None, document_id=None, stamp=No
     if problem := _check_request(args):
         return problem
     declared = {item.get("name") for item in request["parameters"] if isinstance(item.get("name"), str)}
+    original = request["code"]
+    if unattended_code.get():
+        request["code"] = await asyncio.to_thread(wrapped, original)
     request["template"], unkept = shielded(request["code"], declared)
     if unkept:
         return refused("invalid_tool", one_line("; ".join(pack_problems(request["code"], request["parameters"])), 1200))
@@ -1193,6 +1341,19 @@ async def propose(args, session, *, fingerprint=None, document_id=None, stamp=No
     target = args.get("replaces") if client else None
     work = generalization.get()
     lineage = work.lineage if work and client and not target else None
+    if unattended_code.get():
+        limit = monitor.MONITOR_BRIEF_CHARS * 3 // 4
+        measured = await asyncio.to_thread(_required_brief, request, rendered, lineage, context,
+                                           session.request_text if not client else None)
+        if measured > limit:
+            return refused("code_too_long", f"The required monitor brief has {measured} characters, "
+                           f"limit {limit} of {monitor.MONITOR_BRIEF_CHARS}. Shorten the code or split the work.")
+    if not lineage:
+        sites = await asyncio.to_thread(scene_literals, original, declared)
+        if sites:
+            where = "; ".join(f"line {n} ({', '.join(values)})" for n, values in sites.items())
+            return refused("scene_literal", f"Fixed scene targets on {where}. Use LevelByName, TypeByName, "
+                           "MaterialByName, a declared parameter or read the element in this code.")
     active_replacement = bool(target and work and work.active(target))
     replacement, considered = None, set()
     if target is None and infer and not lineage:
@@ -1211,11 +1372,16 @@ async def propose(args, session, *, fingerprint=None, document_id=None, stamp=No
             replacement, _, _ = await asyncio.to_thread(evolution.extension_target, revit, target, request["name"],
                                                         request["parameters"], allow_single=active_replacement)
         except (ValueError, OSError) as exc:
-            return refused("not_an_extension", one_line(exc, 400) if isinstance(exc, ValueError) else
-                           "Cannot read the installed tool. Check its file and retry when readable.")
-        request["name"] = target
-        if not request["expect"]:
-            return refused("expect_required", "Every replaces requires expect. " + EXPECT_HELP)
+            if not args.get("replaces") and request["name"] and request["name"] != target and isinstance(exc, ValueError):
+                considered.add(target)
+                request["considered"] = [*request["considered"], f"{target}: {one_line(exc, 300)}"]
+            else:
+                return refused("not_an_extension", one_line(exc, 400) if isinstance(exc, ValueError) else
+                               "Cannot read the installed tool. Check its file and retry when readable.")
+        if replacement:
+            request["name"] = target
+            if not request["expect"]:
+                return refused("expect_required", "Every replaces requires expect. " + EXPECT_HELP)
     if not request["name"]:
         raise ValueError("Give name for a new tool or replaces for an extension.")
     if any(p.get("default") is None for p in request["parameters"]):
@@ -1258,8 +1424,17 @@ async def propose(args, session, *, fingerprint=None, document_id=None, stamp=No
     if errors:
         return refused("invalid_spec", one_line("; ".join(e.message for e in errors), 600))
     session.author_template = request["code"] if request["template"] != request["code"] else None
-    return ToolOutcome({"accepted": True, "note": f"The designer sees a code card. A successful run is saved "
-                                                  f"as tool {request['name']}."}, spec_event=event)
+    note = f"A successful run is saved as tool {request['name']}."
+    if unattended_code.get() and not lineage:
+        if warning := size_warning(request["code"], spec.action.code):
+            note += " " + warning
+    return ToolOutcome({"accepted": True, "note": note}, spec_event=event)
+
+
+def size_warning(*bodies):
+    for body in bodies:
+        if problem := code_too_long(body):
+            return f"Over ask-mode limits ({problem}). Callable only unattended until condensed."
 
 
 def _failure(exc: Exception) -> str:
@@ -1324,7 +1499,8 @@ async def _parameterize(revit, spec, *, author_template=None, offsets=None, **op
     if remaining <= 0 or not getattr(current().models, "monitor_configured", False):
         return None
     sites = await asyncio.to_thread(code_literals.candidates, saved.code_template, saved.parameters)
-    if not sites:
+    if not sites or not (_target_sites(saved.code_template, {p["name"] for p in saved.parameters})
+                         or any(code_literals.scene_input(site) for site in sites)):
         return None
     brief = {"task": spec.task, "description": saved.description,
              **monitor.code_facts(saved, spec.source(), template=author_template),
@@ -1332,16 +1508,18 @@ async def _parameterize(revit, spec, *, author_template=None, offsets=None, **op
              "candidates": [site.brief for site in sites], **helpers.library(saved.uses)}
     answer, _ = await monitor.ask("parameterize", brief, **options)
     if answer is None:
+        raise ValueError("No mapping proved")
+    if not answer.parameters:
         return None
     template, parameters, single_use, offsets = _substitute(saved, sites, answer, offsets)
     request = {"name": saved.name, "code": template, "template": template, "parameters": parameters, "uses": saved.uses}
     if secret_in(request, current().known_secrets()):
-        return None
+        raise ValueError("Invalid mapping")
     rendered = await _review(request)
     if isinstance(rendered, ToolOutcome) or not code_literals.same_tokens(spec.action.code, rendered.source.body):
-        return None
+        raise ValueError("Unequal mapping")
     if await _compile(rendered):
-        return None
+        raise ValueError("Uncompiled mapping")
     # Never mutate the approved card, its hash or the recorded execution.
     updated = saved.model_copy(update={"code_template": template, "parameters": rendered.parameters})
     candidate = spec.model_copy(update={"save": updated})
@@ -1353,25 +1531,41 @@ async def _parameterize(revit, spec, *, author_template=None, offsets=None, **op
 async def save(revit, spec: CodeSpec, *, execution=None, probes=(), author_template=None, **options) -> dict:
     """Save code that ran as a user tool and list it for the designer's review. Never raises:
     the execution report stands whatever happens here."""
+    original = author_template or review_template(spec.save)
+    folded = await asyncio.to_thread(wrapped, original)
+    if folded != original:
+        declared = {p["name"] for p in spec.save.parameters}
+        template, problems = shielded(folded, declared)
+        if not problems:
+            body, _, _, _, errors = _render(dict(code=folded, template=template, name=spec.save.name,
+                                                 parameters=spec.save.parameters))
+            if not errors and body and not code_too_long(body) and code_literals.same_tokens(spec.action.code, body):
+                spec = spec.model_copy(update={"save": spec.save.model_copy(update={"code_template": template})})
+                author_template = folded
     offsets = brace_escapes(spec.save, author_template)
+    outcome = "nothing_to_add"
     try:
         mapped = await _parameterize(revit, spec, author_template=author_template, offsets=offsets, **options)
     except Exception:
         # Optional enrichment must never lose the already checked tool or the execution receipt.
         mapped = None
+        outcome = "not_proven_equal"
     if mapped:
+        outcome = "applied"
         spec, single_use, details, offsets = mapped
     saved = spec.save
     registry = getattr(revit, "new_tools", None)
     result = {"name": saved.name, "description": saved.description, "saved": False}
     template = review_template(saved, offsets) if mapped else author_template or saved.code_template
     size = card_size(template, spec.action.code) if unattended_code.get() else None
+    defaults = scene_defaults(template, saved.parameters)
 
     def write():
         store = revit.store
-        fixed = single_use if mapped else hard_coded_targets(spec.action.code, saved.parameters)
+        fixed = (mapped and single_use) or hard_coded_targets(template, saved.parameters)
         if spec.replacement:
-            return evolution.replace_tool(revit, spec, result, single_use=fixed, brace_escapes=offsets, size=size)
+            return evolution.replace_tool(revit, spec, result, single_use=fixed, brace_escapes=offsets, size=size,
+                                          scene_default=defaults)
         with (registry.file.locked(required=True) if registry else nullcontext()), pack_lock(store, saved.name):
             return install(store, fixed)
 
@@ -1388,13 +1582,32 @@ async def save(revit, spec: CodeSpec, *, execution=None, probes=(), author_templ
                        parameters=deepcopy(saved.parameters), source_query=spec.task, **extra)
         if fixed:
             result["single_use"] = True
-        result["saved"] = True
         if registry is not None:
-            registry.add(name=saved.name, description=saved.description, task=spec.task,
-                         code=saved.code_template, uses=saved.uses, single_use=fixed, locked=True, size=size)
+            fields = dict(name=saved.name, description=saved.description, task=spec.task,
+                          code=saved.code_template, uses=saved.uses, single_use=fixed, locked=True, size=size,
+                          scene_default=defaults)
+            try:
+                registry.add(**fields)
+            except Exception:
+                try:
+                    registry.add(**fields)
+                except Exception:
+                    # Roll back only this fresh user file under the same review and pack locks.
+                    origin, path = pack_origin(store, saved.name)
+                    if (origin == "user" and path and not path.is_symlink()
+                            and path.resolve().parent == store.user_dir.resolve()
+                            and (installed := store.load(saved.name))
+                            and installed.code_template == saved.code_template
+                            and getattr(installed, "uses", {}) == saved.uses):
+                        path.unlink()
+                        if fixed:
+                            registry.mark_single_use(saved.name, None)
+                    raise
+            result["saved"] = True
             result["review"] = "pending"
             if fixed or size:
                 return evolution.file_stamp(store.path_of(saved.name), "1.0.0")
+        result["saved"] = True
 
     stamp = None
     try:
@@ -1407,9 +1620,12 @@ async def save(revit, spec: CodeSpec, *, execution=None, probes=(), author_templ
         result["parameterized"] = details
     if size:
         result.update(oversize=True, size=size)
+    if defaults:
+        result["scene_default"] = defaults
     if registry is not None:
         event = "replaced" if spec.replacement else "single_use" if result.get("single_use") else "saved"
         registry.changes.append({"event": event, "name": saved.name, "state": "stored",
+                                 "parameterization": outcome,
                                  **{k: result[k] for k in ("version", "changed_from", "keep_ended", "single_use")
                                     if k in result}})
         if mapped:

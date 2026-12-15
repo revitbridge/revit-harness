@@ -115,7 +115,7 @@ async def test_review_whole_code(monitored, model, level_counts, revit, args):
         assert data["rendered_sha256"] == hashlib.sha256(rendered.encode()).hexdigest()
         assert data["expect"] == LEVELS_UNCHANGED and data["tool"] == args["name"]
         if args == DELETING:
-            assert data["flagged"] == [{"line": 2, "literals": ["7L"]}]
+            assert data["flagged"] == [{"line": 2, "literals": ["{id}"]}]
             assert data["careful_lines"] == [{"line": 2, "why": ["deletes"]}]
         else:
             assert data["parameters"] == [dict(p, placeholder="{" + p["name"] + "}", unit=None,
@@ -151,7 +151,7 @@ async def test_planner_floor_template_and_helper_digest(monitored, model, level_
         assert done["monitor_reviewed"]
         data = brief(model.requests[1])
         assert data["designer_request"] == args["task"]
-        assert data["code"] == cards.numbered_code(code) and not data["flagged"]
+        assert data["code"] == cards.numbered_code(code) and data["single_use"] and data["flagged"]
         assert data["parameters"] == [dict(p, placeholder="{" + p["name"] + "}", unit=p.get("unit"),
                                            source="default", value=p["default"]) for p in parameters]
         rendered = checked(revit)[0]["params"]["code"]
@@ -348,7 +348,7 @@ async def test_approval_usage_includes_timed_out_save_mapping(monitored, model, 
 
     model.turns.extend([delayed, delayed, delayed])
     async with connect(host, accepting([])) as client:
-        done = await call(client, "code", **dict(ARGS, parameters=[], code="// LabelMarker\nreturn 150;"),
+        done = await call(client, "code", **dict(ARGS, parameters=[], code="// LabelMarker\nvar width = 150; return width;"),
                           expect=LEVELS_UNCHANGED)
         assert done["monitor_reviewed"] and len(ran(revit)) == 1
         grouped, = done["usage"]

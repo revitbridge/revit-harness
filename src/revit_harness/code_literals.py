@@ -1,4 +1,5 @@
 """Literal sites in bridge templates and a lossless comparison of rendered C# tokens."""
+import re
 from bisect import bisect_right
 from dataclasses import dataclass
 from string import digits, hexdigits
@@ -72,11 +73,52 @@ def tokens(code):
 
 
 def same_tokens(executed, rendered):
-    """Only whitespace between tokens can vary. Literal spelling, comments and operators must match."""
+    """Compare decoded string values. Keep interpolation, comments and numeric spelling exact."""
     def stream(body):
-        return [(token.context, body[token.start:token.end]) for token in tokens(body)]
+        for token in tokens(body):
+            raw = body[token.start:token.end]
+            if token.context in (STRING, "verbatim string literal"):
+                yield STRING, _string_value(raw)
+            else:
+                yield token.context, raw
 
-    return stream(executed) == stream(rendered)
+    return list(stream(executed)) == list(stream(rendered))
+
+
+def wrap(code, width):
+    """Split only between whole tokens. Keep placeholder braces, escaped identifiers and u8 suffixes intact."""
+    breaks = [*re.finditer(r"\r\n|[\r\n\x85\u2028\u2029]|\Z", code)]
+    if all(end.start() - start <= width for start, end in zip([0] + [m.end() for m in breaks], breaks)):
+        return code
+    spans = list(tokens(code))
+    cuts = []
+    for left, right in zip(spans, spans[1:]):
+        before, after = code[left.start:left.end], code[right.start:right.end]
+        if (before == "{" or after == "}" or after.lower() == "u8"
+                or before == "\\" or after == "\\" or left.context == "line comment"):
+            continue
+        # Prefer complete statements and logical clauses, then existing spaces.
+        weight = 3 if before == ";" or after in ("||", "&&") else 2 if before == "," else int(left.end < right.start)
+        cuts.append((left.end, right.start, weight))
+    positions = [c[0] for c in cuts]
+    parts = []
+    start = 0
+    for end in breaks:
+        while end.start() - start > width:
+            options = cuts[bisect_right(positions, start):bisect_right(positions, start + width)]
+            options = [c for c in options if c[1] < end.start()]
+            if not options:
+                break
+            # Balance the final pair of lines without using extra lines just for aesthetics.
+            target = min(start + width, (start + end.start()) // 2)
+            pos, following, _ = max(options, key=lambda c: (end.start() - c[1] <= width,
+                                                            c[0] >= start + width // 3, c[2], -abs(target - c[0])))
+            parts.append(code[start:pos] + "\n")
+            start = following
+        parts.append(code[start:end.end()])
+        start = end.end()
+    result = "".join(parts)
+    return result if same_tokens(code, result) else code
 
 
 @dataclass(frozen=True)
@@ -132,7 +174,7 @@ def _string_input(words, i, text):
             depth += 1
         elif words[j] == "(":
             if not depth:
-                if j and words[j - 1] in ("nameof", "typeof"):
+                if j and (words[j - 1] in ("nameof", "typeof") or words[j - 1].endswith("Exception")):
                     return False
                 if j and words[j - 1] == ">":
                     while j and words[j - 1] != "<" and words[j - 1] != ";":
@@ -157,7 +199,10 @@ def _numeric(words, i):
         value = float(raw.removesuffix("d"))
     else:
         value = int(raw)
-    if value in (0, 1):
+    if i >= 2 and words[i - 1] in ("=", ":", "<", ">", "<=", ">=") and re.search(
+            r"tolerance|(?:^|_)(?:tol|epsilon|eps)(?:$|_)", words[i - 2], re.I):
+        return None
+    if value in (0, 1) or 0 < abs(value) <= 0.001:
         return None
     first = i
     if i and words[i - 1] in ("-", "+") and (i == 1 or words[i - 2] in (
@@ -166,7 +211,7 @@ def _numeric(words, i):
         first -= 1
         if words[first] == "-":
             value = -value
-    if abs(value) in (304.8, 0.3048) and ((first and words[first - 1] in ("*", "/"))
+    if abs(value) in (304.8, 0.3048, 152.4) and ((first and words[first - 1] in ("*", "/"))
                                         or (i + 1 < len(words) and words[i + 1] in ("*", "/"))):
         return None
     return first, "int" if isinstance(value, int) else "double", value
@@ -205,3 +250,17 @@ def candidates(code, parameters):
                  "line": bisect_right(starts, start), "context": context}
         result.append(Candidate(start, token.end, kind, value, brief))
     return result
+
+
+def scene_input(site):
+    """Find potential design inputs, avoiding arithmetic constants, flags and return labels."""
+    context = site.brief["context"]
+    if site.kind == "bool":
+        return False
+    if site.kind == "string":
+        return bool(site.value and any(ch.isalnum() for ch in site.value) and
+                    (any(re.search(r"(name|material|type|floor|level|wall|roof|family)", w, re.I)
+                         for w in context if not w.startswith(('"', '@"')))
+                     or re.fullmatch(r"(?:floor|level|concrete|roof|wall|steel)(?:[- ,].{0,40})?", site.value, re.I)))
+    return any(re.search(r"^(?:Pt|XYZ|LoopOf|Mm|Ft|.*(?:thickness|offset|width|height|length|radius|_mm))$", w, re.I)
+               for w in context)

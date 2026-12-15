@@ -46,8 +46,10 @@ uv run revit-harness check --models models.example.yml --harness harness.example
   `<name>@<version>.yaml` while a shipped default references it. Parameterize,
   compare tokens and find scene literals only in caller code. Replacements may
   change helpers under the same structural checks.
-- Give the planner and coder rows on request. Give the rewrite writer all
-  signatures, summaries and units plus the original library source. Put used
+- Give the planner and coder rows on request. Give the rewrite writer the
+  original pinned source and rows for its helpers plus at most six ranked
+  against the task. Store reviewed effects beside the exact hashes in the
+  manifest and test them against the computed effects. Put used
   signatures, summaries and units after caller code under `trusted library source`
   in monitor briefs. Show the body hash and model effects for exact shipped
   pins and the full body for all other helpers. Include each name and version
@@ -80,8 +82,9 @@ uv run revit-harness check --models models.example.yml --harness harness.example
   basic wall, floor type, level and material. Each helper gets a separate
   rollback-only probe. The earlier helper checks passed on Revit 2026 (2026.5).
   The 29 base geometry checks passed on Revit 2026.5. Revit 2024 and 2025
-  have compile checks only. `SlabRegions` and the revised seven-slab probe
-  still need a real-machine run. Simulated runs cannot establish geometry correctness.
+  have compile checks only. The `SlabRegions` helper check and two
+  runs yielding seven slabs passed on Revit 2026.5. By owner decision retain
+  `status: experimental` for `SlabRegions` and `BoundaryOffsetsMm`.
 
 ## Hard constraints
 
@@ -283,10 +286,10 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   and effects that survive rollback. Give the token and physical line.
   The bridge sandbox reserves the word `dynamic`. Rename a simple local
   of that name only for a probe, before sandbox review and compilation.
-  Only agent probes exempt the exact packaged `CircuitLoops` v1 and v2
-  bodies from the deletion check for temporary room cleanup. Check the
-  caller and dependencies as usual. Background rewrites must pass the
-  careful-code check on the full combined source at review and publication.
+  For agent probes, rewrite checks and publication, exempt only the exact
+  packaged `CircuitLoops` v1 and v2 bodies for temporary room cleanup.
+  Check the caller and dependencies normally. Keep the combined source
+  careful for calls to the published tool.
   Apply the lexer-based side-effect check to combined source including
   pinned helpers. Return `probe_refused` for operations that can outlive
   rollback, including file and process APIs, saving, exporting, printing,
@@ -300,15 +303,25 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   asks for approval, spends a grant, or saves or replaces a tool. Charge the
   unattended execution budget and keep the write counter unchanged. Share bounded,
   redacted probe results as host data with the planner and the review monitor.
+  Cut probe results at 20,000 characters. Keep the last five successful
+  probes per connection for rewrite evidence.
   A code card uses the bridge's `execute_code` action, is a model card, is never
   `traceable` and never runs in the auto, client or never modes or with `run --yes`; under the
   designer's grant for every change, code that passes every check runs and is reported.
   In ask mode show the whole caller body, up to 120 lines, 8000 characters
   and 400 characters per line. Recheck at confirmation and on user tool
   calls, even after a keep. Allow 64,000 caller characters without line
-  limits on unattended connections. Reserve 25% of the monitor brief plus
-  40,000 characters for verified helper metadata and 16,000 for other facts
-  and formatting. Always measure the actual required brief before review.
+  limits on unattended connections. Before unattended compilation, measure
+  the required monitor brief including numbering, escaping, helper metadata,
+  context and flagged lines. Refuse above 120,000 characters with the measured
+  size. Measure the old and new bodies together for rewrite review within
+  the full 160,000-character budget.
+  At unattended proposal and at save, wrap lines over 400 only between
+  code tokens. Keep the result only with identical tokens and passing ask
+  limits. Preserve strings, characters, comments and interpolation holes.
+  Hash, compile and run the rendered proposal with pinned helpers. Save
+  the wrapped template with the usual brace escapes and pins. Never mutate
+  the approved body or its receipt during save.
   Require `expect` for `harness_code` and for
   writing user tools on `harness_call` under conversation or project
   grants for every change and under autonomy. Require it for every
@@ -326,16 +339,24 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Show `previous_failure` on later cards and in monitor briefs. Advise a
   probe unless stale, flag dropped checks and clear on checked success.
   Never block a card or add a rejection ground for this history.
-  Mark parameterless code with literal element IDs or at least
-  three coordinates of four or more digits in XYZ calls or array initializers
-  as `single_use` in its review row. Keep its
-  digest in `single_use_tools.json` and omit it from duplicate candidates
-  except for the lineage check during generalization.
-  After a successful write, the monitor can name and group literal inputs for
-  a new or replacement tool. The harness substitutes placeholders, proves
-  token equality with the executed body at the literal defaults, repeats the
-  sandbox and compile checks and keeps `single_use` for any remaining flagged
-  target. On failure save as before, and never parameterize probes.
+  Before monitor or compilation refuse `scene_literal` on a template to
+  be saved with literal element IDs (also through locals and casts) or
+  groups of at least three four-digit coordinates in XYZ, point or array
+  expressions. Give lines, literals and model lookup or parameter advice.
+  Exempt probes. Use the same sites for `single_use` in the monitor and
+  saved row regardless of parameter count. Include numeric defaults used
+  as IDs there. Keep the digest in `single_use_tools.json` and omit these
+  tools from duplicates except during active generalization.
+  Only ask for optional parameterization with scene inputs. Exclude
+  exception messages and tolerances. Prove token equality at defaults
+  with strings compared by decoded value. Repeat sandbox and compile
+  checks. Preserve the original on failure. Report `parameterization` in
+  `tool_changes` as `applied`, `nothing_to_add` or `not_proven_equal`.
+  Flag measurement-only guards as `scene_default` with name and line in
+  review, unattended reports and writer briefs. Preserve the defaults.
+  Return measured counts instead of asserting them through defaults.
+  If a new review row fails, retry under the same locks then remove
+  the fresh pack if the retry fails.
   Parameter defaults and supplied values take up to
   4000 JSON characters each and 16000 in total per call, including each batch entry.
   Show the full values on the card and in the approval form. When placeholder
@@ -392,16 +413,22 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
 - A saved tool serves a need across scenes. Finish parameterization inline
   before the first atomic publication. After a successful written run with
   passing `expect`, queue a rewrite if a writer is available and the tool
-  is single-use or an unattended save exceeds any ask code limit. Mark
-  oversize saves with the body size in review rows and unattended reports.
+  is single-use or an unattended save exceeds 120 lines or 8,000 characters
+  after wrapping. A long line alone never queues condensation. Show
+  `oversize` and `size` on the proposal, installed rows, duplicate candidates,
+  review and unattended report. Explain the unattended-only restriction
+  until condensed. Avoid recommending these tools in ask mode.
   Exclude probes and built-ins.
   The owner can disable this with `mcp --no-generalize`. Start model work
   after the reply, outside turn budgets. Allow one running job and three
   waiting per process. Drop the oldest excess job and report it. Cancel a
-  connection's jobs on shutdown. Claim `<name>.generalizing` exclusively
+  connection's jobs on shutdown and wait at most one second. Claim `<name>.generalizing` exclusively
   with PID, original `start`, `beat` and file digest. Refresh `beat` at
   stage changes and at least every 30 seconds, including while queued.
-  Reclaim a dead owner's marker or a heartbeat 360 seconds old.
+  Persist restart inputs with the marker. Reconcile dead owners and
+  heartbeats 360 seconds old at startup. Retry once on the next start
+  after a cancellation, output cut or provider error. Revalidate the exact
+  pack, retain the original document ID and never restore an approval.
   Remove only the owning job's marker and `claimed_sha256` on exit.
   Preserve the replacement's `file_sha256` and restore metadata.
   Check cancellation at every stage and before model or Revit calls.
@@ -410,19 +437,23 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   only if declared and supported without deprecation
   on this protocol, with no context or tools. Otherwise use the configured
   coder, then planner. Never use the monitor to write. Allow 120 seconds
-  per writer request. In `generalize_checks.messages`, build exactly one
-  system and one user message from the task, description, executed body,
-  parameter table, flagged lines, recent session probes labelled as Revit
-  host data (or explicit absence), result and expectations. Include only
-  body and result for a second scene. Exclude histories, reasons, prior
+  per request, 32,768 output tokens and low reasoning effort when supported.
+  Retry one cut and one transport error. In `generalize_checks.messages`
+  send the author template as `code` with declared parameters and the
+  executed body only as evidence. Include the task, description, flags,
+  recent successful probes from the connection as host data (or explicit
+  absence), result and expectations. Include only body and result for a
+  second scene. If there are no target literals, request condensation only.
+  Exclude histories, reasons, prior
   failures and unrelated tools. Allow one compile repair with the same
   brief plus candidate code and diagnostics. Record role `coder` or
   `monitor`, kind `generalize` and report the writer route in `via`.
   Derive scene data through the Revit API. For floors bounded by walls,
   find closed regions, offset to the chosen face and retain arcs. Keep
   real inputs, original defaults and return shape. Require the structural
-  extension gate, no flagged literals, sandbox approval, non-careful code
-  and add-in compilation. Apply probe refusals to both writer attempts
+  extension gate, no fixed targets outside declared placeholders in the
+  template, sandbox approval, the careful-code check with the exact
+  `CircuitLoops` exception and add-in compilation. Apply probe refusals to both writer attempts
   before compile or dry run, and to the final publication including
   designer-accepted proposals. Give foreground writes priority and abandon a
   busy document after 30 seconds. Require the original document and a
@@ -439,7 +470,12 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   store a proposal for explicit designer acceptance at tool review.
   For unattended saves always require designer acceptance, even after
   monitor approval. Show pending, unavailable, failed and proposed rewrites
-  only in `harness_review_tools`. Keep the original callable without a pause.
+  in `harness_review_tools`, including unattended rows. Report `rewrite.state`,
+  `via`, `model` and elapsed `ms`. Failures carry `reason`, a plain next step
+  and `cause` (`output_cut`, `provider_error`, `invalid_reply`, `io`,
+  `brief_too_large` or `refused_check`). Classify marker and heartbeat
+  I/O errors as `io`. In ask mode allow a designer `retry` with saved inputs
+  and list `retried` jobs. Keep the original callable within its limits.
   Both paths recheck the published digest under the sibling pack lock,
   use the replacement archive and leave the new tool pending review.
   A discard or intervening replacement supersedes the job.
@@ -465,7 +501,10 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   result with `picked_by: "lexical"`. List by name without a query. Inspect
   one exact name or 1-20 ordered `names` in full, flag single-use packs and
   return unknown names. With `names` and no `kind`, include tools, helpers and guides.
-  Label installed rows with their origin. Clamp limits and show the counts.
+  Label installed rows with their origin. Accept singular `tool`, `helper`
+  and `guide`. Default to 20 tools and clamp to 50, or 100 for `all` and
+  brief helpers. Show the counts. An unqualified helper list shows all
+  summaries.
   For word queries rank eligible packs with BM25 over
   English words, CJK characters and bigrams. Require half the distinct terms,
   skip single-use packs and count unhealthy and `not_for` exclusions. Offer
@@ -476,13 +515,20 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   task in `source_query`. Never translate requests in harness code.
   Accept up to 20 parameters with scalar defaults and up to 20 entries
   in `considered` of 400 characters each. Infer missing types from defaults.
-  Every written default is the agent's. Merge pack and argument problems
+  Accept `str` for string, `float` and `number` for double, `integer`, `long`
+  and `int64` for int and `boolean` for bool. Only numeric lengths use `unit`
+  (`mm`, `m` or `feet`). Every written default is the agent's.
+  Merge pack and argument problems
   before comparing with installed code. Keep bridge metadata out of writer inputs.
-  Accept `replaces` for an installed user tool. Without it, ask a configured
-  monitor to compare similar user tools' parameter tables and bodies.
-  `same` points to the installed tool, `new` accounts for the compared user
-  tools in `considered`, and `extension` goes through the same structural
-  gate as explicit replacement. Reject built-ins, unhealthy targets and
+  Accept `replaces` for an installed user tool with `expect`. Otherwise
+  compare descriptions to descriptions and tasks to `source_query` with
+  BM25 including CJK bigrams. Send similar user tools' parameters and
+  bodies to a configured monitor. A reason in `considered` takes that
+  candidate out of comparison and can override `same`. Keep exact name
+  and code checks. `new` accounts for compared tools in `considered`.
+  Apply the replacement gate to `extension`. If a suggested extension
+  fails it, record the candidate and proceed under a distinct new name.
+  Keep explicit replacements strict. Reject built-ins, unhealthy targets and
   single-use targets outside an active rewrite. Reject renamed tools,
   missing or retyped parameters, unit changes and
   additions without defaults. Bind the prior version and file digest to the
@@ -563,6 +609,17 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   basis beside the ledger fingerprint. Identify document metadata supplied
   from a snapshot and record its age at dispatch, including on legacy add-ins.
   Mark a reused batch poll with basis `batch`. Omit absent card stamps when serializing.
+- Report ignored carry-over fields in `ignored` and exclude them from
+  proposals, tickets and decisions. These are `derived` on `harness_code`,
+  `session_id` on `harness_call` and `harness_tools`, `designer_reply` on
+  `harness_answer` and `on_generalizing` on `harness_tools` and
+  `harness_confirm`. Probes also ignore `name`, `description`, `considered`,
+  `expect`, `replaces` and `context`. Accept plain text `harness_request.context`
+  up to 4,000 characters and integer option numbers in `harness_answer.answers`.
+  Normalize whole-number spellings for integer inputs, including explicit
+  context IDs, counts, lookup limits and dialog choices. Preserve string
+  names. For review require `review_reason` of 20 to 500 characters.
+  Accept `reason` as an alias only when both agree if supplied together.
 - On each MCP connection let local lookups run concurrently. Queue Revit
   reads and probes in arrival order. Hold one independent write lock across
   confirmations, writes including verification, mode changes and tool

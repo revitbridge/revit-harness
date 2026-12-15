@@ -51,7 +51,7 @@ async def test_defaults_available_through_the_catalogue(server):
 
 def test_outer_boundary_is_an_optional_separate_guide():
     outer = guides.catalogue["outer-boundary"]
-    assert GUIDE.version == 10 and outer.version == 8
+    assert GUIDE.version == 11 and outer.version == 8
     assert any("inner ring" in r and "unread" in r for r in outer.rules)
     assert any("min_void_m2" in r and "Omit unit" in r for r in outer.rules)
     assert any("outerLoop false" in r and "toward the room" in r for r in GUIDE.rules)
@@ -193,7 +193,8 @@ async def test_only_matching_writers_receive_rules(server, models_file, model, c
     planner, coder = [req["messages"] for req in model.requests]
     writer = messages(spec, {}, [])
     assert len(writer) == 2
-    for request in (planner, coder, writer):
+    assert "Condense only" in writer[0]["content"] and "Compute every flagged" not in writer[0]["content"]
+    for request in (planner, coder):
         for rule in GUIDE.rules:
             assert (rule in request[0]["content"]) == match
     assert GUIDE.name not in spec.execution_projection()["code"]
@@ -207,6 +208,9 @@ async def test_coordinate_hint_only_for_flagged_template(server, compiling, revi
     args = dict(TITLE if probe else ARGS, code=code, parameters=[])
     async with connect(server()) as client:
         result = await call(client, "code", **args)
+        if not probe and "1, 2, 3" not in literal:
+            assert result["code"] == "scene_literal" and not checked(revit)
+            return
         assert result["state"] == ("answered" if probe else "card"), result
         if "7100" in literal:
             assert result["hint"] == mcp_server.COORDINATE_HINT and GUIDE.name in result["hint"]

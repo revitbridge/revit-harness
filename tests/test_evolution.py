@@ -77,7 +77,8 @@ async def test_structural_gate(server, revit, compiling, kind, hint):
     elif kind == "builtin":
         args["replaces"] = "create_wall"
     elif kind == "single":
-        port.store.solidify(name=NAME, code=DELETING["code"], description="A single-use tool.")
+        port.store.solidify(name=NAME, code=DELETING["code"], parameters=DELETING["parameters"],
+                            description="A single-use tool.")
         port.new_tools.mark_single_use(NAME, DELETING["code"])
     elif kind == "unhealthy":
         for _ in range(2):
@@ -185,7 +186,7 @@ async def test_monitor_relations_use_same_gate(monitored, model, revit, level_co
         assert request["operation"] == "relation" and request["submitted"]["code"] == EXTEND["code"]
         candidate, = request["candidates"]
         assert candidate["code"] == ARGS["code"] and candidate["parameters"]
-        if relation in ("same", "bad_type", "different_name", "reject"):
+        if relation in ("same", "bad_type", "reject"):
             expected = {"same": "duplicate_code", "reject": "monitor_rejected"}.get(relation, "not_an_extension")
             assert done["code"] == expected and not ran(revit) and not folder.exists() and path.read_bytes() == old
             assert len(checked(revit)) == int(relation == "reject")
@@ -194,7 +195,7 @@ async def test_monitor_relations_use_same_gate(monitored, model, revit, level_co
         assert identities() == [IDENTITY] and done["execution"]["saved_tool"]["saved"]
         assert done["usage"][0]["calls"] == 2
         assert brief(model.requests[1])["operation"] == "review"
-        assert (path.read_bytes() == old) == (relation == "new")
+        assert (path.read_bytes() == old) == (relation in ("new", "different_name"))
         assert port.store.load(args["name"]).code_template == EXTEND["code"]
         if relation == "extension":
             again = await call(client, "code", **dict(EXTEND, code=EXTEND["code"] + " // next",
@@ -214,7 +215,7 @@ async def test_english_threshold_and_source_query(server, compiling, revit):
         done = await call(client, "code", **dict(ARGS, task=TASK, description="abcdefghi墙"))
         assert done["execution"]["saved_tool"]["saved"]
         assert host.h.ports.revit.store.load(NAME).source_query == TASK
-        assert (await call(client, "status"))["tool_changes"] == [{"event": "saved", "name": NAME, "state": "stored"}]
+        assert (await call(client, "status"))["tool_changes"] == [{"event": "saved", "name": NAME, "state": "stored", "parameterization": "nothing_to_add"}]
 
 
 async def test_change_history_records_quarantine_and_single_use(server, compiling, revit):
@@ -272,3 +273,20 @@ async def test_discard_replacement_uses_last_kept_bytes(server, level_counts, pr
         assert "restores" in action and version in action and result["discarded"] == [NAME]
         assert path.read_bytes() == original and not port.new_tools.pending()
         assert host.user_review(NAME) == (None, True)
+
+
+async def test_considered_overrides_same_once_without_another_comparison(monitored, model, level_counts):
+    host = monitored()
+    port, path, folder = install(host)
+    old = path.read_bytes()
+    host.grants.add("*")
+    args = dict(EXTEND, name="label_another_count")
+    del args["replaces"]
+    model.turns.extend([reply(relation="same", tool=NAME, why=WHY), reply(**APPROVE)])
+    async with connect(host, accepting([])) as client:
+        first = await call(client, "code", **args)
+        assert first["code"] == "duplicate_code"
+        args["considered"] = [*args["considered"], f"{NAME}: this needs an extra offset for the count"]
+        result = await call(client, "code", **args)
+        assert result["execution"]["saved_tool"]["saved"] and path.read_bytes() == old
+        assert [brief(r)["operation"] for r in model.requests] == ["relation", "review"]

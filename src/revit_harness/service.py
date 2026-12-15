@@ -1079,7 +1079,8 @@ class Service:
         context = request.pop("context", None)
         if context and written_code.secret_in(context, thread.harness.ports.known_secrets()):
             raise ApiError(422, "secret_in_code", "The request contains a configured key value.")
-        stream = thread.harness.prepare_code(session, request, profile=thread.profile, run_label=self.run_label)
+        stream = thread.harness.prepare_code(session, request, profile=thread.profile, run_label=self.run_label,
+                                             context=context)
         result = await self._drive(thread, session, emit, stream, context=context)
         if "card" in result and result["state"] == "card":
             thread.proposal.caller_code = True
