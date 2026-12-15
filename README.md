@@ -14,7 +14,7 @@ To find out whether an install works, run `revit-harness doctor` (see [Verify an
 | Direct MCP route, ask mode, structured calls, written code with checks | released in 0.2.0 | - | - |
 | Delegate route | experimental | - | No runs with real calling agents |
 | Calling clients | in this branch, tested | Tuned and measured with two agents, a desktop agent that shows no forms and Codex | Antigravity ran through the 0.2.0 route. It has not been optimised or measured for this version. Expect slower or less reliable runs there. |
-| Chat approval, unattended mode with the monitor, mode choice at startup, designer review of tools | in this branch, tested | Unattended runs on one desktop client that shows no forms | The harness cannot prove a chat-relayed reply came from the designer. The policy checks reduce this risk but cannot eliminate it. Form clients covered by tests only. |
+| Chat approval, unattended mode with the monitor, mode choice at startup, designer review of tools | in this branch, tested | Unattended runs on one desktop client that shows no forms | The harness cannot prove a chat-relayed reply came from the designer. The client chooses the mode. The new startup exchange and form clients are covered by tests only. |
 | Base helpers (catalogue and pins) | in this branch, tested | Checks pass on Revit 2026 (2026.5) | Revit 2024 and 2025 not verified |
 | Base geometry helpers | in this branch, tested | 29 real-machine checks passed on Revit 2026.5. Revit 2024 and 2025 compile only. | `RayHits` depends on the 3D view's visibility. `RegionBoolean` uses Revit's solid booleans and advises `AlignCurves` on failure. `SegmentCrossings` handles lines only. `ScreenMap` needs the view open in a window. |
 | Room, face and plan circuit loops, offsets | in this branch, tested | Earlier checks passed on Revit 2026.5 | Stepped offsets and non-overlapping slabs still need a real fixture run. Merge verified only with a room separation line in the project. Plan topology misses elements created in the same uncommitted change. |
@@ -792,7 +792,7 @@ knows the tool uses `harness_tools` and `harness_call` and never waits on the
 planner.
 
 On one MCP connection you can issue lookups and reads together. Revit reads
-and probes run in arrival order even while a mode form is open. Writes,
+and probes run in arrival order while a mode choice is pending. Writes,
 confirmations, mode changes and tool reviews share a separate queue.
 Dialog answers can unblock a running write. They serialize with one
 another and mode changes. Each write keeps its place
@@ -823,7 +823,7 @@ the eight separating newlines. If combined code is too long, `code_too_long`
 lists the helper body sizes, largest first.
 
 For a whole slab, see the advisory `outer-boundary` guide in
-`harness_tools` with `kind: guides`. Experimental `UnionStatus` v6 probes
+`harness_tools` with `kind: guides`. Experimental `UnionStatus` v8 probes
 contacts. Only exact touch or overlap counts. Without a union the probe
 reports no gaps or failures. Use `OuterBoundary` v7 for the outline.
 
@@ -1469,65 +1469,66 @@ server with `revit-harness mcp --no-chat-approval`. The card stays pending
 with `client_cannot_ask` or `client_did_not_show`. This option is accepted
 in every mode and route and affects only direct ask mode.
 
-Start with `harness_status`. In direct ask mode with chat approval, the
-owner can repeat `mcp --unattended-client NAME` for clients that run
-without prompts. The first call settles matching names (ignoring case
-and surrounding whitespace) with `mode_by: "owner:policy"` and no form
-or pending notice. The same autonomy requirements apply. Startup
-diagnostics explain any ineffective setting.
+With chat approval enabled, the first tool call on an unsettled connection
+returns one question before it does any work. This includes clients with
+MCP forms. The result describes both modes in `mode_notice` and gives a
+`mode_ticket` and the exact calls in `next`. Answer once, then retry the
+task call. For example, with the ticket from that result, call
+`harness_mode({"mode":"unattended","mode_ticket":"<ticket>"})` or
+`harness_mode({"mode":"ask","mode_ticket":"<ticket>"})`.
+The client decides how it obtains the answer.
 
-Otherwise the mode form offers **Unattended** when available. Without
-forms or on an unseen reply, show `mode_notice` before analysis and use
-`mode_ticket` with `harness_mode`. While pending, reads, probes, tool
-searches and status still work. A client without approval prompts
-(never, full access, auto-approve or a never-ask note) selects unattended
-immediately without a question. Quote the setting in `policy` with
-`shown: true`. If unavailable, reads still work. Writes need ask mode or
-a monitor. Only prompting clients ask via a question tool or chat and
-pass the designer's own answer in `designer_reply`. Announce the mode.
+While the choice is pending, subsequent reads, probes, tool searches and
+status work and return `mode_pending: true` with the same ticket. Writes
+and planning return `mode_required`. The question never repeats. If autonomy
+is unavailable, `autonomy_unavailable` explains why and identifies `ask` as
+the available mode. The ticket stays valid.
 
-- **Ask** shows each change in chat and waits for the designer's answer.
+- **Ask** keeps card approval forms and falls back to personal approval
+  in chat when needed.
 - **Unattended** sends every change to the monitor. The agent cannot
-  save with unverified writes. Ask nothing until the final report.
-  Use documented defaults or decide and list every assumption. Floors
-  bounded by walls default to outer faces at exterior edges and centre
-  lines at shared walls, with no overlaps. New tools stay pending. At task end,
-  show `harness_status.unattended_report`, including the notice, any
+  save with unverified writes. Read the short defaults guide with
+  `harness_tools({"kind":"guides","names":["defaults"]})`. Apply the
+  defaults without asking and list those used and any assumptions in the
+  final report. New tools stay pending. At task end, show
+  `harness_status.unattended_report`, including the notice, any
   `earlier_actions`, recent runs and pending tools. The report keeps the
   last 50 runs. It counts all displaced runs in `older` and retains up to
   50 earlier unattended summaries within 16,000 JSON characters.
 
-The harness records the reported display of the notice. Status gives
-`mode`, `mode_by`, `mode_at`, `mode_shown` and the current ticket.
-A policy statement in the reply field also counts as `agent:policy`.
-Both `agent:policy` and `owner:policy` mean the client does not prompt
-the designer. For the rest of the connection, attempts to relay a mode
-switch, a personal card decision, a dialog answer or a tool review return
-`policy_connection`. The designer starts a new connection to approve in person.
-On any connection, a personal reply containing a stored policy quote is invalid
-even with different casing, whitespace or extra text.
+The owner can repeat `mcp --unattended-client NAME`. A matching client
+starts unattended with `mode_by: "owner:policy"` and gets no question.
+Matching ignores case and surrounding whitespace. Startup diagnostics
+explain any ineffective setting.
+
+Status reports `mode`, `mode_by`, `mode_at`, `mode_shown` and the current
+ticket. A client selection records `mode_by: "client"`. Consumers that
+branched on `designer` or `agent:policy` should handle `client` for both
+and use `mode` to choose the workflow. The harness makes no claim about
+who supplied the answer. Optional `designer_reply` and `policy` text is
+redacted and stored with the optional `shown` flag for the record only.
+
+A client-initiated change with the current ticket invalidates the old
+tickets, conversation grant and pending monitor exchanges. Repeating the
+current choice with its current ticket leaves them intact. A stale or
+foreign ticket returns `invalid_approval_reply`.
 
 Mode selection authorizes no write. For unattended confirmation after
 `autonomy_ready`, use `harness_confirm` with `session_id`, `card_id`,
 and `designer_decision: "autonomy"`. The harness ignores any `designer_reply`
-on that confirmation. Each monitored run records `mode_by` and the redacted
-policy quote or designer's mode reply from the connection in `autonomy_policy`.
-Before settlement, autonomy returns `mode_required`. Supply optional `context`
-when proposing a change with `harness_call` or `harness_code`. Chat confirmation
-rejects `context` before consuming the ticket.
-
-When the designer chose unattended mode, personal chat approvals, dialog
-answers and tool reviews return `mode_required`. Follow the unattended
-instructions for that operation. A mode change invalidates old tickets
-and pending review questions on the connection. The current mode is
-idempotent. A missing notice returns `mode_notice_required`. A form-only
-route returns `chat_modes_unavailable`.
+on that confirmation. Each monitored run records `mode_by`. For compatibility
+`autonomy_policy` carries the redacted policy text, the redacted mode reply
+if the policy is empty, or `unattended` if both are empty. Personal decisions
+on cards, dialogs and tool reviews return `mode_required` with a next step
+for unattended work. Supply optional `context` when proposing a change with
+`harness_call` or `harness_code`. Chat confirmation rejects `context` before
+consuming the ticket.
 
 Correct rejected code or values and submit the changed card for review.
 After three rejections for one name or normalized code body, stop
 submitting that code. Decline uncorrectable cards and those with no
 monitor retries left, continue other work and list them in the final
-report. List excluded tools for ask mode. A confirmation overtaken by
+report. Include excluded tools in that list. A confirmation overtaken by
 a decline returns `declined_while_queued`.
 
 For personal approval, show the full card text, offer only `ask_options`
@@ -1556,7 +1557,8 @@ conversation**, and **Allow everything in this project** when the client supplie
 project folders. A designer closing or declining the form selects **Ask each time** and continues the
 request. The conversation remembers that answer. A stored project grant skips
 the question on the next connection. Clients without forms skip this setup.
-Chat approval can only approve one card at a time.
+With chat approval enabled the client answers the one-time mode question above.
+Eligible card forms still offer grants.
 
 The form has one required string enum, `approval_mode`. Clients using
 `input_required` receive `project_roots` for an advertised roots lookup and
@@ -1566,8 +1568,8 @@ A different change-capable call arriving while the choice is pending returns
 `approval_mode_pending` with a `next` instruction.
 
 The owner can set `mcp --form-wait SECONDS` for all client forms. The default
-is 120 seconds and 0 disables the deadline. If the mode form stays open,
-status returns its usual content and reports the open form in `next`.
+is 120 seconds and 0 disables the deadline. While the legacy mode form is open,
+status still returns its usual content.
 Requests that need the answer return `approval_mode_unanswered` before planning. On an `input_required`
 client the next call gets a fresh form after the ticket expires. An unanswered
 card prompt returns a pending card with reason `approval_unanswered`. Questions
@@ -1692,8 +1694,8 @@ says how many tools remain outside this review. A legacy retry applies a
 late selection only while the displayed pending rows still match, including
 their names and template digests. Changed rows require a fresh form. An
 expired `input_required` ticket leaves the rows pending for a new review.
-With direct chat approval and no form, list pending tools first. In ask
-or unsettled mode, ask the designer about the current list. Relay
+In ask mode with direct chat approval and no form, list pending tools
+first and ask the designer about the current list. Relay
 the designer's `keep`, `discard` or `accept_generalized` choices with
 `designer_reply` and the one-time `review_ticket` for that exact list on
 this connection. An expired or stale ticket returns the current pending

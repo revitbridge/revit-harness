@@ -144,7 +144,7 @@ class Approvals:
 class AutonomyRetry:
     connection: object
     text_hash: str
-    policy_hash: str
+    mode: object
     fresh: bool
     remaining: int = 2
 
@@ -161,7 +161,7 @@ class MonitorQuestion:
     why: str
     scope: str
     project: object
-    policy: str | None
+    mode: object
     fresh: dict | None
     answer: str | None = None
 

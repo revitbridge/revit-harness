@@ -236,7 +236,7 @@ async def test_autonomy_stops_without_a_person_even_on_limits(monitored, model, 
             assert rejected["permitted_choices"] == record["choices"][2:]
             assert all(name in rejected["next"] for name in ZH_LABELS[2:])
             forged = await answer(client, record, designer_reply="Save")
-            assert forged["code"] == "policy_connection" and "harness_dialog" in forged["next"] and not tree.clicks
+            assert forged["code"] == "mode_required" and "harness_dialog" in forged["next"] and not tree.clicks
             dismissed = await answer(client, record, 3)
             assert dismissed["success"] and not dismissed["save_chosen"]
             assert dismissed["unverified_writes"] == int(case == "unverified")
@@ -436,19 +436,15 @@ async def test_designer_only_one_use_connection_digest_choice_bound(server, conv
 
 
 @pytest.mark.parametrize("policy", [POLICY, None])
-async def test_personal_dialog_reply_requires_ask_and_cannot_repeat_policy(monitored, policy):
+async def test_personal_dialog_reply_requires_ask_regardless_of_mode_notes(monitored, policy):
     host = monitored()
     async with connect(host) as client:
         mode = await unattended(client, policy)
         tree = attach(host)
         record = await status(client)
         denied = await answer(client, record, designer_reply="Save")
-        if policy:
-            assert denied["code"] == "policy_connection" and not tree.clicks and not host.h.ports.revit.ledger.recent()
-            assert (await answer(client, record, designer_reply=POLICY + " Save"))["code"] == "policy_connection"
-            return
         assert denied["code"] == "mode_required" and "harness_dialog" in denied["next"]
-        assert denied["mode_ticket"] == mode["mode_ticket"] and not tree.clicks
+        assert "harness_mode" not in denied["next"] and not tree.clicks and not host.h.ports.revit.ledger.recent()
         await call(client, "mode", mode="ask", mode_ticket=mode["mode_ticket"], designer_reply="Ask me")
         assert (await answer(client, record))["ask_in_chat"]
         assert (await answer(client, record, designer_reply="Save"))["confirmed_by"] == "designer:mcp-chat"
@@ -917,7 +913,7 @@ async def test_dialog_closes_before_running_write_can_finish(monitored, model, m
         return await send(code, *args, **kwargs)
 
     monkeypatch.setattr(bridge, "send_code", slow)
-    async with designer(host, choose([], 1)) as client:
+    async with designer(host, choose([], 1), settle=False) as client:
         setup = await call(client, "status")
         assert setup.get("mode_by") == "owner:policy", setup
         model.turns.append(reply(**APPROVE))
@@ -1012,7 +1008,8 @@ async def test_sent_write_finishes_and_attaches_observation(server, monkeypatch,
         return await send(code, *args, **kwargs)
 
     monkeypatch.setattr(bridge, "send_code", slow)
-    async with designer(host, choose([], 1)) as client:
+    host.grants.add("*")
+    async with designer(host, accepting([])) as client:
         writing = asyncio.create_task(call(client, "call", tool="create_wall", params=WALL))
         try:
             await asyncio.wait_for(sent.wait(), 2)

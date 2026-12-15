@@ -11,7 +11,7 @@ from revit_bridge.evidence.ledger import Ledger
 from revit_harness import cards, mcp_server, window
 from tests.test_command_line import writes
 from tests.test_grants_and_review import grid_card
-from tests.test_mcp_server import _confirm, _wall_card, anyio_backend, ask_each_then, call, connect, server
+from tests.test_mcp_server import start_ask, _confirm, _wall_card, anyio_backend, ask_each_then, call, connect, server
 from tests.test_write_code import ARGS, MARK, call as call_code, compiling, ran
 
 REAL_THRESHOLD = mcp_server.UNSHOWN_SECONDS  # read before the suite-wide fixture sets it to 0
@@ -213,6 +213,7 @@ async def test_a_2026_client_reply_given_unseen_goes_to_the_window(
         raise AssertionError("driven by hand")
 
     async with Client(server("ask").server, mode="2026-07-28", elicitation_callback=ask_each_then(never)) as client:
+        await start_ask(client)
         sid = await _wall_card(client, model)
         asked = await _confirm(client, sid)
         result = (await _confirm(client, sid, asked.request_state, ("decline", None))).structured_content

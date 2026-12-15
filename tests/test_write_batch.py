@@ -669,10 +669,6 @@ async def test_card_ticket_decides_before_a_new_or_renewed_grant(server, revit, 
             if changed_options:
                 restricted.setattr(host, "grantable", lambda *args: False)
             ticket = await invoke()
-            if not batch:
-                assert mcp_server.MODE_KEY in ticket.input_requests
-                ticket = await invoke(ticket, approval_mode=types.ElicitResult(
-                    action="accept", content={mcp_server.MODE_KEY: mcp_server.ASK_EACH}))
         prompt = ticket.input_requests["approve"].params
         if changed_options:
             assert not host.grants and approval_options(prompt) == {"decline", "once"}

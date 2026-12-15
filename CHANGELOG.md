@@ -4,17 +4,27 @@
 
 ### Changed
 
-- Clients with approval prompts disabled settle unattended on the first
-  call. The repeatable owner flag `mcp --unattended-client NAME` sets
-  matching connections to `owner:policy`. The mode form also offers
-  Unattended when available. Modes distinguish `chat_modes_unavailable`
-  and `mode_notice_required` and invalidate prior decisions on a change.
+- On direct chat connections the first tool call returns one mode
+  question before doing any work, including on clients with forms. Answer
+  `harness_mode` with `mode` and `mode_ticket`, then retry the task call.
+  Reads, probes, lookups and status can proceed with `mode_pending`.
+  The repeatable owner flag `mcp --unattended-client NAME` still starts
+  matching connections unattended with `mode_by: "owner:policy"`.
+- Client answers record `mode_by: "client"`. Code that branched on
+  `designer` or `agent:policy` should handle `client` and use `mode`
+  to determine behavior. Optional reply, policy and display fields are
+  for the record only. Removed `policy_connection`, `chat_modes_unavailable`
+  and `mode_notice_required`. A mode change invalidates prior tickets.
+  An unavailable unattended choice returns `autonomy_unavailable` with
+  the reason and identifies ask as available.
 - Unattended cards use `autonomy_ready`. The planner uses task facts,
   documented defaults and its own choices, with all assumptions listed in
   the final report. Blocked cards can be corrected or declined without
   prompting anyone. Background jobs carry the same code limits and avoid
-  client sampling. The wall-bounded floor default is in `reference-geometry`
-  v9, with related advice in `outer-boundary` v6 and `UnionStatus` v7.
+  client sampling.
+- `harness_tools` lists the short `defaults` guide under `kind: guides`.
+  It is read on request and never injected. `reference-geometry` v10,
+  `outer-boundary` v7 and `UnionStatus` v8 point to it.
 - The unattended dialog handler accepts a single `escape` on a verified
   popup when no save or other answer is needed. It checks the foreground
   process, records the press and rescans. Personal answers spend no grant
@@ -33,7 +43,7 @@
 - Lookups can run alongside Revit reads and probes, which run in order.
   Each connection queues writes through verification, mode changes and
   tool reviews. Dialog answers can unblock a running write. Pending mode
-  forms leave reads free. A mode change invalidates an in-flight plan.
+  choices leave reads free. A mode change invalidates an in-flight plan.
 - `harness_tools` with `kind: helpers` lists all names, groups and summaries
   by default. Query by group or Chinese geometry keywords. The
   `reference-geometry` v8 guide starts with helper search and covers
@@ -42,16 +52,13 @@
   and all 21 pairs.
 - Unattended confirmation uses the connection's mode choice. Omit
   `designer_reply` for autonomy and supply `context` on the proposal.
-  A connection settled by policy rejects personal replies for its lifetime
-  with `policy_connection`. Personal replies containing the policy quote
-  fail even with changed case, whitespace or surrounding text.
+  Personal decisions on unattended cards, dialogs and tool reviews
+  return `mode_required` with a next step for that operation.
 - `OffsetLoopEach` v5 and `OffsetLoopEachOn` v4 step between collinear
   offsets, including zero. `BoundaryOffsetsMm` v3 supports `exterior`
   for the non-overlapping slabs in `reference-geometry` v7. The fixture
   probe compares seven slab areas with the outline and checks all 21 pairs.
   Combined source errors list helper sizes.
-- Direct ask mode with chat approval starts mode setup on the first tool call and
-  returns the chat notice immediately if the client answers the form unseen.
 - The README lists verification and limits by feature. `UnionStatus` v6,
   `OuterBoundary` v7 and `outer-boundary` v5 give advice for plain rings
   and flag undetermined outlines as incomplete. The probe reports no
@@ -61,14 +68,9 @@
 - `CircuitLoops` and `BoundaryOffsetsMm` probes measure committed circuits.
   An optional fixture separation line enables the merge checks. Both loop
   helpers and `reference-geometry` v5 explain when new boundaries become visible.
-- On direct chat connections without forms, `harness_mode` records the
-  designer's choice or the client's quoted no-ask policy and the agent's
-  statement that it showed the notice. Status reports the mode and pending
-  tools. Unattended reports repeat the notice and list earlier actions.
-- Personal chat decisions after the designer chooses unattended mode
-  require a switch back to ask. A policy quote cannot serve as the
-  designer's reply. The mode notice explains when only ask is available.
-  Earlier action summaries are limited to 50 rows and 16,000 characters.
+- Status reports the mode and pending tools. Unattended reports include
+  the notice and earlier actions. Earlier action summaries are limited
+  to 50 rows and 16,000 characters.
 - Chat tool review requires a designer reply and a one-time ticket for
   the listed rows. Stale tickets return the current list for a fresh
   decision. Unattended sessions leave the tools pending.
@@ -216,7 +218,7 @@
   decision can still run the card. With `--no-chat-approval`, careful
   changes under wide grants use the agent review promised by the form.
 - Grant budgets now apply per connection. The monitor never receives
-  the client's policy quote. `harness_status` uses `autonomy_access`
+  the client's optional mode notes. `harness_status` uses `autonomy_access`
   for availability and `autonomy_runs` for first runs, renewals and later runs.
 - Discard can restore the last kept bytes even after a single-use
   replacement was generalized. A form discard can restore the prior keep.

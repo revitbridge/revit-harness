@@ -2,6 +2,7 @@
 import asyncio
 import json
 import socket
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PureWindowsPath
@@ -15,7 +16,7 @@ from revit_harness import cli, mcp_server
 from revit_harness.project_grants import ProjectGrants, project_from_roots
 from tests.fake_model import FAKE_KEY, text_turn
 from tests.test_grants_and_review import REASON, grid_card, identities
-from tests.test_mcp_server import TIMEOUT_NEXT, anyio_backend, server
+from tests.test_mcp_server import TIMEOUT_NEXT, anyio_backend, server, start_ask
 from tests.test_write_code import ARGS, DELETING, LEVEL_DELETED, call, compiling, level_counts
 
 
@@ -25,11 +26,15 @@ LEVEL = {"tool": "create_level", "params": {"name": "L9", "elevation": 9000.0}}
 MODE = mcp_server.MODE_KEY
 
 
-def designer(host, answer=None, *, uris=(), protocol="legacy", name="Fake designer"):
+@asynccontextmanager
+async def designer(host, answer=None, *, uris=(), protocol="legacy", name="Fake designer", settle=True):
     async def roots(ctx):
         return types.ListRootsResult(roots=[types.Root(uri=uri) for uri in uris])
-    return Client(host.server, mode=protocol, list_roots_callback=roots if uris else None,
-                  client_info=types.Implementation(name=name, version="1"), elicitation_callback=answer)
+    async with Client(host.server, mode=protocol, list_roots_callback=roots if uris else None,
+                      client_info=types.Implementation(name=name, version="1"), elicitation_callback=answer) as client:
+        if settle and host.chat_approval:
+            await start_ask(client)
+        yield client
 
 
 def choose(forms, choice):
@@ -49,7 +54,7 @@ def choose(forms, choice):
 @pytest.mark.parametrize("careful", [False, True], ids=["ordinary", "careful"])
 async def test_derived_write_never_weakens_the_stated_decision(server, scope, derived, careful):
     """M1: substitute agent review for a designer prompt, skip review, or charge the wrong identity."""
-    host, prompts = server(), []
+    host, prompts = server(no_chat_approval=True), []
     args = {"tool": "load_family", "params": {"path": "C:/example/Chair.rfa"}} if careful else LEVEL
     name = "path" if careful else "elevation"
     if scope == "tool":
@@ -92,7 +97,7 @@ async def test_derived_write_never_weakens_the_stated_decision(server, scope, de
 
 async def test_unanswered_mode_releases_conversation_before_any_model_call(server, model):
     """Mutations: hold the lock forever, mark asked on timeout, or plan under a default mode."""
-    host = server(form_wait=.08)
+    host = server(no_chat_approval=True, form_wait=.08)
     attempts = []
     release = asyncio.Event()
 
@@ -115,7 +120,7 @@ async def test_unanswered_mode_releases_conversation_before_any_model_call(serve
 
 async def test_open_mode_ticket_expires_without_planning(server, model):
     """Mutations: retain the unanswered ticket forever, renew it on polling, or accept its late answer."""
-    host = server(form_wait=.15)
+    host = server(no_chat_approval=True, form_wait=.15)
     async with designer(host, choose([], 0), protocol="2026-07-28") as client:
         async def request(message, **kwargs):
             return await client.session.call_tool("harness_request", {"message": message},
@@ -137,7 +142,7 @@ async def test_open_mode_ticket_expires_without_planning(server, model):
 
 async def test_late_project_choice_returns_timeout_without_opening_another_form(server, model):
     """Mutations: accept an expired project choice, or silently ask it again before returning."""
-    host = server(form_wait=.15)
+    host = server(no_chat_approval=True, form_wait=.15)
     model.script("planner", text_turn("Ready."))
     async with designer(host, choose([], 2), uris=[URI], protocol="2026-07-28") as client:
         async def request(**retry):
@@ -162,7 +167,7 @@ async def test_late_project_choice_returns_timeout_without_opening_another_form(
 
 async def test_issued_mode_choice_is_recorded_after_a_conversation_grant_appears(server, model):
     """P13: skip the designer's project choice on a valid mode ticket because another form granted all."""
-    host = server()
+    host = server(no_chat_approval=True)
     async with designer(host, choose([], 2), uris=[URI], protocol="2026-07-28") as client:
         async def request(**retry):
             return await client.session.call_tool("harness_request", {"message": "Hello"},
@@ -188,18 +193,18 @@ async def test_client_with_a_slash_cannot_invalidate_other_project_grants(server
     sibling_uri = URI + "-other"
     sibling = project_from_roots([sibling_uri], str)
     store.allow(sibling, "First client")
-    async with designer(server(), choose([], 2), uris=[URI], name="X/1.0") as client:
+    async with designer(server(no_chat_approval=True), choose([], 2), uris=[URI], name="X/1.0") as client:
         assert (await call(client, "call", **LEVEL))["granted"]
     rows = store.entries()
     project = project_from_roots([URI], str)
     assert set(rows) == {sibling.digest, project.digest} and "/" not in rows[project.digest]["client"]
-    async with designer(server(), choose([], 0), uris=[sibling_uri]) as client:
+    async with designer(server(no_chat_approval=True), choose([], 0), uris=[sibling_uri]) as client:
         assert (await call(client, "status"))["grant_scope"] == "project"
 
 
 async def test_only_owner_can_disable_form_deadline(server, monkeypatch):
     """Mutations: change the default, treat zero as an immediate deadline, or expose a tool argument."""
-    assert server().form_wait == mcp_server.FORM_WAIT_SECONDS == 120
+    assert server(no_chat_approval=True).form_wait == mcp_server.FORM_WAIT_SECONDS == 120
     captured = []
     async def serve(options):
         captured.append(options.form_wait)
@@ -208,7 +213,7 @@ async def test_only_owner_can_disable_form_deadline(server, monkeypatch):
     assert await asyncio.to_thread(cli.main, ["mcp", "--form-wait", ".25"]) == 0 and captured == [.25]
     for bad in ("-1", "nan", "inf"):
         assert cli.main(["mcp", "--form-wait", bad]) == 2
-    host = server(form_wait=0)
+    host = server(no_chat_approval=True, form_wait=0)
     async with designer(host, choose([], 0), protocol="2026-07-28") as client:
         for tool in (await client.list_tools()).tools:
             assert "form_wait" not in tool.input_schema["properties"]
@@ -238,9 +243,9 @@ async def test_initialize_and_list_roots_probe():
 
 @pytest.mark.parametrize("choice,scope", [(0, "none"), (1, "conversation"), (2, "project"),
                                           ("decline", "none"), ("cancel", "none")])
-async def test_first_status_asks_once_before_planning(server, model, choice, scope):
+async def test_opt_out_first_request_asks_once_before_planning(server, model, choice, scope):
     """Mutations: plan before choosing, default to a grant, or hide the full project path."""
-    host, forms = server(), []
+    host, forms = server(no_chat_approval=True), []
     pick = choose(forms, choice)
 
     async def answer(ctx, params):
@@ -249,12 +254,13 @@ async def test_first_status_asks_once_before_planning(server, model, choice, sco
         return await pick(ctx, params)
 
     async with designer(host, answer, uris=[URI]) as client:
+        assert (await call(client, "status"))["project_label"] == "Studio" and not forms
+        card = await grid_card(client, model)
         status = await call(client, "status")
         assert (status["grant_scope"], status["project_label"]) == (scope, "Studio")
         assert not {"mode_notice", "mode_pending", "mode_ticket"} & status.keys()
         assert [list(f) for f in forms] == [[MODE]]
         assert "mode_notice" not in await call(client, "tools")
-        card = await grid_card(client, model)
         sid = card["session_id"]
         assert (await call(client, "status", session_id=sid))["grant_scope"] == scope
         done = await call(client, "confirm", session_id=sid)
@@ -275,7 +281,7 @@ async def test_first_status_asks_once_before_planning(server, model, choice, sco
 async def test_project_grant_restart_isolation_and_live_revocation(server, capsys, protocol):
     """Mutations: hide a folder in the form, store its path, or omit the client or expiry from the listing."""
     forms = []
-    first = server()
+    first = server(no_chat_approval=True)
     uris = [URI + "-" + FAKE_KEY, "file:///other/private/Annex"]
     async with designer(first, choose(forms, 2), uris=uris, protocol=protocol, name="Client " + FAKE_KEY) as client:
         assert (await call(client, "call", **LEVEL))["granted"]
@@ -293,7 +299,7 @@ async def test_project_grant_restart_isolation_and_live_revocation(server, capsy
     listing = capsys.readouterr().out
     expiry = datetime.fromisoformat(row["created"]) + timedelta(days=30)
     assert all(word in listing for word in (row["label"], row["created"], row["client"], expiry.isoformat(), digest[:12]))
-    async with designer(server(), choose(forms, 0), uris=[uris[0]], protocol=protocol) as client:
+    async with designer(server(no_chat_approval=True), choose(forms, 0), uris=[uris[0]], protocol=protocol) as client:
         assert "granted" not in await call(client, "call", **LEVEL)
     forms.clear()
     restarted = server()
@@ -318,7 +324,7 @@ async def test_other_modes_skip_setup(server, model, mode):
 
 
 async def test_conversation_without_roots_and_a_new_connection(server):
-    host, forms = server(), []
+    host, forms = server(no_chat_approval=True), []
     async with designer(host, choose(forms, 1)) as client:
         assert (await call(client, "call", **LEVEL))["granted"]
         assert forms[0][MODE]["enum"] == ["Ask each time", "Allow everything in this conversation"]
@@ -339,7 +345,7 @@ async def test_concurrent_first_calls_share_one_designer_choice(server, model):
         return await pick(ctx, params)
 
     model.script("planner", text_turn("Ready."))
-    async with designer(server(), answer) as client:
+    async with designer(server(no_chat_approval=True), answer) as client:
         first = asyncio.create_task(call(client, "request", message="Hello"))
         await asyncio.wait_for(opened.wait(), 5)
         second = asyncio.create_task(call(client, "call", **LEVEL))
@@ -354,7 +360,7 @@ async def test_modern_mode_ticket_is_one_use_for_exactly_one_call(server, model)
     async def never(ctx, params):
         raise AssertionError("The test drives the input_required exchange.")
 
-    host = server()
+    host = server(no_chat_approval=True)
     async with designer(host, never, protocol="2026-07-28") as client:
         async def request(message, ticket=None):
             responses = {MODE: types.ElicitResult(action="accept", content={MODE: mcp_server.ALLOW_CONVERSATION})}
@@ -379,7 +385,7 @@ async def test_modern_mode_ticket_is_one_use_for_exactly_one_call(server, model)
 @pytest.mark.parametrize("protocol", ["legacy", "2026-07-28"])
 async def test_client_root_change_invalidates_project_authority(server, protocol):
     uris, forms = [URI], []
-    async with designer(server(), choose(forms, 2), uris=uris, protocol=protocol) as client:
+    async with designer(server(no_chat_approval=True), choose(forms, 2), uris=uris, protocol=protocol) as client:
         assert (await call(client, "call", **LEVEL))["granted"]
         uris[0] = "file:///different/Studio"
         if protocol == "legacy":
@@ -401,7 +407,7 @@ async def test_project_store_cannot_write_inside_a_checkout(server, tmp_path, mo
     project = project_from_roots([URI], str)
     rows = {project.digest: {"client": "Test", "label": project.label, "created": datetime.now(timezone.utc).isoformat()}}
     store.file.write(rows)
-    async with designer(server(), choose(forms, 0), uris=[URI]) as client:
+    async with designer(server(no_chat_approval=True), choose(forms, 0), uris=[URI]) as client:
         assert (await call(client, "status"))["grant_scope"] == "none"
         done = await call(client, "call", **LEVEL)
         assert "execution" in done and "granted" not in done and len(forms) == 2
@@ -410,7 +416,7 @@ async def test_project_store_cannot_write_inside_a_checkout(server, tmp_path, mo
 
 
 async def test_no_forms_no_project_authority(server):
-    async with designer(server(), choose([], 2), uris=[URI]) as client:
+    async with designer(server(no_chat_approval=True), choose([], 2), uris=[URI]) as client:
         assert (await call(client, "call", **LEVEL))["granted"]
     async with designer(server(), uris=[URI]) as client:
         assert (await call(client, "status"))["grant_scope"] == "none"
@@ -422,7 +428,7 @@ async def test_no_forms_no_project_authority(server):
 async def test_careful_code_budget_and_tool_arguments(server, monkeypatch, level_counts):
     """Mutation: accept caller-supplied grant scope or run careful code past the owner's grant cap."""
     monkeypatch.setattr(mcp_server, "MAX_GRANTED_RUNS", 2)
-    host, forms = server(), []
+    host, forms = server(no_chat_approval=True), []
     async with designer(host, choose(forms, 2), uris=[URI]) as client:
         for tool in (await client.list_tools()).tools:
             schema = tool.input_schema
@@ -448,7 +454,7 @@ async def test_careful_code_budget_and_tool_arguments(server, monkeypatch, level
 @pytest.mark.parametrize("damage", ["broken JSON", "malformed row", "unreadable"])
 async def test_corrupt_store_never_grants(server, damage):
     forms = []
-    async with designer(server(), choose(forms, 2), uris=[URI]) as client:
+    async with designer(server(no_chat_approval=True), choose(forms, 2), uris=[URI]) as client:
         assert (await call(client, "call", **LEVEL))["granted"]
     store = ProjectGrants()
     if damage == "unreadable":
@@ -460,7 +466,7 @@ async def test_corrupt_store_never_grants(server, damage):
             rows["bad"] = {}
         store.file.path.write_text(json.dumps(rows) if damage == "malformed row" else "{", encoding="utf-8")
     forms.clear()
-    async with designer(server(), choose(forms, 0), uris=[URI]) as client:
+    async with designer(server(no_chat_approval=True), choose(forms, 0), uris=[URI]) as client:
         assert "granted" not in await call(client, "call", **LEVEL)
     assert MODE in forms[0] and len(forms) == 2
 
@@ -556,7 +562,7 @@ async def test_home_root_only_offers_a_conversation(server, monkeypatch, tmp_pat
     monkeypatch.setattr(Path, "home", lambda: home)
     assert project_from_roots([(home / "Studio").as_uri()], str).label == "Studio"
     forms = []
-    async with designer(server(), choose(forms, 1), uris=[home.as_uri()]) as client:
+    async with designer(server(no_chat_approval=True), choose(forms, 1), uris=[home.as_uri()]) as client:
         assert (await call(client, "call", **LEVEL))["granted"]
     assert forms[0][MODE]["enum"] == [mcp_server.ASK_EACH, mcp_server.ALLOW_CONVERSATION]
 
@@ -566,7 +572,7 @@ async def test_project_choice_requires_a_writable_file(server, blocked):
     """Mutation: offer a project grant when its rows or form revisions cannot be written."""
     getattr(ProjectGrants(), blocked).path.mkdir(parents=True)
     forms = []
-    async with designer(server(), choose(forms, 0), uris=[URI]) as client:
+    async with designer(server(no_chat_approval=True), choose(forms, 0), uris=[URI]) as client:
         await call(client, "call", **LEVEL)
     assert forms[0][MODE]["enum"] == [mcp_server.ASK_EACH, mcp_server.ALLOW_CONVERSATION]
 
@@ -585,7 +591,7 @@ def test_pending_decode_or_shape_error_names_the_marker(revit, bad):
 @pytest.mark.parametrize("damage", ["corrupt", "read-only"])
 async def test_project_choice_requires_a_readable_and_writable_marker(server, damage):
     """Mutations: skip decoding a corrupt marker or check only read access to a valid marker."""
-    host = server()
+    host = server(no_chat_approval=True)
     store = host.project_grants
     store.pending.path.parent.mkdir(parents=True, exist_ok=True)
     store.pending.write({})
@@ -634,7 +640,7 @@ async def test_later_writability_cannot_add_a_choice_to_an_issued_form(server, m
     """Mutation: reconstruct modern choices at reply time, authorizing a grant the form never offered."""
     store = ProjectGrants()
     store.file.path.mkdir(parents=True)
-    host = server()
+    host = server(no_chat_approval=True)
     async with designer(host, choose([], 0), uris=[URI], protocol="2026-07-28") as client:
         args = {"message": "Hello"}
         async def invoke(**retry):
@@ -661,12 +667,12 @@ async def test_expiry_is_thirty_days_from_creation(server):
     rows[project.digest]["created"] = (now - timedelta(days=30) + timedelta(minutes=1)).isoformat()
     store.file.write(rows)
     forms = []
-    async with designer(server(), choose(forms, 0), uris=[URI]) as client:
+    async with designer(server(no_chat_approval=True), choose(forms, 0), uris=[URI]) as client:
         assert (await call(client, "call", **LEVEL))["granted"] and not forms
     assert store.file.read() == rows
     rows[project.digest]["created"] = (now - timedelta(days=30)).isoformat()
     store.file.write(rows)
-    async with designer(server(), choose(forms, 0), uris=[URI]) as client:
+    async with designer(server(no_chat_approval=True), choose(forms, 0), uris=[URI]) as client:
         assert "granted" not in await call(client, "call", **LEVEL)
         assert MODE in forms[0]
 
@@ -802,7 +808,7 @@ async def test_mode_form_error_never_grants_project(server):
         if MODE in params.requested_schema["properties"]:
             raise ValueError("Test form failed")
         return types.ElicitResult(action="accept", content={"decision": "once"})
-    async with designer(server(), answer, uris=[URI]) as client:
+    async with designer(server(no_chat_approval=True), answer, uris=[URI]) as client:
         result = await call(client, "call", **LEVEL)
         assert result["execution"]["success"] and "granted" not in result
         assert (await call(client, "status"))["grant_scope"] == "none"
@@ -812,7 +818,7 @@ async def test_mode_form_error_never_grants_project(server):
 @pytest.mark.parametrize("wrong", ["connection", "extra response"])
 async def test_mode_ticket_binds_connection_and_exact_response_keys(server, model, wrong):
     """Mutations: share a mode ticket across connections, or accept unexpected input-response keys."""
-    host = server()
+    host = server(no_chat_approval=True)
     async with designer(host, choose([], 0), protocol="2026-07-28") as first:
         async with designer(host, choose([], 0), protocol="2026-07-28") as other:
             args = {"message": "Hello"}

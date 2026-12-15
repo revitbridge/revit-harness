@@ -15,7 +15,7 @@ from tests.test_document_changes import change_snapshot_fingerprint, floors
 from tests.test_grants_and_review import identities
 from tests.test_late_forms import Delayed, conversations
 from tests.test_mcp_route import DIRECT_020, GRID, GRID_REQUEST, GRID_TURN, grid_card
-from tests.test_mcp_server import _confirm, _wall_card, anyio_backend, ask_each_then, connect, server
+from tests.test_mcp_server import start_ask, _confirm, _wall_card, anyio_backend, ask_each_then, connect, server
 from tests.test_unshown_prompts import Window, answering, threshold
 from tests.test_write_batch import card_ids, entries
 from tests.test_write_code import ARGS, DELETING, call, checked, compiling, ran
@@ -225,6 +225,7 @@ async def test_ticket_client_fast_cancel_reaches_chat_only_on_a_later_call(serve
 
     host = server()
     async with Client(host.server, mode="2026-07-28", elicitation_callback=ask_each_then(None)) as client:
+        await start_ask(client)
         sid = await _wall_card(client, model)
         form = await _confirm(client, sid)
         reply = {"approve": types.ElicitResult(action="cancel")}

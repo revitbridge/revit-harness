@@ -359,10 +359,12 @@ async def test_approval_usage_includes_timed_out_save_mapping(monitored, model, 
         assert (await call(client, "status"))["monitor"]["reasks"] == 1
 
 
-async def test_project_review_batch_and_no_http_retry(monitored, model, revit):
+async def test_project_review_batch_and_no_http_retry(monitored, model, revit, conversations):
     floors(revit)
     host = monitored()
-    async with designer(host, choose([], 2), uris=[URI]) as client:
+    async with designer(host, choose([], 0), uris=[URI]) as client:
+        await call(client, "status")
+        host.project_grants.allow(conversations[-1].project, "test")
         assert (await call(client, "call", **GRID_CALL))["granted"]
         model.turns.append(reply(**APPROVE))
         calls = entries()
@@ -620,8 +622,7 @@ async def test_outstanding_form_answer_survives_another_rejection(monitored, mod
                                                   request_state=ticket.request_state if ticket else None,
                                                   input_responses=responses or None)
 
-        form = await submit(await submit(), approval_mode=types.ElicitResult(
-            action="accept", content={mcp_server.MODE_KEY: mcp_server.ASK_EACH}))
+        form = await submit()
         assert "approve" in form.input_requests
         host.grants.add("*")
         assert (await call(client, "call", **DERIVED))["code"] == "monitor_rejected"
@@ -804,15 +805,18 @@ async def test_monitor_disclosed_for_mode_card_and_chat(monitored, disabled):
     prompts = []
     async with designer(host, accepting(prompts)) as client:
         await call(client, "call", **GRID_CALL)
-    mode, card = prompts
+    assert len(prompts) == (2 if disabled else 1)
+    card = prompts[-1]
     sentence = "A separate monitor model reviews careful changes and code"
-    assert (sentence in mode.message) is not disabled
     assert (sentence in str(card.requested_schema)) is not disabled
     if disabled:
-        assert mode.message == mcp_server.MODE_MESSAGE
+        assert prompts[0].message == mcp_server.MODE_MESSAGE
         assert "agent reviews careful changes and derived writes" in str(card.requested_schema)
     else:
-        async with connect(host) as client:
+        async with connect(host, settle=False) as client:
+            first = await call(client, "status")
+            assert "separate monitor" in first["mode_notice"]
+            await call(client, "mode", mode="ask", mode_ticket=first["mode_ticket"])
             question = await call(client, "call", **GRID_CALL)
             assert sentence in question["ask_options"][1]["description"]
 

@@ -126,7 +126,7 @@ def _driving_options(commands):
     mcp.add_argument("--unattended-client", action="append", default=[], metavar="NAME",
                      help="start this MCP client unattended without a prompt (repeatable, requires autonomy)")
     mcp.add_argument("--no-autonomy", action="store_true",
-                     help="disable execution under a client's no-ask policy (direct ask mode only)")
+                     help="disable unattended execution (direct ask mode only)")
     mcp.add_argument("--no-generalize", action="store_true",
                      help="leave saved single-use tools unchanged after execution")
     app.add_argument("--planner-code", action="store_true",

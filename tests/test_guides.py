@@ -1,5 +1,6 @@
 """Guide discovery and advice stay on the author's side of the review boundary."""
 import json
+import re
 
 import pytest
 import yaml
@@ -17,9 +18,40 @@ from tests.test_write_code import ARGS, LEVELS_UNCHANGED, call, checked, compili
 GUIDE = guides.catalogue["reference-geometry"]
 
 
+def test_defaults_are_short_on_demand_and_never_injected():
+    defaults = guides.catalogue["defaults"]
+    edges, top, reuse, other, closing = defaults.rules
+    assert all(rule.count(".") == 1 and rule.endswith(".") for rule in defaults.rules)
+    assert "walls' outer face" in edges and "shared walls at the centre line" in edges and "do not overlap" in edges
+    assert "slab top at the level of the walls' base" in top
+    assert "existing type or material" in reuse and "by name or meaning before creating" in reuse
+    assert "simplest reading" in other and "say so" in other
+    assert "without asking" in closing and "list each one used" in closing and "in ask mode" in closing
+    assert not defaults.when and not defaults.helpers
+    assert not guides.advice("defaults")
+    advice = guides.advice("defaults offset wall line")
+    assert advice.count("Guide ") == 1 and "Guide reference-geometry" in advice and edges not in advice
+    for name in ("reference-geometry", "outer-boundary"):
+        rules = " ".join(guides.catalogue[name].rules)
+        assert "see guide defaults" in rules and "unattended" not in rules
+    assert "see guide defaults" in helpers.catalogue.latest["UnionStatus"].body
+    for item in [*guides.catalogue.values(), *helpers.catalogue.latest.values()]:
+        assert not re.search(r"\bask (the |a )?(designer|user)|\bask (if|when|in)\b", item.model_dump_json(), re.I), item.name
+
+
+@pytest.mark.anyio
+async def test_defaults_available_through_the_catalogue(server):
+    defaults = guides.catalogue["defaults"]
+    async with connect(server()) as client:
+        assert defaults.row() in (await call(client, "tools", kind="guides"))["tools"]
+        result = await call(client, "tools", kind="guides", names=["defaults"])
+        assert result["tools"] == [defaults.row(full=True)]
+        assert (await call(client, "status"))["guides_read"] == ["defaults"]
+
+
 def test_outer_boundary_is_an_optional_separate_guide():
     outer = guides.catalogue["outer-boundary"]
-    assert GUIDE.version == 9 and outer.version == 6
+    assert GUIDE.version == 10 and outer.version == 7
     assert any("inner ring" in r and "unread" in r for r in outer.rules)
     assert any("outerLoop false" in r and "toward the room" in r for r in GUIDE.rules)
     assert any("top footprint" in r and "full-height opening" in r for r in outer.rules)
@@ -50,7 +82,7 @@ def test_outer_boundary_guide_limits_match_the_catalogue():
     advice = " ".join(guide.rules)
     assert "Never present an undetermined outline as the building's outline without a check" in advice
     assert "exact touch or overlap" in advice and "never measures or bridges" in advice
-    assert "room or circuit loops" in advice and "ask the designer" in advice
+    assert "room or circuit loops" in advice and "see guide defaults" in advice
     for name in ("UnionStatus", "OuterBoundary"):
         helper = helpers.catalogue.latest[name]
         for summary in (guide.summary, helper.summary, *helper.applies_when[:1]):
@@ -75,7 +107,7 @@ def test_geometry_guide_distinguishes_circuits_from_wall_figures():
     for phrase in ("room separation lines", "segment's source", "mergeAcrossSeparation", "inner face",
                    "centre line", "outer face", "BoundaryOffsetsMm", "OffsetLoopEach", "wall's width",
                    "winding", "plane normal", "8 circuits", "7 wall figures", "boundary location", "areas",
-                   "no slab overlap", "When unattended use this default", "shared walls split at the centre line",
+                   "split shared walls at the centre line", "see guide defaults",
                    'all CircuitLoops at Center', 'to="exterior"', "0 on shared edges", "collinear offsets",
                    "SlabRegions", "fixed order", "subtracting earlier parts", "TilingCheck(parts, outline).tiles",
                    "positive areas summing to the outline", "zero pairwise overlap"):
@@ -101,12 +133,12 @@ def test_geometry_guide_starts_with_helper_search_and_names_the_combinations():
 @pytest.mark.parametrize("bad", [
     {"helpers": ["Missing"]}, {"rules": ["x" * 241]}, {"rules": ["Do this."] * 13},
     {"summary": "x" * 161}, {"summary": "two\nlines"}, {"when": []}, {"when": [""]},
-    {"name": "Not-kebab"}, {"version": True}, {"body": "return 0;"},
+    {"name": "defaults"}, {"name": "Not-kebab"}, {"version": True}, {"body": "return 0;"},
 ])
 def test_invalid_guide_fails_at_load(tmp_path, bad):
-    path = tmp_path / "reference-geometry.yaml"
+    path = tmp_path / ("defaults.yaml" if bad.get("name") == "defaults" else "reference-geometry.yaml")
     path.write_text(yaml.safe_dump(GUIDE.model_dump() | bad), encoding="utf-8")
-    with pytest.raises(ValueError, match="Invalid guide reference-geometry.yaml"):
+    with pytest.raises(ValueError, match=f"Invalid guide {path.name}"):
         guides.load(tmp_path)
 
 

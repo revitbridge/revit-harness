@@ -17,7 +17,7 @@ from revit_harness.trace import Redactor
 from tests.fake_model import FAKE_KEY, text_turn, tool_turn
 from tests.fake_revit import LEVELS_RESULT, FakeRevit, with_check_code
 from tests.test_engine import data, harness
-from tests.test_mcp_server import YES, _confirm, approval_options, anyio_backend, ask_each_then, connect, server
+from tests.test_mcp_server import start_ask, YES, _confirm, approval_options, anyio_backend, ask_each_then, connect, server
 
 MARK = "LabelMarker"
 CODE = ("// " + MARK + "\n"
@@ -389,6 +389,7 @@ async def test_changing_last_coordinate_invalidates_code_card_hash_and_approval_
 
     host = server("ask", planner_code=True)
     async with Client(host.server, mode="2026-07-28", elicitation_callback=ask_each_then(None)) as client:
+        await start_ask(client)
         async def propose_value(value, **session):
             args = {**ARGS, "parameters": [{**ARGS["parameters"][0], "default": value}, ARGS["parameters"][1]]}
             model.script("planner", tool_turn(("write_code", args)))
@@ -728,12 +729,11 @@ async def test_code_ticket_declines_the_checked_card_or_refuses_a_different_invo
 
     host = server("ask")
     async with Client(host.server, mode="2026-07-28", elicitation_callback=accepting([])) as client:
+        await start_ask(client)
         async def invoke(args, **retry):
             return await client.session.call_tool("harness_code", args, allow_input_required=True, **retry)
 
-        mode = await invoke(ARGS)
-        ticket = await invoke(ARGS, request_state=mode.request_state, input_responses={
-            mcp_server.MODE_KEY: types.ElicitResult(action="accept", content={mcp_server.MODE_KEY: mcp_server.ASK_EACH})})
+        ticket = await invoke(ARGS)
         assert "approve" in ticket.input_requests and len(checked(revit)) == 1
         host.grants.add("*")
         revit.requests.clear()

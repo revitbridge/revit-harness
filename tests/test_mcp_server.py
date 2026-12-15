@@ -60,7 +60,7 @@ async def server(tmp_path, monkeypatch, revit):
 
         def with_seeded_grant(ctx):
             state = ctx.lifespan_context
-            if "*" in host.grants and state.mode.name == "unsettled" and not state.allow_all:
+            if "*" in host.grants and state.mode.name != "unattended" and not state.allow_all:
                 state.conversation_grant = "form"
                 state.seeded_grant = True
             elif "*" not in host.grants and getattr(state, "seeded_grant", False):
@@ -86,14 +86,24 @@ def ask_each_then(elicit):
     return answer
 
 
+async def start_ask(client):
+    """Act as the calling client for tests of work after the mode exchange."""
+    first = await call(client, "status")
+    assert first["mode_pending"] and first["mode_notice"]
+    answer = await call(client, "mode", mode="ask", mode_ticket=first["mode_ticket"])
+    assert answer["mode"] == "ask" and answer["mode_by"] == "client"
+
+
 @asynccontextmanager
-async def connect(host, elicit=None):
+async def connect(host, elicit=None, *, settle=True):
     async with create_client_server_memory_streams() as (client_streams, server_streams):
         server_task = asyncio.create_task(host.server.run(*server_streams, host.server.create_initialization_options()))
         try:
             callback = ask_each_then(elicit) if elicit else None
             async with ClientSession(*client_streams, elicitation_callback=callback, read_timeout_seconds=10) as client:
                 await client.initialize()
+                if settle and host.chat_approval:
+                    await start_ask(client)
                 yield client
         finally:
             await client_streams[1].aclose()
@@ -631,6 +641,7 @@ async def test_a_2026_client_is_asked_through_input_required(server, model, revi
     model.script("planner", tool_turn(("run", {"tool": "create_wall", "params": WALL, "task": "One wall"})))
     host = server("ask")
     async with Client(host.server, mode="2026-07-28", elicitation_callback=ask_each_then(answer)) as client:
+        await start_ask(client)
         card = (await client.call_tool("harness_request", {"message": "Build one wall."})).structured_content
         assert card["card"]["confirm"]["allowed"] is True and not prompts and not writes(revit)
         sid = card["session_id"]
@@ -760,6 +771,7 @@ async def test_expired_modern_card_ticket_keeps_card_pending(server, model):
 
     host = server(form_wait=.15)
     async with Client(host.server, mode="2026-07-28", elicitation_callback=ask_each_then(None)) as client:
+        await start_ask(client)
         sid = await _wall_card(client, model)
         first = await _confirm(client, sid)
         await asyncio.sleep(.17)
@@ -790,6 +802,7 @@ async def test_approval_ticket_covers_ids_beyond_selection_preview(server, model
     ids = list(range(1000000, 1005000))
     selection.update(ids=list(map(str, ids)), count=len(ids))
     async with Client(host.server, mode="2026-07-28", elicitation_callback=ask_each_then(None)) as client:
+        await start_ask(client)
         async def propose(**session):
             plan = {"tool": "zoom_to_elements", "params": {}, "task": "Zoom to the selection"}
             model.script("planner", tool_turn(("run", plan)))
@@ -875,6 +888,7 @@ async def test_replacement_wall_card_requires_its_own_ticket(server, model, revi
     host = server()
     revit.document_changes = True
     async with Client(host.server, mode="2026-07-28", elicitation_callback=ask_each_then(None)) as client:
+        await start_ask(client)
         sid = await _wall_card(client, model)
         original = (await call(client, "status", session_id=sid))["card"]
         ticket = await _confirm(client, sid)
@@ -903,6 +917,7 @@ async def test_same_card_with_changed_prompt_text_reasks_after_decline(server, m
     host = server()
     render = mcp_server.approval_prompt
     async with Client(host.server, mode="2026-07-28", elicitation_callback=ask_each_then(None)) as client:
+        await start_ask(client)
         sid = await _wall_card(client, model)
         ticket = await _confirm(client, sid)
         monkeypatch.setattr(mcp_server, "approval_prompt", lambda *a, **kw: render(*a, **kw) + "\nRevised wording")
@@ -919,6 +934,7 @@ async def test_changed_approval_options_require_a_fresh_ticket(batch, server, mo
 
     host = server("ask")
     async with Client(host.server, mode="2026-07-28", elicitation_callback=ask_each_then(None)) as client:
+        await start_ask(client)
         if batch:
             args = {"calls": [{"tool": "create_wall", "params": WALL}]}
             sid = (await client.call_tool("harness_call", args)).structured_content["session_id"]
@@ -959,6 +975,7 @@ async def test_stale_once_on_a_newly_careful_card_prompts_before_agent_review(se
         return types.ElicitResult(action="accept", content={"decision": "once"})
 
     async with Client(host.server, mode="2026-07-28", elicitation_callback=ask_each_then(answer)) as client:
+        await start_ask(client)
         done = await call(client, "call", tool=name, params={})
     assert options == [{"decline", "once", "all"}] * 2  # the review policy changed even with the same choices
     assert done["execution"]["success"] and host.granted_runs == 0
@@ -983,6 +1000,7 @@ async def test_resumed_failed_call_returns_its_card_and_error_state(server, revi
     revit.handler = fail_wall
     host = server("ask")
     async with Client(host.server, mode="2026-07-28", elicitation_callback=ask_each_then(once)) as client:
+        await start_ask(client)
         result = await call(client, "call", tool="create_wall", params=WALL)
     assert result["state"] == "error" and result["code"] == "execution_failed"
     assert result["execution"]["success"] is False and len(writes(revit)) == 1
@@ -1009,6 +1027,7 @@ async def test_resumed_refusal_preserves_the_replacement_card(server, model, rev
 
     monkeypatch.setattr(host.service, "thread_status", replace_after_snapshot)
     async with Client(host.server, mode="2026-07-28", elicitation_callback=ask_each_then(once)) as client:
+        await start_ask(client)
         result = await call(client, "call", tool="create_wall", params=WALL)
     assert result["confirm"]["reason"] == "card_changed" and not writes(revit) and not Ledger().recent()
     assert result["card"]["spec"]["task"] == "Replacement wall"
@@ -1026,6 +1045,7 @@ async def test_only_an_issued_ticket_approves_and_only_once(server, model, revit
         raise AssertionError("this test drives the rounds by hand")
 
     async with Client(host.server, mode="2026-07-28", elicitation_callback=ask_each_then(never)) as client:
+        await start_ask(client)
         one = await _wall_card(client, model)
         asked = await _confirm(client, one)
         text = asked.input_requests[mcp_server.APPROVAL_KEY].params.message
@@ -1057,6 +1077,7 @@ async def test_only_an_accepted_offered_execution_choice_approves(server, model,
         raise AssertionError("driven by hand")
 
     async with Client(server("ask").server, mode="2026-07-28", elicitation_callback=ask_each_then(never)) as client:
+        await start_ask(client)
         sid = await _wall_card(client, model)
         asked = await _confirm(client, sid)
         refused = await _confirm(client, sid, asked.request_state, NOT_YES[shape])
@@ -1116,12 +1137,11 @@ async def test_late_question_form_pick_leaves_the_question_open(server, model):
     _form_then_card(model)
     args = {"message": "Build one wall."}
     async with Client(host.server, mode="2026-07-28", elicitation_callback=ask_each_then(None)) as client:
+        await start_ask(client)
         async def request(**retry):
             return await client.session.call_tool("harness_request", args, allow_input_required=True, **retry)
 
-        mode = await request()
-        ticket = await request(request_state=mode.request_state, input_responses={
-            mcp_server.MODE_KEY: types.ElicitResult(action="decline")})
+        ticket = await request()
         field = ticket.input_requests[mcp_server.FORM_KEY].params.requested_schema["properties"]["level_name"]
         pick = types.ElicitResult(action="accept", content={"level_name": field["enum"][1]})
         await asyncio.sleep(host.form_wait + .02)
@@ -1167,11 +1187,9 @@ async def test_a_2026_client_gets_the_form_as_input_required(server, model, revi
     _form_then_card(model)
     host = server("ask")
     async with Client(host.server, mode="2026-07-28", elicitation_callback=never) as client:
+        await start_ask(client)
         arguments = {"message": "Build one wall."}
-        mode = await client.session.call_tool("harness_request", arguments, allow_input_required=True)
-        first = await client.session.call_tool("harness_request", arguments, allow_input_required=True,
-                                               request_state=mode.request_state,
-                                               input_responses={mcp_server.MODE_KEY: types.ElicitResult(action="decline")})
+        first = await client.session.call_tool("harness_request", arguments, allow_input_required=True)
         assert isinstance(first, types.InputRequiredResult)
         request = first.input_requests[mcp_server.FORM_KEY]
         assert request.params.requested_schema["properties"]["level_name"]["enum"] == ["1. L1", "2. L2"]
@@ -1219,6 +1237,7 @@ async def test_a_pick_answers_only_the_form_that_was_shown(server, model, revit)
 
     model.script("planner", {"content": "Hello."}, tool_turn(LEVEL_FORM), tool_turn(TOP_FORM))
     async with Client(server("ask").server, mode="2026-07-28", elicitation_callback=ask_each_then(never)) as client:
+        await start_ask(client)
         opened = await client.call_tool("harness_request", {"message": "Hi"})
         sid = opened.structured_content["session_id"]
         arguments = {"message": "Build one wall.", "session_id": sid}

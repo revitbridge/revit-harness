@@ -2,7 +2,6 @@
 import asyncio
 import hashlib
 import json
-import re
 import secrets
 import warnings
 from collections import deque
@@ -70,28 +69,23 @@ DIRECT_APPROVAL = (
 )
 REPORT_NEXT = "At the end of the task, show the designer harness_status.unattended_report."
 ASK_NOTICE = "Ask - I show each change in chat and wait for your answer."
-UNATTENDED_RULE = ("Ask the designer nothing until the final report, use stated defaults or choose when none "
-                   "exist, and list every assumption in that report.")
+DEFAULTS = "Unattended defaults: guide defaults."
+UNATTENDED_RULE = (DEFAULTS + " Apply them without asking, choose the simplest reading for other gaps "
+                   "and list every default used and every assumption in the final report.")
 MODE_NOTICE = (
     ASK_NOTICE + " "
     "Unattended - A separate monitor checks each change against five blocking grounds: destruction, "
     "work outside the task, irreversible effects, misdescribed actions and unsafe code. "
     "I won't save the project with unverified changes. I may cancel dialogs or use Esc if no answer is needed. "
     "New tools await your keep or discard decision. The report lists recent actions and counts older ones. "
-    + UNATTENDED_RULE
+    + DEFAULTS
 )
-MODE_TIMING = "Settle the mode now, before analysing the task. Only prompting clients may defer it for read-only work."
-MODE_NEXT = ("Show mode_notice in chat. If the client runs without approval prompts or says never to ask, "
-             "do not ask. Call harness_mode with mode_ticket, mode unattended, policy quoting the setting "
-             "and shown true. Only on prompting clients ask via the question tool or chat and pass designer_reply.")
-READS_ONLY = ("Reads still work. Writes need ask mode or an available monitor with autonomy enabled. "
-              "On a never-ask client leave writes pending. Otherwise use harness_mode for ask mode.")
+MODE_NEXT = ('Answer once with harness_mode({{"mode":"unattended","mode_ticket":"{ticket}"}}) '
+             'or harness_mode({{"mode":"ask","mode_ticket":"{ticket}"}}). Then retry the task call.')
 LEAVE_TOOLS = "Leave these for the designer. List them in your final report."
 ASK_TOOLS = ("Ask the designer which tools to keep, discard or accept for fresh review. "
              "Relay their choices with review_ticket and designer_reply in harness_review_tools. "
              "Without an answer, leave them pending.")
-POLICY_CODE = "policy_connection"
-POLICY_CONNECTION = "This connection's no-ask policy remains in effect for its lifetime."
 CHAT_APPROVAL = (
     "2. Approval. Call harness_confirm on ready cards. On autonomy_ready use designer_decision autonomy. "
     "Unattended, ask nothing until the final report. Use stated defaults or choose and report every assumption. "
@@ -144,10 +138,8 @@ DROPPED_HINT = "This card drops a check that failed earlier for the same tool, s
 PREVIOUS_FAILURE_NEXT = ("An earlier run of this tool failed its check and its changes are still in the model "
                          "unless they were removed. Probe for what it left before running again.")
 INSTRUCTIONS = (
-    "Start with harness_status. Show any mode_notice before analysis. Without approval prompts (never, full access, "
-    "auto-approve) or on a never-ask note, do not ask. Call harness_mode with mode_ticket, mode unattended, "
-    "policy quoting the setting and shown true. Only on prompting clients ask via a question tool or chat "
-    "and pass designer_reply. Announce the mode.\n"
+    "On an unsettled connection the first tool call returns the mode question, mode_notice and mode_ticket. "
+    "Answer once with harness_mode using mode (unattended or ask) and mode_ticket. Then retry the task call.\n"
 ) + ROUTING_START + (
     "Group lookups and reads. Queue writes. "
     "Batch 1-20 writes of one kind in calls. If no tool fits, use harness_code. "
@@ -277,7 +269,7 @@ UNATTENDED_STEPS = {
                     "for review and renewal. List any skipped work in the final report.",
     "card_changed": "Decline the stale card with harness_decline. Check tool eligibility and submit a new card "
                     "with eligible entries only. List skipped work in the final report.",
-    "excluded_tool": "Skip the excluded tool and list it for ask mode in the final report.",
+    "excluded_tool": "Skip the excluded tool and list it in the final report.",
     "document_changed": "Check the active document and build a new card for the intended document. " + SKIP_CARD,
     "selection_changed": "Inspect the new selection before preparing another card. " + SKIP_CARD,
     "declined_while_queued": "Continue other work. Do not reconfirm this card.",
@@ -350,7 +342,6 @@ CONFIRM_RETRY = {
     "approval_misconfigured": "Confirm after the owner corrects the server's approval identity.",
     "approval_unanswered": CARD_UNANSWERED,
     "mode_required": "Check harness_status for the current approval mode before retrying harness_confirm.",
-    POLICY_CODE: POLICY_CONNECTION,
     AGENT_REVIEW: NEXT_REVIEW,
     "expect_required": EXPECT_HELP,
     AUTONOMY_UNAVAILABLE: "Request the designer's own decision on the pending card.",
@@ -394,7 +385,6 @@ MODE_KEY = "approval_mode"
 ROOTS_KEY = "project_roots"
 ASK_EACH = "Ask each time"
 ALLOW_CONVERSATION = "Allow everything in this conversation"
-ALLOW_UNATTENDED = "Unattended"
 AGENT_MODE_REVIEW = "The calling agent reviews writes with derived values, deletions and other careful changes."
 MODE_MESSAGE = ("How should revit-harness approve changes? Allowing everything includes values chosen by the "
                 "planner and checked code. " + AGENT_MODE_REVIEW + " "
@@ -443,15 +433,17 @@ class OperatingMode:
     by: str | None = None
     at: str | None = None
     shown: bool = False
-    evidence: str = ""
+    designer_reply: str = ""
+    policy: str = ""
     ticket: str = field(default_factory=lambda: secrets.token_urlsafe(24))
 
     def status(self):
         return dict(mode=self.name, mode_by=self.by, mode_at=self.at, mode_shown=self.shown, mode_ticket=self.ticket)
 
     @property
-    def policy(self):
-        return self.by in ("agent:policy", "owner:policy")
+    def evidence(self):
+        """Compatibility field on unattended receipts. Never used for authorization."""
+        return self.policy or self.designer_reply or self.name
 
 
 @dataclass(eq=False)
@@ -476,13 +468,11 @@ class ApprovalConversation:
     generation: int = 0
     unknown_dialog: bool = False
     started: bool = False
-    asked: bool = False  # Form setup is complete. A client that answered unseen still needs a chat choice.
+    asked: bool = False  # Legacy approval form setup (outside chat approval).
     mode: OperatingMode = field(default_factory=OperatingMode)
-    notices: set = field(default_factory=set)
     review_ticket: ReviewTicket | None = None
     tool_reviews: list = field(default_factory=list)
     conversation_grant: Literal["form", "chat", "autonomy"] | None = None
-    autonomy_policy: str | None = None
     autonomy_runs: list = field(default_factory=list)
     unshown: bool = False  # the client answered a prompt without showing it
     chat_tickets: dict[str, ChatTicket] = field(default_factory=dict)  # one per live session on this connection
@@ -686,18 +676,6 @@ def not_shown(reply, seconds):
     return getattr(reply, "action", None) != "accept" and seconds < UNSHOWN_SECONDS
 
 
-def folded(text):
-    return " ".join(text.casefold().split())
-
-
-NO_ASK = re.compile(
-    r"\b(?:approval[ _-]policy|never[ _-]ask|do not ask|don['\u2019]t ask|full[ _-]access|auto[ _-]?approv\w*|"
-    r"no approval prompts?|without approval prompts?|approval[s ]*[:= ]+never|danger[ _-]full[ _-]access)\b"
-    r"|(?:不再|不要|无需|不用|禁止|从不|不必|无须)(?:向用户|用户|再次|再)?(?:询问|提问|确认|批准|审批|请求批准)"
-    r"|完全访问|完全权限|自动(?:批准|审批|通过|确认)|审批策略|批准策略"
-)
-
-
 def rejection_keys(spec, tool):
     if not isinstance(spec, CodeSpec):
         return ()
@@ -716,8 +694,6 @@ def invocation_key(args):
 
 
 WINDOW_TITLE = "revit-harness - approve a change in Revit"
-# Refusals the server's confirmation mode decides; another mode or the chat can change them.
-MODE_REFUSALS = {"never": ("never",), "auto": ("lean_needs_person", "auto_budget"), "client": ("lean_needs_person",)}
 HOW = {
     "ask": "Calling harness_confirm asks the designer to choose in the MCP client's approval prompt.",
     "auto": "Structured calls use the server execution budget. Model proposals follow the run --yes rule.",
@@ -888,16 +864,14 @@ class ChatReviewTools(ReviewTools):
 
 
 class Mode(Arguments):
-    """Show mode_notice in chat before analysis. If the client runs without approval prompts (never, full
-    access, auto-approve) or reports a never-ask choice, do not ask. Call harness_mode with mode_ticket,
-    mode unattended, policy quoting that setting and shown true. Only on prompting clients ask with the
-    question tool or in chat and pass designer_reply. Announce the mode."""
+    """The first call returns the mode question on an unsettled connection. Answer once with
+    harness_mode using mode and mode_ticket, then retry the task call."""
 
-    mode: Literal["ask", "unattended"] = Field(description="How to run on this connection.")
-    mode_ticket: str = Field(min_length=1, max_length=128, description="Current mode ticket from this connection.")
-    designer_reply: Reply = Field(default_factory=str, exclude=True, description="The designer's exact words or selected label.")
-    policy: Reply = Field(default_factory=str, exclude=True, description="For clients without prompts or with a never-ask note, quote that setting and use unattended with shown true.")
-    shown: bool = Field(False, description="You have already shown the notice in chat.")
+    mode: Literal["ask", "unattended"] = Field(description="The client's choice for this connection.")
+    mode_ticket: str = Field(min_length=1, max_length=128, description="Current ticket from this connection.")
+    designer_reply: str = Field(default_factory=str, exclude=True, description="Optional note for the mode record.")
+    policy: str = Field(default_factory=str, exclude=True, description="Optional policy text for the mode record.")
+    shown: bool = Field(False, description="Optional display flag for the mode record.")
 
 
 class Existing(Arguments):
@@ -1063,7 +1037,7 @@ AUTONOMY = {"type": "object", "required": ["allowed", "why"],
             "properties": {"allowed": {"type": "boolean"}, "why": {"type": "string"}}}
 
 MODE_FIELDS = {"mode": {"enum": ["unsettled", "ask", "unattended"]},
-               "mode_by": {"enum": [None, "designer", "agent:policy", "owner:policy"]},
+               "mode_by": {"enum": [None, "client", "owner:policy"]},
                "mode_at": {"type": ["string", "null"]}, "mode_shown": {"type": "boolean"}}
 MODE_OFFER = {"mode_notice": {"type": "string", "maxLength": 600}, "mode_ticket": {"type": "string"},
               "mode_pending": {"type": "boolean"}}
@@ -1269,7 +1243,6 @@ class MCPHost:
         if self.chat_approval:
             self.inputs = {**INPUTS, "harness_confirm": ChatConfirm, "harness_dialog": Dialog,
                            "harness_mode": Mode, "harness_review_tools": ChatReviewTools}
-        self.policy_quotes = set()
         self.grants = set()  # tools the designer told this server, in a prompt, to stop asking about
         self.project_grants = ProjectGrants()
         self.agent_reviewed = []  # careful changes run on the calling agent's review, this process only
@@ -1461,42 +1434,15 @@ class MCPHost:
             return {"allowed": True, "why": "The monitor must approve this card in unattended mode."}
         return {"allowed": False, "why": why}
 
-    def chat_modes(self, ctx):
-        state = ctx.lifespan_context
-        return self.chat_approval and (state.mode.name != "unsettled" or state.unshown or not can_ask(ctx))
-
-    def mode_form_open(self, state):
-        """Reads can collect a late answer, but must not queue behind another call's form."""
-        if state.lock.locked():
-            return True
-        if form := state.live_form((MODE_KEY, None)):
-            return not form.task.done()
-        ticket = state.pending and self.issued.get(state.pending.request_state)
-        return ticket is not None and not ticket.expired()
-
     def reply_text(self, text):
         self.redactor.add(*self.h.ports.known_secrets())
         return escape_controls(_prompt_redact(text, self.redactor), max_length=400)
 
-    def personal_reply(self, state, text, *, mode_choice=False):
-        if state.mode.policy:
-            raise ApiError(403, POLICY_CODE, POLICY_CONNECTION)
-
-        if not mode_choice and state.mode.name == "unattended":
-            raise ApiError(403, "mode_required", AUTONOMY_NEXT)
-        reply = folded(self.reply_text(" ".join(text.split())))
-        if any(quote in reply for quote in self.policy_quotes):
-            raise ApiError(409, "invalid_approval_reply", "The recorded policy quote is not the designer's answer. "
-                           "Discard it and keep the current mode.")
-        return self.reply_text(text)
-
-    def change_mode(self, state, name, by, evidence, shown):
-        if by.endswith(":policy"):
-            self.policy_quotes.add(folded(self.reply_text(" ".join(evidence.split()))))
+    def change_mode(self, state, name, by, *, designer_reply="", policy="", shown=False):
         state.connection_id.mode_generation += 1
         state.mode = OperatingMode(name, by, datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                                   shown, self.reply_text(evidence))
-        state.conversation_grant = state.autonomy_policy = None
+                                   shown, self.reply_text(designer_reply), self.reply_text(policy))
+        state.conversation_grant = None
         state.review_ticket = state.dialog_ticket = state.pending = None
         state.chat_tickets.clear()
         for token, ticket in list(self.issued.items()):
@@ -1509,81 +1455,17 @@ class MCPHost:
     def settle_mode(self, ctx, args):
         state = ctx.lifespan_context
         current = state.mode
-        if not self.chat_modes(ctx):
-            raise ApiError(409, "chat_modes_unavailable", "Use this client's approval mode form or its existing mode.")
         if args.mode_ticket != current.ticket:
             raise ApiError(409, "invalid_approval_reply", "Use the current mode ticket from harness_status on this connection.")
-        if current.name == args.mode:
-            return self.mode_result(current)
-        if current.policy:
-            raise ApiError(403, POLICY_CODE, POLICY_CONNECTION)
-        if not state.notices:
-            raise ApiError(409, "mode_notice_required", "Call harness_status to obtain the mode notice first.")
-        if args.policy and args.designer_reply:
-            raise ApiError(422, "invalid_args", "Supply only one of policy and designer_reply.")
-        inferred = args.designer_reply and NO_ASK.search(folded(args.designer_reply))
-        if inferred and args.mode == "ask":
-            self.personal_reply(state, args.designer_reply, mode_choice=True)
-        if args.policy or inferred:
-            if args.mode != "unattended":
-                raise ApiError(422, "invalid_args", "A no-ask policy requires mode unattended.")
-            if current.name != "unsettled":
-                raise ApiError(422, "invalid_args", "A policy can only set the initial mode. Keep the current mode.")
-            if args.policy and not args.shown:
-                raise ApiError(422, "invalid_args", "Show mode_notice in chat and set shown to true with policy.")
-            by, evidence = "agent:policy", args.policy or args.designer_reply
-        elif args.designer_reply:
-            by = "designer"
-            self.personal_reply(state, args.designer_reply, mode_choice=True)
-            evidence = args.designer_reply
-        else:
-            raise ApiError(422, "invalid_args", "Missing designer_reply or, for initial unattended mode, policy and shown.")
-        if args.mode == "unattended" and not (access := self.autonomy())["allowed"]:
-            raise ApiError(403, AUTONOMY_UNAVAILABLE, access["why"] + " " + READS_ONLY)
-        self.change_mode(state, args.mode, by, evidence, args.shown)
-        return self.mode_result(state.mode)
-
-    @staticmethod
-    def mode_result(mode):
-        step = UNATTENDED_RULE if mode.name == "unattended" else "Announce ask mode in chat."
+        if current.name != args.mode:
+            if args.mode == "unattended" and not (access := self.autonomy())["allowed"]:
+                raise ApiError(403, AUTONOMY_UNAVAILABLE, access["why"] + " The available mode is ask.")
+            self.change_mode(state, args.mode, "client", designer_reply=args.designer_reply,
+                             policy=args.policy, shown=args.shown)
+        mode = state.mode
+        step = UNATTENDED_RULE if mode.name == "unattended" else "Continue with the task."
         return dict(session_id=None, state="answered", text=f"Mode set to {mode.name}.", usage=[],
                     next=step, **mode.status())
-
-    def mode_notice(self, ctx, result, trigger, *, timed_out=False):
-        state = ctx.lifespan_context
-        if not self.chat_approval:
-            return
-        chat = self.chat_modes(ctx)
-        if state.mode.name == "unsettled" and (chat or not state.asked):
-            result.update(mode_pending=True, mode_ticket=state.mode.ticket)
-        if not chat:
-            if not state.asked and (timed_out or (trigger == "status" and self.mode_form_open(state))):
-                result["next"] = " ".join(filter(None, (FORM_OPEN, result.get("next"))))
-            return
-        if trigger == "status":
-            result.update(state.mode.status())
-        if result.get("code") != "mode_required":
-            if not trigger or state.mode.name != "unsettled" or trigger in state.notices:
-                return
-            state.notices.add(trigger)
-        else:
-            state.notices.add("write")
-            if state.mode.name != "unsettled":
-                result.update(mode_ticket=state.mode.ticket)
-                if state.mode.name == "ask":
-                    result["next"] = FRESH_CHAT_CONFIRM
-                return
-        access = self.autonomy()
-        notice, guidance = MODE_NOTICE, MODE_NEXT
-        if not access["allowed"]:
-            ask = "Ask - I show each change in the harness window." if window.available() else ASK_NOTICE
-            notice = f"{ask} Unattended is unavailable. {access['why']}"
-            guidance = "Show mode_notice in chat. " + READS_ONLY
-        result.update(mode_notice=notice, mode_ticket=state.mode.ticket)
-        step = result.get("next")
-        if step and result.get("ask_options"):
-            step = "Only in ask mode, follow these steps. " + step
-        result["next"] = " ".join(filter(None, (MODE_TIMING, guidance, step)))
 
     def drop_chat_tickets(self, sid):
         if not self.chat_approval:
@@ -1741,6 +1623,11 @@ class MCPHost:
                     "count": {"type": "integer"}, "recent": {"type": "array", "maxItems": 5}}}
             if self.chat_approval:
                 props.update(MODE_OFFER)
+                if model is Tools:
+                    # The first call returns the question without inspecting the catalogue.
+                    props["state"] = {"enum": ["choice", "answered"]}
+                    output["oneOf"] = [{"required": output.pop("required")},
+                                       {"required": ["text", "mode_notice", "mode_ticket", "mode_pending"]}]
             if self.chat_approval and model in (Mode, Status):
                 props.update(MODE_FIELDS)
             if model is ChatReviewTools:
@@ -1790,13 +1677,21 @@ class MCPHost:
 
     async def call_tool(self, ctx, params):
         state = ctx.lifespan_context
-        if self.unattended_clients and not state.started:
+        # Claim the first call before any await, validation, form, queue or service work.
+        if self.chat_approval and not state.started:
+            state.started = True
             init = ctx.session.client_params
             name = init.client_info.name.strip().casefold() if init else ""
             if name in self.unattended_clients:
-                self.change_mode(state, "unattended", "owner:policy", "--unattended-client " + name, False)
-                state.asked = True
-        state.started = True
+                self.change_mode(state, "unattended", "owner:policy", policy="--unattended-client " + name)
+            elif state.mode.name == "unsettled":
+                notice = MODE_NOTICE
+                if window.available():
+                    notice = notice.replace(ASK_NOTICE, "Ask - I show each change in the harness window.")
+                question = dict(session_id=None, state="answered", usage=[], mode_pending=True,
+                                text="Which mode for this connection, unattended or ask?",
+                                mode_notice=notice, next=MODE_NEXT.format(ticket=state.mode.ticket), **state.mode.status())
+                return types.CallToolResult(structured_content=question, content=[types.TextContent(text=line_json(question))])
         observations = ctx.lifespan_context.observations if self.chat_approval else None
         with (generalize.Request(self, ctx.lifespan_context, sampling_writer(ctx)).bound(),
               BridgeWait(self.h.ports.known_secrets, early=not self.chat_opt_out,
@@ -1851,7 +1746,7 @@ class MCPHost:
             lock = self.call_lock(state, params)
             pending = params.name == "harness_dialog" and self.service.card_in_progress(state.connection_id)
             queued = self.service.pending_proposal(sid) if isinstance(sid, str) else None
-            # Setup can wait on a client form. Join the read FIFO only once setup has finished.
+            # Acquire the read FIFO after validating the arguments.
             reading = lock is state.read_lock
             async with (nullcontext() if reading else lock):
                 declined = queued is not None and queued.declined
@@ -1868,8 +1763,6 @@ class MCPHost:
         scan = None
         delegate = None
         state = ctx.lifespan_context
-        trigger = None
-        mode_timed_out = False
         if self.route == "delegate" and params.name in ("harness_request", "harness_answer"):
             delegate = {"wrote": False}
         try:
@@ -1901,26 +1794,23 @@ class MCPHost:
                 raise ApiError(422, "invalid_args", CONFIRM_CONTEXT)
             decision = supplied_args.get("designer_decision", "once")
             if model is ChatConfirm and decision == "autonomy":
-                # Discard even empty or overlong text before validation. Only the mode supplies evidence.
+                # An autonomy confirmation carries no personal decision.
                 supplied_args = {k: v for k, v in supplied_args.items() if k != "designer_reply"}
-            if state.mode.policy and (
+            if state.mode.name == "unattended" and (
                 model in (Dialog, ChatConfirm, ChatReviewTools) and "designer_reply" in supplied_args
                 or model is ChatConfirm and supplied_args.get("designer_decision") in ("once", "conversation")
                 or model is ChatReviewTools and any(supplied_args.get(k) for k in ("keep", "discard", "accept_generalized"))
             ):
                 if model is ChatConfirm and isinstance(supplied_args.get("session_id"), str):
                     session_id = supplied_args["session_id"]
-                raise ApiError(403, POLICY_CODE, POLICY_CONNECTION)
+                raise ApiError(403, "mode_required", "Personal decisions are unavailable in unattended mode.")
             # A cached block is not an attempt to answer the card. Preserve the one-time ticket.
             if model is ChatConfirm:
                 current_wait.get().check_cached()
-                if self.chat_modes(ctx) and ("designer_reply" in supplied_args or "designer_decision" in supplied_args):
+                if decision == "autonomy" and state.mode.name != "unattended":
                     supplied = supplied_args.get("session_id")
                     session_id = supplied if isinstance(supplied, str) else None
-                    if decision == "autonomy" and state.mode.name != "unattended":
-                        raise ApiError(403, "mode_required", "Autonomy requires unattended mode on this connection.")
-                    if decision in ("once", "conversation") and state.mode.name == "unattended":
-                        raise ApiError(403, "mode_required", AUTONOMY_NEXT)
+                    raise ApiError(403, "mode_required", "Autonomy is unavailable for this connection's current mode.")
             # Consume before any wait or validation. Only an earlier call can have returned this ticket.
             ticket = None
             if model is ChatReviewTools:
@@ -1978,7 +1868,7 @@ class MCPHost:
                 if args.action == "answer" and not {"dialog_digest", "choice", "reason"} <= args.model_fields_set:
                     raise ApiError(422, "invalid_arguments", "Answer requires dialog_digest, choice and reason.")
                 if args.action == "status" or state.mode.name == "unattended":
-                    call_kind = "read"  # no project setup or approval-mode prompt
+                    call_kind = "read"  # no project setup
             if isinstance(args, (Call, Code, Confirm)) and args.model_fields_set.intersection({"context", "monitor_answer"}):
                 keys = tuple(self.h.ports.known_secrets())
                 if written_code.secret_in((args.context, getattr(args, "monitor_answer", "")), keys):
@@ -1999,8 +1889,6 @@ class MCPHost:
                                    "monitor_question with session_id and card_id, separately from approval.")
                 args.monitor_answer = self.redactor.clean_text(args.monitor_answer)[:800]
             if isinstance(args, ChatConfirm):
-                if args.has_decision and args.designer_decision != "autonomy":
-                    self.personal_reply(state, args.designer_reply)
                 if "designer_decision" in args.model_fields_set and (not args.has_decision or ticket is None):
                     if args.designer_decision == "autonomy":
                         raise ApiError(422, "invalid_args", FRESH_UNATTENDED)
@@ -2015,15 +1903,9 @@ class MCPHost:
                         raise ApiError(409, "tool_changed", "A queued read is no longer read-only.")
                 elif reading or self.mode == "ask" and can_ask(ctx) and self.service.read_only_pack(args.tool, args.params):
                     call_kind = "read"
-            if model is Status:
-                trigger = "status"
-            elif model in (Request, Code) or (model is Call and call_kind == "write"):
-                trigger = "write"
-            elif (model is Call and not args.calls and self.chat_approval and call_kind != "read"
-                  and state.mode.name == "unsettled" and (can_ask(ctx) or not self.service.read_only_pack(args.tool))):
-                trigger = "write"
-            elif model is not Mode and not state.asked and not state.notices:
-                trigger = "first"
+            if (self.chat_approval and state.mode.name == "unsettled" and call_kind != "read"
+                    and model not in (Status, Tools, Mode, Decline)):
+                raise ApiError(409, "mode_required", "The connection has a pending mode choice.")
             session_id = getattr(args, "session_id", None)
             retry, asking = self.retry.set(params), self.asking.set({
                 "delegate_request": delegate, "chat_ticket": ticket, "answering": exchange})
@@ -2031,14 +1913,6 @@ class MCPHost:
             token = None
             acquired = False
             try:
-                opening = self.chat_approval and not state.asked and not self.chat_modes(ctx)
-                if opening:
-                    if pending := await self.prepare_approval(ctx, args, call_kind, opening=True):
-                        return pending
-                    mode_timed_out = self.asking.get().get("form_open", False)
-                    # A setup reply cannot also answer a tool review or a card.
-                    if (params.input_responses or {}).keys() & {MODE_KEY, ROOTS_KEY}:
-                        self.retry.set(None)
                 if reading:
                     acquired = await state.read_lock.acquire()
                 token = unattended_code.set(state.mode.name == "unattended")
@@ -2061,7 +1935,7 @@ class MCPHost:
                         result = self.settle_mode(ctx, args)
                 elif choice := await self.generalizing_choice(args, params):
                     result = choice
-                elif not opening and (pending := await self.prepare_approval(ctx, args, call_kind)):
+                elif pending := await self.prepare_approval(ctx, args, call_kind):
                     return pending
                 elif isinstance(args, Dialog):
                     result = await self.dialog(ctx, args, ticket, pending_at_arrival)
@@ -2126,7 +2000,7 @@ class MCPHost:
                 result["project_label"] = project.label if project else None
                 if pending := await self.pending_tools():
                     result["tools_to_review"] = self.review_rows(ctx, pending)
-                if self.chat_modes(ctx):
+                if self.chat_approval:
                     if state.mode.name == "unattended" or state.autonomy_runs:
                         result["unattended_report"] = {"mode_notice": MODE_NOTICE, **result["unattended_report"]}
                     if state.tool_reviews:
@@ -2178,9 +2052,11 @@ class MCPHost:
                 result["next"] = DIALOG_NEXT if self.chat_approval else DIALOG_MANUAL
                 if state.mode.name == "unattended":
                     result["next"] = UNATTENDED_DIALOG
-            if model is ChatConfirm and state.unshown and "ask_options" in result:
-                trigger = "write"
-            self.mode_notice(ctx, result, trigger, timed_out=mode_timed_out)
+            if self.chat_approval:
+                if model is Status:
+                    result.update(state.mode.status())
+                if state.mode.name == "unsettled":
+                    result.update(mode_pending=True, mode_ticket=state.mode.ticket)
             self.refusal_step(model, result, state)
             result = self.redactor.clean(result)
             if result.get("code") == AUTONOMY_UNAVAILABLE and "autonomy" not in result:
@@ -2211,7 +2087,7 @@ class MCPHost:
         if not self.chat_approval or not code or not (reason or result.get("state") == "error"):
             return
         if state.mode.name == "unattended":
-            if code in (POLICY_CODE, "mode_required"):
+            if code == "mode_required":
                 if model is ChatConfirm:
                     sid = result.get("session_id")
                     ticket = state.chat_tickets.get(sid)
@@ -2228,7 +2104,7 @@ class MCPHost:
                     step = UNATTENDED_DIALOG
                 else:
                     step = "Continue unattended using the stated defaults. List every assumption in the final report."
-                result["next"] = step + (" " + POLICY_CONNECTION if state.mode.policy else "")
+                result["next"] = step
             elif code == "card_changed" and model in (Request, Answer):
                 result["next"] = "Check the current mode with harness_status and plan the request again."
             elif (code in UNATTENDED_STEPS and not result.get("card")
@@ -2240,7 +2116,11 @@ class MCPHost:
             result["next"] = UNATTENDED_STEPS[code]
         elif code == "grant_budget":
             result["next"] = "Decline the expired card with harness_decline and submit a fresh proposal for approval."
-        elif code in ("mode_notice_required", "chat_modes_unavailable") or model is Mode and code == AUTONOMY_UNAVAILABLE:
+        elif code == "mode_required" and state.mode.name == "unsettled":
+            result["next"] = "Complete the pending mode choice with harness_mode and mode_ticket."
+        elif code == "mode_required" and model is ChatConfirm:
+            result["next"] = FRESH_CHAT_CONFIRM
+        elif model is Mode and code == AUTONOMY_UNAVAILABLE:
             result["next"] = result["text"]
         elif model is Mode or code in ("invalid_args", "invalid_arguments", "secret_in_code"):
             result["next"] = "Correct the indicated fields before submitting again. " + result["text"]
@@ -2317,8 +2197,6 @@ class MCPHost:
         issued = self.asking.get().get("dialog_form")
         scan = await dialogs.read(ports.known_secrets())
         state.observations.refresh(scan, ports.clock.monotonic())
-        if args.designer_reply:
-            self.personal_reply(state, args.designer_reply)
         result = dict(state="answered", session_id=None, usage=[], revit_dialog=scan.record,
                       text="Current Revit dialog state.")
         connection = state.connection_id
@@ -2694,7 +2572,7 @@ class MCPHost:
         state.roots_known = True
 
     @timed("approval")
-    async def prepare_approval(self, ctx, args, call_kind, *, opening=False):
+    async def prepare_approval(self, ctx, args, call_kind):
         """Return input_required before any service or planner work, or let the invocation proceed."""
         state = ctx.lifespan_context
         params = self.retry.get()
@@ -2725,14 +2603,9 @@ class MCPHost:
             if key == MODE_KEY and (issued.expired() or key not in responses):
                 raise ApiError(408, "approval_mode_unanswered", MODE_UNANSWERED)
             reply = responses.get(key)
-            if opening and key == MODE_KEY:
-                self.asking.get()["reply_seconds"] = self.h.ports.clock.monotonic() - issued.sent
-        read = opening and (call_kind == "read" or isinstance(args, (Tools, Status)))
-        if not opening and (isinstance(args, (Tools, ReviewTools, Decline)) or call_kind == "read"):
+        if isinstance(args, (Tools, ReviewTools, Decline)) or call_kind == "read":
             return None
-        if read and key != MODE_KEY and self.mode_form_open(state):
-            return None
-        asks = self.mode == "ask" and can_ask(ctx) and not self.chat_modes(ctx)
+        asks = self.mode == "ask" and can_ask(ctx) and not state.unshown
         if state.mode.name == "unattended" or not asks and not isinstance(args, Status):
             return None
         caps = ctx.session.client_capabilities
@@ -2757,10 +2630,7 @@ class MCPHost:
             if roots is None:
                 state.drop((MODE_KEY, None))
             self.set_project(state, roots)
-        if not asks or (not opening and (call_kind or not isinstance(args, (Request, Call, Code)))):
-            return None
-        # A concurrent call may have started the form while we were resolving roots.
-        if read and key != MODE_KEY and self.mode_form_open(state):
+        if self.chat_approval or not asks or call_kind or not isinstance(args, (Request, Call, Code)):
             return None
         async with state.lock:
             if state.pending is None and key != MODE_KEY:
@@ -2774,8 +2644,6 @@ class MCPHost:
                 try:
                     return await self.choose_mode(ctx, args, reply if key == MODE_KEY else None)
                 except FormStillOpen:
-                    if read:
-                        return None
                     raise ApiError(408, "approval_mode_unanswered", FORM_OPEN) from None
                 except GrantChanged:
                     # The late answer was collected but its grant changed during the wait.
@@ -2789,7 +2657,7 @@ class MCPHost:
         return ctx.lifespan_context.project == project and project.digest in rows
 
     async def grant_scope(self, ctx):
-        if ctx.lifespan_context.mode.name != "unsettled" and ctx.lifespan_context.conversation_grant != "autonomy":
+        if ctx.lifespan_context.mode.name == "unattended" and ctx.lifespan_context.conversation_grant != "autonomy":
             return "none"
         if self.grantable(None, None) and self.service.grant_budget.covers(1):
             if ctx.lifespan_context.conversation_grant == "autonomy":
@@ -2807,7 +2675,7 @@ class MCPHost:
         entry = self.scope_ticket(ctx, args, MODE_KEY)
         pending = state.pending
         grant_state = None
-        message = MODE_MESSAGE.replace(AGENT_MODE_REVIEW, MONITOR_REVIEW) if self.monitored_prompts else MODE_MESSAGE
+        message = MODE_MESSAGE
         if reply is None:
             if pending and (ticket := self.issued.get(pending.request_state)):
                 if not ticket.expired():
@@ -2826,10 +2694,6 @@ class MCPHost:
                 choices = [ASK_EACH, ALLOW_CONVERSATION]
                 if project and await asyncio.to_thread(self.project_grants.writable):
                     choices.append(f"Allow everything in this project ({', '.join(project.folders)}, remembered)")
-                if self.autonomy()["allowed"]:
-                    choices.append(ALLOW_UNATTENDED)
-            if ALLOW_UNATTENDED in choices:
-                message += " " + MODE_NOTICE
             schema = {"type": "object", "required": [MODE_KEY], "properties": {
                 MODE_KEY: {"type": "string", "title": "Approval mode", "enum": choices, "default": ASK_EACH}}}
             try:
@@ -2859,15 +2723,7 @@ class MCPHost:
                                                     or state.project != project or state.roots_digest != roots):
             raise ApiError(409, "invalid_approval_reply", "Approval setup changed. Retry the original call.")
         answer = form_replies(reply, {MODE_KEY: choices})
-        seconds = self.asking.get().pop("reply_seconds", 0.)
-        if self.chat_approval and reply is not None and not_shown(reply, seconds):
-            state.unshown = True
-        elif answer and choices[int(answer[0]) - 1] == ALLOW_UNATTENDED:
-            if not (access := self.autonomy())["allowed"]:
-                raise ApiError(403, AUTONOMY_UNAVAILABLE, access["why"] + " " + READS_ONLY)
-            state.notices.add("form")
-            self.change_mode(state, "unattended", "designer", ALLOW_UNATTENDED, True)
-        elif answer == ["2"]:
+        if answer == ["2"]:
             state.conversation_grant = "form"
         elif answer == ["3"] and project == state.project and state.generation == entry["generation"]:
             init = ctx.session.client_params
@@ -3120,7 +2976,6 @@ class MCPHost:
                 if (ran and (entry := self.asking.get().get("autonomy"))
                         and entry["mode"] is ctx.lifespan_context.mode):
                     ctx.lifespan_context.conversation_grant = "autonomy"
-                    ctx.lifespan_context.autonomy_policy = entry["autonomy_policy"]
                     self.service.grant_budget.renew()
                     self.output.diagnostic(AUTONOMY_NOTICE)
                 if ran and result.get("autonomous"):
@@ -3133,10 +2988,9 @@ class MCPHost:
                         "monitor_notes": result.get("monitor_notes", [])})
                 if entry := self.asking.get().get("chat_approved"):
                     result.update(chat_approved=True, designer_reply=entry["reply"])
-                    if entry["decision"] == "conversation" and ctx.lifespan_context.mode.name == "unsettled":
+                    if entry["decision"] == "conversation":
                         # A refused preflight must not leave a grant behind.
                         ctx.lifespan_context.conversation_grant = "chat"
-                        ctx.lifespan_context.autonomy_policy = None
                         self.service.grant_budget.renew()
                         self.output.diagnostic("Granted every change for this conversation on the designer's "
                                                "choice relayed in chat.")
@@ -3154,7 +3008,7 @@ class MCPHost:
             if result["code"] in ("excluded_tool", "lean_needs_person"):
                 result["confirm"] = {"allowed": False, "reason": result["code"]}
             if isinstance(args, Call) and result["code"] == "lean_needs_person":
-                result["next"] = "Use an ask-mode server so the marked card can be reviewed."
+                result["next"] = "Skip this change and report that the marked card needs review."
             if step := self.next_step(result):
                 result["next"] = step
             if (isinstance(args, Call) and result["code"] in ("invalid_args", "unknown_tool", "invalid_tool_name")
@@ -3502,9 +3356,6 @@ class MCPHost:
             result["card"]["confirm"] = decision
             if deciding and refusal:
                 text = f"Confirmation refused ({reason})."
-                if reason in MODE_REFUSALS.get(self.mode, ()):
-                    text += (" The owner can run the same request in revit-harness chat or start the server "
-                             "with another confirmation mode.")
                 result.update(state="card", confirm=decision, text=text)
                 if state.mode.name == "unattended":
                     result["code"] = reason
@@ -3533,7 +3384,7 @@ class MCPHost:
             return None
         if ctx.lifespan_context.conversation_grant == "autonomy":
             return "autonomy" if self.service.grant_budget.covers(count) else None
-        if ctx.lifespan_context.mode.name != "unsettled":
+        if ctx.lifespan_context.mode.name == "unattended":
             return None
         project = await self.project_allowed(ctx)
         if not self.service.grant_budget.covers(count):
@@ -3574,10 +3425,7 @@ class MCPHost:
                 and args.card_id == ticket.card_id == spec.spec_hash()
                 and ticket.text_hash == prompt_hash(text)
                 and 0 <= self.h.ports.clock.monotonic() - ticket.sent <= FORM_LATE_SECONDS):
-            # Recheck at the point of approval. The mode can change while confirmation is waiting.
-            state = self.context.get().lifespan_context
-            reply = (state.mode.evidence if args.designer_decision == "autonomy" else
-                     self.personal_reply(state, args.designer_reply))
+            reply = self.reply_text(args.designer_reply)
             if args.designer_decision == "conversation" and not (ticket.grant_offered and offer_grant):
                 box["grant_refused"] = True
             else:
@@ -3672,7 +3520,7 @@ class MCPHost:
                 connection=state.connection_id, instance=instance, card_id=spec.spec_hash(), text_hash=box["prompt_hash"],
                 sent=fresh["sent"] if fresh else self.h.ports.clock.monotonic(), question=answer.question,
                 probes=tuple(r for r in session.executions if r.get("probe")), why=why, scope=scope,
-                project=project, policy=fresh["reply"] if fresh else state.autonomy_policy, fresh=fresh)
+                project=project, mode=state.mode, fresh=fresh)
             box["monitor_question"] = answer.question
         return answer, cause
 
@@ -3681,17 +3529,16 @@ class MCPHost:
         ctx = self.context.get()
         box = self.asking.get()
         proposal, _ = self.service.review_context(sid)
-        policy = fresh["reply"] if fresh else ctx.lifespan_context.autonomy_policy
         batch = isinstance(spec, BatchSpec)
         grant_tool = None if batch else tool
         blocked = proposal.monitor_rejection or (proposal.autonomy_blocked and not retry)
-        if not policy or not self.autonomy(blocked, tool=grant_tool)["allowed"]:
+        if not self.autonomy(blocked, tool=grant_tool)["allowed"]:
             return AUTONOMY_UNAVAILABLE
         if self.missing_expect(spec):
             raise ApiError(422, "expect_required", "Autonomy requires an expected count change.")
         count = len(spec.entries) if batch else 1
         mode = ctx.lifespan_context.mode
-        if mode.name != "unattended" or policy != mode.evidence or (fresh and fresh["mode"] is not mode):
+        if mode.name != "unattended" or (fresh and fresh["mode"] is not mode):
             return AUTONOMY_UNAVAILABLE
         why = why or ("first change" if fresh else "unattended change")
         instance = proposal.instance
@@ -3725,15 +3572,15 @@ class MCPHost:
                       "time": datetime.now(timezone.utc).isoformat(timespec="seconds")}
         if fresh:
             box["autonomy"] = {"mode": mode, "card_id": fresh["card_id"], "tool": fresh["tool"], "time": fresh["time"],
-                               "autonomy_policy": policy, "monitor_reason": answer.reason}
+                               "monitor_reason": answer.reason}
         else:
-            if ctx.lifespan_context.autonomy_policy != policy or await self.wide_scope(ctx, count) != "autonomy":
+            if await self.wide_scope(ctx, count) != "autonomy":
                 return "grant_budget"
             if not batch:
                 self.granted_runs += 1
                 box["spent"] = True
         box["autonomous"] = True
-        box["autonomy_policy"] = policy
+        box["autonomy_policy"] = mode.evidence
         return Approved(AUTONOMY_IDENTITY, fresh_autonomy=bool(fresh),
                         monitor_notes=tuple(box.get("reviewed", {}).get("monitor_notes", ())))
 
@@ -3769,7 +3616,7 @@ class MCPHost:
         if question.fresh:
             return (question.fresh["mode"] is state.mode and
                     0 <= self.h.ports.clock.monotonic() - question.sent <= FORM_LATE_SECONDS)
-        return state.autonomy_policy == question.policy and await self.wide_scope(ctx, count) == question.scope
+        return state.mode is question.mode and await self.wide_scope(ctx, count) == question.scope
 
     @timed("approval")
     async def prompt(self, spec, pack, structured, *, preview_sid=None):
@@ -3825,8 +3672,8 @@ class MCPHost:
                         and (isinstance(origin, Code) or proposal.monitor_question is not None)
                         and not box.get("resume_card"))
         personal = bool(rejected or proposal.autonomy_blocked or name_limited)
-        if personal or ctx.lifespan_context.mode.name != "unsettled":
-            # Explicit chat modes and rejected proposals cannot acquire a different standing grant.
+        if personal or ctx.lifespan_context.mode.name == "unattended":
+            # Unattended and rejected proposals cannot acquire a different standing grant.
             grantable = grantable_all = False
         options = [{"const": "decline", "title": "Decline"}, {"const": "once", "title": "Execute once"}]
         if grantable:
@@ -3891,8 +3738,7 @@ class MCPHost:
             if result == MONITOR_QUESTION:
                 return result
             if result == MONITOR_UNAVAILABLE and not retry:
-                policy_hash = fresh["policy_hash"] if fresh else prompt_hash(state.autonomy_policy)
-                proposal.autonomy_retry = AutonomyRetry(state.connection_id, box["prompt_hash"], policy_hash, bool(fresh))
+                proposal.autonomy_retry = AutonomyRetry(state.connection_id, box["prompt_hash"], state.mode, bool(fresh))
             if result in (AUTONOMY_UNAVAILABLE, "grant_budget"):
                 proposal.autonomy_retry = None
             return question(result) if isinstance(result, str) else result
@@ -3942,7 +3788,7 @@ class MCPHost:
                     proposal.monitor_question = None
                 raise ApiError(422, "invalid_args", "The monitor question no longer matches this card or ticket.")
             if not exchange.fresh and (await self.wide_scope(ctx, count) != exchange.scope
-                                       or state.autonomy_policy != exchange.policy):
+                                       or state.mode is not exchange.mode):
                 proposal.monitor_question = None
                 return "grant_budget"
             if exchange.scope == "autonomy":
@@ -3965,14 +3811,13 @@ class MCPHost:
             entry = self.chat_reply(spec, tool, text, grantable_all)
             if not entry:
                 return question()
-            entry.update(sent=ticket.sent, policy_hash=prompt_hash(entry["reply"]), mode=state.mode)
+            entry.update(sent=ticket.sent, mode=state.mode)
             if personal:
                 retry = proposal.autonomy_retry
-                policy = entry["reply"]
-                if prompt_hash(policy) != retry.policy_hash:
+                if retry.mode is not state.mode:
                     proposal.autonomy_retry = None
                     return question(AUTONOMY_UNAVAILABLE)
-                if not retry.fresh and (state.autonomy_policy != policy or await self.wide_scope(ctx, count) != "autonomy"):
+                if not retry.fresh and await self.wide_scope(ctx, count) != "autonomy":
                     proposal.autonomy_retry = None
                     return question(AUTONOMY_UNAVAILABLE)
                 retry.remaining -= 1
@@ -4022,7 +3867,7 @@ class MCPHost:
 
         capable = can_ask(ctx)
         # If the client loses form support, only a grant relayed in chat can skip the fallback.
-        if (self.chat_approval and (not capable or state.mode.name != "unsettled") and not window.available()
+        if (self.chat_approval and self.chat_fallback()
                 and state.conversation_grant not in ("chat", "autonomy")):
             return await fallback()
         stale = personal
@@ -4495,9 +4340,13 @@ class MCPHost:
         registry = getattr(self.h.ports.revit, "new_tools", None)
         return await asyncio.to_thread(registry.pending) if registry is not None else []
 
+    def chat_review(self, ctx):
+        state = ctx.lifespan_context
+        return self.chat_approval and (state.unshown or not can_ask(ctx) or state.mode.name == "unattended")
+
     def review_rows(self, ctx, pending, *, review=False):
         listed = [new_tools.review_summary(row, review=review) for row in pending]
-        if self.chat_modes(ctx):
+        if self.chat_review(ctx):
             self.redactor.add(*self.h.ports.known_secrets())
             for row, summary in zip(pending, listed):
                 summary.update(description=one_line(self.redactor.clean_text(row["description"]), 600),
@@ -4560,13 +4409,13 @@ class MCPHost:
         keep, discard = (list(dict.fromkeys(given or [])) for given in (args.keep, args.discard))
         accept = set(args.accept_generalized or ())
         relayed = bool(keep or discard or accept)
-        chat = self.chat_modes(ctx)
+        chat = self.chat_review(ctx)
         asks = can_ask(ctx) and not chat
         if chat:
             ticket = self.asking.get().pop("chat_ticket", None)
             if state.mode.name == "unattended":
                 return result("Tools remain pending while unattended.", tools_to_review=listed, next=LEAVE_TOOLS)
-            reply_text = self.personal_reply(state, args.designer_reply) if args.designer_reply else None
+            reply_text = self.reply_text(args.designer_reply) if args.designer_reply else None
             now = self.h.ports.clock.monotonic()
             rows_hash = prompt_hash(line_json(pending, sort_keys=True))
             valid = (ticket and args.review_ticket == ticket.token and ticket.rows_hash == rows_hash

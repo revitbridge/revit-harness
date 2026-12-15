@@ -60,7 +60,9 @@ uv run revit-harness check --models models.example.yml --harness harness.example
   helper reference. Use `harness_tools` with `kind: guides` and `names` to get
   rules and helper signatures. Track full reads in `harness_status.guides_read`.
   Use the usual BM25 threshold on trigger phrases to add at most one guide
-  to a writer's prompt. Never put guide text in code or send it to the monitor.
+  to a writer's prompt. The short `defaults` guide has no triggers and is
+  available only on request. Keep defaults there and point to them from
+  geometry and helper advice. Never put guide text in code or send it to the monitor.
   For geometry changes, read the model reference in the same code that uses it.
   Prefer existing loops. Offset, copy or split the geometry and preserve arcs.
   Use coordinates from the task only if the model has no reference.
@@ -554,7 +556,7 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   confirmations, writes including verification, mode changes and tool
   reviews. Serialize dialog answers with each other and mode changes.
   A dialog can block a running write, so its answer must be able to
-  proceed. Open mode forms before joining the read queue. Recheck the
+  proceed. Return the chat mode question before joining any queue. Recheck the
   connection mode before publishing a planner card. Refuse a simultaneous
   duplicate confirmation. Report a queued decline as `declined_while_queued`. Answer
   status from cached connectivity while the connection is busy.
@@ -599,11 +601,10 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   protocol 2026-07-28, an `input_required` result for later ones. A single-choice
   task clarification form is asked the same way and never approves. A card approval
   has one decision field for decline, execute once and any eligible grant choices.
-  In direct ask mode with chat approval and no grant, offer the mode form on
-  the first tool call, including status. This is the only prompt status may open.
-  Otherwise in ask mode, prompt before the first request, single structured
-  write or written code card when no grant applies. While a mode form is open,
-  let reads, probes, tool searches and status proceed without another wait.
+  Only on delegate or with `--no-chat-approval` in ask mode, open the
+  legacy mode form before the first request, single structured write or
+  written code card when no grant applies. Reads, probes, tool searches
+  and status can proceed without a mode form.
   Only the designer's approval-mode form can create a project grant. Decline or close means
   ask each time. Resolve the complete project from client-declared file roots. Offer the project
   choice only for eligible roots and a writable store. Exclude the user's home, shallow
@@ -659,47 +660,36 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
 - Default to `ask_in_chat` in direct MCP ask mode only, when the client cannot ask
   or answered unseen and the window is unavailable. The owner can disable chat approval
   with `--no-chat-approval` or limit it to one execution with `--no-chat-grant`.
-  Offer Unattended on the mode form with the same notice when autonomy
-  is available. Match repeatable owner flag `mcp --unattended-client NAME`
-  by trimmed, case-folded client name. Settle a matching connection at
-  first call with `mode_by: "owner:policy"` and no form or pending notice.
-  Diagnose an ineffective flag and its reason at startup.
-  If forms are unavailable or answered unseen, return `mode_notice` on
-  the first call and repeat `mode_pending` and `mode_ticket` until settled.
-  Show the notice before analysis. For a client running without approval
-  prompts (never, full access or auto-approve) or reporting a never-ask
-  choice, ask nothing. Use `harness_mode` immediately with the ticket,
-  unattended mode, `policy` quoting the setting and `shown: true`. If
-  unavailable, reads work and writes need ask mode or a monitor. Only
-  prompting clients ask and relay the answer in `designer_reply`.
-  Treat client policy statements in either field as `agent:policy`.
-  Record display as reported. Announce the mode. A policy-set connection
-  refuses personal decisions and switches for its lifetime with
-  `policy_connection`. Reject a recorded policy quote anywhere in a
-  personal reply on any connection after case and whitespace folding.
-  A designer-set mode may change on a new personal choice. Each change
-  invalidates this connection's grant, chat, proposal, review and dialog
-  tickets and open monitor exchanges. Bind tickets to their issuing mode.
-  Returning the current mode with its ticket succeeds without changing it.
-  Use `chat_modes_unavailable` for a form-only route and
-  `mode_notice_required` for a missing notice.
-  In unattended mode ask the designer nothing until the final report.
-  Use documented defaults or decide, and list every assumption. For floors
-  bounded by walls use exterior edges at the walls' outer face, split
-  shared walls at the centre line and avoid slab overlap. Pass the mode
-  to the planner and omit its ask tool. Skip client forms when unattended
-  or previously unshown. Leave tool reviews pending. On personal decisions
-  in designer-set unattended mode return `mode_required` with the unattended
-  action for the card, dialog or review.
-  In ask or unsettled mode, ask the designer about pending tools. Reissue
+  Match repeatable owner flag `mcp --unattended-client NAME` by trimmed,
+  case-folded client name. Start matching connections unattended with
+  `mode_by: "owner:policy"` and no question. Diagnose an ineffective flag
+  and its reason at startup.
+  On every other chat approval connection, return the mode question once,
+  before validation, roots, client forms or dispatch of the first tool call.
+  Include both modes in `mode_notice`, the `mode_ticket` and exact calls.
+  The client answers via `harness_mode` with just `mode` and `mode_ticket`.
+  Record `mode_by: "client"`. Store optional `designer_reply` and `policy`
+  redacted, with the reported `shown` flag. Never infer the source of the
+  answer or use these fields to decide it. Pending reads, probes, lookups
+  and status still work with `mode_pending` and the ticket. Refuse unattended
+  if autonomy is unavailable, giving the reason and naming ask as available.
+  Never suggest a mode change. A client-initiated change invalidates this
+  connection's grant, chat, proposal, review and dialog tickets and open
+  monitor exchanges. Bind tickets to their issuing mode. Repeating the
+  current mode with its current ticket leaves it unchanged.
+  When unattended, apply guide `defaults` without asking and report every
+  default used and assumption. Pass the mode to the planner and omit its ask
+  tool. Skip client forms when unattended or previously unshown. Leave tool
+  reviews pending. On personal decisions return `mode_required` with the
+  unattended action for the card, dialog or review. In ask mode reissue
   stale review tickets with the current rows.
   Only settled unattended mode permits `designer_decision: "autonomy"` after
-  `autonomy_ready`. Ignore `designer_reply` on autonomy confirmations. Record
-  `mode_by` and the redacted mode reply or policy quote from the connection.
-  Require chat grants, a configured monitor and no
-  `--no-autonomy`. Keep the redacted policy quote in the result and
-  history. The monitor receives a fixed instruction to judge the change
-  and never receives the policy quote. It must approve the exact first card and each
+  `autonomy_ready`. Ignore `designer_reply` on autonomy confirmations.
+  Require chat grants, a configured monitor and no `--no-autonomy`. Record
+  `mode_by` and retain `autonomy_policy` for receipt compatibility, using
+  redacted policy text, redacted mode reply or the mode name in that order.
+  The monitor receives a fixed instruction to judge the change and never
+  receives the mode notes. It must approve the exact first card and each
   renewal, then every further unattended card. Require `expect` for code and writing user tools,
   including each such batch entry. Refuse excluded tools before card
   preparation. Correct a rejected card and submit the change for fresh
@@ -712,7 +702,7 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   review cannot release the card. Record these runs
   as `agent:mcp-autonomy`, never as the designer. This policy lasts only on
   that connection for up to `MAX_GRANTED_RUNS` later runs.
-  In ask mode show the full text in chat and ask the designer to choose from
+  On `ask_in_chat` in ask mode show the full card text and ask the designer to choose from
   `ask_options` using a client question tool (on dsh, `ask_user_question`) or plain chat.
   Never answer for the designer. Use `harness_decline` for decline. Approval requires
   a later `harness_confirm` with a one-time ticket bound to the connection, session,
@@ -739,7 +729,7 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   decisions (`once` or `conversation`). Autonomy rows record initial,
   renewed and subsequent runs with `autonomy_policy`, `monitor_reason`
   and `monitor_notes`. At task end show the designer `unattended_report`.
-  Repeat the mode notice first for unattended work. Include a summary of
+  Include the descriptive notice without the question for unattended work. Include a summary of
   older unattended actions in `earlier_actions`, retaining the latest 50
   summaries within 16,000 JSON characters. Both status and the report
   list pending tools with their names, one-line descriptions and tasks.

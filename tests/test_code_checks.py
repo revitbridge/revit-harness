@@ -274,7 +274,12 @@ async def test_user_write_requires_expect_and_reports_actual_on_card_and_ledger(
     port.new_tools.trust(port.store, NAME)
     samples = live_counts(revit)
     args = {"tool": NAME, "params": {}}
-    async with designer(host, choose([], 1 if scope == "conversation" else 2), uris=[URI]) as client:
+    if scope == "conversation":
+        host.grants.add("*")
+    else:
+        from revit_harness.project_grants import project_from_roots
+        host.project_grants.allow(project_from_roots([URI], str), "Fake designer")
+    async with designer(host, choose([], 0), uris=[URI]) as client:
         assert (await call(client, "call", **args))["code"] == "expect_required"
         assert (await call(client, "code", **ARGS))["code"] == "expect_required"
         for invalid in (None, [], [{"category": "Walls", "added": 1}], [{"category": "OST_Walls", "deleted": -2}]):

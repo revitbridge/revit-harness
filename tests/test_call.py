@@ -401,7 +401,7 @@ async def test_derived_write_without_card_review_is_refused_before_revit(server,
     async with connect(host) as client:
         denied = await call(client, "call", tool="create_wall", params=PARAMS, derived=["level_name"])
         assert denied["code"] == "lean_needs_person" and "card" not in denied
-        assert denied["confirm"] == {"allowed": False, "reason": "lean_needs_person"} and "ask-mode" in denied["next"]
+        assert denied["confirm"] == {"allowed": False, "reason": "lean_needs_person"} and "Skip this change" in denied["next"]
         excluded = await call(client, "call", tool="delete_elements", params={"element_ids": "101"}, derived=["element_ids"])
         assert excluded["code"] == "lean_needs_person"
         assert not revit.requests and not Ledger().recent()
@@ -458,14 +458,14 @@ async def test_batch_runs_past_ten_reads(server):
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("opt_out", [False, True])
-async def test_first_read_batch_opens_only_the_chat_enabled_mode_form(server, opt_out):
+async def test_read_batch_never_opens_a_mode_form(server, opt_out):
     forms = []
     async with designer(server(no_chat_approval=opt_out), choose(forms, 0)) as client:
         result = await call(client, "call", calls=[{"tool": "query_levels", "params": {}}])
-        assert [list(fields) for fields in forms] == ([] if opt_out else [["approval_mode"]])
+        assert not forms
         status = await call(client, "status")
-    assert len(forms) == int(not opt_out) and result["results"][0]["execution"]["success"]
-    assert not {"mode_pending", "mode_notice", "mode_ticket"} & status.keys()
+    assert not forms and result["results"][0]["execution"]["success"]
+    assert not {"mode_pending", "mode_notice"} & status.keys() and ("mode_ticket" in status) != opt_out
 
 
 @pytest.mark.anyio

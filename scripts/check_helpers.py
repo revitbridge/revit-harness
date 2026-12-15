@@ -671,7 +671,7 @@ def boundary_difference(value, case):
     if confidence == "undetermined":
         if not isinstance(advice, str) or not all(s in advice for s in (
                 "missing exterior span", "designed recess", "check the outline against the walls",
-                "room or circuit loops", "ask the designer")):
+                "room or circuit loops", "see guide defaults")):
             return mismatch("value.advice", "outline limitations and alternatives", advice)
     elif advice != "":
         return mismatch("value.advice", "", advice)

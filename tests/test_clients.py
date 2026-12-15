@@ -3,8 +3,6 @@ import argparse
 from dataclasses import FrozenInstanceError
 
 import pytest
-from mcp import types
-from mcp.client import Client
 
 from revit_harness import cli, mcp_server
 from revit_harness.clients import adapter_for
@@ -14,8 +12,8 @@ from tests.test_chat_approval import CHAT, asked
 from tests.test_document_changes import change_snapshot_fingerprint
 from tests.test_grants_and_review import GRID, REASON, grid_card, identities
 from tests.test_mcp_route import GRID_REQUEST, GRID_TURN
-from tests.test_mcp_server import anyio_backend, ask_each_then, server
-from tests.test_project_grants import URI, choose, designer
+from tests.test_mcp_server import anyio_backend, server
+from tests.test_project_grants import URI, designer
 from tests.test_unshown_prompts import Window, answering, counting, threshold
 from tests.test_write_batch import card_ids, entries, floors
 from tests.test_write_code import DELETING, LEVEL_DELETED, call, compiling, ran
@@ -60,8 +58,7 @@ def protocol(request):
 
 
 def client_for(host, protocol, name=DSH, answer=None):
-    return Client(host.server, mode=protocol, client_info=types.Implementation(name=name, version="0.0.1"),
-                  elicitation_callback=ask_each_then(answer) if answer else None)
+    return designer(host, answer, protocol=protocol, name=name)
 
 
 def question(result, grant=True, name=DSH):
@@ -127,11 +124,14 @@ async def test_grant_label_alone_only_approves_once(server, protocol, name, key)
 
 
 async def test_default_client_losing_forms_still_asks_in_chat(server, monkeypatch):
-    async with designer(server(), choose([], 1), protocol="2026-07-28") as client:
+    from tests.test_grants_and_review import accepting
+
+    async with designer(server(), accepting([], {"decision": "all"}), protocol="2026-07-28") as client:
+        assert (await call(client, "call", **GRID_CALL))["execution"]["success"]
         assert (await call(client, "call", **GRID_CALL))["granted"]
         monkeypatch.setattr(mcp_server, "can_ask", lambda ctx: False)
         asked(await call(client, "call", **GRID_CALL))
-    assert identities() == [CALL_GRANT]
+    assert identities() == [CALL_GRANT, "designer:mcp-call"]
 
 
 @pytest.mark.parametrize("name,key", CLIENTS)

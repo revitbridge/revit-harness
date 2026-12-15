@@ -71,8 +71,7 @@ async def test_probe_is_only_a_read(server, compiling, model, revit, monkeypatch
         assert result["state"] == "answered" and result["probe"] and result["rolled_back"]
         assert result["execution"]["result"] == "Project1" and result["execution"]["success"]
         assert not {"card", "confirm", "form", "new_tools", "granted", "monitor", "ignored"} & result.keys()
-        expected = [[mcp_server.MODE_KEY]] if host.chat_approval and not grant else []
-        assert [list(fields) for fields in forms] == expected and not host.granted_runs and not model.requests
+        assert not forms and not host.granted_runs and not model.requests
         assert not host.service.has_pending_card(result["session_id"])
         assert version == host.h.ports.writes.read_version()
         assert not port.new_tools.pending() and not port.new_tools.changes
@@ -115,10 +114,8 @@ async def test_probe_cannot_consume_or_replace_an_approval(server, compiling, re
         async def invoke(args, **kwargs):
             return await client.session.call_tool("harness_code", args, allow_input_required=True, **kwargs)
 
-        mode = await invoke(ARGS)
         assert (await invoke(TITLE)).structured_content["rolled_back"]
-        ticket = await invoke(ARGS, request_state=mode.request_state, input_responses={
-            mcp_server.MODE_KEY: types.ElicitResult(action="accept", content={mcp_server.MODE_KEY: mcp_server.ASK_EACH})})
+        ticket = await invoke(ARGS)
         sid = host.issued[ticket.request_state].binding["sid"]
         before = host.service.proposal_instance(sid)
         assert (await invoke(dict(TITLE, session_id=sid))).structured_content["rolled_back"]

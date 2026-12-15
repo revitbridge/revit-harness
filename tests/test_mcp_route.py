@@ -439,13 +439,11 @@ async def test_direct_confirm_rechecks_same_card_and_prompts_again(server, model
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("mode,budget,model_card,reason,suggested", [
-    ("auto", 0, False, "auto_budget", True), ("auto", None, True, "lean_needs_person", True),
-    ("client", None, True, "lean_needs_person", True), ("never", None, False, "never", True),
-    ("ask", None, False, "client_cannot_ask", False)])
-async def test_direct_refusal_suggests_another_mode_only_when_the_mode_refused(
-        server, model, mode, budget, model_card, reason, suggested):
-    """Mutation: suggest another confirmation mode for a refusal the mode did not cause, or drop it where it did."""
+@pytest.mark.parametrize("mode,budget,model_card,reason", [
+    ("auto", 0, False, "auto_budget"), ("auto", None, True, "lean_needs_person"),
+    ("client", None, True, "lean_needs_person"), ("never", None, False, "never"),
+    ("ask", None, False, "client_cannot_ask")])
+async def test_direct_refusals_do_not_suggest_another_mode(server, model, mode, budget, model_card, reason):
     async with connect(server(mode, auto_budget=budget, no_chat_approval=mode == "ask")) as client:
         if model_card:
             card = await grid_card(client, model)
@@ -453,7 +451,7 @@ async def test_direct_refusal_suggests_another_mode_only_when_the_mode_refused(
         else:
             refused = await call(client, "call", tool="create_grid", params=GRID)
     assert refused["confirm"]["reason"] == reason
-    assert ("start the server with another confirmation mode" in refused["text"]) is suggested
+    assert "another confirmation mode" not in str(refused) and "ask-mode server" not in str(refused)
 
 
 @pytest.mark.anyio
@@ -843,7 +841,7 @@ def test_every_emitted_error_code_is_classified():
         "helper_name_taken", "name_taken", "not_compiled", "not_ready", "prompt_too_long", "prompt_unsafe", "secret_in_code",
         "selection_target", "similar_tools", "unknown_tool", "unsupported_addin", "write_code_off", "unknown_tools",
         "already_initialized", "not_initialized", "look_limit", "mode_required",
-        "declined_while_queued", "chat_modes_unavailable", "mode_notice_required",
+        "declined_while_queued",
         "probe_refused", "probe_unavailable", "dry_run_not_rolled_back",
         "ambiguous_process", "dialog_state_unknown", "dialog_not_closed", "dialog_needs_person",
     }

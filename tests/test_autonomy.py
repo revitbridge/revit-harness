@@ -1,11 +1,9 @@
-"""Client no-ask policies never count as a designer's reply."""
+"""Mode selection and monitored execution over a real in-memory MCP connection."""
 import asyncio
 from dataclasses import replace
 from datetime import datetime
-from types import SimpleNamespace
 
 import pytest
-from mcp import types
 
 from revit_harness import cli, engine, mcp_server
 from revit_harness.errors import ApiError
@@ -31,10 +29,10 @@ IDENTITY = "agent:mcp-autonomy"
 
 async def unattended(client, policy=POLICY):
     status = await call(client, "status")
-    assert status["mode"] == "unsettled"
+    assert status["mode"] in ("unsettled", "ask")
     args = dict(policy=policy, shown=True) if policy else dict(designer_reply="Unattended")
     settled = await call(client, "mode", mode_ticket=status["mode_ticket"], mode="unattended", **args)
-    assert settled["mode"] == "unattended" and settled["mode_by"] == ("agent:policy" if policy else "designer")
+    assert settled["mode"] == "unattended" and settled["mode_by"] == "client"
     return settled
 
 
@@ -46,64 +44,55 @@ def unattended_card(card):
     return card_ids(card)
 
 
-@pytest.mark.parametrize("tool,arguments", [
-    ("call", GRID_CALL), ("call", {"calls": [GRID_CALL]}), ("code", ARGS), ("request", {"message": "Read levels"}),
-])
-async def test_mode_notice_on_first_read_and_reminders_until_settled(monitored, compiling, model, tool, arguments):
+@pytest.mark.parametrize("protocol", ["legacy", "2026-07-28"])
+@pytest.mark.parametrize("forms", [False, True])
+async def test_every_tool_returns_the_same_question_before_any_work(monitored, model, revit, protocol, forms):
     from tests.test_probe import TITLE
 
-    async with connect(monitored()) as client:
-        read = dict(tool="query_levels", params={})
-        start = await call(client, "call", **read)
-        assert start["mode_pending"] is True and start["mode_notice"] == mcp_server.MODE_NOTICE
-        assert "before analysing" in start["next"] and "read-only" in start["next"]
-        for name, args in (("call", read), ("call", dict(calls=[read])), ("code", TITLE), ("tools", {})):
-            done = await call(client, name, **args)
-            assert "mode_notice" not in done
-            assert done["tools"] if name == "tools" else done["state"] == "answered"
-            assert done["mode_pending"] is True and done["mode_ticket"] == start["mode_ticket"]
-        model.turns.extend([text_turn("Done.")] * 2)
-        first = await call(client, tool, **arguments)
-        assert first["mode_notice"] == mcp_server.MODE_NOTICE and "harness_mode" in first["next"]
-        assert "mode_notice" not in await call(client, tool, **arguments)
-        status = await call(client, "status")
-        assert status["mode_ticket"] == first["mode_ticket"] and status["mode_notice"] == first["mode_notice"]
-        assert status["mode"] == "unsettled" and status["mode_by"] is status["mode_at"] is None
-        again = await call(client, "status")
-        assert not status["mode_shown"] and "mode_notice" not in again
-        assert again["mode_pending"] is True and again["mode_ticket"] == start["mode_ticket"]
-        notice = status["mode_notice"]
-        assert notice.isascii() and len(notice) <= 600
-        for text in ("Ask", "Unattended", "wait for your answer", "separate monitor", "five blocking grounds",
-                     "save the project", "unverified", "use Esc", "keep or discard", "counts older"):
-            assert text in notice
+    host, prompts = monitored(), []
+    cases = {"call": GRID_CALL, "request": {"message": "Read levels"}, "answer": {}, "code": ARGS,
+             "tools": {"kind": "guides"}, "status": {}, "confirm": {}, "decline": {}, "dialog": {"action": "status"},
+             "review_tools": {}, "mode": {"mode": "ask", "mode_ticket": "stale"}}
+    assert {"harness_" + name for name in cases} == set(host.inputs)
+    tickets = set()
+    for name, args in [*cases.items(), ("call", {"calls": [GRID_CALL]}), ("code", TITLE), ("call", {})]:
+        async with designer(host, choose(prompts, 1) if forms else None, protocol=protocol, settle=False) as client:
+            first = await call(client, name, **args)
+            assert first["mode_pending"] and first["mode"] == "unsettled" and first["text"].endswith("?")
+            assert first["mode_notice"] == mcp_server.MODE_NOTICE and first["mode_ticket"] not in tickets
+            tickets.add(first["mode_ticket"])
+            for mode in ("unattended", "ask"):
+                assert f'harness_mode({{"mode":"{mode}","mode_ticket":"{first["mode_ticket"]}"}})' in first["next"]
+            assert not {"card", "tools", "revit_reachable", "execution", "code", "probe", "revit_dialog"} & first.keys()
+            assert not revit.requests and not model.requests and not prompts and not identities()
+            pending = await call(client, "tools")
+            assert pending["tools"] and pending["mode_pending"] and pending["mode_ticket"] == first["mode_ticket"]
+            assert "mode_notice" not in pending and "harness_mode" not in pending.get("next", "")
+            for _ in range(2):
+                blocked = await call(client, "call", **GRID_CALL)
+                assert blocked["code"] == "mode_required" and blocked["mode_ticket"] == first["mode_ticket"]
+                assert "mode_notice" not in blocked and "?" not in blocked["next"]
+            assert not revit.requests and not model.requests and not prompts
+    notice = first["mode_notice"]
+    assert notice.isascii() and len(notice) <= 600
+    for text in ("Ask", "Unattended", "wait for your answer", "separate monitor", "five blocking grounds",
+                 "save the project", "unverified", "use Esc", "keep or discard", "counts older", "defaults: guide defaults"):
+        assert text in notice
 
 
 @pytest.mark.parametrize("protocol", ["legacy", "2026-07-28"])
-@pytest.mark.parametrize("action", ["cancel", "decline"])
-async def test_unseen_mode_form_falls_back_on_first_status_and_skips_card_forms(server, threshold, protocol, action):
-    host, forms = server(), []
-    async with designer(host, choose(forms, action), protocol=protocol) as client:
+async def test_form_clients_have_only_card_forms_after_ask(server, protocol):
+    forms = []
+    async with designer(server(), choose(forms, 1), protocol=protocol, settle=False) as client:
         first = await call(client, "status")
-        assert first["revit_reachable"] and first["mode"] == "unsettled" and first["mode_pending"] is True
-        assert "unavailable" in first["mode_notice"] and "before analysing" in first["next"]
-        assert "read-only" in first["next"] and "harness_mode" in first["next"]
-        assert [list(fields) for fields in forms] == [[MODE]]
-        for name in ("tools", "status"):
-            result = await call(client, name)
-            assert result["mode_pending"] is True and result["mode_ticket"] == first["mode_ticket"]
-            assert "mode_notice" not in result
-        card = await call(client, "call", **GRID_CALL)
-        asked(card)
-        assert card["mode_ticket"] == first["mode_ticket"] and not identities()
-        settled = await call(client, "mode", mode="ask", mode_ticket=first["mode_ticket"], designer_reply="Ask me")
-        assert settled["mode"] == "ask" and "mode_pending" not in settled
-        later = await call(client, "call", **GRID_CALL)
-        asked(later)
-        assert "mode_pending" not in later and len(forms) == 1
-    async with designer(host, choose(forms, 0), protocol=protocol) as other:
-        assert "mode_notice" not in await call(other, "status")
-        assert len(forms) == 2
+        status = await call(client, "status")
+        assert status["revit_reachable"] and status["mode_pending"] and "mode_notice" not in status
+        assert not forms and first["mode_ticket"] == status["mode_ticket"]
+        mode = await call(client, "mode", mode="ask", mode_ticket=first["mode_ticket"])
+        assert mode["mode"] == "ask" and mode["mode_by"] == "client" and not forms
+        assert (await call(client, "call", **GRID_CALL))["execution"]["success"]
+        assert [list(fields) for fields in forms] == [["decision"]]
+        assert "mode_notice" not in await call(client, "status")
 
 
 @pytest.mark.parametrize("protocol", ["legacy", "2026-07-28"])
@@ -117,88 +106,32 @@ async def test_opt_out_keeps_the_first_form_on_the_write(server, threshold, prot
         assert done["execution"]["success"] and [list(fields) for fields in forms] == [[MODE], ["decision"]]
 
 
-@pytest.mark.parametrize("protocol", ["legacy", "2026-07-28"])
-async def test_mode_cancel_at_the_threshold_is_the_designers(server, threshold, protocol):
-    host, forms = server(), []
-    now = 100.
-    host.h.ports = replace(host.h.ports, clock=SimpleNamespace(monotonic=lambda: now))
-
-    async def answer(ctx, params):
-        nonlocal now
-        fields = params.requested_schema["properties"]
-        forms.append(list(fields))
-        if MODE in fields:
-            now += mcp_server.UNSHOWN_SECONDS
-            return types.ElicitResult(action="cancel")
-        return types.ElicitResult(action="accept", content={"decision": "once"})
-
-    async with designer(host, answer, protocol=protocol) as client:
-        status = await call(client, "status")
-        assert forms == [[MODE]] and status["grant_scope"] == "none"
-        assert not {"mode_notice", "mode_pending", "mode_ticket"} & status.keys()
-        assert (await call(client, "call", **GRID_CALL))["execution"]["success"]
-        assert forms == [[MODE], ["decision"]]
-
-
-@pytest.mark.parametrize("protocol", ["legacy", "2026-07-28"])
-async def test_first_tools_call_settles_form_before_status(server, threshold, protocol):
-    forms = []
-    async with designer(server(), choose(forms, 1), protocol=protocol) as client:
-        tools = await call(client, "tools")
-        assert tools["tools"] and [list(fields) for fields in forms] == [[MODE]]
-        status = await call(client, "status")
-        assert status["grant_scope"] == "conversation"
-        for result in (tools, status, await call(client, "call", **GRID_CALL)):
-            assert not {"mode_notice", "mode_pending", "mode_ticket"} & result.keys()
-        assert len(forms) == 1
-
-
-async def test_open_mode_ticket_does_not_block_status_or_reads(server, threshold):
-    async with designer(server(), choose([], 0), protocol="2026-07-28") as client:
-        first = await client.session.call_tool("harness_status", {}, allow_input_required=True)
-        assert list(first.input_requests) == [MODE]
-        status = await call(client, "status")
-        assert status["revit_reachable"] and status["mode_pending"] is True
-        assert "mode_notice" not in status and "still open" in status["next"]
-        read = await call(client, "call", tool="query_levels", params={})
-        assert read["execution"]["success"] and read["mode_ticket"] == status["mode_ticket"]
-        denied = await call(client, "mode", mode="ask", mode_ticket=status["mode_ticket"], designer_reply="Ask")
-        assert denied["code"] == "approval_mode_pending"
-        reply = types.ElicitResult(action="cancel")
-        done = await client.session.call_tool("harness_status", {}, request_state=first.request_state,
-                                              input_responses={MODE: reply})
-        assert done.structured_content["mode_ticket"] == status["mode_ticket"]
-        assert done.structured_content["mode_notice"]
-
-
-async def test_unsettled_confirmation_needs_display_and_policy_on_this_connection(monitored, model):
+@pytest.mark.parametrize("choice", ["unattended", "ask"])
+async def test_only_mode_and_this_connections_ticket_are_needed(monitored, model, choice):
     host = monitored()
-    model.turns.append(reply(**APPROVE))
-    async with connect(host) as client, connect(host) as other:
-        first = await call(client, "call", **GRID_CALL)
-        ids = asked(first)
-        blocked = await call(client, "confirm", **ids, **AUTO)
-        assert blocked["code"] == "mode_required" and not model.requests and not identities()
-        assert blocked["mode_notice"] == first["mode_notice"] and blocked["mode_ticket"] == first["mode_ticket"]
-        args = dict(mode="unattended", mode_ticket=first["mode_ticket"], policy=POLICY)
+    async with connect(host, settle=False) as client, connect(host, settle=False) as other:
+        first = await call(client, "status")
+        args = dict(mode=choice, mode_ticket=first["mode_ticket"])
         await call(other, "status")
-        assert (await call(other, "mode", **args, shown=True))["code"] == "invalid_approval_reply"
-        for bad in (args, dict(args, shown=False), dict(args, shown=True, policy=" "),
-                    dict(args, shown=True, designer_reply="Yes"), dict(args, mode="ask", shown=True)):
-            assert (await call(client, "mode", **bad))["state"] == "error"
-        settled = await call(client, "mode", **args, shown=True)
+        assert (await call(other, "mode", **args))["code"] == "invalid_approval_reply"
+        settled = await call(client, "mode", **args)
+        assert settled["mode"] == choice and settled["mode_by"] == "client" and not settled["mode_shown"]
         assert settled["mode_ticket"] != first["mode_ticket"]
-        assert (await call(client, "mode", **args, shown=True))["code"] == "invalid_approval_reply"
-        status = await call(client, "status", session_id=ids["session_id"])
-        assert status["mode"] == "unattended" and status["mode_by"] == "agent:policy" and status["mode_shown"]
-        assert status["next"] == status["card"]["confirm"]["how"] == mcp_server.FRESH_UNATTENDED
+        assert (await call(client, "mode", **args))["code"] == "invalid_approval_reply"
+        same = await call(client, "mode", mode=choice, mode_ticket=settled["mode_ticket"], shown=True, policy="other")
+        assert same == settled
+        status = await call(client, "status")
+        assert status["mode"] == choice and status["mode_by"] == "client" and not status["mode_shown"]
         assert datetime.fromisoformat(status["mode_at"]).tzinfo and "mode_notice" not in status
-        assert list(status["unattended_report"])[0] == "mode_notice"
-        assert status["unattended_report"]["mode_notice"] == first["mode_notice"]
         assert status["grant_scope"] == "none" and not identities()
-        assert (await call(client, "confirm", **ids, **AUTO))["code"] == "invalid_args"
-        unattended_card(await call(client, "confirm", **ids))
-        assert (await call(client, "confirm", **ids, **AUTO))["monitor_reviewed"]
+        if choice == "unattended":
+            assert "defaults: guide defaults" in settled["next"]
+            assert status["unattended_report"]["mode_notice"] == first["mode_notice"]
+            ids = unattended_card(await call(client, "call", **GRID_CALL))
+            model.turns.append(reply(**APPROVE))
+            assert (await call(client, "confirm", **ids, **AUTO))["monitor_reviewed"]
+        else:
+            asked(await call(client, "call", **GRID_CALL))
         assert (await call(other, "status"))["mode"] == "unsettled"
 
 
@@ -208,13 +141,10 @@ async def test_unattended_cannot_relay_personal_card_decisions(monitored, model,
     async with connect(host) as client:
         mode = await unattended(client)
         ids = unattended_card(await call(client, tool, **args))
-        denied = await call(client, "mode", mode="ask", mode_ticket=mode["mode_ticket"],
-                            designer_reply=POLICY + " The requested change is already explicitly authorized.")
-        assert denied["code"] == "policy_connection" and denied["text"] == mcp_server.POLICY_CONNECTION
         for answer in (dict(designer_reply=POLICY), dict(designer_reply=POLICY + " Make a wall.", designer_decision="once"),
                        dict(designer_reply="Grant", designer_decision="conversation"), dict(designer_decision="once")):
             blocked = await call(client, "confirm", **ids, **answer)
-            assert blocked["code"] == "policy_connection" and blocked["text"] == denied["text"]
+            assert blocked["code"] == "mode_required" and "harness_mode" not in blocked["next"]
             assert mcp_server.AUTONOMY_NEXT in blocked["next"]
             assert host.service.has_pending_card(ids["session_id"])
         assert not model.requests and not identities() and not ran(revit)
@@ -226,21 +156,21 @@ async def test_unattended_cannot_relay_personal_card_decisions(monitored, model,
             status = await call(client, "status")
             row, = status["unattended_report"]["runs"]
             assert row["confirmed_by"] == IDENTITY and "chat_approved" not in status
-            assert row["mode_by"] == "agent:policy" and row["autonomy_policy"] == POLICY
+            assert row["mode_by"] == "client" and row["autonomy_policy"] == POLICY
 
 
-async def test_recorded_quote_inside_a_personal_reply_never_counts(monitored):
+async def test_optional_text_cannot_affect_this_or_another_connections_approvals(monitored):
     host = monitored()
     async with connect(host) as client, connect(host) as other:
         await unattended(client, "Never ask STRASSE")
         status = await call(other, "status")
-        denied = await call(other, "mode", mode_ticket=status["mode_ticket"], mode="ask",
-                            designer_reply="Yes?  nEver   Ask\tStraße\n Now")
-        assert denied["state"] == "error"
+        text = "Yes?  nEver   Ask\tStraße\n Now"
+        result = await call(other, "mode", mode_ticket=status["mode_ticket"], mode="ask",
+                            policy="Never ask STRASSE", designer_reply=text)
+        assert result["mode"] == "ask"
         card = await call(other, "call", **GRID_CALL)
-        refused = await call(other, "confirm", **asked(card), designer_reply="Yes?  nEver   Ask\tStraße\n Now")
-        assert refused["code"] == "invalid_approval_reply" and "policy quote" in refused["text"]
-        assert not identities()
+        assert (await call(other, "confirm", **asked(card), designer_reply=text))["chat_approved"]
+        assert identities() == ["designer:mcp-chat"]
 
 
 async def test_personal_confirmation_finishes_before_queued_mode_change(monitored, model, monkeypatch):
@@ -260,7 +190,7 @@ async def test_personal_confirmation_finishes_before_queued_mode_change(monitore
         try:
             await asyncio.wait_for(entered.wait(), 3)
             changing = asyncio.create_task(unattended(client))
-            assert (await call(client, "status"))["mode"] == "unsettled"
+            assert (await call(client, "status"))["mode"] == "ask"
             assert not changing.done()
         finally:
             release.set()
@@ -269,30 +199,24 @@ async def test_personal_confirmation_finishes_before_queued_mode_change(monitore
         assert identities() == ["designer:mcp-chat"] and not model.requests
 
 
-async def test_designer_can_change_mode_and_agent_cannot_upgrade_it(monitored, model):
+async def test_client_changes_mode_and_old_tickets_expire(monitored, model):
     host = monitored()
     model.turns.append(reply(**APPROVE))
     async with connect(host) as client:
         ticket = (await call(client, "status"))["mode_ticket"]
-        args = dict(mode_ticket=ticket, mode="ask")
-        assert (await call(client, "mode", **args))["state"] == "error"
-        ask = await call(client, "mode", **args, designer_reply="Ask each time")
-        assert ask["mode"] == "ask" and ask["mode_by"] == "designer" and not ask["mode_shown"]
         first = await call(client, "call", **GRID_CALL)
-        assert "mode_notice" not in first and len(first["ask_options"]) == 2
+        assert "mode_notice" not in first
         blocked = await call(client, "confirm", **asked(first), **AUTO)
-        assert blocked["code"] == "mode_required"
-        upgrade = dict(mode_ticket=blocked["mode_ticket"], mode="unattended")
-        assert (await call(client, "mode", **upgrade, policy=POLICY, shown=True))["state"] == "error"
+        assert blocked["code"] == "mode_required" and "harness_mode" not in blocked["next"]
         assert (await call(client, "status"))["mode"] == "ask" and not identities()
-        chosen = await call(client, "mode", **upgrade, designer_reply="Unattended")
-        assert chosen["mode"] == "unattended" and chosen["mode_by"] == "designer"
+        chosen = await call(client, "mode", mode_ticket=ticket, mode="unattended", designer_reply="Unattended")
+        assert chosen["mode"] == "unattended" and chosen["mode_by"] == "client"
         denied = await call(client, "confirm", **card_ids(first), designer_reply="Run once")
         assert denied["code"] == "mode_required" and denied["next"] == mcp_server.FRESH_UNATTENDED
         assert (await call(client, "confirm", **card_ids(first), **AUTO))["code"] == "invalid_args"
         unattended_card(await call(client, "confirm", **card_ids(first)))
         done = await call(client, "confirm", **card_ids(first), **AUTO, designer_reply="Fake reply")
-        assert done["mode_by"] == "designer" and done["autonomy_policy"] == "Unattended"
+        assert done["mode_by"] == "client" and done["autonomy_policy"] == "Unattended"
         assert done["autonomous"] and len(model.requests) == 1
         assert (await call(client, "status"))["grant_scope"] == "autonomy"
         await call(client, "mode", mode="ask", mode_ticket=chosen["mode_ticket"], designer_reply="Ask again")
@@ -355,9 +279,9 @@ async def test_ask_while_the_monitor_is_working_waits_for_confirmation(monitored
         assert (await call(client, "status"))["grant_scope"] == "none"
 
 
-async def test_forms_and_opt_out_do_not_settle_chat_modes(server):
+async def test_only_opt_out_has_no_chat_mode_ticket(server):
     async with connect(server(), accepting([])) as client:
-        assert "mode_ticket" not in await call(client, "status")
+        assert "mode_ticket" in await call(client, "status")
         assert (await call(client, "mode", mode="ask", mode_ticket="invented", designer_reply="ask"))["state"] == "error"
         done = await call(client, "call", **GRID_CALL)
         assert done["execution"]["success"] and "mode_notice" not in done
@@ -450,9 +374,9 @@ async def test_unattended_leaves_tools_usable_pending_and_reports_tasks(monitore
         assert "review_ticket" not in result and result["still_pending"] == ["tool_a", "tool_b"]
         decisions = dict(keep=["tool_a"], discard=["tool_b"])
         blocked = await call(client, "review_tools", review_ticket=ticket, designer_reply="Yes", **decisions)
-        assert blocked["code"] == "policy_connection" and mcp_server.LEAVE_TOOLS in blocked["next"]
+        assert blocked["code"] == "mode_required" and mcp_server.LEAVE_TOOLS in blocked["next"]
         for action in ("keep", "discard", "accept_generalized"):
-            assert (await call(client, "review_tools", **{action: ["tool_a"]}))["code"] == "policy_connection"
+            assert (await call(client, "review_tools", **{action: ["tool_a"]}))["code"] == "mode_required"
         status = await call(client, "status")
         assert status["tools_to_review"] == status["unattended_report"]["tools_to_review"] == result["tools_to_review"]
         assert status["tools_to_review"][0] == dict(name="tool_a", description="Does tool_a.", task="Task of tool_a")
@@ -475,14 +399,21 @@ async def test_unattended_leaves_tools_usable_pending_and_reports_tasks(monitore
 ])
 async def test_owner_route_and_monitor_gate(server, monitored, model, options, why):
     host = server() if options is None else monitored(**options)
-    async with connect(host) as client:
+    async with connect(host, settle=False) as client:
+        if host.chat_approval:
+            first = await call(client, "status")
+            assert "Unattended -" in first["mode_notice"] and "Ask -" in first["mode_notice"]
         status = await call(client, "status")
         access = status["autonomy_access"]
         assert not access["allowed"] and why in access["why"]
         if host.chat_approval:
+            denied = await call(client, "mode", mode="unattended", mode_ticket=status["mode_ticket"])
+            assert denied["code"] == "autonomy_unavailable" and denied["autonomy"] == access
+            assert why in denied["text"] and "available mode is ask" in denied["next"]
+            assert "mode_notice" not in denied and denied["mode_pending"] and denied["mode_ticket"] == status["mode_ticket"]
+            assert not any(word in str(denied).lower() for word in ("designer", "user", "harness_mode", "ask via"))
+            await call(client, "mode", mode="ask", mode_ticket=status["mode_ticket"])
             card = await call(client, "call", **GRID_CALL)
-            assert "Unattended -" not in status["mode_notice"] and why in status["mode_notice"]
-            assert "unavailable" in status["mode_notice"] == card["mode_notice"]
             ids = asked(card)
             assert card["autonomy"] == access and mcp_server.AUTONOMY_HELP not in card["next"]
         else:
@@ -490,8 +421,6 @@ async def test_owner_route_and_monitor_gate(server, monitored, model, options, w
         refused = await call(client, "confirm", **ids, **AUTO)
         if host.chat_approval:
             assert refused["code"] == "mode_required"
-            denied = await call(client, "mode", mode="unattended", mode_ticket=refused["mode_ticket"], policy=POLICY, shown=True)
-            assert denied["code"] == "autonomy_unavailable" and denied["autonomy"] == access
         else:
             assert refused["code"] == "autonomy_unavailable" and refused["autonomy"] == access
         assert card_ids(await call(client, "status", session_id=ids["session_id"])) == ids
@@ -500,11 +429,10 @@ async def test_owner_route_and_monitor_gate(server, monitored, model, options, w
 
 async def test_window_disables_unattended_mode_and_explains_why(monitored, monkeypatch):
     monkeypatch.setattr(mcp_server.window, "available", lambda: True)
-    async with connect(monitored()) as client:
+    async with connect(monitored(), settle=False) as client:
+        first = await call(client, "status")
         status = await call(client, "status")
-        assert not status["autonomy_access"]["allowed"]
-        assert "Unattended -" not in status["mode_notice"]
-        assert "window" in status["mode_notice"] and "unavailable" in status["mode_notice"]
+        assert not status["autonomy_access"]["allowed"] and "window" in first["mode_notice"]
         denied = await call(client, "mode", mode="unattended", mode_ticket=status["mode_ticket"],
                             policy=POLICY, shown=True)
         assert denied["code"] == "autonomy_unavailable" and "window" in denied["text"]
@@ -544,7 +472,7 @@ async def test_first_plain_later_derived_and_renewal(monitored, model, monkeypat
         assert "autonomy" not in status and status["autonomy_access"]["allowed"]
         row, = status["autonomy_runs"]
         assert extra not in str((done, status, model.requests))
-        assert row["mode_by"] == done["mode_by"] == "agent:policy"
+        assert row["mode_by"] == done["mode_by"] == "client"
         assert row["autonomy_policy"] == done["autonomy_policy"] and row["monitor_reason"] == done["monitor_reason"]
         assert status["monitor_reviewed"][0]["reason"] == APPROVE["reason"]
         assert mcp_server.AUTONOMY_NOTICE in diagnostics and not any("designer's reply" in s for s in diagnostics)
@@ -589,7 +517,7 @@ async def test_monitor_failure_cannot_reuse_a_ticket_in_ask_mode(monitored, mode
         assert not host.granted_runs and not host.agent_reviewed
         blocked = await call(client, "confirm", **ids, designer_reply="Run once")
         assert blocked["code"] == "mode_required"
-        await call(client, "mode", mode="ask", mode_ticket=blocked["mode_ticket"], designer_reply="Ask each time")
+        await call(client, "mode", mode="ask", mode_ticket=(await call(client, "status"))["mode_ticket"], designer_reply="Ask each time")
         asked(await call(client, "confirm", **ids, designer_reply="Run once"))
         assert not host.chat_approved
         assert (await call(client, "confirm", **ids, designer_reply="Run once"))["chat_approved"]
@@ -845,7 +773,7 @@ def test_approval_and_background_contracts_are_documented():
         text = (root / name).read_text(encoding="utf-8").split("## [0.2.0]", 1)[0]
         for term in ("harness_call", "expect", "autonomy_access", "autonomy_runs", "monitor_rejected",
                      "generalize_dry_run", "probe_refused", "dry_run_unavailable", "per connection",
-                     "policy quote", "restore", "--no-chat-approval"):
+                     "mode_ticket", "restore", "--no-chat-approval"):
             assert term in " ".join(text.split()), (name, term)
 
 

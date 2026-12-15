@@ -16,13 +16,18 @@ class Guide(BaseModel):
 
     name: str = Field(pattern=r"^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$")
     summary: Line = Field(max_length=160)
-    when: list[Line] = Field(min_length=1)
+    when: list[Line]
     rules: list[Annotated[Line, Field(max_length=240)]] = Field(min_length=1, max_length=12)
     helpers: list[Line]
     version: int = Field(ge=1)
 
     @model_validator(mode="after")
     def check_helpers(self):
+        if self.name == "defaults":
+            if self.when:
+                raise ValueError("The defaults guide is only read on request")
+        elif not self.when:
+            raise ValueError("Missing guide trigger phrases")
         if len(set(self.helpers)) != len(self.helpers):
             raise ValueError("Repeated helper name")
         for name in self.helpers:
@@ -61,7 +66,7 @@ catalogue = load(Path(__file__).parent)
 def advice(task):
     from revit_harness.packs import ranked_tools
 
-    hits = ranked_tools(catalogue.values(), task, triggers_only=True).matches
+    hits = ranked_tools((g for g in catalogue.values() if g.when), task, triggers_only=True).matches
     if not hits:
         return ""
     guide = hits[0]

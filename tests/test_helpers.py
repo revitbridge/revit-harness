@@ -30,7 +30,7 @@ PINS = {"Ft": 1, "Pt": 1}
 LIBRARY = "trusted library source"
 ORIGINAL = set("ArcOf AreaM2 ById CurveInfo DuplicateType Ft IdOf LevelByName LocationCurve LoopFrom LoopOf "
                "MaterialByName Mm OffsetLoop Pt SetSingleLayer TypeByName WallLines".split())
-VERSIONS = {"SetSingleLayer": 2, "OffsetLoopEach": 5, "OffsetLoopEachOn": 4, "UnionStatus": 7, "OuterBoundary": 7, "LinkedElements": 2,
+VERSIONS = {"SetSingleLayer": 2, "OffsetLoopEach": 5, "OffsetLoopEachOn": 4, "UnionStatus": 8, "OuterBoundary": 7, "LinkedElements": 2,
             "CircuitLoops": 2, "PlanFootprint": 2, "RoomLoops": 2, "BoundaryOffsetsMm": 3}
 ROOM_REFERENCE = dict(referenceM2=100.0, levelId=23, exteriorIds=list(range(101, 115)), width=200 / 304.8,
                       verticesMm=[[0, 0], [10000, 0], [10000, 10000], [0, 10000]])
@@ -125,7 +125,7 @@ def test_boundary_checks_fit_and_keep_deletion_out_of_caller_probes():
         elif name in check_helpers.CASES:
             pins["LocationCurve"] = 1
             assert "var ends = exterior.Where" in source.body
-        assert req["probe"] and source.pins == dict(pins, LinkedElements=2, PlanFootprint=2, UnionStatus=7, OuterBoundary=7)
+        assert req["probe"] and source.pins == dict(pins, LinkedElements=2, PlanFootprint=2, UnionStatus=8, OuterBoundary=7)
         arg = ", gapMm: 600" if name.endswith("_bridged") else ""
         assert f"OuterBoundary(document, level, false{arg});" in source.body
         assert "r.failed, r.failure, r.skippedComponents, outerCount = r.outer.Count" in source.body
@@ -590,7 +590,7 @@ def boundary_sample(case):
         extra.update(remaining=[], gapCount=0)
     advice = ("The outline was computed but on a level with interior partitions or several parts this helper cannot tell a "
               "missing exterior span from a designed recess, so check the outline against the walls before using it, "
-              "or use room or circuit loops. In ask mode ask the designer if unclear. When unattended use the default or choose and report every assumption.")
+              "or use room or circuit loops. For unclear cases, see guide defaults.")
     return dict(status=status, components=components, confidence="simple" if case == "straight" else "undetermined",
                 advice="" if case == "straight" else advice, complete=False, skipped=[], unread=[], columns=ids[:2],
                 columnId="42", columnByBox=False, used=[] if failed else [{"id": "42", "byBox": False}],
@@ -1015,12 +1015,12 @@ async def test_single_layer_saves_v2_and_renders_existing_v1(server, compiling, 
 @pytest.mark.anyio
 async def test_mcp_catalogue_and_status(server, model, revit):
     host = server()
-    async with connect(host) as client:
+    async with connect(host, settle=False) as client:
         first = await call(client, "tools", query="wall")
         assert first["mode_notice"] and first["mode_pending"] is True
         plain = await call(client, "tools", query="wall")
         assert "mode_notice" not in plain and plain["mode_ticket"] == first["mode_ticket"]
-        assert plain["tools"] == first["tools"]
+        assert plain["tools"] and "tools" not in first
         assert cards.line_json(plain) == cards.line_json(await call(client, "tools", query="wall", kind="tools"))
         assert (await call(client, "tools", query="zzxq"))["next"].endswith(
             "Base helpers for written code: harness_tools with kind helpers.")
@@ -1123,7 +1123,7 @@ async def test_monitor_search_scope(monitored, model):
             expected = [] if kind == "tools" else [ITEMS["WallLines"].row(True)]
             if kind == "all":
                 expected[0]["usage"] = "list in uses of harness_code"
-                expected.extend(g.row() for g in guides.catalogue.values())
+                expected.extend(guides.catalogue[name].row() for name in ("outer-boundary", "reference-geometry"))
             assert result["tools"] == expected
             assert all("body" not in entry for entry in catalogue)
 

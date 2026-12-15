@@ -1,0 +1,11 @@
+name: defaults
+version: 1
+summary: Defaults for details the request leaves open.
+when: []
+rules:
+  - For floors bounded by walls with no edge detail specified, place exterior edges at the walls' outer face and split shared walls at the centre line so slabs do not overlap.
+  - When no height is given, place the slab top at the level of the walls' base.
+  - When the request leaves the type or material open, reuse an existing type or material in the model that matches by name or meaning before creating one.
+  - For anything else left open, choose the simplest reading, do it and say so.
+  - In unattended mode apply these without asking and list each one used in the final report, while in ask mode the designer may be asked.
+helpers: []
