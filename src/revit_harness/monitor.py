@@ -68,6 +68,13 @@ REWRITE = ("This rewrite has no question round. Return only approve or reject. "
 
 class Reply(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+    _trimmed: bool = PrivateAttr(False)
+
+    def _bounded(self, value, limit, info):
+        # Redact before cutting so a key crossing the limit cannot leak a prefix.
+        cleaned = info.context.clean_text(value) if info.context else value
+        self._trimmed |= max(len(value), len(cleaned)) > limit
+        return cleaned[:limit]
 
 
 class Review(Reply):
@@ -77,7 +84,6 @@ class Review(Reply):
     notes: list[Annotated[str, Field(json_schema_extra={"maxLength": 200})]] = Field(
         default_factory=list, json_schema_extra={"maxItems": 3})
     question: str | None = Field(None, min_length=1, json_schema_extra={"maxLength": 300})
-    _trimmed: bool = PrivateAttr(False)
 
     @model_validator(mode="after")
     def check_verdict(self, info: ValidationInfo):
@@ -85,18 +91,11 @@ class Review(Reply):
             raise ValueError("Invalid blocking grounds")
         if self.verdict == "ask" and not self.question:
             raise ValueError("Missing question")
-        # Redact before cutting so a key crossing the limit cannot leak a prefix.
         self._trimmed = len(self.notes) > 3
-
-        def bounded(value, limit):
-            cleaned = info.context.clean_text(value) if info.context else value
-            self._trimmed |= max(len(value), len(cleaned)) > limit
-            return cleaned[:limit]
-
-        self.reason = bounded(self.reason, 300)
-        self.notes = [bounded(note, 200) for note in self.notes[:3]]
+        self.reason = self._bounded(self.reason, 300, info)
+        self.notes = [self._bounded(note, 200, info) for note in self.notes[:3]]
         if self.question:
-            self.question = bounded(self.question, 300)
+            self.question = self._bounded(self.question, 300, info)
         return self
 
     def final(self):
@@ -109,9 +108,17 @@ class Review(Reply):
         return self.model_copy(update={"verdict": "approve", "notes": self.notes[:3 - len(parts)] + parts})
 
 
-class Pick(Reply):
+class Explanation(Reply):
+    why: str = Field(min_length=1, json_schema_extra={"maxLength": 500})
+
+    @model_validator(mode="after")
+    def trim_why(self, info: ValidationInfo):
+        self.why = self._bounded(self.why, 500, info)
+        return self
+
+
+class Pick(Explanation):
     name: str = Field(min_length=1, max_length=100)
-    why: str = Field(min_length=1, max_length=500)
 
 
 class Selection(Reply):
@@ -119,18 +126,22 @@ class Selection(Reply):
     none_fit: bool
 
 
-class Relation(Reply):
+class Relation(Explanation):
     relation: Literal["extension", "new", "same"]
     tool: str | None
-    why: str = Field(min_length=1, max_length=500)
 
 
 class Parameter(Reply):
     name: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")
     type: Literal["int", "double", "string", "bool"]
     unit: Literal["mm", "m", "feet", ""]
-    description: str = Field(min_length=1, max_length=500)
+    description: str = Field(min_length=1, json_schema_extra={"maxLength": 500})
     candidates: list[int] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def trim_description(self, info: ValidationInfo):
+        self.description = self._bounded(self.description, 500, info)
+        return self
 
 
 class Parameterization(Reply):
@@ -224,15 +235,14 @@ def _answer(calls, stats, model, redactor):
         return None, "malformed"
     data = parse_arguments(calls[0].arguments, object_pairs_hook=_unique)
     parsed = model.model_validate(data, context=redactor)
-    if isinstance(parsed, Relation):
-        parsed.why = redactor.clean_text(parsed.why)
-    elif isinstance(parsed, Selection):
+    if isinstance(parsed, Selection):
         if parsed.none_fit == bool(parsed.picks):
             return None, "malformed"
-        for pick in parsed.picks:
-            pick.why = redactor.clean_text(pick.why)
-    elif not isinstance(parsed, Review) and redactor.clean(parsed.model_dump()) != parsed.model_dump():
-        return None, "malformed"
+        parsed._trimmed = any(p._trimmed for p in parsed.picks)
+    elif isinstance(parsed, Parameterization):
+        if redactor.clean(parsed.model_dump()) != parsed.model_dump():
+            return None, "malformed"
+        parsed._trimmed = any(p._trimmed for p in parsed.parameters)
     return parsed, None
 
 
@@ -312,11 +322,13 @@ async def ask(operation, brief, *, budget=MONITOR_SECONDS, session_id=None, turn
         stats = CallStats(allow_usage_retry=False)
         started = ports.clock.monotonic()
         answer, cause = None, "cancelled"
+        elapsed = None
         retryable = False
         try:
             answer, cause = await _attempt(target, messages, output, model, redactor, stats, seconds, started)
+            elapsed = ports.clock.monotonic() - started
             if isinstance(answer, Review) and answer.verdict == "ask":
-                if rewrite or ANSWER in brief or question_available is not None and not question_available():
+                if rewrite or ANSWER in brief or question_available is not None and not await question_available():
                     answer = answer.final()
         except (TimeoutError, TransportTimeout):
             cause, retryable = "timeout", True
@@ -337,12 +349,14 @@ async def ask(operation, brief, *, budget=MONITOR_SECONDS, session_id=None, turn
             if isinstance(log, CallTrace):
                 details["monitor"] = dict(operation=operation, brief_chars=size, attempt=attempt,
                                           outcome=cause or getattr(answer, "verdict", "ok"))
-                if isinstance(answer, Review) and answer._trimmed:
+                if answer is not None and answer._trimmed:
                     details["monitor"]["trimmed"] = True
+            if elapsed is None:
+                elapsed = ports.clock.monotonic() - started
             await asyncio.to_thread(log.record_call, session_id=session_id, turn=turn,
                                     round=3 if ANSWER in brief else 2 if operation == "review" else 1,
                                     role=MONITOR, model=target.model,
-                                    usage=stats.usage.as_dict(), ms=int((ports.clock.monotonic() - started) * 1000),
+                                    usage=stats.usage.as_dict(), ms=int(elapsed * 1000),
                                     run_label=label, mode=profile, **details)
         if model is Review and cause == "malformed":
             retryable = True

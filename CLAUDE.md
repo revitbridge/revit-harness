@@ -131,13 +131,29 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   In direct ask mode with chat approval enabled and a conversation or
   project grant for every change,
   send every `harness_code` card and every careful card to the separate
-  `roles.monitor` model. Include derived writes and review the whole marked
+  `roles.monitor` model except for the approved templates defined below.
+  Include derived writes and review the whole marked
   batch as one card. Skip ordinary built-in calls. The monitor receives only
   bounded, redacted data. Remove optional history first to fit the
   160,000-character brief. An oversized required brief or installed
   body is a rejection (`monitor_rejected`). Never fall back to agent
   review for an oversized card. The monitor has no actions and cannot
   change code or values.
+  Under a wide grant or autonomy, reuse a monitor approval only for a
+  structured call whose sole reason for care is pending designer review.
+  Require the same connection, mode ticket, file digest, version and helper
+  pins as a monitor-approved run. A verified written run also qualifies
+  when the published defaults are token-equal to the approved body and
+  parameterization was `applied` or `nothing_to_add`. Require `expect`, no
+  previous failure for this tool on this document and fewer than 19 skips
+  since approval. Review the twentieth call and reset on renewed approval.
+  Always review derived values, excluded or hard-to-undo tools and code
+  that may delete, call indirectly or keep running. Skip a batch review
+  only if every entry qualifies. Keep the approval identity and charge
+  grant capacity as usual. Record `monitor: "template_approved"` and the
+  approving run's `monitor_evidence_id` in the result, ledger, grant and
+  autonomy histories and unattended report. Count skipped cards in
+  `harness_status.monitor.skipped`. Disable reuse with `mcp --review-every-call`.
   The calling agent owns the supplied values. The monitor checks safety
   and consistency. Neither the monitor nor a code writer should rederive
   or replace those values. Accept one structured verdict (`approve`,
@@ -192,7 +208,9 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   own valid form or chat answer even if another matching proposal was
   rejected while the question was open.
   Trim long reasons and questions to 300 characters and keep the first
-  three notes up to 200 characters each. Count each shortened reply once.
+  three notes up to 200 characters each. Redact before trimming relation
+  and selection explanations and parameter descriptions to 500 characters.
+  Count each shortened reply once.
   Retry malformed verdicts once as for a timeout. If the monitor is absent,
   late, cut, still malformed or fails, report
   `monitor: "unavailable"` and `monitor_cause`. Require a separate agent review.
@@ -236,7 +254,9 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   A write-only MCP batch takes 1-20 installed, eligible structured writes on
   one ordered, hashed card. Validate every entry before releasing the card.
   Refuse mixed reads and writes, careful tools, selection targets, unkept user
-  tools, code and dry runs. Keep complete supplied params and derived marks
+  tools, code and dry runs. Allow otherwise eligible pending user tools in
+  monitored batches under a wide grant or autonomy, applying the approval
+  rule to the whole card. Keep complete supplied params and derived marks
   and complete display lines on a proposal of at most 60,000 JSON characters.
   Put optional `expect` inside each writing user tool entry of
   `harness_call.calls`. Refuse a top-level batch `expect`. Ignore `expect`
@@ -420,8 +440,15 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   MCP direct and `app-server`, 300 s under MCP delegate, owner flag `--planner-budget`, never a client argument): at the budget
   the call is cancelled, its stream closed, and the turn ends as a `planner_stopped` event, not an
   error. Never put a `yield` inside the deadline in `Turn.completion`.
-- A saved tool serves a need across scenes. Finish parameterization inline
-  before the first atomic publication. After a successful written run with
+- A saved tool serves a need across scenes. MCP returns the verified run
+  with `saved: false` and `state: "saving"`. After the reply, outside the
+  write lock, finish parameterization and its proofs before a single atomic
+  publication. Give waiting reviews priority over saves in the shared
+  monitor slots. Allow one save per name, list it as pending and saving,
+  and include it in duplicate checks. Calls wait for publication or report
+  the save failure. On shutdown give saves one second, then cancel unfinished
+  saves before publication and name them in diagnostics. Only after publication
+  start the rewrite queue. After a successful written run with
   passing `expect`, queue a rewrite if a writer is available and the tool
   is single-use or an unattended save exceeds 120 lines or 8,000 characters
   after wrapping. A long line alone never queues condensation. Show
@@ -631,14 +658,24 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   names. For review require `review_reason` of 20 to 500 characters.
   Accept `reason` as an alias only when both agree if supplied together.
 - On each MCP connection let local lookups run concurrently. Queue Revit
-  reads and probes in arrival order. Hold one independent write lock across
-  confirmations, writes including verification, mode changes and tool
-  reviews. Serialize dialog answers with each other and mode changes.
+  reads and probes in arrival order. Number writing calls on arrival.
+  Run monitor reviews outside the write lock. Limit concurrent requests per
+  process with `mcp --monitor-parallel` (1-8, default 4). Hold the write lock
+  for mode changes, tool reviews and the ordered write through verification.
+  At each call's turn recheck its mode, ticket, grant, capacity, proposal,
+  prompt, tool eligibility and project before applying the verdict and
+  updating review counters. Cancel abandoned reviews and skip cancelled
+  queue entries. Serialize dialog answers with each other and mode changes.
   A dialog can block a running write, so its answer must be able to
   proceed. Return the chat mode question before joining any queue. Recheck the
   connection mode before publishing a planner card. Refuse a simultaneous
   duplicate confirmation. Report a queued decline as `declined_while_queued`. Answer
-  status from cached connectivity while the connection is busy.
+  status from cached connectivity while the connection is busy. During
+  queued or active work, return status, tool lookups without `wait_s`
+  and declines within one second using only local data.
+  Show up to 20 outstanding calls in `in_flight` with tool, session ID
+  when known, stage and elapsed milliseconds. In chat approval instruct
+  callers to wait for the result without polling status.
 - Each route's MCP instructions are the whole operating protocol for the calling agent and stay under
   2500 characters. Preserve the 0.2.0 direct instructions and tool descriptions
   byte for byte with `--no-chat-approval`. Delegate
@@ -769,7 +806,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   redacted policy text, redacted mode reply or the mode name in that order.
   The monitor receives a fixed instruction to judge the change and never
   receives the mode notes. It must approve the exact first card and each
-  renewal, then every further unattended card. Require `expect` for code and writing user tools,
+  renewal, then every further unattended card except the approved templates
+  defined above. Require `expect` for code and writing user tools,
   including each such batch entry. Refuse excluded tools before card
   preparation. Correct a rejected card and submit the change for fresh
   review or decline it, continue and list skipped work in the final report.

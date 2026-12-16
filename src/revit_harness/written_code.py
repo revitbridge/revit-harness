@@ -492,8 +492,14 @@ def _listed(request):
     return {item.partition(":")[0].strip().casefold() for item in request["considered"]}
 
 
-def _candidates(revit, request):
+def _installed(revit):
     installed = revit.store.list_tools()
+    work = generalization.get()
+    return work.host.saves.include(installed) if work else installed
+
+
+def _candidates(revit, request):
+    installed = _installed(revit)
     tools = _reusable(revit, installed)
     if work := generalization.get():
         tools.extend(t for t in installed if t not in tools and work.active(t.name))
@@ -552,7 +558,7 @@ def _guard(revit, request: dict, *, client=False, replacement=False, considered=
     run, write = ("harness_call", "harness_code") if client else ("run", "write_code")
     name = request["name"]
     store = revit.store
-    tools = store.list_tools()
+    tools = _installed(revit)
     if not replacement and name != lineage and (store.path_of(name) is not None or
                             any(tool.name.casefold() == name.casefold() for tool in tools)):
         extend = (f" To extend a user tool, pass replaces: {name} and expect, and omit name." if client else "")
@@ -1394,6 +1400,8 @@ async def _proposal(args, session, request, *, client_options, infer, fingerprin
     if lineage:
         request["name"] = request["name"] or lineage
     if target is not None:
+        if work and target.casefold() in work.host.saves.active:
+            await work.host.saves.require(target)
         try:
             replacement, _, _ = await asyncio.to_thread(evolution.extension_target, revit, target, request["name"],
                                                         request["parameters"], allow_single=active_replacement)
@@ -1546,7 +1554,9 @@ async def _parameterize(revit, spec, *, dropped, author_template=None, offsets=N
              **monitor.code_facts(saved, spec.source(), template=author_template),
              "declared": [p["name"] for p in saved.parameters], "remaining": remaining,
              "candidates": [site.brief for site in sites], **helpers.library(saved.uses)}
-    answer, _ = await monitor.ask("parameterize", brief, **options)
+    work = generalization.get()
+    async with (work.host.monitor_slots.slot(save=True) if work else nullcontext()):
+        answer, _ = await monitor.ask("parameterize", brief, **options)
     if answer is None:
         raise ValueError("No mapping proved")
     if not answer.parameters:
@@ -1571,7 +1581,7 @@ async def _parameterize(revit, spec, *, dropped, author_template=None, offsets=N
     return candidate, single_use, details, offsets
 
 
-async def save(revit, spec: CodeSpec, *, execution=None, probes=(), author_template=None, **options) -> dict:
+async def save(revit, spec: CodeSpec, *, execution=None, probes=(), author_template=None, job=None, **options) -> dict:
     """Save code that ran as a user tool and list it for the designer's review. Never raises:
     the execution report stands whatever happens here."""
     original = author_template or review_template(spec.save)
@@ -1610,13 +1620,15 @@ async def save(revit, spec: CodeSpec, *, execution=None, probes=(), author_templ
         fixed = (mapped and single_use) or hard_coded_targets(template, saved.parameters)
         if spec.replacement:
             return evolution.replace_tool(revit, spec, result, single_use=fixed, brace_escapes=offsets, size=size,
-                                          scene_default=defaults)
+                                          scene_default=defaults, before_publish=job.commit if job else None)
         with (registry.file.locked(required=True) if registry else nullcontext()), pack_lock(store, saved.name):
             return install(store, fixed)
 
     def install(store, fixed):
         if store.path_of(saved.name) is not None:
             raise ValueError(f"a tool named {saved.name} exists now")
+        if job:
+            job.commit()
         if registry is not None:
             registry.untrust(saved.name)  # a fresh pack must not inherit an old keep of the same template
             registry.mark_single_use(saved.name, saved.code_template if fixed else None, uses=saved.uses)
@@ -1650,7 +1662,7 @@ async def save(revit, spec: CodeSpec, *, execution=None, probes=(), author_templ
                     raise
             result["saved"] = True
             result["review"] = "pending"
-            if fixed or size:
+            if fixed or size or job and job.evidence_id:
                 return evolution.file_stamp(store.path_of(saved.name), "1.0.0")
         result["saved"] = True
 
@@ -1667,6 +1679,8 @@ async def save(revit, spec: CodeSpec, *, execution=None, probes=(), author_templ
         result.update(oversize=True, size=size)
     if defaults:
         result["scene_default"] = defaults
+    if job and stamp and job.evidence_id and outcome in ("applied", "nothing_to_add"):
+        await job.remember(spec, stamp)
     if registry is not None:
         event = "replaced" if spec.replacement else "single_use" if result.get("single_use") else "saved"
         registry.changes.append({"event": event, "name": saved.name, "state": "stored",

@@ -20,7 +20,7 @@ from tests.test_monitor import APPROVE, REJECT, brief, monitored, reply
 from tests.test_parameterize import param
 from tests.test_probe import TITLE, dry_runs
 from tests.test_generalize import ID, rewrite, wait
-from tests.test_write_code import ARGS, LEVELS_UNCHANGED, call, checked, compiling, level_counts, ran
+from tests.test_write_code import ARGS, LEVELS_UNCHANGED, call, checked, compiling, level_counts, ran, publication
 
 
 ITEMS = helpers.catalogue.latest
@@ -1020,7 +1020,7 @@ async def test_single_layer_saves_v2_and_renders_existing_v1(server, compiling, 
             ".Cast<FloorType>().First();\nSetSingleLayer(t, 150, ElementId.InvalidElementId);\nreturn t.Name;")
     async with connect(host, accepting([])) as client:
         done = await call(client, "code", **dict(ARGS, parameters=[], uses=["SetSingleLayer"], code=code))
-    assert done["execution"]["saved_tool"]["saved"]
+    assert (await publication(client, done))["saved"]
     pins = {"Ft": 1, "SetSingleLayer": 2}
     assert store.load(ARGS["name"]).uses == pins
     expected = ITEMS["Ft"].body + "\n" + current.body + "\n" + code
@@ -1312,7 +1312,7 @@ async def test_card_hash_saved_pins_upgrade_and_missing(server, level_counts, re
     prompts = []
     async with connect(host, accepting(prompts)) as client:
         done = await call(client, "code", **REQUEST)
-        assert done["execution"]["saved_tool"]["saved"], done
+        assert (await publication(client, done))["saved"], done
         card = done["card"]
         spec = cards.CodeSpec.model_validate(card["spec"])
         assert spec.action.code == BODY and spec.save.uses == PINS
@@ -1356,7 +1356,7 @@ async def test_parameterization_review_and_replacement(monitored, model, level_c
     async with connect(host, accepting([])) as client:
         saved = await call(client, "code", **REQUEST)
         assert saved.get("execution"), saved
-        assert saved["execution"]["saved_tool"]["parameterized"]["added"] == ["x"]
+        assert (await publication(client, saved))["parameterized"]["added"] == ["x"]
         first, second = map(brief, model.requests)
         for data in (first, second):
             assert data["code"] == cards.numbered_code(BODY)
@@ -1374,7 +1374,7 @@ async def test_parameterization_review_and_replacement(monitored, model, level_c
                        parameters=[{k: v for k, v in p.items() if k not in ("source", "required")}
                                    for p in store.load(name).parameters])
         result = await call(client, "code", **changed)
-        assert result["execution"]["saved_tool"]["replaced"], result
+        assert (await publication(client, result))["replaced"], result
         assert store.load(name).uses == {"Mm": 1}
         assert ITEMS["Mm"].body in ran(revit)[-1]["params"]["code"]
 
@@ -1387,7 +1387,7 @@ async def test_generalization_changes_library(monitored, model, level_counts, re
     model.turns.extend([rewrite(code=new), reply(**APPROVE)])
     async with connect(host, accepting([])) as client:
         result = await call(client, "code", **dict(REQUEST, code=old, parameters=[ID], uses=["ById"]))
-        assert result["execution"]["saved_tool"]["single_use"]
+        assert (await publication(client, result))["single_use"]
         name = REQUEST["name"]
         assert (await wait(client, name))["version"] == "1.1.0"
         writer = json.loads(model.requests[0]["messages"][1]["content"])

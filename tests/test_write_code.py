@@ -50,6 +50,13 @@ async def call(client, tool, /, **arguments):
     return result
 
 
+async def publication(client, result):
+    """Inspect the finished save separately from the immutable execution receipt."""
+    saving = result["execution"]["saved_tool"]
+    assert saving["state"] == "saving" and saving["saved"] is False
+    return await client.test_host.saves.result(saving["name"])
+
+
 async def reviewed_code(client, **args):
     held = await call(client, "code", **args)
     assert held["code"] == "agent_review_required" and held["monitor"] == "unavailable"
@@ -176,7 +183,7 @@ async def test_newly_saved_code_rolls_back_when_pending_write_fails(server, monk
     host.grants = {"*"}
     async with connect(host, accepting([])) as client:
         done = await reviewed_code(client, **ARGS, expect=LEVELS_UNCHANGED)
-        saved = done["execution"]["saved_tool"]
+        saved = await publication(client, done)
         assert not saved["saved"] and "simulated pending write failure" in saved["error"]
         assert not revit.new_tools.pending() and not revit.new_tools.kept()
         assert revit.store.path_of(name) is None
@@ -209,7 +216,7 @@ async def test_geometry_default_is_checked_shown_and_dispatched_whole(server, re
     host, prompts = server("ask"), []
     async with connect(host, accepting(prompts)) as client:
         result = await call(client, "code", **args)
-        assert result["execution"]["saved_tool"]["saved"]
+        assert (await publication(client, result))["saved"]
         action = result["card"]["spec"]["action"]
         code = action["code"]
         assert code.endswith('return ("wall:" + (string)parameters[0] + "/" + (string)parameters[0]);')
@@ -764,11 +771,12 @@ async def test_harness_code_takes_the_same_pipeline_and_a_person_approves(server
         assert not prompts and not ran(revit) and len(checked(revit)) == 1
         done = await call(client, "code", **ARGS)
         assert done["execution"]["success"] and done["new_tools"] == [
-            {"name": "label_level_count", "description": ARGS["description"]}]
-        assert "saved as tool label_level_count, pending your review" in done["text"]
+            {"name": "label_level_count", "description": ARGS["description"], "state": "saving"}]
+        assert "Saving tool label_level_count" in done["text"]
+        assert (await publication(client, done))["saved"]
         assert "granted" not in done and "agent_reviewed" not in done
         status = await call(client, "status")
-        assert status["tools_to_review"] == done["new_tools"]
+        assert status["tools_to_review"] == [{"name": ARGS["name"], "description": ARGS["description"]}]
     prompt, = prompts
     shown = prompt.message.splitlines()
     assert shown[:4] == ["Task: Count the levels and label the count", "Written by the model",
@@ -780,7 +788,7 @@ async def test_harness_code_takes_the_same_pipeline_and_a_person_approves(server
     assert row["confirmed_by"] == "designer:mcp" and len(ran(revit)) == 1
     # The record of unreviewed tools is on disk: a new server process still lists it.
     async with connect(server("ask")) as client:
-        assert (await call(client, "status"))["tools_to_review"] == [dict(done["new_tools"][0], task=ARGS["task"])]
+        assert (await call(client, "status"))["tools_to_review"] == [dict(status["tools_to_review"][0], task=ARGS["task"])]
 
 
 @pytest.mark.anyio

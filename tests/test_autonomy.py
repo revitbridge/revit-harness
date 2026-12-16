@@ -248,7 +248,7 @@ def test_earlier_actions_bound_storage_and_wire_size(text):
     assert [row["tool"] for row in early] == list(map(str, range(200 - len(early), 200)))
 
 
-async def test_ask_while_the_monitor_is_working_waits_for_confirmation(monitored, model, monkeypatch):
+async def test_mode_change_invalidates_running_review(monitored, model, monkeypatch):
     host = monitored()
     review = host.monitor_card
     entered, release = asyncio.Event(), asyncio.Event()
@@ -266,16 +266,14 @@ async def test_ask_while_the_monitor_is_working_waits_for_confirmation(monitored
         started = asyncio.create_task(call(client, "confirm", **ids, **AUTO))
         await asyncio.wait_for(entered.wait(), 3)
         try:
-            changing = asyncio.create_task(call(client, "mode", mode_ticket=mode["mode_ticket"],
-                                                mode="ask", designer_reply="Ask me"))
-            assert (await call(client, "status"))["mode"] == "unattended"
-            assert not changing.done()
             duplicate = await call(client, "confirm", **ids, **AUTO)
             assert duplicate["code"] == "turn_in_progress" and "already being confirmed" in duplicate["text"]
+            changed = await asyncio.wait_for(call(client, "mode", mode_ticket=mode["mode_ticket"],
+                                                  mode="ask", designer_reply="Ask me"), 1)
+            assert changed["mode"] == "ask" and not started.done()
         finally:
             release.set()
-        assert (await started)["execution"]["success"] and identities() == [IDENTITY]
-        assert (await changing)["mode"] == "ask" and len(model.requests) == 1
+        assert (await started)["code"] == "mode_required" and not identities()
         assert (await call(client, "status"))["grant_scope"] == "none"
 
 

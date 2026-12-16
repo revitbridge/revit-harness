@@ -592,7 +592,9 @@ includes the project identity and the document stamp when available. Its
 `card_id` binds every entry in order. The batch proposal, including all
 parameter values, display lines and derived marks, must fit in 60,000 JSON characters.
 Careful tools, tools targeting the current selection, written code, unkept
-user tools, and dry runs require separate calls.
+user tools, and dry runs require separate calls. Under a wide grant or
+autonomy, a monitored batch can include otherwise eligible user tools
+pending designer review. The entire batch shares one review decision.
 
 Call `harness_confirm` for the whole batch and follow `next`. With per-card approval or a per-tool grant, the
 designer sees one prompt with the write count, every tool and its derived
@@ -823,13 +825,17 @@ A lookup or `harness_call` ignores a carried-over `session_id`.
 ignores `designer_reply`. These fields appear in `ignored`.
 
 On one MCP connection you can issue lookups and reads together. Revit reads
-and probes run in arrival order while a mode choice is pending. Writes,
-confirmations, mode changes and tool reviews share a separate queue.
+and probes run in arrival order while a mode choice is pending. Up to four
+monitor reviews can run together across connections. Set the limit with
+`mcp --monitor-parallel N` (1-8). Writes still run in arrival order on each
+connection. A mode change invalidates reviews in progress.
 Dialog answers can unblock a running write. They serialize with one
 another and mode changes. Each write keeps its place
 through the final verification count. A duplicate confirmation of a card
 already being confirmed is refused. During a queued operation, status uses
 the last known bridge connection state so it can answer without a live poll.
+Wait for each call's result. For diagnostics, `harness_status.in_flight`
+lists up to 20 outstanding calls and saves with their stage and elapsed time.
 
 With `kind: all`, each row identifies a tool, helper or guide in `kind`.
 Singular `tool`, `helper` and `guide` also work. Omit `kind` with `names`
@@ -1051,13 +1057,14 @@ modes `auto`, `client` and `never` refuse it. Under the designer's grant for
 every change, code that passes every check and trips none of these three
 runs without a prompt and is reported.
 
-After a successful run the code is saved as a user tool and listed as new,
-pending the designer's review. The report says
-`saved as tool <name>, pending your review`, and the tool is usable with `run`
-at once. A declined or failed run saves nothing. If saving fails, the
-execution report stands and names the failure. The terminal chat prints the
-same line and has no review step of its own; the MCP tool
-`harness_review_tools` is where the designer keeps or discards new tools.
+After a successful verified run, MCP returns the execution receipt with
+`saved_tool.saved: false` and `saved_tool.state: "saving"`. Parameterization
+finishes before the tool is published. Pending lists show the saving tool.
+`harness_call` waits for publication. To inspect the final parameters, use
+`harness_tools` with `names` and `wait_s`. A save failure leaves the execution
+receipt intact and reports the reason in `tool_changes` and to waiting calls.
+Terminal chat waits for the save. Use `harness_review_tools` in MCP to keep
+or discard published tools. A declined or failed run saves nothing.
 
 Only a save over 120 lines or 8,000 characters after wrapping counts as
 `oversize`. The unattended proposal, `harness_tools`, duplicate candidates,
@@ -1351,7 +1358,7 @@ The owner sets the mode when registering the server.
 
 | `--confirm` | Approval for `harness_call` writes and `harness_confirm` proposals |
 | --- | --- |
-| `ask` (default) | The client shows the tool, an indented line per parameter and a labeled task when present. String values appear in double quotes, followed by any unit and server annotation. Choosing **Execute once** or an offered grant executes the change. If the client cannot show a form or answers it unseen (a non-accept reply in under two seconds), the direct route defaults to approval in chat. The harness skips later card prompts on that connection after an unseen reply. The calling agent relays approval and the harness cannot verify a person typed it. Use `--no-chat-approval` to refuse writes when no form is shown. With chat grants and a configured monitor, direct ask mode enables autonomy by default (`--no-autonomy` disables it), records runs as `agent:mcp-autonomy` and requires monitor approval for the first card, each renewal and every later change. At save time the harness can turn literals into parameters after verifying C# token equality at their defaults and repeating sandbox and compile checks. A decline, cancellation, timeout or unavailable prompt leaves the card pending. |
+| `ask` (default) | The client shows the tool, an indented line per parameter and a labeled task when present. String values appear in double quotes, followed by any unit and server annotation. Choosing **Execute once** or an offered grant executes the change. If the client cannot show a form or answers it unseen (a non-accept reply in under two seconds), the direct route defaults to approval in chat. The harness skips later card prompts on that connection after an unseen reply. The calling agent relays approval and the harness cannot verify a person typed it. Use `--no-chat-approval` to refuse writes when no form is shown. With chat grants and a configured monitor, direct ask mode enables autonomy by default (`--no-autonomy` disables it), records runs as `agent:mcp-autonomy` and requires monitor approval for the first card, each renewal and later changes except eligible calls to approved templates. At save time the harness can turn literals into parameters after verifying C# token equality at their defaults and repeating sandbox and compile checks. A decline, cancellation, timeout or unavailable prompt leaves the card pending. |
 | `auto` | Eligible structured writes with stated values use the server budget. The harness checks types, Revit choices and the exclusion list. Model cards and structured writes with derived values receive `lean_needs_person`. |
 | `client` | The owner configures the client to prompt the designer before every `harness_call` and `harness_confirm`. The harness receives no per-card review from that prompt. Model cards and structured writes with derived values receive `lean_needs_person`. |
 | `never` | The server displays cards and refuses their execution. Direct built-in reads are available. |
@@ -1567,7 +1574,7 @@ the available mode. The ticket stays valid.
 
 - **Ask** keeps card approval forms and falls back to personal approval
   in chat when needed.
-- **Unattended** sends every change to the monitor. The agent cannot
+- **Unattended** requires monitor approval for changes. The agent cannot
   save with unverified writes. Read the short defaults guide with
   `harness_tools({"kind":"guides","names":["defaults"]})`. Apply the
   defaults without asking and list those used and any assumptions in the
@@ -1576,6 +1583,17 @@ the available mode. The ticket stays valid.
   `earlier_actions`, recent runs and pending tools. The report keeps the
   last 50 runs. It counts all displaced runs in `older` and retains up to
   50 earlier unattended summaries within 16,000 JSON characters.
+
+After the first approval, a structured call with `expect` can reuse a
+monitor-approved user template on the same connection and mode ticket.
+Only tools pending designer review qualify. The version, file digest and
+helper pins must match. An approved written run qualifies when the saved
+defaults reproduce its code. Derived values, other careful code, previous
+failures on the document and every twentieth use require review. Every
+entry must qualify to skip a batch review. The result identifies the
+approving run with `monitor: "template_approved"` and `monitor_evidence_id`.
+These calls still spend grant capacity. Check `harness_status.monitor.skipped`
+for the count. The owner can disable reuse with `mcp --review-every-call`.
 
 The owner can repeat `mcp --unattended-client NAME`. A matching client
 starts unattended with `mode_by: "owner:policy"` and gets no question.
@@ -1731,8 +1749,8 @@ the current prompt again, even if a grant is now available.
   review and the compile check. The harness checks types, units and Revit
   choices. Ordinary cards run immediately under the grant.
 
-When the grant for every change applies, the calling agent reviews careful
-cards. These include tools on the exclusion list,
+Under a wide grant, direct chat approval sends careful cards to the monitor
+unless they qualify for template reuse. These include tools on the exclusion list,
 `set_parameter`, `change_type`, `change_type_by_name`, `load_family`,
 `link_cad`, `link_revit_model`, a newly written tool the designer has not yet
 reviewed (`pending review`), and code that may delete, that the harness cannot
@@ -1744,7 +1762,7 @@ A structured write with any derived value is careful under a conversation or
 project grant. Its card and approval prompt mark those values with source
 `agent` and evidence `agent:derived`. With a per-tool grant or no grant, the
 designer approves the marked card in ask mode. Direct built-in reads still run immediately.
-A careful card under an applicable grant
+When a careful card needs the calling agent's review under an applicable grant, it
 comes back from `harness_confirm`, `harness_call` or `harness_code` with
 `confirm.reason: agent_review_required` and a `review` object: the session
 and card ids, the tool, its

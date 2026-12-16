@@ -5,14 +5,88 @@ import threading
 
 import pytest
 
+from revit_harness import monitor
 from tests.fake_revit import FakeRevit
 from tests.test_grants_and_review import accepting
 from tests.test_mcp_server import anyio_backend, connect, server
+from tests.test_monitor import APPROVE, DERIVED, monitored
 from tests.test_probe import TITLE
 from tests.test_write_code import call, compiling
 
 
 pytestmark = pytest.mark.anyio
+
+
+async def test_busy_lookups_bypass_dialog_scan_bridge_and_monitor(monitored, monkeypatch, revit):
+    host = monitored()
+    host.grants.add("*")
+    entered, release = asyncio.Event(), asyncio.Event()
+    operations = []
+
+    async def blocked(operation, *args, **kwargs):
+        operations.append(operation)
+        entered.set()
+        await release.wait()
+        return monitor.Review(**APPROVE), None
+
+    async def no_scan(*args):
+        raise AssertionError("Busy status scanned for a Revit window")
+
+    monkeypatch.setattr(monitor, "ask", blocked)
+    async with connect(host, accepting([])) as client:
+        assert (await call(client, "status"))["in_flight"] == []
+        task = asyncio.create_task(call(client, "call", **DERIVED))
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            count = len(revit.requests)
+            with monkeypatch.context() as patch:
+                patch.setattr(host.h.ports.revit.dialogs, "read", no_scan)
+                async with asyncio.timeout(1):
+                    status = await call(client, "status")
+                    row, = status["in_flight"]
+                    assert row["tool"] == DERIVED["tool"] and row["stage"] == "review"
+                    assert row["elapsed_ms"] >= 0 and status["revit_reachable"]
+                    session = await call(client, "status", session_id=row["session_id"])
+                    assert session["in_flight"][0]["stage"] == "review"
+                    assert (await call(client, "tools", task="create grid"))["picked_by"] == "lexical"
+                assert operations == ["review"] and len(revit.requests) == count
+        finally:
+            release.set()
+        assert (await task)["execution"]["success"]
+        assert (await call(client, "status"))["in_flight"] == []
+
+
+async def test_status_uses_cache_between_lock_holders(server, monkeypatch):
+    host = server()
+    entered, release = asyncio.Event(), asyncio.Event()
+    timed = host._timed_call
+
+    async def delayed(ctx, params):
+        if params.name == "harness_call":
+            entered.set()
+            await release.wait()
+        return await timed(ctx, params)
+
+    monkeypatch.setattr(host, "_timed_call", delayed)
+    async with connect(host) as client:
+        waiting = [asyncio.create_task(call(client, "call", tool="missing", params={})) for _ in range(21)]
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            result = await asyncio.wait_for(call(client, "status"), 1)
+            assert len(result["in_flight"]) == 20
+            assert all(row["stage"] == "queued" for row in result["in_flight"])
+            assert not result["revit_reachable"]
+        finally:
+            release.set()
+            await asyncio.gather(*waiting)
+
+
+@pytest.mark.parametrize("opt_out", [False, True])
+async def test_polling_advice_is_chat_only(server, opt_out):
+    async with connect(server(no_chat_approval=opt_out)) as client:
+        text = (await client.initialize()).instructions
+        assert len(text) < 2500
+        assert ("do not poll harness_status" in text) is not opt_out
 
 
 async def test_reads_and_probes_share_fifo_but_lookups_do_not(server, compiling, revit):
@@ -59,6 +133,7 @@ async def test_queued_writes_keep_their_own_count_intervals_and_status_returns(s
     original = revit.handler
     entered, release = threading.Event(), threading.Event()
     samples = []
+    verifying, verified = threading.Event(), threading.Event()
     count = 10
     tools = {"first_change": 2, "second_change": 3}
     for name in tools:
@@ -69,6 +144,9 @@ async def test_queued_writes_keep_their_own_count_intervals_and_status_returns(s
         code = request.get("params", {}).get("code", "")
         if request["method"] == "send_code_to_revit":
             if "GetElementCount" in code and "OST_Walls" in code:
+                if len(samples) == 2:
+                    verifying.set()
+                    assert verified.wait(1.8)
                 samples.append(count)
                 return FakeRevit.code_result(request["id"], count)
             for name, delta in tools.items():
@@ -93,9 +171,17 @@ async def test_queued_writes_keep_their_own_count_intervals_and_status_returns(s
             second = asyncio.create_task(run("second_change"))
             status = await asyncio.wait_for(call(client, "status"), 1)
             assert status["revit_reachable"] and "document" not in status
+            assert [(r["stage"], r["tool"]) for r in status["in_flight"]] == [
+                ("write", "first_change"), ("queued", "second_change")]
             assert not first.done() and not second.done() and len(prompts) == 1
         finally:
             release.set()
+        try:
+            assert await asyncio.to_thread(verifying.wait, 3)
+            status = await asyncio.wait_for(call(client, "status"), 1)
+            assert status["in_flight"][0]["stage"] == "verify"
+        finally:
+            verified.set()
         results = await asyncio.gather(first, second)
         assert samples == [10, "first_change", 12, 12, "second_change", 15]
         assert len(prompts) == 2

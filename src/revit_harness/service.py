@@ -16,7 +16,7 @@ from anyio import CancelScope
 from revit_bridge.validators.base import extract_ids
 
 from revit_harness import auto, helpers, write_batch, written_code
-from revit_harness.call_timing import entry_timing, phase, timed
+from revit_harness.call_timing import activity, entry_timing, phase, timed
 from revit_harness.write_batch import BatchSpec, execution_ok
 from revit_harness.batch_results import batch_data, batch_response, json_preview
 from revit_harness.cards import (
@@ -79,6 +79,7 @@ BLOCK_REASONS = {
     "invalid_tool_name": "the card does not name a valid installed tool",
     "unknown_tool": "the approved tool is no longer installed",
     "declined": "the designer declined this card",
+    "declined_while_queued": "the card was declined while waiting for its write turn",
 }
 
 
@@ -89,6 +90,7 @@ class Approved:
     confirmed_by: str
     fresh_autonomy: bool = False  # Like the first chat approval, this card precedes the renewed budget.
     monitor_notes: tuple[str, ...] = ()
+    template_evidence: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -176,6 +178,7 @@ class Proposal:
     failed_prompt_connection: object | None = None
     caller_code: bool = False
     declined: bool = False
+    reviewing: bool = False
     host_block_mode: bool | None = None
     monitor_rejection: str | None = None
     monitor_unavailable: str | None = None
@@ -312,6 +315,8 @@ class Service:
     async def _stream(self, thread_id, operation, *args):
         """Bind ports in the producer. Yield JSON data with backpressure and join on close."""
         thread, session = self._thread(thread_id)
+        if call := activity.get():
+            call.session_id = thread_id
         queue = asyncio.Queue()
         closing = False
         pending_ack = None
@@ -578,8 +583,8 @@ class Service:
             session.model_card = False
             raise
 
-    async def thread_status(self, thread_id):
-        return deepcopy(self._snapshot(*self._thread(thread_id)))
+    async def thread_status(self, thread_id, *, allow_busy=False):
+        return deepcopy(self._snapshot(*self._thread(thread_id, allow_busy=allow_busy)))
 
     def has_pending_card(self, thread_id):
         thread, session = self._thread(thread_id)
@@ -717,7 +722,9 @@ class Service:
 
     async def dismiss(self, thread_id, *, allow_form=False):
         """Dismiss the pending card. A delegate may also close its open question."""
-        return await self._dismiss(*self._thread(thread_id), allow_form=allow_form)
+        proposal = self.pending_proposal(thread_id)
+        return await self._dismiss(*self._thread(thread_id, allow_busy=bool(proposal and proposal.reviewing)),
+                                   allow_form=allow_form)
 
     async def _dismiss(self, thread, session, *, allow_form=False):
         if not thread.harness.pending(session):
@@ -794,7 +801,7 @@ class Service:
         elif not reason and (not who or not who.strip()):
             raise ApiError(500, "approval_misconfigured", "Model card approval requires a person label.")
         audit = RunAudit(self.on_run, approval.monitor_notes if approval else (), p.card["spec"].get("task"),
-                         track_failures=self.track_failures)
+                         track_failures=self.track_failures, template_evidence=approval.template_evidence if approval else ())
         if batch and not reason:
             fresh = who == AUTONOMY_IDENTITY and approval and approval.fresh_autonomy
             return await self._execute_batch(thread, session, batch, who, fresh_autonomy=fresh, audit=audit)

@@ -841,7 +841,7 @@ def test_every_emitted_error_code_is_classified():
         "helper_name_taken", "name_taken", "not_compiled", "not_ready", "prompt_too_long", "prompt_unsafe", "secret_in_code",
         "selection_target", "similar_tools", "unknown_tool", "unsupported_addin", "write_code_off", "unknown_tools",
         "already_initialized", "not_initialized", "look_limit", "mode_required",
-        "declined_while_queued",
+        "declined_while_queued", "save_failed",  # Structured calls, outside the planner request.
         "probe_refused", "probe_unavailable", "dry_run_not_rolled_back",
         "ambiguous_process", "dialog_state_unknown", "dialog_not_closed", "dialog_needs_person",
     }

@@ -73,6 +73,7 @@ class Job:
         self.owner = request.state
         self.output = request.host.output
         self.h = request.host.h
+        self.monitor_slots = request.host.monitor_slots
         self.revit = self.h.ports.revit
         self.writer = writer
         self.unattended = unattended_code.get()
@@ -224,6 +225,7 @@ class Request:
         self.host, self.state, self.sampling = host, state, sampling
         self.returned = asyncio.Event()
         self.proceed = False
+        self.waited = set()
         self.sid = None
         self.lineage = None
         self.lineage_token = self.signature = None

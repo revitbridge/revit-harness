@@ -263,8 +263,16 @@ def before_t45(tools):
     for tool in prior:
         inputs = tool.input_schema["properties"]
         props = tool.output_schema["properties"]
+        if tool.name == "harness_status":
+            activity = props.pop("in_flight")
+            assert activity["maxItems"] == 20
+            assert activity["items"]["properties"]["stage"]["enum"] == ["queued", "review", "write", "verify", "save"]
         assert props.pop("notice") == {"type": "string"}
         if tool.name in ("harness_call", "harness_code", "harness_confirm"):
+            assert props.pop("monitor") == {"enum": ["unavailable", "template_approved"]}
+            assert props.pop("monitor_evidence_id") == {
+                "oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]}
+            props["monitor"] = {"const": "unavailable"}
             if tool.name != "harness_confirm" or "designer_reply" not in inputs:
                 assert inputs.pop("context")["maxLength"] == 1500
             assert props.pop("question") == {"type": "string", "maxLength": 300}
@@ -295,7 +303,7 @@ def before_t45(tools):
             monitor = props.pop("monitor")
             report = props.pop("unattended_report")
             assert report["required"] == ["runs", "older"] and report["properties"]["runs"]["maxItems"] == 50
-            keys = ["calls", "approvals", "rejections", "questions", "timeouts", "reasks", "median_ms", "max_ms"]
+            keys = ["calls", "approvals", "rejections", "questions", "timeouts", "reasks", "median_ms", "max_ms", "skipped"]
             assert monitor == {"type": "object", "required": keys, "properties": {
                 key: {"type": "number" if key == "median_ms" else "integer"} for key in keys}}
         if tool.name == "harness_tools":
@@ -335,7 +343,7 @@ def before_t45(tools):
             assert props.pop("state") == {"const": "choice"}
             assert props.pop("code") == {"const": "tool_generalizing"}
             row = props["tools"]["items"]["properties"]
-            assert row.pop("state") == {"enum": ["stored", "generalizing"]}
+            assert row.pop("state") == {"enum": ["stored", "generalizing", "saving"]}
             assert row.pop("version") == {"type": "string"}
         if tool.name in ("harness_code", "harness_call", "harness_tools"):
             for key, kind in dict(progress="object", options="object", tool="string", usable_now="boolean",
@@ -345,6 +353,7 @@ def before_t45(tools):
             for name in ("new_tools", "tools_to_review"):
                 if name in branch["properties"]:
                     fields = branch["properties"][name]["items"]["properties"]
+                    assert fields.pop("state") == {"const": "saving"}
                     assert fields.pop("discard_action") == {"type": "string"}
                     assert fields.pop("generalized") == {"type": "boolean"}
                     assert fields.pop("limits") == {"type": "string"}

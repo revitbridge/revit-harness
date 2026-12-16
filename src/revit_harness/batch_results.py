@@ -101,7 +101,7 @@ def _cut_batch_entry(row, limit):
             return cut
     # Params, diagnostics or other receipt fields can themselves exceed the budget.
     text = line_json(row)
-    summary = {k: receipt[k] for k in ("evidence_id", "success") if k in receipt}
+    summary = {k: receipt[k] for k in ("evidence_id", "success", "monitor", "monitor_evidence_id") if k in receipt}
     cut = {**row, "cut": True, "preview": ""}
     if key:
         cut[key] = summary

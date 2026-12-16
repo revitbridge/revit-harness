@@ -21,7 +21,7 @@ from tests.test_mcp_server import anyio_backend, connect, server
 from tests.test_monitor import APPROVE, REJECT, brief, monitored, reply
 from tests.test_probe import dry_runs
 from tests.test_write_batch import card_ids
-from tests.test_write_code import LEVELS_UNCHANGED, call, checked, compiling, level_counts, ran
+from tests.test_write_code import LEVELS_UNCHANGED, call, checked, compiling, level_counts, ran, publication
 
 pytestmark = pytest.mark.anyio
 NAME = "survey_boundary"
@@ -79,8 +79,8 @@ async def test_success_after_response_with_host_probes_and_repair(monitored, mod
         port.store.solidify(name="unrelated", code='return "PRIVATE_TOOL";', description="Unrelated")
         result = await call(client, "code", **ARGS, session_id=sid)
         order.append("result")
-        assert result["execution"]["saved_tool"]["message"] == generalize.SAVED, result
-        assert generalize.SAVED in result["text"]
+        assert (await publication(client, result))["message"] == generalize.SAVED, result
+        assert "Saving tool" in result["text"]
         original = (await wait(client))
         assert original["version"] == "1.1.0" and not original.get("single_use"), port.new_tools.changes
         assert order == ["result", "writer"]
@@ -161,7 +161,7 @@ async def test_failed_checks_never_replace(failure, monitored, model, level_coun
         monkeypatch.setattr(checks, "ledger_counts", lambda *a: {"added": 2, "modified": 0, "deleted": None})
     async with connect(host, accepting([])) as client:
         done = await call(client, "code", **ARGS)
-        assert done["execution"]["saved_tool"]["single_use"]
+        assert (await publication(client, done))["single_use"]
         assert (await wait(client))["single_use"]
         last = (await call(client, "status"))["tool_changes"][-1]
         assert last["event"] == "generalize_failed" and last["check"] == failure, last
@@ -232,7 +232,7 @@ async def test_partial_parameterization_precedes_coder_and_default_dry_run(monit
     model.turns.extend([reply(parameters=PARAMS[:1], leave=[2, 3, 4, 5, 6, 7]), writer, reply(**APPROVE)])
     async with connect(host, accepting([])) as client:
         result = await call(client, "code", **dict(ARGS, code=original))
-        assert result["execution"]["saved_tool"]["parameterized"]["added"] == ["floorType"]
+        assert (await publication(client, result))["parameterized"]["added"] == ["floorType"]
         assert (await wait(client))["version"] == "1.1.0", port.new_tools.changes
         assert port.new_tools.changes[-1]["via"] == "coder"
         assert [p["default"] for p in port.store.load(NAME).parameters] == [7001, "Concrete", "Interior"]
@@ -257,7 +257,7 @@ async def test_rewrite_review_keeps_braces_in_old_and_new_bodies(monitored, mode
     model.turns.extend([rewrite(code=updated), reply(**APPROVE)])
     async with connect(host, accepting([])) as client:
         result = await call(client, "code", **dict(ARGS, code=original))
-        assert result["execution"]["saved_tool"]["state"] == "generalizing"
+        assert (await publication(client, result))["state"] == "generalizing"
         assert (await wait(client))["version"] == "1.1.0"
         review = brief(model.requests[-1])
         assert review["old_body"] == numbered_code(original)
@@ -420,7 +420,7 @@ async def test_foreground_wins(monitored, server, model, level_counts, monkeypat
                 args = dict(ARGS, replaces=NAME, code="return document.Title;")
                 assert (await call(second, "code", **args))["state"] == "choice"
                 done = await call(second, "code", **args)
-                assert done["execution"]["saved_tool"]["version"] == "1.1.0", done
+                assert (await publication(second, done))["version"] == "1.1.0", done
         before = path.read_bytes() if path.exists() else None
         release.set()
         await asyncio.wait_for(job.task, 4)
@@ -501,7 +501,7 @@ async def test_no_job(server, model, level_counts, monkeypatch, reason):
         args["code"] = NEW
     async with connect(host, accepting([])) as client:
         done = await call(client, "code", **args)
-        assert done["execution"]["saved_tool"]["saved"]
+        assert (await publication(client, done))["saved"]
         assert len((await call(client, "status"))["tool_changes"]) == 1
         assert not model.requests and not generalize.QUEUE.jobs
 
@@ -519,7 +519,7 @@ async def test_one_running_three_waiting_and_shutdown(server, model, level_count
     async with connect(host, accepting([])) as client:
         for n in range(5):
             done = await call(client, "code", **distinct(n))
-            assert "execution" in done and done["execution"]["saved_tool"]["single_use"], done
+            assert "execution" in done and (await publication(client, done))["single_use"], done
             if n == 0:
                 await asyncio.wait_for(entered.wait(), 3)
         assert generalize.QUEUE.running.name == "unique_0"
@@ -543,7 +543,7 @@ async def test_queued_other_scene_across_two_hosts_and_exclusive_takeover(server
         await asyncio.wait_for(entered.wait(), 3)
         store.user_dir.joinpath(f"{NAME}.generalizing").write_text(json.dumps({
             "pid": 100, "start": time.time() - 361, "token": "abandoned", "digest": "x"}))
-        await call(client, "code", **ARGS)
+        await publication(client, await call(client, "code", **ARGS))
         job, = generalize.QUEUE.waiting
         assert job.name == NAME and job.queued["progress"]["stage"] == "queued"
         from copy import copy
@@ -679,7 +679,7 @@ async def test_single_use_replacement_proposal_preserves_kept_restore(server, mo
     model.turns.append(rewrite())
     async with connect(host, accepting([])) as client:
         result = await call(client, "code", **ARGS, replaces=NAME)
-        assert result["execution"]["saved_tool"]["single_use"]
+        assert (await publication(client, result))["single_use"]
         await asyncio.wait_for(entered.wait(), 3)
         claimed, = port.new_tools.pending()
         assert claimed["file_sha256"] == claimed["claimed_sha256"] and claimed["changed_from"] == "1.0.0"
@@ -718,7 +718,7 @@ async def test_heartbeat_keeps_waiting_and_writing_claims_live(server, model, le
     async with connect(host, accepting([])) as client:
         await call(client, "code", **ARGS)
         await asyncio.wait_for(entered.wait(), 3)
-        await call(client, "code", **distinct(2))
+        await publication(client, await call(client, "code", **distinct(2)))
         start = now[0]
         for _ in range(2):
             now[0] += 200
@@ -779,7 +779,7 @@ async def test_unconfirmed_rollback_warns_once_and_stops_all_jobs(server, model,
         monkeypatch.setattr(port, "dry_run_code", uncertain)
         await call(client, "code", **ARGS)
         await asyncio.wait_for(entered.wait(), 3)
-        await call(second, "code", **distinct(1))
+        await publication(second, await call(second, "code", **distinct(1)))
         job = generalize.QUEUE.running
         disk.contribute(port.store, NAME, job.token, EXECUTED.replace("7001", "9001"), "doc", None)
         queued, = generalize.QUEUE.waiting
@@ -792,7 +792,7 @@ async def test_unconfirmed_rollback_warns_once_and_stops_all_jobs(server, model,
         assert status["notice"] == notice and diagnostics.count(notice) == 1
         assert status["tool_changes"][-1]["check"] == "dry_run_not_rolled_back"
         assert "notice" not in await call(client, "tools", names=[NAME])
-        assert (await call(second, "code", **distinct(2)))["execution"]["saved_tool"]["single_use"]
+        assert (await publication(second, await call(second, "code", **distinct(2))))["single_use"]
         assert generalize.QUEUE.halted and not generalize.QUEUE.jobs and len(model.requests) == 1
         assert len(dry_runs(revit)) == 2
         assert [r["action"] for r in Ledger().recent() if "dry_run" in r["action"]] == [

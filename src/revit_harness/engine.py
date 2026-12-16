@@ -11,7 +11,7 @@ from dataclasses import dataclass, replace
 
 from pydantic import ValidationError
 from revit_bridge.revit.capabilities import MethodUnavailable
-from revit_bridge.execution import snapshot_document
+from revit_bridge.execution import document_info, snapshot_document
 from revit_bridge.spec.gate import GateError, confirmation_invalid
 
 from revit_harness import evolution, lean, lean_spec, ports, profiles, write_batch, written_code
@@ -22,7 +22,7 @@ from revit_harness.code_checks import CountedCode, changed_instead, failure_fing
 from revit_harness.context import parse_context
 from revit_harness.direct_reads import BuiltinStore, reserve_direct_run, retire_token
 from revit_harness.document_changes import UNSUPPORTED, append_batch_record, document_state, state_evidence
-from revit_harness.call_timing import timed
+from revit_harness.call_timing import set_stage, timed
 from revit_harness.errors import ApiError, ProjectCheckError, revit_unreachable, turn_in_progress
 from revit_harness.events import Event
 from revit_harness.lean_context import current_selection, remember_execution, remember_selection
@@ -30,6 +30,7 @@ from revit_harness.llm import LLMError
 from revit_harness.ports import VIEW_ID_HINT, VIEW_SWITCH_HINT, Ports, TurnOptions, code_runner, current, view_opener
 from revit_harness.profiles import HarnessProfile
 from revit_harness.questions import DesignerAnswers
+from revit_harness.read_client import StampedClient
 from revit_harness.session import MAX_MESSAGE_CHARS, Session, SessionStore
 from revit_harness.trace import Redactor
 from revit_harness.packs import ApprovedPackStore
@@ -48,6 +49,13 @@ class RunAudit:
     task: str | None = None
     track_failures: bool = False
     fingerprint: str | None = None
+    template_evidence: tuple[str, ...] = ()
+
+    def review_fields(self, batch):
+        if not self.template_evidence:
+            return {}
+        index = batch["index"] - 1 if batch else 0
+        return {"monitor": "template_approved", "monitor_evidence_id": self.template_evidence[index]}
 
 
 def _validate_card(session, given, approved_hash=None):
@@ -65,6 +73,9 @@ def _validate_card(session, given, approved_hash=None):
             raise ApiError(409, "card_changed", "This code card has no project identity. Request a new card.")
         if errors := spec.validation_errors():  # Review the same pinned source again.
             raise ApiError(422, "invalid_spec", errors=[e.model_dump() for e in errors])
+        if (not spec.generalizing and (work := written_code.generalization.get())
+                and spec.save.name.casefold() in work.host.saves.active):
+            raise ApiError(409, "card_changed", f"A tool named {spec.save.name} is saving. Request a new card.")
         if spec.replacement:
             try:
                 evolution.recheck(revit, spec)
@@ -634,6 +645,25 @@ class Harness:
                 async for event in stream:
                     yield event
 
+    async def check_review_document(self, spec):
+        """Before committing a verdict, check the same project identity as the write gate."""
+        if isinstance(spec, BatchSpec):
+            spec = spec.entries[0].spec
+        if not spec.snapshot_fingerprint:
+            return
+        # Only metadata and levels. The executor still performs its guarded probes at dispatch.
+        checked = StampedClient(await self.ports.revit.client(), expected=spec.snapshot_document_id)
+        try:
+            document = await document_info(checked, [])
+        except OSError as exc:
+            raise revit_unreachable(exc) from None
+        if checked.changed:
+            raise ProjectCheckError(409, "card_changed", ProjectCheckError.PROJECT_CHANGED)
+        if not document.get("fingerprint"):
+            raise ProjectCheckError(503, "revit_unreachable", ProjectCheckError.FINGERPRINT)
+        if document["fingerprint"] != spec.snapshot_fingerprint:
+            raise ProjectCheckError(409, "card_changed", ProjectCheckError.PROJECT_CHANGED)
+
     async def confirm(self, session: Session, *, confirmed_by: str = "designer", expected: str | None = None,
                       language: str | None = None, unattended: bool | None = None,
                       on_write_start: Callable[[], None] | None = None, run_label=None, audit=RunAudit()) -> AsyncIterator[Event]:
@@ -662,11 +692,16 @@ class Harness:
                         except OSError:
                             execution["warnings"].append("The second example could not be recorded.")
                 else:
-                    execution["saved_tool"] = await written_code.save(
-                        self.ports.revit, spec, session_id=session.session_id, turn=session.turns + 1,
+                    options = dict(
+                        session_id=session.session_id, turn=session.turns + 1,
                         author_template=session.author_template,
                         budget=self.options.monitor_budget, profile=self.profile.name, label=run_label, execution=execution,
                         probes=[r["result"] for r in session.executions if r.get("probe") and r.get("success")])
+                    if work := written_code.generalization.get():
+                        execution["saved_tool"] = work.host.saves.start(work, spec, **options)
+                    else:
+                        set_stage("save")
+                        execution["saved_tool"] = await written_code.save(self.ports.revit, spec, **options)
             session.confirmed_spec = spec.model_dump(mode="json")
             stream = self._report_turn(session, execution, language or self.language or session.language, read_version)
             async with aclosing(stream):
@@ -676,6 +711,7 @@ class Harness:
     async def _execute(self, session, spec, pack, scope, confirmed_by, on_write_start, *,
                        batch=None, on_spent=None, previous_after=None, audit=RunAudit()):
         """One gate token, document check, bridge execution and post-write observation."""
+        set_stage("write")
         revit = self.ports.revit
         projection = spec.execution_projection()
         spent = False
@@ -728,7 +764,8 @@ class Harness:
                 read_version = stack.enter_context(self.ports.writes.attempt(False))
                 if not native:
                     token = await stack.enter_async_context(approval)
-            with state_evidence(state, basis, batch=batch, notes=audit.notes):
+            review = audit.review_fields(batch)
+            with state_evidence(state, basis, batch=batch, notes=audit.notes, review=review):
                 if native:
                     watched_spec = spec if state is not UNSUPPORTED and spec.snapshot_document_state else None
                     execution = await _open_confirmed_view(revit, session, approval, projection, scope,
@@ -738,6 +775,8 @@ class Harness:
                 else:
                     execution = await _run_confirmed_pack(revit, client, session, spec, pack, token, projection,
                                                           on_write_start, batch)
+            execution.update(review)
+            set_stage("verify")
             mismatch = execution.get("error") == "expect_mismatch"
             failed_check = audit.track_failures and (mismatch or execution.get("error") == "expect_unverified")
             if (execution.get("success") or mismatch or failed_check) and state is not UNSUPPORTED:
@@ -795,10 +834,12 @@ class Harness:
                     receipt = {"error": "execution_failed", "message": type(exc).__name__}
                 failed = not execution_ok(receipt)
                 if failed and not receipt.get("evidence_id"):
+                    receipt.update(audit.review_fields(mark))
                     # Some refusals occur before the bridge can append its receipt.
                     revit = self.ports.revit
                     record = dict(host=revit.host, scope=revit.scope, channel=revit.channel, action="run_tool",
                                   tool=name, params=entry.params, confirmed_by=confirmed_by, success=False,
+                                  **audit.review_fields(mark),
                                   error=receipt.get("error"), warnings=[], preconditions_failed=[], duration_ms=0)
                     try:
                         receipt["evidence_id"] = await asyncio.to_thread(append_batch_record, revit.ledger, record,

@@ -11,7 +11,7 @@ from tests.test_generalize import ARGS, NAME, NEW, pause, rewrite, wait
 from tests.test_grants_and_review import relay
 from tests.test_mcp_server import anyio_backend, connect, server
 from tests.test_monitor import APPROVE, brief, monitored, reply
-from tests.test_write_code import LEVELS_UNCHANGED, call, checked, compiling, level_counts, ran
+from tests.test_write_code import LEVELS_UNCHANGED, call, checked, compiling, level_counts, ran, publication
 
 
 pytestmark = pytest.mark.anyio
@@ -27,7 +27,7 @@ async def save(client, model, args=LARGE, *, following=()):
         assert card["oversize"] and "only unattended until condensed" in card["text"]
     ids = unattended_card(card)
     done = await call(client, "confirm", **ids, **AUTO)
-    assert done.get("autonomous") and done["execution"]["saved_tool"]["saved"], str({k:v for k,v in done.items() if k not in ("text","card","ask_in_chat")})[:700]
+    assert done.get("autonomous") and (await publication(client, done))["saved"], str({k:v for k,v in done.items() if k not in ("text","card","ask_in_chat")})[:700]
     assert "condens" not in str(done).lower() and "generalized version" not in done["text"]
     return done
 
@@ -91,8 +91,9 @@ async def test_required_code_overflow_fails_closed(monitored, model, level_count
 
 
 @pytest.mark.parametrize("single", [False, True])
-async def test_only_review_describes_unattended_rewrite(monitored, model, level_counts, monkeypatch, single):
-    host = monitored()
+@pytest.mark.parametrize("every", [False, True])
+async def test_only_review_describes_unattended_rewrite(monitored, model, level_counts, monkeypatch, single, every):
+    host = monitored(review_every_call=every)
     port = host.h.ports.revit
     entered, release = pause(monkeypatch)
     args = ARGS if single else LARGE
@@ -102,7 +103,7 @@ async def test_only_review_describes_unattended_rewrite(monitored, model, level_
             model.turns.extend([reply(**APPROVE)])
             ids = unattended_card(await call(client, "code", **args))
             done = await call(client, "confirm", **ids, **AUTO)
-            assert done["execution"]["saved_tool"]["single_use"]
+            assert (await publication(client, done))["single_use"]
         else:
             done = await save(client, model)
         try:
@@ -118,9 +119,15 @@ async def test_only_review_describes_unattended_rewrite(monitored, model, level_
             assert status["tools_to_review"] == status["unattended_report"]["tools_to_review"]
             review = await call(client, "review_tools")
             assert "condensed version is pending" in review["text"]
-            model.turns.append(reply(**APPROVE))
+            if every:
+                model.turns.append(reply(**APPROVE))
             again = await call(client, "call", tool=NAME, params={}, expect=LEVELS_UNCHANGED)
             assert again["execution"]["success"] and again["autonomous"]
+            if every:
+                assert again["monitor_reviewed"] and len(model.requests) == 2
+            else:
+                assert again["monitor"] == "template_approved" and len(model.requests) == 1
+                assert again["monitor_evidence_id"] == done["execution"]["evidence_id"]
             assert brief(model.requests[-1])["code"] == cards.numbered_code(args["code"])
             model.turns.extend([rewrite(), reply(**APPROVE)])
         finally:

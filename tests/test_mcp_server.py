@@ -101,6 +101,7 @@ async def connect(host, elicit=None, *, settle=True):
         try:
             callback = ask_each_then(elicit) if elicit else None
             async with ClientSession(*client_streams, elicitation_callback=callback, read_timeout_seconds=10) as client:
+                client.test_host = host
                 await client.initialize()
                 if settle and host.chat_approval:
                     await start_ask(client)

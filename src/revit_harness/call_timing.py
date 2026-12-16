@@ -12,6 +12,27 @@ ENTRY_PHASES = ("prepare", "gate", "dispatch", "validate")
 _active = ContextVar("call_timing", default=None)
 _parent = ContextVar("timing_parent", default=(None, None))
 _entry = ContextVar("timing_entry", default=None)
+activity = ContextVar("call_activity", default=None)
+
+
+@dataclass(eq=False)
+class Activity:
+    """One invocation, shared with its service producer even when tracing is disabled."""
+    tool: str
+    started: float
+    session_id: str | None = None
+    stage: str = "queued"
+
+    def row(self, now):
+        row = dict(tool=self.tool, stage=self.stage, elapsed_ms=max(0, int((now - self.started) * 1000)))
+        if self.session_id:
+            row["session_id"] = self.session_id
+        return row
+
+
+def set_stage(stage):
+    if call := activity.get():
+        call.stage = stage
 
 
 @dataclass
@@ -146,10 +167,15 @@ class ExecutionTiming:
             cls.current.reset(token)
 
     @classmethod
+    @contextmanager
     def rpc(cls):
         observed = cls.current.get()
         if observed is None:
-            return nullcontext()
+            yield
+            return
         name = "dispatch" if observed.dispatching else "validate"
         observed.dispatching = False
-        return phase(name)
+        with phase(name):
+            yield
+        if observed.writing and name == "dispatch":
+            set_stage("verify")

@@ -74,7 +74,7 @@ def outcome(harness, session, turn_events, *, redactor) -> dict:
         elif event.name == "execution":
             result[event.name] = event.data
             saved = event.data.get("saved_tool") if isinstance(event.data, dict) else None
-            if isinstance(saved, dict) and saved.get("saved") is True:
+            if isinstance(saved, dict) and (saved.get("saved") or saved.get("state") == "saving"):
                 result["new_tools"] = [review_summary(saved)]
         elif event.name == "no_tool_fits":
             result.update(no_tool_fits=True, nearest_tools=event.data["nearest_tools"],

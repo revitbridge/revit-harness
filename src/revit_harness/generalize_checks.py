@@ -375,8 +375,10 @@ async def verify(job):
         job.check = "monitor"
         await job.enter("reviewing")
         brief["new_result"] = dry
-        review, cause = await monitor.ask("review", brief, session_id=job.sid, turn=job.turn, budget=job.budget,
-                                          profile=job.profile, label=job.label, kind="generalize")
+        async with job.monitor_slots.slot():
+            job.check_cancelled()
+            review, cause = await monitor.ask("review", brief, session_id=job.sid, turn=job.turn, budget=job.budget,
+                                              profile=job.profile, label=job.label, kind="generalize")
         if review is None or review.verdict != "approve":
             if cause in ("brief_too_large", "output_cut", "provider_error", "timeout", "malformed"):
                 raise Failed({"timeout": "provider_error", "malformed": "invalid_reply"}.get(cause, cause))

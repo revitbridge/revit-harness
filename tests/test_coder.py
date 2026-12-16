@@ -22,7 +22,7 @@ from tests.test_mcp_route import READ, READ_MARKER, large_view_list
 from tests.test_mcp_server import LEVEL_FORM, anyio_backend, connect, server
 from tests.test_planner_budget import stall
 from tests.test_turn_context import IMAGE, settings
-from tests.test_write_code import ARGS, call, checked, compiling, ran, tool_names
+from tests.test_write_code import ARGS, call, checked, compiling, ran, tool_names, publication
 
 
 BRIEF = "Count levels in the project and return the requested label with that count."
@@ -158,9 +158,9 @@ async def test_coder_uses_same_card_approval_save_and_review(server, models_file
         status = await call(client, "status")
         assert status["roles"]["coder"] == {"entry": "writer", "model": "writer-model", "key": "set"}
         done = await call(client, "confirm", session_id=result["session_id"])
-        assert done["execution"]["saved_tool"]["review"] == "pending" and len(prompts) == len(ran(revit)) == 1
+        assert (await publication(client, done))["review"] == "pending" and len(prompts) == len(ran(revit)) == 1
         assert host.h.ports.revit.store.load(ARGS["name"]).code_template == ARGS["code"]
-        assert (await call(client, "status"))["tools_to_review"] == done["new_tools"]
+        assert (await call(client, "status"))["tools_to_review"] == [{"name": ARGS["name"], "description": ARGS["description"]}]
         assert (await call(client, "review_tools"))["kept"] == [ARGS["name"]]
     row, = [r for r in Ledger().recent() if r["action"] == "execute_code"]
     assert row["confirmed_by"] == "designer:mcp"

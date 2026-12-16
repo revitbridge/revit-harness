@@ -50,6 +50,8 @@ def discard_action(row):
 def review_summary(row, *, review=False):
     result = {key: row[key] for key in ("name", "description", "single_use", "changed_from",
                                         "oversize", "size", "generalized", "limits", "scene_default") if key in row}
+    if row.get("state") == "saving":
+        result["state"] = "saving"
     if review and "rewrite" in row:
         result["rewrite"] = row["rewrite"]
     if row.get("changed_from"):

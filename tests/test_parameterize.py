@@ -13,7 +13,7 @@ from tests.test_mcp_server import anyio_backend, connect, server
 from tests.test_monitor import APPROVE, brief, monitored, reply
 from tests.test_probe import TITLE, dry_runs
 from tests.test_write_batch import card_ids
-from tests.test_write_code import ARGS, LEVELS_UNCHANGED, MARK, call, checked, compiling, level_counts, ran
+from tests.test_write_code import ARGS, LEVELS_UNCHANGED, MARK, call, checked, compiling, level_counts, ran, publication
 
 
 BODY = ('// ' + MARK + ' 7777 "comment"\n'
@@ -72,7 +72,7 @@ async def test_rendered_defaults_are_the_only_executed_body(monitored, model, re
             assert (await call(client, "confirm", **ids))["code"] == "autonomy_ready"
             done = await call(client, "confirm", **ids, **AUTO)
         assert "execution" in done, done
-        saved = done["execution"]["saved_tool"]
+        saved = await publication(client, done)
         names = [p["name"] for p in PARAMS if p["type"] != "bool"]
         assert saved["parameterized"] == {"added": names, "left": 1} and "single_use" not in saved
         assert len(model.requests) == 1 + (route != "personal")
@@ -108,7 +108,7 @@ async def test_save_mapping_recovers_on_one_retry_without_replaying_write(monito
     model.turns.extend([{"hang": True}, reply(parameters=PARAMS, leave=[])])
     async with connect(host, accepting([])) as client:
         done = await call(client, "code", **REQUEST)
-        assert done["execution"]["saved_tool"]["parameterized"]["left"] == 1
+        assert (await publication(client, done))["parameterized"]["left"] == 1
         assert len(ran(revit)) == 1 and len(model.requests) == 2
         assert model.requests[0] == model.requests[1]
         assert [r["outcome"] for r in host.trace.rows] == ["timeout", "ok"]
@@ -163,7 +163,7 @@ async def test_invalid_mapping_is_discarded_whole(monitored, model, compiling, r
     model.turns.extend([text_turn("No mapping") if kind == "unavailable" else turn] * (2 if kind == "timeout" else 1))
     async with connect(host, accepting([])) as client:
         done = await call(client, "code", **REQUEST)
-        saved = done["execution"]["saved_tool"]
+        saved = await publication(client, done)
         assert saved["saved"] and "single_use" not in saved and "parameterized" not in saved
         assert len(checked(revit)) == (2 if kind == "compile" else 1)
         assert len(model.requests) == (2 if kind == "timeout" else 1)
@@ -183,7 +183,7 @@ async def test_partial_mapping_preserves_single_use_id(monitored, model, compili
     async with connect(host, accepting([])) as client:
         args = dict(REQUEST, code="var id = new ElementId({source});\n" + BODY,
                     parameters=[dict(name="source", type="int", default=42)])
-        saved = (await call(client, "code", **args))["execution"]["saved_tool"]
+        saved = await publication(client, await call(client, "code", **args))
         assert saved["single_use"] and saved["parameterized"]["left"] == len(left) + 1
         assert (await call(client, "tools", query=NAME))["tools"][0]["single_use"]
 
@@ -197,7 +197,7 @@ async def test_fixed_id_and_unrelated_literal(monitored, model, compiling, keep_
     params = [param("levelName", "string", 1)] if keep_id else []
     model.turns.append(reply(parameters=params, leave=[] if keep_id else [1]))
     async with connect(host, accepting([])) as client:
-        saved = (await call(client, "code", **args))["execution"]["saved_tool"]
+        saved = await publication(client, await call(client, "code", **args))
         assert ("parameterized" in saved) == keep_id
         assert saved["single_use"]
 
@@ -215,7 +215,7 @@ async def test_replacement_rechecks_enriched_declaration(monitored, model, level
                                          param("bonus", "int", 2)], leave=[]))
     async with connect(host, accepting([])) as client:
         done = await call(client, "code", **args)
-        saved = done["execution"]["saved_tool"]
+        saved = await publication(client, done)
         assert saved["replaced"] and (folder / f"{NAME}@1.0.0.yaml").read_bytes() == original
         data = brief(model.requests[0])
         assert data["declared"] == ["prefix", "factor", "offset"] and len(data["candidates"]) == 2
@@ -248,7 +248,7 @@ async def test_planner_save_reuses_existing_argument_binding(monitored, model, c
     async with connect(host, accepting([])) as client:
         pending = await call(client, "request", message=ARGS["task"])
         done = await call(client, "confirm", **card_ids(pending))
-        assert done["execution"]["saved_tool"]["parameterized"] == {"added": ["count"], "left": 0}
+        assert (await publication(client, done))["parameterized"] == {"added": ["count"], "left": 0}
         first, saved = (r["params"] for r in checked(revit))
         assert first["code"] == saved["code"] and "(string)parameters[0]" in saved["code"]
         assert saved["parameters"] == [outline, 42] and first["parameters"] == [outline]

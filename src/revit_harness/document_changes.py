@@ -249,14 +249,14 @@ _evidence = ContextVar("document_state_evidence", default=None)
 
 
 @contextmanager
-def state_evidence(state, basis, *, snapshot_age=None, batch=None, notes=()):
+def state_evidence(state, basis, *, snapshot_age=None, batch=None, notes=(), review=None):
     meta = {}
     if isinstance(state, DocumentStamp):
         meta["document_state"] = dict(watch_id=state.watch_id, document_id=state.document_id,
                                       change_seq=state.change_seq, basis=basis)
     if snapshot_age is not None:
         meta["document_basis"] = {"source": "snapshot", "age_seconds": snapshot_age}
-    token = _evidence.set((meta, batch, notes))
+    token = _evidence.set((meta, batch, notes, review))
     try:
         yield
     finally:
@@ -289,8 +289,9 @@ def append_batch_record(ledger, record, batch, notes=()):
 
 
 class _DocumentLedger:
-    def __init__(self, ledger, meta, batch, notes):
+    def __init__(self, ledger, meta, batch, notes, review):
         self.ledger = ledger
+        self.review = review
         self.meta = meta
         self.batch = batch
         self.notes = notes
@@ -299,7 +300,9 @@ class _DocumentLedger:
     def append(self, record):
         if self.meta:
             record = {**record, "document": {**(record.get("document") or {}), **self.meta}}
-        if self.batch or self.notes:
+        if self.review:
+            record = {**record, **self.review}
+        if self.batch or self.notes or self.review:
             return append_batch_record(self.ledger, record, self.batch, self.notes)
         return self.ledger.append(record)
 

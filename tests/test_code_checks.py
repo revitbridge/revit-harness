@@ -11,7 +11,7 @@ from tests.fake_revit import FakeRevit
 from tests.test_grants_and_review import relay
 from tests.test_mcp_server import anyio_backend, connect, server
 from tests.test_monitor import APPROVE, REJECT, brief, monitored, reply
-from tests.test_write_code import ARGS, DELETING, MARK, accepting, call, checked, compiling, ran
+from tests.test_write_code import ARGS, DELETING, MARK, accepting, call, checked, compiling, ran, publication
 
 
 EXPECT = [{"category": "OST_Walls", "added": 2}, {"category": "OST_Doors", "deleted": 1},
@@ -132,7 +132,7 @@ async def test_expect_surrounds_one_approved_write(server, compiling, revit, mis
             assert retry["code"] == "not_ready" and len(ran(revit)) == 1
         else:
             assert result["state"] == "answered" and "passed" in result["text"] and "no check" not in result["text"]
-            assert receipt["saved_tool"]["saved"] and port.store.load(ARGS["name"])
+            assert (await publication(client, result))["saved"] and port.store.load(ARGS["name"])
             assert port.new_tools.pending()[0]["name"] == ARGS["name"]
 
 
@@ -242,7 +242,7 @@ async def test_single_use_review_inspection_keep_and_duplicate_guard(server, com
                 description="Isolates a proprietary fixture.", code="// LabelMarker\nreturn document.GetElement(new ElementId({id}));")
     async with connect(host, accepting([])) as client:
         done = await call(client, "code", **args)
-        assert done["execution"]["success"] and done["new_tools"][0]["single_use"] is True
+        assert done["execution"]["success"] and (await publication(client, done))["single_use"] is True
     port = host.h.ports.revit
     row, = port.new_tools.pending()
     assert row["single_use"] is True and port.new_tools.single_use()[args["name"]] == row["code_sha256"]

@@ -1043,7 +1043,9 @@ def report(receipt, session):
     saved = receipt.get("saved_tool")
     if saving and isinstance(saved, dict):
         tool = one_line(saved.get("name"), 160)
-        if saved.get("saved") is not True:
+        if saved.get("state") == "saving":
+            lines.append(f"正在保存工具 {tool}" if zh else f"Saving tool {tool} for review.")
+        elif saved.get("saved") is not True:
             lines.append((f"未保存为工具 {tool}: " if zh else f"Not saved as tool {tool}: ") + one_line(saved.get("error"), 240))
         elif saved.get("review") == "pending":
             lines.append(f"新工具: 已保存为工具 {tool}，待你确认是否保留" if zh else

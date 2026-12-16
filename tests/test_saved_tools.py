@@ -15,7 +15,7 @@ from tests.test_mcp_server import anyio_backend, connect, server
 from tests.test_monitor import APPROVE, brief, monitored, reply
 from tests.test_parameterize import param
 from tests.test_unattended_code import save
-from tests.test_write_code import call, checked, compiling, level_counts, ran
+from tests.test_write_code import call, checked, compiling, level_counts, ran, publication
 
 
 @pytest.mark.parametrize("opaque", ['"a || b"', "'|'", '/* || */', '$"{x || y}"', '@"hello || world"'])
@@ -87,7 +87,7 @@ async def test_mapping_decodes_escaped_name_and_filters_noise(monitored, model, 
             'throw new InvalidOperationException("Wrong type"); return name;')
     model.turns.append(reply(parameters=[param("typeName", "string", 1)], leave=[]))
     async with connect(host, accepting([])) as client:
-        await call(client, "code", **dict(ARGS, code=code, parameters=[]))
+        await publication(client, await call(client, "code", **dict(ARGS, code=code, parameters=[])))
         assert [r["text"] for r in brief(model.requests[0])["candidates"]] == ['"floor-150mm"']
         assert '"{typeName}"' in host.h.ports.revit.store.load(NAME).code_template
         assert (await call(client, "status"))["tool_changes"][0]["parameterization"] == "applied"
@@ -221,7 +221,7 @@ async def test_pending_row_write_retries_or_removes_pack(server, level_counts, m
 
     monkeypatch.setattr(port.new_tools, "add", fail)
     async with connect(host, accepting([])) as client:
-        saved = (await call(client, "code", **ARGS))["execution"]["saved_tool"]
+        saved = await publication(client, await call(client, "code", **ARGS))
         assert attempts == [True, True] and saved["saved"] != persistent
         assert bool(port.store.path_of(NAME)) == bool(port.new_tools.pending()) == (not persistent)
 

@@ -13,7 +13,7 @@ from tests.test_parameterize import param
 from tests.test_probe import TITLE, dry_runs
 from tests.test_unattended_code import save
 from tests.test_write_batch import card_ids
-from tests.test_write_code import ARGS, LEVELS_UNCHANGED, call, checked, compiling, level_counts, ran
+from tests.test_write_code import ARGS, LEVELS_UNCHANGED, call, checked, compiling, level_counts, ran, publication
 
 
 # The saved caller with the three monitor substitutions undone.
@@ -73,7 +73,7 @@ async def test_circuit_options_are_not_scene_inputs(monitored, model, level_coun
     async with connect(host) as client:
         await unattended(client)
         result = await save(client, model, args, following=[mapping])
-        saved = result["execution"]["saved_tool"]
+        saved = await publication(client, result)
         assert "parameterized" not in saved and saved["scene_default"] == flags
         assert len(checked(revit)) == 1
         review, proposal = map(brief, model.requests)
@@ -104,7 +104,7 @@ async def test_material_survives_rejected_factor(monitored, model, compiling, re
     model.turns.append(reply(parameters=[param("divisor", "int", 2), param("material", "string", 1)], leave=[]))
     async with connect(host, accepting([])) as client:
         done = await call(client, "code", **dict(ARGS, code=code, parameters=[]))
-        assert done["execution"]["saved_tool"]["parameterized"] == {"added": ["material"], "left": 1}
+        assert (await publication(client, done))["parameterized"] == {"added": ["material"], "left": 1}
         change, applied = (await call(client, "status"))["tool_changes"]
         assert change["parameterization"] == "applied"
         assert change["parameterization_dropped"] == [{"name": "divisor", "ground": "arithmetic"}]
@@ -182,7 +182,7 @@ return TilingCheck(regions.parts, regions.outline);"""
         stale = await call(client, "confirm", session_id=ids["session_id"], card_id=spec.spec_hash(), designer_reply="yes")
         assert "execution" not in stale and not ran(revit)
         done = await call(client, "confirm", **ids, designer_reply="yes")
-        assert done["execution"]["saved_tool"]["saved"] and "uses_added" not in done
+        assert (await publication(client, done))["saved"] and "uses_added" not in done
         assert expected.code in ran(revit)[0]["params"]["code"]
         assert host.h.ports.revit.store.load(ARGS["name"]).uses == expected.pins
         assert (await call(client, "status"))["helpers_used"] == dict.fromkeys(expected.pins, 1)
@@ -291,7 +291,7 @@ async def test_drops_whole_mixed_group_and_reports_first_five(monitored, model, 
     params = [param("material", "string", 1, 2), *(param("flag" + str(i), "bool", i) for i in range(3, 8))]
     model.turns.append(reply(parameters=params, leave=[]))
     async with connect(host, accepting([])) as client:
-        await call(client, "code", **dict(ARGS, code=code, parameters=[]))
+        await publication(client, await call(client, "code", **dict(ARGS, code=code, parameters=[])))
         change, = (await call(client, "status"))["tool_changes"]
         assert change["parameterization"] == "nothing_to_add"
         assert change["parameterization_dropped"] == [

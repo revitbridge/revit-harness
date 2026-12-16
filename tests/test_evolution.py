@@ -6,6 +6,7 @@ from tests.test_mcp_server import anyio_backend, connect, server
 from tests.test_monitor import APPROVE, IDENTITY, REJECT, brief, monitored, reply
 from tests.test_write_batch import card_ids
 from tests.test_write_code import (
+    publication,
     ARGS, DELETING, LEVEL_DELETED, LEVELS_UNCHANGED, MARK, call, checked, compiling, level_counts, ran,
 )
 
@@ -40,9 +41,9 @@ async def test_kept_replacement_after_verification_and_review(server, level_coun
         assert path.read_bytes() == old and not folder.exists() and len(checked(revit)) == 1 and not ran(revit)
         done = await call(client, "confirm", **card_ids(held), designer_reply="Once")
         assert done["checks"][0]["passed"] and len(ran(revit)) == 1
-        saved = done["execution"]["saved_tool"]
+        saved = await publication(client, done)
         assert saved["saved"] and saved["changed_from"] == "1.0.0" and saved["version"] == "1.1.0", saved
-        assert saved["keep_ended"] and "keep ended" in done["text"]
+        assert saved["keep_ended"] and "saving" in done["text"].lower()
         assert (folder / f"{NAME}@1.0.0.yaml").read_bytes() == old
         tool = port.store.load(NAME)
         assert tool.code_template == args["code"] and tool.source_query == TASK
@@ -146,7 +147,7 @@ async def test_prune_only_this_tool(server, level_counts):
     async with connect(host, accepting([])) as client:
         for n in range(7):
             done = await call(client, "code", **dict(EXTEND, code=EXTEND["code"] + f" // edit {n}"))
-            assert done["execution"]["saved_tool"]["version"] == f"1.{n + 1}.0"
+            assert (await publication(client, done))["version"] == f"1.{n + 1}.0"
     assert {file.name for file in folder.iterdir()} == {unrelated.name, *(f"{NAME}@1.{n}.0.yaml" for n in range(2, 7))}
     assert len(port.new_tools.pending()) == 1
 
@@ -158,7 +159,7 @@ async def test_replacement_with_fixed_targets_becomes_single_use(server, level_c
     args = dict(DELETING, name=NAME, replaces=NAME, expect=LEVEL_DELETED)
     async with connect(host, accepting([])) as client:
         done = await call(client, "code", **args)
-        saved = done["execution"]["saved_tool"]
+        saved = await publication(client, done)
         assert saved["replaced"] and saved["single_use"]
         assert port.new_tools.pending()[0]["single_use"]
         assert (await call(client, "tools", query=NAME))["tools"][0]["single_use"]
@@ -192,7 +193,7 @@ async def test_monitor_relations_use_same_gate(monitored, model, revit, level_co
             assert len(checked(revit)) == int(relation == "reject")
             assert not identities()
             return
-        assert identities() == [IDENTITY] and done["execution"]["saved_tool"]["saved"]
+        assert identities() == [IDENTITY] and (await publication(client, done))["saved"]
         assert done["usage"][0]["calls"] == 2
         assert brief(model.requests[1])["operation"] == "review"
         assert (path.read_bytes() == old) == (relation in ("new", "different_name"))
@@ -213,7 +214,7 @@ async def test_english_threshold_and_source_query(server, compiling, revit):
             assert result["code"] == "invalid_args" and "English" in result["text"]
         assert not checked(revit)
         done = await call(client, "code", **dict(ARGS, task=TASK, description="abcdefghi墙"))
-        assert done["execution"]["saved_tool"]["saved"]
+        assert (await publication(client, done))["saved"]
         assert host.h.ports.revit.store.load(NAME).source_query == TASK
         assert (await call(client, "status"))["tool_changes"] == [{"event": "saved", "name": NAME, "state": "stored", "parameterization": "nothing_to_add"}]
 
@@ -223,7 +224,7 @@ async def test_change_history_records_quarantine_and_single_use(server, compilin
     original = revit.handler
     async with connect(host, accepting([])) as client:
         done = await call(client, "code", **DELETING)
-        assert done["execution"]["saved_tool"]["single_use"]
+        assert (await publication(client, done))["single_use"]
         port, _, _ = install(host)
 
         def fail(request):
@@ -253,7 +254,7 @@ async def test_discard_replacement_uses_last_kept_bytes(server, level_counts, pr
     async with connect(host, accepting([])) as client:
         for i in range(7 if prior == "kept" else 3):  # exercise archive pruning while the keep is pinned
             done = await call(client, "code", **dict(EXTEND, code=EXTEND["code"] + f" // {i}"))
-            assert done["execution"]["saved_tool"]["saved"]
+            assert (await publication(client, done))["saved"]
             if i == 0 and prior == "two_keeps":
                 port.new_tools.trust(port.store, NAME, pending=port.new_tools.pending()[0])
                 version, original = "1.1.0", path.read_bytes()
@@ -288,5 +289,5 @@ async def test_considered_overrides_same_once_without_another_comparison(monitor
         assert first["code"] == "duplicate_code"
         args["considered"] = [*args["considered"], f"{NAME}: this needs an extra offset for the count"]
         result = await call(client, "code", **args)
-        assert result["execution"]["saved_tool"]["saved"] and path.read_bytes() == old
+        assert (await publication(client, result))["saved"] and path.read_bytes() == old
         assert [brief(r)["operation"] for r in model.requests] == ["relation", "review"]

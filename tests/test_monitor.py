@@ -22,7 +22,7 @@ from tests.test_mcp_server import anyio_backend, connect, server
 from tests.test_project_grants import URI, choose, designer
 from tests.test_tool_search import pack
 from tests.test_write_batch import card_ids, entries, floors
-from tests.test_write_code import ARGS, DELETING, LEVELS_UNCHANGED, call, checked, compiling, level_counts, ran
+from tests.test_write_code import ARGS, DELETING, LEVELS_UNCHANGED, call, checked, compiling, level_counts, ran, publication
 
 pytestmark = pytest.mark.anyio
 APPROVE = {"verdict": "approve", "reason": REASON}
@@ -62,6 +62,34 @@ def brief(request):
         question = content.split("\n", 1)[1]
         assert question.endswith("?") and question in request["messages"][0]["content"]
     return data
+
+
+@pytest.mark.parametrize("operation", ["relation", "select", "parameterize"])
+async def test_long_monitor_explanations_are_redacted_then_trimmed(monitored, model, operation):
+    host = monitored()
+
+    def data(value):
+        return {
+            "relation": dict(relation="new", tool=None, why=value),
+            "select": dict(none_fit=False, picks=[dict(name="levels", why=value)]),
+            "parameterize": dict(parameters=[dict(name="height", type="int", unit="", description=value,
+                                                   candidates=[1])], leave=[]),
+        }[operation]
+
+    crossing = "x" * 490 + FAKE_KEY + "y" * 100
+    parsed = monitor.REQUESTS[operation][0].model_validate(data(crossing), context=monitor.Redactor(FAKE_KEY))
+    assert parsed.model_dump() == data("x" * 490 + "[redacted]")
+    model.turns.extend(reply(**data(value)) for value in ("short", "x" * 600, ""))
+    async with host.h.bound():
+        for expected in ("short", "x" * 500):
+            answer, cause = await monitor.ask(operation, {"catalogue": []})
+            assert cause is None and answer.model_dump() == data(expected)
+        assert await monitor.ask(operation, {"catalogue": []}) == (None, "malformed")
+    assert [r.get("trimmed", False) for r in host.trace.rows] == [False, True, False]
+    schema = model.requests[0]["tools"][0]["function"]["parameters"]
+    if operation != "relation":
+        schema = schema["$defs"]["Pick" if operation == "select" else "Parameter"]
+    assert schema["properties"]["description" if operation == "parameterize" else "why"]["maxLength"] == 500
 
 
 async def test_roles_budget_first_derived_and_plain_write(monitored, model, tmp_path, revit):
@@ -295,7 +323,7 @@ async def test_reask_has_own_usage_and_one_execution(monitored, model, tmp_path,
     model.turns.extend([fail, reply(**APPROVE), reply(**REJECT)])
     async with connect(host, accepting([])) as client, connect(host) as other:
         assert (await call(client, "status"))["monitor"] == dict.fromkeys(
-            ["calls", "approvals", "rejections", "questions", "timeouts", "reasks", "trimmed", "median_ms", "max_ms"], 0)
+            ["calls", "approvals", "rejections", "questions", "timeouts", "reasks", "trimmed", "median_ms", "max_ms", "skipped"], 0)
         done = await call(client, "call", **DERIVED)
         assert done["monitor_reviewed"] and done["execution"]["success"]
         assert done["usage"][0]["calls"] == 2 and done["usage"][0]["output"] is None
@@ -310,7 +338,7 @@ async def test_reask_has_own_usage_and_one_execution(monitored, model, tmp_path,
         assert len(model.requests) == 3 and identities() == [IDENTITY]
         times = [r["ms"] for r in host.trace.rows]
         expected = dict(calls=3, approvals=1, rejections=1, questions=0, timeouts=int(failure == "timeout"), reasks=1,
-                        trimmed=0, median_ms=median(times), max_ms=max(times))
+                        trimmed=0, median_ms=median(times), max_ms=max(times), skipped=0)
         assert (await call(other, "status"))["monitor"] == expected
         assert (await call(client, "status", session_id=done["session_id"]))["monitor"] == expected
 
@@ -332,7 +360,7 @@ async def test_live_chat_stream_reschedules_the_asyncio_timeout(monitored, model
     assert not cause and answer.verdict == "approve" and len(host.trace.rows) == 1
 
 
-async def test_approval_usage_includes_timed_out_save_mapping(monitored, model, level_counts, revit):
+async def test_approval_usage_separates_timed_out_save_mapping(monitored, model, level_counts, revit):
     host = monitored(no_generalize=True)
     host.grants.add("*")
     now = 0
@@ -352,6 +380,9 @@ async def test_approval_usage_includes_timed_out_save_mapping(monitored, model, 
                           expect=LEVELS_UNCHANGED)
         assert done["monitor_reviewed"] and len(ran(revit)) == 1
         grouped, = done["usage"]
+        assert grouped["calls"] == 1 and grouped["ms"] == 6000 and grouped["output"] == 20
+        await publication(client, done)
+        grouped, = host.trace.totals(done["session_id"])
         assert grouped["calls"] == 3 and grouped["ms"] == 46_000 and grouped["output"] is None
         assert [(r["operation"], r["outcome"], r["output"]) for r in host.trace.rows] == [
             ("review", "approve", 20), ("parameterize", "timeout", None), ("parameterize", "timeout", None)]
