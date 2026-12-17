@@ -109,21 +109,28 @@ def qualify(spec, tool):
     return (source.code, values, expected), None
 
 
-def measured_reason(reply, expected, document):
+def measured_reason(reply, expected, document, *, preparing=False):
     counts = change_counts(reply.get("changes"))
     for field in ("deleted", "modified"):
-        if counts[field] != 0:
-            return field if counts[field] else "unknown_counts"
-    if not counts["added"]:
-        return "no_additions" if counts["added"] == 0 else "unknown_counts"
+        if counts[field] is None:
+            return "unknown_counts"
+        if counts[field] and not preparing:
+            return field
+    if counts["added"] is None:
+        return "unknown_counts"
+    # Preparation checks signed deltas even for a modification or deletion.
+    # Only positive deltas contribute to the expected addition breakdown.
+    wanted = {item["category"]: max(0, item["expected"]) for item in expected}
+    total = sum(max(0, item["expected"]) for item in expected)
+    if not counts["added"] and (total or not preparing):
+        return "no_additions"
     result = reply.get("result")
     payload = result if isinstance(result, dict) else {}
-    if (payload.get("Changed") or payload.get("HarnessDocument", reply.get("document_id")) != document
+    if (payload.get("Changed") or preparing and "HarnessDocument" not in payload
+            or payload.get("HarnessDocument", reply.get("document_id")) != document
             or reply.get("document_id", document) != document):
         return "document_changed"
     before, after = payload.get("Before", reply.get("before")), payload.get("After", reply.get("after"))
-    wanted = {item["category"]: item["expected"] for item in expected}
-    total = sum(item["expected"] for item in expected)
     if counts["added"] > total:
         return "unexpected_additions"
     added = reply["changes"]["added"]
@@ -146,7 +153,7 @@ def measured_reason(reply, expected, document):
                 return "unexpected_additions"
     if before is None or after is None:
         return "expect_unverified"
-    if counts["added"] < total:
+    if counts["added"] < total or counts["deleted"] < sum(max(0, -item["expected"]) for item in expected):
         return "expect_mismatch"
     for i, item in enumerate(expected):
         def sample(rows):
@@ -157,6 +164,11 @@ def measured_reason(reply, expected, document):
         first, last = sample(before), sample(after)
         if type(first) is not int or type(last) is not int or last - first != item["expected"]:
             return "expect_mismatch"
+
+
+async def measured_callback(spec, code, expected):
+    queries = [await count_query(spec, cfg) for cfg in expected]
+    return callback(code, expected=spec.snapshot_document_id, counts=queries)
 
 
 async def measure(host, state, spec, tool, candidate):
@@ -170,8 +182,7 @@ async def measure(host, state, spec, tool, candidate):
     if not run:
         return "dry_run_unavailable"
     code, values, expected = candidate
-    queries = [await count_query(spec, cfg) for cfg in expected]
-    guarded = callback(code, expected=spec.snapshot_document_id, counts=queries)
+    guarded = await measured_callback(spec, code, expected)
     threshold = state.after.threshold()
     measured = await rollback_run(host, state, tool, run, guarded, values, "review_dry_run")
     if isinstance(measured, str):

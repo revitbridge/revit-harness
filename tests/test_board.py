@@ -1,16 +1,109 @@
 """Public progress on an in-memory MCP session."""
 import asyncio
 import json
+from types import SimpleNamespace
 
 import pytest
+from mcp import types
+from mcp.client import Client
 
 from revit_harness import board, monitor
+from revit_harness.errors import ApiError
 from tests.test_grants_and_review import accepting
-from tests.test_mcp_server import anyio_backend, connect, server
-from tests.test_monitor import APPROVE, monitored
+from tests.test_mcp_server import anyio_backend, connect, server, start_ask
+from tests.test_monitor import APPROVE, DERIVED, monitored
 from tests.test_write_code import ARGS, LEVELS_UNCHANGED, call, compiling, level_counts, publication
 
 pytestmark = pytest.mark.anyio
+
+
+@pytest.mark.parametrize("reason", [None, "ask_in_chat", "autonomy_ready"])
+def test_pending_card_is_not_an_execution_failure(reason):
+    b = board.Board(lambda: 0)
+    confirm = dict(allowed=not reason)
+    if reason:
+        confirm["reason"] = reason
+    b.finish(b.start("tool"), dict(state="card", card=dict(confirm=confirm)))
+    row, = b.snapshot(0)["done"]
+    assert row == dict(id="c1", tool="tool", ok=False, code=reason or "card")
+
+
+async def test_input_request_is_recorded_on_board(server):
+    host = server()
+    async with Client(host.server, mode="2026-07-28", elicitation_callback=accepting([])) as client:
+        await start_ask(client)
+        reply = await client.session.call_tool("harness_call", DERIVED, allow_input_required=True)
+        assert isinstance(reply, types.InputRequiredResult)
+        row, = (await call(client, "state"))["done"]
+        assert not row["ok"] and row["code"] == "input_required"
+        assert (await call(client, "result", id=row["id"]))["code"] == "input_required"
+
+
+async def test_summary_error_releases_dependents(monkeypatch):
+    b = board.Board(lambda: 0)
+    first = b.start("tool")
+    second = b.start("other", after=[first.id])
+
+    def broken(*args):
+        raise ValueError("bad summary")
+
+    monkeypatch.setattr(board, "summary", broken)
+    with pytest.raises(ValueError, match="bad summary"):
+        b.finish(first, {})
+    assert first.completion.event.is_set()
+    with pytest.raises(ApiError, match="did not succeed"):
+        await second.check_dependencies()
+
+
+async def test_shutdown_releases_board_and_result_waits():
+    b = board.Board(lambda: 0)
+    call_id = b.start("tool").id
+    seq = b.seq
+
+    def wait():
+        return asyncio.gather(b.read(seq, 60), b.result(call_id, 120))
+
+    pending = wait()
+    await asyncio.sleep(0)
+    assert not pending.done()
+    await b.shutdown()
+    for snapshot, result in await asyncio.wait_for(asyncio.gather(pending, wait()), 1):
+        assert snapshot["seq"] == seq and result == dict(id=call_id, finished=False)
+
+
+def test_board_keeps_recent_samples_and_changed_tools():
+    now = 0
+    b = board.Board(lambda: now)
+    for i in range(205):
+        c = b.start("tool")
+        now += i
+        b.finish(c, {})
+    assert list(b.samples["queued"]) == list(range(5, 205))
+    for i in range(100):
+        b.touch(f"tool_{i}")
+    b.touch("tool_0", ran=True)
+    b.touch("tool_1")
+    b.touch("newest")
+    assert len(b.tools) == 100 and "tool_1" not in b.tools
+    assert list(b.tools)[-2:] == ["tool_0", "newest"]
+
+
+async def test_slot_changes_do_not_wake_board_waiters():
+    b = board.Board(lambda: 0)
+    state = SimpleNamespace(mode=SimpleNamespace(name="ask"), after=SimpleNamespace(status=lambda host: {"enabled": True}))
+    host = SimpleNamespace(monitor_slots=SimpleNamespace(free=4))
+    b.sync(state, host)
+    seq = b.seq
+    waiter = asyncio.create_task(b.read(seq, 5))
+    await asyncio.sleep(0)
+    host.monitor_slots.free = 3
+    b.sync(state, host)
+    await asyncio.sleep(0)
+    assert not waiter.done() and b.seq == seq
+    assert b.snapshot(seq)["gates"]["review_slots_free"] == 3
+    state.mode.name = "unattended"
+    b.sync(state, host)
+    assert (await asyncio.wait_for(waiter, 1))["seq"] == seq + 1
 
 
 def test_board_bounds_retention_priority_and_stage_estimates():

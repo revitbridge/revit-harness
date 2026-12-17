@@ -4,6 +4,18 @@
 
 ### Changed
 
+- `harness_code` with `prepare: true` now requires `expect` and checks the
+  defaults during rollback. Failed checks prevent publication. Template
+  reuse requires an exact add-only match and token equality at the published
+  defaults. Revocation follows the proposed save name.
+- Calls take their place on arrival. A failed prerequisite now returns
+  `dependency_failed` even when the dependent call could reuse an approval.
+  With `--monitor-parallel 1`, background calls and preparations wait their turn.
+- The board distinguishes pending cards and `input_required` from execution
+  failures. It bounds timing samples and tool history, ends waits at shutdown
+  and ignores changes to `review_slots_free` alone when advancing `seq`.
+- `harness_tools` with `needs` omits tools excluded in the current mode and
+  marks tools still saving. The planning guide covers preparation expectations.
 - A pending user tool can reuse a monitor-approved template with derived
   values when the usual checks pass, including `expect` on every call.
   Results and ledger rows list `derived_unreviewed`. The unattended

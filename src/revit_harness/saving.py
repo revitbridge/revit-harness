@@ -10,6 +10,7 @@ from revit_bridge.capabilities.store import SolidifiedTool
 from revit_harness import template_review, written_code
 from revit_harness.call_timing import Activity
 from revit_harness.cards import unattended_code
+from revit_harness.code_checks import change_counts
 from revit_harness.errors import ApiError
 
 
@@ -33,7 +34,12 @@ class SaveJob:
         self.mode = work.state.mode
         self.revocations = box.get("template_revocations", {}).get(self.name)
         self.after = box.get("after")
-        self.evidence_id = options["execution"].get("evidence_id") if box.get("monitor_approved") or self.after else None
+        approved = box.get("monitor_approved") or self.after
+        if self.prepare_check:
+            # Matching signed deltas allow publication. Reuse also requires additions only.
+            counts = change_counts(options["execution"].get("changes"))
+            approved = approved and counts["added"] and counts["modified"] == counts["deleted"] == 0
+        self.evidence_id = options["execution"].get("evidence_id") if approved else None
         self.gate = Lock()
         self.committing = self.cancelled = False
 

@@ -13,6 +13,8 @@ from revit_harness.write_batch import execution_ok
 
 MAX_OPEN = 8
 HISTORY = 50
+TOOL_LIMIT = 100
+STAGE_SAMPLES = 200
 LIMIT = 3000
 
 
@@ -20,6 +22,10 @@ LIMIT = 3000
 class Completion:
     event: asyncio.Event = field(default_factory=asyncio.Event)
     ok: bool = False
+
+    def require_success(self):
+        if not self.event.is_set() or not self.ok:
+            raise ApiError(409, "dependency_failed", "A required call did not succeed. Nothing was sent.")
 
 
 @dataclass
@@ -33,6 +39,7 @@ class Call:
     after: tuple = ()
     completion: Completion = field(default_factory=Completion)
     dependencies: tuple = ()
+    dependencies_checked: bool = False
     handoff: asyncio.Future | None = None
     accepted: bool = False
     prepare: bool = False
@@ -47,9 +54,8 @@ class Call:
     async def check_dependencies(self):
         for done in self.dependencies:
             await done.event.wait()
-            if not done.ok:
-                raise ApiError(409, "dependency_failed", "A required call did not succeed. Nothing was sent.")
-        self.dependencies = ()
+            done.require_success()
+        self.dependencies_checked = True
 
     def move(self, stage, tool=None):
         if stage != self.stage:
@@ -81,9 +87,18 @@ def summary(call, result):
     ok = execution_ok(receipt) if receipt else bool(entries) and all(e.get("status") == "done" for e in entries)
     if call.prepare:
         ok = result.get("prepared") is True
+    state = result.get("state")
+    pending = state in ("card", "ask_in_chat", "autonomy_ready", "input_required")
+    if pending:
+        ok = False
     row = dict(id=call.id, tool=call.tool, ok=ok)
     if not ok:
-        row["code"] = result.get("code") or "execution_failed"
+        code = result.get("code")
+        if not code and state == "card":
+            confirm = result.get("confirm") or (result.get("card") or {}).get("confirm") or {}
+            if confirm.get("reason") in ("ask_in_chat", "autonomy_ready"):
+                code = confirm["reason"]
+        row["code"] = code or (state if pending else "execution_failed")
     if evidence := receipt.get("evidence_id") or result.get("evidence_id"):
         row["evidence_id"] = evidence
     if verdict := result.get("monitor"):
@@ -107,12 +122,13 @@ class Board:
         self.seq = 0
         self.ids = count(1)
         self.event = asyncio.Event()
+        self.closing = False
         self.calls = {}
         self.done = deque(maxlen=HISTORY)
         self.results = {}
         self.workers = set()
         self.tools = {}
-        self.samples = defaultdict(list)
+        self.samples = defaultdict(lambda: deque(maxlen=STAGE_SAMPLES))
         self.mode = self.gates = None
 
     def changed(self):
@@ -124,9 +140,10 @@ class Board:
     def sync(self, state, host):
         gates = dict(run_first=state.after.status(host)["enabled"], review_slots_free=host.monitor_slots.free,
                      open_calls_max=MAX_OPEN)
-        if gates != self.gates or self.mode != state.mode.name:
-            self.mode, self.gates = state.mode.name, gates
+        # Free slots fluctuate across connections. Sample them without signalling progress.
+        if self.mode != state.mode.name or not self.gates or self.gates["run_first"] != gates["run_first"]:
             self.changed()
+        self.mode, self.gates = state.mode.name, gates
 
     def check_capacity(self):
         if sum(c.accepted for c in self.calls.values()) >= MAX_OPEN:
@@ -141,10 +158,11 @@ class Board:
 
     async def result(self, ident, wait_s):
         done = self.lookup(ident)
-        if not done.event.is_set() and wait_s:
+        if wait_s:
             try:
                 async with asyncio.timeout(wait_s):
-                    await done.event.wait()
+                    while not self.closing and not done.event.is_set():
+                        await self.event.wait()
             except TimeoutError:
                 pass
         if not done.event.is_set():
@@ -153,6 +171,8 @@ class Board:
         return self.results[ident][1].copy()
 
     async def shutdown(self):
+        self.closing = True
+        self.event.set()
         workers = tuple(self.workers)
         for task in workers:
             task.cancel()
@@ -168,13 +188,16 @@ class Board:
     def finish(self, call, result):
         call.measure()
         del self.calls[call.id]
-        row = summary(call, result)
-        call.completion.ok = row["ok"]
-        call.completion.event.set()
-        if len(self.done) == HISTORY:
-            del self.results[self.done[0][1]["id"]]
-        self.results[call.id] = call.completion, result
-        self.done.append((self.changed(), row))
+        row = dict(id=call.id, tool=call.tool, ok=False, code="turn_interrupted")
+        try:
+            row = summary(call, result)
+            call.completion.ok = row["ok"]
+        finally:
+            call.completion.event.set()
+            if len(self.done) == HISTORY:
+                del self.results[self.done[0][1]["id"]]
+            self.results[call.id] = call.completion, result
+            self.done.append((self.changed(), row))
         if call.tool in self.tools and not row["ok"]:
             tool = self.tools[call.tool][1]
             rejected = row.get("monitor") == "reject"
@@ -192,13 +215,15 @@ class Board:
         if not prior or row != prior[1]:
             self.tools.pop(name, None)
             self.tools[name] = self.changed(), row
+            if len(self.tools) > TOOL_LIMIT:
+                del self.tools[next(iter(self.tools))]
 
     async def read(self, since, wait_s):
         target = self.seq if since is None else since
         if wait_s:
             try:
                 async with asyncio.timeout(wait_s):
-                    while self.seq <= target:
+                    while not self.closing and self.seq <= target:
                         await self.event.wait()
             except TimeoutError:
                 pass

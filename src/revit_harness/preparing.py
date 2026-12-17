@@ -4,8 +4,8 @@ import secrets
 from revit_harness import after_review, ports
 from revit_harness.call_timing import set_stage
 from revit_harness.cards import stored_spec
+from revit_harness.code_checks import expected_counts
 from revit_harness.errors import ApiError
-from revit_harness.read_client import callback
 from revit_harness.session import Session
 
 
@@ -37,7 +37,8 @@ async def publish(host, work, spec, session, answer):
     if not run:
         raise ApiError(503, "probe_unavailable", "The bridge cannot dry-run this tool.")
     set_stage("verify")
-    guarded = callback(spec.source().code, expected=spec.snapshot_document_id)
+    expected = expected_counts(spec)
+    guarded = await after_review.measured_callback(spec, spec.source().code, expected)
     async with state.write_lock:
         await work.prepare_check()
         await host.h.check_review_document(spec)
@@ -46,12 +47,10 @@ async def publish(host, work, spec, session, answer):
     if isinstance(measured, str):
         raise ApiError(409, measured, f"Preparation dry run failed ({measured}). No tool was published.")
     receipt, _ = measured
-    value = receipt.get("result")
-    if (not isinstance(value, dict) or value.get("Changed")
-            or value.get("HarnessDocument") != spec.snapshot_document_id
-            or receipt.get("document_id", spec.snapshot_document_id) != spec.snapshot_document_id):
-        raise ApiError(409, "card_changed", "The dry run did not confirm the original document.")
+    if reason := after_review.measured_reason(receipt, expected, spec.snapshot_document_id, preparing=True):
+        raise ApiError(409, reason, f"Preparation dry run failed ({reason}). No tool was published.")
     await work.prepare_check()
+    state.board.touch(name, review="approved")
     set_stage("save")
     started = host.saves.start(work, spec, session_id=session.session_id, turn=session.turns,
                                author_template=session.author_template, budget=host.h.options.monitor_budget,

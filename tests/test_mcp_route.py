@@ -843,6 +843,7 @@ def test_every_emitted_error_code_is_classified():
         "already_initialized", "not_initialized", "look_limit", "mode_required",
         "declined_while_queued", "save_failed",  # Structured calls, outside the planner request.
         "too_many_open_calls", "unknown_call", "dependency_failed", "not_an_extension",
+        "input_required",  # Direct chat board summary for a client form, outside delegate routing.
         "probe_refused", "probe_unavailable", "dry_run_not_rolled_back",
         "ambiguous_process", "dialog_state_unknown", "dialog_not_closed", "dialog_needs_person",
     }

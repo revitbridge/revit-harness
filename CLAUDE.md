@@ -163,8 +163,7 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   The monitor approved the code, the calling agent owns the values, and
   `expect` checks the outcome.
   Require the same connection, mode ticket, file digest, version and helper
-  pins as a monitor-approved run. A verified written run or a successful
-  rollback-only preparation also qualifies
+  pins as a monitor-approved run. A verified written run also qualifies
   when the published defaults are token-equal to the approved body and
   parameterization was `applied` or `nothing_to_add`. Require `expect` and no
   previous failure for this tool on this document. 19 calls in a row may
@@ -475,15 +474,19 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   MCP direct and `app-server`, 300 s under MCP delegate, owner flag `--planner-budget`, never a client argument): at the budget
   the call is cancelled, its stream closed, and the turn ends as a `planner_stopped` event, not an
   error. Never put a `yield` inside the deadline in `Turn.completion`.
-- With chat approval, `harness_code` with `prepare: true` requires unattended
-  mode or a grant for every change. Return an ID and check a new tool
+- With chat approval, `harness_code` with `prepare: true` requires `expect`
+  and either unattended mode or a grant for every change. Return an ID and check a new tool
   in a private session without a confirmable write. Apply the normal
   relation, code and monitor checks on shared slots. Require a guarded
   `prepare_dry_run` at defaults with successful, confirmed rollback before
   the atomic save. Apply the usual rollback warning and process stop on
   uncertainty. Mark pending tools `prepared, never run` until first use.
-  Require `expect` on real calls under the grant or autonomy and prior
-  review without the usual token-equality proof. Replacements still
+  Check signed category deltas and change counts at defaults before publication.
+  On a mismatch or missing evidence, publish nothing and report the measurement
+  code in `harness_state` and `harness_result`.
+  Reuse the preparation's approval for real calls only with the token-equality
+  proof and an add-only dry run that matched `expect`. Otherwise review the
+  first real call. Replacements still
   require a successful real write.
 - A saved tool serves a need across scenes. MCP returns the verified run
   with `saved: false` and `state: "saving"`. After the reply, outside the
@@ -580,8 +583,9 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   `task` at 600, reporting `cut: true`. Only a supplied `task` or `needs` and
   a configured monitor allow a model request. With chat approval, accept
   1-12 short `needs` of up to 200 characters each. Use search and relation
-  ranks and at most one monitor request for the list. Return an installed
-  name and parameter names or `missing: true` for each need in order.
+  ranks and at most one monitor request for the list. Omit tools excluded
+  in the current mode and mark pending saves `state: "saving"`.
+  Return a tool name and parameter names or `missing: true` for each need in order.
   For `task`, send the
   healthy brief catalogue, using the top 80 by lexical rank when it exceeds
   40,000 characters. Return up to three installed picks in full with
@@ -710,10 +714,12 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   names. For review require `review_reason` of 20 to 500 characters.
   Accept `reason` as an alias only when both agree if supplied together.
 - On each MCP connection let local lookups run concurrently. Queue Revit
-  reads and probes in arrival order. Number writing calls on arrival.
+  reads and probes in arrival order. Number calls, code and confirmations
+  on arrival before creating their worker tasks.
   Run monitor reviews outside the write lock. Limit concurrent requests per
-  process with `mcp --monitor-parallel` (1-8, default 4). At 1, wait for
-  earlier writes and verification before starting a review. Hold the write lock
+  process with `mcp --monitor-parallel` (1-8, default 4). At 1, every review,
+  including background calls and preparations, waits for earlier writes
+  and verification. Hold the write lock
   for mode changes, tool reviews and the ordered write through verification.
   At each call's turn recheck its mode, ticket, grant, capacity, proposal,
   prompt, tool eligibility and project before applying an approval or question.
@@ -739,13 +745,16 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Return at most 3,000 JSON characters, prioritizing the first 20 open
   calls, recently changed tools and the latest 20 of 50 completion summaries.
   Include only names, progress, counts, verdicts and identifiers on rows.
-  Advance `seq` on changes, filter rows with `since`, wait up to 60 seconds
-  with `wait_s` and return `state_seq` on other tool results.
+  Keep the latest 200 samples per stage and the 100 most recently changed tools.
+  Advance `seq` on changes except slot availability, filter rows with `since`,
+  wait up to 60 seconds with `wait_s` and return `state_seq` on other tool results.
+  End board and result waits when the connection closes.
   With chat approval, `wait: false` on call, code or confirm may return a
   call ID under autonomy or a grant for every change. Keep personal
   decisions synchronous and preserve the first card and renewal tickets.
-  Allow eight open asynchronous calls per connection. Check `after` before
-  writing and fail with `dependency_failed` if a named call failed.
+  Allow eight open asynchronous calls per connection. Recheck `after` under
+  the write lock immediately before dispatch and fail with `dependency_failed`
+  unless every named call succeeded.
   Keep ordinary arrival order, approval checks and verification. Collect
   the last 50 full results with `harness_result`, waiting up to 120 seconds.
   In chat approval point callers to the on-demand `planning` guide and

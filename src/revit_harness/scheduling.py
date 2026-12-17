@@ -16,13 +16,20 @@ class WriteOrder:
         self.waiters = {}
         self.current = ContextVar("write_turn")
 
-    @asynccontextmanager
-    async def enter(self, lock, *, parallel):
-        turn = WriteTurn(lock)
-        number = next(self.numbers)
+    def reserve(self, lock):
+        turn = WriteTurn(lock, next(self.numbers))
         if not self.waiters:
             turn.ready.set()
-        self.waiters[number] = turn.ready
+        self.waiters[turn.number] = turn.ready
+        return turn
+
+    def retire(self, turn):
+        del self.waiters[turn.number]
+        if self.waiters:
+            next(iter(self.waiters.values())).set()
+
+    @asynccontextmanager
+    async def enter(self, turn, *, parallel):
         token = self.current.set(turn)
         try:
             if not parallel:
@@ -32,16 +39,21 @@ class WriteOrder:
         finally:
             turn.release()
             self.current.reset(token)
-            del self.waiters[number]
-            if self.waiters:
-                next(iter(self.waiters.values())).set()
 
 
 class WriteTurn:
-    def __init__(self, lock):
+    def __init__(self, lock, number):
         self.lock = lock
+        self.number = number
         self.held = False
         self.ready = asyncio.Event()
+
+    @property
+    def needs_wait(self):
+        # A predecessor can retire without reclaiming the lock while this call awaits.
+        call = activity.get()
+        progress = call.progress if call else None
+        return not self.ready.is_set() or bool(progress and progress.dependencies and not progress.dependencies_checked)
 
     async def acquire(self):
         self.held = await self.lock.acquire()

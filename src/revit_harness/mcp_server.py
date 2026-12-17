@@ -49,7 +49,7 @@ from revit_harness.project_grants import GrantChanged, Project, ProjectGrants, p
 from revit_harness.read_client import BridgeWait, DIALOG_OPEN, DialogObservations, current_wait
 from revit_harness.revit_dialogs import known_dialog, save_prompt
 from revit_harness import after_review, board, preparing, saving, template_review
-from revit_harness.scheduling import MonitorSlots, WriteOrder
+from revit_harness.scheduling import MonitorSlots, WriteOrder, WriteTurn
 from revit_harness.service import (
     AGENT_REVIEW_IDENTITY, AUTONOMY_IDENTITY, BLOCK_REASONS, CALL_GRANT_IDENTITY, CALL_PROJECT_GRANT_IDENTITY, CHAT_IDENTITY,
     GRANT_IDENTITY, MONITOR_REVIEW_IDENTITY, PROBE_ADVICE, PROJECT_GRANT_IDENTITY, Approvals, Approved, AutonomyRetry,
@@ -460,6 +460,15 @@ class OperatingMode:
     def evidence(self):
         """Compatibility field on unattended receipts. Never used for authorization."""
         return self.policy or self.designer_reply or self.name
+
+
+@dataclass(eq=False)
+class Invocation(Activity):
+    """Capture the queue and approval state before scheduling an MCP worker."""
+    lock: object = None
+    turn: WriteTurn | None = None
+    mode: OperatingMode | None = None
+    proposal: object = None
 
 
 @dataclass(eq=False)
@@ -985,7 +994,7 @@ class Schedule(Arguments):
 
 class CodeSchedule(Schedule):
     prepare: bool = Field(False, description="Review and dry-run a new tool for later use. Returns an ID. "
-                          "Requires unattended mode or a grant for every change. Supply expect on real calls.")
+                          "Requires unattended mode or a grant for every change. Supply expect here and on real calls.")
 
 
 class Result(Arguments):
@@ -1569,7 +1578,7 @@ class MCPHost:
         self.origin = ContextVar("mcp_origin", default=None)   # this call's validated arguments
         approvals = Approvals.mcp(self.mode, self.prompt, self.prompt_available, options.auto_budget)
         self.service = Service(self.h, approvals, run_label=self.label, batch_eligibility=self.batch_eligibility,
-                               delegate=self.route == "delegate", on_run=self.record_run,
+                               delegate=self.route == "delegate", on_run=self.record_run, on_decision=self.check_dispatch,
                                track_failures=self.chat_approval,
                                grant_limit=MAX_GRANTED_RUNS if self.mode == "ask" else None)
         self.budget = self.service.budget
@@ -1602,6 +1611,14 @@ class MCPHost:
     @property
     def granted_runs(self):
         return self.service.grant_budget.used if self.service.grant_budget else 0
+
+    @staticmethod
+    def check_dispatch(decision, who):
+        # The service calls this under the write lock for both singles and batches.
+        # Never wait here. A missed gate must fail closed, even after history eviction.
+        if decision == "confirm" and (call := activity.get()) and call.progress:
+            for done in call.progress.dependencies:
+                done.require_success()
 
     def record_run(self, spec, who, receipt, audit, before, after, batch):
         """Called only for spent tokens, before any batch receipt can be shortened."""
@@ -2129,14 +2146,10 @@ class MCPHost:
                     params = params.model_copy(update={"arguments": raw})
                     for key in schedule.after:
                         state.board.lookup(key)
-                    if not schedule.wait and not self.origin_is_personal(raw):
-                        state.board.check_capacity()
-                        return await self.submit(ctx, params, schedule)
-                    # Give foreground and background submissions the same FIFO scheduling point.
-                    return await asyncio.create_task(self.run_call(ctx, params, schedule))
+                    return await self.submit(ctx, params, schedule)
             except (ValidationError, ApiError) as exc:
                 return self.board_error(state, exc)
-        return await self.run_call(ctx, params, schedule)
+        return await self.run_call(ctx, params, self.arrive(state, params, schedule))
 
     def board_error(self, state, exc):
         if isinstance(exc, ValidationError):
@@ -2146,9 +2159,18 @@ class MCPHost:
     async def submit(self, ctx, params, schedule):
         # Keep the entire existing invocation (including its port bindings, turn and
         # cleanup) in one task. Only a validated automatic path can release the caller.
-        b = ctx.lifespan_context.board
-        handoff = asyncio.get_running_loop().create_future()
-        task = asyncio.create_task(self.run_call(ctx, params, schedule, handoff))
+        state = ctx.lifespan_context
+        b = state.board
+        handoff = None
+        if not schedule.wait and not self.origin_is_personal(params.arguments):
+            b.check_capacity()
+            handoff = asyncio.get_running_loop().create_future()
+        call = self.arrive(state, params, schedule, handoff)
+        task = asyncio.create_task(self.run_call(ctx, params, call))
+        # Cancellation before the first instruction skips the worker's finally blocks.
+        task.add_done_callback(lambda _: self.retire(state, call))
+        if handoff is None:
+            return await task
         b.workers.add(task)
         task.add_done_callback(b.workers.discard)
         try:
@@ -2162,28 +2184,31 @@ class MCPHost:
             return self.response({**handoff.result(), "state_seq": b.seq})
         return task.result()
 
-    async def run_call(self, ctx, params, schedule, handoff=None):
+    async def run_call(self, ctx, params, call):
         state = ctx.lifespan_context
         observations = state.observations if self.chat_approval else None
-        with (self.track_call(state, params, schedule, handoff),
+        with (self.track_call(state, call),
               generalize.Request(self, state, sampling_writer(ctx)).bound(),
               BridgeWait(self.h.ports.known_secrets, early=not self.chat_opt_out,
                          observations=observations, clock=self.h.ports.clock).bound()):
-            call = activity.get()
             progress = call.progress if call else None
             result = None
             try:
                 reply = await self._timed_call(ctx, params)
                 if isinstance(reply, types.CallToolResult):
                     result = reply.structured_content
+                elif progress and isinstance(reply, types.InputRequiredResult):
+                    # Keep the one-time form ticket on the original MCP response only.
+                    result = dict(state="input_required", code="input_required", session_id=call.session_id,
+                                  text="The client must answer the pending input request.", usage=[])
+                    return reply
             except Exception as exc:
                 if not progress or not progress.accepted:
                     raise
                 result = error_result(call.session_id, exc, self.output)
             finally:
-                if progress:
-                    state.board.finish(progress, result or dict(state="error", code="turn_interrupted",
-                                                               text="Turn interrupted.", usage=[], session_id=call.session_id))
+                if progress and result is not None:
+                    state.board.finish(progress, result)
             if state.board and result is not None:
                 if params.name == "harness_tools" and (params.arguments or {}).get("names"):
                     for row in result.get("tools", ()):
@@ -2200,10 +2225,8 @@ class MCPHost:
         return types.CallToolResult(structured_content=result, is_error=result.get("state") == "error",
                                     content=[types.TextContent(text=line_json(result))])
 
-    @contextmanager
-    def track_call(self, state, params, schedule, handoff):
+    def arrive(self, state, params, schedule, handoff=None):
         if params.name in ("harness_status", "harness_decline"):
-            yield
             return
         args = params.arguments or {}
         sid = args.get("session_id") if params.name not in ("harness_call", "harness_tools") else None
@@ -2212,18 +2235,42 @@ class MCPHost:
             tool = "batch" if args.get("calls") else args.get("tool")
         elif params.name == "harness_code" and not args.get("probe"):
             tool = args.get("name") or args.get("replaces")
-        call = Activity(tool if isinstance(tool, str) and len(tool) <= 100 else params.name, self.h.ports.clock.monotonic(),
-                        sid if isinstance(sid, str) and len(sid) <= 128 else None)
-        if state.board and params.name in ("harness_call", "harness_code", "harness_confirm"):
-            call.progress = state.board.start(self.redactor.clean_text(call.tool), tuple(schedule.after), handoff)
-            call.progress.prepare = isinstance(schedule, CodeSchedule) and schedule.prepare
-        token = activity.set(call)
+        call = Invocation(tool if isinstance(tool, str) and len(tool) <= 100 else params.name,
+                          self.h.ports.clock.monotonic(), sid if isinstance(sid, str) and len(sid) <= 128 else None)
+        prepare = isinstance(schedule, CodeSchedule) and schedule.prepare
+        call.lock = nullcontext() if prepare else self.call_lock(state, params)
+        if params.name in ("harness_call", "harness_code", "harness_confirm"):
+            if state.board:
+                call.progress = state.board.start(self.redactor.clean_text(call.tool), tuple(schedule.after), handoff)
+                call.progress.prepare = prepare
+            if params.name == "harness_confirm" and isinstance(sid, str):
+                call.proposal = self.service.pending_proposal(sid)
+            if call.lock is state.write_lock or prepare:
+                call.mode = state.mode
+                if not prepare or self.monitor_slots.limit == 1:
+                    call.turn = state.order.reserve(state.write_lock)
         state.in_flight[call] = None
+        return call
+
+    @staticmethod
+    def retire(state, call):
+        if call not in state.in_flight:
+            return
+        del state.in_flight[call]
+        if call.turn:
+            state.order.retire(call.turn)
+        if call.progress and not call.progress.completion.event.is_set():
+            state.board.finish(call.progress, dict(state="error", code="turn_interrupted",
+                                                   text="Turn interrupted.", usage=[], session_id=call.session_id))
+
+    @contextmanager
+    def track_call(self, state, call):
+        token = activity.set(call)
         try:
             yield
         finally:
-            state.in_flight.pop(call)
             activity.reset(token)
+            self.retire(state, call)
 
     async def _timed_call(self, ctx, params):
         token = self.context.set(ctx)  # Approval availability also applies to validation errors and next.
@@ -2243,8 +2290,6 @@ class MCPHost:
     def call_lock(self, state, params):
         """Choose a FIFO before the first await. A queued read must stay a read."""
         name, args = params.name, params.arguments or {}
-        if (call := activity.get()) and call.progress and call.progress.prepare:
-            return nullcontext()
         if name in ("harness_status", "harness_tools", "harness_decline") or (
                 name == "harness_dialog" and args.get("action") == "status"):
             return nullcontext()
@@ -2272,21 +2317,27 @@ class MCPHost:
                 return await self._call_tool(ctx, params, duplicate=True)
             state.confirming.add(sid)
         try:
-            lock = self.call_lock(state, params)
-            pending = params.name == "harness_dialog" and self.service.card_in_progress(state.connection_id)
-            queued = self.service.pending_proposal(sid) if isinstance(sid, str) else None
+            call = activity.get()
+            lock = call.lock if call else nullcontext()
+            pending = params.name == "harness_dialog" and (bool(state.order.waiters)
+                                                           or self.service.card_in_progress(state.connection_id))
+            queued = call.proposal if call else None
             # Acquire the read FIFO after validating the arguments.
             reading = lock is state.read_lock
-            if lock is state.write_lock and params.name in ("harness_call", "harness_code", "harness_confirm"):
+            if lock is state.write_lock and call.turn:
                 args = params.arguments or {}
-                background = activity.get() and activity.get().progress and activity.get().progress.handoff is not None
+                # A background card may validate and hand off its ID early. At one
+                # slot review_in_order waits for the turn before any review.
+                background = call.progress and call.progress.handoff is not None
                 parallel = ((self.monitor_slots.limit > 1 or background) and self.monitored_prompts
                             and not params.request_state and not params.input_responses
                             and (not isinstance(sid, str) or (APPROVAL_KEY, sid) not in state.forms)
                             and not self.origin_is_personal(args)
                             and (state.mode.name == "unattended" or state.allow_all or state.project is not None))
-                lock = state.order.enter(lock, parallel=parallel)
+                lock = state.order.enter(call.turn, parallel=parallel)
             async with (nullcontext() if reading else lock):
+                if call and call.mode and call.mode is not state.mode:
+                    return self.board_error(state, ApiError(409, "mode_required", "The mode changed while queued."))
                 declined = queued is not None and queued.declined
                 return await self._call_tool(ctx, params, reading=reading, pending_at_arrival=pending,
                                              declined_queued=declined)
@@ -3697,7 +3748,9 @@ class MCPHost:
     def need_candidates(self, needs):
         revit = self.h.ports.revit
         tools, users = [], []
-        for tool in written_code._reusable(revit, revit.store.list_tools()):
+        for tool in written_code._reusable(revit, self.saves.include(revit.store.list_tools())):
+            if unattended_code.get() and not self.grantable(None, tool.name):
+                continue
             if written_code.pack_origin(revit.store, tool.name)[0] == "user":
                 if not unattended_code.get() and written_code.installed_size(tool):
                     continue
@@ -3743,7 +3796,10 @@ class MCPHost:
         results = []
         for need, name, choices in zip(needs, names, eligible):
             if tool := choices.get(name):
-                results.append(dict(need=need, tool=name, params=[p["name"] for p in tool.parameters]))
+                row = dict(need=need, tool=name, params=[p["name"] for p in tool.parameters])
+                if getattr(tool, "saving", False):
+                    row["state"] = "saving"
+                results.append(row)
             else:
                 results.append(dict(need=need, missing=True))
         return dict(needs=results, picked_by=via)
@@ -4234,27 +4290,41 @@ class MCPHost:
         scope = "autonomy" if mode.name == "unattended" else await self.wide_scope(ctx, 1)
         if not scope or not self.grantable(None, args.name):
             raise ApiError(403, "mode_required", "Preparation requires unattended mode or a grant for every change.")
+        if not args.expect:
+            raise ApiError(422, "expect_required", "Preparation requires expected count changes at the defaults.")
         if args.session_id and not self.service.has_thread(args.session_id):
             raise ApiError(404, "unknown_session", "Unknown session.")
-        revocations = state.template_revocations[args.name]
+        name = revocations = None
 
         async def recheck():
             if state.closing or state.mode is not mode:
                 raise ApiError(409, "mode_required", "The connection changed during preparation.")
             if scope != "autonomy" and (project != state.project or await self.wide_scope(ctx, 1) != scope):
                 raise ApiError(409, "grant_budget", "The grant no longer covers preparation.")
-            if state.template_revocations[args.name] != revocations:
+            if revocations is not None and state.template_revocations[name] != revocations:
                 raise ApiError(409, MONITOR_REJECTED, "An overlapping review blocked this preparation.")
 
         work = written_code.generalization.get()
         work.prepare_check = recheck
         progress.accept()
         state.board.touch(progress.tool, state="preparing", review="pending")
+        preparing_row = state.board.tools[progress.tool]
         async with self.h.bound():
             await progress.check_dependencies()
+            if turn := activity.get().turn:
+                # A serial preparation holds its place, never the write lock, during review.
+                await turn.ready.wait()
+            await recheck()
             spec, session = await preparing.proposal(self, args, work)
             name = spec.save.name
-            state.board.touch(name, params=[p["name"] for p in spec.save.parameters])
+            revocations = state.template_revocations[name]
+            if not self.grantable(None, name):
+                raise ApiError(403, "excluded_tool", "The owner excludes this tool from preparation.")
+            if name != progress.tool:
+                if state.board.tools.get(progress.tool) is preparing_row:
+                    del state.board.tools[progress.tool]
+                progress.move(progress.stage, name)
+            state.board.touch(name, state="preparing", review="pending", params=[p["name"] for p in spec.save.parameters])
             await recheck()
             self.check_history(spec, name)
             key, keys = self.rejection_key(spec), rejection_keys(spec, name)
@@ -4279,7 +4349,6 @@ class MCPHost:
             if key in state.rejections:
                 raise ApiError(409, MONITOR_REJECTED, "An overlapping review blocked this preparation.")
             self.asking.get().update(monitor_approved=True, template_revocations={name: revocations})
-            state.board.touch(name, review="approved")
             return await preparing.publish(self, work, spec, session, answer)
 
     async def monitor_card(self, spec, tool, why, sid, structured, *, scope, keys, prepared=None):
@@ -4383,7 +4452,7 @@ class MCPHost:
             return reason
         # Measurement belongs to the ordered write phase. It cannot race a predecessor's write.
         turn = state.order.current.get()
-        if not turn.ready.is_set():
+        if turn.needs_wait:
             mode, instance = state.mode, proposal.instance
             async with turn.outside_lock(proposal):
                 pass
@@ -4457,7 +4526,7 @@ class MCPHost:
         instance, mode, project = proposal.instance, state.mode, state.project
         exchange = proposal.monitor_question
         turn = state.order.current.get()
-        if self.monitor_slots.limit == 1 and not turn.ready.is_set():
+        if self.monitor_slots.limit == 1 and turn.needs_wait:
             # One slot also serializes reviews with the preceding verification.
             async with turn.outside_lock(proposal):
                 pass
@@ -4473,7 +4542,7 @@ class MCPHost:
                 and why in (PENDING_WHY, derived_reason) and state.templates):
             # Earlier writes may consume the nineteenth skip or fail an expectation.
             answer = await self.reuse_template(state, spec)
-            if answer and not turn.ready.is_set():
+            if answer and turn.needs_wait:
                 async with turn.outside_lock(proposal):
                     pass
                 self.check_waiting(sid, proposal, spec, mode, instance)
@@ -4729,7 +4798,7 @@ class MCPHost:
         turn = state.order.current.get(None)
         mode = state.mode
         result = await self._prompt(spec, pack, structured, preview_sid=preview_sid)
-        if (result is None or isinstance(result, Approved)) and turn and not turn.ready.is_set():
+        if (result is None or isinstance(result, Approved)) and turn and turn.needs_wait:
             # Fail closed even if a new approval route bypasses review_in_order.
             sid = self.session_argument() or self.asking.get()["card_session"]
             proposal, _ = self.service.review_context(sid)
@@ -4768,7 +4837,7 @@ class MCPHost:
         turn = state.order.current.get(None)
         current = activity.get()
         progress = current.progress if current else None
-        if turn and not preview_sid and (not turn.ready.is_set() or progress and progress.dependencies):
+        if turn and not preview_sid and turn.needs_wait:
             # Only callers that may go to the monitor can pass a waiting predecessor.
             # Personal decisions, grants without review and agent fallbacks wait here.
             wide = await self.wide_scope(ctx, count)
