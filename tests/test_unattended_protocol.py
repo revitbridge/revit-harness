@@ -10,7 +10,7 @@ from revit_harness import cards, cli, engine, generalize, mcp_server as m, monit
 from revit_harness.errors import ApiError
 from tests.fake_model import FAKE_KEY, text_turn
 from tests.fake_revit import WALL
-from tests.test_autonomy import AUTO, unattended, unattended_card
+from tests.test_autonomy import AUTO, COPY_WALL, unattended, unattended_card, wall_by_id
 from tests.test_clients import CONVERSATION, GRID_CALL
 from tests.test_grants_and_review import accepting, identities
 from tests.test_late_forms import conversations
@@ -241,14 +241,14 @@ async def test_decline_queued_confirm(server, conversations):
 
 
 @pytest.mark.parametrize("question", [True, False])
-async def test_exhaustion_during_question_or_retry_breaks_the_cycle(monitored, model, question):
-    host = monitored(review_every_call=True)
+async def test_exhaustion_during_question_or_retry_breaks_the_cycle(monitored, model, wall_by_id, question):
+    host = monitored()
     model.turns.append(reply(**APPROVE))
     model.turns.extend([reply(**ASK)] if question else [text_turn("no verdict")] * 2)
     async with connect(host) as client:
         await unattended(client)
         await call(client, "confirm", **unattended_card(await call(client, "call", **GRID_CALL)), **AUTO)
-        held = await call(client, "call", tool="create_wall", params=WALL)
+        held = await call(client, "call", **COPY_WALL)
         assert held["code"] == ("monitor_question" if question else "monitor_unavailable")
         host.granted_runs = m.MAX_GRANTED_RUNS
         ids = card_ids(held)

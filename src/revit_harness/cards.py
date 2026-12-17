@@ -350,7 +350,7 @@ class CardSpec(TaskSpec):
         for entry in self.expect or ():
             yield from wrapped_field("Expect: " + clean(card_json(entry.model_dump())))
 
-    def card_fields(self):
+    def card_fields(self, *, align=True):
         fields = [f"Task: {escape_controls(self.task)}"]
         if self.action.kind == "run_tool":
             fields.append(f"Tool: {escape_controls(self.action.tool or '')} (run_tool)")
@@ -367,7 +367,9 @@ class CardSpec(TaskSpec):
             source = p.source if isinstance(p, AgentBinding) else p.source.value
             if p.evidence != source:
                 source += f" ({escape_controls(p.evidence)})"
-            fields.append(f"  {name.ljust(width)} = {shown.ljust(28)} source: {source}")
+            if align:
+                name, shown = name.ljust(width), shown.ljust(28)
+            fields.append(f"  {name} = {shown} source: {source}")
         if self.interpretations:
             fields.append("Interpretations:")
             for item in self.interpretations:

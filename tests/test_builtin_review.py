@@ -8,9 +8,12 @@ from revit_harness import mcp_server
 from revit_harness.mcp_server import MAX_GRANTED_RUNS
 from revit_harness.project_grants import project_from_roots
 from tests.fake_revit import WALL
-from tests.test_autonomy import AUTO, IDENTITY, unattended, unattended_card
+from tests.test_after_review import CODE, walls
+from tests.test_async_calls import collect
+from tests.test_autonomy import AUTO, COPY_WALL, IDENTITY, unattended, unattended_card, wall_by_id
 from tests.test_clients import GRID_CALL
 from tests.test_grants_and_review import accepting
+from tests.test_late_forms import conversations
 from tests.test_mcp_server import anyio_backend, connect, server
 from tests.test_monitor import APPROVE, DERIVED, brief, monitored, reply
 from tests.test_project_grants import URI, designer
@@ -25,10 +28,17 @@ def test_builtin_review_and_planning_contracts_are_documented():
     for name in ("CLAUDE.md", "README.md", "CHANGELOG.md"):
         text = (Path(__file__).resolve().parents[1] / name).read_text(encoding="utf-8")
         for term in ('monitor: "builtin"', "1-50", "review_waited_s", "write_s_per_entry", "judged: false",
-                     "dependency_failed", "expect_mismatch"):
+                     "dependency_failed", "expect_mismatch", "grant_left", "builtin_left", "500"):
             assert term in text, (name, term)
         if name != "CHANGELOG.md":
             assert "built-in creating tools" in text and "CREATING_BUILTINS" in text and "mcp_server.py" in text
+
+
+def test_creating_tool_notice_and_instructions():
+    assert "Built-in creating tools and approved templates can skip review." in mcp_server.MODE_NOTICE
+    for term in ("built-in creating tools", "grant", "500"):
+        assert term in mcp_server.INSTRUCTIONS.lower()
+    assert "built-in creating tools" not in mcp_server.INSTRUCTIONS_020.lower()
 
 
 def test_creating_builtins_match_pinned_bridge(local):
@@ -56,7 +66,7 @@ def wall_calls(revit, count):
                  derived=["start_y", "end_y"]) for i in range(count)]
 
 
-async def test_ordinary_walls_spend_grant_and_keep_entry_evidence(monitored, model, revit):
+async def test_creating_walls_keep_grant_and_entry_evidence(monitored, model, revit):
     host = monitored()
     model.turns.extend([reply(**APPROVE)] * 3)
     async with connect(host) as client:
@@ -67,7 +77,7 @@ async def test_ordinary_walls_spend_grant_and_keep_entry_evidence(monitored, mod
         result = await call(client, "call", calls=calls)
         assert result.get("monitor") == "builtin" and len(model.requests) == 1, result
         assert "review_waited_s" not in result
-        assert "monitor_reviewed" not in result and host.granted_runs == MAX_GRANTED_RUNS == 20
+        assert "monitor_reviewed" not in result and not host.granted_runs
         assert all("agent:derived" in str(e["lines"]) for e in result["card"]["entries"])
         status = await call(client, "status")
         assert status["monitor"]["builtin"] == 1 and status["monitor"]["skipped"] == 0
@@ -81,32 +91,153 @@ async def test_ordinary_walls_spend_grant_and_keep_entry_evidence(monitored, mod
         for row in [result, status["autonomy_runs"][-1], *rows, *report["runs"][-20:],
                     *(e["execution"] for e in result["results"])]:
             assert row["monitor"] == "builtin" and row["derived_unreviewed"] == ["start_y", "end_y"]
+        host.granted_runs = MAX_GRANTED_RUNS
         renewal = unattended_card(await call(client, "call", calls=calls[:2]))
         assert (await call(client, "confirm", **renewal, **AUTO))["monitor_reviewed"]
         assert [len(brief(r)["entries"]) for r in model.requests] == [1, 2]
         assert not host.granted_runs
 
 
-@pytest.fixture
-def wall_by_id(revit):
-    original = revit.handler
-
-    def by_id(request):
-        if "var ids = new ElementId[]" in request.get("params", {}).get("code", ""):
-            wall = {"id": 42, "category": "OST_Walls", "is_type": False}
-            return revit.code_result(request["id"], {"document_id": "doc-1", "items": [wall]})
-        return original(request)
-
-    revit.handler = by_id
+async def check_remaining(client, grant, builtin):
+    for counts in ((await call(client, "state"))["gates"], await call(client, "status")):
+        assert (counts["grant_left"], counts["builtin_left"]) == (grant, builtin)
 
 
-@pytest.mark.parametrize("kind", ["careful", "user", "owner"])
-async def test_whole_unattended_batch_review(monitored, model, level_counts, wall_by_id, kind):
+async def test_three_large_creating_batches_use_no_grant(monitored, model, revit):
+    host = monitored()
+    model.turns.append(reply(**APPROVE))
+    calls = wall_calls(revit, 50)
+    async with connect(host) as client:
+        await unattended(client)
+        first = unattended_card(await call(client, "call", **GRID_CALL))
+        assert (await call(client, "confirm", **first, **AUTO))["monitor_reviewed"]
+        for i in range(1, 4):
+            batch = calls if i != 2 else [dict(e, derived=[]) for e in calls]
+            result = await call(client, "call", calls=batch)
+            assert result.get("monitor") == "builtin" and "code" not in result, result["text"]
+            assert [r["status"] for r in result["results"]] == ["done"] * 50
+            assert len(model.requests) == 1 and not host.granted_runs
+            await check_remaining(client, 20, 500 - i * 50)
+        report = (await call(client, "status"))["unattended_report"]
+        assert "150 built-in writes" in report["builtin_derived_unreviewed"]
+        assert "100 with derived values" in report["builtin_derived_unreviewed"]
+
+
+@pytest.mark.parametrize("left", [0, 1])
+async def test_builtin_limit_reviews_the_whole_crossing_card(monitored, model, revit, conversations, left):
+    host = monitored()
+    calls = wall_calls(revit, 3)
+    model.turns.extend([reply(**APPROVE)] * 2)
+    async with connect(host) as client, connect(host) as other:
+        await unattended(client)
+        await check_remaining(client, 0, 500)
+        first = unattended_card(await call(client, "call", **GRID_CALL))
+        await call(client, "confirm", **first, **AUTO)
+        conversations[0].builtin_since_review = 497 - left
+        assert (await call(client, "call", calls=calls))["monitor"] == "builtin"
+        await check_remaining(client, 20, left)
+        await check_remaining(other, 0, 500)
+        crossed = await call(client, "call", calls=calls)
+        assert crossed["monitor_reviewed"] and "monitor" not in crossed
+        assert len(model.requests) == 2 and len(brief(model.requests[-1])["entries"]) == 3
+        await check_remaining(client, 17, 500)
+        assert (await call(client, "call", calls=calls))["monitor"] == "builtin"
+        await check_remaining(client, 17, 497)
+        assert len(model.requests) == 2
+
+
+async def test_concurrent_creating_batches_check_limit_in_write_order(monitored, model, revit, conversations):
+    calls = wall_calls(revit, 2)
+    model.turns.extend([reply(**APPROVE)] * 2)
+    async with connect(monitored()) as client:
+        await unattended(client)
+        first = unattended_card(await call(client, "call", **GRID_CALL))
+        await call(client, "confirm", **first, **AUTO)
+        state, = conversations
+        state.builtin_since_review = 498
+        predecessor = state.order.reserve(state.write_lock)
+        try:
+            a = await call(client, "call", calls=calls, wait=False)
+            b = await call(client, "call", calls=calls, wait=False)
+            assert a["accepted"] and b["accepted"] and len(model.requests) == 1
+        finally:
+            state.order.retire(predecessor)
+        assert (await collect(client, a))["monitor"] == "builtin"
+        assert (await collect(client, b))["monitor_reviewed"]
+        assert len(model.requests) == 2
+        await check_remaining(client, 18, 500)
+
+
+@pytest.mark.parametrize("prepare", [False, True])
+async def test_preparation_and_after_review_restart_builtin_count(monitored, model, walls, prepare):
+    model.turns.extend([reply(**APPROVE)] * 2)
+    async with connect(monitored()) as client:
+        await unattended(client)
+        first = unattended_card(await call(client, "call", **GRID_CALL))
+        await call(client, "confirm", **first, **AUTO)
+        assert (await call(client, "call", **DERIVED))["monitor"] == "builtin"
+        await check_remaining(client, 20, 499)
+        result = await call(client, "code", **CODE, prepare=prepare)
+        if prepare:
+            assert (await collect(client, result))["prepared"]
+        else:
+            assert result["monitor"] == "after"
+            await call(client, "review_tools")
+        await check_remaining(client, 20 if prepare else 19, 500)
+
+
+async def test_intervening_review_restarts_builtin_count_only(monitored, model, revit, wall_by_id):
+    host = monitored()
+    calls = wall_calls(revit, 2)
+    model.turns.extend([reply(**APPROVE)] * 2)
+    async with connect(host) as client:
+        await unattended(client)
+        first = unattended_card(await call(client, "call", **GRID_CALL))
+        await call(client, "confirm", **first, **AUTO)
+        assert (await call(client, "call", **calls[0]))["monitor"] == "builtin"
+        await check_remaining(client, 20, 499)
+        assert (await call(client, "call", **COPY_WALL))["monitor_reviewed"]
+        await check_remaining(client, 19, 500)
+        host.granted_runs = 19
+        assert (await call(client, "call", calls=calls))["monitor"] == "builtin"
+        await check_remaining(client, 1, 498)
+        report = (await call(client, "status"))["unattended_report"]
+        assert report["builtin_derived_unreviewed"].startswith("3 built-in writes")
+
+
+async def test_large_batch_with_one_noncreating_write_still_renews(monitored, model, revit, wall_by_id):
+    model.turns.extend([reply(**APPROVE)] * 2)
+    async with connect(monitored()) as client:
+        await unattended(client)
+        first = unattended_card(await call(client, "call", **GRID_CALL))
+        await call(client, "confirm", **first, **AUTO)
+        batch = [*wall_calls(revit, 49), COPY_WALL]
+        renewal = unattended_card(await call(client, "call", calls=batch))
+        assert len(model.requests) == 1
+        result = await call(client, "confirm", **renewal, **AUTO)
+        assert result["monitor_reviewed"] and len(brief(model.requests[-1])["entries"]) == 50
+        assert len(model.requests) == 2 and [r["status"] for r in result["results"]] == ["done"] * 50
+        await check_remaining(client, 20, 500)
+
+
+async def test_careful_builtin_refused_in_unattended_batch(monitored, model, wall_by_id):
+    model.turns.append(reply(**APPROVE))
+    async with connect(monitored()) as client:
+        await unattended(client)
+        first = unattended_card(await call(client, "call", **GRID_CALL))
+        await call(client, "confirm", **first, **AUTO)
+        entry = dict(tool="set_parameter", params=dict(parameter_name="Comments", value="Checked", element_ids="42"))
+        result = await call(client, "call", calls=[DERIVED, entry])
+        assert result.get("code") == "invalid_args" and "2 (set_parameter)" in result["text"]
+        assert "card" not in result and len(model.requests) == 1 and len(Ledger().recent()) == 1
+
+
+@pytest.mark.parametrize("kind", ["user", "owner"])
+async def test_whole_unattended_batch_review(monitored, model, level_counts, kind):
     host = monitored(review_every_call=kind == "owner")
     async with connect(host) as client:
         await approve_code(client, model, autonomy=True)
-        entry = dict(tool="set_parameter", params=dict(parameter_name="Comments", value="Checked", element_ids="42"))
-        calls = [DERIVED, {"careful": entry, "user": CALL, "owner": GRID_CALL}[kind]]
+        calls = [DERIVED, CALL if kind == "user" else GRID_CALL]
         model.turns.append(reply(**APPROVE))
         result = await call(client, "call", calls=calls)
         assert result.get("monitor_reviewed") and "derived_unreviewed" not in result, result["text"]

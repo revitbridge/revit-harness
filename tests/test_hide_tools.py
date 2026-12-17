@@ -1,4 +1,5 @@
 """The owner's benchmark catalogue applies to a single MCP host and all its connections."""
+import asyncio
 import re
 import subprocess
 import sys
@@ -96,9 +97,40 @@ async def test_hidden_calls_match_unknown_tools(monitored, model, revit, monkeyp
         assert revit.requests == before and not model.requests
         if host.chat_approval:
             state = await call(client, "state")
-            assert not state["tools"] and all(name not in str(state) for name in (*HIDDEN, "query_levels", "delete_elements"))
+            assert not state["tools"]
+            assert [row["tool"] for row in state["done"]] == [
+                "no_such_tool", "create_wall", "query_levels", "delete_elements", *["batch"] * 4]
+            assert all(not row["ok"] for row in state["done"])
         if mode in ("auto", "unattended"):
             assert (await call(client, "call", tool="create_grid", params={}))["code"] == "excluded_tool"
+
+
+async def test_hidden_and_unknown_calls_keep_the_requested_name_in_flight(server, monkeypatch):
+    host = server(hide_tools=FLAGS)
+    invoke = host._timed_call
+    arrived, release = asyncio.Event(), asyncio.Event()
+
+    async def pause(ctx, params):
+        if params.name == "harness_call":
+            arrived.set()
+            await release.wait()
+        return await invoke(ctx, params)
+
+    monkeypatch.setattr(host, "_timed_call", pause)
+    async with connect(host) as client:
+        for name in ("no_such_tool", "create_wall"):
+            arrived.clear()
+            release.clear()
+            pending = asyncio.create_task(call(client, "call", tool=name, params=WALL))
+            try:
+                await asyncio.wait_for(arrived.wait(), 2)
+                flight, = (await call(client, "status"))["in_flight"]
+                active, = (await call(client, "state"))["calls"]
+                assert flight["tool"] == active["tool"] == name
+            finally:
+                release.set()
+                result = await pending
+            assert result["state"] == "error"
 
 
 async def test_hidden_tools_absent_from_planner_and_suggestions(server, model, compiling):
@@ -163,10 +195,12 @@ async def test_hidden_user_review_and_name_reservation(server, compiling):
         assert port.new_tools.pending() == [original]
         for name in ("private_tool", "create_wall"):
             result = await call(client, "code", **dict(ARGS, name=name))
-            assert result["code"] == "name_taken" and f"A tool named {name} exists." in result["text"]
+            assert result["code"] == "name_taken"
+            assert result["text"] == f"The name {name} is not available. Call harness_code with another name."
+            assert "harness_call" not in result.get("next", "")
         replaced = await call(client, "code", **dict(ARGS, name="private_tool", replaces="private_tool"))
         assert replaced["code"] == "not_an_extension" and "installed user tool" in replaced["text"]
-        assert "private_tool" not in str(await call(client, "state")).lower()
+        assert not (await call(client, "state"))["tools"]
         assert port.store.load("private_tool").code_template == "return 1;"
 
 
@@ -191,4 +225,5 @@ async def test_hidden_save_name_cannot_be_redirected_by_relation(monitored, mode
         if prepare:
             result = await collect(client, result)
         assert result["code"] == "name_taken" and not model.requests
+        assert result["text"] == "The name create_wall is not available. Call harness_code with another name."
         assert not (await call(client, "state"))["tools"]

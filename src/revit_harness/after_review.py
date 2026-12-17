@@ -327,6 +327,8 @@ class Deferred:
 
     def finish(self, review, cause):
         self.finished = True
+        if review is not None:
+            self.state.builtin_since_review = 0
         self.approved = review is not None and review.verdict == "approve"
         if self.approved:
             status = "approved"

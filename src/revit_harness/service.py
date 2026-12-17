@@ -278,7 +278,8 @@ class Connection:
 
 class Service:
     def __init__(self, harness, approvals=Approvals(), *, run_label=None, on_decision=None,
-                 batch_eligibility=None, grant_limit=None, delegate=False, on_run=None, track_failures=False):
+                 batch_eligibility=None, max_batch_writes=write_batch.LEGACY_MAX_WRITES, grant_limit=None,
+                 delegate=False, on_run=None, track_failures=False):
         if isinstance(approvals, str):
             approvals = Approvals(approvals)
         self.on_decision = on_decision
@@ -293,6 +294,7 @@ class Service:
         self.policy = None
         self.budget = None
         self.batch_eligibility = batch_eligibility
+        self.max_batch_writes = max_batch_writes
         self._grant_budget = auto.ExecutionBudget(grant_limit) if grant_limit is not None else None
         self._primary_connection = None
         self.unattended = approvals.mode == "unattended" or harness.options.unattended
@@ -842,8 +844,8 @@ class Service:
     async def _write_batch(self, thread, session, emit, calls, task, validate_prompt, context):
         if not self.batch_eligibility:
             raise ApiError(422, "invalid_args", "This host does not support write batches.")
-        if not 1 <= len(calls) <= write_batch.MAX_WRITES:
-            raise ApiError(422, "invalid_args", f"A batch card takes at most {write_batch.MAX_WRITES} writes.")
+        if not 1 <= len(calls) <= self.max_batch_writes:
+            raise ApiError(422, "invalid_args", f"A batch card takes at most {self.max_batch_writes} writes.")
 
         def capacity():
             if reason := self._budget_limit(len(calls)):
@@ -875,7 +877,8 @@ class Service:
     async def _execute_batch(self, thread, session, batch, who, *, fresh_autonomy=False, audit=None):
         count = len(batch.entries)
         budget = self.budget
-        if budget is None and who not in (CALL_IDENTITY, CHAT_IDENTITY) and not fresh_autonomy:
+        builtin = who == AUTONOMY_IDENTITY and audit and isinstance(audit.review_skip, template_review.Builtin)
+        if budget is None and who not in (CALL_IDENTITY, CHAT_IDENTITY) and not (fresh_autonomy or builtin):
             budget = self.grant_budget
         if budget and not budget.reserve(count):
             limit = (self._budget_limit(count) or "auto_budget") if budget is self.budget else "grant_budget"

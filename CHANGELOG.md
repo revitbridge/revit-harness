@@ -6,17 +6,26 @@
 
 - For benchmarks, the owner can repeat `mcp --hide-tools NAMES` to hide
   built-in and user tools for one server process. Equivalent code can be
-  saved under a new name. Unknown names stop startup.
+  saved under a new name. Unknown names stop startup. Refused calls show
+  the requested name in activity and completion rows just like unknown
+  names. Saving under a hidden name returns `name_taken` and asks for another name.
 - After the first card and between renewals, only the 24 built-in creating tools
   in `CREATING_BUILTINS` qualify for the unattended built-in review exception.
   Other built-in writes require review of the whole card. Creating tools
   can skip review even with derived values. The harness owns and checks
   the code, and the calling agent owns the values. Every entry must qualify.
   Results and ledger rows show `monitor: "builtin"` and `derived_unreviewed`.
-  Status counts built-in cards and the unattended report counts derived
-  writes. Grant charges and ask mode are unchanged. Use `--review-every-call`
-  for review of every unattended card.
-- `harness_call.calls` accepts 1-50 writes. The 60,000-character JSON limit
+  During an open autonomy period, qualifying cards run without confirmation
+  or grant charges. The monitor reviews the whole card that would exceed
+  500 such writes on the connection. Any card review resets the count.
+  `harness_state.gates` and `harness_status` show `grant_left` and `builtin_left`.
+  The unattended report totals skipped built-in writes for the period,
+  including the number with derived values. Reviewed cards, approved templates
+  and ask mode retain their grant rules. Use `--review-every-call` for review
+  of every unattended card.
+- `harness_call.calls` accepts 1-50 writes with chat approval and up to
+  20 without it. Careful built-ins require separate calls in all modes.
+  Large batches omit column padding. The 60,000-character JSON limit
   still covers the complete proposal. A long approval prompt shows whole
   leading entries, a cut marker and the omitted count within 30,000 characters.
 - Clear `needs` matches return immediately. A single six-second monitor

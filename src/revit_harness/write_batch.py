@@ -7,12 +7,13 @@ from revit_bridge.spec.models import projection_hash
 
 from revit_harness import lean_spec
 from revit_harness.call_timing import entry_timing
-from revit_harness.cards import TASK_LIMIT, CardSpec, one_line
+from revit_harness.cards import TASK_LIMIT, CardSpec, checked_lines, one_line
 from revit_harness.errors import ApiError
 from revit_harness.lean_context import Reads, choice_source
 from revit_harness.snapshots import project_snapshot
 
 
+LEGACY_MAX_WRITES = 20
 MAX_WRITES = 50
 
 
@@ -56,8 +57,11 @@ class BatchSpec(BaseModel):
         if self.context:
             card["context"] = self.context
         for index, entry in enumerate(self.entries, 1):
+            # Keep every value and source. Large batches need no column padding in JSON.
+            lines = entry.spec.card_fields(align=len(self.entries) <= LEGACY_MAX_WRITES)
+            checked_lines(lines)
             card["entries"].append({"index": index, "tool": entry.spec.action.tool, "params": entry.params,
-                                    "derived": entry.derived, "lines": entry.spec.card(confirmation=False).splitlines()})
+                                    "derived": entry.derived, "lines": lines})
             if entry.spec.expect:
                 card["entries"][-1]["expect"] = [item.model_dump() for item in entry.spec.expect]
         return card

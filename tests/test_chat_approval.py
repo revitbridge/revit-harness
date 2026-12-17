@@ -83,7 +83,8 @@ async def test_only_direct_ask_exposes_chat(server, mode, route):
                     elif tool.name == "harness_call":
                         assert tool.description == baseline[tool.name]
                         enhanced = next(t for t in default if t.name == tool.name)
-                        assert enhanced.description == tool.description.replace("(up to 20)", "(up to 50)")
+                        assert enhanced.description == tool.description
+                        assert "(up to 20)" in enhanced.description
                     else:
                         assert tool.description == next(t.description for t in default if t.name == tool.name)
 

@@ -8,7 +8,8 @@ rules:
   - Write each tool once for the smallest repeating unit, such as one storey or one bay. Check the first unit before repeating it. Include expect on every reuse.
   - Submit work that depends on earlier results in order and synchronously. Submit independent calls first because a call waiting for a dependency holds the write order. Use after for real dependencies only.
   - 'Use harness_state.gates.review_s and write_s_per_entry to compare times. wait: false pays only for two or more independent cards that each need monitor review, such as new code or the first call of a new tool.'
-  - Built-in batches and reused templates take about a second per entry and gain nothing from asynchronous submission.
+  - Calls to built-in creating tools and reused templates take about a second per entry and gain nothing from asynchronous submission.
+  - Under active autonomy, built-in creating tools that skip review do not spend the grant. Any card review resets builtin_left to 500. A card that would exceed it needs review. Check grant_left for the remaining runs.
   - Read harness_state between steps. Pass its seq as since and add wait_s when nothing else is ready. Collect full results with harness_result and check them before using their outputs.
   - Keep each accepted ID and handle any approval card before proceeding.
 helpers: []

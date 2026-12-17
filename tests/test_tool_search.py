@@ -37,6 +37,9 @@ def before_t72(tools):
         assert set(state.input_schema["properties"]) == {"since", "wait_s"}
         assert state.input_schema["properties"]["wait_s"]["maximum"] == 60
         assert state.output_schema["properties"]["calls"]["maxItems"] == 20
+        for key in ("grant_left", "builtin_left"):
+            assert state.output_schema["properties"]["gates"]["properties"][key] == {"type": "integer", "minimum": 0}
+            assert by_name["harness_status"].output_schema["properties"].pop(key) == {"type": "integer", "minimum": 0}
         prior.remove(state)
         for tool in prior:
             assert tool.output_schema["properties"].pop("state_seq") == {"type": "integer"}

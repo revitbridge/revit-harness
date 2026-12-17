@@ -181,6 +181,17 @@ async def test_multiple_invalid_live_choices_are_reported_together(server, revit
         assert not Ledger().recent()
 
 
+async def test_legacy_write_batches_stop_at_twenty(server, revit):
+    async with connect(server(no_chat_approval=True), accepting([])) as client:
+        for count in (21, 50):
+            result = await call(client, "call", calls=entries(count))
+            assert result.get("code") == "invalid_args" and "card" not in result
+            assert result["text"] == "A batch card takes at most 20 writes. " + mcp_server.CALL_HELP
+        assert not revit.requests and not Ledger().recent()
+        floors(revit)
+        assert len((await call(client, "call", calls=entries(20)))["card"]["entries"]) == 20
+
+
 @pytest.mark.parametrize("count", [21, 50])
 async def test_large_write_batch_keeps_every_entry(server, revit, count):
     floors(revit)

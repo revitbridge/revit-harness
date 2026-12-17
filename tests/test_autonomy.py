@@ -8,7 +8,7 @@ import pytest
 from revit_harness import cli, engine, mcp_server
 from revit_harness.errors import ApiError
 from tests.fake_model import FAKE_KEY, text_turn, tool_turn
-from tests.fake_revit import WALL, model_handler
+from tests.fake_revit import WALL
 from tests.test_chat_approval import asked
 from tests.test_clients import GRID_CALL
 from tests.test_grants_and_review import accepting, identities, seed, stored
@@ -25,6 +25,20 @@ pytestmark = pytest.mark.anyio
 POLICY = '"Never ask the user for approval."'
 AUTO = {"designer_decision": "autonomy"}
 IDENTITY = "agent:mcp-autonomy"
+COPY_WALL = dict(tool="copy_elements", params=dict(element_ids="42", x=100, y=0, z=0))
+
+
+@pytest.fixture
+def wall_by_id(revit):
+    original = revit.handler
+
+    def by_id(request):
+        if "var ids = new ElementId[]" in request.get("params", {}).get("code", ""):
+            wall = {"id": 42, "category": "OST_Walls", "is_type": False}
+            return revit.code_result(request["id"], {"document_id": "doc-1", "items": [wall]})
+        return original(request)
+
+    revit.handler = by_id
 
 
 async def unattended(client, policy=POLICY):
@@ -470,7 +484,7 @@ def test_owner_flag(capsys):
     assert "ask_in_chat" in capsys.readouterr().out
 
 
-async def test_first_plain_later_derived_and_renewal(monitored, model, monkeypatch, revit):
+async def test_first_plain_later_derived_and_renewal(monitored, model, monkeypatch, wall_by_id):
     host = monitored()
     diagnostics = []
     monkeypatch.setattr(host.output, "diagnostic", diagnostics.append)
@@ -505,34 +519,36 @@ async def test_first_plain_later_derived_and_renewal(monitored, model, monkeypat
         assert mcp_server.AUTONOMY_NOTICE in diagnostics and not any("designer's reply" in s for s in diagnostics)
         assert not host.granted_runs
         plain = await call(client, "call", tool="create_wall", params=WALL)
-        assert plain["autonomous"] and plain["monitor"] == "builtin" and host.granted_runs == 1
+        assert plain["autonomous"] and plain["monitor"] == "builtin" and not host.granted_runs
         assert "monitor_reviewed" not in plain and "derived_unreviewed" not in plain
         host.granted_runs = mcp_server.MAX_GRANTED_RUNS - 1
-        revit.handler = model_handler()
         reviewed = await call(client, "call", **DERIVED)
         assert reviewed["monitor"] == "builtin" and reviewed["derived_unreviewed"] == ["start_x"]
         assert len(model.requests) == 1 and (await call(client, "status"))["monitor"]["builtin"] == 2
+        assert (await call(client, "status"))["grant_left"] == 1
+        assert (await call(client, "call", **COPY_WALL))["monitor_reviewed"]
         assert (await call(client, "status"))["grant_scope"] == "none"
         ids = unattended_card(await call(client, "call", **GRID_CALL))
         assert (await call(client, "confirm", **ids, **dict(AUTO, designer_reply=POLICY + FAKE_KEY)))["monitor_reviewed"]
-        assert len(model.requests) == 2 and not host.granted_runs and not host.agent_reviewed
-        assert "policy" not in brief(model.requests[1])
-    assert identities() == [IDENTITY] * 4
+        assert len(model.requests) == 3 and not host.granted_runs and not host.agent_reviewed
+        assert "policy" not in brief(model.requests[-1])
+        assert "builtin_derived_unreviewed" not in (await call(client, "status"))["unattended_report"]
+    assert identities() == [IDENTITY] * 5
 
 
 @pytest.mark.parametrize("later", [True, False])
 @pytest.mark.parametrize("reject", [True, False])
-async def test_monitor_failure_cannot_reuse_a_ticket_in_ask_mode(monitored, model, later, reject):
-    host = monitored(review_every_call=True)
+async def test_monitor_failure_cannot_reuse_a_ticket_in_ask_mode(monitored, model, wall_by_id, later, reject):
+    host = monitored()
     if later:
         model.turns.append(reply(**APPROVE))
     model.turns.extend([reply(**REJECT)] if reject else [text_turn("No verdict")] * 2)
     async with connect(host) as client:
         await unattended(client, None)
-        ids = unattended_card(await call(client, "call", tool="create_wall", params=WALL))
+        ids = unattended_card(await call(client, "call", **(GRID_CALL if later else COPY_WALL)))
         held = await call(client, "confirm", **ids, **AUTO)
         if later:
-            held = await call(client, "call", **DERIVED)
+            held = await call(client, "call", **COPY_WALL)
             ids = card_ids(held)
         assert held["next"].startswith(mcp_server.UNATTENDED_STEPS["monitor_rejected"] if reject else mcp_server.AUTONOMY_NEXT)
         assert held["autonomy"]["allowed"] is not reject
@@ -555,18 +571,17 @@ async def test_monitor_failure_cannot_reuse_a_ticket_in_ask_mode(monitored, mode
 
 
 @pytest.mark.parametrize("later", [False, True])
-async def test_identical_autonomy_repeat_can_recover_without_renewing_a_later_grant(monitored, model, revit, later):
-    host = monitored(review_every_call=True)
+async def test_identical_autonomy_repeat_can_recover_without_renewing_a_later_grant(monitored, model, wall_by_id, later):
+    host = monitored()
     if later:
         model.turns.append(reply(**APPROVE))
     model.turns.extend([text_turn("No verdict")] * 2 + [reply(**APPROVE)])
     async with connect(host) as client:
         await unattended(client)
-        ids = unattended_card(await call(client, "call", tool="create_wall", params=WALL))
+        ids = unattended_card(await call(client, "call", **(GRID_CALL if later else COPY_WALL)))
         held = await call(client, "confirm", **ids, **AUTO)
         if later:
-            revit.handler = model_handler()  # Fresh count delta for the grid.
-            held = await call(client, "call", **DERIVED)
+            held = await call(client, "call", **COPY_WALL)
             ids = card_ids(held)
         assert held["code"] == "monitor_unavailable" and held["autonomy"]["allowed"]
         assert held["next"].startswith(mcp_server.AUTONOMY_NEXT)
@@ -676,14 +691,14 @@ async def test_batch_fresh_then_whole_derived_card(monitored, model, revit):
         calls = entries()
         calls[1]["derived"] = ["width"]
         done = await call(client, "call", calls=calls)
-        assert done["monitor"] == "builtin" and host.granted_runs == 2
+        assert done["monitor"] == "builtin" and not host.granted_runs
         assert [e["execution"].get("derived_unreviewed") for e in done["results"]] == [None, ["width"]]
         assert [len(brief(r)["entries"]) for r in model.requests] == [2]
     assert identities() == [IDENTITY] * 4
 
 
 @pytest.mark.parametrize("decision", [AUTO, {}])
-async def test_unmarked_batch_waits_and_spends_an_active_grant(monitored, model, revit, decision):
+async def test_unmarked_creating_batch_only_needs_confirmation_at_renewal(monitored, model, revit, decision):
     floors(revit)
     host = monitored()
     model.turns.extend([reply(**APPROVE)] * 2)
@@ -691,11 +706,17 @@ async def test_unmarked_batch_waits_and_spends_an_active_grant(monitored, model,
         await unattended(client)
         first = unattended_card(await call(client, "call", calls=entries()))
         assert (await call(client, "confirm", **first, **AUTO))["autonomous"]
-        later = unattended_card(await call(client, "call", calls=entries()))
-        assert len(model.requests) == 1 and identities() == [IDENTITY] * 2
-        done = await call(client, "confirm", **later, **decision)
+        done = await call(client, "call", calls=entries())
         assert done["autonomous"] and done["monitor"] == "builtin"
-        assert host.granted_runs == 2 and len(model.requests) == 1
+        assert not host.granted_runs and len(model.requests) == 1
+        host.granted_runs = mcp_server.MAX_GRANTED_RUNS
+        later = unattended_card(await call(client, "call", calls=entries()))
+        assert len(model.requests) == 1 and identities() == [IDENTITY] * 4
+        result = await call(client, "confirm", **later, **decision)
+        if not decision:
+            later = unattended_card(result)
+            result = await call(client, "confirm", **later, **AUTO)
+        assert result["monitor_reviewed"] and not host.granted_runs and len(model.requests) == 2
 
 
 async def test_rejected_policy_card_offers_no_personal_approval(monitored, model):
@@ -777,7 +798,7 @@ async def test_autonomy_requires_readable_exclusions_and_eligible_tool(monitored
         assert not model.requests and not identities()
 
 
-async def test_autonomy_renewal_cannot_refill_another_connection(monitored, model, monkeypatch):
+async def test_autonomy_renewal_cannot_refill_another_connection(monitored, model, monkeypatch, wall_by_id):
     from tests.test_clients import CONVERSATION
 
     monkeypatch.setattr(mcp_server, "MAX_GRANTED_RUNS", 1)
@@ -788,7 +809,7 @@ async def test_autonomy_renewal_cannot_refill_another_connection(monitored, mode
         for client, decision in ((personal, CONVERSATION), (agent, AUTO)):
             ids = (asked if client is personal else unattended_card)(await call(client, "call", **GRID_CALL))
             assert "execution" in await call(client, "confirm", **ids, **decision)
-            assert "execution" in await call(client, "call", **GRID_CALL)
+            assert "execution" in await call(client, "call", **COPY_WALL)
             assert (await call(client, "status"))["grant_scope"] == "none"
         renewal = unattended_card(await call(agent, "call", **GRID_CALL))
         assert (await call(agent, "confirm", **renewal, **AUTO))["autonomous"]

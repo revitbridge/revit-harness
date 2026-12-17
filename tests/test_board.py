@@ -141,7 +141,7 @@ def test_board_keeps_recent_samples_and_changed_tools():
 
 async def test_slot_changes_do_not_wake_board_waiters():
     b = board.Board(lambda: 0)
-    state = SimpleNamespace(mode=SimpleNamespace(name="ask"),
+    state = SimpleNamespace(mode=SimpleNamespace(name="ask"), remaining=lambda: dict(grant_left=0, builtin_left=500),
                             after=SimpleNamespace(status=lambda host: {"enabled": True}, review_ms=[]))
     host = SimpleNamespace(monitor_slots=SimpleNamespace(free=4))
     b.sync(state, host)

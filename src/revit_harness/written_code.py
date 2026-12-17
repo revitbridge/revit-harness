@@ -1383,7 +1383,7 @@ async def _proposal(args, session, request, *, client_options, infer, fingerprin
     target = args.get("replaces") if client else None
     if not target and request["name"] and request["name"].casefold() in getattr(revit.store, "hidden_names", ()):
         # A relation verdict could otherwise redirect a reserved name to a visible tool.
-        return _name_taken(request["name"], client)
+        return refused("name_taken", f"The name {request['name']} is not available. Call harness_code with another name.")
     work = generalization.get()
     lineage = work.lineage if work and client and not target else None
     if unattended_code.get():

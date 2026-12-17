@@ -148,14 +148,14 @@ class Board:
 
     def sync(self, state, host):
         gates = dict(run_first=state.after.status(host)["enabled"], review_slots_free=host.monitor_slots.free,
-                     open_calls_max=MAX_OPEN)
+                     open_calls_max=MAX_OPEN, **state.remaining())
         if len(state.after.review_ms) >= 3:
             gates["review_s"] = median(state.after.review_ms) / 1000
         if entries := self.samples["entry"]:
             gates["write_s_per_entry"] = round(median(entries), 3)
         # Free slots fluctuate across connections. Sample them without signalling progress.
         if self.mode != state.mode.name or not self.gates or any(
-                self.gates.get(key) != gates.get(key) for key in ("run_first", "review_s", "write_s_per_entry")):
+                self.gates.get(key) != gates.get(key) for key in gates if key != "review_slots_free"):
             self.changed()
         self.mode, self.gates = state.mode.name, gates
 

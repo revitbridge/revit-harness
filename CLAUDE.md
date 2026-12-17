@@ -282,11 +282,12 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Prune only matching companion files, oldest first, to 200 files and
   50,000,000 bytes. A pruning failure must preserve the read receipt.
   Report a companion write failure in `evidence_warning`.
-  A write-only MCP batch takes 1-50 installed, eligible structured writes on
-  one ordered, hashed card. Validate every entry before releasing the card.
+  A write-only MCP batch takes 1-50 installed, eligible structured writes with chat
+  approval or 1-20 without it, on one ordered, hashed card.
+  Validate every entry before releasing the card.
   Refuse mixed reads and writes, selection targets, unkept user tools, code
-  and dry runs. Allow `CAREFUL` built-ins only with whole-card monitor review
-  under autonomy. Allow otherwise eligible pending user tools in
+  and dry runs. Refuse `CAREFUL` built-ins in every batch.
+  Allow otherwise eligible pending user tools in
   monitored batches under a wide grant or autonomy, applying the approval
   rule to the whole card. Keep complete supplied params and derived marks
   and complete display lines on a proposal of at most 60,000 JSON characters.
@@ -309,7 +310,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   with all values and marks, the host cut marker and the omitted count.
   Refuse if the first entry or full proposal cannot fit.
   Reserve the entire batch before execution in auto mode or when a grant
-  or review under a grant approved it. Charge only spent tokens. A designer's
+  or review under a grant approved it, except for unattended cards that
+  skip review as built-in creating tools. Charge only spent tokens. A designer's
   once or all answer consumes no grant capacity for that batch. Refuse an
   unaffordable auto batch before issuing a card.
   Compare the card's starting fingerprint before the first write, even when
@@ -585,7 +587,9 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   at startup. Reject unknown names and report hidden names and counts only on stderr.
   Treat hidden tools as absent from calls, batches, catalogues, suggestions,
   counts, planner and monitor inputs, duplicate and relation checks, `considered`,
-  reviews, status and state. Reserve their names at save with `name_taken`.
+  reviews, status and state. Show the caller's attempted name in activity
+  and completion rows exactly as for unknown names. At save, return
+  `name_taken` and direct the caller to choose another name with `harness_code`.
   Preserve their files and pending reviews. Leave helpers and guides unchanged.
 - `harness_tools` reads local pack and review metadata. It never touches
   Revit, session history or the ledger. Cut `query` at 200 characters and
@@ -914,10 +918,18 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   in `src/revit_harness/mcp_server.py`. Ignore missing packs. User packs with
   the same name never qualify. Each entry must also be eligible, outside
   `CAREFUL`, easy to undo and independent of the current selection. Keep all binding, document and
-  verification checks and charge each spent entry. Record `monitor: "builtin"`,
+  verification checks. In an open autonomy period, run qualifying cards
+  without confirmation, review or grant charges for up to 500 writes
+  between monitor reviews. Count spent entries per connection in
+  `builtin_since_review`. Review the whole card that would exceed 500
+  under the usual grant and renewal rules. Any monitor review of a card
+  resets the count. Show remaining autonomy runs in `grant_left` (zero
+  without an open period) and 500 minus the count in `builtin_left` in
+  both `harness_state.gates` and `harness_status`. Record `monitor: "builtin"`,
   preserve `agent:derived` and list `derived_unreviewed` in results and ledger rows.
-  Count cards in `harness_status.monitor.builtin` and derived entries in one
-  report line. Use `--review-every-call` to review every unattended card.
+  Count cards in `harness_status.monitor.builtin` and report the period's
+  total skipped built-in writes and how many used derived values in one line.
+  Use `--review-every-call` to review every unattended card.
   Require `expect` for code and writing user tools,
   including each such batch entry. Refuse excluded tools before card
   preparation. Correct a rejected card and submit the change for fresh
@@ -930,7 +942,7 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   approval. When retries run out, decline, continue and report. Agent
   review cannot release the card. Record these runs
   as `agent:mcp-autonomy`, never as the designer. This policy lasts only on
-  that connection for up to `MAX_GRANTED_RUNS` later runs.
+  that connection for up to `MAX_GRANTED_RUNS` later charged runs.
 - Under autonomy or a conversation or project grant for every change,
   the harness may run a `harness_code` card or a structured user tool
   before its monitor review. For a structured call, pending designer review

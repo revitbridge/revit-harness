@@ -581,7 +581,8 @@ file expires. An `evidence_warning` reports a failure to save the full copy.
 If pruning fails, the read still returns and the next batch that saves a
 companion tries again.
 
-Send reads first, then put 1-50 writes of the same kind in one `calls` array.
+Send reads first, then put 1-50 writes of the same kind in one `calls` array
+with chat approval. Without chat approval the limit is 20 writes.
 This example creates two levels.
 
 ```json
@@ -594,14 +595,14 @@ Its `card.kind` is `batch`. The ordered `entries` have a one-based `index`,
 includes the project identity and the document stamp when available. Its
 `card_id` binds every entry in order. The batch proposal, including all
 parameter values, display lines and derived marks, must fit in 60,000 JSON characters.
-Tools targeting the current selection, written code, unkept user tools and
-dry runs require separate calls. Under autonomy a careful built-in such as
-`set_parameter` with explicit targets requires review of the whole batch.
-Other modes refuse careful built-ins in a batch. Under a wide grant or
+Tools targeting the current selection, written code, dry runs and careful
+built-ins such as `set_parameter` require separate calls in every mode.
+Under a wide grant or
 autonomy, a monitored batch can include otherwise eligible user tools
 pending designer review. The entire batch shares one review decision.
 
-Call `harness_confirm` for the whole batch and follow `next`. With per-card approval or a per-tool grant, the
+When `next` calls for confirmation, use `harness_confirm` for the whole batch.
+With per-card approval or a per-tool grant, the
 designer sees one prompt with the write count, tools and derived marks.
 Long values wrap across indented continuation lines. Above 30,000 characters
 the prompt shows the first complete entries, a cut marker and the number
@@ -1485,9 +1486,11 @@ An unknown name stops startup. Only stderr reports the hidden names and count.
 
 The setting lasts for this server process. The agent, planner and monitor
 see only the remaining tools. Calls to hidden tools get the usual unknown-tool
-error, including inside a batch. The agent can submit equivalent code without
+error, including inside a batch. Activity and completion rows show the
+name the caller supplied, just as for an unknown tool. The agent can submit equivalent code without
 listing a hidden tool in `considered` and save it under a new name. Hidden
-names stay reserved. Installed files, pending reviews, helpers and guide
+names stay reserved. A `name_taken` response asks for another name.
+Installed files, pending reviews, helpers and guide
 text stay intact. Omit the flag to use the full catalogue.
 
 ### Example MCP exchange
@@ -1681,14 +1684,24 @@ with the same name never qualifies. Other built-in writes, including moves,
 copies and changes to wall constraints, require review of the whole card.
 Excluded tools, hard-to-undo operations and current selection targets
 cannot use this path. Types, units, choices, bound levels, types and IDs,
-document guards and validators still apply. Each spent entry consumes one
-of the 20 granted runs. If the remaining grant cannot cover the batch, the
-monitor reviews the whole card once for renewal.
+document guards and validators still apply.
+
+After the first reviewed card opens an autonomy period, qualifying calls
+and batches run immediately without spending any of its 20 runs. Each
+connection can run up to 500 such writes between monitor reviews. If the
+next card would exceed 500, the monitor reviews that whole card once.
+Any card review by the monitor resets the count. The usual grant charges
+and renewal rules apply to reviewed cards and approved templates.
+For example, three batches of 50 qualifying writes leave all 20 runs
+available and 350 writes before another review. Check `grant_left` and
+`builtin_left` in `harness_state.gates` or `harness_status`. Without an
+open autonomy period, `grant_left` is zero.
 
 Results and ledger rows show `monitor: "builtin"` and list derived names
 in `derived_unreviewed`. The card and ledger keep `agent:derived`.
-`harness_status.monitor.builtin` counts cards. The unattended report counts
-writes with derived values in `builtin_derived_unreviewed`.
+`harness_status.monitor.builtin` counts cards. The unattended report's
+`builtin_derived_unreviewed` line totals all built-in writes that skipped
+review in the period and shows how many used derived values.
 
 After the first approval, a structured call with `expect` can reuse a
 monitor-approved user template on the same connection and mode ticket.
