@@ -10,6 +10,23 @@ uv run revit-harness --version
 uv run revit-harness check --models models.example.yml --harness harness.example.yml
 ```
 
+The suite runs in parallel worker processes. Add `-n 0` to run one test in a single process.
+
+## Rules for tests
+
+- Never write a test path, a temporary folder or a tool folder into the PATH that the machine
+  keeps: not the user or system PATH in the registry, not `setx`, not a shell profile.
+  A test that needs a different PATH sets it for its own process with `monkeypatch.setenv`.
+- Do not start a tool that adds itself to the saved PATH on first run. If a test sets
+  `DOTNET_CLI_HOME`, it also sets `DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=0` and
+  `DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1`.
+- `tests/conftest.py` compares the user's saved PATH before and after the run and fails the run
+  if an entry was added. Do not remove or weaken that check.
+- Each test uses its own port and `tmp_path`, and shares no file or process state with another
+  test, so that the suite stays correct in parallel.
+- Do not delete a parameter case because it reaches the same lines as another. Remove a test
+  only when it asserts nothing that another test does not assert.
+
 ## Layout
 
 - `written_code.py` checks code the model wrote (duplicate guard, pack validation, sandbox review, compile check), builds its card and saves it after a successful run. `new_tools.py` stores pending reviews and kept template digests.
