@@ -376,16 +376,18 @@ def _helper_search(args):
 
 
 def functions(shortened, *, can_look=False, can_open_view=False, can_list_views=False, can_open_by_id=False,
-              can_write_code=False, can_decline_code=False, can_handoff=False, unattended=False):
+              can_write_code=False, can_decline_code=False, can_handoff=False, unattended=False, hidden=()):
     string, obj = {"type": "string"}, {"type": "object"}
     questions = DesignerForm.model_json_schema()
     kinds = ["levels", "family_types", "counts", "elements"]
     query_help = "levels: {}; family_types/counts: categories array; elements: category and optional limit."
     if can_list_views:
         kinds.append("views")
+        avoid = ("element queries" if "list_elements" in hidden or "get_element_parameters" in hidden
+                 else "list_elements or get_element_parameters")
         query_help += (" views: list openable views by exact name, type, level and id; optional type (e.g. FloorPlan) "
-                       "and name_contains filters. Use this for view names; do not use list_elements or "
-                       "get_element_parameters for views. If truncated, narrow the matched list with a filter. "
+                       f"and name_contains filters. Use this for view names; do not use {avoid} for views. "
+                       "If truncated, narrow the matched list with a filter. "
                        + (UNATTENDED_VIEWS if unattended else SHARED_VIEW_ID_GUIDANCE if can_open_by_id else SHARED_VIEW_GUIDANCE))
     tools = [
         _function("run", "Read or propose one installed tool. " + VALUE_LIMITS,
@@ -756,7 +758,7 @@ async def planner(run, target, text, attachments):
         prompt += guides.advice(session.request_text)
     readers = {p["name"]: p["parameters"] for p in packs if p["read_only"] and p["origin"] == "builtin"}
     shortened = matches is not None
-    tools = functions(shortened, **capabilities)
+    tools = functions(shortened, hidden=getattr(revit.store, "hidden_names", ()), **capabilities)
     if written_code.planner_expect.get():
         _offer_expect(tools, user_tools=any(p["origin"] == "user" for p in packs))
     block = {"project": context, "language": session.language, "unattended": run.options.unattended}

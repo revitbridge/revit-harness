@@ -9,7 +9,7 @@ from revit_bridge.jsonfile import LockedJsonFile
 from revit_harness import evolution, helpers, written_code
 from revit_harness.cards import CodeSpec, Replacement, SavedTool, code_too_long, compact
 from revit_harness.generalize_checks import Failed, GENERALIZE_SECONDS, refused_source
-from revit_harness.new_tools import pack_lock
+from revit_harness.new_tools import pack_lock, visible_rows
 from revit_harness.packs import pack_origin, tool_name_problem
 
 
@@ -102,7 +102,8 @@ def reconcile(revit):
         return []
     with registry.file.locked(required=True):
         rows = registry.pending(strict=True)
-        for row in rows:
+        visible = visible_rows(store, rows)
+        for row in visible:
             name = row["name"]
             if row.get("state") != "generalizing" or tool_name_problem(name):
                 continue
@@ -125,7 +126,7 @@ def reconcile(revit):
                 registry.file.write({"tools": rows})
                 if owned:
                     file.path.unlink(missing_ok=True)
-        return [row for row in rows if row.get("retry_inputs") and not row["retry_inputs"].get("retried")
+        return [row for row in visible if row.get("retry_inputs") and not row["retry_inputs"].get("retried")
                 and row.get("rewrite", {}).get("state") == "failed"
                 and (row["rewrite"].get("cause") in RESTART or row["rewrite"].get("reason") == "cancelled")]
 

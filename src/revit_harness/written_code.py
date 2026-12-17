@@ -33,7 +33,7 @@ from revit_harness.cards import (
 from revit_harness.errors import ApiError
 from revit_harness.lean_spec import ToolOutcome
 from revit_harness.new_tools import pack_lock, single_use_names
-from revit_harness.packs import LocalToolStore, pack_origin, ranked_tools, tool_row, tool_words
+from revit_harness.packs import LocalToolStore, name_taken, pack_origin, ranked_tools, tool_row, tool_words
 from revit_harness.ports import code_checker, current, writes_code
 from revit_harness.snapshots import project_snapshot
 from revit_harness.trace import readings
@@ -557,6 +557,13 @@ def _duplicate_message(tool, request, why=None, *, client=False):
     return f"The installed tool {tool.name} has exactly this code. Use {run} with it. Nothing new is saved."
 
 
+def _name_taken(name, client):
+    run, write = ("harness_call", "harness_code") if client else ("run", "write_code")
+    extend = (f" To extend a user tool, pass replaces: {name} and expect, and omit name." if client else "")
+    return refused("name_taken", f"A tool named {name} exists. Use {run} with it if it does the task, "
+                                 f"or call {write} with another name." + extend)
+
+
 def _guard(revit, request: dict, *, client=False, replacement=False, considered=(), lineage=None) -> ToolOutcome | None:
     """Refuse a name that exists, code an installed tool already has, and any likely duplicate
     the caller did not list in ``considered``."""
@@ -564,11 +571,9 @@ def _guard(revit, request: dict, *, client=False, replacement=False, considered=
     name = request["name"]
     store = revit.store
     tools = _installed(revit)
-    if not replacement and name != lineage and (store.path_of(name) is not None or
+    if not replacement and name != lineage and (name_taken(store, name) or
                             any(tool.name.casefold() == name.casefold() for tool in tools)):
-        extend = (f" To extend a user tool, pass replaces: {name} and expect, and omit name." if client else "")
-        return refused("name_taken", f"A tool named {name} exists. Use {run} with it if it does the task, "
-                                     f"or call {write} with another name." + extend)
+        return _name_taken(name, client)
     tools = _reusable(revit, tools)
     if not unattended_code.get():
         tools = [tool for tool in tools if pack_origin(store, tool.name)[0] != "user" or not installed_size(tool)]
@@ -1376,6 +1381,9 @@ async def _proposal(args, session, request, *, client_options, infer, fingerprin
         return rendered
     revit = current().revit
     target = args.get("replaces") if client else None
+    if not target and request["name"] and request["name"].casefold() in getattr(revit.store, "hidden_names", ()):
+        # A relation verdict could otherwise redirect a reserved name to a visible tool.
+        return _name_taken(request["name"], client)
     work = generalization.get()
     lineage = work.lineage if work and client and not target else None
     if unattended_code.get():
@@ -1633,7 +1641,7 @@ async def save(revit, spec: CodeSpec, *, execution=None, probes=(), author_templ
             return install(store, fixed)
 
     def install(store, fixed):
-        if store.path_of(saved.name) is not None:
+        if name_taken(store, saved.name):
             raise ValueError(f"a tool named {saved.name} exists now")
         if job:
             job.commit()

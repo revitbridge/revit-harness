@@ -24,6 +24,13 @@ def default_path() -> Path:
     return data_root() / "harness" / FILE_NAME
 
 
+def visible_rows(store, rows):
+    """Filter the reviewer's view while retaining every row for registry writes."""
+    if hidden := getattr(store, "hidden_names", ()):
+        return [row for row in rows if row["name"].casefold() not in hidden]
+    return rows
+
+
 def code_digest(code: str, uses=None) -> str:
     if uses:
         code = json.dumps([code, uses], sort_keys=True, ensure_ascii=False)
@@ -244,11 +251,12 @@ class NewTools:
         not_deleted, not_kept = {}, {}
         with self.file.locked(required=True):
             rows = self.pending(strict=True)
-            if (expected is not None and rows != expected) or (late and rows[:limit] != shown):
+            visible = visible_rows(store, rows)
+            if (expected is not None and visible != expected) or (late and visible[:limit] != shown):
                 raise ReviewChanged
             for row in shown:
                 name = row["name"]
-                if row not in rows:
+                if row not in visible:
                     (not_kept if name in keep else not_deleted)[name] = "Review row changed since the tool was saved."
                     continue
                 if name in keep:

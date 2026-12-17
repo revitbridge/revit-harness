@@ -4,8 +4,13 @@
 
 ### Changed
 
-- After the first card and between renewals, ordinary unattended built-ins
-  skip monitor review even with derived values. The harness owns and checks
+- For benchmarks, the owner can repeat `mcp --hide-tools NAMES` to hide
+  built-in and user tools for one server process. Equivalent code can be
+  saved under a new name. Unknown names stop startup.
+- After the first card and between renewals, only the 24 built-in creating tools
+  in `CREATING_BUILTINS` qualify for the unattended built-in review exception.
+  Other built-in writes require review of the whole card. Creating tools
+  can skip review even with derived values. The harness owns and checks
   the code, and the calling agent owns the values. Every entry must qualify.
   Results and ledger rows show `monitor: "builtin"` and `derived_unreviewed`.
   Status counts built-in cards and the unattended report counts derived

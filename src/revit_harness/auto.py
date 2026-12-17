@@ -15,7 +15,10 @@ class Policy:
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] = os.environ, *, store=None):
+        # Hidden packs were validated at startup. A call to one follows the unknown-name path.
+        hidden = getattr(store, "hidden_names", frozenset())
         extra = {s.strip().casefold() for s in env.get("AUTO_RUN_EXCLUDE", "").split(",") if s.strip()}
+        extra -= hidden
         if extra and extra - {tool.name.casefold() for tool in (store or ToolStore()).list_tools()}:
             raise ConfigError("AUTO_RUN_EXCLUDE contains an unknown tool")
         try:
@@ -24,7 +27,7 @@ class Policy:
             raise ConfigError("AUTO_RUN_MAX_STEPS must be an integer") from None
         if not 1 <= limit <= 20:
             raise ConfigError("AUTO_RUN_MAX_STEPS must be from 1 to 20")
-        return cls(cls.excluded | extra, limit)
+        return cls((cls.excluded | extra) - hidden, limit)
 
 
 @dataclass

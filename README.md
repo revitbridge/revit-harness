@@ -877,7 +877,7 @@ write through verification. A result that waited for a review gives
 Submit dependent work synchronously in order. Under autonomy or a wide
 grant, `harness_call`, `harness_code` and `harness_confirm` accept `wait: false`.
 It pays when at least two independent cards need review, such as new code
-or the first call of a new tool. Ordinary built-in batches and reused templates
+or the first call of a new tool. Batches of built-in creating tools and reused templates
 take about a second per entry and gain nothing from overlapping reviews.
 Submit independent calls first because a waiting dependency holds the write order.
 Personal decisions and first-card tickets still come back directly.
@@ -1423,7 +1423,7 @@ The owner sets the mode when registering the server.
 
 | `--confirm` | Approval for `harness_call` writes and `harness_confirm` proposals |
 | --- | --- |
-| `ask` (default) | The client shows the tool, an indented line per parameter and a labeled task when present. String values appear in double quotes, followed by any unit and server annotation. Choosing **Execute once** or an offered grant executes the change. If the client cannot show a form or answers it unseen (a non-accept reply in under two seconds), the direct route defaults to approval in chat. The harness skips later card prompts on that connection after an unseen reply. The calling agent relays approval and the harness cannot verify a person typed it. Use `--no-chat-approval` to refuse writes when no form is shown. With chat grants and a configured monitor, direct ask mode enables autonomy by default (`--no-autonomy` disables it), records runs as `agent:mcp-autonomy` and requires monitor approval of the exact first card and each renewal before execution. The rules below for ordinary built-ins, approved templates and measured add-only changes apply to later cards. At save time the harness can turn literals into parameters after verifying C# token equality at their defaults and repeating sandbox and compile checks. A decline, cancellation, timeout or unavailable prompt leaves the card pending. |
+| `ask` (default) | The client shows the tool, an indented line per parameter and a labeled task when present. String values appear in double quotes, followed by any unit and server annotation. Choosing **Execute once** or an offered grant executes the change. If the client cannot show a form or answers it unseen (a non-accept reply in under two seconds), the direct route defaults to approval in chat. The harness skips later card prompts on that connection after an unseen reply. The calling agent relays approval and the harness cannot verify a person typed it. Use `--no-chat-approval` to refuse writes when no form is shown. With chat grants and a configured monitor, direct ask mode enables autonomy by default (`--no-autonomy` disables it), records runs as `agent:mcp-autonomy` and requires monitor approval of the exact first card and each renewal before execution. The rules below for built-in creating tools, approved templates and measured add-only changes apply to later cards. At save time the harness can turn literals into parameters after verifying C# token equality at their defaults and repeating sandbox and compile checks. A decline, cancellation, timeout or unavailable prompt leaves the card pending. |
 | `auto` | Eligible structured writes with stated values use the server budget. The harness checks types, Revit choices and the exclusion list. Model cards and structured writes with derived values receive `lean_needs_person`. |
 | `client` | The owner configures the client to prompt the designer before every `harness_call` and `harness_confirm`. The harness receives no per-card review from that prompt. Model cards and structured writes with derived values receive `lean_needs_person`. |
 | `never` | The server displays cards and refuses their execution. Direct built-in reads are available. |
@@ -1470,7 +1470,29 @@ across all sessions in the process. The default comes from `AUTO_RUN_MAX_STEPS`
 keeps the reservation. When the budget is exhausted, structured writes receive
 `auto_budget`. `harness_status` reports the limit and the number used.
 
-An example exchange with a model containing levels L1 and L2:
+### Hiding tools for a benchmark
+
+To test how an agent writes its own code, start a server with a smaller
+catalogue. For example, this run hides three tools.
+
+```sh
+revit-harness mcp --hide-tools create_wall,create_door --hide-tools create_window
+```
+
+The owner can repeat `--hide-tools NAMES` with comma-separated built-in
+or user tool names. The server matches names case-insensitively at startup.
+An unknown name stops startup. Only stderr reports the hidden names and count.
+
+The setting lasts for this server process. The agent, planner and monitor
+see only the remaining tools. Calls to hidden tools get the usual unknown-tool
+error, including inside a batch. The agent can submit equivalent code without
+listing a hidden tool in `considered` and save it under a new name. Hidden
+names stay reserved. Installed files, pending reviews, helpers and guide
+text stay intact. Omit the flag to use the full catalogue.
+
+### Example MCP exchange
+
+This example uses the full catalogue and a model containing levels L1 and L2.
 
 | Client tool call | Result |
 | --- | --- |
@@ -1640,7 +1662,7 @@ the available mode. The ticket stays valid.
 - **Ask** keeps card approval forms and falls back to personal approval
   in chat when needed.
 - **Unattended** requires monitor approval of the first card and each
-  renewal. Later ordinary built-ins can skip review. The agent cannot
+  renewal. Later built-in creating tools can skip review. The agent cannot
   save with unverified writes. Read the short defaults guide with
   `harness_tools({"kind":"guides","names":["defaults"]})`. Apply the
   defaults without asking and list those used and any assumptions in the
@@ -1650,9 +1672,13 @@ the available mode. The ticket stays valid.
   last 50 runs. It counts all displaced runs in `older` and retains up to
   50 earlier unattended summaries within 16,000 JSON characters.
 
-Under active autonomy, ordinary structured built-in writes skip monitor
-review even with derived values. The harness owns and checks the built-in
-code, and the calling agent owns the values. Every entry must qualify.
+Under active autonomy, structured calls to built-in creating tools skip
+monitor review even with derived values. The harness owns and checks the
+built-in code, and the calling agent owns the values. Every entry must use
+the built-in pack for one of the 24 names in `CREATING_BUILTINS` in
+`src/revit_harness/mcp_server.py`. Missing packs are ignored. A user pack
+with the same name never qualifies. Other built-in writes, including moves,
+copies and changes to wall constraints, require review of the whole card.
 Excluded tools, hard-to-undo operations and current selection targets
 cannot use this path. Types, units, choices, bound levels, types and IDs,
 document guards and validators still apply. Each spent entry consumes one

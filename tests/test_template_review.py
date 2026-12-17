@@ -255,4 +255,4 @@ def test_review_every_call_cli(capsys):
     with pytest.raises(SystemExit) as help_exit:
         cli.main(["mcp", "--help"])
     assert help_exit.value.code == 0
-    assert "ordinary built-ins" in " ".join(capsys.readouterr().out.split())
+    assert "built-in creating tools" in " ".join(capsys.readouterr().out.split())

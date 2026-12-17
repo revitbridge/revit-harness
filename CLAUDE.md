@@ -173,7 +173,7 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Apply the same revocation and rejection counts when a question with
   blocking grounds becomes a rejection.
   Review derived writes before execution except on approved templates and
-  ordinary unattended built-ins. Review excluded or hard-to-undo tools and
+  unattended built-in creating tools. Review excluded or hard-to-undo tools and
   code that may delete, call indirectly or keep running before execution.
   Skip a batch review only if every entry qualifies. Keep the approval identity and charge
   grant capacity as usual. Record `monitor: "template_approved"` and the
@@ -303,8 +303,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   grant option. Check the current project grant when preparing a batch. Its
   card prompt is the only designer decision for the set. When a wide grant
   covers every entry, review the entire marked card unless the whole batch
-  qualifies for template reuse or the unattended built-in path. If the grant cannot cover the batch,
-  prompt the designer. Show the entry count in
+  qualifies for template reuse or consists of eligible unattended built-in creating tools.
+  If the grant cannot cover the batch, prompt the designer. Show the entry count in
   the form title. At 30,000 prompt characters, show complete leading entries
   with all values and marks, the host cut marker and the omitted count.
   Refuse if the first entry or full proposal cannot fit.
@@ -580,6 +580,13 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   in choices and `tool_changes`. Estimate from `planned_lines`, structured
   output rate and measured durations of stages still ahead. Mark both
   queued and outcome rows `finished` with zero remaining time on completion.
+- The owner can repeat `mcp --hide-tools NAMES` for this process. Match
+  comma-separated names against installed built-in and user tools by case-folding
+  at startup. Reject unknown names and report hidden names and counts only on stderr.
+  Treat hidden tools as absent from calls, batches, catalogues, suggestions,
+  counts, planner and monitor inputs, duplicate and relation checks, `considered`,
+  reviews, status and state. Reserve their names at save with `name_taken`.
+  Preserve their files and pending reviews. Leave helpers and guides unchanged.
 - `harness_tools` reads local pack and review metadata. It never touches
   Revit, session history or the ledger. Cut `query` at 200 characters and
   `task` at 600, reporting `cut: true`. Only a supplied `task` or `needs` and
@@ -901,10 +908,12 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   The monitor receives a fixed instruction to judge the change and never
   receives the mode notes. The monitor must approve the exact first card and each renewal
   before execution. Review later unattended cards before execution except
-  for ordinary structured built-ins, approved templates and measured add-only changes.
+  for structured calls to built-in creating tools, approved templates and measured add-only changes.
   The harness owns and checks the built-in code, and the calling agent owns the values.
-  Require every entry to be built in, eligible, outside `CAREFUL`, easy to undo
-  and independent of the current selection. Keep all binding, document and
+  Require every entry to use the built-in pack for a name in `CREATING_BUILTINS`
+  in `src/revit_harness/mcp_server.py`. Ignore missing packs. User packs with
+  the same name never qualify. Each entry must also be eligible, outside
+  `CAREFUL`, easy to undo and independent of the current selection. Keep all binding, document and
   verification checks and charge each spent entry. Record `monitor: "builtin"`,
   preserve `agent:derived` and list `derived_unreviewed` in results and ledger rows.
   Count cards in `harness_status.monitor.builtin` and derived entries in one

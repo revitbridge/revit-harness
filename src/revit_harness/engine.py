@@ -33,7 +33,7 @@ from revit_harness.questions import DesignerAnswers
 from revit_harness.read_client import StampedClient
 from revit_harness.session import MAX_MESSAGE_CHARS, Session, SessionStore
 from revit_harness.trace import Redactor
-from revit_harness.packs import ApprovedPackStore
+from revit_harness.packs import ApprovedPackStore, name_taken
 from revit_harness.write_batch import BatchSpec, check_writer, execution_ok, pack_hash
 from revit_harness.views import active_document_id, matching_views, view_candidates, view_error_text
 
@@ -86,7 +86,7 @@ def _validate_card(session, given, approved_hash=None):
                 if pack and pack.version != spec.replacement.version:
                     raise ApiError(409, "tool_changed", "The published tool changed. Call the tool again.") from None
                 raise ApiError(409, "card_changed", "The extension target changed. Request a new card.") from None
-        elif not spec.generalizing and revit.store.path_of(spec.save.name) is not None:
+        elif not spec.generalizing and name_taken(revit.store, spec.save.name):
             session.ready_card = session.spec = None
             session.model_card = False
             raise ApiError(409, "card_changed", f"A tool named {spec.save.name} exists now. Request a new card.")

@@ -66,6 +66,33 @@ class ApprovedPackStore(ToolStore):
 class LocalToolStore(ToolStore):
     """Reuse only parsing. Visibility, file contents, defaults and usage are live on every load."""
 
+    hidden_names: frozenset[str] = frozenset()
+
+    def path_of(self, name):
+        # ToolStore.load, pack origin and replacement checks all use this lookup.
+        if self.hidden_names and name.casefold() in self.hidden_names:
+            return None
+        return super().path_of(name)
+
+    def list_tools(self):
+        # The bridge enumerates files independently of path_of, including for search and match_tool.
+        tools = super().list_tools()
+        if not self.hidden_names:
+            return tools
+        tools = [t for t in tools if t.name.casefold() not in self.hidden_names]
+        # Some shipped descriptions recommend another pack. Only edit the catalogue copies,
+        # never the loaded pack, defaults, code or guide text.
+        references = {"list_types": "the project type list", "list_mep_types": "the MEP type list",
+                      "change_type": "a type change"}
+        for name in self.hidden_names.intersection(references):
+            pattern = re.compile(rf"\b{name}\b", re.IGNORECASE)
+            for tool in tools:
+                tool.description = pattern.sub(references[name], tool.description)
+                for param in tool.parameters:
+                    if isinstance(param.get("description"), str):
+                        param["description"] = pattern.sub(references[name], param["description"])
+        return tools
+
     @timed("usage")
     def record_usage(self, name, success=True):
         return super().record_usage(name, success=success)
@@ -168,6 +195,11 @@ def pack_origin(store: ToolStore, name: str) -> tuple[str, Path | None]:
     if path is not None and _same_dir(path.parent, store.builtin_dir):
         return "builtin", path
     return "user", path
+
+
+def name_taken(store: ToolStore, name: str) -> bool:
+    """A hidden name stays reserved even if its pack disappears during the run."""
+    return name.casefold() in getattr(store, "hidden_names", ()) or store.path_of(name) is not None
 
 
 def pack_for(spec: TaskSpec, store: ToolStore):

@@ -710,6 +710,16 @@ CAREFUL = {
     **dict.fromkeys(("load_family", "link_cad", "link_revit_model"), "loads or links a file"),
 }
 
+# Only these shipped packs can skip an unattended review on the strength of their origin.
+CREATING_BUILTINS = frozenset({
+    "create_level", "create_grid", "create_grids_array", "create_wall", "create_walls_by_points",
+    "create_wall_from_element", "create_floor", "create_floor_by_points", "create_ceiling",
+    "create_ceiling_by_points", "create_roof_by_footprint", "create_roof_by_points", "create_column",
+    "create_structural_column", "create_beam", "create_door", "create_door_on_wall", "create_window",
+    "create_window_on_wall", "create_room", "place_family_instance", "create_pipe", "create_pipes_by_points",
+    "create_duct",
+})
+
 
 def form_schema(form, redactor):
     """A flat schema the client can show as a form: one single choice per question.
@@ -1483,7 +1493,7 @@ FIELD_HINTS = {
 }
 
 
-def argument_error(exc, model, *, chat_approval=False):
+def argument_error(exc, model, *, chat_approval=False, hidden=()):
     """Name the fields that are wrong and the ones the tool takes. Never echo a value."""
     unknown, missing, wrong, details = [], [], [], []
     for issue in exc.errors(include_input=False, include_url=False):
@@ -1504,7 +1514,7 @@ def argument_error(exc, model, *, chat_approval=False):
     parts = [f"{label}: {', '.join(names[:8])}" for label, names in
              (("unknown field", unknown), ("missing field", missing), ("wrong type or value in", wrong)) if names]
     example = ('For example, use "considered": ["create_wall: cannot create a curved floor"].'
-               if chat_approval and model is Code and "considered" in missing else None)
+               if chat_approval and model is Code and "considered" in missing and "create_wall" not in hidden else None)
     return argument_message(model, parts, [*unknown, *wrong], example, details=details)
 
 
@@ -1585,6 +1595,7 @@ class MCPHost:
             output.diagnostic("Started without a model: " + self.model_error)
             self.h, self.redactor, self.trace = cli.build(built, without_model=True, output=output)
         self.output = output
+        self.hidden_names = self._hide_tools(getattr(options, "hide_tools", ()))
         self.label = options.label
         self.context = ContextVar("mcp_request")
         self.retry = ContextVar("mcp_retry", default=None)     # this call's params, for input_responses
@@ -1606,6 +1617,22 @@ class MCPHost:
                              instructions=instructions_for(self.route, self.chat_approval),
                              on_list_tools=self.list_tools, on_call_tool=self.call_tool, lifespan=self.lifespan,
                              on_roots_list_changed=roots_changed)
+
+    def _hide_tools(self, groups):
+        requested = {name.strip().casefold(): name.strip() for group in groups for name in group.split(",")
+                     if name.strip()}
+        if not requested:
+            return frozenset()
+        store = self.h.ports.revit.store
+        installed = {tool.name.casefold(): tool.name for tool in store.list_tools()}
+        unknown = [name for key, name in requested.items() if key not in installed]
+        if unknown:
+            raise ConfigError("--hide-tools contains unknown tool names: " + ", ".join(unknown))
+        store.hidden_names = frozenset(requested)
+        names = ", ".join(installed[key] for key in sorted(requested))
+        noun = "tool" if len(requested) == 1 else "tools"
+        self.output.diagnostic(f"{len(requested)} {noun} hidden: {names}")
+        return store.hidden_names
 
     @asynccontextmanager
     async def lifespan(self, server):
@@ -2266,6 +2293,9 @@ class MCPHost:
             tool = "batch" if args.get("calls") else args.get("tool")
         elif params.name == "harness_code" and not args.get("probe"):
             tool = args.get("name") or args.get("replaces")
+        if isinstance(tool, str) and tool.casefold() in self.hidden_names:
+            # Activity and completion rows outlive refused calls. Keep only the MCP operation there.
+            tool = params.name
         call = Invocation(tool if isinstance(tool, str) and len(tool) <= 100 else params.name,
                           self.h.ports.clock.monotonic(), sid if isinstance(sid, str) and len(sid) <= 128 else None)
         prepare = isinstance(schedule, CodeSchedule) and schedule.prepare
@@ -2499,7 +2529,7 @@ class MCPHost:
                             label += " (batch entries: " + ", ".join(names) + ")"
                         issues.append(f"{label}: {issue['msg']}")
                     raise ApiError(422, "invalid_args", "; ".join(issues)) from None
-                detail = argument_error(exc, model, chat_approval=self.chat_approval)
+                detail = argument_error(exc, model, chat_approval=self.chat_approval, hidden=self.hidden_names)
                 if issubclass(model, Confirm) and any(
                         issue["loc"] == ("review_reason",) for issue in exc.errors(include_input=False)):
                     raise ApiError(422, "invalid_args", INVALID_REASON) from None
@@ -2700,7 +2730,8 @@ class MCPHost:
                     result["agent_reviewed"] = list(self.agent_reviewed)
                 if self.monitor_reviewed:
                     result["monitor_reviewed"] = list(self.monitor_reviewed)
-                result["tool_changes"] = generalize.changes(self.h.ports.revit.new_tools)
+                revit = self.h.ports.revit
+                result["tool_changes"] = new_tools.visible_rows(revit.store, generalize.changes(revit.new_tools))
         except Exception as exc:
             result = error_result(session_id, exc, self.output)
             if result["code"] in ("invalid_approval_reply", "approval_mode_pending", "approval_mode_unanswered", "form_limit"):
@@ -3145,6 +3176,8 @@ class MCPHost:
             names = dict.fromkeys(entry.tool for entry in args.calls) if args.calls else [args.tool]
         else:
             work.sid = args.session_id
+            if args.name and args.name.casefold() in self.hidden_names:
+                return  # A reserved save name cannot become an example for a different rewrite.
             work.signature = prompt_hash(args.model_dump_json(exclude={"on_generalizing"}))
             match = work.state.matches.pop(work.signature, None)
             if not match:
@@ -3494,7 +3527,9 @@ class MCPHost:
                 jobs = [job.task for name in args.names if (job := self.saves.active.get(name.casefold()))]
                 if jobs:
                     await asyncio.wait(jobs, timeout=args.wait_s)
-                await generalize.wait_for_tools(self.h.ports.revit.store, args.names, deadline - loop.time())
+                store = self.h.ports.revit.store
+                names = [name for name in args.names if name.casefold() not in self.hidden_names]
+                await generalize.wait_for_tools(store, names, deadline - loop.time())
                 return await self.select_tools(args.model_copy(update={"task": None}))
             result = await self.select_tools(args)
             work = written_code.generalization.get()
@@ -4373,8 +4408,10 @@ class MCPHost:
         work = written_code.generalization.get()
         work.prepare_check = recheck
         progress.accept()
-        state.board.touch(progress.tool, state="preparing", review="pending")
-        preparing_row = state.board.tools[progress.tool]
+        preparing_row = None
+        if args.name.casefold() not in self.hidden_names:
+            state.board.touch(progress.tool, state="preparing", review="pending")
+            preparing_row = state.board.tools[progress.tool]
         async with self.h.bound():
             await progress.check_dependencies()
             if turn := activity.get().turn:
@@ -4387,7 +4424,7 @@ class MCPHost:
             if not self.grantable(None, name):
                 raise ApiError(403, "excluded_tool", "The owner excludes this tool from preparation.")
             if name != progress.tool:
-                if state.board.tools.get(progress.tool) is preparing_row:
+                if preparing_row and state.board.tools.get(progress.tool) is preparing_row:
                     del state.board.tools[progress.tool]
                 progress.move(progress.stage, name)
             state.board.touch(name, state="preparing", review="pending", params=[p["name"] for p in spec.save.parameters])
@@ -4625,6 +4662,7 @@ class MCPHost:
         may_skip = structured and not self.review_every_call and not (fresh or retry or exchange)
         _, _, builtin, careful, _, _ = box["details"]
         if (may_skip and scope == "autonomy" and builtin and careful in (None, DERIVED_REASON)
+                and all(name in CREATING_BUILTINS for name in names)
                 and not isinstance(spec, OpenViewSpec) and not getattr(spec, "selection", None)):
             answer = template_review.Builtin.for_entries([e.spec for e in spec.entries] if batch else [spec])
             if turn.needs_wait:
@@ -5663,7 +5701,8 @@ class MCPHost:
         registry = getattr(self.h.ports.revit, "new_tools", None)
         pending = await asyncio.to_thread(registry.pending) if registry is not None else []
         jobs = self.saves.active
-        return [row for row in pending if row["name"].casefold() not in jobs] + [j.pending for j in jobs.values()]
+        rows = [row for row in pending if row["name"].casefold() not in jobs] + [j.pending for j in jobs.values()]
+        return new_tools.visible_rows(self.h.ports.revit.store, rows)
 
     def chat_review(self, ctx):
         state = ctx.lifespan_context
@@ -5923,8 +5962,10 @@ class MCPHost:
             if designer_form and not accept and not retry:
                 return revit.new_tools.review_selection(revit.store, pending[:MAX_REVIEW_TOOLS], keep,
                                                        late=late, limit=MAX_REVIEW_TOOLS)
-            if late and revit.new_tools.pending(strict=True)[:MAX_REVIEW_TOOLS] != pending[:MAX_REVIEW_TOOLS]:
-                raise new_tools.ReviewChanged
+            if late:
+                visible = new_tools.visible_rows(revit.store, revit.new_tools.pending(strict=True))
+                if visible[:MAX_REVIEW_TOOLS] != pending[:MAX_REVIEW_TOOLS]:
+                    raise new_tools.ReviewChanged
             selected = [rows[name] for name in (*keep, *discard)]
             left, refused = revit.new_tools.review_selection(revit.store, selected, keep,
                                                             late=False, limit=MAX_REVIEW_TOOLS,

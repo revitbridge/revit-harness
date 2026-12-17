@@ -125,6 +125,8 @@ def _driving_options(commands):
                      help="limit chat approval to one execution per card (direct ask mode only)")
     mcp.add_argument("--unattended-client", action="append", default=[], metavar="NAME",
                      help="start this MCP client unattended without a prompt (repeatable, requires autonomy)")
+    mcp.add_argument("--hide-tools", action="append", default=[], metavar="NAMES",
+                     help="hide comma-separated installed tool names on this server (repeatable)")
     mcp.add_argument("--no-autonomy", action="store_true",
                      help="disable unattended execution (direct ask mode only)")
     mcp.add_argument("--no-generalize", action="store_true",
@@ -147,7 +149,7 @@ def _driving_options(commands):
     mcp.add_argument("--review-first", action="store_true",
                      help="Wait for monitor review even for measured add-only changes.")
     mcp.add_argument("--review-every-call", action="store_true",
-                     help="Require review before execution even for ordinary built-ins and approved templates.")
+                     help="Require review before execution even for built-in creating tools and approved templates.")
     mcp.add_argument("--monitor-parallel", type=int, choices=range(1, 9), default=4, metavar="N",
                      help="maximum concurrent monitor reviews per process (1-8, default: 4)")
     mcp.add_argument("--auto-budget", type=int, metavar="N",
