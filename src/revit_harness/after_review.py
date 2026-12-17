@@ -1,6 +1,7 @@
 """Measured, rollback-only qualification and post-execution monitor reviews."""
 import asyncio
 import contextvars
+from collections import Counter
 from dataclasses import dataclass, field
 from statistics import median
 
@@ -10,7 +11,7 @@ from revit_harness import generalize, generalize_checks, helpers, monitor, ports
 from revit_harness.call_timing import Activity
 from revit_harness.cards import CodeSpec, careful_code
 from revit_harness.code_checks import change_counts, expected_counts
-from revit_harness.document_changes import append_batch_record
+from revit_harness.document_changes import DocumentHeader, append_batch_record, document_state
 from revit_harness.errors import ApiError
 from revit_harness.packs import ApprovedPackStore
 from revit_harness.read_client import callback, count_query, review_dry_run
@@ -27,6 +28,9 @@ class History:
     active: set = field(default_factory=set)
     records: set = field(default_factory=set)
     disabled: bool = False
+    journal: bool = False
+    runs: int = 0
+    review_first_because: Counter[str] = field(default_factory=Counter)
     blocked: set = field(default_factory=set)
     disputed: set = field(default_factory=set)
     problems: list = field(default_factory=list)
@@ -34,6 +38,25 @@ class History:
 
     def threshold(self):
         return median(self.review_ms) / 3000 if len(self.review_ms) >= 3 else 5
+
+    def stop_reason(self, host):
+        if host.review_first:
+            return "owner_flag"
+        if host.run_differs:
+            return DIFFERS
+        if generalize.QUEUE.halted:
+            return "dry_run_not_rolled_back"
+        if self.disabled:
+            return "review_not_approved"
+
+    def status(self, host):
+        reason = self.stop_reason(host)
+        if not reason and not self.journal:
+            reason = "no_change_journal"
+        result = dict(enabled=reason is None, after=self.runs, review_first_because=dict(self.review_first_because))
+        if reason:
+            result["disabled_because"] = reason
+        return result
 
     def reason(self, key):
         if self.disabled or key in self.blocked:
@@ -138,6 +161,11 @@ def measured_reason(reply, expected, document):
 
 async def measure(host, state, spec, tool, candidate):
     bound = ports.current()
+    # The card's snapshot may predate a reconnect or a failed watcher poll.
+    header = await document_state(await bound.revit.client(), bound.writes)
+    state.after.journal = isinstance(header, DocumentHeader) and header.document_id == spec.snapshot_document_id
+    if not state.after.journal:
+        return "no_change_journal"
     run = ports.code_prober(bound.revit)
     if not run:
         return "dry_run_unavailable"
@@ -198,6 +226,7 @@ class Deferred:
     def __init__(self, host, state, tool, key, spec, brief, rejection_keys, measured, **options):
         self.host, self.state, self.mode = host, state, state.mode
         self.tool, self.keys, self.stamp = tool, {key}, getattr(spec, "published", None)
+        self.revocations = state.template_revocations[tool]
         self.brief, self.options = brief, options
         self.rejection_keys = rejection_keys
         self.measured = measured
@@ -218,8 +247,9 @@ class Deferred:
         if self.mismatch or not self.approved:
             history.blocked.update(self.keys)
             history.disputed.update(self.keys)
-            self.state.templates.pop(self.tool, None)
+            self.state.revoke_template(self.tool)
         elif (self.proven and self.success and self.evidence and self.mode is self.state.mode
+              and self.revocations == self.state.template_revocations[self.tool]
               and self.keys.isdisjoint(history.blocked)):
             approval = template_review.Approval(self.stamp, self.evidence)
             self.state.templates.setdefault(self.tool, approval)
@@ -233,15 +263,22 @@ class Deferred:
         self.ids_source = "document_changes" if self.ids is not None else "result"
         if self.ids is None:
             self.ids = extract_ids(receipt.get("result"))
-        if row["changes"] != self.measured:
+        if not self.success or row["changes"] != self.measured:
             self.host.run_differs = True
             self.host.output.diagnostic(f"{self.tool} run {self.evidence} requires attention ({DIFFERS}).")
+            reason = ("The real change counts are unknown or differ from the dry run." if self.success else
+                      f"The real run failed its checks ({receipt.get('error') or 'execution_failed'}).")
             self.mismatch = self.problem(dict(monitor="after", review_state="pending", grounds=DIFFERS,
                                               evidence_id=self.evidence, changes=row["changes"],
-                                              dry_run_changes=self.measured),
-                                         "The real change counts are unknown or differ from the dry run.")
+                                              dry_run_changes=self.measured), reason)
             self.apply()
         self.host.after_count += 1
+        self.state.after.runs += 1
+        if self.state.closing:
+            # Shutdown has already swept the active jobs. Record this late receipt now.
+            self.expired = True
+            self.finish(None, "cancelled")
+            return
         self.state.after.active.add(self)
         self.activity = Activity(self.tool, self.host.h.ports.clock.monotonic(), self.options["session_id"], "review")
         self.state.in_flight[self.activity] = None

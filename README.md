@@ -831,7 +831,10 @@ On one MCP connection you can issue lookups and reads together. Revit reads
 and probes run in arrival order while a mode choice is pending. Up to four
 monitor reviews can run together across connections. Set the limit with
 `mcp --monitor-parallel N` (1-8). Writes still run in arrival order on each
-connection. A mode change invalidates reviews in progress.
+connection. A mode change invalidates pending approvals. If an earlier
+write fails on the same tool and document, the harness refreshes the
+brief and repeats a review that returned an approval or question.
+Rejections and unavailable verdicts stand.
 Dialog answers can unblock a running write. They serialize with one
 another and mode changes. Each write keeps its place
 through the final verification count. A duplicate confirmation of a card
@@ -1609,6 +1612,12 @@ failed check on this document follows both the save name and the code's
 normalized tokens. Three unfinished reviews of the same code force the
 next review to finish before that write.
 
+Before measuring a change, the harness checks that the add-in advertises
+`features.document_changes: true` and returns a valid `get_document_state`
+header for the document. Otherwise the monitor reviews the card first
+with `review_first_because: "no_change_journal"`. The harness skips the dry
+run and can measure a later card when the watcher is available again.
+
 The harness dry-runs the exact change and verifies rollback. Additions
 must match the categories and counts in `expect`. Without a category
 breakdown, the total must equal the sum of expected additions. Extra
@@ -1623,13 +1632,26 @@ do not count. Results show
 The owner can require review first with `mcp --review-first`. The stricter
 `--review-every-call` also disables template reuse.
 
-If the real counts are unknown or differ from the dry run, the harness
-immediately flags the run in `ran_before_review` with ground
+If the real run fails, even with matching counts, or its counts are
+unknown or differ from the dry run, the harness immediately flags the
+run in `ran_before_review` with ground
 `run_differs_from_dry_run`, blocks the code and disables run-first for
-the process. The background review still runs. A rejected, unavailable,
-failed or expired review of any card disables run-first on that
-connection until the designer changes mode. Rejection and unavailability
-revoke template approvals even if the caller declined during review.
+the process. The background review still runs.
+
+A rejected, unavailable, failed or expired review of any card disables
+run-first for the rest of the connection, even across mode changes.
+Cancelling a review in progress has the same effect. The harness revokes
+template approvals and records rejections as soon as the monitor returns,
+even if the caller declines the card or cancels while waiting to write.
+An earlier write or save finishing later cannot restore the revoked approval.
+
+`harness_status.run_first` shows whether the path is `enabled`, how many
+cards ran before review (`after`) and how often each `review_first_because`
+reason occurred on this connection. When off, `disabled_because` identifies
+the owner setting (`owner_flag`), a review that did not approve
+(`review_not_approved`), a discrepancy (`run_differs_from_dry_run`),
+an unconfirmed rollback (`dry_run_not_rolled_back`) or a missing watcher
+(`no_change_journal`).
 
 At task end call `harness_review_tools`, then check `harness_status`.
 The monitor counters include `after` and `after_rejected`. A rejected or
@@ -1637,8 +1659,9 @@ unfinished review leaves the change in place. The next result carries a
 notice. Show the designer `ran_before_review` in the unattended report.
 They can keep the change, undo it in Revit or request a separately approved
 change to remove the listed elements. Diagnostics name each unapproved
-run, its evidence ID and ground. Shutdown marks unfinished reviews
-`unreviewed` and waits up to one second for the `after_review` ledger rows.
+run, its evidence ID and ground. Shutdown marks unfinished reviews and
+reviews arriving during shutdown `unreviewed` immediately and waits up to
+one second for the `after_review` ledger rows.
 
 The owner can repeat `mcp --unattended-client NAME`. A matching client
 starts unattended with `mode_by: "owner:policy"` and gets no question.

@@ -264,6 +264,15 @@ def before_t45(tools):
         inputs = tool.input_schema["properties"]
         props = tool.output_schema["properties"]
         if tool.name == "harness_status":
+            run_first = props.pop("run_first")
+            assert set(run_first["required"]) == {"enabled", "after", "review_first_because"}
+            fields = run_first["properties"]
+            assert fields["enabled"] == {"type": "boolean"}
+            assert fields["after"] == {"type": "integer", "minimum": 0}
+            assert set(fields["disabled_because"]["enum"]) == {
+                "owner_flag", "review_not_approved", "run_differs_from_dry_run",
+                "dry_run_not_rolled_back", "no_change_journal"}
+            assert fields["review_first_because"]["additionalProperties"] == {"type": "integer", "minimum": 0}
             activity = props.pop("in_flight")
             assert activity["maxItems"] == 20
             assert activity["items"]["properties"]["stage"]["enum"] == ["queued", "review", "write", "verify", "save"]

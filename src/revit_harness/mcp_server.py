@@ -4,7 +4,7 @@ import hashlib
 import json
 import secrets
 import warnings
-from collections import deque
+from collections import Counter, deque
 from datetime import datetime, timezone
 from contextlib import aclosing, asynccontextmanager, contextmanager, nullcontext
 from contextvars import ContextVar
@@ -494,6 +494,7 @@ class ApprovalConversation:
     conversation_grant: Literal["form", "chat", "autonomy"] | None = None
     autonomy_runs: list = field(default_factory=list)
     templates: dict[str, template_review.Approval] = field(default_factory=dict)
+    template_revocations: Counter[str] = field(default_factory=Counter)
     after: after_review.History = field(default_factory=after_review.History)
     unshown: bool = False  # the client answered a prompt without showing it
     chat_tickets: dict[str, ChatTicket] = field(default_factory=dict)  # one per live session on this connection
@@ -517,6 +518,11 @@ class ApprovalConversation:
 
     def activities(self, now):
         return [call.row(now) for call in list(self.in_flight)[:20]]
+
+    def revoke_template(self, tool):
+        # A write or save already in progress must not reinstate the old approval.
+        self.templates.pop(tool, None)
+        self.template_revocations[tool] += 1
 
     @property
     def allow_all(self):
@@ -1189,6 +1195,11 @@ STATUS_RESULT = {
                            "elapsed_ms": {"type": "integer", "minimum": 0}}}},
         "monitor": {"type": "object", "required": MONITOR_FIELDS,
                     "properties": {k: {"type": "number" if k == "median_ms" else "integer"} for k in MONITOR_FIELDS}},
+        "run_first": {"type": "object", "required": ["enabled", "after", "review_first_because"], "properties": {
+            "enabled": {"type": "boolean"}, "after": {"type": "integer", "minimum": 0},
+            "disabled_because": {"enum": ["owner_flag", "review_not_approved", after_review.DIFFERS,
+                                          "dry_run_not_rolled_back", "no_change_journal"]},
+            "review_first_because": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}}}},
         "unattended_report": {"type": "object", "required": ["runs", "older"], "properties": {
             "runs": {"type": "array", "maxItems": REPORT_LIMIT, "items": {"type": "object", "required": [
                 "time", "tool", "task", "confirmed_by", "monitor_reason", "monitor_notes", "checks", "changes"]}},
@@ -1576,6 +1587,7 @@ class MCPHost:
             if not batch or batch["index"] == 1:
                 self.skipped_reviews += 1
         elif (box.get("monitor_approved") and getattr(spec, "published", None)
+              and box["template_revocations"][tool] == state.template_revocations[tool]
               and execution_ok(receipt) and receipt.get("evidence_id")):
             state.templates[tool] = template_review.Approval(spec.published, receipt["evidence_id"])
         row = {"time": when, "tool": tool,
@@ -1593,6 +1605,9 @@ class MCPHost:
         state.record_action(row, interval)
         if deferred := box.get("after"):
             deferred.start(row, receipt)
+            if deferred.finished:
+                box["monitor_fields"].update(review_state=row["review_state"], monitor_reason=row["monitor_reason"],
+                                             monitor_cause=row["monitor_cause"])
         if isinstance(spec, CodeSpec):
             box["code_run"] = row  # the save and its final template size follow the execution
 
@@ -1722,7 +1737,6 @@ class MCPHost:
         state.review_ticket = state.dialog_ticket = state.pending = None
         state.chat_tickets.clear()
         state.templates.clear()
-        state.after.disabled = False
         for token, ticket in list(self.issued.items()):
             if ticket.connection is state:
                 del self.issued[token]
@@ -2385,6 +2399,8 @@ class MCPHost:
                                 result["document"] = document
                         except ApiError:
                             pass
+                        state.after.journal = "document" in result
+                result["run_first"] = state.after.status(self)
                 result["grant_scope"] = await self.grant_scope(ctx)
                 result["unattended_report"] = ctx.lifespan_context.report(self.h.ports.writes.history)
                 if self.chat_approval:
@@ -3987,6 +4003,10 @@ class MCPHost:
             set_stage("review")
             try:
                 answer, cause = await monitor.ask("review", brief, question_available=can_ask, **options)
+            except asyncio.CancelledError:
+                # A started review was abandoned. There is no verdict to count.
+                state.after.disabled = True
+                raise
             except Exception:
                 return None, "failed"
         return (HostBlock(monitor.TOO_LARGE), None) if cause == "brief_too_large" else (answer, cause)
@@ -4015,12 +4035,10 @@ class MCPHost:
         ctx = self.context.get()
         state = ctx.lifespan_context
         proposal, _ = self.service.review_context(sid)
-        if self.review_first:
-            return "review_every_call" if self.review_every_call else "review_first"
-        if self.run_differs:
-            return after_review.DIFFERS
-        if state.after.disabled:
-            return "prior_review"
+        if stop := state.after.stop_reason(self):
+            if stop == "owner_flag":
+                return "review_every_call" if self.review_every_call else "review_first"
+            return "prior_review" if stop == "review_not_approved" else stop
         if not self.monitored_prompts:
             return "not_configured"
         if fresh:
@@ -4096,10 +4114,10 @@ class MCPHost:
         state.after.disabled = True
         for item in ([e.spec for e in spec.entries] if isinstance(spec, BatchSpec) else [spec]):
             if isinstance(item, CodeSpec):
-                state.templates.pop(item.save.name, None)
+                state.revoke_template(item.save.name)
                 state.after.blocked.add(keys[-1])
             elif getattr(item, "published", None):
-                state.templates.pop(item.action.tool, None)
+                state.revoke_template(item.action.tool)
                 state.after.blocked.add(item.published.file_sha256)
         if isinstance(answer, monitor.Review):
             for k in keys:
@@ -4116,6 +4134,13 @@ class MCPHost:
         keys = rejection_keys(spec, tool)
         proposal, session = self.service.review_context(sid)
         box = self.asking.get()
+        batch = isinstance(spec, BatchSpec)
+        names = [entry.spec.action.tool for entry in spec.entries] if batch else [tool]
+        revocations = {name: state.template_revocations[name] for name in names}
+        box["template_revocations"] = revocations
+        # Busy status can use the card's watcher observation. Measurement always polls again.
+        first = spec.entries[0].spec if batch else spec
+        state.after.journal = isinstance(first.snapshot_document_state, DocumentStamp)
         instance, mode, project = proposal.instance, state.mode, state.project
         exchange = proposal.monitor_question
         turn = state.order.current.get()
@@ -4136,6 +4161,7 @@ class MCPHost:
         if answer is None:
             decision = await self.try_after_review(spec, tool, why, sid, structured, scope, fresh, retry, keys)
             if isinstance(decision, str):
+                state.after.review_first_because[decision] += 1
                 box["monitor_fields"] = {"review_first_because": decision}
             else:
                 answer = decision
@@ -4144,11 +4170,13 @@ class MCPHost:
             records = box.get("failure_records", ())
             async with turn.outside_lock(proposal):
                 answer, cause = await self.monitor_card(spec, tool, why, sid, structured, scope=scope)
-            if answer and answer.verdict == "ask" and not state.question_available():
+                # Exiting outside_lock waits for both the turn and the lock. Cancellation
+                # there must not erase a verdict the monitor already returned.
+                if answer is None or answer.verdict == "reject":
+                    self.negative_review(state, spec, key, keys, answer)
+                    break
+            if answer.verdict == "ask" and not state.question_available():
                 answer = answer.final()
-            if answer is None or answer.verdict == "reject":
-                self.negative_review(state, spec, key, keys, answer)
-                break
             self.check_waiting(sid, proposal, spec, mode, instance)
             self.check_history(spec, tool)
             current = box.get("failure_records", ())
@@ -4159,7 +4187,6 @@ class MCPHost:
             answer = None
 
         self.check_waiting(sid, proposal, spec, mode, instance)
-        batch = isinstance(spec, BatchSpec)
         count = len(spec.entries) if batch else 1
         if project != state.project or not fresh and await self.wide_scope(ctx, count) != scope:
             raise ApiError(409, "grant_budget", "The grant no longer covers this card.")
@@ -4177,10 +4204,12 @@ class MCPHost:
             raise ApiError(409, "card_changed", "The prompt or tool eligibility changed during review.")
         if scope == "autonomy" and not self.autonomy(tool=None if batch else tool)["allowed"]:
             raise ApiError(403, AUTONOMY_UNAVAILABLE, "Autonomy is no longer available for this card.")
-        # An older after-review may have failed during the final document and grant checks.
-        if ((isinstance(answer, after_review.Deferred)
-             and (self.run_differs or state.after.disabled or not answer.keys.isdisjoint(state.after.blocked)))
-                or (isinstance(answer, template_review.Reuse) and self.disputed(state, spec))):
+        # Another review may have revoked this decision during the document and grant checks.
+        stopped = isinstance(answer, after_review.Deferred) and (
+            state.after.stop_reason(self) or not answer.keys.isdisjoint(state.after.blocked))
+        revoked = isinstance(answer, template_review.Reuse) and (
+            self.disputed(state, spec) or any(state.template_revocations[name] != n for name, n in revocations.items()))
+        if stopped or revoked:
             return await self.review_in_order(spec, tool, why, sid, structured, scope=scope, fresh=fresh)
         if exchange and exchange.answer is None:
             exchange.answer = self.origin.get().monitor_answer

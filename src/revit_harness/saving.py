@@ -29,6 +29,7 @@ class SaveJob:
         box = work.host.asking.get() or {}
         self.row = box.get("code_run")
         self.mode = work.state.mode
+        self.revocations = box.get("template_revocations", {}).get(self.name)
         self.after = box.get("after")
         self.evidence_id = options["execution"].get("evidence_id") if box.get("monitor_approved") or self.after else None
         self.gate = Lock()
@@ -42,7 +43,8 @@ class SaveJob:
             proven = False
         if self.after:
             self.after.published(stamp, proven)
-        elif proven and self.mode is self.work.state.mode:
+        elif (proven and self.mode is self.work.state.mode
+              and self.revocations == self.work.state.template_revocations[self.name]):
             self.work.state.templates[self.name] = template_review.Approval(stamp, self.evidence_id)
 
     def commit(self):

@@ -185,27 +185,38 @@ async def test_code_waits_for_save_without_write_lock(monitored, level_counts, m
         assert (await replacement)["execution"]["success"]
 
 
-async def test_queued_review_reloads_failure_history(monitored, model, level_counts, monkeypatch):
+@pytest.mark.parametrize("verdict", ["approve", "reject", "unavailable"])
+async def test_queued_review_reloads_failure_history(monitored, model, level_counts, monkeypatch, verdict):
     host = monitored()
     host.grants.add("*")
     async with connect(host, accepting([])) as client:
         await publication(client, await approve_code(client, model))
         briefs = []
-        both = asyncio.Event()
+        started, both = asyncio.Event(), asyncio.Event()
 
         async def review(operation, data, **kwargs):
             briefs.append(data)
+            started.set()
             if len(briefs) == 2:
                 both.set()
+                if verdict == "reject":
+                    return monitor.Review(**REJECT), None
+                if verdict == "unavailable":
+                    return None, "timeout"
             await asyncio.wait_for(both.wait(), 3)
             return monitor.Review(**APPROVE), None
 
         monkeypatch.setattr(monitor, "ask", review)
-        failure, done = await asyncio.gather(*(
-            call(client, "call", **dict(CALL, expect=expect, derived=["prefix"]))
-            for expect in (LEVEL_DELETED, LEVELS_UNCHANGED)))
-        assert failure["code"] == "expect_mismatch" and done["execution"]["success"]
-        assert len(briefs) == 3 and briefs[-1]["previous_failure"] == done["previous_failure"]
+        first = asyncio.create_task(call(client, "call", **dict(CALL, expect=LEVEL_DELETED, derived=["prefix"])))
+        await asyncio.wait_for(started.wait(), 3)
+        failure, done = await asyncio.gather(first, call(client, "call", **CALL, derived=["prefix"]))
+        assert failure["code"] == "expect_mismatch"
+        if verdict == "approve":
+            assert done["execution"]["success"]
+            assert len(briefs) == 3 and briefs[-1]["previous_failure"] == done["previous_failure"]
+        else:
+            assert done["code"] == ("monitor_rejected" if verdict == "reject" else "agent_review_required")
+            assert len(briefs) == 2
 
 
 async def test_shutdown_finishes_saves_before_closing_rewrites(monkeypatch):

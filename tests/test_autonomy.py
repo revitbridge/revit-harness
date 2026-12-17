@@ -810,8 +810,19 @@ def test_run_first_limits_are_documented():
     root = Path(__file__).resolve().parents[1]
     for name in ("README.md", "CHANGELOG.md", "CLAUDE.md"):
         text = " ".join((root / name).read_text(encoding="utf-8").split())
-        for term in ("run_differs_from_dry_run", "unreviewed", "card review time", "after_review"):
+        for term in ("run_differs_from_dry_run", "unreviewed", "card review time", "after_review",
+                     "no_change_journal", "harness_status.run_first", "review_first_because",
+                     "rest of the connection"):
             assert term in text, (name, term)
+
+
+def test_intervening_failure_review_rule_is_documented():
+    from pathlib import Path
+
+    spec = (Path(__file__).resolve().parents[1] / "CLAUDE.md").read_text(encoding="utf-8")
+    rule = " ".join(spec.split()).split("At each call's turn", 1)[1].split("Cancel abandoned", 1)[0]
+    assert "approval or question" in rule and "intervening failure" in rule
+    assert "Keep rejections and unavailable verdicts" in rule
 
 
 def test_owner_controls_and_save_checks_are_documented():

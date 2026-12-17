@@ -8,21 +8,28 @@
   renewal before execution. Derived values require prior review. Only
   pending user tools with readable review records qualify for run-first
   structured calls. Mode and grant notices honor both review switches.
-- Run-first checks use this connection's card review times and exact
-  expected additions. A dry-run exception falls back to prior review.
-  Only an unconfirmed rollback halts rewrites. Unknown or different real
-  counts trigger `run_differs_from_dry_run` and stop run-first process-wide.
+- Run-first requires a document watcher and a valid state header before
+  measurement. Otherwise cards get prior review with `no_change_journal`.
+  Checks use this connection's card review times and exact expected
+  additions. A dry-run exception falls back to prior review. Only an
+  unconfirmed rollback halts rewrites. Unknown or different real counts
+  and unsuccessful receipts even with matching counts trigger
+  `run_differs_from_dry_run` and stop run-first process-wide.
   A failed check follows written code across save names.
-- A rejection, unavailable or failed review, or unreviewed expiry stops
-  run-first on the connection until a mode change. Review failures revoke
-  template evidence even on declined cards. Diagnostics identify unapproved
-  runs. Shutdown marks unfinished reviews `unreviewed` and waits up to one
-  second for pending `after_review` records.
+- Rejection, unavailability, failure, expiry or cancellation during a
+  review stops run-first for the rest of the connection across mode changes.
+  Rejection memory, counts and template revocation apply immediately,
+  even on declined cards or cancellation while waiting to write. Earlier
+  writes and saves cannot restore a revoked template approval. Shutdown
+  records unfinished and newly arriving reviews as `unreviewed`, diagnoses
+  unapproved runs and waits up to one second for pending `after_review` records.
 - Under autonomy and grants for every change, fast add-only changes can
   run after a verified rollback check and receive their monitor review
   in the background. Use `--review-first` to opt out. Results explain
   `review_first_because` or show the pending review. Status counts
-  `after` and `after_rejected`. Tool review waits at task end, and
+  `after` and `after_rejected` across the process. `harness_status.run_first`
+  reports `enabled`, `disabled_because` when off, `after` and counts by
+  `review_first_because` per connection. Tool review waits at task end, and
   `ran_before_review` lists runs needing the designer's decision.
 - MCP runs up to four monitor reviews concurrently by default. Set
   `--monitor-parallel` from 1 to 8. Writes, including late form replies,
@@ -37,8 +44,8 @@
   checks reuse an approved template for up to 19 consecutive calls. The
   twentieth gets a fresh review. See `monitor_evidence_id`, the skipped
   count and `--review-every-call`. Rejection and unavailability revoke
-  reuse across the card. Reviews refresh after intervening failures and
-  cancelled retries count against the retry limit.
+  reuse across the card. Only approvals and questions get a fresh review
+  after intervening failures. Cancelled retries count against the retry limit.
 - Monitor reasons, questions, notes, selection and duplicate explanations and
   parameter descriptions retain the complete redacted text. Length alone
   never invalidates a reply. Traces include `monitor_reply`, and the ledger

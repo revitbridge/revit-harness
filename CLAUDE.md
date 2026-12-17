@@ -690,9 +690,12 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   At each call's turn recheck its mode, ticket, grant, capacity, proposal,
   prompt, tool eligibility and project before applying an approval or question.
   Apply rejection memory, code rejection counts, template revocation and the
-  run-first stop as applicable before these checks, even on a declined card.
-  Refresh the brief and review again after an
-  intervening failure on the same tool and document. Cancel abandoned
+  run-first stop as applicable when the monitor returns, before waiting for
+  the write turn or lock, even if the caller declines or cancels.
+  An earlier write or save cannot restore a revoked template approval.
+  After an intervening failure on the same tool and document, refresh the
+  brief and review again only for an approval or question.
+  Keep rejections and unavailable verdicts. Cancel abandoned
   reviews and skip cancelled queue entries. Serialize dialog answers
   with each other and mode changes.
   A dialog can block a running write, so its answer must be able to
@@ -861,7 +864,9 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Require additive `expect`, no previous failure on this document, no adverse
   review of the code on this connection and fewer than three unfinished
   reviews of it. Match written code by normalized tokens and tools by file digest.
-  Check the combined source against probe refusals. Measure the guarded
+  Check the combined source against probe refusals. Before measuring, require
+  `features.document_changes: true` and a valid `get_document_state` header
+  for the card's document, or review first with `no_change_journal`. Measure the guarded
   card with `dry_run_code` and ledger action `review_dry_run`. Require success,
   confirmed rollback, exact additions in only the expected categories and
   no deletions or modifications. Without a category breakdown require the
@@ -879,15 +884,17 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   brief in a background slot behind waiting reviews, without questions.
   Append the verdict linked to the execution and apply the usual template
   proof on approval. Compare the real counts with the dry run immediately.
-  Unknown or unequal counts block the code, disable run-first for the process
-  and flag the run in `ran_before_review` with ground `run_differs_from_dry_run`
+  If the receipt indicates failure even with matching counts, or counts are
+  unknown or unequal, block the code, disable run-first for the process and
+  flag the run in `ran_before_review` with ground `run_differs_from_dry_run`
   while review continues.
-  A rejection, unavailable or failed review, or unreviewed expiry of any
-  card before or after execution disables run-first on that connection
-  until the designer changes mode. Leave the write in place.
+  A rejection, unavailable or failed review, unreviewed expiry or cancellation
+  of a started review disables run-first on that connection for the rest of
+  the connection. Leave the write in place.
   Diagnose each unapproved run with its tool, evidence ID and ground.
-  At shutdown mark unfinished reviews unreviewed and allow one second
-  for pending `after_review` ledger rows. Notify the next call once. Show `ran_before_review` in
+  At shutdown mark unfinished reviews `unreviewed`, including those starting
+  during shutdown, and allow one second for pending `after_review` ledger rows.
+  Notify the next call once. Show `ran_before_review` in
   status and the unattended report with time, task, created IDs, ground,
   full reason and the designer's choices to keep, undo in Revit or request
   separate approved removal. Identify IDs taken from the tool result
@@ -917,6 +924,9 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Both include process-wide `monitor` statistics for all attempts
   (`calls`, `approvals`, `rejections`, `questions`, `timeouts`, automatic `reasks`,
   `trimmed`, `median_ms`, `max_ms`, `skipped`, `after` and `after_rejected`).
+  Report `enabled`, `disabled_because` when off, the number of runs before
+  review (`after`) and counts by `review_first_because` for this connection
+  in `harness_status.run_first`.
   When present, `agent_reviewed`, `monitor_reviewed`, `chat_approved`
   and `autonomy_runs` are history arrays. Chat rows contain designer
   decisions (`once` or `conversation`). Autonomy rows record initial,
