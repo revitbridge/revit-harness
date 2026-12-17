@@ -29,7 +29,7 @@ dependencies = [
 mcp = ["mcp>=2,<3"]
 
 [dependency-groups]
-dev = ["pytest>=8"]
+dev = ["pytest>=8", "pytest-xdist>=3"]
 
 [project.scripts]
 revit-harness = "revit_harness.cli:main"
@@ -42,3 +42,4 @@ include = ["/src", "/tests", "/models.example.yml", "/harness.example.yml", "/CH
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+addopts = "-n auto"

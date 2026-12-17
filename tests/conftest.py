@@ -1,6 +1,10 @@
 import asyncio
+import copy
+import os
+import sys
 
 import pytest
+import yaml
 from revit_bridge.revit import RevitClient, RevitSettings
 
 from revit_harness import llm
@@ -9,6 +13,50 @@ from revit_harness.session import Session
 from tests.fake_revit import FakeRevit, model_handler
 import httpx
 from tests.fake_model import FakeModel
+
+
+def _saved_user_path():
+    """The user's PATH as Windows keeps it for new processes; None where there is no such store."""
+    if sys.platform != "win32":
+        return None
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
+            return winreg.QueryValueEx(key, "Path")[0]
+    except OSError:
+        return ""
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _saved_path_untouched():
+    """No test may add an entry to the PATH the machine keeps after the run. A test changes PATH
+    only for its own process, with ``monkeypatch.setenv``."""
+    before = _saved_user_path()
+    yield
+    after = _saved_user_path()
+    if before is None or after == before:
+        return
+    added = [p for p in after.split(os.pathsep) if p and p not in before.split(os.pathsep)]
+    if added:
+        pytest.fail(f"the test run added to the user's saved PATH: {added}", pytrace=False)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _parse_each_yaml_text_once():
+    """The bridge reads every built-in pack from disk on each listing. Within one test process the
+    same text parses once; a file a test rewrites has new text and parses again."""
+    real, parsed = yaml.safe_load, {}
+
+    def safe_load(stream):
+        text = stream if isinstance(stream, (str, bytes)) else stream.read()
+        if text not in parsed:
+            parsed[text] = real(text)
+        return copy.deepcopy(parsed[text])
+
+    yaml.safe_load = safe_load
+    yield
+    yaml.safe_load = real
 
 
 @pytest.fixture(autouse=True)
