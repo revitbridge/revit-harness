@@ -312,11 +312,12 @@ def before_t45(tools):
         if tool.name in ("harness_status", "harness_review_tools"):
             assert props.pop("ran_before_review") == {"type": "array", "items": {"type": "object"}}
         if tool.name in ("harness_call", "harness_code", "harness_confirm"):
-            assert props.pop("monitor") == {"enum": ["unavailable", "template_approved", "after"]}
+            assert props.pop("monitor") == {"enum": ["unavailable", "template_approved", "after", "builtin"]}
             assert props.pop("review_state") == props.pop("review_first_because") == {"type": "string"}
             assert props.pop("monitor_evidence_id") == {
                 "oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]}
             assert props.pop("derived_unreviewed") == {"type": "array", "items": {"type": "string"}}
+            assert props.pop("review_waited_s") == {"type": "number", "minimum": 0}
             props["monitor"] = {"const": "unavailable"}
             if tool.name != "harness_confirm" or "designer_reply" not in inputs:
                 assert inputs.pop("context")["maxLength"] == 1500
@@ -350,8 +351,9 @@ def before_t45(tools):
             assert report["required"] == ["runs", "older"] and report["properties"]["runs"]["maxItems"] == 50
             assert report["properties"]["ran_before_review"]["type"] == "array"
             assert report["properties"]["derived_unreviewed"] == {"type": "string"}
+            assert report["properties"]["builtin_derived_unreviewed"] == {"type": "string"}
             keys = ["calls", "approvals", "rejections", "questions", "timeouts", "reasks", "median_ms", "max_ms",
-                    "skipped", "after", "after_rejected"]
+                    "skipped", "after", "after_rejected", "builtin"]
             assert monitor == {"type": "object", "required": keys, "properties": {
                 key: {"type": "number" if key == "median_ms" else "integer"} for key in keys}}
         if tool.name == "harness_tools":

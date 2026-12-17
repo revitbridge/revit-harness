@@ -181,14 +181,29 @@ async def test_multiple_invalid_live_choices_are_reported_together(server, revit
         assert not Ledger().recent()
 
 
-@pytest.mark.parametrize("mode,count", [("ask", 21), ("auto", 3)])
+@pytest.mark.parametrize("count", [21, 50])
+async def test_large_write_batch_keeps_every_entry(server, revit, count):
+    floors(revit)
+    async with connect(server(), accepting([])) as client:
+        assert "Batch 1-50 writes" in (await client.initialize()).instructions
+        tool = next(t for t in (await client.list_tools()).tools if t.name == "harness_call")
+        assert "writes of the same kind (up to 50)" in tool.description
+        batch = await call(client, "call", calls=entries(count))
+        assert [r["params"] for r in batch["card"]["entries"]] == [e["params"] for e in entries(count)]
+        assert not Ledger().recent()
+        done = await call(client, "confirm", **card_ids(batch))
+        assert [r["status"] for r in done["results"]] == ["done"] * count
+        assert len(Ledger().recent(count)) == count
+
+
+@pytest.mark.parametrize("mode,count", [("ask", 51), ("auto", 3)])
 async def test_entire_batch_must_fit_write_and_remaining_run_limits(server, revit, mode, count):
-    """Mutation: count a batch as one run, truncate entry 21, or issue an unaffordable card."""
+    """Mutation: count a batch as one run, truncate entry 51, or issue an unaffordable card."""
     host = server(mode, auto_budget=2 if mode == "auto" else None)
     host.granted_runs = 18
     async with connect(host) as client:
         refused = await call(client, "call", calls=entries(count))
-        assert refused["code"] == ("invalid_args" if count == 21 else "auto_budget")
+        assert refused["code"] == ("invalid_args" if count == 51 else "auto_budget")
         assert "card" not in refused and not revit.requests and not Ledger().recent()
 
 
@@ -720,8 +735,8 @@ async def test_card_keeps_complete_display_lines_and_refuses_an_oversized_card(s
         assert "card" not in refused and not Ledger().recent()
 
 
-async def test_batch_form_shows_whole_defaults_or_requests_fewer_writes(server, revit):
-    """Mutation: shorten a default to fit the form, or omit a later entry or its derived mark."""
+async def test_batch_form_shows_whole_defaults_and_counts_omitted_entries(server, revit):
+    """Only cut between entries. Preserve every derived mark on the card."""
     host, prompts = server(), []
     port = host.h.ports.revit
     name = "annotate_floor"
@@ -732,7 +747,14 @@ async def test_batch_form_shows_whole_defaults_or_requests_fewer_writes(server, 
     calls = [{"tool": name, "params": {"tag": str(i)}, "derived": ["tag"]} for i in range(20)]
     async with connect(host, accepting(prompts, {"decision": "decline"})) as client:
         oversize = await call(client, "call", calls=calls)
-        assert oversize["code"] == "invalid_args" and "30000" in oversize["text"] and not prompts
+        assert len(oversize["card"]["entries"]) == 20 and not prompts
+        assert (await call(client, "confirm", **card_ids(oversize)))["confirm"]["reason"] == "declined"
+        message = prompts.pop().message
+        shown = message.count(". Tool: ")
+        assert 0 < shown < 20 and len(message) <= 30_000
+        assert f"{20 - shown} more entries" in message and "[cut by the host:" in message
+        assert message.count("agent:derived") == shown
+        assert f'{shown}. Tool: {name}' in message and 'tag = "19"' not in message
         card = await call(client, "call", calls=calls[:5])
         refused = await call(client, "confirm", **card_ids(card))
     assert refused["confirm"]["reason"] == "declined" and not Ledger().recent()
@@ -806,19 +828,24 @@ async def test_single_pack_proposal_counts_displayed_defaults_before_contacting_
         assert "card" not in refused and not revit.requests and not Ledger().recent()
 
 
-async def test_oversize_prompt_fields_refuse_card_and_request_fewer_writes(server, revit):
-    """Mutation: publish an unshowable card or silently omit fields when even short values exceed the limit."""
+async def test_many_default_fields_cut_only_the_prompt(server, revit):
+    """The full spec and its hash cover the entries beyond the display cap."""
     host, prompts = server(), []
     port = host.h.ports.revit
     name = "tag_floor"
     params = [{"name": f"annotation_field_{i}", "type": "string", "default": "x"} for i in range(40)]
     port.store.solidify(name=name, code="return 1;", description="Tag a floor", parameters=params)
     port.new_tools.trust(port.store, name)
-    async with connect(host, accepting(prompts)) as client:
-        refused = await call(client, "call", calls=[{"tool": name, "params": {}}] * 10)
-        assert refused["code"] == "invalid_args" and "prompt" in refused["text"] and "fewer writes" in refused["text"]
-        assert "card" not in refused and not host.service.has_pending_card(refused["session_id"])
-    assert not prompts and not Ledger().recent()
+    async with connect(host, accepting(prompts, {"decision": "decline"})) as client:
+        calls = [{"tool": name, "params": {}}] * 10
+        first = await call(client, "call", calls=calls)
+        await call(client, "confirm", **card_ids(first))
+        assert "[cut by the host:" in prompts[0].message and len(prompts[0].message) <= 30_000
+        calls[-1] = dict(tool=name, params={"annotation_field_39": "changed"})
+        second = await call(client, "call", calls=calls)
+        assert card_ids(first)["card_id"] != card_ids(second)["card_id"]
+        assert len(second["card"]["entries"]) == 10
+    assert not Ledger().recent()
 
 
 async def test_shortened_write_receipts_retain_each_complete_redacted_copy(server, revit):

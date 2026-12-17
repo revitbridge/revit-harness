@@ -242,7 +242,7 @@ async def test_decline_queued_confirm(server, conversations):
 
 @pytest.mark.parametrize("question", [True, False])
 async def test_exhaustion_during_question_or_retry_breaks_the_cycle(monitored, model, question):
-    host = monitored()
+    host = monitored(review_every_call=True)
     model.turns.append(reply(**APPROVE))
     model.turns.extend([reply(**ASK)] if question else [text_turn("no verdict")] * 2)
     async with connect(host) as client:

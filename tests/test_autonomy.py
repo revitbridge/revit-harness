@@ -505,22 +505,25 @@ async def test_first_plain_later_derived_and_renewal(monitored, model, monkeypat
         assert mcp_server.AUTONOMY_NOTICE in diagnostics and not any("designer's reply" in s for s in diagnostics)
         assert not host.granted_runs
         plain = await call(client, "call", tool="create_wall", params=WALL)
-        assert plain["autonomous"] and plain["monitor_reviewed"] and len(model.requests) == 2 and host.granted_runs == 1
+        assert plain["autonomous"] and plain["monitor"] == "builtin" and host.granted_runs == 1
+        assert "monitor_reviewed" not in plain and "derived_unreviewed" not in plain
         host.granted_runs = mcp_server.MAX_GRANTED_RUNS - 1
         revit.handler = model_handler()
         reviewed = await call(client, "call", **DERIVED)
-        assert reviewed["monitor_reviewed"] and "policy" not in brief(model.requests[1])
+        assert reviewed["monitor"] == "builtin" and reviewed["derived_unreviewed"] == ["start_x"]
+        assert len(model.requests) == 1 and (await call(client, "status"))["monitor"]["builtin"] == 2
         assert (await call(client, "status"))["grant_scope"] == "none"
         ids = unattended_card(await call(client, "call", **GRID_CALL))
         assert (await call(client, "confirm", **ids, **dict(AUTO, designer_reply=POLICY + FAKE_KEY)))["monitor_reviewed"]
-        assert len(model.requests) == 4 and not host.granted_runs and not host.agent_reviewed
+        assert len(model.requests) == 2 and not host.granted_runs and not host.agent_reviewed
+        assert "policy" not in brief(model.requests[1])
     assert identities() == [IDENTITY] * 4
 
 
 @pytest.mark.parametrize("later", [True, False])
 @pytest.mark.parametrize("reject", [True, False])
 async def test_monitor_failure_cannot_reuse_a_ticket_in_ask_mode(monitored, model, later, reject):
-    host = monitored()
+    host = monitored(review_every_call=True)
     if later:
         model.turns.append(reply(**APPROVE))
     model.turns.extend([reply(**REJECT)] if reject else [text_turn("No verdict")] * 2)
@@ -553,7 +556,7 @@ async def test_monitor_failure_cannot_reuse_a_ticket_in_ask_mode(monitored, mode
 
 @pytest.mark.parametrize("later", [False, True])
 async def test_identical_autonomy_repeat_can_recover_without_renewing_a_later_grant(monitored, model, revit, later):
-    host = monitored()
+    host = monitored(review_every_call=True)
     if later:
         model.turns.append(reply(**APPROVE))
     model.turns.extend([text_turn("No verdict")] * 2 + [reply(**APPROVE)])
@@ -673,8 +676,9 @@ async def test_batch_fresh_then_whole_derived_card(monitored, model, revit):
         calls = entries()
         calls[1]["derived"] = ["width"]
         done = await call(client, "call", calls=calls)
-        assert done["monitor_reviewed"] and host.granted_runs == 2
-        assert [len(brief(r)["entries"]) for r in model.requests] == [2, 2]
+        assert done["monitor"] == "builtin" and host.granted_runs == 2
+        assert [e["execution"].get("derived_unreviewed") for e in done["results"]] == [None, ["width"]]
+        assert [len(brief(r)["entries"]) for r in model.requests] == [2]
     assert identities() == [IDENTITY] * 4
 
 
@@ -689,8 +693,9 @@ async def test_unmarked_batch_waits_and_spends_an_active_grant(monitored, model,
         assert (await call(client, "confirm", **first, **AUTO))["autonomous"]
         later = unattended_card(await call(client, "call", calls=entries()))
         assert len(model.requests) == 1 and identities() == [IDENTITY] * 2
-        assert (await call(client, "confirm", **later, **decision))["autonomous"]
-        assert host.granted_runs == 2 and len(model.requests) == 2
+        done = await call(client, "confirm", **later, **decision)
+        assert done["autonomous"] and done["monitor"] == "builtin"
+        assert host.granted_runs == 2 and len(model.requests) == 1
 
 
 async def test_rejected_policy_card_offers_no_personal_approval(monitored, model):

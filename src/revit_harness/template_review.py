@@ -1,4 +1,4 @@
-"""Connection-local evidence for reusing a pending user template's approval."""
+"""Evidence for built-in calls and reuse of a pending user template's approval."""
 from dataclasses import dataclass
 
 from revit_harness import code_literals, helpers, new_tools
@@ -15,27 +15,46 @@ class Approval:
 
 
 @dataclass(frozen=True)
-class Reuse:
-    evidence: tuple[str, ...]
+class Skipped:
     derived: tuple[tuple[str, ...], ...]
     verdict = "approve"
-    reason = "The monitor approved this template in an earlier run on this connection."
     notes = ()
+
+    @classmethod
+    def for_entries(cls, items, **kwargs):
+        derived = tuple(tuple(p.name for p in item.parameters if p.source == "agent") for item in items)
+        return cls(derived, **kwargs)
 
     def fields(self, index=None):
         """Summarize a card or annotate just the entry that reached execution."""
         if index is None:
-            evidence = self.evidence[0] if len(self.evidence) == 1 else list(self.evidence)
             names = list(dict.fromkeys(name for entry in self.derived for name in entry))
         else:
-            evidence = self.evidence[index]
             names = list(self.derived[index])
-        fields = {"monitor": "template_approved", "monitor_evidence_id": evidence}
+        fields = {}
         if names:
             fields["derived_unreviewed"] = names
             if index is not None:
                 fields["parameter_evidence"] = dict.fromkeys(names, "agent:derived")
         return fields
+
+
+class Builtin(Skipped):
+    def fields(self, index=None):
+        return {"monitor": "builtin", **super().fields(index)}
+
+
+@dataclass(frozen=True)
+class Reuse(Skipped):
+    evidence: tuple[str, ...]
+    reason = "The monitor approved this template in an earlier run on this connection."
+
+    def fields(self, index=None):
+        if index is None:
+            evidence = self.evidence[0] if len(self.evidence) == 1 else list(self.evidence)
+        else:
+            evidence = self.evidence[index]
+        return {"monitor": "template_approved", "monitor_evidence_id": evidence, **super().fields(index)}
 
 
 def safe_template(pack):

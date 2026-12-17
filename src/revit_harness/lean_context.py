@@ -15,7 +15,7 @@ from revit_bridge.snapshot.project import DEFAULT_CATEGORIES, TypeSummary
 from revit_bridge.snapshot.query import OST_REFERENCE, RevitQueryError, element_id_or_none, run_query
 from revit_bridge.snapshot.selection import MAX_SELECTION
 
-from revit_harness.cards import compact, one_line
+from revit_harness.cards import bounded_result, compact, one_line
 from revit_harness.errors import ApiError
 from revit_harness.ports import VIEW_ID_HINT, VIEW_SWITCH_HINT, current, view_lister
 from revit_harness.questions import MAX_OPTION_INTEGER
@@ -94,12 +94,6 @@ def call_digest(spec):
     if spec.get("snapshot_document_id"):
         fields.append(spec["snapshot_document_id"])
     return hashlib.sha256(json.dumps(fields, sort_keys=True, default=str).encode("ascii")).hexdigest()
-
-
-def bounded_result(text, shown):
-    if len(text) <= shown:
-        return text
-    return text[:shown] + f" ... [cut by the host: {len(text)} characters in total, the first {shown} shown]"
 
 
 def remember_execution(session, receipt, read_version=None, *, spec=None, direct_read=False):

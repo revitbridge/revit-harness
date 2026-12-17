@@ -10,11 +10,62 @@ from mcp.client import Client
 from revit_harness import board, monitor
 from revit_harness.errors import ApiError
 from tests.test_grants_and_review import accepting
+from tests.test_late_forms import conversations
 from tests.test_mcp_server import anyio_backend, connect, server, start_ask
-from tests.test_monitor import APPROVE, DERIVED, monitored
+from tests.test_monitor import APPROVE, DERIVED, REJECT, monitored, reply
+from tests.test_write_batch import entries, floors
 from tests.test_write_code import ARGS, LEVELS_UNCHANGED, call, compiling, level_counts, publication
 
 pytestmark = pytest.mark.anyio
+
+
+async def test_gate_medians_are_per_connection_and_per_entry(monitored, model, revit, monkeypatch, conversations):
+    host = monitored()
+    host.grants.add("*")
+    floors(revit)
+    model.turns.extend([reply(**APPROVE)] * 3)
+    async with connect(host, accepting([])) as client, connect(host, accepting([])) as other:
+        state = conversations[0]
+        now = 0
+        times = iter([1, 8, 3, 4, 2, 6])
+        dispatch = host.h.ports.revit.run_pack
+
+        async def timed_dispatch(*args, **kwargs):
+            nonlocal now
+            now += next(times)
+            return await dispatch(*args, **kwargs)
+
+        monkeypatch.setattr(host.h.ports.revit, "run_pack", timed_dispatch)
+        monkeypatch.setattr(state.board, "clock", lambda: now)
+        for i in range(3):
+            batch = [dict(e, derived=["x"]) for e in entries()]
+            result = await call(client, "call", calls=batch)
+            assert result["review_waited_s"] >= 0 and result["monitor_reviewed"]
+            assert all(r["status"] == "done" for r in result["results"])
+            gates = (await call(client, "state"))["gates"]
+            assert gates["write_s_per_entry"] == [4.5, 3.5, 3.5][i]
+            assert ("review_s" in gates) == (i == 2)
+        assert len(state.after.review_ms) == 3
+        assert gates["review_s"] == sorted(state.after.review_ms)[1] / 1000
+        assert not {"review_s", "write_s_per_entry"} & (await call(other, "state"))["gates"].keys()
+
+
+@pytest.mark.parametrize("verdict", [APPROVE, REJECT, None])
+async def test_review_wait_is_returned_even_on_failure(monitored, monkeypatch, verdict):
+    host = monitored()
+    host.grants.add("*")
+
+    async def review(*args, **kwargs):
+        await asyncio.sleep(.05)
+        return (monitor.Review(**verdict), None) if verdict else (None, "timeout")
+
+    monkeypatch.setattr(monitor, "ask", review)
+    async with connect(host, accepting([])) as client:
+        accepted = await call(client, "call", **DERIVED, wait=False)
+        assert "review_waited_s" not in accepted
+        done = await call(client, "result", id=accepted["id"], wait_s=3)
+        assert done["review_waited_s"] >= .04
+        assert "review_waited_s" not in (await call(client, "state"))["done"][-1]
 
 
 @pytest.mark.parametrize("reason", [None, "ask_in_chat", "autonomy_ready"])
@@ -90,7 +141,8 @@ def test_board_keeps_recent_samples_and_changed_tools():
 
 async def test_slot_changes_do_not_wake_board_waiters():
     b = board.Board(lambda: 0)
-    state = SimpleNamespace(mode=SimpleNamespace(name="ask"), after=SimpleNamespace(status=lambda host: {"enabled": True}))
+    state = SimpleNamespace(mode=SimpleNamespace(name="ask"),
+                            after=SimpleNamespace(status=lambda host: {"enabled": True}, review_ms=[]))
     host = SimpleNamespace(monitor_slots=SimpleNamespace(free=4))
     b.sync(state, host)
     seq = b.seq

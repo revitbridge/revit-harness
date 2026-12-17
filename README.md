@@ -581,8 +581,8 @@ file expires. An `evidence_warning` reports a failure to save the full copy.
 If pruning fails, the read still returns and the next batch that saves a
 companion tries again.
 
-For several writes of the same kind, send any reads first, then put 1 to 20
-writes in one `calls` array. For example:
+Send reads first, then put 1-50 writes of the same kind in one `calls` array.
+This example creates two levels.
 
 ```json
 {"task":"Create two levels","calls":[{"tool":"create_level","params":{"name":"L3","elevation":6000}},{"tool":"create_level","params":{"name":"L4","elevation":9000},"derived":["elevation"]}]}
@@ -594,16 +594,19 @@ Its `card.kind` is `batch`. The ordered `entries` have a one-based `index`,
 includes the project identity and the document stamp when available. Its
 `card_id` binds every entry in order. The batch proposal, including all
 parameter values, display lines and derived marks, must fit in 60,000 JSON characters.
-Careful tools, tools targeting the current selection, written code, unkept
-user tools, and dry runs require separate calls. Under a wide grant or
+Tools targeting the current selection, written code, unkept user tools and
+dry runs require separate calls. Under autonomy a careful built-in such as
+`set_parameter` with explicit targets requires review of the whole batch.
+Other modes refuse careful built-ins in a batch. Under a wide grant or
 autonomy, a monitored batch can include otherwise eligible user tools
 pending designer review. The entire batch shares one review decision.
 
 Call `harness_confirm` for the whole batch and follow `next`. With per-card approval or a per-tool grant, the
-designer sees one prompt with the write count, every tool and its derived
-marks. Long values wrap across indented continuation lines. If the complete
-prompt exceeds 30,000 characters, the harness asks for fewer writes before
-issuing a card.
+designer sees one prompt with the write count, tools and derived marks.
+Long values wrap across indented continuation lines. Above 30,000 characters
+the prompt shows the first complete entries, a cut marker and the number
+omitted. Approval covers the full card. Split the batch if even the first
+entry cannot fit or the proposal exceeds 60,000 JSON characters.
 
 A conversation or project grant covers stated values. If any entry has
 derived values, review covers the whole card unless every entry qualifies
@@ -850,8 +853,11 @@ With chat approval, send 1-12 short descriptions together, for example
 names a tool and its parameters or reports `missing: true`. Tools still
 being saved carry `state: "saving"`. The list omits tools the owner
 excludes from the current mode.
-The whole list uses at most one monitor request. Check lexical matches
-against the full tool descriptions before relying on them.
+If each need has one clear lexical match, the harness returns immediately.
+Otherwise one monitor request can take up to six seconds, including the
+wait behind card reviews. On timeout, failure or malformed output, check
+the lexical results against the full descriptions. Undecided rows carry
+`judged: false`. A busy connection uses local results immediately.
 
 With chat approval, `harness_state` reads progress from memory in at most
 3,000 JSON characters. Pass its `seq` as `since` for changed rows only.
@@ -863,18 +869,29 @@ The board keeps the 100 most recently changed tools and uses the last
 alone leave `seq` unchanged and do not wake a waiting client.
 Pending cards and input requests show `ok: false` with their state in
 `code`. Both state and result waits end when the connection closes.
-Under autonomy or a conversation or project grant for every change, pass
-`wait: false` to `harness_call`, `harness_code` or `harness_confirm`.
+Compare the connection's median review time (`gates.review_s`, after three
+reviews) with `gates.write_s_per_entry`, the median time for one guarded
+write through verification. A result that waited for a review gives
+`review_waited_s`, including time in the monitor queue.
+
+Submit dependent work synchronously in order. Under autonomy or a wide
+grant, `harness_call`, `harness_code` and `harness_confirm` accept `wait: false`.
+It pays when at least two independent cards need review, such as new code
+or the first call of a new tool. Ordinary built-in batches and reused templates
+take about a second per entry and gain nothing from overlapping reviews.
+Submit independent calls first because a waiting dependency holds the write order.
 Personal decisions and first-card tickets still come back directly.
 Collect an accepted ID with `harness_result` and optional `wait_s` (0-120).
 An unfinished call reports `finished: false`. Keep up to eight open.
 If any call named in `after` did not succeed, the dependent call returns
 `dependency_failed` without writing, even when it could reuse an approval.
-Independent calls keep their place in the queue.
+Reads and probes wait for their dependencies too. A card returned with
+`autonomy_ready` retains its dependencies through confirmation.
 The last 50 full results are available on the submitting connection.
 Use `harness_code` with `prepare: true` and `expect` for the defaults to
 review a new tool while other work proceeds. The harness checks category
-counts inside a rolled-back dry run. A failed or unverifiable check prevents
+counts inside a rolled-back dry run. Extra deletions cause `expect_mismatch`.
+A failed or unverifiable check prevents
 publication. Read the error code on the board and collect the full result
 with `harness_result`. A published tool stays pending designer review and is marked
 `prepared, never run` until first use. Supply `expect` on every reuse.
@@ -1406,7 +1423,7 @@ The owner sets the mode when registering the server.
 
 | `--confirm` | Approval for `harness_call` writes and `harness_confirm` proposals |
 | --- | --- |
-| `ask` (default) | The client shows the tool, an indented line per parameter and a labeled task when present. String values appear in double quotes, followed by any unit and server annotation. Choosing **Execute once** or an offered grant executes the change. If the client cannot show a form or answers it unseen (a non-accept reply in under two seconds), the direct route defaults to approval in chat. The harness skips later card prompts on that connection after an unseen reply. The calling agent relays approval and the harness cannot verify a person typed it. Use `--no-chat-approval` to refuse writes when no form is shown. With chat grants and a configured monitor, direct ask mode enables autonomy by default (`--no-autonomy` disables it), records runs as `agent:mcp-autonomy` and requires monitor approval of the exact first card and each renewal before execution. The approved-template and measured add-only rules below apply to later changes. At save time the harness can turn literals into parameters after verifying C# token equality at their defaults and repeating sandbox and compile checks. A decline, cancellation, timeout or unavailable prompt leaves the card pending. |
+| `ask` (default) | The client shows the tool, an indented line per parameter and a labeled task when present. String values appear in double quotes, followed by any unit and server annotation. Choosing **Execute once** or an offered grant executes the change. If the client cannot show a form or answers it unseen (a non-accept reply in under two seconds), the direct route defaults to approval in chat. The harness skips later card prompts on that connection after an unseen reply. The calling agent relays approval and the harness cannot verify a person typed it. Use `--no-chat-approval` to refuse writes when no form is shown. With chat grants and a configured monitor, direct ask mode enables autonomy by default (`--no-autonomy` disables it), records runs as `agent:mcp-autonomy` and requires monitor approval of the exact first card and each renewal before execution. The rules below for ordinary built-ins, approved templates and measured add-only changes apply to later cards. At save time the harness can turn literals into parameters after verifying C# token equality at their defaults and repeating sandbox and compile checks. A decline, cancellation, timeout or unavailable prompt leaves the card pending. |
 | `auto` | Eligible structured writes with stated values use the server budget. The harness checks types, Revit choices and the exclusion list. Model cards and structured writes with derived values receive `lean_needs_person`. |
 | `client` | The owner configures the client to prompt the designer before every `harness_call` and `harness_confirm`. The harness receives no per-card review from that prompt. Model cards and structured writes with derived values receive `lean_needs_person`. |
 | `never` | The server displays cards and refuses their execution. Direct built-in reads are available. |
@@ -1622,7 +1639,8 @@ the available mode. The ticket stays valid.
 
 - **Ask** keeps card approval forms and falls back to personal approval
   in chat when needed.
-- **Unattended** uses monitor review for changes. The agent cannot
+- **Unattended** requires monitor approval of the first card and each
+  renewal. Later ordinary built-ins can skip review. The agent cannot
   save with unverified writes. Read the short defaults guide with
   `harness_tools({"kind":"guides","names":["defaults"]})`. Apply the
   defaults without asking and list those used and any assumptions in the
@@ -1631,6 +1649,20 @@ the available mode. The ticket stays valid.
   `earlier_actions`, recent runs and pending tools. The report keeps the
   last 50 runs. It counts all displaced runs in `older` and retains up to
   50 earlier unattended summaries within 16,000 JSON characters.
+
+Under active autonomy, ordinary structured built-in writes skip monitor
+review even with derived values. The harness owns and checks the built-in
+code, and the calling agent owns the values. Every entry must qualify.
+Excluded tools, hard-to-undo operations and current selection targets
+cannot use this path. Types, units, choices, bound levels, types and IDs,
+document guards and validators still apply. Each spent entry consumes one
+of the 20 granted runs. If the remaining grant cannot cover the batch, the
+monitor reviews the whole card once for renewal.
+
+Results and ledger rows show `monitor: "builtin"` and list derived names
+in `derived_unreviewed`. The card and ledger keep `agent:derived`.
+`harness_status.monitor.builtin` counts cards. The unattended report counts
+writes with derived values in `builtin_derived_unreviewed`.
 
 After the first approval, a structured call with `expect` can reuse a
 monitor-approved user template on the same connection and mode ticket.
@@ -1653,8 +1685,8 @@ The monitor approved the code, the calling agent owns the values, and
 `derived_unreviewed`. A batch result lists each name once and each entry
 records its own names. `harness_status.unattended_report.derived_unreviewed`
 summarizes how many such calls ran on this connection, counting each
-executed batch entry separately. Derived writes to built-in or kept tools
-still need review before execution.
+executed batch entry separately. Derived writes to kept tools still need
+review, as do derived built-in writes under ask-mode grants.
 
 After the initial approval under autonomy or a grant for every change,
 the harness may run a fast add-only change before review. The caller cannot
@@ -1684,7 +1716,7 @@ until three card reviews finish. Rewrite and parameterization requests
 do not count. Results show
 `monitor: "after"` and `review_state` or explain `review_first_because`.
 The owner can require review first with `mcp --review-first`. The stricter
-`--review-every-call` also disables template reuse.
+`--review-every-call` also disables template reuse and reviews every unattended built-in card.
 
 If the real run fails, even with matching counts, or its counts are
 unknown or differ from the dry run, the harness immediately flags the

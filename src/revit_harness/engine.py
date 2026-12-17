@@ -49,13 +49,13 @@ class RunAudit:
     task: str | None = None
     track_failures: bool = False
     fingerprint: str | None = None
-    template_reuse: template_review.Reuse | None = None
+    review_skip: template_review.Skipped | None = None
     monitor_fields: dict | None = None
 
     def review_fields(self, batch):
-        if not self.template_reuse:
+        if not self.review_skip:
             return self.monitor_fields or {}
-        return self.template_reuse.fields(batch["index"] - 1 if batch else 0)
+        return self.review_skip.fields(batch["index"] - 1 if batch else 0)
 
 
 def _validate_card(session, given, approved_hash=None):

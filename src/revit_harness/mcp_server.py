@@ -36,7 +36,7 @@ from revit_harness.code_checks import change_counts, expected_counts, failure_st
 from revit_harness.driver import raise_for_status, repeat_advice
 from revit_harness.cards import (
     CODE_LIMITS, CODE_PROBE_CHARS, CODE_UNATTENDED_CHARS, EXPECT_HELP, VALUE_LIMITS, CodeSpec, Expectations, OpenViewSpec,
-    bound_card, bound_prompt, code_too_long, unattended_code,
+    PROMPT_CHARS, bound_card, bound_prompt, bounded_result, code_too_long, unattended_code,
     careful_code, code_deletes, code_lingers, code_opaque, compact, csharp_lines, escape_controls, line_json,
     one_line, positive_zeros, stored_spec, wrapped_field,
 )
@@ -74,11 +74,13 @@ DIRECT_APPROVAL = (
 REPORT_NEXT = "At the end of the task, show the designer harness_status.unattended_report."
 ASK_NOTICE = "Ask - I show each change in chat and wait for your answer."
 DEFAULTS = "Unattended defaults: guide defaults."
+SKIP_NOTICE = "Ordinary built-ins and approved templates can skip review."
 UNATTENDED_RULE = (DEFAULTS + " Apply them without asking, choose the simplest reading for other gaps "
                    "and list every default used and every assumption in the final report.")
 MODE_NOTICE = (
     ASK_NOTICE + " "
-    "Unattended - A separate monitor checks each change against five blocking grounds: destruction, "
+    f"Unattended - {SKIP_NOTICE} "
+    "A separate monitor checks for five blocking grounds: destruction, "
     "work outside the task, irreversible effects, misdescribed actions and unsafe code. "
     f"{RUN_FIRST_NOTICE} You decide what to keep. "
     "I won't save the project with unverified changes. I may cancel dialogs or use Esc if no answer is needed. "
@@ -144,9 +146,9 @@ INSTRUCTIONS = (
     "On an unsettled connection the first tool call returns the mode question, mode_notice and mode_ticket. "
     "Answer once with harness_mode using mode (unattended or ask) and mode_ticket. Then retry the task call.\n"
 ) + ROUTING_START + (
-    "Group lookups and reads. Queue writes. "
-    "Start with the planning guide in harness_tools and read harness_state between steps. "
-    "Batch 1-20 writes of one kind in calls. If no tool fits, use harness_code. "
+    "Group lookups and reads. "
+    "For timing and dependencies, see the planning guide in harness_tools and harness_state. "
+    "Batch 1-50 writes of one kind in calls. If no tool fits, use harness_code. "
     "Use harness_request only for unmapped sentences. "
 ) + NO_RETRY + ROUTING_END + CHAT_APPROVAL + (
     "3. agent_review_required. Check tool, values and elements against the request. "
@@ -231,6 +233,7 @@ NEXT_NO_PLANNER = ("Do not send this request again. Call a listed tool with harn
 NEXT_NEW_TOOLS_020 = "Keep working; call harness_review_tools once before your final summary."
 NEXT_NEW_TOOLS = NEXT_NEW_TOOLS_020 + " Report in text and draw no picture unless asked."
 TOOLS_LIMIT, TOOLS_MAX = 20, 50  # harness_tools: rows by default and at most
+NEEDS_SECONDS = 6
 HELPERS_MAX = max(100, len(helpers.catalogue.latest))
 HELPER_ADVICE = "Base helpers for written code: harness_tools with kind helpers."
 HELPER_DESCRIPTION = ("List base helpers with harness_tools (kind helpers) and call one by putting only "
@@ -469,6 +472,7 @@ class Invocation(Activity):
     turn: WriteTurn | None = None
     mode: OperatingMode | None = None
     proposal: object = None
+    review_waited_s: float | None = None
 
 
 @dataclass(eq=False)
@@ -489,6 +493,7 @@ class ApprovalConversation:
     unattended: deque = field(default_factory=lambda: deque(maxlen=REPORT_LIMIT))
     unattended_count: int = 0
     derived_unreviewed: int = 0
+    builtin_derived_unreviewed: int = 0
     earlier_actions: deque = field(default_factory=deque)
     earlier_chars: int = 0
     adapter: ClientAdapter | None = None
@@ -561,7 +566,10 @@ class ApprovalConversation:
         self.unattended.append((row, interval))
         self.unattended_count += 1
         if row.get("derived_unreviewed"):
-            self.derived_unreviewed += 1
+            if row.get("monitor") == "builtin":
+                self.builtin_derived_unreviewed += 1
+            else:
+                self.derived_unreviewed += 1
 
     def report(self, history):
         runs = []
@@ -574,6 +582,10 @@ class ApprovalConversation:
             calls = "call" if count == 1 else "calls"
             report["derived_unreviewed"] = (
                 f"{count} {calls} reused an approved template with derived values; checked by expect only")
+        if count := self.builtin_derived_unreviewed:
+            writes = "write" if count == 1 else "writes"
+            report["builtin_derived_unreviewed"] = (
+                f"{count} built-in {writes} with derived values; checked by the harness's own checks only")
         if self.after.problems:
             report["ran_before_review"] = list(self.after.problems)
         if self.earlier_actions:
@@ -801,7 +813,7 @@ CallerContext = Annotated[str, Field(description=(
 
 class Call(Arguments):
     """Call one installed tool or batch 1-50 direct built-in reads with explicit targets in calls.
-    Send reads first. Put several writes of the same kind (up to 20) in one calls batch for one approval.
+    Send reads first. Put several writes of the same kind (up to 50) in one calls batch for one approval.
     Give values in the tool's declared units. List every parameter you derived. A write follows
     the server confirmation mode. harness_tools lists each pack's declared parameters."""
 
@@ -989,7 +1001,7 @@ class Decline(Existing):
 
 class Schedule(Arguments):
     wait: bool = Field(True, description="Use false under autonomy or a wide grant to collect with harness_result.")
-    after: list[str] = Field(default_factory=list, description="Write only after these earlier call IDs succeed.")
+    after: list[str] = Field(default_factory=list, description="Run only after these earlier call IDs succeed.")
 
 
 class CodeSchedule(Schedule):
@@ -1228,7 +1240,7 @@ def status_branch(turn):
 
 
 MONITOR_FIELDS = ["calls", "approvals", "rejections", "questions", "timeouts", "reasks", "median_ms", "max_ms",
-                  "skipped", "after", "after_rejected"]
+                  "skipped", "after", "after_rejected", "builtin"]
 MONITOR_NOTES = {"type": "array", "items": {"type": "string"}}
 STATUS_RESULT = {
     "type": "object",
@@ -1248,6 +1260,7 @@ STATUS_RESULT = {
             "review_first_because": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}}}},
         "unattended_report": {"type": "object", "required": ["runs", "older"], "properties": {
             "derived_unreviewed": {"type": "string"},
+            "builtin_derived_unreviewed": {"type": "string"},
             "runs": {"type": "array", "maxItems": REPORT_LIMIT, "items": {"type": "object", "required": [
                 "time", "tool", "task", "confirmed_by", "monitor_reason", "monitor_notes", "checks", "changes"]}},
             "older": {"type": "integer", "minimum": 0}}},
@@ -1537,10 +1550,12 @@ class MCPHost:
         self.review_every_call = getattr(options, "review_every_call", False)
         self.review_first = self.review_every_call or getattr(options, "review_first", False)
         self.mode_notice = MODE_NOTICE.replace(RUN_FIRST_NOTICE + " ", "") if self.review_first else MODE_NOTICE
+        if self.review_every_call:
+            self.mode_notice = self.mode_notice.replace(SKIP_NOTICE + " ", "")
         self.review_notice = MONITOR_REVIEW if self.review_first else MONITOR_REVIEW + " " + RUN_FIRST_NOTICE
         self.run_differs = False
         self.after_count = self.after_rejected = 0
-        self.skipped_reviews = 0
+        self.skipped_reviews = self.builtin_cards = 0
         self.generalize = not getattr(options, "no_generalize", False)
         self.chat_opt_out = self.route == "direct" and self.mode == "ask" and not self.chat_approval
         self.inputs = INPUTS
@@ -1623,12 +1638,14 @@ class MCPHost:
     def record_run(self, spec, who, receipt, audit, before, after, batch):
         """Called only for spent tokens, before any batch receipt can be shortened."""
         state = self.context.get().lifespan_context
+        if (call := activity.get()) and call.progress:
+            call.progress.written()
         if not batch or batch["index"] == 1:
             state.executed_cards += 1
         tool = spec.save.name if isinstance(spec, CodeSpec) else spec.execution_projection().get("tool", "open_view")
         if state.board and (isinstance(spec, CodeSpec) or spec.published):
             box = self.asking.get()
-            review = ("template_approved" if audit.template_reuse else "pending" if box.get("after")
+            review = ("template_approved" if audit.review_skip else "pending" if box.get("after")
                       else "approved" if box.get("monitor_approved") else "unreviewed")
             state.board.touch(tool, ran=True, review=review,
                               **({"state": "failed"} if isinstance(spec, CodeSpec) and not execution_ok(receipt) else {}))
@@ -1655,7 +1672,10 @@ class MCPHost:
         if who not in UNATTENDED:
             return
         box = self.asking.get()
-        if audit.template_reuse:
+        if isinstance(audit.review_skip, template_review.Builtin):
+            if not batch or batch["index"] == 1:
+                self.builtin_cards += 1
+        elif audit.review_skip:
             if approval := state.templates.get(tool):
                 approval.skipped += 1
             if not batch or batch["index"] == 1:
@@ -1856,6 +1876,10 @@ class MCPHost:
     def batch_eligibility(self, tool):
         status = self.user_review(tool)
         why = self.careful(None, tool, status) if self.exclusions() is not None else "unreadable exclusion list"
+        # Only autonomy can send a listed built-in through whole-card review.
+        if (status == (None, False) and tool.casefold() in CAREFUL and unattended_code.get()
+                and self.monitored_prompts and self.grantable(None, tool)):
+            return True, None
         if (why == PENDING_WHY and (self.asking.get() or {}).get("pending_batch")
                 and template_review.safe_template(self.h.ports.revit.store.load(tool))):
             return False, None
@@ -1915,6 +1939,8 @@ class MCPHost:
             frozen = self.route == "direct" and not self.helper_hints
             input_contract(model, schema, frozen=frozen, chat=self.chat_approval)
             description = " ".join(schema.pop("description").split())
+            if model is Call and frozen:
+                description = description.replace("(up to 50)", "(up to 20)")
             if self.route == "delegate":
                 description = DELEGATE_DESCRIPTIONS.get(model, description)
             if model is Code and not frozen:
@@ -1966,7 +1992,8 @@ class MCPHost:
                           "monitor_notes": MONITOR_NOTES, "grounds": {"enum": list(monitor.GROUNDS)},
                           "question": {"type": "string"}, "monitor_question": {"type": "string"},
                           "monitor_ask": {"type": "object"},
-                          "monitor": {"enum": ["unavailable", "template_approved", "after"]},
+                          "monitor": {"enum": ["unavailable", "template_approved", "after", "builtin"]},
+                          "review_waited_s": {"type": "number", "minimum": 0},
                           "review_state": {"type": "string"}, "review_first_because": {"type": "string"},
                           "monitor_cause": {"type": "string"},
                           "monitor_evidence_id": {"oneOf": [{"type": "string"}, NAMES]},
@@ -2018,7 +2045,7 @@ class MCPHost:
                         "type": "object", "required": ["need"], "oneOf": [
                             {"required": ["tool", "params"]}, {"required": ["missing"]}],
                         "properties": {"need": {"type": "string"}, "tool": {"type": "string"},
-                                       "params": NAMES, "missing": {"const": True}}}}
+                                       "params": NAMES, "missing": {"const": True}, "judged": {"const": False}}}}
             if self.chat_approval and model in (Mode, Status):
                 props.update(MODE_FIELDS)
             if not frozen and model is Code:
@@ -2086,7 +2113,9 @@ class MCPHost:
                 output = {"type": "object", "properties": {
                     "seq": {"type": "integer"}, "mode": {"type": "string"}, "more": {"type": "boolean"},
                     "calls": {"type": "array", "maxItems": 20}, "done": {"type": "array", "maxItems": 20},
-                    "tools": {"type": "array"}, "gates": {"type": "object"}, **MODE_OFFER}}
+                    "tools": {"type": "array"}, "gates": {"type": "object", "properties": {
+                        key: {"type": "number", "minimum": 0} for key in ("review_s", "write_s_per_entry")
+                    }}, **MODE_OFFER}}
             elif self.chat_approval:
                 props["state_seq"] = {"type": "integer"}
             if model is Result:
@@ -2208,6 +2237,8 @@ class MCPHost:
                 result = error_result(call.session_id, exc, self.output)
             finally:
                 if progress and result is not None:
+                    if call.review_waited_s is not None:
+                        result["review_waited_s"] = round(call.review_waited_s, 3)
                     state.board.finish(progress, result)
             if state.board and result is not None:
                 if params.name == "harness_tools" and (params.arguments or {}).get("names"):
@@ -2245,6 +2276,10 @@ class MCPHost:
                 call.progress.prepare = prepare
             if params.name == "harness_confirm" and isinstance(sid, str):
                 call.proposal = self.service.pending_proposal(sid)
+                if call.progress and call.proposal and call.proposal.dependencies:
+                    prior = call.proposal.dependencies
+                    call.progress.after = tuple(key for key, _ in prior) + call.progress.after
+                    call.progress.dependencies = tuple(done for _, done in prior) + call.progress.dependencies
             if call.lock is state.write_lock or prepare:
                 call.mode = state.mode
                 if not prepare or self.monitor_slots.limit == 1:
@@ -2547,7 +2582,11 @@ class MCPHost:
             token = None
             acquired = False
             try:
-                if reading:
+                if reading or call_kind == "read" and isinstance(args, (Call, Probe)):
+                    # A read recognized only after validation must never wait for
+                    # its dependencies with the provisional write lock held.
+                    if current and current.turn:
+                        current.turn.release()
                     if (call := activity.get()) and call.progress:
                         if state.mode.name == "unattended" or await self.wide_scope(ctx, 1):
                             call.progress.accept()
@@ -2614,7 +2653,7 @@ class MCPHost:
                 result["guides_read"] = sorted(self.guides_read)
                 result["helpers_used"] = dict(self.h.ports.helpers_used)
                 result["monitor"] = await asyncio.to_thread(self.trace.monitor_status)
-                result["monitor"].update(skipped=self.skipped_reviews, after=self.after_count,
+                result["monitor"].update(skipped=self.skipped_reviews, builtin=self.builtin_cards, after=self.after_count,
                                          after_rejected=self.after_rejected)
                 result.update(route=self.route, planner_code=self.h.options.entry.planner_code, client_adapter=adapter.key)
                 result.update(chat_approval=self.chat_approval, chat_grant=self.chat_grant, autonomy_access=self.autonomy())
@@ -3554,7 +3593,8 @@ class MCPHost:
                     # A batch normally waits for confirm. If chat is the only prompt, issue the
                     # same bound ticket now without advancing a grant-covered batch to execution.
                     chat = self.chat_approval and self.chat_fallback() and not wide
-                    marked = any(e["derived"] or self.user_review(e["tool"])[0] == PENDING_WHY
+                    marked = any(e["derived"] or e["tool"].casefold() in CAREFUL
+                                 or self.user_review(e["tool"])[0] == PENDING_WHY
                                  for e in card["entries"])
                     if card["confirm"]["allowed"] and (chat or wide and marked):
                         if self.route == "direct":
@@ -3756,14 +3796,23 @@ class MCPHost:
                     continue
                 users.append(tool)
             tools.append(tool)
-        lexical, eligible, catalogue = [], [], {}
+        lexical, clear, eligible, catalogue = [], [], [], {}
         for need in needs:
             search = ranked_tools(tools, need)
-            exact = need.casefold().replace(" ", "_")
+            words = need.casefold().split()
+            exact = "_".join(words)
+            plain = "_".join(w for w in words if w not in ("a", "an", "the"))
+            by_name = {t.name.casefold(): t for t in search.ranked}
+            named = by_name.get(exact) or by_name.get(plain)
             related = list(written_code.relation_matches(users, need, need))
-            matches = [t for t in search.ranked if t.name.casefold() == exact] or search.matches or related
+            matches = [named] if named else search.matches or related
+            if unattended_code.get() and not all(self.grantable(None, key) for key in {exact, plain}):
+                matches = []  # An excluded exact request must not silently pick a near match.
             lexical.append(matches[0].name if matches else None)
+            clear.append(len(matches) == 1)
             eligible.append({t.name: t for t in [*matches, *related, *search.ranked]})
+        if all(clear):
+            return lexical, clear, eligible, []
         # Interleave the ranks so a large catalogue cannot crowd out later needs.
         for group in zip_longest(*eligible):
             for name, choices in zip(group, eligible):
@@ -3776,32 +3825,37 @@ class MCPHost:
         rows = list(catalogue.values())[:80]
         while rows and len(compact(rows)) > 40_000:
             rows.pop()
-        return lexical, eligible, rows
+        return lexical, clear, eligible, rows
 
     async def cover_needs(self, needs):
-        names, eligible, rows = await asyncio.to_thread(self.need_candidates, needs)
+        names, clear, eligible, rows = await asyncio.to_thread(self.need_candidates, needs)
         state = self.context.get().lifespan_context
         via = "lexical"
-        if (rows and len(state.in_flight) == 1 and self.monitor_slots.free
-                and getattr(self.h.ports.models, "monitor_configured", False)):
-            set_stage("review")
-            async with self.h.bound(), self.monitor_slots.slot():
-                answer, _ = await monitor.ask("needs", {"needs": needs, "catalogue": rows},
-                                              budget=self.h.options.monitor_budget, profile=self.h.profile.name,
-                                              label=self.label)
-            if answer and len(answer.tools) == len(needs):
-                offered = {row["name"] for row in rows}
-                names = [name if name in offered else None for name in answer.tools]
+        if rows and len(state.in_flight) == 1 and getattr(self.h.ports.models, "monitor_configured", False):
+            # Include slot contention and endpoint resolution in the one deadline.
+            try:
+                async with asyncio.timeout(NEEDS_SECONDS), self.h.bound(), self.monitor_slots.slot(save=True):
+                    set_stage("review")
+                    answer, _ = await monitor.ask("needs", {"needs": needs, "catalogue": rows},
+                                                  budget=NEEDS_SECONDS, profile=self.h.profile.name, label=self.label)
+            except Exception:
+                answer = None
+            offered = {row["name"] for row in rows}
+            if (isinstance(answer, monitor.Coverage) and len(answer.tools) == len(needs)
+                    and all(name is None or name in offered for name in answer.tools)):
+                names = answer.tools
                 via = "monitor"
         results = []
-        for need, name, choices in zip(needs, names, eligible):
+        for need, name, choices, decided in zip(needs, names, eligible, clear):
             if tool := choices.get(name):
                 row = dict(need=need, tool=name, params=[p["name"] for p in tool.parameters])
                 if getattr(tool, "saving", False):
                     row["state"] = "saving"
-                results.append(row)
             else:
-                results.append(dict(need=need, missing=True))
+                row = dict(need=need, missing=True)
+            if via == "lexical" and not decided:
+                row["judged"] = False
+            results.append(row)
         return dict(needs=results, picked_by=via)
 
     async def select_tools(self, args):
@@ -4199,7 +4253,19 @@ class MCPHost:
             if part is None:
                 raise ApiError(422, "prompt_unsafe", f"Cannot display the fields for entry {i}.")
             messages.append(f"{i}. {part}")
-        return bound_prompt("\n".join(messages))
+        full = "\n".join(messages)
+        if len(full) <= PROMPT_CHARS:
+            return full
+        # Keep the full hash in the header. Only whole trailing entries may be omitted.
+        shown = len(full)
+        for omitted, entry in enumerate(reversed(messages[2:]), 1):
+            shown -= len(entry) + 1
+            if shown < PROMPT_CHARS:
+                suffix = "entry" if omitted == 1 else "entries"
+                preview = bounded_result(full, shown) + f"\n{omitted} more {suffix}."
+                if len(preview) <= PROMPT_CHARS:
+                    return preview
+        return bound_prompt(full)  # Even the first entry cannot be displayed.
 
     def chat_reply(self, spec, tool, text, offer_grant):
         """Bind both kinds of reported decision to the original question and exact current card."""
@@ -4351,6 +4417,25 @@ class MCPHost:
             self.asking.get().update(monitor_approved=True, template_revocations={name: revocations})
             return await preparing.publish(self, work, spec, session, answer)
 
+    @asynccontextmanager
+    async def review_slot(self):
+        """Measure contention and the request, excluding the subsequent wait for write order."""
+        call = activity.get()
+        clock = self.h.ports.clock.monotonic
+        started = clock()
+        async with self.monitor_slots.slot() as release:
+            def finish():
+                nonlocal started
+                if started is not None:
+                    call.review_waited_s = (call.review_waited_s or 0) + max(0, clock() - started)
+                    started = None
+                    release()
+
+            try:
+                yield finish
+            finally:
+                finish()
+
     async def monitor_card(self, spec, tool, why, sid, structured, *, scope, keys, prepared=None):
         """Request a verdict, revoking prior approvals if the started review is cancelled."""
         state = self.context.get().lifespan_context
@@ -4365,7 +4450,7 @@ class MCPHost:
                 brief, options = await self.card_brief(spec, tool, why, sid, structured, scope=scope)
         except monitor.OversizedCard:
             return HostBlock(monitor.TOO_LARGE), None
-        async with self.monitor_slots.slot() as release:
+        async with self.review_slot() as release:
             async def can_ask():
                 # Resolve the sliding window in order, outside the model timer and slot.
                 release()
@@ -4403,8 +4488,7 @@ class MCPHost:
             ids.append(approval.evidence_id)
         if (await asyncio.to_thread(template_review.safe_entries, self.h.ports.revit, items)
                 and all(item.published.file_sha256 not in state.after.disputed for item in items)):
-            derived = tuple(tuple(p.name for p in item.parameters if p.source == "agent") for item in items)
-            return template_review.Reuse(tuple(ids), derived)
+            return template_review.Reuse.for_entries(items, evidence=tuple(ids))
 
     async def try_after_review(self, spec, tool, why, sid, structured, scope, fresh, retry, keys):
         ctx = self.context.get()
@@ -4538,8 +4622,15 @@ class MCPHost:
         answer, cause = None, None
         # Marked batches report only the derived reason. safe_entries checks each pending digest.
         derived_reason = DERIVED_REASON if batch else f"{DERIVED_REASON}; {PENDING_WHY}"
-        if (structured and not self.review_every_call and not (fresh or retry or exchange)
-                and why in (PENDING_WHY, derived_reason) and state.templates):
+        may_skip = structured and not self.review_every_call and not (fresh or retry or exchange)
+        _, _, builtin, careful, _, _ = box["details"]
+        if (may_skip and scope == "autonomy" and builtin and careful in (None, DERIVED_REASON)
+                and not isinstance(spec, OpenViewSpec) and not getattr(spec, "selection", None)):
+            answer = template_review.Builtin.for_entries([e.spec for e in spec.entries] if batch else [spec])
+            if turn.needs_wait:
+                async with turn.outside_lock(proposal):
+                    pass
+        elif may_skip and why in (PENDING_WHY, derived_reason) and state.templates:
             # Earlier writes may consume the nineteenth skip or fail an expectation.
             answer = await self.reuse_template(state, spec)
             if answer and turn.needs_wait:
@@ -4677,11 +4768,14 @@ class MCPHost:
         proposal.monitor_unavailable = None
         if instance is not self.service.proposal_instance(sid) or not self.autonomy(tool=grant_tool)["allowed"]:
             return AUTONOMY_UNAVAILABLE
-        facts = self.batch_review(spec.card()) if batch else self.review_facts(spec, tool, why)
-        box["monitor_approved"] = answer.verdict == "approve"
-        box["reviewed"] = {**facts, "card_id": spec.spec_hash(), "why": why, "reason": answer.reason,
-                           "monitor_notes": answer.notes,
-                           "time": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+        if isinstance(answer, template_review.Builtin):
+            box["monitor_fields"] = answer.fields()
+        else:
+            facts = self.batch_review(spec.card()) if batch else self.review_facts(spec, tool, why)
+            box["monitor_approved"] = answer.verdict == "approve"
+            box["reviewed"] = {**facts, "card_id": spec.spec_hash(), "why": why, "reason": answer.reason,
+                               "monitor_notes": answer.notes,
+                               "time": datetime.now(timezone.utc).isoformat(timespec="seconds")}
         box["mode_by"] = mode.by
         box["run"] = {"card_id": spec.spec_hash(), "tool": tool, "mode_by": mode.by,
                       "time": datetime.now(timezone.utc).isoformat(timespec="seconds")}
@@ -4701,7 +4795,7 @@ class MCPHost:
         box["autonomy_policy"] = mode.evidence
         return Approved(AUTONOMY_IDENTITY, fresh_autonomy=bool(fresh),
                         monitor_fields=box.get("monitor_fields"),
-                        template_reuse=reuse,
+                        review_skip=answer if isinstance(answer, template_review.Skipped) else None,
                         monitor_notes=tuple(box.get("reviewed", {}).get("monitor_notes", ())))
 
     def check_card_code(self, spec, pack, session):
@@ -4760,6 +4854,8 @@ class MCPHost:
             prompt = self.batch_prompt(spec)
             grantable = False
             careful = DERIVED_REASON if any(e.derived for e in spec.entries) else None
+            careful = next((CAREFUL[e.spec.action.tool.casefold()] for e in spec.entries
+                            if e.spec.action.tool.casefold() in CAREFUL), careful)
             if not careful and any(self.user_review(e.spec.action.tool)[0] == PENDING_WHY for e in spec.entries):
                 careful = PENDING_WHY
             grantable_all = self.grantable(None, None) and count <= self.service.grant_budget.limit
@@ -4847,7 +4943,8 @@ class MCPHost:
                           and not (self.chat_fallback() and state.conversation_grant != "chat")
                           and not (box.get("chat_ticket") and not box["chat_ticket"].covered)))
             form = state.live_form((APPROVAL_KEY, sid))
-            if form or not automatic or turn.ready.is_set():
+            issuing = state.mode.name == "unattended" and not wide and isinstance(origin, (Call, Code))
+            if not issuing and (form or not automatic or turn.ready.is_set()):
                 if (progress and progress.handoff is not None and not form and wide and not rejected
                         and not proposal.autonomy_blocked and not box.get("chat_ticket")
                         and (grantable_all or wide == "autonomy") and not self.missing_expect(spec)
@@ -4931,7 +5028,11 @@ class MCPHost:
                 if proposal.autonomy_blocked:
                     box["monitor_unavailable"] = proposal.monitor_unavailable
                     return MONITOR_UNAVAILABLE
-                return AUTONOMY_READY if box["chat_prompt"]["autonomy"]["allowed"] else AUTONOMY_UNAVAILABLE
+                if not box["chat_prompt"]["autonomy"]["allowed"]:
+                    return AUTONOMY_UNAVAILABLE
+                if progress and progress.dependencies:
+                    proposal.dependencies = tuple(zip(progress.after, progress.dependencies))
+                return AUTONOMY_READY
             if state.mode.name != "unattended":
                 box["chat_prompt"].update(state.adapter.question_fields(
                     self.chat_grant and grantable_all and not blocked, MAX_GRANTED_RUNS,
@@ -5191,7 +5292,7 @@ class MCPHost:
                 self.output.diagnostic(f"Executed on the {reviewer}'s review: {escape_controls(tool)}.")
             return Approved(identity, monitor_notes=tuple(box.get("monitor_notes", ())),
                             monitor_fields=box.get("monitor_fields"),
-                            template_reuse=reuse)
+                            review_skip=reuse)
         granted = (grantable and tool.casefold() in self.grants) or (grantable_all and wide and not careful)
         if not stale and granted and in_force:
             if wide and progress and progress.handoff is not None:

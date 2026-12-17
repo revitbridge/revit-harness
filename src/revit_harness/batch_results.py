@@ -5,10 +5,9 @@ import stat
 from revit_bridge.jsonfile import LockedJsonFile
 from revit_bridge.evidence.ledger import new_id
 
-from revit_harness.cards import line_json
+from revit_harness.cards import bounded_result, line_json
 from revit_harness.call_timing import timed
 from revit_harness.context import image_metadata
-from revit_harness.lean_context import bounded_result
 
 
 BATCH_ENTRY_CHARS = 20_000

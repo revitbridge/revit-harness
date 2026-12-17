@@ -204,6 +204,12 @@ def bound_prompt(prompt, *, code=False):
     return prompt
 
 
+def bounded_result(text, shown):
+    if len(text) <= shown:
+        return text
+    return text[:shown] + f" ... [cut by the host: {len(text)} characters in total, the first {shown} shown]"
+
+
 def single_card(spec, data):
     return bound_card({**data, "spec": spec.model_dump(mode="json"), "card": spec.card(confirmation=False),
                        "card_id": spec.spec_hash()})

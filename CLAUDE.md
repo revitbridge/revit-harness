@@ -172,8 +172,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   for every user tool on the card and blocks its code from run-first.
   Apply the same revocation and rejection counts when a question with
   blocking grounds becomes a rejection.
-  Outside template reuse, always review
-  derived writes before execution. Review excluded or hard-to-undo tools and
+  Review derived writes before execution except on approved templates and
+  ordinary unattended built-ins. Review excluded or hard-to-undo tools and
   code that may delete, call indirectly or keep running before execution.
   Skip a batch review only if every entry qualifies. Keep the approval identity and charge
   grant capacity as usual. Record `monitor: "template_approved"` and the
@@ -282,10 +282,11 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Prune only matching companion files, oldest first, to 200 files and
   50,000,000 bytes. A pruning failure must preserve the read receipt.
   Report a companion write failure in `evidence_warning`.
-  A write-only MCP batch takes 1-20 installed, eligible structured writes on
+  A write-only MCP batch takes 1-50 installed, eligible structured writes on
   one ordered, hashed card. Validate every entry before releasing the card.
-  Refuse mixed reads and writes, careful tools, selection targets, unkept user
-  tools, code and dry runs. Allow otherwise eligible pending user tools in
+  Refuse mixed reads and writes, selection targets, unkept user tools, code
+  and dry runs. Allow `CAREFUL` built-ins only with whole-card monitor review
+  under autonomy. Allow otherwise eligible pending user tools in
   monitored batches under a wide grant or autonomy, applying the approval
   rule to the whole card. Keep complete supplied params and derived marks
   and complete display lines on a proposal of at most 60,000 JSON characters.
@@ -301,12 +302,12 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Apply the strictest entry's single-call approval rule once, with no per-tool
   grant option. Check the current project grant when preparing a batch. Its
   card prompt is the only designer decision for the set. When a wide grant
-  covers every entry, review the entire marked card unless every entry
-  qualifies for template reuse. If the grant cannot cover the batch,
+  covers every entry, review the entire marked card unless the whole batch
+  qualifies for template reuse or the unattended built-in path. If the grant cannot cover the batch,
   prompt the designer. Show the entry count in
-  the form title. Show every value, entry, tool and derived mark in the
-  approval prompt. If the complete card or its 30,000-character prompt
-  cannot fit, refuse the batch and ask for fewer writes.
+  the form title. At 30,000 prompt characters, show complete leading entries
+  with all values and marks, the host cut marker and the omitted count.
+  Refuse if the first entry or full proposal cannot fit.
   Reserve the entire batch before execution in auto mode or when a grant
   or review under a grant approved it. Charge only spent tokens. A designer's
   once or all answer consumes no grant capacity for that batch. Refuse an
@@ -482,6 +483,7 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   the atomic save. Apply the usual rollback warning and process stop on
   uncertainty. Mark pending tools `prepared, never run` until first use.
   Check signed category deltas and change counts at defaults before publication.
+  Excess deletions during preparation are an `expect_mismatch`.
   On a mismatch or missing evidence, publish nothing and report the measurement
   code in `harness_state` and `harness_result`.
   Reuse the preparation's approval for real calls only with the token-equality
@@ -582,8 +584,10 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Revit, session history or the ledger. Cut `query` at 200 characters and
   `task` at 600, reporting `cut: true`. Only a supplied `task` or `needs` and
   a configured monitor allow a model request. With chat approval, accept
-  1-12 short `needs` of up to 200 characters each. Use search and relation
-  ranks and at most one monitor request for the list. Omit tools excluded
+  1-12 short `needs` of up to 200 characters each. Return clear lexical
+  matches immediately. Otherwise allow one six-second request for the list
+  behind waiting reviews, including slot wait. On failure or malformed output,
+  return lexical results with `judged: false` on undecided needs. Omit tools excluded
   in the current mode and mark pending saves `state: "saving"`.
   Return a tool name and parameter names or `missing: true` for each need in order.
   For `task`, send the
@@ -746,6 +750,9 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   calls, recently changed tools and the latest 20 of 50 completion summaries.
   Include only names, progress, counts, verdicts and identifiers on rows.
   Keep the latest 200 samples per stage and the 100 most recently changed tools.
+  Show connection medians in `gates.write_s_per_entry` after a spent write
+  and `gates.review_s` after three card reviews. Include `review_waited_s`
+  on results that waited for review, including slot time.
   Advance `seq` on changes except slot availability, filter rows with `since`,
   wait up to 60 seconds with `wait_s` and return `state_seq` on other tool results.
   End board and result waits when the connection closes.
@@ -755,10 +762,12 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Allow eight open asynchronous calls per connection. Recheck `after` under
   the write lock immediately before dispatch and fail with `dependency_failed`
   unless every named call succeeded.
+  Reads and probes also wait for `after`, and `autonomy_ready` preserves
+  dependencies through confirmation.
   Keep ordinary arrival order, approval checks and verification. Collect
   the last 50 full results with `harness_result`, waiting up to 120 seconds.
-  In chat approval point callers to the on-demand `planning` guide and
-  `harness_state` between steps.
+  Point callers to the `planning` guide and `harness_state` and leave
+  asynchronous submission to the agent.
 - Each route's MCP instructions are the whole operating protocol for the calling agent and stay under
   2500 characters. Preserve the 0.2.0 direct instructions and tool descriptions
   byte for byte with `--no-chat-approval`. Delegate
@@ -891,8 +900,15 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   redacted policy text, redacted mode reply or the mode name in that order.
   The monitor receives a fixed instruction to judge the change and never
   receives the mode notes. The monitor must approve the exact first card and each renewal
-  before execution. Review later unattended cards before execution except for
-  approved templates and the measured add-only changes below.
+  before execution. Review later unattended cards before execution except
+  for ordinary structured built-ins, approved templates and measured add-only changes.
+  The harness owns and checks the built-in code, and the calling agent owns the values.
+  Require every entry to be built in, eligible, outside `CAREFUL`, easy to undo
+  and independent of the current selection. Keep all binding, document and
+  verification checks and charge each spent entry. Record `monitor: "builtin"`,
+  preserve `agent:derived` and list `derived_unreviewed` in results and ledger rows.
+  Count cards in `harness_status.monitor.builtin` and derived entries in one
+  report line. Use `--review-every-call` to review every unattended card.
   Require `expect` for code and writing user tools,
   including each such batch entry. Refuse excluded tools before card
   preparation. Correct a rejected card and submit the change for fresh
@@ -974,7 +990,7 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   (`allowed`, `why`), `helpers` (`count`, `set`) and `tool_changes`.
   Both include process-wide `monitor` statistics for all attempts
   (`calls`, `approvals`, `rejections`, `questions`, `timeouts`, automatic `reasks`,
-  `trimmed`, `median_ms`, `max_ms`, `skipped`, `after` and `after_rejected`).
+  `trimmed`, `median_ms`, `max_ms`, `skipped`, `builtin`, `after` and `after_rejected`).
   Report `enabled`, `disabled_because` when off, the number of runs before
   review (`after`) and counts by `review_first_because` for this connection
   in `harness_status.run_first`.

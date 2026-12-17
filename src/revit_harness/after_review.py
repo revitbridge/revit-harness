@@ -153,7 +153,7 @@ def measured_reason(reply, expected, document, *, preparing=False):
                 return "unexpected_additions"
     if before is None or after is None:
         return "expect_unverified"
-    if counts["added"] < total or counts["deleted"] < sum(max(0, -item["expected"]) for item in expected):
+    if counts["added"] < total or counts["deleted"] != sum(max(0, -item["expected"]) for item in expected):
         return "expect_mismatch"
     for i, item in enumerate(expected):
         def sample(rows):

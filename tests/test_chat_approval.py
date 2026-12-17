@@ -80,6 +80,10 @@ async def test_only_direct_ask_exposes_chat(server, mode, route):
                         assert tool.description == baseline[tool.name]
                         enhanced = next(t for t in default if t.name == tool.name)
                         assert mcp_server.CODE_SIZE_ADVICE in enhanced.description
+                    elif tool.name == "harness_call":
+                        assert tool.description == baseline[tool.name]
+                        enhanced = next(t for t in default if t.name == tool.name)
+                        assert enhanced.description == tool.description.replace("(up to 20)", "(up to 50)")
                     else:
                         assert tool.description == next(t.description for t in default if t.name == tool.name)
 
@@ -122,6 +126,9 @@ async def test_only_the_owner_can_disable_the_chat_protocol(server, capsys):
                 for addition in (mcp_server.HELPER_DESCRIPTION, mcp_server.CODE_SIZE_ADVICE):
                     assert addition in description
                     description = description.replace(addition + " ", "")
+            if name == "harness_call":
+                assert "(up to 50)" in description
+                description = description.replace("(up to 50)", "(up to 20)")
             assert description == tool.description
         else:
             assert "designer_reply" in enabled[name].description

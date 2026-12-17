@@ -43,6 +43,7 @@ class Call:
     handoff: asyncio.Future | None = None
     accepted: bool = False
     prepare: bool = False
+    write_started: float | None = None
 
     def accept(self, **ids):
         if self.handoff is None or self.accepted:
@@ -61,11 +62,19 @@ class Call:
         if stage != self.stage:
             self.started = self.measure()
             self.stage = stage
+            if stage == "write":
+                self.write_started = self.started
         elif not tool or tool == self.tool:
             return
         if tool:
             self.tool = tool
         self.seq = self.board.changed()
+
+    def written(self):
+        """One guarded dispatch through verification, only for a spent token."""
+        if self.write_started is not None:
+            self.board.samples["entry"].append(max(0, self.board.clock() - self.write_started))
+            self.write_started = None
 
     def measure(self):
         now = self.board.clock()
@@ -140,8 +149,13 @@ class Board:
     def sync(self, state, host):
         gates = dict(run_first=state.after.status(host)["enabled"], review_slots_free=host.monitor_slots.free,
                      open_calls_max=MAX_OPEN)
+        if len(state.after.review_ms) >= 3:
+            gates["review_s"] = median(state.after.review_ms) / 1000
+        if entries := self.samples["entry"]:
+            gates["write_s_per_entry"] = round(median(entries), 3)
         # Free slots fluctuate across connections. Sample them without signalling progress.
-        if self.mode != state.mode.name or not self.gates or self.gates["run_first"] != gates["run_first"]:
+        if self.mode != state.mode.name or not self.gates or any(
+                self.gates.get(key) != gates.get(key) for key in ("run_first", "review_s", "write_s_per_entry")):
             self.changed()
         self.mode, self.gates = state.mode.name, gates
 

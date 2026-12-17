@@ -92,8 +92,12 @@ async def test_derived_template_reuse_requires_expect_and_records_names(monitore
         if autonomy:
             assert status["autonomy_runs"][-1]["derived_unreviewed"] == ["story"]
         builtin = await call(client, "call", **DERIVED)
-        assert builtin["monitor_reviewed"] and "derived_unreviewed" not in builtin
-        assert len(model.requests) == 2
+        if autonomy:
+            assert builtin["monitor"] == "builtin" and builtin["derived_unreviewed"] == ["start_x"]
+            assert len(model.requests) == 1
+        else:
+            assert builtin["monitor_reviewed"] and "derived_unreviewed" not in builtin
+            assert len(model.requests) == 2
 
 
 @pytest.mark.parametrize("kind", ["applied", "not_proven_equal"])
@@ -245,5 +249,10 @@ async def test_batch_reuse_records_only_derived_entries(monitored, model, level_
             assert [r.get("derived_unreviewed") for r in rows] == [None, ["prefix"], ["factor"]]
 
 
-def test_review_every_call_cli():
+def test_review_every_call_cli(capsys):
     assert cli.main(["mcp", "--print-instructions", "--review-every-call"]) == 0
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as help_exit:
+        cli.main(["mcp", "--help"])
+    assert help_exit.value.code == 0
+    assert "ordinary built-ins" in " ".join(capsys.readouterr().out.split())

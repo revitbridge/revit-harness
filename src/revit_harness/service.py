@@ -90,7 +90,7 @@ class Approved:
     confirmed_by: str
     fresh_autonomy: bool = False  # Like the first chat approval, this card precedes the renewed budget.
     monitor_notes: tuple[str, ...] = ()
-    template_reuse: template_review.Reuse | None = None
+    review_skip: template_review.Skipped | None = None
     monitor_fields: dict | None = None
 
 
@@ -187,6 +187,8 @@ class Proposal:
     monitor_question: MonitorQuestion | None = None
     autonomy_blocked: bool = False  # Withhold grants and agent review, even on another connection.
     autonomy_retry: AutonomyRetry | None = None
+    # Keep the original completion objects even after their results age off the board.
+    dependencies: tuple = ()
     # A reissued identical spec has the same card ID but needs a new decision.
     instance: object = field(default_factory=object, init=False, repr=False, compare=False)
 
@@ -803,7 +805,7 @@ class Service:
         elif not reason and (not who or not who.strip()):
             raise ApiError(500, "approval_misconfigured", "Model card approval requires a person label.")
         audit = RunAudit(self.on_run, approval.monitor_notes if approval else (), p.card["spec"].get("task"),
-                         track_failures=self.track_failures, template_reuse=approval.template_reuse if approval else None,
+                         track_failures=self.track_failures, review_skip=approval.review_skip if approval else None,
                          monitor_fields=approval.monitor_fields if approval else None)
         if batch and not reason:
             fresh = who == AUTONOMY_IDENTITY and approval and approval.fresh_autonomy

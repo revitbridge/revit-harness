@@ -82,12 +82,16 @@ async def test_prepare_non_additive_needs_first_real_review(monitored, model, wa
     async def measure(*args):
         data = await run(*args)
         data["changes"][effect]["count"] = 1
+        if effect == "deleted":
+            data["result"].update(Before=[3, 4], After=[4, 3])
         return data
 
     monkeypatch.setattr(port, "dry_run_code", measure)
     model.turns.extend([reply(**APPROVE), reply(**REJECT)])
     async with connect(host, accepting([])) as client:
-        saved = await collect(client, await call(client, "code", **CODE, prepare=True))
+        request = CODE if effect == "modified" else dict(
+            CODE, expect=[*CODE["expect"], {"category": "OST_Floors", "deleted": 1}])
+        saved = await collect(client, await call(client, "code", **request, prepare=True))
         assert saved.get("prepared") and port.store.path_of(NAME), saved
         assert NAME not in conversations[-1].templates
         result = await call(client, "call", **CALL)
@@ -95,8 +99,8 @@ async def test_prepare_non_additive_needs_first_real_review(monitored, model, wa
         assert len(dry_runs(walls)) == 1 and len(model.requests) == 2
 
 
-@pytest.mark.parametrize("delta", [-1, 1])
-async def test_prepare_checks_each_signed_category(monitored, model, walls, monkeypatch, conversations, delta):
+@pytest.mark.parametrize("delta,deletions", [(-1, 1), (1, 1), (-1, 2)])
+async def test_prepare_checks_each_signed_category(monitored, model, walls, monkeypatch, conversations, delta, deletions):
     host = monitored()
     host.grants.add("*")
     port = host.h.ports.revit
@@ -104,7 +108,7 @@ async def test_prepare_checks_each_signed_category(monitored, model, walls, monk
 
     async def measure(*args):
         data = await run(*args)
-        data["changes"]["deleted"]["count"] = 1
+        data["changes"]["deleted"]["count"] = deletions
         data["result"].update(Before=[3, 4], After=[4, 4 + delta])
         return data
 
@@ -115,7 +119,7 @@ async def test_prepare_checks_each_signed_category(monitored, model, walls, monk
         result = await collect(client, await call(client, "code", **request, prepare=True))
         code = dry_runs(walls)[0]["code"]
         assert "HarnessCount1" in code and "OST_Floors" in code and "OST_Walls" in code
-        if delta == -1:
+        if delta == -1 and deletions == 1:
             assert result.get("prepared") and port.store.path_of(NAME)
         else:
             assert result.get("code") == "expect_mismatch" and not port.store.path_of(NAME)

@@ -325,7 +325,7 @@ async def test_reask_has_own_usage_and_one_execution(monitored, model, tmp_path,
     async with connect(host, accepting([])) as client, connect(host) as other:
         assert (await call(client, "status"))["monitor"] == dict.fromkeys(
             ["calls", "approvals", "rejections", "questions", "timeouts", "reasks", "trimmed", "median_ms", "max_ms",
-             "skipped", "after", "after_rejected"], 0)
+             "skipped", "after", "after_rejected", "builtin"], 0)
         done = await call(client, "call", **DERIVED)
         assert done["monitor_reviewed"] and done["execution"]["success"]
         assert done["usage"][0]["calls"] == 2 and done["usage"][0]["output"] is None
@@ -340,7 +340,7 @@ async def test_reask_has_own_usage_and_one_execution(monitored, model, tmp_path,
         assert len(model.requests) == 3 and identities() == [IDENTITY]
         times = [r["ms"] for r in host.trace.rows]
         expected = dict(calls=3, approvals=1, rejections=1, questions=0, timeouts=int(failure == "timeout"), reasks=1,
-                        trimmed=0, median_ms=median(times), max_ms=max(times), skipped=0, after=0, after_rejected=0)
+                        trimmed=0, median_ms=median(times), max_ms=max(times), skipped=0, after=0, after_rejected=0, builtin=0)
         assert (await call(other, "status"))["monitor"] == expected
         assert (await call(client, "status", session_id=done["session_id"]))["monitor"] == expected
 
@@ -859,15 +859,19 @@ async def test_monitor_disclosed_for_mode_card_and_chat(monitored, disabled):
             assert sentence in question["ask_options"][1]["description"]
 
 
-async def test_expanded_batch_that_cannot_fit_is_rejected(monitored, model):
+@pytest.mark.parametrize("autonomy", [False, True])
+async def test_expanded_batch_that_cannot_fit_is_rejected(monitored, model, autonomy):
     from revit_harness.cards import code_too_long
     from revit_harness.write_batch import MAX_WRITES
+    from tests.test_autonomy import AUTO, unattended, unattended_card
 
     host = monitored()
-    host.grants.add("*")
+    if not autonomy:
+        host.grants.add("*")
     port = host.h.ports.revit
     calls = []
-    for i in range(MAX_WRITES):
+    # A wide grant can cover only 20 entries. A fresh autonomy ticket covers all 50.
+    for i in range(MAX_WRITES if autonomy else host.service.grant_budget.limit):
         name = f"large_pack_{i}"
         code = ("// " + str(i) + "x" * 384 + "\n") * 20 + 'return "{label}";'
         assert not code_too_long(code)
@@ -876,7 +880,11 @@ async def test_expanded_batch_that_cannot_fit_is_rejected(monitored, model):
         port.new_tools.trust(port.store, name)
         calls.append({"tool": name, "params": {"label": "Tag"}, "derived": ["label"], "expect": LEVELS_UNCHANGED})
     async with connect(host, accepting([])) as client:
+        if autonomy:
+            await unattended(client)
         result = await call(client, "call", calls=calls)
+        if autonomy:
+            result = await call(client, "confirm", **unattended_card(result), **AUTO)
         assert result["code"] == "monitor_rejected" and "monitor_cause" not in result
         assert result["reason"] == "The card is too large for the monitor to review."
     assert not model.requests and not identities()

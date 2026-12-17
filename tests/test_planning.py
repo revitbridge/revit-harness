@@ -15,13 +15,73 @@ from tests.test_write_code import LEVELS_UNCHANGED, call, compiling, level_count
 pytestmark = pytest.mark.anyio
 
 
+async def test_clear_needs_skip_monitor(monitored, model):
+    host = monitored()
+    host.h.ports.revit.store.solidify(name="label_the_grid", code="return 1;", description="Label a grid.",
+                                     parameters=[])
+    async with connect(host) as client:
+        result = await call(client, "tools", needs=["create_wall", "create floor", "create a grid", "label the grid"])
+        assert not model.requests and result["picked_by"] == "lexical"
+        assert [r["tool"] for r in result["needs"]] == ["create_wall", "create_floor", "create_grid", "label_the_grid"]
+
+
+@pytest.mark.parametrize("failure", ["timeout", "malformed", "unknown", "provider"])
+async def test_needs_deadline_and_lexical_fallback(monitored, monkeypatch, failure):
+    requests = []
+
+    async def ask(operation, data, **options):
+        requests.append((operation, options["budget"]))
+        if failure == "timeout":
+            await asyncio.Event().wait()
+        if failure == "provider":
+            raise OSError("model offline")
+        if failure == "unknown":
+            return monitor.Coverage(tools=["create_wall", "invented", None]), None
+        return monitor.Coverage(tools=["invented"]), None
+
+    monkeypatch.setattr(monitor, "ask", ask)
+    async with connect(monitored()) as client:
+        result = await asyncio.wait_for(call(client, "tools", needs=["create_wall", "wall", "zyxwvu"]), 7)
+        assert requests == [("needs", 6)] and result["picked_by"] == "lexical"
+        exact, ambiguous, missing = result["needs"]
+        assert exact["tool"] == "create_wall" and "judged" not in exact
+        assert ambiguous["tool"] and ambiguous["judged"] is False
+        assert missing == dict(need="zyxwvu", missing=True, judged=False)
+
+
+async def test_needs_queues_behind_waiting_review(monitored, monkeypatch):
+    host = monitored(monitor_parallel=1)
+    order = []
+
+    async def ask(*args, **kwargs):
+        order.append("needs")
+        return monitor.Coverage(tools=[None]), None
+
+    async def review():
+        async with host.monitor_slots.slot():
+            order.append("review")
+
+    monkeypatch.setattr(monitor, "ask", ask)
+    async with connect(host) as client:
+        async with host.monitor_slots.slot():
+            pending = asyncio.create_task(call(client, "tools", needs=["zyxwvu"]))
+            async with asyncio.timeout(3):
+                while not host.monitor_slots.saves and not pending.done():
+                    await asyncio.sleep(0.01)
+            assert not pending.done()
+            waiting = asyncio.create_task(review())
+            await asyncio.sleep(0)
+        await waiting
+        assert (await pending)["picked_by"] == "monitor" and order == ["review", "needs"]
+
+
 async def test_needs_matches_installed_tools_in_one_request(monitored, model, revit):
     host = monitored()
     store = host.h.ports.revit.store
     store.solidify(name="grid_labels", code="return {count};", description="Label grid lines.",
                    parameters=[dict(name="count", type="int", default=1, description="Grid line count.")])
     needs = ["create a wall", "label grid lines", "weave a tapestry", "design shoes"]
-    model.turns.append(reply(tools=["create_wall", "grid_labels", None, "invented"]))
+    model.turns.append(reply(tools=["create_wall", "grid_labels", None, None]))
     async with connect(host) as client:
         before = len(revit.requests)
         result = await call(client, "tools", needs=needs)
@@ -54,8 +114,8 @@ async def test_needs_filters_exclusions_for_current_mode(monitored, model):
         assert (await call(client, "tools", needs=needs))["needs"][0]["tool"] == "create_wall"
         await unattended(client)
         result = await call(client, "tools", needs=needs)
-        assert result["needs"] == [dict(need="create_wall", missing=True)]
-        for request in model.requests[1:]:
+        assert result["needs"] == [dict(need="create_wall", missing=True, judged=False)]
+        for request in model.requests:
             assert "create_wall" not in {row["name"] for row in brief(request)["catalogue"]}
 
 
@@ -91,7 +151,8 @@ async def test_planning_guide_is_short_and_on_demand(server, model):
         assert not guide["when"] and len(json.dumps(guide)) < 1800
         assert any("prepare: true" in rule and "expect" in rule for rule in guide["rules"])
         for word in ("needs", "prepare: true", "one storey", "wait: false", "after", "harness_state",
-                     "wait_s", "harness_result", "expect"):
+                     "wait_s", "harness_result", "expect", "review_s", "write_s_per_entry", "synchronously",
+                     "two or more", "write order", "second per entry"):
             assert word in " ".join(guide["rules"])
         assert "planning" in (await call(client, "status"))["guides_read"]
     assert not model.requests

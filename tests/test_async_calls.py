@@ -11,7 +11,8 @@ from tests.test_chat_approval import asked
 from tests.test_grants_and_review import accepting, identities
 from tests.test_late_forms import conversations
 from tests.test_mcp_server import anyio_backend, connect, server
-from tests.test_monitor import APPROVE, DERIVED, REJECT, monitored
+from tests.test_monitor import APPROVE, DERIVED, REJECT, monitored, reply
+from tests.test_probe import TITLE
 from tests.test_template_review import CALL, approve_code
 from tests.test_write_batch import entries, floors
 from tests.test_write_code import ARGS, LEVELS_UNCHANGED, call, compiling, level_counts, publication, ran
@@ -21,6 +22,53 @@ pytestmark = pytest.mark.anyio
 
 async def collect(client, ticket):
     return await call(client, "result", id=ticket["id"], wait_s=5)
+
+
+@pytest.mark.parametrize("kind", ["read", "batch", "probe"])
+@pytest.mark.parametrize("late", [False, True])
+async def test_read_or_probe_waits_for_after(monitored, compiling, revit, monkeypatch, conversations, kind, late):
+    host = monitored()
+    host.grants.add("*")
+    read = dict(tool="query_levels", params={})
+    args = {"read": read, "batch": dict(calls=[read]), "probe": TITLE}[kind]
+    async with connect(host, accepting([])) as client:
+        state = conversations[-1]
+        prior = state.board.start("unpublished")
+        if late:
+            # The early lock classification is provisional. A read recognized during
+            # validation must still release the write lock before waiting for after.
+            monkeypatch.setattr(host, "call_lock", lambda state, params: state.write_lock)
+        before = len(revit.requests)
+        pending = asyncio.create_task(call(client, "code" if kind == "probe" else "call",
+                                           **args, after=[prior.id]))
+        try:
+            async with asyncio.timeout(2):
+                while len(state.board.calls) == 1 and not pending.done():
+                    await asyncio.sleep(.01)
+            await asyncio.sleep(.05)
+            assert not pending.done() and not state.write_lock.locked()
+        finally:
+            state.board.finish(prior, dict(state="error", code="monitor_rejected"))
+        result = await pending
+        assert result.get("code") == "dependency_failed" and len(revit.requests) == before, result
+
+
+@pytest.mark.parametrize("batch", [False, True])
+async def test_autonomy_ready_keeps_original_after(monitored, model, revit, batch):
+    host = monitored()
+    floors(revit)
+    model.turns.append(reply(**APPROVE))
+    async with connect(host) as client:
+        await unattended(client)
+        await call(client, "call", tool="missing", params={})
+        failed, = (await call(client, "state"))["done"]
+        args = dict(calls=entries()) if batch else DERIVED
+        card = await call(client, "call", **args, after=[failed["id"]])
+        assert card.get("code") == "autonomy_ready", card["text"]
+        ids = unattended_card(card)
+        done = await call(client, "confirm", **ids, **AUTO)
+        assert done.get("code") == "dependency_failed" and not identities(), done
+        assert not host.granted_runs and (await call(client, "status"))["grant_scope"] == "none"
 
 
 async def test_failed_chain_cannot_pass_template_reuse(monitored, model, level_counts, revit, monkeypatch):

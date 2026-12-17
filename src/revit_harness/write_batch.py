@@ -13,7 +13,7 @@ from revit_harness.lean_context import Reads, choice_source
 from revit_harness.snapshots import project_snapshot
 
 
-MAX_WRITES = 20
+MAX_WRITES = 50
 
 
 def execution_ok(receipt):

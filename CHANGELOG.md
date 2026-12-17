@@ -4,6 +4,25 @@
 
 ### Changed
 
+- After the first card and between renewals, ordinary unattended built-ins
+  skip monitor review even with derived values. The harness owns and checks
+  the code, and the calling agent owns the values. Every entry must qualify.
+  Results and ledger rows show `monitor: "builtin"` and `derived_unreviewed`.
+  Status counts built-in cards and the unattended report counts derived
+  writes. Grant charges and ask mode are unchanged. Use `--review-every-call`
+  for review of every unattended card.
+- `harness_call.calls` accepts 1-50 writes. The 60,000-character JSON limit
+  still covers the complete proposal. A long approval prompt shows whole
+  leading entries, a cut marker and the omitted count within 30,000 characters.
+- Clear `needs` matches return immediately. A single six-second monitor
+  attempt queues behind reviews. If it fails, undecided lexical results
+  carry `judged: false`.
+- `harness_state.gates` reports median `review_s` after three reviews and
+  `write_s_per_entry` after a write. Results that waited for a review include
+  `review_waited_s`. The planning guide explains when `wait: false` helps.
+- Preparation rejects excess deletions with `expect_mismatch`. Reads and
+  probes respect `after`. An `autonomy_ready` card retains dependencies
+  through confirmation, returning `dependency_failed` if a prerequisite failed.
 - `harness_code` with `prepare: true` now requires `expect` and checks the
   defaults during rollback. Failed checks prevent publication. Template
   reuse requires an exact add-only match and token equality at the published
