@@ -3,7 +3,7 @@ import asyncio
 
 import pytest
 
-from revit_harness import generalize, mcp_server, monitor, written_code
+from revit_harness import generalize, mcp_server, monitor, saving, written_code
 from tests.test_autonomy import AUTO, unattended, unattended_card
 from tests.test_evolution import EXTEND
 from tests.test_grants_and_review import accepting, identities, seed
@@ -84,6 +84,58 @@ async def test_negative_batch_review_revokes_template(monitored, model, level_co
         assert (await call(client, "call", **CALL)).get("monitor_reviewed")
 
 
+@pytest.mark.parametrize("unavailable", [False, True])
+async def test_declined_during_review_revokes_template(monitored, model, level_counts, monkeypatch, unavailable):
+    host = monitored()
+    host.grants.add("*")
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def review(*args, **kwargs):
+        entered.set()
+        await release.wait()
+        return (None, "timeout") if unavailable else (monitor.Review(**REJECT), None)
+
+    async with connect(host, accepting([])) as client:
+        await publication(client, await approve_code(client, model))
+        with monkeypatch.context() as patch:
+            patch.setattr(monitor, "ask", review)
+            running = asyncio.create_task(call(client, "call", **CALL, derived=["prefix"]))
+            try:
+                await asyncio.wait_for(entered.wait(), 3)
+                row, = (await call(client, "status"))["in_flight"]
+                assert (await call(client, "decline", session_id=row["session_id"]))["state"] == "answered"
+            finally:
+                release.set()
+            assert (await running)["code"] == "declined_while_queued"
+        model.turns.append(reply(**APPROVE))
+        assert (await call(client, "call", **dict(CALL, params={"prefix": "C"}))).get("monitor_reviewed")
+
+
+async def test_declined_code_rejection_still_counts(monitored, level_counts, monkeypatch, conversations):
+    host = monitored()
+    host.grants.add("*")
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def review(*args, **kwargs):
+        entered.set()
+        await release.wait()
+        return monitor.Review(**REJECT), None
+
+    monkeypatch.setattr(monitor, "ask", review)
+    async with connect(host, accepting([])) as client:
+        running = asyncio.create_task(call(client, "code", **ARGS, expect=LEVELS_UNCHANGED))
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            row, = (await call(client, "status"))["in_flight"]
+            await call(client, "decline", session_id=row["session_id"])
+        finally:
+            release.set()
+        assert (await running)["code"] == "declined_while_queued"
+        state = conversations[-1]
+        assert state.code_rejections[NAME] == 1 and len(state.code_rejections) == 2
+        assert len(state.rejections) == 1
+
+
 async def test_failed_replacement_only_fails_waiters(monitored, model, level_counts, monkeypatch):
     host = monitored()
     host.grants.add("*")
@@ -154,6 +206,24 @@ async def test_queued_review_reloads_failure_history(monitored, model, level_cou
             for expect in (LEVEL_DELETED, LEVELS_UNCHANGED)))
         assert failure["code"] == "expect_mismatch" and done["execution"]["success"]
         assert len(briefs) == 3 and briefs[-1]["previous_failure"] == done["previous_failure"]
+
+
+async def test_shutdown_finishes_saves_before_closing_rewrites(monkeypatch):
+    events = []
+
+    async def saves(state):
+        assert state.closing
+        await asyncio.sleep(0)
+        events.append("saves stopped")
+
+    async def rewrites(state):
+        events.append("rewrites stopped")
+
+    monkeypatch.setattr(saving, "shutdown", saves)
+    monkeypatch.setattr(generalize, "shutdown", rewrites)
+    async with mcp_server.approval_conversation(None):
+        assert not events
+    assert events == ["saves stopped", "rewrites stopped"]
 
 
 async def test_late_save_cannot_start_rewrite_after_shutdown(monitored, monkeypatch):

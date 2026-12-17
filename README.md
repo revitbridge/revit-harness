@@ -1361,7 +1361,7 @@ The owner sets the mode when registering the server.
 
 | `--confirm` | Approval for `harness_call` writes and `harness_confirm` proposals |
 | --- | --- |
-| `ask` (default) | The client shows the tool, an indented line per parameter and a labeled task when present. String values appear in double quotes, followed by any unit and server annotation. Choosing **Execute once** or an offered grant executes the change. If the client cannot show a form or answers it unseen (a non-accept reply in under two seconds), the direct route defaults to approval in chat. The harness skips later card prompts on that connection after an unseen reply. The calling agent relays approval and the harness cannot verify a person typed it. Use `--no-chat-approval` to refuse writes when no form is shown. With chat grants and a configured monitor, direct ask mode enables autonomy by default (`--no-autonomy` disables it), records runs as `agent:mcp-autonomy` and applies monitor review to the first card, renewals and later changes, subject to the approved-template and measured add-only rules below. At save time the harness can turn literals into parameters after verifying C# token equality at their defaults and repeating sandbox and compile checks. A decline, cancellation, timeout or unavailable prompt leaves the card pending. |
+| `ask` (default) | The client shows the tool, an indented line per parameter and a labeled task when present. String values appear in double quotes, followed by any unit and server annotation. Choosing **Execute once** or an offered grant executes the change. If the client cannot show a form or answers it unseen (a non-accept reply in under two seconds), the direct route defaults to approval in chat. The harness skips later card prompts on that connection after an unseen reply. The calling agent relays approval and the harness cannot verify a person typed it. Use `--no-chat-approval` to refuse writes when no form is shown. With chat grants and a configured monitor, direct ask mode enables autonomy by default (`--no-autonomy` disables it), records runs as `agent:mcp-autonomy` and requires monitor approval of the exact first card and each renewal before execution. The approved-template and measured add-only rules below apply to later changes. At save time the harness can turn literals into parameters after verifying C# token equality at their defaults and repeating sandbox and compile checks. A decline, cancellation, timeout or unavailable prompt leaves the card pending. |
 | `auto` | Eligible structured writes with stated values use the server budget. The harness checks types, Revit choices and the exclusion list. Model cards and structured writes with derived values receive `lean_needs_person`. |
 | `client` | The owner configures the client to prompt the designer before every `harness_call` and `harness_confirm`. The harness receives no per-card review from that prompt. Model cards and structured writes with derived values receive `lean_needs_person`. |
 | `never` | The server displays cards and refuses their execution. Direct built-in reads are available. |
@@ -1599,24 +1599,46 @@ approving run with `monitor: "template_approved"` and `monitor_evidence_id`.
 These calls still spend grant capacity. Check `harness_status.monitor.skipped`
 for the count. The owner can disable reuse with `mcp --review-every-call`.
 
-In unattended mode or under a grant for every change, the harness may
-run a fast add-only change before review. The caller cannot request it.
-The harness checks the combined code, dry-runs the exact change, verifies
-rollback and compares the additions with `expect`. The dry run must take
-less than a third of the median review time, or less than five seconds
-until three reviews have completed. Personal approvals, batches, replacements
-and careful code are ineligible. Three unfinished reviews of the same code
-force the next review to finish before that write. Results show
+After the initial approval under autonomy or a grant for every change,
+the harness may run a fast add-only change before review. The caller cannot
+request it. Only new written code and structured calls whose sole reason
+for care is pending designer review qualify. Derived values always need
+review before execution. Unreadable review files, personal approvals,
+batches, replacements and careful code rule out this path. A previous
+failed check on this document follows both the save name and the code's
+normalized tokens. Three unfinished reviews of the same code force the
+next review to finish before that write.
+
+The harness dry-runs the exact change and verifies rollback. Additions
+must match the categories and counts in `expect`. Without a category
+breakdown, the total must equal the sum of expected additions. Extra
+additions give `unexpected_additions`. A dry-run exception gives
+`dry_run_failed` and sends the card to review first. An unconfirmed
+rollback stops the write and disables both run-first and background
+rewrites for the process. The dry run must take less than a third of
+this connection's median card review time, or less than five seconds
+until three card reviews finish. Rewrite and parameterization requests
+do not count. Results show
 `monitor: "after"` and `review_state` or explain `review_first_because`.
 The owner can require review first with `mcp --review-first`. The stricter
 `--review-every-call` also disables template reuse.
+
+If the real counts are unknown or differ from the dry run, the harness
+immediately flags the run in `ran_before_review` with ground
+`run_differs_from_dry_run`, blocks the code and disables run-first for
+the process. The background review still runs. A rejected, unavailable,
+failed or expired review of any card disables run-first on that
+connection until the designer changes mode. Rejection and unavailability
+revoke template approvals even if the caller declined during review.
 
 At task end call `harness_review_tools`, then check `harness_status`.
 The monitor counters include `after` and `after_rejected`. A rejected or
 unfinished review leaves the change in place. The next result carries a
 notice. Show the designer `ran_before_review` in the unattended report.
 They can keep the change, undo it in Revit or request a separately approved
-change to remove the listed elements.
+change to remove the listed elements. Diagnostics name each unapproved
+run, its evidence ID and ground. Shutdown marks unfinished reviews
+`unreviewed` and waits up to one second for the `after_review` ledger rows.
 
 The owner can repeat `mcp --unattended-client NAME`. A matching client
 starts unattended with `mode_by: "owner:policy"` and gets no question.

@@ -4,6 +4,20 @@
 
 ### Changed
 
+- The monitor must approve the exact first unattended card and every
+  renewal before execution. Derived values require prior review. Only
+  pending user tools with readable review records qualify for run-first
+  structured calls. Mode and grant notices honor both review switches.
+- Run-first checks use this connection's card review times and exact
+  expected additions. A dry-run exception falls back to prior review.
+  Only an unconfirmed rollback halts rewrites. Unknown or different real
+  counts trigger `run_differs_from_dry_run` and stop run-first process-wide.
+  A failed check follows written code across save names.
+- A rejection, unavailable or failed review, or unreviewed expiry stops
+  run-first on the connection until a mode change. Review failures revoke
+  template evidence even on declined cards. Diagnostics identify unapproved
+  runs. Shutdown marks unfinished reviews `unreviewed` and waits up to one
+  second for pending `after_review` records.
 - Under autonomy and grants for every change, fast add-only changes can
   run after a verified rollback check and receive their monitor review
   in the background. Use `--review-first` to opt out. Results explain
@@ -168,8 +182,9 @@
   `harness_status.helpers` reports the catalogue count and digest.
 - Direct ask mode enables autonomy by default with chat grants and a
   configured monitor. The owner can disable it with `--no-autonomy`.
-  The monitor must approve the first card, each renewal and all later
-  unattended changes. Runs use `agent:mcp-autonomy`.
+  The monitor must approve the first card and each renewal before execution.
+  Later changes follow the template and add-only rules above. Runs use
+  `agent:mcp-autonomy`.
 - At save time the monitor can suggest parameters for literals. The harness
   accepts them only after verifying C# token equality at the original
   defaults and repeating the sandbox and compile checks.

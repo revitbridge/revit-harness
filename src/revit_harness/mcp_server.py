@@ -26,7 +26,7 @@ from revit_harness import (
 from revit_harness.approval import _prompt_field, _prompt_redact, approval_prompt
 from revit_harness.batch_results import BATCH_ENTRY_CHARS, BATCH_RESULT_CHARS
 from revit_harness.call_timing import Activity, activity, call_times, entry_timing, phase, set_stage, timed
-from revit_harness.clients import MONITOR_REVIEW, ClientAdapter, adapter_for
+from revit_harness.clients import MONITOR_REVIEW, RUN_FIRST_NOTICE, ClientAdapter, adapter_for
 from revit_harness.config_file import ConfigError
 from revit_harness.console import Output
 from revit_harness.context import RawContext, context_error
@@ -79,7 +79,7 @@ MODE_NOTICE = (
     ASK_NOTICE + " "
     "Unattended - A separate monitor checks each change against five blocking grounds: destruction, "
     "work outside the task, irreversible effects, misdescribed actions and unsafe code. "
-    "Fast add-only changes may run before review. You decide what to keep. "
+    f"{RUN_FIRST_NOTICE} You decide what to keep. "
     "I won't save the project with unverified changes. I may cancel dialogs or use Esc if no answer is needed. "
     "New tools await your keep or discard decision. The report lists recent actions and counts older ones. "
     + DEFAULTS
@@ -336,7 +336,8 @@ ASK_IN_CHAT = "ask_in_chat"
 AUTONOMY_NEXT = "Call harness_confirm with session_id, card_id and designer_decision autonomy."
 FRESH_UNATTENDED = "Call harness_confirm with only session_id and card_id to get a fresh unattended card."
 AUTONOMY_HELP = "In unattended mode use autonomy without designer_reply."
-AUTONOMY_NOTICE = "Running in unattended mode. Fast add-only changes may be reviewed after execution."
+UNATTENDED_NOTICE = "Running in unattended mode."
+AUTONOMY_NOTICE = UNATTENDED_NOTICE + " Fast add-only changes may be reviewed after execution."
 AUTONOMY_UNAVAILABLE = "autonomy_unavailable"
 MONITOR_UNAVAILABLE = "monitor_unavailable"
 NOT_SHOWN_TEXT = ("The client answered the approval form itself without showing it to the designer. Nothing was "
@@ -606,8 +607,9 @@ async def approval_conversation(server):
             state.drop(slot)
         with CancelScope(shield=True):
             state.closing = True
+            state.after.expire_all()
             await saving.shutdown(state)
-            await state.after.wait(1)
+            await state.after.drain_records()
             await generalize.shutdown(state)
             await asyncio.gather(*tasks, return_exceptions=True)
 
@@ -1472,6 +1474,9 @@ class MCPHost:
         self.saves = saving.Saves()
         self.review_every_call = getattr(options, "review_every_call", False)
         self.review_first = self.review_every_call or getattr(options, "review_first", False)
+        self.mode_notice = MODE_NOTICE.replace(RUN_FIRST_NOTICE + " ", "") if self.review_first else MODE_NOTICE
+        self.review_notice = MONITOR_REVIEW if self.review_first else MONITOR_REVIEW + " " + RUN_FIRST_NOTICE
+        self.run_differs = False
         self.after_count = self.after_rejected = 0
         self.skipped_reviews = 0
         self.generalize = not getattr(options, "no_generalize", False)
@@ -1591,6 +1596,15 @@ class MCPHost:
         if isinstance(spec, CodeSpec):
             box["code_run"] = row  # the save and its final template size follow the execution
 
+    def matching_failures(self, spec, tool):
+        """Newest first. Keep a single bounded entry per tool and document."""
+        if not self.previous_failures:
+            return
+        body = rejection_keys(spec, tool)[-1] if isinstance(spec, CodeSpec) else None
+        for key, (previous_body, record) in reversed(self.previous_failures.items()):
+            if key[0] == tool or body is not None and previous_body == body:
+                yield key, record
+
     def record_check(self, spec, tool, when, receipt, before, after, fingerprint):
         key = tool, spec.snapshot_document_id
         checks = receipt.get("checks", [])
@@ -1604,11 +1618,14 @@ class MCPHost:
             else:
                 record["fingerprint"] = fingerprint
             self.previous_failures.pop(key, None)
-            self.previous_failures[key] = self.redactor.clean(record)
+            body = rejection_keys(spec, tool)[-1] if isinstance(spec, CodeSpec) else None
+            self.previous_failures[key] = body, self.redactor.clean(record)
             if len(self.previous_failures) > 20:
                 self.previous_failures.pop(next(iter(self.previous_failures)))
         elif execution_ok(receipt) and checks and all(row["passed"] for row in checks):
-            self.previous_failures.pop(key, None)
+            for failed, _ in list(self.matching_failures(spec, tool)):
+                if failed[1] == spec.snapshot_document_id:
+                    del self.previous_failures[failed]
 
     def dropped_checks(self, spec, tool):
         if isinstance(spec, BatchSpec):
@@ -1633,10 +1650,11 @@ class MCPHost:
         records = []
         dropped = False
         for index, item, name in entries:
-            record = self.previous_failures.get((name, item.snapshot_document_id))
+            matches = list(self.matching_failures(item, name))
+            record = next((r for (_, doc), r in matches if doc == item.snapshot_document_id), None)
             if not record:
                 # A document switch gets a marker, never another project's execution details.
-                if any(other == name for other, _ in self.previous_failures):
+                if matches:
                     marker = {"tool": name, "stale": True}
                     if index:
                         marker["entry"] = index
@@ -1704,6 +1722,7 @@ class MCPHost:
         state.review_ticket = state.dialog_ticket = state.pending = None
         state.chat_tickets.clear()
         state.templates.clear()
+        state.after.disabled = False
         for token, ticket in list(self.issued.items()):
             if ticket.connection is state:
                 del self.issued[token]
@@ -1983,7 +2002,7 @@ class MCPHost:
             if name in self.unattended_clients:
                 self.change_mode(state, "unattended", "owner:policy", policy="--unattended-client " + name)
             elif state.mode.name == "unsettled":
-                notice = MODE_NOTICE
+                notice = self.mode_notice
                 if window.available():
                     notice = notice.replace(ASK_NOTICE, "Ask - I show each change in the harness window.")
                 question = dict(session_id=None, state="answered", usage=[], mode_pending=True,
@@ -2377,7 +2396,7 @@ class MCPHost:
                     result["tools_to_review"] = self.review_rows(ctx, pending)
                 if self.chat_approval:
                     if state.mode.name == "unattended" or state.autonomy_runs:
-                        result["unattended_report"] = {"mode_notice": MODE_NOTICE, **result["unattended_report"]}
+                        result["unattended_report"] = {"mode_notice": self.mode_notice, **result["unattended_report"]}
                     if state.tool_reviews:
                         result["tool_reviews"] = list(state.tool_reviews)
                     if pending:
@@ -3403,7 +3422,7 @@ class MCPHost:
                         and entry["mode"] is ctx.lifespan_context.mode):
                     ctx.lifespan_context.conversation_grant = "autonomy"
                     self.service.grant_budget.renew()
-                    self.output.diagnostic(AUTONOMY_NOTICE)
+                    self.output.diagnostic(UNATTENDED_NOTICE if self.review_first else AUTONOMY_NOTICE)
                 if ran and result.get("autonomous"):
                     ctx.lifespan_context.autonomy_runs.append({
                         **self.asking.get().get("monitor_fields", {}),
@@ -3946,6 +3965,7 @@ class MCPHost:
             brief.update({"question": exchange.question,
                           monitor.ANSWER: exchange.answer or self.origin.get().monitor_answer})
         return brief, dict(budget=self.h.options.monitor_budget, session_id=sid, autonomous=scope == "autonomy",
+                           card_review_ms=self.context.get().lifespan_context.after.review_ms,
                            turn=session.turns + int(isinstance(self.origin.get(), Confirm)), profile=self.h.profile.name,
                            label=self.label)
 
@@ -3965,7 +3985,10 @@ class MCPHost:
                 return sum(state.executed_cards - n < 20 for n in state.questions) < 5
 
             set_stage("review")
-            answer, cause = await monitor.ask("review", brief, question_available=can_ask, **options)
+            try:
+                answer, cause = await monitor.ask("review", brief, question_available=can_ask, **options)
+            except Exception:
+                return None, "failed"
         return (HostBlock(monitor.TOO_LARGE), None) if cause == "brief_too_large" else (answer, cause)
 
     async def reuse_template(self, state, spec):
@@ -3994,8 +4017,14 @@ class MCPHost:
         proposal, _ = self.service.review_context(sid)
         if self.review_first:
             return "review_every_call" if self.review_every_call else "review_first"
+        if self.run_differs:
+            return after_review.DIFFERS
+        if state.after.disabled:
+            return "prior_review"
         if not self.monitored_prompts:
             return "not_configured"
+        if fresh:
+            return "fresh"
         if isinstance(spec, BatchSpec):
             return "batch"
         if retry or proposal.monitor_question:
@@ -4007,6 +4036,10 @@ class MCPHost:
                 return "replacement"
             key = keys[-1]
         elif structured and getattr(spec, "published", None):
+            if any(p.source == "agent" for p in spec.parameters):
+                return "derived_values"
+            if why != PENDING_WHY:
+                return "not_pending_review"
             key = spec.published.file_sha256
         else:
             return "not_user_code"
@@ -4026,10 +4059,10 @@ class MCPHost:
             async with turn.outside_lock(proposal):
                 pass
             self.check_waiting(sid, proposal, spec, mode, instance)
-            self.check_history(spec, tool)
-        if (tool, spec.snapshot_document_id) in self.previous_failures:
+        self.check_history(spec, tool)
+        if self.asking.get().get("failure_records"):
             return "previous_failure"
-        if not fresh and await self.wide_scope(ctx, 1) != scope:
+        if await self.wide_scope(ctx, 1) != scope:
             raise ApiError(409, "grant_budget", "The grant no longer covers this card.")
         if (self.rejection_key(spec) in state.rejections
                 or any(state.code_rejections.get(k, 0) >= 3 for k in keys)):
@@ -4039,7 +4072,7 @@ class MCPHost:
         if (approval := state.templates.get(tool)) and approval.stamp == getattr(spec, "published", None):
             if approval.skipped >= 19:
                 return "twentieth_call"
-            if not fresh and why == PENDING_WHY and (reuse := await self.reuse_template(state, spec)):
+            if why == PENDING_WHY and (reuse := await self.reuse_template(state, spec)):
                 return reuse
         try:
             brief, options = await self.card_brief(spec, tool, why, sid, structured, scope=scope)
@@ -4050,11 +4083,30 @@ class MCPHost:
         if await asyncio.to_thread(monitor.required_size, brief, after=True) > monitor.MONITOR_BRIEF_CHARS:
             return "brief_too_large"
         await self.h.check_review_document(spec)
-        if reason := await after_review.measure(self, state, spec, tool, candidate):
-            return reason
+        measured = await after_review.measure(self, state, spec, tool, candidate)
+        if isinstance(measured, str):
+            return measured
         if reason := state.after.reason(key):
             return reason
-        return after_review.Deferred(self, state, tool, key, spec, brief, keys, **options)
+        return after_review.Deferred(self, state, tool, key, spec, brief, keys, measured, **options)
+
+    @staticmethod
+    def negative_review(state, spec, key, keys, answer):
+        """Preserve safety decisions even if the card is no longer executable."""
+        state.after.disabled = True
+        for item in ([e.spec for e in spec.entries] if isinstance(spec, BatchSpec) else [spec]):
+            if isinstance(item, CodeSpec):
+                state.templates.pop(item.save.name, None)
+                state.after.blocked.add(keys[-1])
+            elif getattr(item, "published", None):
+                state.templates.pop(item.action.tool, None)
+                state.after.blocked.add(item.published.file_sha256)
+        if isinstance(answer, monitor.Review):
+            for k in keys:
+                state.code_rejections[k] = state.code_rejections.get(k, 0) + 1
+            state.rejections.setdefault(key, answer)
+            if len(state.rejections) > MAX_REJECTIONS:
+                state.rejections.pop(next(iter(state.rejections)))
 
     async def review_in_order(self, spec, tool, why, sid, structured, *, scope, fresh=None, retry=False):
         ctx = self.context.get()
@@ -4092,6 +4144,11 @@ class MCPHost:
             records = box.get("failure_records", ())
             async with turn.outside_lock(proposal):
                 answer, cause = await self.monitor_card(spec, tool, why, sid, structured, scope=scope)
+            if answer and answer.verdict == "ask" and not state.question_available():
+                answer = answer.final()
+            if answer is None or answer.verdict == "reject":
+                self.negative_review(state, spec, key, keys, answer)
+                break
             self.check_waiting(sid, proposal, spec, mode, instance)
             self.check_history(spec, tool)
             current = box.get("failure_records", ())
@@ -4112,7 +4169,7 @@ class MCPHost:
         if exchange is not proposal.monitor_question or retry and not proposal.autonomy_retry:
             raise ApiError(409, "card_changed", "The review no longer belongs to this card.")
 
-        # A stale document must discard rejections, questions and retries as well as approvals.
+        # Only a still-current card can use an approval, question or retry.
         if cause != "not_configured":
             await self.h.check_review_document(spec)
         pack = None if batch or isinstance(spec, OpenViewSpec) else self.h.ports.revit.pack_for(spec)
@@ -4121,25 +4178,18 @@ class MCPHost:
         if scope == "autonomy" and not self.autonomy(tool=None if batch else tool)["allowed"]:
             raise ApiError(403, AUTONOMY_UNAVAILABLE, "Autonomy is no longer available for this card.")
         # An older after-review may have failed during the final document and grant checks.
-        if ((isinstance(answer, after_review.Deferred) and not answer.keys.isdisjoint(state.after.blocked))
+        if ((isinstance(answer, after_review.Deferred)
+             and (self.run_differs or state.after.disabled or not answer.keys.isdisjoint(state.after.blocked)))
                 or (isinstance(answer, template_review.Reuse) and self.disputed(state, spec))):
             return await self.review_in_order(spec, tool, why, sid, structured, scope=scope, fresh=fresh)
         if exchange and exchange.answer is None:
             exchange.answer = self.origin.get().monitor_answer
         limited = any(state.code_rejections.get(k, 0) >= 3 for k in keys)
-        if limited or key in rejected or answer is None or answer.verdict == "reject":
-            for item in ([e.spec for e in spec.entries] if batch else [spec]):
-                if isinstance(item, CodeSpec):
-                    state.templates.pop(item.save.name, None)
-                    state.after.blocked.add(keys[-1])
-                elif getattr(item, "published", None):
-                    state.templates.pop(item.action.tool, None)
-                    state.after.blocked.add(item.published.file_sha256)
-        if limited or key in rejected:
+        # The rejection that reaches the limit still carries its own ground and reason.
+        current_rejection = key in rejected and rejected[key] is answer
+        if (limited or key in rejected) and not current_rejection:
             proposal.monitor_question = None
             return (HostBlock(NAME_LIMIT) if limited else rejected[key]), None
-        if answer and answer.verdict == "ask" and not state.question_available():
-            answer = answer.final()
         if isinstance(answer, HostBlock) and key not in rejected:
             proposal.host_block_mode = unattended_code.get()
         if isinstance(answer, template_review.Reuse):
@@ -4156,13 +4206,6 @@ class MCPHost:
                 box["monitor_fields"]["monitor_ask"] = exchange.reply
             if question := answer.question or (exchange and exchange.question):
                 box["monitor_fields"]["monitor_question"] = question
-        if isinstance(answer, monitor.Review) and answer.verdict == "reject":
-            if isinstance(spec, CodeSpec) and answer.grounds:
-                for k in keys:
-                    state.code_rejections[k] = state.code_rejections.get(k, 0) + 1
-            rejected.setdefault(key, answer)
-            if len(rejected) > MAX_REJECTIONS:
-                rejected.pop(next(iter(rejected)))
         if key in rejected:  # An overlapping review must also respect the first rejection.
             proposal.monitor_question = None
             return rejected[key], None
@@ -4408,7 +4451,7 @@ class MCPHost:
         if grantable_all:
             title = "Execute and grant every change, including planner choices and checked code"
             if self.monitored_prompts:
-                title += f" (up to {MAX_GRANTED_RUNS} runs). {MONITOR_REVIEW}"
+                title += f" (up to {MAX_GRANTED_RUNS} runs). {self.review_notice}"
             else:
                 title += f" (agent reviews careful changes and derived writes; up to {MAX_GRANTED_RUNS} runs)"
             options.append({"const": "all", "title": title})
@@ -4452,7 +4495,8 @@ class MCPHost:
                 return AUTONOMY_READY if box["chat_prompt"]["autonomy"]["allowed"] else AUTONOMY_UNAVAILABLE
             if state.mode.name != "unattended":
                 box["chat_prompt"].update(state.adapter.question_fields(
-                    self.chat_grant and grantable_all and not blocked, MAX_GRANTED_RUNS, monitored=self.monitored_prompts))
+                    self.chat_grant and grantable_all and not blocked, MAX_GRANTED_RUNS,
+                    review_notice=self.review_notice if self.monitored_prompts else None))
             return reason
 
 
@@ -5005,18 +5049,18 @@ class MCPHost:
                 return "pending review list unreadable", False
             review = PENDING_WHY if name in pending else None
             if path is None:
-                return review or "tool not built in", False
+                return "tool not built in", False
             if kept is None:
-                return review or "kept tool record unreadable", False
+                return "kept tool record unreadable", False
             if name not in kept:
                 return review or "tool not built in", False
             pack = revit.store.load(tool)
             template = getattr(pack, "code_template", None)
             if not isinstance(template, str) or not template.strip():
-                return review or "tool template unreadable", False
+                return "tool template unreadable", False
             pins = getattr(pack, "uses", {})
             if pack.validation_errors or new_tools.code_digest(template, pins) != kept[name]:
-                return review or "tool template changed since keep", False
+                return "tool template changed since keep", False
             if review:
                 return review, True
             template = helpers.Source(template, helpers.pinned(pins)).code

@@ -1,16 +1,18 @@
 """Measured rollback, background review, and the designer's final decision."""
 import asyncio
+from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 from revit_bridge.evidence.ledger import Ledger
 
-from revit_harness import cli, generalize, monitor, written_code
+from revit_harness import after_review, cli, generalize, monitor, saving, written_code
 from tests.test_autonomy import AUTO, unattended, unattended_card
 from tests.test_clients import GRID_CALL
 from tests.test_grants_and_review import accepting
 from tests.test_late_forms import conversations
 from tests.test_mcp_server import anyio_backend, connect, server
-from tests.test_monitor import APPROVE, REJECT, brief, monitored, reply
+from tests.test_monitor import APPROVE, DERIVED, REJECT, brief, monitored, reply
 from tests.test_probe import dry_runs
 from tests.test_write_code import call, compiling, publication, ran
 
@@ -30,6 +32,7 @@ CALL = dict(tool=NAME, params={}, expect=EXPECT)
 
 @pytest.fixture
 def walls(revit, compiling):
+    revit.document_changes = True
     original = revit.handler
 
     def handler(request):
@@ -47,6 +50,8 @@ def waiting_monitor(monkeypatch, verdict=APPROVE):
     entered, release = asyncio.Event(), asyncio.Event()
 
     async def review(operation, data, **options):
+        if operation == "relation":
+            return monitor.Relation(relation="new", tool=None, why="This tool uses a different setup."), None
         assert operation == "review"
         entered.set()
         await release.wait()
@@ -60,6 +65,44 @@ def waiting_monitor(monkeypatch, verdict=APPROVE):
     return entered, release
 
 
+async def begin_autonomy(client, monkeypatch):
+    await unattended(client)
+    ids = unattended_card(await call(client, "call", **GRID_CALL))
+    with monkeypatch.context() as patch:
+        _, release = waiting_monitor(patch)
+        release.set()
+        assert (await call(client, "confirm", **ids, **AUTO))["monitor_reviewed"]
+
+
+@pytest.mark.parametrize("renewal", [False, True])
+async def test_first_additive_card_and_renewal_require_approval(monitored, model, walls, monkeypatch, renewal):
+    host = monitored()
+    async with connect(host) as client:
+        if renewal:
+            await begin_autonomy(client, monkeypatch)
+            host.granted_runs = host.service.grant_budget.limit
+        else:
+            await unattended(client)
+        ids = unattended_card(await call(client, "code", **CODE))
+        model.turns.append(reply(**REJECT))
+        denied = await call(client, "confirm", **ids, **AUTO)
+        assert denied.get("code") == "monitor_rejected" and not ran(walls), denied
+        assert not dry_runs(walls) and brief(model.requests[-1])["task"] == CODE["task"]
+
+
+async def test_derived_additive_call_waits_for_approval(monitored, model, walls):
+    host = monitored()
+    parameter = dict(name="length", type="int", default=1, description="Wall length in feet")
+    code = dict(CODE, parameters=[parameter], code=BODY.replace("XYZ.BasisX", "XYZ.BasisX * {length}"))
+    async with connect(host, accepting([])) as client:
+        assert (await publication(client, await call(client, "code", **code)))["saved"]
+        host.grants.add("*")
+        model.turns.append(reply(**REJECT))
+        denied = await call(client, "call", **dict(CALL, params={"length": 2}, derived=["length"]))
+        assert denied.get("code") == "monitor_rejected" and len(ran(walls)) == 1, denied
+        assert not dry_runs(walls)
+
+
 @pytest.mark.parametrize("autonomy", [True, False])
 async def test_add_only_returns_before_review_then_reuses(monitored, walls, monkeypatch, autonomy):
     host = monitored()
@@ -68,61 +111,60 @@ async def test_add_only_returns_before_review_then_reuses(monitored, walls, monk
     entered, release = waiting_monitor(monkeypatch)
     async with connect(host, None if autonomy else accepting([])) as client:
         if autonomy:
-            await unattended(client)
-            ids = unattended_card(await call(client, "code", **CODE))
-            pending = call(client, "confirm", **ids, **AUTO)
-        else:
-            pending = call(client, "code", **CODE)
+            await begin_autonomy(client, monkeypatch)
         try:
-            done = await asyncio.wait_for(pending, 3)
+            done = await asyncio.wait_for(call(client, "code", **CODE), 3)
             assert done["monitor"] == "after" and done["review_state"] == "pending", done
             assert not done.get("monitor_reviewed") and done["execution"]["success"]
             assert len(ran(walls)) == len(dry_runs(walls)) == 1
             dry, = dry_runs(walls)
             assert BODY in dry["code"] and "HarnessCount0" in dry["code"]
-            write, probe = Ledger().recent()
+            write, probe = Ledger().recent()[:2]
             assert probe["action"] == "review_dry_run" and write["monitor"] == "after"
             assert write["review_state"] == "pending"
             assert (await publication(client, done))["saved"]
             await asyncio.wait_for(entered.wait(), 2)
             status = await call(client, "status")
             assert status["monitor"]["after"] == 1 and status["monitor"]["after_rejected"] == 0
-            assert status["unattended_report"]["runs"][0]["review_state"] == "pending"
+            assert status["unattended_report"]["runs"][-1]["review_state"] == "pending"
         finally:
             release.set()
         await call(client, "review_tools")
         status = await call(client, "status")
-        for row in [status["monitor_reviewed"][0], status["unattended_report"]["runs"][0],
-                    *status.get("autonomy_runs", [])]:
+        for row in [status["monitor_reviewed"][-1], status["unattended_report"]["runs"][-1],
+                    *status.get("autonomy_runs", [])[-1:]]:
             assert row["monitor"] == "after" and row["review_state"] == "approved"
             assert row["monitor_reason"] == APPROVE["reason"]
         final = Ledger().recent()[0]
         assert final["action"] == "after_review" and final["evidence_id"] == write["id"]
         result = await call(client, "call", **CALL)
         assert result["monitor"] == "template_approved" and result["monitor_evidence_id"] == write["id"]
-        assert host.granted_runs == (1 if autonomy else 2)
+        assert host.granted_runs == 2
 
 
 @pytest.mark.parametrize("verdict, state", [(dict(REJECT, reason="r" * 2000), "rejected"),
                                             (None, "unavailable"), ("fail", "failed")])
 async def test_after_review_problem_requires_designer_and_blocks_reuse(monitored, walls, monkeypatch, verdict, state):
     host = monitored()
+    diagnostics = []
+    monkeypatch.setattr(host.output, "diagnostic", diagnostics.append)
     entered, release = waiting_monitor(monkeypatch, verdict)
     async with connect(host) as client:
-        await unattended(client)
-        ids = unattended_card(await call(client, "code", **CODE))
-        done = await asyncio.wait_for(call(client, "confirm", **ids, **AUTO), 3)
+        await begin_autonomy(client, monkeypatch)
+        done = await asyncio.wait_for(call(client, "code", **CODE), 3)
         await asyncio.wait_for(entered.wait(), 2)
         release.set()
         end = await call(client, "review_tools")
         run_id = done["execution"]["evidence_id"]
+        ground = {"rejected": "mismatch", "unavailable": "timeout", "failed": "failed"}[state]
+        assert any(NAME in line and run_id in line and ground in line for line in diagnostics)
         assert run_id in end["notice"]
         status = await call(client, "status")
         assert "notice" not in status
         row, = status["ran_before_review"]
         assert row == status["unattended_report"]["ran_before_review"][0] == end["ran_before_review"][0]
         assert row["ids"] == [4242] and row["task"] == CODE["task"] and row["time"]
-        assert row["ids_source"] == "result"
+        assert row["ids_source"] == "document_changes"
         assert row["review_state"] == state and row["evidence_id"] == run_id
         assert all(word in row["next"].lower() for word in ("keep", "undo", "remove", "approval"))
         if state == "rejected":
@@ -162,7 +204,7 @@ async def test_fourth_run_waits_for_a_review(monitored, walls, monkeypatch):
 @pytest.mark.parametrize("reason", ["deleted", "modified", "no_additions", "expect_mismatch", "careful_code",
                                     "review_first", "review_every_call", "dry_run_too_slow", "probe_refused",
                                     "expect_unverified"])
-async def test_ineligible_changes_review_first(monitored, walls, model, monkeypatch, reason):
+async def test_ineligible_changes_review_first(monitored, walls, model, monkeypatch, reason, conversations):
     host = monitored(**({reason: True} if reason in ("review_first", "review_every_call") else {}))
     host.grants.add("*")
     port = host.h.ports.revit
@@ -181,17 +223,42 @@ async def test_ineligible_changes_review_first(monitored, walls, model, monkeypa
         return data
 
     monkeypatch.setattr(port, "dry_run_code", measure)
-    if reason == "dry_run_too_slow":
-        for ms in (0, 0, 15000):
-            host.trace.rows.append(dict(role="monitor", operation="review", ms=ms, outcome="approve", session_id="past"))
     body = {"careful_code": "// document.Delete(id);\n", "probe_refused": "document.Save();\n"}.get(reason, "") + BODY
     model.turns.append(reply(**REJECT))
     async with connect(host, accepting([])) as client:
+        if reason == "dry_run_too_slow":
+            conversations[-1].after.review_ms.extend([0, 0, 15000])
         done = await call(client, "code", **dict(CODE, code=body))
         assert done.get("code") == "monitor_rejected" and not ran(walls), done
         assert done["review_first_because"] == reason
         assert len(dry_runs(walls)) == int(reason in ("deleted", "modified", "no_additions",
                                                       "expect_mismatch", "expect_unverified", "dry_run_too_slow"))
+
+
+@pytest.mark.parametrize("source", ["other_connection", "generalize", "parameterize"])
+async def test_card_threshold_excludes_other_requests(monitored, model, walls, source):
+    host = monitored()
+    host.grants.add("*")
+    host.h.ports = replace(host.h.ports, clock=SimpleNamespace(monotonic=lambda: 100.0))
+    model.turns.extend([reply(**APPROVE)] * 4)
+    async with connect(host, accepting([])) as client:
+        if source == "other_connection":
+            async with connect(host, accepting([])) as other:
+                for _ in range(3):
+                    assert (await call(other, "call", **DERIVED))["monitor_reviewed"]
+        else:
+            async with host.h.bound():
+                for _ in range(3):
+                    if source == "generalize":
+                        answer, _ = await monitor.ask("review", {"task": "Review rewrite."}, kind="generalize")
+                    else:
+                        model.turns.insert(0, reply(parameters=[], leave=[]))
+                        answer, _ = await monitor.ask("parameterize", {"task": "Choose inputs."})
+                    assert answer
+        done = await call(client, "code", **CODE)
+        assert done.get("monitor") == "after", done
+        await call(client, "review_tools")
+        assert (await call(client, "status"))["monitor"]["calls"] == 4
 
 
 async def test_unconfirmed_review_rollback_disables_process(monitored, walls, model, monkeypatch):
@@ -217,13 +284,12 @@ async def test_unconfirmed_review_rollback_disables_process(monitored, walls, mo
         assert denied["review_first_because"] == "dry_run_not_rolled_back" and len(dry_runs(walls)) == 1
 
 
-async def test_after_review_schema_has_no_question(monitored, walls, model):
+async def test_after_review_schema_has_no_question(monitored, walls, model, monkeypatch):
     host = monitored()
     model.turns.append(reply(**APPROVE, notes=["v" * 800]))
     async with connect(host) as client:
-        await unattended(client)
-        ids = unattended_card(await call(client, "code", **CODE))
-        done = await call(client, "confirm", **ids, **AUTO)
+        await begin_autonomy(client, monkeypatch)
+        done = await call(client, "code", **CODE)
         assert done["monitor"] == "after"
         await call(client, "review_tools")
         request, = model.requests
@@ -231,7 +297,7 @@ async def test_after_review_schema_has_no_question(monitored, walls, model):
         assert props["verdict"]["enum"] == ["approve", "reject"] and "question" not in props
         assert brief(request)["task"] == CODE["task"]
         status = await call(client, "status")
-        assert status["autonomy_runs"][0]["monitor_notes"] == ["v" * 800]
+        assert status["autonomy_runs"][-1]["monitor_notes"] == ["v" * 800]
         assert status["monitor"]["approvals"] == 1
 
 
@@ -249,9 +315,8 @@ async def test_review_tools_marks_never_finished_review(monitored, walls, monkey
 
     monkeypatch.setattr(monitor, "ask", slow_to_cancel)
     async with connect(host) as client:
-        await unattended(client)
-        ids = unattended_card(await call(client, "code", **CODE))
-        await asyncio.wait_for(call(client, "confirm", **ids, **AUTO), 3)
+        await begin_autonomy(client, monkeypatch)
+        await asyncio.wait_for(call(client, "code", **CODE), 3)
         await asyncio.wait_for(entered.wait(), 2)
         try:
             end = await asyncio.wait_for(call(client, "review_tools"), 2)
@@ -261,7 +326,7 @@ async def test_review_tools_marks_never_finished_review(monitored, walls, monkey
         assert "notice" in end
         again = await call(client, "review_tools")
         assert again["ran_before_review"] == end["ran_before_review"] and "notice" not in again
-        assert (await call(client, "status"))["monitor_reviewed"][0]["review_state"] == "unreviewed"
+        assert (await call(client, "status"))["monitor_reviewed"][-1]["review_state"] == "unreviewed"
 
 
 @pytest.mark.parametrize("change_mode", [False, True])
@@ -277,10 +342,9 @@ async def test_approval_before_publication_is_bound_to_mode(monitored, walls, mo
     monkeypatch.setattr(written_code, "save", delayed)
     entered, finish = waiting_monitor(monkeypatch)
     async with connect(host) as client:
-        await unattended(client)
-        ids = unattended_card(await call(client, "code", **CODE))
+        await begin_autonomy(client, monkeypatch)
         try:
-            done = await call(client, "confirm", **ids, **AUTO)
+            done = await call(client, "code", **CODE)
             await asyncio.wait_for(entered.wait(), 2)
             state = conversations[-1]
             job, = state.after.active
@@ -371,3 +435,227 @@ async def test_personal_approval_never_measures(monitored, walls, model):
 
 def test_review_first_owner_flag():
     assert cli.main(["mcp", "--print-instructions", "--review-first"]) == 0
+
+
+async def test_renamed_written_code_keeps_failed_check(monitored, walls, model):
+    host = monitored()
+    async with connect(host, accepting([])) as client:
+        failed = await call(client, "code", **dict(CODE, expect=[dict(EXPECT[0], added=2)]))
+        assert failed["code"] == "expect_mismatch"
+        host.grants.add("*")
+        model.turns.append(reply(**APPROVE))
+        renamed = dict(CODE, name="make_example_wall", code="// renamed\n" + BODY.replace("axis =", "axis  ="))
+        result = await call(client, "code", **renamed)
+        assert result.get("review_first_because") == "previous_failure" and not dry_runs(walls), result
+        assert result["previous_failure"] == brief(model.requests[-1])["previous_failure"]
+        assert result["previous_failure"]["tool"] == NAME and not host.previous_failures
+
+
+@pytest.mark.parametrize("extra", ["total", "category", "other_only", "samples"])
+async def test_dry_run_rejects_unexpected_additions(monitored, walls, model, monkeypatch, extra):
+    host = monitored()
+    host.grants.add("*")
+    port = host.h.ports.revit
+    run = port.dry_run_code
+
+    async def additional(*args):
+        data = await run(*args)
+        added = data["changes"]["added"]
+        if extra == "total":
+            added["count"] = 2
+        elif extra == "category":
+            added["by_category"] = {"OST_Walls": 1, "OST_Doors": 1}
+            added["count"] = 2
+        elif extra == "other_only":
+            added["by_category"] = {"OST_Doors": 1}
+        else:
+            data["result"].update(Before={"OST_Walls": 0, "OST_Doors": 1},
+                                  After={"OST_Walls": 1, "OST_Doors": 2})
+        return data
+
+    monkeypatch.setattr(port, "dry_run_code", additional)
+    model.turns.append(reply(**REJECT))
+    async with connect(host, accepting([])) as client:
+        denied = await call(client, "code", **CODE)
+        assert denied.get("review_first_because") == "unexpected_additions", denied
+        assert denied["code"] == "monitor_rejected" and not ran(walls)
+
+
+async def test_dry_run_exception_preserves_rewrites_and_future_measurements(monitored, walls, model, monkeypatch):
+    host = monitored()
+    host.grants.add("*")
+    monkeypatch.setattr(generalize, "QUEUE", generalize.Queue())
+
+    async def fail(*args):
+        raise RuntimeError("no dry-run result")
+
+    model.turns.extend([reply(**APPROVE)] * 2)
+    async with connect(host, accepting([])) as client:
+        with monkeypatch.context() as patch:
+            patch.setattr(host.h.ports.revit, "dry_run_code", fail)
+            checked = await call(client, "code", **CODE)
+        assert checked.get("review_first_because") == "dry_run_failed" and checked["monitor_reviewed"], checked
+        assert not generalize.QUEUE.halted and (await publication(client, checked))["saved"]
+    async with connect(host, accepting([])) as other:
+        assert (await call(other, "call", **CALL))["monitor"] == "after"
+        assert len(dry_runs(walls)) == 1
+
+
+@pytest.mark.parametrize("difference", ["deleted", "modified", "added", "missing", "truncated"])
+async def test_real_write_mismatch_reported_before_verdict(monitored, walls, monkeypatch, conversations, difference):
+    host = monitored()
+    host.grants.add("*")
+    walls.document_changes = difference != "missing"
+    original = walls.outside_edit
+
+    def changed(**event):
+        if difference == "truncated":
+            event["truncated"] = True
+        else:
+            event[difference] = [*event.get(difference, []), 4243]
+        original(**event)
+
+    monkeypatch.setattr(walls, "outside_edit", changed)
+    entered, release = waiting_monitor(monkeypatch)
+    async with connect(host, accepting([])) as client:
+        try:
+            done = await call(client, "code", **CODE)
+            assert (await publication(client, done))["saved"]
+            await asyncio.wait_for(entered.wait(), 2)
+            status = await call(client, "status")
+            problem, = status["ran_before_review"]
+            assert problem["grounds"] == "run_differs_from_dry_run"
+            assert problem["evidence_id"] == done["execution"]["evidence_id"]
+            assert problem["ids_source"] == ("result" if difference in ("missing", "truncated") else "document_changes")
+        finally:
+            release.set()
+        await conversations[-1].after.wait(2)
+        assert NAME not in conversations[-1].templates
+        status = await call(client, "status")
+        assert status["unattended_report"]["runs"][0]["review_state"] == "approved"
+        assert status["ran_before_review"][0]["grounds"] == "run_differs_from_dry_run"
+        async with connect(host, accepting([])) as other:
+            assert (await call(other, "call", **CALL))["monitor_reviewed"]
+            assert len(dry_runs(walls)) == 1 and not generalize.QUEUE.halted
+
+
+@pytest.mark.parametrize("background,verdict", [(False, REJECT), (True, REJECT), (False, None), (True, None),
+                                               (False, "fail"), (True, "fail"), (True, "expire")])
+async def test_negative_review_stops_unrelated_run_first(monitored, walls, monkeypatch, background, verdict):
+    host = monitored(monitor_budget=.1 if verdict == "expire" else 20)
+    host.grants.add("*")
+    _, release = waiting_monitor(monkeypatch, verdict)
+    if verdict != "expire":
+        release.set()
+    async with connect(host, accepting([], {"keep": []})) as client:
+        if background:
+            await publication(client, await call(client, "code", **CODE))
+            assert (await call(client, "review_tools"))["discarded"] == [NAME]
+        else:
+            denied = await call(client, "call", **DERIVED)
+            assert denied["code"] == ("monitor_rejected" if verdict == REJECT else "agent_review_required")
+        _, release = waiting_monitor(monkeypatch)
+        release.set()
+        renamed = dict(CODE, name="make_example_wall", code=BODY.replace("axis", "line"))
+        result = await call(client, "code", **renamed)
+        assert result.get("monitor_reviewed") and len(dry_runs(walls)) == int(background), result
+        await publication(client, result)
+        mode = await unattended(client)
+        await call(client, "mode", mode="ask", mode_ticket=mode["mode_ticket"])
+        assert (await call(client, "call", **dict(CALL, tool=renamed["name"])))["monitor"] == "after"
+
+
+async def test_shutdown_expires_review_before_waiting_for_save(monitored, walls, monkeypatch):
+    host = monitored()
+    host.grants.add("*")
+    entered, release = waiting_monitor(monkeypatch)
+    save = written_code.save
+    started = asyncio.Event()
+    shutdown = saving.shutdown
+
+    async def finish_save(state):
+        release.set()
+        await shutdown(state)
+
+    async def delayed(*args, **kwargs):
+        started.set()
+        await release.wait()
+        return await save(*args, **kwargs)
+
+    monkeypatch.setattr(written_code, "save", delayed)
+    monkeypatch.setattr(saving, "shutdown", finish_save)
+    try:
+        async with connect(host, accepting([])) as client:
+            done = await call(client, "code", **CODE)
+            await asyncio.wait_for(entered.wait(), 2)
+            await asyncio.wait_for(started.wait(), 2)
+        row = Ledger().recent()[0]
+        assert row["evidence_id"] == done["execution"]["evidence_id"] and row["review_state"] == "unreviewed"
+    finally:
+        release.set()
+
+
+@pytest.mark.parametrize("reason", ["never_kept", "changed", "changed_pending", "unreadable_pending", "unreadable_kept"])
+async def test_only_pending_user_tools_may_run_first(monitored, walls, model, reason):
+    host = monitored()
+    port = host.h.ports.revit
+    registry = port.new_tools
+    async with connect(host, accepting([])) as client:
+        await publication(client, await call(client, "code", **CODE))
+        if reason == "never_kept":
+            registry.review_selection(port.store, registry.pending(), [NAME], late=False, limit=1, relayed=True)
+        elif reason in ("changed", "changed_pending"):
+            registry.trust(port.store, NAME, pending=registry.pending()[0] if reason == "changed" else None)
+            path = port.store.path_of(NAME)
+            path.write_bytes(path.read_bytes().replace(b"XYZ.BasisX", b"XYZ.BasisY"))
+        else:
+            target = registry.file if reason == "unreadable_pending" else registry.kept_file
+            target.path.write_text("{", encoding="utf-8")
+        host.grants.add("*")
+        model.turns.append(reply(**REJECT))
+        result = await call(client, "call", **CALL)
+        assert result.get("code") == "monitor_rejected" and len(ran(walls)) == 1, result
+        assert not dry_runs(walls)
+
+
+async def test_shutdown_records_unreviewed_before_return(monitored, walls, monkeypatch):
+    host = monitored()
+    host.grants.add("*")
+    diagnostics = []
+    monkeypatch.setattr(host.output, "diagnostic", diagnostics.append)
+    entered, release = waiting_monitor(monkeypatch)
+    record = after_review.Deferred.record
+
+    async def delayed(job, fields):
+        await asyncio.sleep(.05)
+        await record(job, fields)
+
+    monkeypatch.setattr(after_review.Deferred, "record", delayed)
+    try:
+        async with connect(host, accepting([])) as client:
+            done = await call(client, "code", **CODE)
+            await publication(client, done)
+            await asyncio.wait_for(entered.wait(), 2)
+            evidence = done["execution"]["evidence_id"]
+        row = Ledger().recent()[0]
+        assert row["action"] == "after_review" and row["review_state"] == "unreviewed"
+        assert row["evidence_id"] == evidence
+        assert any(NAME in d and evidence in d and "unreviewed" in d for d in diagnostics)
+    finally:
+        release.set()
+
+
+async def test_local_threshold_includes_background_card_reviews(monitored, model, walls):
+    host = monitored()
+    host.grants.add("*")
+    host.h.ports = replace(host.h.ports, clock=SimpleNamespace(monotonic=lambda: 100.0))
+    model.turns.extend([reply(**APPROVE)] * 4)
+    async with connect(host, accepting([], {"keep": []})) as client:
+        for _ in range(2):
+            assert (await call(client, "call", **DERIVED))["monitor_reviewed"]
+        done = await call(client, "code", **CODE)
+        assert done["monitor"] == "after" and (await publication(client, done))["saved"]
+        assert (await call(client, "review_tools"))["discarded"] == [NAME]
+        # The third completed card sets a zero median. No duration is strictly below it.
+        later = await call(client, "code", **CODE)
+        assert later.get("review_first_because") == "dry_run_too_slow" and later["monitor_reviewed"], later

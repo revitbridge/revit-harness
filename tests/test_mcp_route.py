@@ -998,11 +998,15 @@ class DelegateWalk:
                     assert "report" in step.lower() and "designer" in step, step
                     return "reported"
                 self.retried.add(seen)
-                self.release_prompt.set()
-                if reason == "approval_unanswered" and self.choice == "prompt-timeout":
-                    # Only the deliberately held prompt should time out. Let wait_form
-                    # collect its reply and any subsequent answers with the normal budget.
+                if reason == "approval_unanswered" and self.choice == "prompt-timeout" and not self.release_prompt.is_set():
+                    # Repeat while the designer is still answering. This is the same
+                    # open form, so it does not spend a retry for a persistent refusal.
+                    repeated = await call_code(self.client, "confirm", session_id=sid)
+                    assert repeated["code"] == reason and repeated["session_id"] == sid
+                    assert repeated["card"]["card_id"] == result["card"]["card_id"]
+                    assert len(self.prompts) == 1 and not self.writes()
                     self.host.form_wait = 10
+                self.release_prompt.set()
                 if "harness_status" in step:
                     result = await self.act("status", sid)
                 else:

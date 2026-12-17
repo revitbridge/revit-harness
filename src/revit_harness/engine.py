@@ -794,6 +794,11 @@ class Harness:
                         if journal and journal.complete and journal.same_project(after) and not any(
                                 change.truncated for change in journal.changes):
                             execution["created_ids"] = sorted({i for change in journal.changes for i in change.added})
+                            # Bridge 0.15.1 supplies real write counts via the journal.
+                            if "changes" not in execution:
+                                execution["changes"] = {
+                                    kind: sum(len(getattr(change, kind)) for change in journal.changes)
+                                    for kind in ("added", "modified", "deleted")}
                     except Exception:
                         pass  # The receipt still carries the IDs returned by the write.
             elif failed_check:

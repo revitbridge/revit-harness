@@ -269,12 +269,6 @@ class CallTrace(ports.MemoryCallLog):
             except Exception:
                 pass
 
-    def review_threshold(self):
-        with self._record_lock:
-            times = [r["ms"] for r in self.rows if r.get("operation") == "review"
-                     and r.get("outcome") in ("approve", "reject", "ask")]
-        return median(times) / 3000 if len(times) >= 3 else 5
-
     def monitor_status(self):
         """All connections share these per-attempt rows, even without a trace file."""
         with self._record_lock:

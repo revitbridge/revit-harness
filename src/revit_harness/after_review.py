@@ -2,6 +2,7 @@
 import asyncio
 import contextvars
 from dataclasses import dataclass, field
+from statistics import median
 
 from revit_bridge.validators.base import extract_ids
 
@@ -18,17 +19,24 @@ from revit_harness.write_batch import execution_ok
 
 DECISION = ("Keep the change, undo it in Revit, or ask the agent to remove the listed elements. "
             "Removal is a separate change requiring its own approval.")
+DIFFERS = "run_differs_from_dry_run"
 
 
 @dataclass
 class History:
     active: set = field(default_factory=set)
+    records: set = field(default_factory=set)
+    disabled: bool = False
     blocked: set = field(default_factory=set)
     disputed: set = field(default_factory=set)
     problems: list = field(default_factory=list)
+    review_ms: list[int] = field(default_factory=list)
+
+    def threshold(self):
+        return median(self.review_ms) / 3000 if len(self.review_ms) >= 3 else 5
 
     def reason(self, key):
-        if key in self.blocked:
+        if self.disabled or key in self.blocked:
             return "prior_review"
         if sum(key in job.keys and not job.finished for job in self.active) >= 3:
             return "three_unfinished"
@@ -36,13 +44,18 @@ class History:
     async def wait(self, seconds):
         jobs = [job for job in self.active if not job.expired]
         if jobs:
-            _, pending = await asyncio.wait([job.task for job in jobs], timeout=seconds)
+            await asyncio.wait([job.task for job in jobs], timeout=seconds)
             for job in jobs:
-                if job.task in pending and not job.finished:
-                    # The provider may take arbitrarily long to acknowledge cancellation.
-                    job.expired = True
-                    job.finish(None, "cancelled")
-                    job.task.cancel()
+                job.expire()
+
+    def expire_all(self):
+        for job in tuple(self.active):
+            job.expire()
+
+    async def drain_records(self):
+        # Do not spend the ledger's shutdown budget waiting for the provider.
+        if self.records:
+            await asyncio.wait(tuple(self.records), timeout=1)
 
 
 def source_for(spec, tool):
@@ -86,7 +99,28 @@ def measured_reason(reply, expected, document):
             or reply.get("document_id", document) != document):
         return "document_changed"
     before, after = payload.get("Before", reply.get("before")), payload.get("After", reply.get("after"))
+    wanted = {item["category"]: item["expected"] for item in expected}
     total = sum(item["expected"] for item in expected)
+    if counts["added"] > total:
+        return "unexpected_additions"
+    added = reply["changes"]["added"]
+    categories = reply["changes"].get("added_by_category")
+    if isinstance(added, dict):
+        categories = added.get("by_category", added.get("categories", categories))
+    if categories is not None:
+        if not isinstance(categories, dict):
+            return "expect_unverified"
+        for name, count in categories.items():
+            if type(count) is not int or count < 0:
+                return "expect_unverified"
+            if count > wanted.get(name, 0):
+                return "unexpected_additions"
+        if any(categories.get(name, 0) != count for name, count in wanted.items()):
+            return "expect_mismatch"
+    if isinstance(before, dict) and isinstance(after, dict):
+        for name in after.keys() - wanted.keys():
+            if after[name] != before.get(name, 0):
+                return "unexpected_additions"
     if before is None or after is None:
         return "expect_unverified"
     if counts["added"] < total:
@@ -110,7 +144,7 @@ async def measure(host, state, spec, tool, candidate):
     code, values, expected = candidate
     queries = [await count_query(spec, cfg) for cfg in expected]
     guarded = callback(code, expected=spec.snapshot_document_id, counts=queries)
-    threshold = await asyncio.to_thread(host.trace.review_threshold)
+    threshold = state.after.threshold()
     if generalize.QUEUE.halted:
         return "dry_run_not_rolled_back"
     token = review_dry_run.set(True)
@@ -123,15 +157,19 @@ async def measure(host, state, spec, tool, candidate):
             try:
                 await asyncio.shield(task)
             except asyncio.CancelledError:
-                cancelled = True
+                cancelled = cancelled or asyncio.current_task().cancelling() > 0
             except Exception:
                 break
         elapsed = bound.clock.monotonic() - started
-        reply = task.result() if not task.cancelled() and not task.exception() else {}
+        reply = None if task.cancelled() or task.exception() is not None else task.result()
+        if not isinstance(reply, dict) or not reply:
+            if cancelled:
+                raise asyncio.CancelledError
+            return "dry_run_failed"
     finally:
         review_dry_run.reset(token)
     try:
-        generalize_checks.check_rollback(reply if isinstance(reply, dict) else {})
+        generalize_checks.check_rollback(reply)
     except generalize_checks.Failed as exc:
         if str(exc) == "dry_run_not_rolled_back":
             generalize.rollback_warning(state, host.output, tool, state.mode.name == "unattended")
@@ -148,6 +186,7 @@ async def measure(host, state, spec, tool, candidate):
         return reason
     if not 0 <= elapsed < threshold:
         return "dry_run_too_slow"
+    return change_counts(reply["changes"])
 
 
 class Deferred:
@@ -156,11 +195,13 @@ class Deferred:
     reason = ""
     notes = ()
 
-    def __init__(self, host, state, tool, key, spec, brief, rejection_keys, **options):
+    def __init__(self, host, state, tool, key, spec, brief, rejection_keys, measured, **options):
         self.host, self.state, self.mode = host, state, state.mode
         self.tool, self.keys, self.stamp = tool, {key}, getattr(spec, "published", None)
         self.brief, self.options = brief, options
         self.rejection_keys = rejection_keys
+        self.measured = measured
+        self.mismatch = None
         self.rows = []
         self.finished = self.approved = self.expired = False
         self.proven = self.stamp is not None
@@ -169,12 +210,12 @@ class Deferred:
         # Publication and the verdict can arrive in either order.
         self.stamp, self.proven = stamp, proven
         self.keys.add(stamp.file_sha256)
-        if self.finished:
+        if self.finished or self.mismatch:
             self.apply()
 
     def apply(self):
         history = self.state.after
-        if not self.approved:
+        if self.mismatch or not self.approved:
             history.blocked.update(self.keys)
             history.disputed.update(self.keys)
             self.state.templates.pop(self.tool, None)
@@ -192,12 +233,40 @@ class Deferred:
         self.ids_source = "document_changes" if self.ids is not None else "result"
         if self.ids is None:
             self.ids = extract_ids(receipt.get("result"))
+        if row["changes"] != self.measured:
+            self.host.run_differs = True
+            self.host.output.diagnostic(f"{self.tool} run {self.evidence} requires attention ({DIFFERS}).")
+            self.mismatch = self.problem(dict(monitor="after", review_state="pending", grounds=DIFFERS,
+                                              evidence_id=self.evidence, changes=row["changes"],
+                                              dry_run_changes=self.measured),
+                                         "The real change counts are unknown or differ from the dry run.")
+            self.apply()
         self.host.after_count += 1
         self.state.after.active.add(self)
         self.activity = Activity(self.tool, self.host.h.ports.clock.monotonic(), self.options["session_id"], "review")
         self.state.in_flight[self.activity] = None
         ready = written_code.generalization.get().returned
         self.task = asyncio.create_task(self.run(ready), context=contextvars.Context())
+
+    def expire(self):
+        if not self.finished:
+            # The provider may take arbitrarily long to acknowledge cancellation.
+            self.expired = True
+            self.finish(None, "cancelled")
+            self.task.cancel()
+
+    def problem(self, fields, reason):
+        detail = dict(time=self.row["time"], task=self.brief["task"], tool=self.tool, ids=self.ids,
+                      ids_source=self.ids_source, reason=reason, next=DECISION, **fields)
+        if self.ids_source == "result":
+            detail["next"] = "Only IDs returned by the tool are available. Verify them in Revit. " + DECISION
+        detail.setdefault("grounds", None)
+        detail = self.host.redactor.clean(detail)
+        self.state.after.problems.append(detail)
+        ground = detail["grounds"] or detail["review_state"]
+        notice = f"{self.tool} run {self.evidence or self.row['time']} ran before review ({ground}). See ran_before_review."
+        self.state.background_notice = " ".join(filter(None, (self.state.background_notice, notice)))
+        return detail
 
     def finish(self, review, cause):
         self.finished = True
@@ -226,17 +295,22 @@ class Deferred:
             row.update(fields)
             if "reason" in row:
                 row["reason"] = fields["monitor_reason"]
+        if self.mismatch:
+            self.mismatch.update(fields)
+            if "grounds" in fields:
+                self.mismatch["monitor_grounds"] = fields["grounds"]
+            self.mismatch["grounds"] = DIFFERS
+            fields["run_problem"] = DIFFERS
         if not self.approved:
-            detail = dict(time=self.row["time"], task=self.brief["task"], tool=self.tool, ids=self.ids,
-                          ids_source=self.ids_source, reason=reason, next=DECISION, **fields)
-            if self.ids_source == "result":
-                detail["next"] = "Only IDs returned by the tool are available. Verify them in Revit. " + DECISION
-            detail.setdefault("grounds", None)
-            self.state.after.problems.append(self.host.redactor.clean(detail))
-            notice = f"{self.tool} run {self.evidence or self.row['time']} ran before review ({status}). See ran_before_review."
-            self.state.background_notice = " ".join(filter(None, (self.state.background_notice, notice)))
+            self.state.after.disabled = True
+            if not self.mismatch:
+                self.problem(fields, reason)
+            ground = fields.get("grounds") or fields.get("monitor_cause") or status
+            self.host.output.diagnostic(f"After-review of {self.tool} run {self.evidence} {status} ({ground}).")
         # Record expiry even when the provider never acknowledges cancellation.
         self.record_task = asyncio.create_task(self.record(fields), context=contextvars.Context())
+        self.state.after.records.add(self.record_task)
+        self.record_task.add_done_callback(self.state.after.records.discard)
 
     async def record(self, fields):
         # The execution row is immutable. Append the final verdict against its evidence ID.

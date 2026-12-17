@@ -144,11 +144,12 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   origin, review files or code cannot be read, and code - written now or stored in a user tool -
   that may delete, that calls by name, id or parsed text at run time, or
   that keeps running after the run through an event subscription of any name, a registration,
-  an updater, a timer, a thread, asynchronous dispatch or a continuation) requires review.
+  an updater, a timer, a thread, asynchronous dispatch or a continuation) never runs unseen
+  except on the measured run-first path below.
   In direct ask mode with chat approval enabled and a conversation or
   project grant for every change,
   send every `harness_code` card and every careful card to the separate
-  `roles.monitor` model except for the approved templates defined below.
+  `roles.monitor` model, allowing approved template reuse and the run-first path defined below.
   Include derived writes and review the whole marked
   batch as one card. Skip ordinary built-in calls. The monitor receives only
   bounded, redacted data. Remove optional history first to fit the
@@ -165,7 +166,7 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   previous failure for this tool on this document. 19 calls in a row may
   skip; the twentieth is reviewed and resets the count. Rejection or
   unavailability clears approval for every user tool on the card.
-  Always review derived values. Review excluded or hard-to-undo tools and
+  Always review derived values before execution. Review excluded or hard-to-undo tools and
   code that may delete, call indirectly or keep running before execution.
   Skip a batch review only if every entry qualifies. Keep the approval identity and charge
   grant capacity as usual. Record `monitor: "template_approved"` and the
@@ -378,6 +379,7 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   for review. Report up to five changed categories on a mismatch using
   verified counts and the write's journal interval. With chat approval
   keep the last 20 failures by tool and document in process memory.
+  Match written failures by save name or normalized body tokens on that document.
   Show `previous_failure` on later cards and in monitor briefs. Advise a
   probe unless stale, flag dropped checks and clear on checked success.
   Never block a card or add a rejection ground for this history.
@@ -686,8 +688,10 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   earlier writes and verification before starting a review. Hold the write lock
   for mode changes, tool reviews and the ordered write through verification.
   At each call's turn recheck its mode, ticket, grant, capacity, proposal,
-  prompt, tool eligibility and project before applying the verdict and
-  updating review counters. Refresh the brief and review again after an
+  prompt, tool eligibility and project before applying an approval or question.
+  Apply rejection memory, code rejection counts, template revocation and the
+  run-first stop as applicable before these checks, even on a declined card.
+  Refresh the brief and review again after an
   intervening failure on the same tool and document. Cancel abandoned
   reviews and skip cancelled queue entries. Serialize dialog answers
   with each other and mode changes.
@@ -808,6 +812,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   On every other chat approval connection, return the mode question once,
   before validation, roots, client forms or dispatch of the first tool call.
   Include both modes in `mode_notice`, the `mode_ticket` and exact calls.
+  Omit run-first wording from notices and grant choices with `--review-first`
+  or `--review-every-call`.
   The client answers via `harness_mode` with just `mode` and `mode_ticket`.
   Record `mode_by: "client"`. Store optional `designer_reply` and `policy`
   redacted, with the reported `shown` flag. Never infer the source of the
@@ -830,9 +836,10 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   `mode_by` and retain `autonomy_policy` for receipt compatibility, using
   redacted policy text, redacted mode reply or the mode name in that order.
   The monitor receives a fixed instruction to judge the change and never
-  receives the mode notes. Review the first card, renewals and later
-  unattended cards before execution except for approved templates and the
-  measured add-only changes below. Require `expect` for code and writing user tools,
+  receives the mode notes. The monitor must approve the exact first card and each renewal
+  before execution. Review later unattended cards before execution except for
+  approved templates and the measured add-only changes below.
+  Require `expect` for code and writing user tools,
   including each such batch entry. Refuse excluded tools before card
   preparation. Correct a rejected card and submit the change for fresh
   review or decline it, continue and list skipped work in the final report.
@@ -847,7 +854,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   that connection for up to `MAX_GRANTED_RUNS` later runs.
 - Under autonomy or a conversation or project grant for every change,
   the harness may run a `harness_code` card or a structured user tool
-  before its monitor review. The calling agent has no say in it.
+  before its monitor review. For a structured call, pending designer review
+  must be the only reason for care. The calling agent has no say in it.
   Exclude personal approvals, batches, replacements, excluded or hard-to-undo
   tools, careful code, open questions, retries and the twentieth template call.
   Require additive `expect`, no previous failure on this document, no adverse
@@ -855,19 +863,31 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   reviews of it. Match written code by normalized tokens and tools by file digest.
   Check the combined source against probe refusals. Measure the guarded
   card with `dry_run_code` and ledger action `review_dry_run`. Require success,
-  confirmed rollback, additions consistent with the expected counts and no
-  deletions or modifications. Stop on unconfirmed rollback, warn the designer
+  confirmed rollback, exact additions in only the expected categories and
+  no deletions or modifications. Without a category breakdown require the
+  total added to equal the sum of expected additions. Review first on extra
+  additions (`unexpected_additions`) or a dry-run exception (`dry_run_failed`).
+  Stop on unconfirmed rollback, warn the designer
   and disable this path and background rewrites for the process.
-  Require less than one third of the process median review time, or less
-  than five seconds with fewer than three samples. Otherwise give
+  Require less than one third of this connection's median card review time,
+  or less than five seconds with fewer than three samples. Exclude rewrite
+  and parameterization requests. Otherwise give
   `review_first_because` and review first. The owner can disable this path
   with `mcp --review-first` or `mcp --review-every-call`.
   Keep the ordered write, checks and receipt. Record `monitor: "after"`
   and `review_state` on the result, ledger and histories. Review the same
   brief in a background slot behind waiting reviews, without questions.
   Append the verdict linked to the execution and apply the usual template
-  proof on approval. Leave other runs in place and require prior review
-  for that code. Notify the next call once. Show `ran_before_review` in
+  proof on approval. Compare the real counts with the dry run immediately.
+  Unknown or unequal counts block the code, disable run-first for the process
+  and flag the run in `ran_before_review` with ground `run_differs_from_dry_run`
+  while review continues.
+  A rejection, unavailable or failed review, or unreviewed expiry of any
+  card before or after execution disables run-first on that connection
+  until the designer changes mode. Leave the write in place.
+  Diagnose each unapproved run with its tool, evidence ID and ground.
+  At shutdown mark unfinished reviews unreviewed and allow one second
+  for pending `after_review` ledger rows. Notify the next call once. Show `ran_before_review` in
   status and the unattended report with time, task, created IDs, ground,
   full reason and the designer's choices to keep, undo in Revit or request
   separate approved removal. Identify IDs taken from the tool result

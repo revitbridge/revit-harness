@@ -266,7 +266,7 @@ async def _attempt(target, messages, output, model, redactor, stats, seconds, st
 
 
 async def ask(operation, brief, *, budget=MONITOR_SECONDS, session_id=None, turn=1, profile=None, label=None,
-              kind=None, autonomous=False, question_available=None):
+              kind=None, autonomous=False, question_available=None, card_review_ms=None):
     """Retry transient failures and malformed verdicts once with the same request and fresh stats."""
     ports = current()
     if not getattr(ports.models, "monitor_configured", False):
@@ -337,6 +337,8 @@ async def ask(operation, brief, *, budget=MONITOR_SECONDS, session_id=None, turn
                     details["monitor"]["monitor_reply"] = redactor.clean(answer.model_dump())
             if elapsed is None:
                 elapsed = ports.clock.monotonic() - started
+            if card_review_ms is not None and isinstance(answer, Review) and not rewrite:
+                card_review_ms.append(int(elapsed * 1000))
             await asyncio.to_thread(log.record_call, session_id=session_id, turn=turn,
                                     round=3 if ANSWER in brief else 2 if operation == "review" else 1,
                                     role=MONITOR, model=target.model,

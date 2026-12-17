@@ -80,6 +80,35 @@ async def test_every_tool_returns_the_same_question_before_any_work(monitored, m
         assert text in notice
 
 
+@pytest.mark.parametrize("flag", ["review_first", "review_every_call"])
+async def test_review_first_notices_and_grant_choices(monitored, model, monkeypatch, flag):
+    host = monitored(**{flag: True})
+    diagnostics = []
+    monkeypatch.setattr(host.output, "diagnostic", diagnostics.append)
+    async with connect(host, settle=False) as client:
+        instructions = (await client.initialize()).instructions
+        first = await call(client, "status")
+        assert len(instructions) <= 2500 and len(first["mode_notice"]) <= 600
+        await call(client, "mode", mode="ask", mode_ticket=first["mode_ticket"])
+        chat = await call(client, "call", **GRID_CALL)
+        await unattended(client)
+        ids = unattended_card(await call(client, "call", **GRID_CALL))
+        model.turns.append(reply(**APPROVE))
+        assert (await call(client, "confirm", **ids, **AUTO))["monitor_reviewed"]
+        report = (await call(client, "status"))["unattended_report"]
+        assert report["mode_notice"] == first["mode_notice"]
+    prompts = []
+    async with connect(host, accepting(prompts)) as client:
+        await call(client, "call", **GRID_CALL)
+    assert any("unattended mode" in d for d in diagnostics)
+    for text in (instructions, first["mode_notice"], str(chat["ask_options"]), *diagnostics,
+                 str(prompts[-1].requested_schema)):
+        assert "run before review" not in text and "reviewed after execution" not in text
+    legacy = monitored(no_chat_approval=True, **{flag: True})
+    async with connect(legacy) as client:
+        assert (await client.initialize()).instructions == mcp_server.INSTRUCTIONS_020
+
+
 @pytest.mark.parametrize("protocol", ["legacy", "2026-07-28"])
 async def test_form_clients_have_only_card_forms_after_ask(server, protocol):
     forms = []
@@ -773,6 +802,16 @@ def test_approval_and_background_contracts_are_documented():
                      "generalize_dry_run", "probe_refused", "dry_run_unavailable", "per connection",
                      "mode_ticket", "restore", "--no-chat-approval"):
             assert term in " ".join(text.split()), (name, term)
+
+
+def test_run_first_limits_are_documented():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    for name in ("README.md", "CHANGELOG.md", "CLAUDE.md"):
+        text = " ".join((root / name).read_text(encoding="utf-8").split())
+        for term in ("run_differs_from_dry_run", "unreviewed", "card review time", "after_review"):
+            assert term in text, (name, term)
 
 
 def test_owner_controls_and_save_checks_are_documented():

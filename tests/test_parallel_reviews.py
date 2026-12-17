@@ -109,7 +109,8 @@ async def test_review_rechecks_before_applying_verdict(monitored, revit, monkeyp
         result = await running
         expected = {"decline": "declined_while_queued", "grant": "grant_budget"}
         assert result["code"] == expected.get(change, "card_changed")
-        assert not identities() and not host.granted_runs and not conversations[-1].rejections
+        assert not identities() and not host.granted_runs
+        assert [review.reason for review in conversations[-1].rejections.values()] == [REJECT["reason"]]
 
 
 async def test_rejections_count_in_arrival_order(monitored, monkeypatch, conversations, level_counts):
