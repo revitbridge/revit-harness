@@ -22,6 +22,7 @@ class Activity:
     started: float
     session_id: str | None = None
     stage: str = "queued"
+    progress: object = None
 
     def row(self, now):
         row = dict(tool=self.tool, stage=self.stage, elapsed_ms=max(0, int((now - self.started) * 1000)))
@@ -33,6 +34,8 @@ class Activity:
 def set_stage(stage):
     if call := activity.get():
         call.stage = stage
+        if call.progress:
+            call.progress.move(stage)
 
 
 @dataclass

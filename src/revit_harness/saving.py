@@ -16,10 +16,12 @@ from revit_harness.errors import ApiError
 class SaveJob:
     def __init__(self, work, spec, options):
         self.work = work
+        self.prepare_check = getattr(work, "prepare_check", None)
         self.spec = spec.model_copy(deep=True)
         self.options = deepcopy(options)
         saved = self.spec.save
         self.name = saved.name
+        self.params = [p["name"] for p in saved.parameters]
         self.activity = Activity(self.name, work.host.h.ports.clock.monotonic(), options["session_id"], "save")
         self.preview = SolidifiedTool(self.name, self.name, saved.description, saved.code_template,
                                       saved.parameters, source_query=spec.task)
@@ -53,6 +55,8 @@ class SaveJob:
         with self.gate:
             if self.cancelled:
                 raise RuntimeError("Save cancelled")
+            if self.prepare_check and (self.mode is not self.work.state.mode or self.work.state.closing):
+                raise RuntimeError("Preparation is no longer authorized")
             self.committing = True
 
     def stop(self):
@@ -97,10 +101,15 @@ class Saves:
         job = self.active[key] = SaveJob(work, spec, options)
         self.recent.pop(key, None)
         work.state.saves.add(job)
-        work.state.in_flight[job.activity] = None
+        if work.state.board:
+            work.state.board.touch(job.name, state="saving", params=job.params)
+        if not job.prepare_check:  # Preparation already has a live call at stage save.
+            work.state.in_flight[job.activity] = None
         context = contextvars.Context()
         context.run(unattended_code.set, unattended_code.get())
         context.run(written_code.generalization.set, work)
+        if job.prepare_check:
+            context.run(work.host.service.connection.set, work.state.connection_id)
         job.task = asyncio.create_task(job.run(), context=context)
         return dict(name=job.name, description=job.preview.description, saved=False, state="saving")
 
@@ -108,7 +117,9 @@ class Saves:
         key = job.name.casefold()
         del self.active[key]
         job.work.state.saves.remove(job)
-        job.work.state.in_flight.pop(job.activity)
+        job.work.state.in_flight.pop(job.activity, None)
+        if job.work.state.board:
+            job.work.state.board.touch(job.name, state="ready" if result["saved"] else "failed", params=job.params)
         self.recent[key] = result
         if len(self.recent) > 20:
             self.recent.popitem(last=False)

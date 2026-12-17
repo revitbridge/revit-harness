@@ -161,6 +161,16 @@
 
 ### Added
 
+- With chat approval, `harness_state` shows active calls, recent completions,
+  user tools and available monitor slots. Wait for changes with `since` and
+  `wait_s` without contacting Revit or a model.
+- Submit up to eight automatic calls with `wait: false`, require earlier
+  successes with `after` and collect full results with `harness_result`.
+- Prepare new tools without a model write. Require monitor approval,
+  guarded rollback and a single save. Mark unused preparations at review.
+- Read the `planning` guide and match up to twelve needs against installed
+  tools in one `harness_tools` call.
+
 - Blocking Revit dialogs appear on status and bridge timeouts. Reads
   can return early with `revit_dialog_open` while sent writes finish.
   Direct ask mode with chat approval adds `harness_dialog` for one

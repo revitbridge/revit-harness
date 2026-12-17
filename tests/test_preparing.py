@@ -1,0 +1,140 @@
+"""Only rollback-confirmed, monitor-approved preparations may publish."""
+import asyncio
+
+import pytest
+from revit_bridge.evidence.ledger import Ledger
+
+from revit_harness import generalize, monitor, template_review
+from tests.test_after_review import CALL, CODE, NAME, begin_autonomy, walls
+from tests.test_async_calls import collect
+from tests.test_autonomy import unattended
+from tests.test_grants_and_review import accepting, identities
+from tests.test_mcp_server import anyio_backend, connect, server
+from tests.test_monitor import APPROVE, REJECT, brief, monitored, reply
+from tests.test_parameterize import PARAMS, REQUEST
+from tests.test_probe import dry_runs
+from tests.test_write_code import ARGS, LEVELS_UNCHANGED, call, compiling, level_counts, ran
+
+pytestmark = pytest.mark.anyio
+
+
+@pytest.mark.parametrize("proven", [False, True])
+async def test_prepare_publishes_without_write_and_reuses_only_with_proof(monitored, model, walls, monkeypatch, proven):
+    host = monitored()
+    async with connect(host) as client:
+        await begin_autonomy(client, monkeypatch)
+        model.turns.append(reply(**APPROVE))
+        if not proven:
+            monkeypatch.setattr(template_review, "same_defaults", lambda *args: False)
+        job = await call(client, "code", **{k: v for k, v in CODE.items() if k != "expect"}, prepare=True)
+        assert job["accepted"]
+        saved = await collect(client, job)
+        assert saved.get("prepared") and saved["rolled_back"], saved
+        assert not ran(walls) and len(dry_runs(walls)) == 1
+        assert Ledger().recent()[0]["action"] == "prepare_dry_run"
+        assert saved["evidence_id"] == Ledger().recent()[0]["id"]
+        assert brief(model.requests[0])["task"] == CODE["task"]
+        status = await call(client, "status")
+        row, = (await call(client, "state"))["tools"]
+        assert row == dict(name=NAME, state="ready", review="approved", params=[], runs=0)
+        for result in (status["unattended_report"], await call(client, "review_tools")):
+            assert result["tools_to_review"][0]["usage"] == "prepared, never run"
+        if not proven:
+            model.turns.append(reply(**APPROVE))
+        result = await call(client, "call", **CALL)
+        assert result["execution"]["success"] and len(ran(walls)) == 1
+        if proven:
+            assert result["monitor"] == "template_approved" and result["monitor_evidence_id"] == saved["evidence_id"]
+        else:
+            assert result["monitor_reviewed"] and len(model.requests) == 2 and len(dry_runs(walls)) == 1
+        assert "prepared, never run" not in str(await call(client, "review_tools"))
+
+
+@pytest.mark.parametrize("reject", [True, False])
+async def test_preparation_denial_or_missing_rollback_never_publishes(monitored, model, walls, monkeypatch, reject):
+    host = monitored()
+    host.grants.add("*")
+    monkeypatch.setattr(generalize, "QUEUE", generalize.Queue())
+    run = host.h.ports.revit.dry_run_code
+
+    async def uncertain(*args):
+        return {**await run(*args), "rolled_back": False}
+
+    monkeypatch.setattr(host.h.ports.revit, "dry_run_code", uncertain)
+    model.turns.append(reply(**(REJECT if reject else APPROVE)))
+    async with connect(host, accepting([])) as client:
+        failure = await collect(client, await call(client, "code", **CODE, prepare=True))
+        assert failure["code"] == ("monitor_rejected" if reject else "dry_run_not_rolled_back"), failure
+        assert not host.h.ports.revit.store.path_of(NAME) and not ran(walls)
+        assert not host.h.ports.revit.new_tools.pending()
+        row, = (await call(client, "state"))["tools"]
+        assert row["state"] == ("rejected" if reject else "failed")
+        if reject:
+            assert failure["reason"] == REJECT["reason"] and not dry_runs(walls)
+        else:
+            assert generalize.QUEUE.halted and NAME in (await call(client, "status"))["notice"]
+
+
+async def test_prepare_needs_authority_and_never_exposes_a_write_card(monitored, model, level_counts, revit, monkeypatch):
+    host = monitored()
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def review(operation, data, **kwargs):
+        assert operation == "review" and [p["name"] for p in data["parameters"]] == ["prefix", "factor"]
+        entered.set()
+        await release.wait()
+        return monitor.Review(**APPROVE), None
+
+    monkeypatch.setattr(monitor, "ask", review)
+    async with connect(host) as client:
+        refused = await call(client, "code", **ARGS, prepare=True)
+        assert refused["code"] == "mode_required" and not revit.requests and not model.requests
+        mode = await unattended(client)
+        try:
+            job = await asyncio.wait_for(call(client, "code", **ARGS, prepare=True), 1)
+            await asyncio.wait_for(entered.wait(), 3)
+            assert not host.service.threads
+            assert (await call(client, "state"))["tools"][0]["state"] == "preparing"
+            await call(client, "mode", mode="ask", mode_ticket=mode["mode_ticket"])
+        finally:
+            release.set()
+        assert (await collect(client, job))["code"] == "mode_required"
+        assert not dry_runs(revit) and not identities() and not host.h.ports.revit.store.path_of(ARGS["name"])
+
+
+@pytest.mark.parametrize("switch", [False, True])
+async def test_preparation_waits_for_atomic_parameterized_save(monitored, level_counts, monkeypatch, revit, switch):
+    host = monitored()
+    host.grants.add("*")
+    name = REQUEST["name"]
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def review(operation, data, **kwargs):
+        if operation == "review":
+            return monitor.Review(**APPROVE), None
+        assert operation == "parameterize"
+        entered.set()
+        await release.wait()
+        return monitor.Parameterization(parameters=PARAMS, leave=[]), None
+
+    monkeypatch.setattr(monitor, "ask", review)
+    async with connect(host, accepting([])) as client:
+        try:
+            job = await call(client, "code", **REQUEST, prepare=True)
+            await asyncio.wait_for(entered.wait(), 3)
+            assert not host.h.ports.revit.store.path_of(name)
+            board = await call(client, "state")
+            assert board["calls"][0]["stage"] == "save" and board["tools"][0]["state"] == "saving"
+            assert not (await call(client, "result", id=job["id"]))["finished"]
+            if switch:
+                await unattended(client)
+        finally:
+            release.set()
+        result = await collect(client, job)
+        assert not ran(revit)
+        if switch:
+            assert result["code"] == "save_failed" and not host.h.ports.revit.store.path_of(name)
+        else:
+            assert result["prepared"] and "x" in (await call(client, "state"))["tools"][0]["params"]
+            real = await call(client, "call", tool=name, params={"x": 22}, expect=LEVELS_UNCHANGED)
+            assert real["monitor"] == "template_approved" and "XYZ(22," in ran(revit)[0]["params"]["code"]

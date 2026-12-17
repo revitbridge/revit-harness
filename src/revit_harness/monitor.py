@@ -114,6 +114,10 @@ class Selection(Reply):
     none_fit: bool
 
 
+class Coverage(Reply):
+    tools: list[str | None] = Field(min_length=1, max_length=12)
+
+
 class Relation(Explanation):
     relation: Literal["extension", "new", "same"]
     tool: str | None
@@ -134,6 +138,9 @@ class Parameterization(Reply):
 
 REQUESTS = {
     "review": (Review, REVIEW),
+    "needs": (Coverage, "Compare each need to the installed catalogue in order. Return one name per need "
+                        "only for the same capability with suitable inputs. Use null if an extension or new "
+                        "tool would be required. Keep repeated entries."),
     "select": (Selection, "Match the task in its original language to the English catalogue. Pick at most three "
                           "tools in order of fit. Return no picks and none_fit true if none fits."),
     "relation": (Relation, "Compare the submitted parameters and body to the candidates. Identify the existing "

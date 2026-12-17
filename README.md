@@ -840,7 +840,32 @@ another and mode changes. Each write keeps its place
 through the final verification count. A duplicate confirmation of a card
 already being confirmed is refused. During a queued operation, status uses
 the last known bridge connection state so it can answer without a live poll.
-Wait for each call's result. For diagnostics, `harness_status.in_flight`
+
+Plan repeated work with `harness_tools({"kind":"guides","names":["planning"]})`.
+With chat approval, send 1-12 short descriptions together, for example
+`harness_tools({"needs":["create a wall","label grid lines"]})`. Each row
+names an installed tool and its parameters or reports `missing: true`.
+The whole list uses at most one monitor request. Check lexical matches
+against the full tool descriptions before relying on them.
+
+With chat approval, `harness_state` reads progress from memory in at most
+3,000 JSON characters. Pass its `seq` as `since` for changed rows only.
+Add `wait_s` (up to 60) to wait for an event. Other results carry
+`state_seq`. The board retains 50 completions and shows up to 20 at once.
+When `more` is true, older completions or tool rows may be omitted.
+Under autonomy or a conversation or project grant for every change, pass
+`wait: false` to `harness_call`, `harness_code` or `harness_confirm`.
+Personal decisions and first-card tickets still come back directly.
+Collect an accepted ID with `harness_result` and optional `wait_s` (0-120).
+An unfinished call reports `finished: false`. Keep up to eight open.
+Only dependencies named in `after` cancel a later write on failure.
+The last 50 full results are available on the submitting connection.
+Use `harness_code` with `prepare: true` to review a new tool and test its
+defaults with rollback while other work proceeds. Collect its ID before
+using the published tool. It stays pending designer review and is marked
+`prepared, never run` until first use. Supply `expect` on every reuse.
+Preparation cannot replace an installed tool or start an autonomy period.
+For diagnostics, `harness_status.in_flight`
 lists up to 20 outstanding calls and saves with their stage and elapsed time.
 
 With `kind: all`, each row identifies a tool, helper or guide in `kind`.

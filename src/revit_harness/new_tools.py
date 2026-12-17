@@ -291,11 +291,14 @@ class NewTools:
             return self.add_locked(**fields)
 
     def add_locked(self, *, name: str, description: str, task: str, code: str, single_use=False, changed_from=None,
-                   limits=None, file_sha256=None, restore=None, uses=None, size=None, scene_default=None, rewrite=None):
+                   limits=None, file_sha256=None, restore=None, uses=None, size=None, scene_default=None, rewrite=None,
+                   prepared=False):
         """Replace the pending row while holding the same lock as a designer's keep or discard."""
         row = {"name": name, "description": description, "task": task,
                "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                "code_sha256": code_digest(code, uses), "state": "stored"}
+        if prepared:
+            row["prepared"] = True
         if scene_default:
             row["scene_default"] = scene_default
         if rewrite:

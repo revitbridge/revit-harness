@@ -106,8 +106,8 @@ class LocalRevit:
 
     async def dry_run_code(self, code: str, parameters: list) -> dict:
         ledger = self.ledger
-        if review_dry_run.get():
-            ledger = _DryRunLedger(ledger, "review_dry_run")
+        if action := review_dry_run.get():
+            ledger = _DryRunLedger(ledger, action)
         elif before_background_dry_run.get():
             ledger = _DryRunLedger(ledger, "generalize_dry_run")
         return await dry_run.dry_run_code(await self.client(), code, parameters, ledger=ledger,

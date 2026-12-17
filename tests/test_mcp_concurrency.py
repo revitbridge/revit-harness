@@ -82,11 +82,13 @@ async def test_status_uses_cache_between_lock_holders(server, monkeypatch):
 
 
 @pytest.mark.parametrize("opt_out", [False, True])
-async def test_polling_advice_is_chat_only(server, opt_out):
+async def test_planning_advice_is_chat_only(server, opt_out):
     async with connect(server(no_chat_approval=opt_out)) as client:
         text = (await client.initialize()).instructions
         assert len(text) < 2500
-        assert ("do not poll harness_status" in text) is not opt_out
+        assert "do not poll harness_status" not in text
+        for phrase in ("planning guide", "harness_state"):
+            assert (phrase in text) is not opt_out
 
 
 async def test_reads_and_probes_share_fifo_but_lookups_do_not(server, compiling, revit):
@@ -172,6 +174,9 @@ async def test_queued_writes_keep_their_own_count_intervals_and_status_returns(s
             status = await asyncio.wait_for(call(client, "status"), 1)
             assert status["revit_reachable"] and "document" not in status
             assert [(r["stage"], r["tool"]) for r in status["in_flight"]] == [
+                ("write", "first_change"), ("queued", "second_change")]
+            board = await asyncio.wait_for(call(client, "state"), 1)
+            assert [(r["stage"], r["tool"]) for r in board["calls"]] == [
                 ("write", "first_change"), ("queued", "second_change")]
             assert not first.done() and not second.done() and len(prompts) == 1
         finally:

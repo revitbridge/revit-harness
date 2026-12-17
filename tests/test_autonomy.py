@@ -52,7 +52,7 @@ async def test_every_tool_returns_the_same_question_before_any_work(monitored, m
     host, prompts = monitored(), []
     cases = {"call": GRID_CALL, "request": {"message": "Read levels"}, "answer": {}, "code": ARGS,
              "tools": {"kind": "guides"}, "status": {}, "confirm": {}, "decline": {}, "dialog": {"action": "status"},
-             "review_tools": {}, "mode": {"mode": "ask", "mode_ticket": "stale"}}
+             "review_tools": {}, "state": {}, "result": {}, "mode": {"mode": "ask", "mode_ticket": "stale"}}
     assert {"harness_" + name for name in cases} == set(host.inputs)
     tickets = set()
     for name, args in [*cases.items(), ("call", {"calls": [GRID_CALL]}), ("code", TITLE), ("call", {})]:

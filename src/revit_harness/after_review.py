@@ -173,9 +173,23 @@ async def measure(host, state, spec, tool, candidate):
     queries = [await count_query(spec, cfg) for cfg in expected]
     guarded = callback(code, expected=spec.snapshot_document_id, counts=queries)
     threshold = state.after.threshold()
+    measured = await rollback_run(host, state, tool, run, guarded, values, "review_dry_run")
+    if isinstance(measured, str):
+        return measured
+    reply, elapsed = measured
+    reason = measured_reason(reply, expected, spec.snapshot_document_id)
+    if reason:
+        return reason
+    if not 0 <= elapsed < threshold:
+        return "dry_run_too_slow"
+    return change_counts(reply["changes"])
+
+
+async def rollback_run(host, state, tool, run, guarded, values, action):
+    bound = ports.current()
     if generalize.QUEUE.halted:
         return "dry_run_not_rolled_back"
-    token = review_dry_run.set(True)
+    token = review_dry_run.set(action)
     started = bound.clock.monotonic()
     try:
         # A dispatched check must account for rollback even if the client goes away.
@@ -201,7 +215,7 @@ async def measure(host, state, spec, tool, candidate):
     except generalize_checks.Failed as exc:
         if str(exc) == "dry_run_not_rolled_back":
             generalize.rollback_warning(state, host.output, tool, state.mode.name == "unattended")
-            bound.revit.new_tools.changes.append(dict(event="review_dry_run", name=tool, state="failed",
+            bound.revit.new_tools.changes.append(dict(event=action, name=tool, state="failed",
                                                      check=str(exc)))
             raise ApiError(409, str(exc), "Rollback was not confirmed. Check the model before continuing.") from exc
         if cancelled:
@@ -209,12 +223,7 @@ async def measure(host, state, spec, tool, candidate):
         return str(exc)
     if cancelled:
         raise asyncio.CancelledError
-    reason = measured_reason(reply, expected, spec.snapshot_document_id)
-    if reason:
-        return reason
-    if not 0 <= elapsed < threshold:
-        return "dry_run_too_slow"
-    return change_counts(reply["changes"])
+    return reply, elapsed
 
 
 class Deferred:
@@ -319,6 +328,8 @@ class Deferred:
             status = "unreviewed"
         else:
             status = "failed" if cause == "failed" else "unavailable"
+        if self.state.board:
+            self.state.board.touch(self.tool, review=status if status in ("approved", "rejected") else "unreviewed")
         reason = review.reason if review else f"The monitor did not complete this review ({cause})."
         fields = dict(monitor="after", review_state=status, monitor_reason=reason,
                       monitor_notes=review.notes if review else [], evidence_id=self.evidence)

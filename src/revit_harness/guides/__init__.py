@@ -23,9 +23,9 @@ class Guide(BaseModel):
 
     @model_validator(mode="after")
     def check_helpers(self):
-        if self.name == "defaults":
+        if self.name in ("defaults", "planning"):
             if self.when:
-                raise ValueError("The defaults guide is only read on request")
+                raise ValueError(f"The {self.name} guide is only read on request")
         elif not self.when:
             raise ValueError("Missing guide trigger phrases")
         if len(set(self.helpers)) != len(self.helpers):

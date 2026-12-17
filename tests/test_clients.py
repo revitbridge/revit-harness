@@ -97,7 +97,7 @@ async def test_adapter_is_resolved_once_per_connection(server, protocol, monkeyp
         for name in ("harness_call", "harness_code", "harness_confirm"):
             schema = schemas[name]
             assert {"ask_with", "ask_options"} <= schema["properties"].keys()
-            assert not {"ask_with", "ask_options"}.intersection(schema["required"])
+            assert all(not {"ask_with", "ask_options"}.intersection(branch["required"]) for branch in schema["oneOf"])
         status = await call(other, "status")
         assert status["client_adapter"] == "default" and DSH not in str(status)
         assert (await call(client, "status"))["client_adapter"] == "dsh"

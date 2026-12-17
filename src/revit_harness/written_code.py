@@ -232,17 +232,20 @@ def retry_helpers(request, supplied, failure):
     return True
 
 
+def relation_matches(users, description, task):
+    for field, query in (("description", description), ("source_query", task)):
+        if query:
+            yield from ranked_tools(users, query, field=field).nearest
+
+
 def similar_tools(store: ToolStore, tools, request: dict) -> list:
     """Rank like fields independently, so a foreign-language task cannot dilute the description."""
     spaced = (request["name"] or "").replace("_", " ")
     eligible = {tool.name for tool in tools}
     found = {}
     users = [t for t in tools if pack_origin(store, t.name)[0] == "user"]
-    for field, query in (("description", request["description"]), ("source_query", request["task"])):
-        if not query:
-            continue
-        for tool in ranked_tools(users, query, field=field).nearest:
-            found.setdefault(tool.name, tool)
+    for tool in relation_matches(users, request["description"], request["task"]):
+        found.setdefault(tool.name, tool)
     for text in (request["task"], request["description"]):
         tool = store.match_tool(text) if text else None
         if tool is not None and tool.name in eligible:
@@ -519,8 +522,10 @@ async def _relation(revit, request, session, budget, profile, label):
              "candidates": [{"name": t.name, "description": t.description, "parameters": t.parameters,
                              "code": t.code_template, **size_fields(t), **helpers.library(getattr(t, "uses", {}))}
                             for t in candidates.values()]}
-    answer, _ = await monitor.ask("relation", brief, session_id=session.session_id, turn=session.turns,
-                                  budget=budget, profile=profile, label=label)
+    work = generalization.get()
+    async with (work.host.monitor_slots.slot(save=True) if getattr(work, "prepare_check", None) else nullcontext()):
+        answer, _ = await monitor.ask("relation", brief, session_id=session.session_id, turn=session.turns,
+                                      budget=budget, profile=profile, label=label)
     if answer is not None:
         if answer.relation == "new" and answer.tool is None:
             return None, set(candidates), None
@@ -1366,7 +1371,7 @@ async def _proposal(args, session, request, *, client_options, infer, fingerprin
     if client and args.get("replaces") and any(p.get("default") is None for p in request["parameters"]):
         return refused("not_an_extension", evolution.MISSING_DEFAULT)
     # Validate the submitted pack before even a monitor-assisted duplicate comparison.
-    rendered = await _review(request)
+    rendered = await _review(request, probe=bool(getattr(generalization.get(), "prepare_check", None)))
     if isinstance(rendered, ToolOutcome):
         return rendered
     revit = current().revit
@@ -1610,10 +1615,13 @@ async def save(revit, spec: CodeSpec, *, execution=None, probes=(), author_templ
         spec, single_use, details, offsets = mapped
     saved = spec.save
     registry = getattr(revit, "new_tools", None)
+    if job:
+        job.params = [p["name"] for p in saved.parameters]
     result = {"name": saved.name, "description": saved.description, "saved": False}
     template = review_template(saved, offsets) if mapped else author_template or saved.code_template
     size = card_size(template, spec.action.code) if unattended_code.get() else None
     defaults = scene_defaults(template, saved.parameters)
+    prepare_check = getattr(job, "prepare_check", None)
 
     def write():
         store = revit.store
@@ -1643,6 +1651,8 @@ async def save(revit, spec: CodeSpec, *, execution=None, probes=(), author_templ
             fields = dict(name=saved.name, description=saved.description, task=spec.task,
                           code=saved.code_template, uses=saved.uses, single_use=fixed, locked=True, size=size,
                           scene_default=defaults)
+            if prepare_check:
+                fields["prepared"] = True
             try:
                 registry.add(**fields)
             except Exception:
@@ -1668,6 +1678,8 @@ async def save(revit, spec: CodeSpec, *, execution=None, probes=(), author_templ
 
     stamp = None
     try:
+        if prepare_check:
+            await prepare_check()
         stamp = await asyncio.to_thread(write)
     except Exception as exc:
         if not result["saved"]:
@@ -1692,7 +1704,7 @@ async def save(revit, spec: CodeSpec, *, execution=None, probes=(), author_templ
                                     if k in result}})
         if mapped:
             registry.changes.append({"event": "parameterized", "name": saved.name, "state": "stored", **details})
-        if (size or result.get("single_use")) and execution and (work := generalization.get()):
+        if not prepare_check and (size or result.get("single_use")) and execution and (work := generalization.get()):
             try:
                 # Pass the original spelling to the rewrite, keeping any save-time parameters.
                 options["author_template"] = template

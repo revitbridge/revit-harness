@@ -212,14 +212,15 @@ async def test_harness_tools_lists_tools_and_parameters_without_a_model(server, 
     async with connect(host) as client:
         tool = {tool.name: tool for tool in (await client.list_tools()).tools}["harness_tools"]
         assert list(tool.input_schema["properties"]) == ["query", "limit", "names", "detail", "task", "wait_s", "kind",
-                                                        "session_id", "on_generalizing"]
+                                                        "needs", "session_id", "on_generalizing"]
         assert "default" not in tool.input_schema["properties"]["kind"]
         assert "required" not in tool.input_schema
         assert tool.annotations.read_only_hint is True and tool.annotations.destructive_hint is False
-        assert "Only task may ask a configured monitor" in tool.description
+        assert "Only task or needs may ask a configured monitor" in tool.description
         assert tool.output_schema["oneOf"] == [
             {"required": ["tools", "total", "matched", "text"]},
             {"required": ["text", "mode_notice", "mode_ticket", "mode_pending"]},
+            {"required": ["needs", "picked_by"]},
         ]
         before = len(revit.requests)
         listed = await call(client, "tools")

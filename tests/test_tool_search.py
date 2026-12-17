@@ -32,6 +32,38 @@ def before_t72(tools):
         return prior
     old = fixture("mcp_direct_protocol.json")["inputs"]
     chat = "harness_mode" in by_name
+    if chat:
+        state = by_name["harness_state"]
+        assert set(state.input_schema["properties"]) == {"since", "wait_s"}
+        assert state.input_schema["properties"]["wait_s"]["maximum"] == 60
+        assert state.output_schema["properties"]["calls"]["maxItems"] == 20
+        prior.remove(state)
+        for tool in prior:
+            assert tool.output_schema["properties"].pop("state_seq") == {"type": "integer"}
+        result = by_name["harness_result"]
+        assert result.input_schema["required"] == ["id"]
+        assert result.input_schema["properties"]["wait_s"]["maximum"] == 120
+        prior.remove(result)
+        search = by_name["harness_tools"]
+        needs = search.input_schema["properties"].pop("needs")
+        assert (needs["minItems"], needs["maxItems"]) == (1, 12)
+        assert search.output_schema["properties"].pop("needs")["maxItems"] == 12
+        assert search.output_schema["oneOf"].pop() == {"required": ["needs", "picked_by"]}
+        assert "Only task or needs may ask a configured monitor" in search.description
+        search.description = search.description.replace("Only task or needs may ask", "Only task may ask")
+        for name in ("harness_call", "harness_code", "harness_confirm"):
+            tool = by_name[name]
+            fields = tool.input_schema["properties"]
+            if name == "harness_code":
+                assert fields.pop("prepare")["default"] is False
+            assert fields.pop("wait")["default"] is True
+            assert fields.pop("after")["items"] == {"type": "string"}
+            ordinary, accepted = tool.output_schema.pop("oneOf")
+            assert accepted["required"] == ["accepted", "id", "state_seq"]
+            tool.output_schema.update(ordinary)
+            output = tool.output_schema["properties"]
+            assert output.pop("accepted") == {"const": True}
+            assert output.pop("card_id") == output.pop("id") == {"type": "string"}
     for name, keys in (("code", ["derived"]), ("call", ["session_id"]), ("answer", ["designer_reply"]),
                        ("confirm", ["on_generalizing"]), ("tools", ["session_id", "on_generalizing"])):
         tool = by_name["harness_" + name]
@@ -448,6 +480,7 @@ async def test_catalogue_inspection_and_original_listing(server, revit, model):
     host = server()
     async with connect(host, accepting([])) as client:
         listed = await call(client, "tools")
+        assert listed.pop("state_seq") == (await call(client, "state"))["seq"]
         assert listed.pop("picked_by") == "lexical"
         assert SIZE_ADVICE in listed["text"]
         listed["text"] = listed["text"].replace(SIZE_ADVICE + " ", "")

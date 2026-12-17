@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from itertools import count
 
-from revit_harness.call_timing import set_stage
+from revit_harness.call_timing import activity, set_stage
 
 
 class WriteOrder:
@@ -61,6 +61,8 @@ class WriteTurn:
             yield
             set_stage("queued")
             await self.ready.wait()
+            if (call := activity.get()) and call.progress:
+                await call.progress.check_dependencies()
             await self.acquire()
         finally:
             proposal.reviewing = False
@@ -74,6 +76,7 @@ class MonitorSlots:
         self.free = limit
         self.reviews = deque()
         self.saves = deque()
+        self.on_change = None
 
     def wake(self):
         while self.free and (self.reviews or self.saves):
@@ -81,6 +84,8 @@ class MonitorSlots:
             if not waiter.cancelled():
                 self.free -= 1
                 waiter.set_result(None)
+        if self.on_change:
+            self.on_change()
 
     @asynccontextmanager
     async def slot(self, *, save=False):

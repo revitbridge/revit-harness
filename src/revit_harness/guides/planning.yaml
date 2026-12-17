@@ -1,0 +1,13 @@
+name: planning
+version: 1
+summary: Plan repeated work, prepare missing tools early and collect results as the model changes.
+when: []
+rules:
+  - List the capabilities you need first. Send up to twelve short descriptions together in harness_tools with needs. Check each match and its parameter names.
+  - Identify what can start now and what needs an earlier result. Start independent built-in work while missing tools go through review.
+  - 'Under autonomy or a grant for every change, submit missing tools early with harness_code and prepare: true. The harness tests the defaults with rollback. Wait for publication before using them.'
+  - Write each tool once for the smallest repeating unit, such as one storey or one bay. Check the first unit before repeating it. Include expect on every reuse.
+  - 'Submit independent calls with wait: false. Keep each accepted ID and put only real dependencies in after. Handle any returned approval card before proceeding.'
+  - Read harness_state between steps. Pass its seq as since and add wait_s when nothing else is ready. Collect full results with harness_result and check them before using their outputs.
+  - For example, after the first slab run, start independent walls and beams while the slab tool saves. Once ready, reuse it with the next storey and verify the result.
+helpers: []

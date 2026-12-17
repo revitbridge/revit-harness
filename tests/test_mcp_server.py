@@ -133,6 +133,7 @@ async def test_exact_tool_names(server):
         assert {tool.name for tool in (await client.list_tools()).tools} == {
             "harness_call", "harness_request", "harness_answer", "harness_confirm", "harness_decline", "harness_status",
             "harness_code", "harness_review_tools", "harness_tools", "harness_dialog", "harness_mode",
+            "harness_state", "harness_result",
         }
 
 
@@ -189,6 +190,8 @@ async def test_list_and_status(server, monkeypatch):
                 "as stated.")
         for name, keys in fields.items():
             tool = tools["harness_" + name]
+            if name in ("call", "confirm"):
+                keys.extend(["wait", "after"])
             assert tool.description.endswith(rule) and tool.output_schema["type"] == "object"
             properties = tool.input_schema["properties"]
             assert set(properties) == set(keys) and all(p["description"] for p in properties.values())
@@ -559,7 +562,7 @@ async def test_the_server_starts_without_a_model_and_says_what_is_missing(server
     host = server()
     assert "harness_status" in host.server.instructions and "Do not read the package's source" in host.server.instructions
     async with connect(host) as client:
-        assert len((await client.list_tools()).tools) == 11
+        assert len((await client.list_tools()).tools) == 13
         status = await call(client, "status")
         assert status["revit_reachable"] is True and status["roles"] == {} and status["version"]
         assert status["route"] == "direct" and status["planner_code"] is False

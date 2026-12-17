@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from contextlib import aclosing, asynccontextmanager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from itertools import zip_longest
 from typing import Annotated, Literal
 from weakref import WeakSet
 
@@ -47,7 +48,7 @@ from revit_harness.packs import ranked_tools, tool_name_problem, tool_row
 from revit_harness.project_grants import GrantChanged, Project, ProjectGrants, project_from_roots
 from revit_harness.read_client import BridgeWait, DIALOG_OPEN, DialogObservations, current_wait
 from revit_harness.revit_dialogs import known_dialog, save_prompt
-from revit_harness import after_review, saving, template_review
+from revit_harness import after_review, board, preparing, saving, template_review
 from revit_harness.scheduling import MonitorSlots, WriteOrder
 from revit_harness.service import (
     AGENT_REVIEW_IDENTITY, AUTONOMY_IDENTITY, BLOCK_REASONS, CALL_GRANT_IDENTITY, CALL_PROJECT_GRANT_IDENTITY, CHAT_IDENTITY,
@@ -144,7 +145,7 @@ INSTRUCTIONS = (
     "Answer once with harness_mode using mode (unattended or ask) and mode_ticket. Then retry the task call.\n"
 ) + ROUTING_START + (
     "Group lookups and reads. Queue writes. "
-    "Each call returns when its work finishes, so wait for the result and do not poll harness_status in between. "
+    "Start with the planning guide in harness_tools and read harness_state between steps. "
     "Batch 1-20 writes of one kind in calls. If no tool fits, use harness_code. "
     "Use harness_request only for unmapped sentences. "
 ) + NO_RETRY + ROUTING_END + CHAT_APPROVAL + (
@@ -463,6 +464,7 @@ class OperatingMode:
 
 @dataclass(eq=False)
 class ApprovalConversation:
+    board: "board.Board | None" = None
     closing: bool = False
     jobs: set = field(default_factory=set)
     saves: set = field(default_factory=set)
@@ -614,6 +616,8 @@ async def approval_conversation(server):
         with CancelScope(shield=True):
             state.closing = True
             state.after.expire_all()
+            if state.board:
+                await state.board.shutdown()
             await saving.shutdown(state)
             await state.after.drain_records()
             await generalize.shutdown(state)
@@ -873,6 +877,10 @@ class Tools(Arguments):
     wait_s: int | None = Field(None, ge=1, le=30, description="With names, wait up to 30 seconds for saving and generalization.")
     kind: Literal["tools", "helpers", "guides", "all"] = Field("tools", description="Search installed tools, base "
         "helpers, writing guides or all three. Use names for helper source or guide rules and helper signatures.")
+    needs: list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]] = Field(
+        default_factory=list, min_length=1, max_length=12,
+        description="List short capability descriptions together. Get one installed tool and parameter names "
+                    "or missing per need, in order. Omit other search fields.")
 
     @property
     def brief_helpers(self):
@@ -961,6 +969,28 @@ class Decline(Existing):
     card_id: str | None = Field(None, description="If supplied, dismiss only this card.")
     reason: str | None = Field(None, description="Why you are declining this card.")
     designer_reply: str | None = Field(None, exclude=True, description="The designer's reply, recorded redacted.")
+
+
+class Schedule(Arguments):
+    wait: bool = Field(True, description="Use false under autonomy or a wide grant to collect with harness_result.")
+    after: list[str] = Field(default_factory=list, description="Write only after these earlier call IDs succeed.")
+
+
+class CodeSchedule(Schedule):
+    prepare: bool = Field(False, description="Review and dry-run a new tool for later use. Returns an ID. "
+                          "Requires unattended mode or a grant for every change. Supply expect on real calls.")
+
+
+class Result(Arguments):
+    """Collect the full result of a recent call on this connection. An unfinished call returns finished false."""
+    id: str = Field(description="Call ID from acceptance or harness_state.")
+    wait_s: float = Field(0, ge=0, le=120, description="Wait at most this many seconds for completion.")
+
+
+class State(Arguments):
+    """Read this connection's short board from memory. Use since with wait_s to wait for the next change."""
+    since: int | None = Field(None, ge=0, description="Only rows changed after this seq.")
+    wait_s: float = Field(0, ge=0, le=60, description="Wait at most this many seconds for a newer seq.")
 
 
 class Status(Arguments):
@@ -1243,6 +1273,8 @@ def input_contract(model, schema, *, frozen, chat):
     """Describe the wire format, including normalization before strict validation.
     Keep the legacy direct opt-out catalogue byte-compatible."""
     fields = schema["properties"]
+    if model is Tools and not chat:
+        fields.pop("needs")
     if frozen:
         if model is ReviewTools:
             fields.pop("retry", None)
@@ -1482,6 +1514,8 @@ class MCPHost:
         self.chat_grant = built.chat_grant
         self.no_autonomy = getattr(options, "no_autonomy", False)
         self.monitor_slots = MonitorSlots(getattr(options, "monitor_parallel", 4))
+        self.boards = WeakSet()
+        self.monitor_slots.on_change = self.sync_boards
         self.saves = saving.Saves()
         self.review_every_call = getattr(options, "review_every_call", False)
         self.review_first = self.review_every_call or getattr(options, "review_first", False)
@@ -1495,7 +1529,8 @@ class MCPHost:
         self.inputs = INPUTS
         if self.chat_approval:
             self.inputs = {**INPUTS, "harness_confirm": ChatConfirm, "harness_dialog": Dialog,
-                           "harness_mode": Mode, "harness_review_tools": ChatReviewTools}
+                           "harness_mode": Mode, "harness_review_tools": ChatReviewTools, "harness_state": State,
+                           "harness_result": Result}
         self.grants = set()  # tools the designer told this server, in a prompt, to stop asking about
         self.project_grants = ProjectGrants()
         self.agent_reviewed = []  # careful changes run on the calling agent's review, this process only
@@ -1543,10 +1578,18 @@ class MCPHost:
     @asynccontextmanager
     async def lifespan(self, server):
         async with approval_conversation(server) as state:
+            if self.chat_approval:
+                state.board = board.Board(self.h.ports.clock.monotonic)
+                self.boards.add(state)
+                state.board.sync(state, self)
             request = generalize.Request(self, state, None)
             with request.bound():
                 await request.recover()
             yield state
+
+    def sync_boards(self):
+        for state in self.boards:
+            state.board.sync(state, self)
 
     @property
     def granted_runs(self):
@@ -1558,6 +1601,12 @@ class MCPHost:
         if not batch or batch["index"] == 1:
             state.executed_cards += 1
         tool = spec.save.name if isinstance(spec, CodeSpec) else spec.execution_projection().get("tool", "open_view")
+        if state.board and (isinstance(spec, CodeSpec) or spec.published):
+            box = self.asking.get()
+            review = ("template_approved" if audit.template_evidence else "pending" if box.get("after")
+                      else "approved" if box.get("monitor_approved") else "unreviewed")
+            state.board.touch(tool, ran=True, review=review,
+                              **({"state": "failed"} if isinstance(spec, CodeSpec) and not execution_ok(receipt) else {}))
         when = datetime.now(timezone.utc).isoformat(timespec="seconds")
         if self.chat_approval:
             wait = current_wait.get()
@@ -1848,7 +1897,8 @@ class MCPHost:
                 description = " ".join((CODE_SIZE_ADVICE, description, HELPER_DESCRIPTION, HELPER_NAMES,
                                         CODE_DEFAULTS, GUIDE_ADVICE))
             if model is Tools and not frozen:
-                description = description.replace("No model is asked", "Only task may ask a configured monitor")
+                subject = "task or needs" if self.chat_approval else "task"
+                description = description.replace("No model is asked", f"Only {subject} may ask a configured monitor")
                 description = CODE_SIZE_ADVICE + " " + description + " " + GUIDE_ADVICE
             if model is Dialog and ctx.lifespan_context.mode.name == "ask":
                 schema["properties"]["choice"] = {"type": "integer", "title": "Choice",
@@ -1936,7 +1986,13 @@ class MCPHost:
                     # The first call returns the question without inspecting the catalogue.
                     props["state"] = {"enum": ["choice", "answered"]}
                     output["oneOf"] = [{"required": output.pop("required")},
-                                       {"required": ["text", "mode_notice", "mode_ticket", "mode_pending"]}]
+                                       {"required": ["text", "mode_notice", "mode_ticket", "mode_pending"]},
+                                       {"required": ["needs", "picked_by"]}]
+                    props["needs"] = {"type": "array", "minItems": 1, "maxItems": 12, "items": {
+                        "type": "object", "required": ["need"], "oneOf": [
+                            {"required": ["tool", "params"]}, {"required": ["missing"]}],
+                        "properties": {"need": {"type": "string"}, "tool": {"type": "string"},
+                                       "params": NAMES, "missing": {"const": True}}}}
             if self.chat_approval and model in (Mode, Status):
                 props.update(MODE_FIELDS)
             if not frozen and model is Code:
@@ -2000,7 +2056,22 @@ class MCPHost:
                                     "properties": {**stats["properties"], "trimmed": {"type": "integer"}}}
             if self.guide_catalogue and model in (Call, Code, Confirm, ChatConfirm):
                 props["hint"] = {"type": "string"}
-            hints = types.ToolAnnotations(read_only_hint=model in (Status, Tools),
+            if model is State:
+                output = {"type": "object", "properties": {
+                    "seq": {"type": "integer"}, "mode": {"type": "string"}, "more": {"type": "boolean"},
+                    "calls": {"type": "array", "maxItems": 20}, "done": {"type": "array", "maxItems": 20},
+                    "tools": {"type": "array"}, "gates": {"type": "object"}, **MODE_OFFER}}
+            elif self.chat_approval:
+                props["state_seq"] = {"type": "integer"}
+            if model is Result:
+                output = {"type": "object", "properties": {"id": {"type": "string"}, "finished": {"type": "boolean"},
+                          "state_seq": {"type": "integer"}, **MODE_OFFER}}
+            if self.chat_approval and model in (Call, Code, ChatConfirm):
+                scheduling = CodeSchedule if model is Code else Schedule
+                schema["properties"].update(scheduling.model_json_schema()["properties"])
+                props.update(accepted={"const": True}, id={"type": "string"}, card_id={"type": "string"})
+                output["oneOf"] = [{"required": output.pop("required")}, {"required": ["accepted", "id", "state_seq"]}]
+            hints = types.ToolAnnotations(read_only_hint=model in (Status, Tools, State, Result),
                                           destructive_hint=issubclass(model, (Confirm, Call, Code, ReviewTools, Dialog)))
             tools.append(types.Tool(name=name, description=description, input_schema=schema,
                                     output_schema=output, annotations=hints))
@@ -2019,19 +2090,109 @@ class MCPHost:
                 notice = self.mode_notice
                 if window.available():
                     notice = notice.replace(ASK_NOTICE, "Ask - I show each change in the harness window.")
-                question = dict(session_id=None, state="answered", usage=[], mode_pending=True,
+                question = dict(session_id=None, state="answered", usage=[], mode_pending=True, state_seq=state.board.seq,
                                 text="Which mode for this connection, unattended or ask?",
                                 mode_notice=notice, next=MODE_NEXT.format(ticket=state.mode.ticket), **state.mode.status())
                 return types.CallToolResult(structured_content=question, content=[types.TextContent(text=line_json(question))])
-        observations = ctx.lifespan_context.observations if self.chat_approval else None
-        with (self.track_call(state, params),
+        schedule = Schedule()
+        if state.board:
+            state.board.sync(state, self)
+            if params.name == "harness_state":
+                try:
+                    args = State.model_validate(params.arguments or {})
+                    return self.response(await state.board.read(args.since, args.wait_s))
+                except ValidationError:
+                    return self.response(dict(state="error", code="invalid_arguments",
+                                              text="Use a nonnegative since and wait_s from 0 to 60."))
+            try:
+                if params.name == "harness_result":
+                    args = Result.model_validate(params.arguments or {})
+                    result = await state.board.result(args.id, args.wait_s)
+                    return self.response({**result, "state_seq": state.board.seq})
+                if params.name in ("harness_code", "harness_call", "harness_confirm"):
+                    raw = dict(params.arguments or {})
+                    scheduling = CodeSchedule if params.name == "harness_code" else Schedule
+                    schedule = scheduling.model_validate({k: raw.pop(k) for k in scheduling.model_fields if k in raw})
+                    if isinstance(schedule, CodeSchedule) and schedule.prepare:
+                        if raw.get("probe") or raw.get("replaces") or not raw.get("name"):
+                            raise ApiError(422, "invalid_args", "Prepare a new named tool without probe or replaces.")
+                        schedule.wait = False
+                    params = params.model_copy(update={"arguments": raw})
+                    for key in schedule.after:
+                        state.board.lookup(key)
+                    if not schedule.wait and not self.origin_is_personal(raw):
+                        state.board.check_capacity()
+                        return await self.submit(ctx, params, schedule)
+                    # Give foreground and background submissions the same FIFO scheduling point.
+                    return await asyncio.create_task(self.run_call(ctx, params, schedule))
+            except (ValidationError, ApiError) as exc:
+                return self.board_error(state, exc)
+        return await self.run_call(ctx, params, schedule)
+
+    def board_error(self, state, exc):
+        if isinstance(exc, ValidationError):
+            exc = ApiError(422, "invalid_arguments", "Check the call ID, dependencies and wait options.")
+        return self.response({**error_result(None, exc, self.output), "state_seq": state.board.seq})
+
+    async def submit(self, ctx, params, schedule):
+        # Keep the entire existing invocation (including its port bindings, turn and
+        # cleanup) in one task. Only a validated automatic path can release the caller.
+        b = ctx.lifespan_context.board
+        handoff = asyncio.get_running_loop().create_future()
+        task = asyncio.create_task(self.run_call(ctx, params, schedule, handoff))
+        b.workers.add(task)
+        task.add_done_callback(b.workers.discard)
+        try:
+            await asyncio.wait((task, handoff), return_when=asyncio.FIRST_COMPLETED)
+        except asyncio.CancelledError:
+            if not handoff.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            raise
+        if handoff.done():
+            return self.response({**handoff.result(), "state_seq": b.seq})
+        return task.result()
+
+    async def run_call(self, ctx, params, schedule, handoff=None):
+        state = ctx.lifespan_context
+        observations = state.observations if self.chat_approval else None
+        with (self.track_call(state, params, schedule, handoff),
               generalize.Request(self, state, sampling_writer(ctx)).bound(),
               BridgeWait(self.h.ports.known_secrets, early=not self.chat_opt_out,
                          observations=observations, clock=self.h.ports.clock).bound()):
-            return await self._timed_call(ctx, params)
+            call = activity.get()
+            progress = call.progress if call else None
+            result = None
+            try:
+                reply = await self._timed_call(ctx, params)
+                if isinstance(reply, types.CallToolResult):
+                    result = reply.structured_content
+            except Exception as exc:
+                if not progress or not progress.accepted:
+                    raise
+                result = error_result(call.session_id, exc, self.output)
+            finally:
+                if progress:
+                    state.board.finish(progress, result or dict(state="error", code="turn_interrupted",
+                                                               text="Turn interrupted.", usage=[], session_id=call.session_id))
+            if state.board and result is not None:
+                if params.name == "harness_tools" and (params.arguments or {}).get("names"):
+                    for row in result.get("tools", ()):
+                        if row.get("origin") == "user":
+                            state.board.touch(row["name"], params=[p["name"] for p in row["parameters"]],
+                                              state="saving" if row.get("state") == "saving" else "ready")
+                self.sync_boards()
+                result["state_seq"] = state.board.seq
+                return self.response(result)
+            return reply
+
+    @staticmethod
+    def response(result):
+        return types.CallToolResult(structured_content=result, is_error=result.get("state") == "error",
+                                    content=[types.TextContent(text=line_json(result))])
 
     @contextmanager
-    def track_call(self, state, params):
+    def track_call(self, state, params, schedule, handoff):
         if params.name in ("harness_status", "harness_decline"):
             yield
             return
@@ -2044,6 +2205,9 @@ class MCPHost:
             tool = args.get("name") or args.get("replaces")
         call = Activity(tool if isinstance(tool, str) and len(tool) <= 100 else params.name, self.h.ports.clock.monotonic(),
                         sid if isinstance(sid, str) and len(sid) <= 128 else None)
+        if state.board and params.name in ("harness_call", "harness_code", "harness_confirm"):
+            call.progress = state.board.start(self.redactor.clean_text(call.tool), tuple(schedule.after), handoff)
+            call.progress.prepare = isinstance(schedule, CodeSchedule) and schedule.prepare
         token = activity.set(call)
         state.in_flight[call] = None
         try:
@@ -2070,6 +2234,8 @@ class MCPHost:
     def call_lock(self, state, params):
         """Choose a FIFO before the first await. A queued read must stay a read."""
         name, args = params.name, params.arguments or {}
+        if (call := activity.get()) and call.progress and call.progress.prepare:
+            return nullcontext()
         if name in ("harness_status", "harness_tools", "harness_decline") or (
                 name == "harness_dialog" and args.get("action") == "status"):
             return nullcontext()
@@ -2104,7 +2270,8 @@ class MCPHost:
             reading = lock is state.read_lock
             if lock is state.write_lock and params.name in ("harness_call", "harness_code", "harness_confirm"):
                 args = params.arguments or {}
-                parallel = (self.monitor_slots.limit > 1 and self.monitored_prompts
+                background = activity.get() and activity.get().progress and activity.get().progress.handoff is not None
+                parallel = ((self.monitor_slots.limit > 1 or background) and self.monitored_prompts
                             and not params.request_state and not params.input_responses
                             and (not isinstance(sid, str) or (APPROVAL_KEY, sid) not in state.forms)
                             and not self.origin_is_personal(args)
@@ -2194,9 +2361,11 @@ class MCPHost:
                     supplied = params.arguments.get("session_id")
                     session_id = supplied if isinstance(supplied, str) else None
                     raise ApiError(403, AUTONOMY_UNAVAILABLE, access["why"])
+            current = activity.get()
+            prepare = current and current.progress and current.progress.prepare
             if model is Call:
                 await self.wait_for_saves(state, supplied_args)
-            elif model is Code:
+            elif model is Code and not prepare:
                 names = {v.casefold() for v in (supplied_args.get("name"), supplied_args.get("replaces"))
                          if isinstance(v, str)}
                 await self.saves.wait(written_code.generalization.get(), names)
@@ -2267,6 +2436,9 @@ class MCPHost:
                 cut = max(len(args.context), len(clean)) > CONTEXT_CHARS
                 args.context = clean[:CONTEXT_CHARS]
             if model is Tools:
+                if args.needs and (not self.chat_approval or args.model_fields_set - {"needs", "kind"}
+                                   or args.kind != "tools"):
+                    raise ApiError(422, "invalid_arguments", "Use needs alone with chat approval.")
                 for key, size in (("query", QUERY_CHARS), ("task", SEARCH_TASK_CHARS)):
                     value = getattr(args, key)
                     if value and len(value) > size:
@@ -2316,6 +2488,10 @@ class MCPHost:
             acquired = False
             try:
                 if reading:
+                    if (call := activity.get()) and call.progress:
+                        if state.mode.name == "unattended" or await self.wide_scope(ctx, 1):
+                            call.progress.accept()
+                        await call.progress.check_dependencies()
                     acquired = await state.read_lock.acquire()
                 token = unattended_code.set(state.mode.name == "unattended")
                 if state.mode.name == "unattended":
@@ -2339,10 +2515,12 @@ class MCPHost:
                 if model is Mode:
                     async with state.dialog_lock:
                         result = self.settle_mode(ctx, args)
-                elif choice := await self.generalizing_choice(args, params):
+                elif not prepare and (choice := await self.generalizing_choice(args, params)):
                     result = choice
                 elif pending := await self.prepare_approval(ctx, args, call_kind):
                     return pending
+                elif prepare:
+                    result = await self.prepare_tool(ctx, args, current.progress)
                 elif isinstance(args, Dialog):
                     result = await self.dialog(ctx, args, ticket, pending_at_arrival)
                 else:
@@ -2409,7 +2587,7 @@ class MCPHost:
                 project = ctx.lifespan_context.project
                 result["project_label"] = project.label if project else None
                 if pending := await self.pending_tools():
-                    result["tools_to_review"] = self.review_rows(ctx, pending)
+                    result["tools_to_review"] = await self.review_rows(ctx, pending)
                 if self.chat_approval:
                     if state.mode.name == "unattended" or state.autonomy_runs:
                         result["unattended_report"] = {"mode_notice": self.mode_notice, **result["unattended_report"]}
@@ -2494,12 +2672,12 @@ class MCPHost:
                 result["last_tool_error"] = result["last_tool_error"][:TOOL_ERROR_TEXT]
             if model in (Status, ReviewTools, ChatReviewTools) and state.after.problems:
                 result["ran_before_review"] = list(state.after.problems)
-            if (notice := state.background_notice) and result.get("code") != "dry_run_not_rolled_back":
+            if ((notice := state.background_notice) and result.get("code") != "dry_run_not_rolled_back"
+                    and not ((call := activity.get()) and call.progress and call.progress.accepted)):
                 result["notice"] = self.redactor.clean_text(notice)
                 state.background_notice = None
             result = positive_zeros(result)
-            return types.CallToolResult(structured_content=result, is_error=result.get("state") == "error",
-                                        content=[types.TextContent(text=line_json(result))])
+            return self.response(result)
 
     def refusal_step(self, model, result, state):
         """Give validation and service refusals the same recovery rules as card prompts."""
@@ -3207,6 +3385,8 @@ class MCPHost:
             return status
 
         if isinstance(args, Tools):
+            if args.needs:
+                return await self.cover_needs(args.needs)
             if args.wait_s is not None:
                 if not args.names or args.query is not None:
                     raise ApiError(422, "invalid_arguments", "Use wait_s with names only.")
@@ -3504,6 +3684,60 @@ class MCPHost:
                 result["next"] = repeat_advice()
         result["usage"] = self.trace.totals(sid, after_turn=before if not isinstance(args, Status) else 0) if sid else []
         return result
+
+    def need_candidates(self, needs):
+        revit = self.h.ports.revit
+        tools, users = [], []
+        for tool in written_code._reusable(revit, revit.store.list_tools()):
+            if written_code.pack_origin(revit.store, tool.name)[0] == "user":
+                if not unattended_code.get() and written_code.installed_size(tool):
+                    continue
+                users.append(tool)
+            tools.append(tool)
+        lexical, eligible, catalogue = [], [], {}
+        for need in needs:
+            search = ranked_tools(tools, need)
+            exact = need.casefold().replace(" ", "_")
+            related = list(written_code.relation_matches(users, need, need))
+            matches = [t for t in search.ranked if t.name.casefold() == exact] or search.matches or related
+            lexical.append(matches[0].name if matches else None)
+            eligible.append({t.name: t for t in [*matches, *related, *search.ranked]})
+        # Interleave the ranks so a large catalogue cannot crowd out later needs.
+        for group in zip_longest(*eligible):
+            for name, choices in zip(group, eligible):
+                if name is not None and name not in catalogue:
+                    tool = choices[name]
+                    catalogue[name] = dict(name=name, description=tool.description,
+                                           params=[p["name"] for p in tool.parameters])
+            if len(catalogue) >= 80:
+                break
+        rows = list(catalogue.values())[:80]
+        while rows and len(compact(rows)) > 40_000:
+            rows.pop()
+        return lexical, eligible, rows
+
+    async def cover_needs(self, needs):
+        names, eligible, rows = await asyncio.to_thread(self.need_candidates, needs)
+        state = self.context.get().lifespan_context
+        via = "lexical"
+        if (rows and len(state.in_flight) == 1 and self.monitor_slots.free
+                and getattr(self.h.ports.models, "monitor_configured", False)):
+            set_stage("review")
+            async with self.h.bound(), self.monitor_slots.slot():
+                answer, _ = await monitor.ask("needs", {"needs": needs, "catalogue": rows},
+                                              budget=self.h.options.monitor_budget, profile=self.h.profile.name,
+                                              label=self.label)
+            if answer and len(answer.tools) == len(needs):
+                offered = {row["name"] for row in rows}
+                names = [name if name in offered else None for name in answer.tools]
+                via = "monitor"
+        results = []
+        for need, name, choices in zip(needs, names, eligible):
+            if tool := choices.get(name):
+                results.append(dict(need=need, tool=name, params=[p["name"] for p in tool.parameters]))
+            else:
+                results.append(dict(need=need, missing=True))
+        return dict(needs=results, picked_by=via)
 
     async def select_tools(self, args):
         if args.names and args.query is not None:
@@ -3985,11 +4219,72 @@ class MCPHost:
                            turn=session.turns + int(isinstance(self.origin.get(), Confirm)), profile=self.h.profile.name,
                            label=self.label)
 
-    async def monitor_card(self, spec, tool, why, sid, structured, *, scope):
+    async def prepare_tool(self, ctx, args, progress):
+        state = ctx.lifespan_context
+        mode, project = state.mode, state.project
+        scope = "autonomy" if mode.name == "unattended" else await self.wide_scope(ctx, 1)
+        if not scope or not self.grantable(None, args.name):
+            raise ApiError(403, "mode_required", "Preparation requires unattended mode or a grant for every change.")
+        if args.session_id and not self.service.has_thread(args.session_id):
+            raise ApiError(404, "unknown_session", "Unknown session.")
+        revocations = state.template_revocations[args.name]
+
+        async def recheck():
+            if state.closing or state.mode is not mode:
+                raise ApiError(409, "mode_required", "The connection changed during preparation.")
+            if scope != "autonomy" and (project != state.project or await self.wide_scope(ctx, 1) != scope):
+                raise ApiError(409, "grant_budget", "The grant no longer covers preparation.")
+            if state.template_revocations[args.name] != revocations:
+                raise ApiError(409, MONITOR_REJECTED, "An overlapping review blocked this preparation.")
+
+        work = written_code.generalization.get()
+        work.prepare_check = recheck
+        progress.accept()
+        state.board.touch(progress.tool, state="preparing", review="pending")
+        async with self.h.bound():
+            await progress.check_dependencies()
+            spec, session = await preparing.proposal(self, args, work)
+            name = spec.save.name
+            state.board.touch(name, params=[p["name"] for p in spec.save.parameters])
+            await recheck()
+            self.check_history(spec, name)
+            key, keys = self.rejection_key(spec), rejection_keys(spec, name)
+            if any(state.code_rejections.get(k, 0) >= 3 for k in keys):
+                raise ApiError(403, MONITOR_REJECTED, NAME_LIMIT)
+            answer, cause = state.rejections.get(key), None
+            if not answer:
+                answer, cause = await self.monitor_card(spec, name, careful_code(spec.source().code) or "written code",
+                                                        session.session_id, False, scope=scope, prepared=session)
+                if not answer or answer.verdict == "reject":
+                    self.negative_review(state, spec, key, keys, answer)
+            if not answer:
+                raise ApiError(503, MONITOR_UNAVAILABLE, f"Preparation review unavailable ({cause}).")
+            if answer.verdict == "reject":
+                return dict(state="error", code=MONITOR_REJECTED, reason=answer.reason, text=answer.reason,
+                            grounds=getattr(answer, "grounds", None), monitor="reject", usage=[], session_id=None)
+            if answer.verdict == "ask":
+                state.questions.append(state.executed_cards)
+                return dict(state="error", code=MONITOR_QUESTION, text=answer.question, question=answer.question,
+                            next="Resubmit the preparation with the missing facts in context.", usage=[], session_id=None)
+            await recheck()
+            if key in state.rejections:
+                raise ApiError(409, MONITOR_REJECTED, "An overlapping review blocked this preparation.")
+            self.asking.get().update(monitor_approved=True, template_revocations={name: revocations})
+            state.board.touch(name, review="approved")
+            return await preparing.publish(self, work, spec, session, answer)
+
+    async def monitor_card(self, spec, tool, why, sid, structured, *, scope, prepared=None):
         """Read the card and request a verdict. Do not apply any approval state here."""
         state = self.context.get().lifespan_context
         try:
-            brief, options = await self.card_brief(spec, tool, why, sid, structured, scope=scope)
+            if prepared:
+                brief = await asyncio.to_thread(monitor.review_brief, spec, tool, why, prepared,
+                                                previous=self.asking.get().get("previous_failure"))
+                options = dict(budget=self.h.options.monitor_budget, session_id=sid, autonomous=scope == "autonomy",
+                               card_review_ms=state.after.review_ms, turn=prepared.turns, profile=self.h.profile.name,
+                               label=self.label)
+            else:
+                brief, options = await self.card_brief(spec, tool, why, sid, structured, scope=scope)
         except monitor.OversizedCard:
             return HostBlock(monitor.TOO_LARGE), None
         async with self.monitor_slots.slot() as release:
@@ -3997,7 +4292,8 @@ class MCPHost:
                 # Resolve the sliding window in order, outside the model timer and slot.
                 release()
                 set_stage("queued")
-                await state.order.current.get().ready.wait()
+                if not prepared:
+                    await state.order.current.get().ready.wait()
                 return sum(state.executed_cards - n < 20 for n in state.questions) < 5
 
             set_stage("review")
@@ -4057,6 +4353,11 @@ class MCPHost:
             if any(p.source == "agent" for p in spec.parameters):
                 return "derived_values"
             if why != PENDING_WHY:
+                return "not_pending_review"
+            try:
+                if await asyncio.to_thread(preparing.unused, self.h.ports.revit, tool):
+                    return "prepared_without_approval"
+            except (OSError, ValueError, RecursionError):
                 return "not_pending_review"
             key = spec.published.file_sha256
         else:
@@ -4128,6 +4429,8 @@ class MCPHost:
 
     async def review_in_order(self, spec, tool, why, sid, structured, *, scope, fresh=None, retry=False):
         ctx = self.context.get()
+        if (call := activity.get()) and call.progress and call.progress.handoff is not None:
+            call.progress.accept(session_id=sid, card_id=spec.spec_hash())
         state = ctx.lifespan_context
         rejected = state.rejections
         key = self.rejection_key(spec)
@@ -4144,6 +4447,12 @@ class MCPHost:
         instance, mode, project = proposal.instance, state.mode, state.project
         exchange = proposal.monitor_question
         turn = state.order.current.get()
+        if self.monitor_slots.limit == 1 and not turn.ready.is_set():
+            # One slot also serializes reviews with the preceding verification.
+            async with turn.outside_lock(proposal):
+                pass
+            self.check_waiting(sid, proposal, spec, mode, instance)
+            self.check_history(spec, tool)
         ticket = box.get("approval_ticket")
         if retry and ticket:
             proposal.autonomy_retry.remaining -= 1
@@ -4445,7 +4754,9 @@ class MCPHost:
             return details
         prompt, tool, builtin, careful, grantable, grantable_all = details
         turn = state.order.current.get(None)
-        if turn and not turn.ready.is_set() and not preview_sid:
+        current = activity.get()
+        progress = current.progress if current else None
+        if turn and not preview_sid and (not turn.ready.is_set() or progress and progress.dependencies):
             # Only callers that may go to the monitor can pass a waiting predecessor.
             # Personal decisions, grants without review and agent fallbacks wait here.
             wide = await self.wide_scope(ctx, count)
@@ -4454,17 +4765,35 @@ class MCPHost:
                           and not proposal.autonomy_blocked and not self.missing_expect(spec)
                           and not (self.chat_fallback() and state.conversation_grant != "chat")
                           and not (box.get("chat_ticket") and not box["chat_ticket"].covered)))
-            if state.live_form((APPROVAL_KEY, sid)) or not automatic:
+            form = state.live_form((APPROVAL_KEY, sid))
+            if form or not automatic or turn.ready.is_set():
+                if (progress and progress.handoff is not None and not form and wide and not rejected
+                        and not proposal.autonomy_blocked and not box.get("chat_ticket")
+                        and (grantable_all or wide == "autonomy") and not self.missing_expect(spec)
+                        and (not self.chat_fallback() or state.conversation_grant in ("chat", "autonomy"))):
+                    progress.move(current.stage, self.redactor.clean_text(tool))
+                    progress.accept(session_id=sid, card_id=spec.spec_hash())
                 mode, instance = state.mode, proposal.instance
                 async with turn.outside_lock(proposal):
                     pass
                 self.check_waiting(sid, proposal, spec, mode, instance)
+                if progress and progress.accepted and await self.wide_scope(ctx, count) != wide:
+                    raise ApiError(409, "grant_budget", "The grant no longer covers this card.")
                 pack = None if batch or isinstance(spec, OpenViewSpec) else self.h.ports.revit.pack_for(spec)
                 return await self.prompt(spec, pack, structured)
         box["details"] = details
         box["prompt_hash"] = prompt_hash(self.redactor.clean_text(prompt))
         if call := activity.get():
             call.tool, call.session_id = tool, sid
+            if call.progress:
+                call.progress.move(call.stage, self.redactor.clean_text(tool))
+                if isinstance(spec, CodeSpec):
+                    state.board.touch(tool, state="preparing", review="pending",
+                                      params=[p["name"] for p in spec.save.parameters])
+                else:
+                    for item in ([e.spec for e in spec.entries] if batch else [spec]):
+                        if item.published:
+                            state.board.touch(item.action.tool, params=[p.name for p in item.parameters])
         self.check_history(spec, tool)
         name_limited = (any(ctx.lifespan_context.code_rejections.get(k, 0) >= 3 for k in rejection_keys(spec, tool))
                         and (isinstance(origin, Code) or proposal.monitor_question is not None)
@@ -4784,6 +5113,8 @@ class MCPHost:
                             template_evidence=reuse.evidence if reuse else ())
         granted = (grantable and tool.casefold() in self.grants) or (grantable_all and wide and not careful)
         if not stale and granted and in_force:
+            if wide and progress and progress.handoff is not None:
+                progress.accept(session_id=sid, card_id=spec.spec_hash())
             if not batch:  # A batch reserves its whole budget atomically in the service.
                 self.granted_runs += 1
                 box["spent"] = True
@@ -5156,8 +5487,11 @@ class MCPHost:
         state = ctx.lifespan_context
         return self.chat_approval and (state.unshown or not can_ask(ctx) or state.mode.name == "unattended")
 
-    def review_rows(self, ctx, pending, *, review=False):
+    async def review_rows(self, ctx, pending, *, review=False):
         listed = [new_tools.review_summary(row, review=review) for row in pending]
+        for row, summary in zip(pending, listed):
+            if row.get("prepared") and await asyncio.to_thread(preparing.unused, self.h.ports.revit, row["name"], [row]):
+                summary["usage"] = "prepared, never run"
         if self.chat_review(ctx):
             self.redactor.add(*self.h.ports.known_secrets())
             for row, summary in zip(pending, listed):
@@ -5190,7 +5524,7 @@ class MCPHost:
             await asyncio.wait([job.task for job in self.saves.active.values()], timeout=deadline)
         pending = await self.pending_tools()
         names = [row["name"] for row in pending]
-        listed = self.review_rows(ctx, pending, review=True)
+        listed = await self.review_rows(ctx, pending, review=True)
         def summary(row):
             parts = []
             if row.get("oversize"):
@@ -5313,8 +5647,10 @@ class MCPHost:
         # discard from the call are used only when the client then fails to show the form.
         shown = pending[:MAX_REVIEW_TOOLS]
         keys = {f"t{number}": row["name"] for number, row in enumerate(shown, 1)}
+        unused = {row["name"] for row in listed if row.get("usage") == "prepared, never run"}
         options = [{"const": key, "title": escape_controls(
             _prompt_redact(f"{row['name']} - " + (summary(row) + " " if summary(row) else "")
+                           + ("(prepared, never run) " if row["name"] in unused else "")
                            + ("(single use) " if row.get("single_use") else "")
                            + (f"(changed from version {row['changed_from']}) {new_tools.discard_action(row)} "
                               if row.get("changed_from") else "")
