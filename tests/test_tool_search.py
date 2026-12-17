@@ -316,6 +316,7 @@ def before_t45(tools):
             assert props.pop("review_state") == props.pop("review_first_because") == {"type": "string"}
             assert props.pop("monitor_evidence_id") == {
                 "oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]}
+            assert props.pop("derived_unreviewed") == {"type": "array", "items": {"type": "string"}}
             props["monitor"] = {"const": "unavailable"}
             if tool.name != "harness_confirm" or "designer_reply" not in inputs:
                 assert inputs.pop("context")["maxLength"] == 1500
@@ -348,6 +349,7 @@ def before_t45(tools):
             report = props.pop("unattended_report")
             assert report["required"] == ["runs", "older"] and report["properties"]["runs"]["maxItems"] == 50
             assert report["properties"]["ran_before_review"]["type"] == "array"
+            assert report["properties"]["derived_unreviewed"] == {"type": "string"}
             keys = ["calls", "approvals", "rejections", "questions", "timeouts", "reasks", "median_ms", "max_ms",
                     "skipped", "after", "after_rejected"]
             assert monitor == {"type": "object", "required": keys, "properties": {

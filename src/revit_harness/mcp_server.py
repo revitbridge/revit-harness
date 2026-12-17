@@ -479,6 +479,7 @@ class ApprovalConversation:
     questions: deque = field(default_factory=deque)
     unattended: deque = field(default_factory=lambda: deque(maxlen=REPORT_LIMIT))
     unattended_count: int = 0
+    derived_unreviewed: int = 0
     earlier_actions: deque = field(default_factory=deque)
     earlier_chars: int = 0
     adapter: ClientAdapter | None = None
@@ -550,6 +551,8 @@ class ApprovalConversation:
             row["unattended"] = True
         self.unattended.append((row, interval))
         self.unattended_count += 1
+        if row.get("derived_unreviewed"):
+            self.derived_unreviewed += 1
 
     def report(self, history):
         runs = []
@@ -558,6 +561,10 @@ class ApprovalConversation:
                 row["changes"] = counts
             runs.append(row)
         report = {"runs": runs, "older": self.unattended_count - len(runs)}
+        if count := self.derived_unreviewed:
+            calls = "call" if count == 1 else "calls"
+            report["derived_unreviewed"] = (
+                f"{count} {calls} reused an approved template with derived values; checked by expect only")
         if self.after.problems:
             report["ran_before_review"] = list(self.after.problems)
         if self.earlier_actions:
@@ -1231,6 +1238,7 @@ STATUS_RESULT = {
                                           "dry_run_not_rolled_back", "no_change_journal"]},
             "review_first_because": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}}}},
         "unattended_report": {"type": "object", "required": ["runs", "older"], "properties": {
+            "derived_unreviewed": {"type": "string"},
             "runs": {"type": "array", "maxItems": REPORT_LIMIT, "items": {"type": "object", "required": [
                 "time", "tool", "task", "confirmed_by", "monitor_reason", "monitor_notes", "checks", "changes"]}},
             "older": {"type": "integer", "minimum": 0}}},
@@ -1603,7 +1611,7 @@ class MCPHost:
         tool = spec.save.name if isinstance(spec, CodeSpec) else spec.execution_projection().get("tool", "open_view")
         if state.board and (isinstance(spec, CodeSpec) or spec.published):
             box = self.asking.get()
-            review = ("template_approved" if audit.template_evidence else "pending" if box.get("after")
+            review = ("template_approved" if audit.template_reuse else "pending" if box.get("after")
                       else "approved" if box.get("monitor_approved") else "unreviewed")
             state.board.touch(tool, ran=True, review=review,
                               **({"state": "failed"} if isinstance(spec, CodeSpec) and not execution_ok(receipt) else {}))
@@ -1630,7 +1638,7 @@ class MCPHost:
         if who not in UNATTENDED:
             return
         box = self.asking.get()
-        if audit.template_evidence:
+        if audit.template_reuse:
             if approval := state.templates.get(tool):
                 approval.skipped += 1
             if not batch or batch["index"] == 1:
@@ -1945,6 +1953,7 @@ class MCPHost:
                           "review_state": {"type": "string"}, "review_first_because": {"type": "string"},
                           "monitor_cause": {"type": "string"},
                           "monitor_evidence_id": {"oneOf": [{"type": "string"}, NAMES]},
+                          "derived_unreviewed": NAMES,
                           "reason": {"type": "string"}}}
             if model in (Call, Code, Tools):
                 props = {**output["properties"], "tool": {"type": "string"}, "progress": {"type": "object"},
@@ -4254,7 +4263,7 @@ class MCPHost:
             answer, cause = state.rejections.get(key), None
             if not answer:
                 answer, cause = await self.monitor_card(spec, name, careful_code(spec.source().code) or "written code",
-                                                        session.session_id, False, scope=scope, prepared=session)
+                                                        session.session_id, False, scope=scope, keys=keys, prepared=session)
                 if not answer or answer.verdict == "reject":
                     self.negative_review(state, spec, key, keys, answer)
             if not answer:
@@ -4273,8 +4282,8 @@ class MCPHost:
             state.board.touch(name, review="approved")
             return await preparing.publish(self, work, spec, session, answer)
 
-    async def monitor_card(self, spec, tool, why, sid, structured, *, scope, prepared=None):
-        """Read the card and request a verdict. Do not apply any approval state here."""
+    async def monitor_card(self, spec, tool, why, sid, structured, *, scope, keys, prepared=None):
+        """Request a verdict, revoking prior approvals if the started review is cancelled."""
         state = self.context.get().lifespan_context
         try:
             if prepared:
@@ -4300,8 +4309,8 @@ class MCPHost:
             try:
                 answer, cause = await monitor.ask("review", brief, question_available=can_ask, **options)
             except asyncio.CancelledError:
-                # A started review was abandoned. There is no verdict to count.
-                state.after.disabled = True
+                # Revoke as for unavailability. There is no rejection to remember or count.
+                self.negative_review(state, spec, key=None, keys=keys, answer=None)
                 raise
             except Exception:
                 return None, "failed"
@@ -4311,7 +4320,7 @@ class MCPHost:
         items = [e.spec for e in spec.entries] if isinstance(spec, BatchSpec) else [spec]
         ids, counts = [], {}
         for item in items:
-            if not getattr(item, "published", None) or not item.expect or any(p.source == "agent" for p in item.parameters):
+            if not getattr(item, "published", None) or not item.expect:
                 return None
             name = item.action.tool
             approval = state.templates.get(name)
@@ -4325,7 +4334,8 @@ class MCPHost:
             ids.append(approval.evidence_id)
         if (await asyncio.to_thread(template_review.safe_entries, self.h.ports.revit, items)
                 and all(item.published.file_sha256 not in state.after.disputed for item in items)):
-            return template_review.Reuse(tuple(ids))
+            derived = tuple(tuple(p.name for p in item.parameters if p.source == "agent") for item in items)
+            return template_review.Reuse(tuple(ids), derived)
 
     async def try_after_review(self, spec, tool, why, sid, structured, scope, fresh, retry, keys):
         ctx = self.context.get()
@@ -4457,8 +4467,10 @@ class MCPHost:
         if retry and ticket:
             proposal.autonomy_retry.remaining -= 1
         answer, cause = None, None
+        # Marked batches report only the derived reason. safe_entries checks each pending digest.
+        derived_reason = DERIVED_REASON if batch else f"{DERIVED_REASON}; {PENDING_WHY}"
         if (structured and not self.review_every_call and not (fresh or retry or exchange)
-                and why == PENDING_WHY and state.templates):
+                and why in (PENDING_WHY, derived_reason) and state.templates):
             # Earlier writes may consume the nineteenth skip or fail an expectation.
             answer = await self.reuse_template(state, spec)
             if answer and not turn.ready.is_set():
@@ -4478,14 +4490,14 @@ class MCPHost:
             previous = box.get("previous_failure")
             records = box.get("failure_records", ())
             async with turn.outside_lock(proposal):
-                answer, cause = await self.monitor_card(spec, tool, why, sid, structured, scope=scope)
+                answer, cause = await self.monitor_card(spec, tool, why, sid, structured, scope=scope, keys=keys)
                 # Exiting outside_lock waits for both the turn and the lock. Cancellation
                 # there must not erase a verdict the monitor already returned.
+                if answer and answer.verdict == "ask" and not state.question_available():
+                    answer = answer.final()
                 if answer is None or answer.verdict == "reject":
                     self.negative_review(state, spec, key, keys, answer)
                     break
-            if answer.verdict == "ask" and not state.question_available():
-                answer = answer.final()
             self.check_waiting(sid, proposal, spec, mode, instance)
             self.check_history(spec, tool)
             current = box.get("failure_records", ())
@@ -4620,7 +4632,7 @@ class MCPHost:
         box["autonomy_policy"] = mode.evidence
         return Approved(AUTONOMY_IDENTITY, fresh_autonomy=bool(fresh),
                         monitor_fields=box.get("monitor_fields"),
-                        template_evidence=reuse.evidence if reuse else (),
+                        template_reuse=reuse,
                         monitor_notes=tuple(box.get("reviewed", {}).get("monitor_notes", ())))
 
     def check_card_code(self, spec, pack, session):
@@ -5110,7 +5122,7 @@ class MCPHost:
                 self.output.diagnostic(f"Executed on the {reviewer}'s review: {escape_controls(tool)}.")
             return Approved(identity, monitor_notes=tuple(box.get("monitor_notes", ())),
                             monitor_fields=box.get("monitor_fields"),
-                            template_evidence=reuse.evidence if reuse else ())
+                            template_reuse=reuse)
         granted = (grantable and tool.casefold() in self.grants) or (grantable_all and wide and not careful)
         if not stale and granted and in_force:
             if wide and progress and progress.handoff is not None:

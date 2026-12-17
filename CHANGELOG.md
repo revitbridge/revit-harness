@@ -4,8 +4,15 @@
 
 ### Changed
 
+- A pending user tool can reuse a monitor-approved template with derived
+  values when the usual checks pass, including `expect` on every call.
+  Results and ledger rows list `derived_unreviewed`. The unattended
+  report counts these calls. Every batch entry must qualify.
+- A question converted to rejection now revokes template approval and
+  counts toward rejection limits. Cancelling a started review revokes
+  approvals and blocks the card's code without counting a rejection.
 - The monitor must approve the exact first unattended card and every
-  renewal before execution. Derived values require prior review. Only
+  renewal before execution. Derived values still rule out run-first. Only
   pending user tools with readable review records qualify for run-first
   structured calls. Mode and grant notices honor both review switches.
 - Run-first requires a document watcher and a valid state header before

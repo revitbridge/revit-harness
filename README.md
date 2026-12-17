@@ -605,8 +605,9 @@ marks. Long values wrap across indented continuation lines. If the complete
 prompt exceeds 30,000 characters, the harness asks for fewer writes before
 issuing a card.
 
-A conversation or project grant covers stated values. A derived value
-requires agent review of the whole card when the grant covers every entry.
+A conversation or project grant covers stated values. If any entry has
+derived values, review covers the whole card unless every entry qualifies
+for approved template reuse.
 If too few granted runs remain, the designer gets the batch prompt. Only
 entries run under a grant or agent review count toward the grant cap.
 Choosing **Execute once** or granting future runs in this prompt uses no
@@ -1619,21 +1620,33 @@ After the first approval, a structured call with `expect` can reuse a
 monitor-approved user template on the same connection and mode ticket.
 Only tools pending designer review qualify. The version, file digest and
 helper pins must match. An approved written run qualifies when the saved
-defaults reproduce its code. Derived values, other careful code, previous
-failures on the document and an unavailable or rejected review require a
-fresh review. 19 calls in a row may skip; the twentieth is reviewed and
-resets the count. Every entry must qualify to skip a batch review. The result identifies the
+defaults reproduce its code. Careful code, excluded or hard-to-undo tools
+and previous failures for the tool on this document require a fresh review.
+Up to 19 consecutive calls can skip review. The twentieth gets a fresh
+review and resets the count. Every entry must qualify to skip a batch
+review. The result identifies the
 approving run with `monitor: "template_approved"` and `monitor_evidence_id`.
 These calls still spend grant capacity. Check `harness_status.monitor.skipped`
 for the count. The owner can disable reuse with `mcp --review-every-call`.
 
+Keep marking values you worked out, for example `"derived":["story"]` for
+`"story":"F2"`. A call with these marks can reuse the approved template
+when all other conditions hold.
+The monitor approved the code, the calling agent owns the values, and
+`expect` checks the outcome. The result and ledger list the names in
+`derived_unreviewed`. A batch result lists each name once and each entry
+records its own names. `harness_status.unattended_report.derived_unreviewed`
+summarizes how many such calls ran on this connection, counting each
+executed batch entry separately. Derived writes to built-in or kept tools
+still need review before execution.
+
 After the initial approval under autonomy or a grant for every change,
 the harness may run a fast add-only change before review. The caller cannot
 request it. Only new written code and structured calls whose sole reason
-for care is pending designer review qualify. Derived values always need
-review before execution. Unreadable review files, personal approvals,
-batches, replacements and careful code rule out this path. A previous
-failed check on this document follows both the save name and the code's
+for care is pending designer review qualify. Derived values, unreadable
+review files, personal approvals, batches, replacements and careful code
+rule out this run-first path. A previous failed check on this document
+follows both the save name and the code's
 normalized tokens. Three unfinished reviews of the same code force the
 next review to finish before that write.
 
@@ -1665,7 +1678,9 @@ the process. The background review still runs.
 
 A rejected, unavailable, failed or expired review of any card disables
 run-first for the rest of the connection, even across mode changes.
-Cancelling a review in progress has the same effect. The harness revokes
+Cancelling a review in progress also stops run-first and revokes the
+card's template approvals without counting a rejection. A question that
+becomes a rejection counts like any other rejection. The harness revokes
 template approvals and records rejections as soon as the monitor returns,
 even if the caller declines the card or cancels while waiting to write.
 An earlier write or save finishing later cannot restore the revoked approval.

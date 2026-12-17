@@ -15,7 +15,7 @@ from weakref import WeakValueDictionary
 from anyio import CancelScope
 from revit_bridge.validators.base import extract_ids
 
-from revit_harness import auto, helpers, write_batch, written_code
+from revit_harness import auto, helpers, template_review, write_batch, written_code
 from revit_harness.call_timing import activity, entry_timing, phase, timed
 from revit_harness.write_batch import BatchSpec, execution_ok
 from revit_harness.batch_results import batch_data, batch_response, json_preview
@@ -90,7 +90,7 @@ class Approved:
     confirmed_by: str
     fresh_autonomy: bool = False  # Like the first chat approval, this card precedes the renewed budget.
     monitor_notes: tuple[str, ...] = ()
-    template_evidence: tuple[str, ...] = ()
+    template_reuse: template_review.Reuse | None = None
     monitor_fields: dict | None = None
 
 
@@ -803,7 +803,7 @@ class Service:
         elif not reason and (not who or not who.strip()):
             raise ApiError(500, "approval_misconfigured", "Model card approval requires a person label.")
         audit = RunAudit(self.on_run, approval.monitor_notes if approval else (), p.card["spec"].get("task"),
-                         track_failures=self.track_failures, template_evidence=approval.template_evidence if approval else (),
+                         track_failures=self.track_failures, template_reuse=approval.template_reuse if approval else None,
                          monitor_fields=approval.monitor_fields if approval else None)
         if batch and not reason:
             fresh = who == AUTONOMY_IDENTITY and approval and approval.fresh_autonomy

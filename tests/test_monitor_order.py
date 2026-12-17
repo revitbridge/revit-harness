@@ -78,7 +78,7 @@ async def test_negative_batch_review_revokes_template(monitored, model, level_co
     async with connect(host, accepting([])) as client:
         await publication(client, await approve_code(client, model))
         model.turns.extend([reply(bad=True)] * 2 if unavailable else [reply(**REJECT)])
-        result = await call(client, "call", calls=[CALL, dict(CALL, derived=["prefix"])])
+        result = await call(client, "call", calls=[CALL, dict(CALL, derived=["prefix"]), DERIVED])
         assert result["code"] == ("agent_review_required" if unavailable else "monitor_rejected")
         model.turns.append(reply(**APPROVE))
         assert (await call(client, "call", **CALL)).get("monitor_reviewed")
@@ -99,7 +99,9 @@ async def test_declined_during_review_revokes_template(monitored, model, level_c
         await publication(client, await approve_code(client, model))
         with monkeypatch.context() as patch:
             patch.setattr(monitor, "ask", review)
-            running = asyncio.create_task(call(client, "call", **CALL, derived=["prefix"]))
+            # The rendered body triggers review even with a reusable template.
+            entry = dict(CALL, params={"prefix": "delete"}, derived=["prefix"])
+            running = asyncio.create_task(call(client, "call", **entry))
             try:
                 await asyncio.wait_for(entered.wait(), 3)
                 row, = (await call(client, "status"))["in_flight"]
@@ -134,6 +136,57 @@ async def test_declined_code_rejection_still_counts(monitored, level_counts, mon
         state = conversations[-1]
         assert state.code_rejections[NAME] == 1 and len(state.code_rejections) == 2
         assert len(state.rejections) == 1
+
+
+async def test_final_question_rejection_revokes_and_counts(monitored, model, level_counts, monkeypatch, conversations):
+    host = monitored()
+    host.grants.add("*")
+    async with connect(host, accepting([])) as client:
+        await publication(client, await approve_code(client, model))
+        state = conversations[-1]
+
+        async def review(*args, **kwargs):
+            # The question limit is reached before the host applies the returned question.
+            state.questions.extend([state.executed_cards] * 5)
+            return monitor.Review(**dict(REJECT, verdict="ask", question="Which offset is intended?")), None
+
+        monkeypatch.setattr(monitor, "ask", review)
+        denied = await call(client, "code", **EXTEND)
+        assert denied["code"] == "monitor_rejected"
+        assert NAME not in state.templates and state.after.disabled
+        assert state.code_rejections[NAME] == 1 and len(state.code_rejections) == 2
+        assert [r.verdict for r in state.rejections.values()] == ["reject"]
+        assert state.after.blocked == set(state.code_rejections) - {NAME}
+
+
+async def test_cancelled_batch_review_revokes_and_blocks_without_rejection(
+        monitored, model, level_counts, monkeypatch, conversations):
+    host = monitored()
+    host.grants.add("*")
+    entered = asyncio.Event()
+
+    async def review(*args, **kwargs):
+        entered.set()
+        await asyncio.Event().wait()
+
+    async with connect(host, accepting([])) as client:
+        await publication(client, await approve_code(client, model))
+        state = conversations[-1]
+        digest = state.templates[NAME].stamp.file_sha256
+        with monkeypatch.context() as patch:
+            patch.setattr(monitor, "ask", review)
+            task = asyncio.create_task(call(client, "call", calls=[CALL, DERIVED]))
+            await asyncio.wait_for(entered.wait(), 3)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            async with asyncio.timeout(3):
+                while state.order.waiters:
+                    await asyncio.sleep(.01)
+        assert NAME not in state.templates and digest in state.after.blocked
+        assert state.after.disabled and not state.rejections and not state.code_rejections
+        model.turns.append(reply(**APPROVE))
+        assert (await call(client, "call", **CALL))["monitor_reviewed"]
 
 
 async def test_failed_replacement_only_fails_waiters(monitored, model, level_counts, monkeypatch):
@@ -187,7 +240,7 @@ async def test_code_waits_for_save_without_write_lock(monitored, level_counts, m
 
 @pytest.mark.parametrize("verdict", ["approve", "reject", "unavailable"])
 async def test_queued_review_reloads_failure_history(monitored, model, level_counts, monkeypatch, verdict):
-    host = monitored()
+    host = monitored(review_every_call=True)
     host.grants.add("*")
     async with connect(host, accepting([])) as client:
         await publication(client, await approve_code(client, model))

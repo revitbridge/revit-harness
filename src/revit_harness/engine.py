@@ -14,7 +14,7 @@ from revit_bridge.revit.capabilities import MethodUnavailable
 from revit_bridge.execution import document_info, snapshot_document
 from revit_bridge.spec.gate import GateError, confirmation_invalid
 
-from revit_harness import evolution, lean, lean_spec, ports, profiles, write_batch, written_code
+from revit_harness import evolution, lean, lean_spec, ports, profiles, template_review, write_batch, written_code
 from revit_harness.approval import check_prompt_size
 from revit_harness.batch_results import batch_data
 from revit_harness.cards import CodeSpec, OpenViewSpec, positive_zeros, single_card, validate_pack_spec
@@ -49,14 +49,13 @@ class RunAudit:
     task: str | None = None
     track_failures: bool = False
     fingerprint: str | None = None
-    template_evidence: tuple[str, ...] = ()
+    template_reuse: template_review.Reuse | None = None
     monitor_fields: dict | None = None
 
     def review_fields(self, batch):
-        if not self.template_evidence:
+        if not self.template_reuse:
             return self.monitor_fields or {}
-        index = batch["index"] - 1 if batch else 0
-        return {"monitor": "template_approved", "monitor_evidence_id": self.template_evidence[index]}
+        return self.template_reuse.fields(batch["index"] - 1 if batch else 0)
 
 
 def _validate_card(session, given, approved_hash=None):

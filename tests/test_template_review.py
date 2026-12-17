@@ -9,7 +9,7 @@ from tests.test_autonomy import AUTO, IDENTITY as AUTONOMY, unattended, unattend
 from tests.test_clients import GRID_CALL
 from tests.test_grants_and_review import accepting
 from tests.test_mcp_server import anyio_backend, connect, server
-from tests.test_monitor import APPROVE, IDENTITY, brief, monitored, reply
+from tests.test_monitor import APPROVE, DERIVED, IDENTITY, brief, monitored, reply
 from tests.test_parameterize import PARAMS, REQUEST
 from tests.test_write_code import (
     ARGS, DELETING, LEVEL_DELETED, LEVELS_UNCHANGED, call, compiling, level_counts, publication, ran,
@@ -58,6 +58,42 @@ async def test_verified_template_skips_review_and_records_evidence(monitored, mo
         if autonomy:
             check_evidence(status["autonomy_runs"][-1], evidence)
         assert status["monitor"]["skipped"] == 1 and status["monitor"]["calls"] == 1
+        assert "derived_unreviewed" not in result and "derived_unreviewed" not in status["unattended_report"]
+
+
+@pytest.mark.parametrize("autonomy", [True, False])
+async def test_derived_template_reuse_requires_expect_and_records_names(monitored, model, level_counts, autonomy):
+    host = monitored()
+    if not autonomy:
+        host.grants.add("*")
+    prefix, factor = ARGS["parameters"]
+    args = dict(ARGS, code=ARGS["code"].replace("{prefix}", "{story}"),
+                parameters=[dict(prefix, name="story"), factor])
+    entry = dict(tool=NAME, params={"story": "F2"}, derived=["story"])
+    async with connect(host, None if autonomy else accepting([])) as client:
+        done = await approve_code(client, model, autonomy=autonomy, args=args)
+        assert (await call(client, "call", **entry))["code"] == "expect_required"
+        model.turns.append(reply(**APPROVE))
+        result = await call(client, "call", **entry, expect=LEVELS_UNCHANGED)
+        assert "monitor_reviewed" not in result and len(model.requests) == 1
+        assert result["checks"][0]["passed"] and "review_first_because" not in result
+        assert result["card"]["inputs"]["story"]["evidence"] == "agent:derived"
+        assert "agent:derived" in result["card"]["card"]
+        status = await call(client, "status")
+        assert "derived_values" not in status["run_first"]["review_first_because"]
+        report = status["unattended_report"]
+        assert report["derived_unreviewed"] == (
+            "1 call reused an approved template with derived values; checked by expect only")
+        latest = Ledger().recent()[0]
+        for row in (result, result["execution"], latest, report["runs"][-1], status["monitor_reviewed"][-1]):
+            check_evidence(row, done["execution"]["evidence_id"])
+            assert row["derived_unreviewed"] == ["story"]
+        assert latest["parameter_evidence"] == {"story": "agent:derived"}
+        if autonomy:
+            assert status["autonomy_runs"][-1]["derived_unreviewed"] == ["story"]
+        builtin = await call(client, "call", **DERIVED)
+        assert builtin["monitor_reviewed"] and "derived_unreviewed" not in builtin
+        assert len(model.requests) == 2
 
 
 @pytest.mark.parametrize("kind", ["applied", "not_proven_equal"])
@@ -81,9 +117,10 @@ async def test_proof_controls_reuse_of_written_approval(monitored, model, level_
             check_evidence(again, result["execution"]["evidence_id"])
 
 
-@pytest.mark.parametrize("kind", ["delete", "opaque", "lingers", "derived", "owner", "rendered", "hard", "excluded"])
+@pytest.mark.parametrize("kind", ["delete", "opaque", "lingers", "derived", "owner", "owner_derived",
+                                  "rendered", "hard", "excluded"])
 async def test_careful_or_owner_forced_calls_always_reviewed(monitored, model, level_counts, kind, monkeypatch):
-    host = monitored(no_generalize=True, review_every_call=kind == "owner")
+    host = monitored(no_generalize=True, review_every_call=kind.startswith("owner"))
     host.grants.add("*")
     args, entry, expect = ARGS, CALL, LEVELS_UNCHANGED
     if kind == "delete":
@@ -92,12 +129,16 @@ async def test_careful_or_owner_forced_calls_always_reviewed(monitored, model, l
     if kind in ("opaque", "lingers"):
         risk = "Enum.Parse(typeof(Example), name)" if kind == "opaque" else "button.Click += handler;"
         args = dict(ARGS, code=ARGS["code"] + "\n// " + risk)
-    if kind == "derived":
+    if kind in ("derived", "owner_derived"):
         entry = dict(CALL, derived=["prefix"])
     if kind == "rendered":
         entry = dict(CALL, params={"prefix": "delete"})
     async with connect(host, accepting([])) as client:
-        await approve_code(client, model, args=args, expect=expect)
+        done = await approve_code(client, model, args=args, expect=expect)
+        if kind == "derived":
+            await publication(client, done)
+            port = host.h.ports.revit
+            port.new_tools.trust(port.store, NAME, pending=port.new_tools.pending()[0])
         if kind == "hard":
             monkeypatch.setitem(mcp_server.CAREFUL, NAME, "hard to undo")
         if kind == "excluded":
@@ -106,6 +147,7 @@ async def test_careful_or_owner_forced_calls_always_reviewed(monitored, model, l
         for _ in range(2):
             result = await call(client, "call", **entry)
             assert result.get("monitor_reviewed"), result
+            assert "derived_unreviewed" not in result
         assert len(model.requests) == 3 and (await call(client, "status"))["monitor"]["skipped"] == 0
 
 
@@ -164,7 +206,7 @@ async def test_template_evidence_does_not_cross_change(monitored, model, level_c
         check_evidence(await call(client, "call", **CALL), result["execution"]["evidence_id"])
 
 
-@pytest.mark.parametrize("mixed_entry", [dict(CALL, derived=["prefix"]), GRID_CALL])
+@pytest.mark.parametrize("mixed_entry", [dict(CALL, derived=["prefix"]), CALL])
 async def test_batch_reuses_all_entries_or_reviews_whole_card(monitored, model, level_counts, mixed_entry):
     host = monitored()
     host.grants.add("*")
@@ -179,9 +221,28 @@ async def test_batch_reuses_all_entries_or_reviews_whole_card(monitored, model, 
             check_evidence(row, evidence)
         assert host.granted_runs == 3 and len(model.requests) == 1
         model.turns.append(reply(**APPROVE))
-        mixed = await call(client, "call", calls=[CALL, mixed_entry])
-        assert mixed["monitor_reviewed"] and len(brief(model.requests[-1])["entries"]) == 2
+        mixed = await call(client, "call", calls=[mixed_entry, GRID_CALL])
+        assert mixed["monitor_reviewed"] and "derived_unreviewed" not in mixed
+        assert len(brief(model.requests[-1])["entries"]) == 2
         assert len(model.requests) == 2 and host.granted_runs == 5
+
+
+async def test_batch_reuse_records_only_derived_entries(monitored, model, level_counts):
+    host = monitored()
+    host.grants.add("*")
+    async with connect(host, accepting([])) as client:
+        done = await approve_code(client, model)
+        model.turns.append(reply(**APPROVE))
+        result = await call(client, "call", calls=[CALL, dict(CALL, derived=["prefix"]),
+                                                  dict(CALL, params={"factor": 3}, derived=["factor"])])
+        evidence = done["execution"]["evidence_id"]
+        check_evidence(result, [evidence] * 3)
+        assert result["derived_unreviewed"] == ["prefix", "factor"] and len(model.requests) == 1
+        report = (await call(client, "status"))["unattended_report"]
+        assert report["derived_unreviewed"] == (
+            "2 calls reused an approved template with derived values; checked by expect only")
+        for rows in ([r["execution"] for r in result["results"]], Ledger().recent()[:3][::-1], report["runs"][-3:]):
+            assert [r.get("derived_unreviewed") for r in rows] == [None, ["prefix"], ["factor"]]
 
 
 def test_review_every_call_cli():

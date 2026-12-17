@@ -101,6 +101,7 @@ async def test_derived_additive_call_waits_for_approval(monitored, model, walls)
         model.turns.append(reply(**REJECT))
         denied = await call(client, "call", **dict(CALL, params={"length": 2}, derived=["length"]))
         assert denied.get("code") == "monitor_rejected" and len(ran(walls)) == 1, denied
+        assert denied["review_first_because"] == "derived_values" and "derived_unreviewed" not in denied
         assert not dry_runs(walls)
 
 

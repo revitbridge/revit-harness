@@ -17,13 +17,25 @@ class Approval:
 @dataclass(frozen=True)
 class Reuse:
     evidence: tuple[str, ...]
+    derived: tuple[tuple[str, ...], ...]
     verdict = "approve"
     reason = "The monitor approved this template in an earlier run on this connection."
     notes = ()
 
-    def fields(self):
-        return {"monitor": "template_approved",
-                "monitor_evidence_id": self.evidence[0] if len(self.evidence) == 1 else list(self.evidence)}
+    def fields(self, index=None):
+        """Summarize a card or annotate just the entry that reached execution."""
+        if index is None:
+            evidence = self.evidence[0] if len(self.evidence) == 1 else list(self.evidence)
+            names = list(dict.fromkeys(name for entry in self.derived for name in entry))
+        else:
+            evidence = self.evidence[index]
+            names = list(self.derived[index])
+        fields = {"monitor": "template_approved", "monitor_evidence_id": evidence}
+        if names:
+            fields["derived_unreviewed"] = names
+            if index is not None:
+                fields["parameter_evidence"] = dict.fromkeys(names, "agent:derived")
+        return fields
 
 
 def safe_template(pack):

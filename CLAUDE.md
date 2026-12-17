@@ -145,7 +145,7 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   that may delete, that calls by name, id or parsed text at run time, or
   that keeps running after the run through an event subscription of any name, a registration,
   an updater, a timer, a thread, asynchronous dispatch or a continuation) never runs unseen
-  except on the measured run-first path below.
+  except for approved template reuse and the measured run-first path below.
   In direct ask mode with chat approval enabled and a conversation or
   project grant for every change,
   send every `harness_code` card and every careful card to the separate
@@ -158,21 +158,31 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   review for an oversized card. The monitor has no actions and cannot
   change code or values.
   Under a wide grant or autonomy, reuse a monitor approval only for a
-  structured call whose sole reason for care is pending designer review.
+  structured call to a user tool. Apart from values marked `derived`,
+  pending designer review must be the only reason for care.
+  The monitor approved the code, the calling agent owns the values, and
+  `expect` checks the outcome.
   Require the same connection, mode ticket, file digest, version and helper
   pins as a monitor-approved run. A verified written run or a successful
   rollback-only preparation also qualifies
   when the published defaults are token-equal to the approved body and
   parameterization was `applied` or `nothing_to_add`. Require `expect` and no
   previous failure for this tool on this document. 19 calls in a row may
-  skip; the twentieth is reviewed and resets the count. Rejection or
-  unavailability clears approval for every user tool on the card.
-  Always review derived values before execution. Review excluded or hard-to-undo tools and
+  skip; the twentieth is reviewed and resets the count. Rejection,
+  unavailability or cancellation of a started review revokes approval
+  for every user tool on the card and blocks its code from run-first.
+  Apply the same revocation and rejection counts when a question with
+  blocking grounds becomes a rejection.
+  Outside template reuse, always review
+  derived writes before execution. Review excluded or hard-to-undo tools and
   code that may delete, call indirectly or keep running before execution.
   Skip a batch review only if every entry qualifies. Keep the approval identity and charge
   grant capacity as usual. Record `monitor: "template_approved"` and the
   approving run's `monitor_evidence_id` in the result, ledger, grant and
-  autonomy histories and unattended report. Count skipped cards in
+  autonomy histories and unattended report. Preserve `agent:derived` and
+  list the names in `derived_unreviewed` on reuse with derived values.
+  Count these calls in one line in the unattended report, once per spent
+  batch entry. Count skipped cards in
   `harness_status.monitor.skipped`. Disable reuse with `mcp --review-every-call`.
   The calling agent owns the supplied values. The monitor checks safety
   and consistency. Neither the monitor nor a code writer should rederive
@@ -252,7 +262,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   A structured write with a derived value shows `source: agent` and `agent:derived`
   on the card and in the approval prompt. With a per-tool grant or no grant, the
   designer approves each structured write in ask mode. Conversation and project
-  grants require review for derived writes. Without a wide grant, `review`
+  grants require review for derived writes unless the card qualifies for
+  template reuse. Without a wide grant, `review`
   changes nothing. Of installed packs, only built-ins qualify for read-only handling. Auto and
   client modes refuse a derived write with `lean_needs_person` before contacting
   Revit or recording evidence. A reserved run that is refused before it is sent
@@ -290,9 +301,10 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   and earlier writes in place.
   Apply the strictest entry's single-call approval rule once, with no per-tool
   grant option. Check the current project grant when preparing a batch. Its
-  card prompt is the only designer decision for the set. A marked entry under
-  a wide grant requires review of the entire card when the grant can
-  cover every entry. Otherwise prompt the designer. Show the entry count in
+  card prompt is the only designer decision for the set. When a wide grant
+  covers every entry, review the entire marked card unless every entry
+  qualifies for template reuse. If the grant cannot cover the batch,
+  prompt the designer. Show the entry count in
   the form title. Show every value, entry, tool and derived mark in the
   approval prompt. If the complete card or its 30,000-character prompt
   cannot fit, refuse the batch and ask for fewer writes.
@@ -889,7 +901,7 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   the harness may run a `harness_code` card or a structured user tool
   before its monitor review. For a structured call, pending designer review
   must be the only reason for care. The calling agent has no say in it.
-  Exclude personal approvals, batches, replacements, excluded or hard-to-undo
+  Exclude derived writes, personal approvals, batches, replacements, excluded or hard-to-undo
   tools, careful code, open questions, retries and the twentieth template call.
   Require additive `expect`, no previous failure on this document, no adverse
   review of the code on this connection and fewer than three unfinished
