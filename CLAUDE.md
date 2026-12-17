@@ -127,7 +127,7 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   origin, review files or code cannot be read, and code - written now or stored in a user tool -
   that may delete, that calls by name, id or parsed text at run time, or
   that keeps running after the run through an event subscription of any name, a registration,
-  an updater, a timer, a thread, asynchronous dispatch or a continuation) never runs unseen.
+  an updater, a timer, a thread, asynchronous dispatch or a continuation) requires review.
   In direct ask mode with chat approval enabled and a conversation or
   project grant for every change,
   send every `harness_code` card and every careful card to the separate
@@ -144,12 +144,13 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Require the same connection, mode ticket, file digest, version and helper
   pins as a monitor-approved run. A verified written run also qualifies
   when the published defaults are token-equal to the approved body and
-  parameterization was `applied` or `nothing_to_add`. Require `expect`, no
-  previous failure for this tool on this document and fewer than 19 skips
-  since approval. Review the twentieth call and reset on renewed approval.
-  Always review derived values, excluded or hard-to-undo tools and code
-  that may delete, call indirectly or keep running. Skip a batch review
-  only if every entry qualifies. Keep the approval identity and charge
+  parameterization was `applied` or `nothing_to_add`. Require `expect` and no
+  previous failure for this tool on this document. 19 calls in a row may
+  skip; the twentieth is reviewed and resets the count. Rejection or
+  unavailability clears approval for every user tool on the card.
+  Always review derived values. Review excluded or hard-to-undo tools and
+  code that may delete, call indirectly or keep running before execution.
+  Skip a batch review only if every entry qualifies. Keep the approval identity and charge
   grant capacity as usual. Record `monitor: "template_approved"` and the
   approving run's `monitor_evidence_id` in the result, ledger, grant and
   autonomy histories and unattended report. Count skipped cards in
@@ -157,7 +158,7 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   The calling agent owns the supplied values. The monitor checks safety
   and consistency. Neither the monitor nor a code writer should rederive
   or replace those values. Accept one structured verdict (`approve`,
-  `ask` or `reject`) and a 20-300 character reason. Reject only for
+  `ask` or `reject`) and a reason of at least 20 characters. Reject only for
   `destructive` (deleting or overwriting beyond the named task),
   `out_of_scope` (unnamed elements, documents, files or settings),
   `irreversible` (effects undo or rollback cannot reverse), `mismatch`
@@ -182,8 +183,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   facts. Answer from the task, probes or documented defaults. Count a
   question only on delivery. Drop open questions when their mode or scope
   changes or a grant runs out. Decline and submit a new card if needed.
-  Give the actual value, conflict and discrepancy in a question of at most
-  300 characters. Return `monitor_question` without spending capacity.
+  Give the actual value, conflict and discrepancy in one question.
+  Return `monitor_question` without spending capacity.
   Correct code in the same session to replace its open monitor question.
   Never dismiss another session's card automatically. Use `harness_decline`
   for a separate card the correction replaces, or use `harness_confirm`
@@ -193,8 +194,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   probes, the question and `caller's answer (not verified)`. Allow at most
   five questions per connection in a sliding window of 20 executed cards.
   A second or over-limit ask without a blocking ground becomes approval
-  with the question in notes. Keep remaining doubts in `monitor_notes`
-  (up to three notes of 200 characters each) in the result, ledger,
+  with the whole question as one additional note. Keep remaining doubts
+  in `monitor_notes` in the result, ledger,
   review and autonomy histories and unattended report. Notes allow execution.
   An approve permits the exact card under the existing grant after
   rechecking scope and capacity. A reject returns `monitor_rejected`.
@@ -207,10 +208,11 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   revisions. Bind tickets to the full spec as before. Apply the designer's
   own valid form or chat answer even if another matching proposal was
   rejected while the question was open.
-  Trim long reasons and questions to 300 characters and keep the first
-  three notes up to 200 characters each. Redact before trimming relation
-  and selection explanations and parameter descriptions to 500 characters.
-  Count each shortened reply once.
+  Redact whole monitor replies. Impose no length or note count limit on
+  reasons, questions, notes, explanations or parameter descriptions.
+  Preserve complete replies in the trace and review text on the run.
+  Apply display limits only to the whole item on that surface. Keep
+  brief limits and output-cut handling unchanged. Report `trimmed` as zero.
   Retry malformed verdicts once as for a timeout. If the monitor is absent,
   late, cut, still malformed or fails, report
   `monitor: "unavailable"` and `monitor_cause`. Require a separate agent review.
@@ -445,8 +447,10 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   write lock, finish parameterization and its proofs before a single atomic
   publication. Give waiting reviews priority over saves in the shared
   monitor slots. Allow one save per name, list it as pending and saving,
-  and include it in duplicate checks. Calls wait for publication or report
-  the save failure. On shutdown give saves one second, then cancel unfinished
+  and include it in duplicate checks. Wait for same-name saves outside the
+  write lock. Report a failed save to waiters and to calls with no installed
+  file. A failed replacement leaves the earlier version callable.
+  On shutdown give saves one second, then cancel unfinished
   saves before publication and name them in diagnostics. Only after publication
   start the rewrite queue. After a successful written run with
   passing `expect`, queue a rewrite if a writer is available and the tool
@@ -578,7 +582,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   in `harness_status.tool_changes`.
 - With chat approval and no form, require the designer's own reply and a
   single-use `review_ticket` bound to the connection and all pending rows
-  before applying a review. Keep the redacted answer in `tool_reviews`.
+  before applying a review. Wait for saves up to the parameterization
+  deadline and preserve the ticket on refusal. Keep the redacted answer in `tool_reviews`.
   Only the choice fields decide. Leave everything pending when unattended
   or without a reply and list the tools at task end.
 - Discard requires the saved template digest and, for replacements, the
@@ -660,12 +665,15 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
 - On each MCP connection let local lookups run concurrently. Queue Revit
   reads and probes in arrival order. Number writing calls on arrival.
   Run monitor reviews outside the write lock. Limit concurrent requests per
-  process with `mcp --monitor-parallel` (1-8, default 4). Hold the write lock
+  process with `mcp --monitor-parallel` (1-8, default 4). At 1, wait for
+  earlier writes and verification before starting a review. Hold the write lock
   for mode changes, tool reviews and the ordered write through verification.
   At each call's turn recheck its mode, ticket, grant, capacity, proposal,
   prompt, tool eligibility and project before applying the verdict and
-  updating review counters. Cancel abandoned reviews and skip cancelled
-  queue entries. Serialize dialog answers with each other and mode changes.
+  updating review counters. Refresh the brief and review again after an
+  intervening failure on the same tool and document. Cancel abandoned
+  reviews and skip cancelled queue entries. Serialize dialog answers
+  with each other and mode changes.
   A dialog can block a running write, so its answer must be able to
   proceed. Return the chat mode question before joining any queue. Recheck the
   connection mode before publishing a planner card. Refuse a simultaneous
@@ -805,20 +813,49 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   `mode_by` and retain `autonomy_policy` for receipt compatibility, using
   redacted policy text, redacted mode reply or the mode name in that order.
   The monitor receives a fixed instruction to judge the change and never
-  receives the mode notes. It must approve the exact first card and each
-  renewal, then every further unattended card except the approved templates
-  defined above. Require `expect` for code and writing user tools,
+  receives the mode notes. Review the first card, renewals and later
+  unattended cards before execution except for approved templates and the
+  measured add-only changes below. Require `expect` for code and writing user tools,
   including each such batch entry. Refuse excluded tools before card
   preparation. Correct a rejected card and submit the change for fresh
   review or decline it, continue and list skipped work in the final report.
   After monitor unavailability allow at most two further autonomy
   confirmations on that connection for the same pending card and prompt.
-  Each needs a valid ticket and fresh review. Retrying a later card still
+  Each needs a valid ticket and fresh review. Charge a retry before the
+  review starts, even if cancelled. Retrying a later card still
   spends the existing grant. Clear stale retries and remove the block on
   approval. When retries run out, decline, continue and report. Agent
   review cannot release the card. Record these runs
   as `agent:mcp-autonomy`, never as the designer. This policy lasts only on
   that connection for up to `MAX_GRANTED_RUNS` later runs.
+- Under autonomy or a conversation or project grant for every change,
+  the harness may run a `harness_code` card or a structured user tool
+  before its monitor review. The calling agent has no say in it.
+  Exclude personal approvals, batches, replacements, excluded or hard-to-undo
+  tools, careful code, open questions, retries and the twentieth template call.
+  Require additive `expect`, no previous failure on this document, no adverse
+  review of the code on this connection and fewer than three unfinished
+  reviews of it. Match written code by normalized tokens and tools by file digest.
+  Check the combined source against probe refusals. Measure the guarded
+  card with `dry_run_code` and ledger action `review_dry_run`. Require success,
+  confirmed rollback, additions consistent with the expected counts and no
+  deletions or modifications. Stop on unconfirmed rollback, warn the designer
+  and disable this path and background rewrites for the process.
+  Require less than one third of the process median review time, or less
+  than five seconds with fewer than three samples. Otherwise give
+  `review_first_because` and review first. The owner can disable this path
+  with `mcp --review-first` or `mcp --review-every-call`.
+  Keep the ordered write, checks and receipt. Record `monitor: "after"`
+  and `review_state` on the result, ledger and histories. Review the same
+  brief in a background slot behind waiting reviews, without questions.
+  Append the verdict linked to the execution and apply the usual template
+  proof on approval. Leave other runs in place and require prior review
+  for that code. Notify the next call once. Show `ran_before_review` in
+  status and the unattended report with time, task, created IDs, ground,
+  full reason and the designer's choices to keep, undo in Revit or request
+  separate approved removal. Identify IDs taken from the tool result
+  when the change journal is incomplete or unavailable. At task end `harness_review_tools` waits up
+  to the review deadline and lists unfinished reviews as unreviewed.
   On `ask_in_chat` in ask mode show the full card text and ask the designer to choose from
   `ask_options` using a client question tool (on dsh, `ask_user_question`) or plain chat.
   Never answer for the designer. Use `harness_decline` for decline.
@@ -842,7 +879,7 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   (`allowed`, `why`), `helpers` (`count`, `set`) and `tool_changes`.
   Both include process-wide `monitor` statistics for all attempts
   (`calls`, `approvals`, `rejections`, `questions`, `timeouts`, automatic `reasks`,
-  `trimmed`, `median_ms` and `max_ms`).
+  `trimmed`, `median_ms`, `max_ms`, `skipped`, `after` and `after_rejected`).
   When present, `agent_reviewed`, `monitor_reviewed`, `chat_approved`
   and `autonomy_runs` are history arrays. Chat rows contain designer
   decisions (`once` or `conversation`). Autonomy rows record initial,

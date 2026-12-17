@@ -2,7 +2,8 @@
 from dataclasses import dataclass
 
 
-MONITOR_REVIEW = "A separate monitor model reviews careful changes and code."
+MONITOR_REVIEW = ("A separate monitor model reviews careful changes and code. "
+                  "Fast add-only changes may run before review.")
 ONCE_LABEL = "Execute once"
 GRANT_LABEL = "Execute and allow every change in this conversation"
 DECLINE_LABEL = "Decline"

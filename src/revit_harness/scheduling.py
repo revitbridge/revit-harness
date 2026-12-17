@@ -70,6 +70,7 @@ class MonitorSlots:
     """FIFO within each priority. A cancelled handoff returns its reserved slot."""
 
     def __init__(self, limit):
+        self.limit = limit
         self.free = limit
         self.reviews = deque()
         self.saves = deque()

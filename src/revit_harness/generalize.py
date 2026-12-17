@@ -68,6 +68,14 @@ class Queue:
 QUEUE = Queue()
 
 
+def rollback_warning(state, output, name, unattended):
+    QUEUE.halt()
+    instruction = "Include this in the final report." if unattended else "Tell the designer."
+    message = f"A background check may have left changes in the model: {name}. {instruction}"
+    state.background_notice = " ".join(filter(None, (state.background_notice, message)))
+    output.diagnostic(message)
+
+
 class Job:
     def __init__(self, request, writer, spec, stamp, execution, probes, options):
         self.owner = request.state
@@ -176,10 +184,7 @@ class Job:
         except Exception:
             failure = "provider_error" if self.check == "writer" else self.check
         if failure == "dry_run_not_rolled_back":
-            QUEUE.halt()
-            instruction = "Include this in the final report." if self.unattended else "Tell the designer."
-            self.owner.background_notice = f"A background check may have left changes in the model: {self.name}. {instruction}"
-            self.output.diagnostic(self.owner.background_notice)
+            rollback_warning(self.owner, self.output, self.name, self.unattended)
             self.cancelled = None  # Preserve the safety failure even if shutdown overlapped dispatch.
         await self.complete(outcome, self.cancelled or failure)
 
@@ -313,6 +318,8 @@ class Request:
         return await self.queue(job)
 
     async def queue(self, job):
+        if self.state.closing:
+            return False
         try:
             if not await asyncio.to_thread(disk.claim, job):
                 return False
@@ -322,6 +329,9 @@ class Request:
             return False
         self.state.jobs.add(job)
         QUEUE.enqueue(job)
+        if self.state.closing:  # Shutdown overlapped the final disk claim.
+            job.stop("cancelled")
+            return False
         return not QUEUE.halted
 
     async def contribute(self, spec, execution):

@@ -20,6 +20,7 @@ from revit_harness.errors import ApiError
 from revit_harness.revit_dialogs import Dialogs
 
 before_background_dry_run = ContextVar("before_background_dry_run", default=None)
+review_dry_run = ContextVar("review_dry_run", default=False)
 current_wait = ContextVar("bridge_wait", default=None)
 CHECK_AFTER = 5.
 DIALOG_CACHE_SECONDS = 10.

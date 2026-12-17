@@ -233,7 +233,7 @@ def ledger_counts(revit, evidence_id):
     return change_counts(None)
 
 
-def compare(reply, document_id, original, expected, details):
+def check_rollback(reply):
     # The bridge returns no evidence for pre-dispatch refusals. A lost reply has a rollback
     # warning even if the ledger could not be written. Never treat it as a capability failure.
     error = reply.get("error")
@@ -245,6 +245,10 @@ def compare(reply, document_id, original, expected, details):
         raise Failed("dry_run_not_rolled_back")
     if reply.get("success") is not True:
         raise Failed("dry_run")
+
+
+def compare(reply, document_id, original, expected, details):
+    check_rollback(reply)
     result = reply.get("result")
     payload = result if isinstance(result, dict) and "HarnessDocument" in result else {}
     if (payload.get("HarnessDocument", reply.get("document_id")) != document_id or payload.get("Changed")

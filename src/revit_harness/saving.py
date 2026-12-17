@@ -29,7 +29,8 @@ class SaveJob:
         box = work.host.asking.get() or {}
         self.row = box.get("code_run")
         self.mode = work.state.mode
-        self.evidence_id = options["execution"].get("evidence_id") if box.get("monitor_approved") else None
+        self.after = box.get("after")
+        self.evidence_id = options["execution"].get("evidence_id") if box.get("monitor_approved") or self.after else None
         self.gate = Lock()
         self.committing = self.cancelled = False
 
@@ -38,8 +39,10 @@ class SaveJob:
             store = self.work.host.h.ports.revit.store
             proven = await asyncio.to_thread(template_review.same_defaults, store, spec, stamp)
         except Exception:
-            return  # A failed optional proof must not invalidate the published pack.
-        if proven and self.mode is self.work.state.mode:
+            proven = False
+        if self.after:
+            self.after.published(stamp, proven)
+        elif proven and self.mode is self.work.state.mode:
             self.work.state.templates[self.name] = template_review.Approval(stamp, self.evidence_id)
 
     def commit(self):
@@ -118,8 +121,22 @@ class Saves:
             return await asyncio.shield(job.task)
         return self.recent.get(key)
 
-    async def require(self, name):
-        result = await self.result(name)
+    async def wait(self, work, names):
+        turn = work.state.order.current.get(None)
+        while waiting := {key: self.active[key] for key in names if key in self.active}:
+            work.waited.update(waiting)
+            if turn:
+                turn.release()
+            for name, job in waiting.items():
+                await self.require(name, job)
+            if turn:
+                await turn.acquire()
+
+    async def require(self, name, job):
+        self.check(name, await asyncio.shield(job.task))
+
+    @staticmethod
+    def check(name, result):
         if result and not result["saved"]:
             raise ApiError(409, "save_failed", f"Could not save {name}: {result['error']}. Submit the code again.")
 

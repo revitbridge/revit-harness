@@ -91,6 +91,7 @@ class Approved:
     fresh_autonomy: bool = False  # Like the first chat approval, this card precedes the renewed budget.
     monitor_notes: tuple[str, ...] = ()
     template_evidence: tuple[str, ...] = ()
+    monitor_fields: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -165,6 +166,7 @@ class MonitorQuestion:
     project: object
     mode: object
     fresh: dict | None
+    reply: dict
     answer: str | None = None
 
 
@@ -801,7 +803,8 @@ class Service:
         elif not reason and (not who or not who.strip()):
             raise ApiError(500, "approval_misconfigured", "Model card approval requires a person label.")
         audit = RunAudit(self.on_run, approval.monitor_notes if approval else (), p.card["spec"].get("task"),
-                         track_failures=self.track_failures, template_evidence=approval.template_evidence if approval else ())
+                         track_failures=self.track_failures, template_evidence=approval.template_evidence if approval else (),
+                         monitor_fields=approval.monitor_fields if approval else None)
         if batch and not reason:
             fresh = who == AUTONOMY_IDENTITY and approval and approval.fresh_autonomy
             return await self._execute_batch(thread, session, batch, who, fresh_autonomy=fresh, audit=audit)

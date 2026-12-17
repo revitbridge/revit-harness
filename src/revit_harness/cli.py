@@ -144,8 +144,10 @@ def _driving_options(commands):
                           "whose settings need them pasted once")
     mcp.add_argument("--monitor-budget", type=float, metavar="SECONDS", default=MONITOR_SECONDS,
                      help=f"base deadline per monitor attempt (default: {MONITOR_SECONDS} seconds)")
+    mcp.add_argument("--review-first", action="store_true",
+                     help="Wait for monitor review even for measured add-only changes.")
     mcp.add_argument("--review-every-call", action="store_true",
-                     help="Always request monitor review even for previously approved templates.")
+                     help="Require review before execution even for previously approved templates.")
     mcp.add_argument("--monitor-parallel", type=int, choices=range(1, 9), default=4, metavar="N",
                      help="maximum concurrent monitor reviews per process (1-8, default: 4)")
     mcp.add_argument("--auto-budget", type=int, metavar="N",

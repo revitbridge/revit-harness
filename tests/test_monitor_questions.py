@@ -65,19 +65,38 @@ async def test_malformed_monitor_never_approves(monitored, model, bad):
         assert not identities() and not host.granted_runs and len(model.requests) == 2
 
 
-async def test_long_review_fields_trim_once_per_reply(monitored, model):
+async def test_long_review_fields_survive_execution_and_trace(monitored, model):
     host = monitored()
-    host.grants.add("*")
-    model.turns.extend([reply(**dict(ASK, question="?" * 320)),
-                        reply(verdict="approve", reason="a" * 340, notes=["b" * 260, "second", "third", "fourth"])])
-    async with connect(host, accepting([])) as client:
-        held = await call(client, "call", **DERIVED)
-        assert held["question"] == "?" * 300
+    question, reason = "?" * 900, "a" * 2000
+    notes = [str(i) * 600 for i in range(6)]
+    model.turns.extend([reply(**dict(ASK, question=question, reason=reason, notes=notes)),
+                        reply(verdict="approve", reason=reason, notes=notes)])
+    async with connect(host) as client:
+        await unattended(client)
+        ids = card_ids(await call(client, "call", **DERIVED))
+        held = await call(client, "confirm", **ids, **AUTO)
+        assert held["question"] == question and held["monitor_reason"] == reason and held["monitor_notes"] == notes
         done = await call(client, "confirm", **card_ids(held), monitor_answer="As requested.")
-        assert done["monitor_reason"] == "a" * 300
-        assert done["monitor_notes"] == ["b" * 200, "second", "third"]
-        stats = (await call(client, "status"))["monitor"]
-        assert (stats["trimmed"], stats["approvals"], stats["reasks"]) == (2, 1, 0)
+        status = await call(client, "status")
+        for row in (done, Ledger().recent()[0], status["monitor_reviewed"][0], status["autonomy_runs"][0],
+                    status["unattended_report"]["runs"][0]):
+            assert row["monitor_reason"] == reason and row["monitor_notes"] == notes
+            assert row["monitor_question"] == question
+            assert row["monitor_ask"]["notes"] == notes and row["monitor_ask"]["reason"] == reason
+        stats = status["monitor"]
+        assert (stats["trimmed"], stats["approvals"], stats["reasks"]) == (0, 1, 0)
+        assert host.trace.rows[0]["monitor_reply"]["question"] == question
+        assert brief(model.requests[-1])["question"] == question
+        schema = model.requests[0]["tools"][0]["function"]["parameters"]
+        assert "maxLength" not in str(schema) and "maxItems" not in str(schema)
+
+
+def test_converted_question_is_one_whole_note():
+    notes = ["n" * 600] * 6
+    question = "x" * 890 + FAKE_KEY + "?"
+    review = monitor.Review.model_validate(dict(ASK, question=question, notes=notes),
+                                           context=monitor.Redactor(FAKE_KEY))
+    assert review.final().notes == [*notes, "x" * 890 + "[redacted]?"]
 
 
 async def test_missing_verdict_reasked_once(monitored, model):

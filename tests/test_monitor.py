@@ -65,7 +65,7 @@ def brief(request):
 
 
 @pytest.mark.parametrize("operation", ["relation", "select", "parameterize"])
-async def test_long_monitor_explanations_are_redacted_then_trimmed(monitored, model, operation):
+async def test_long_monitor_explanations_are_redacted_in_full(monitored, model, operation):
     host = monitored()
 
     def data(value):
@@ -78,18 +78,19 @@ async def test_long_monitor_explanations_are_redacted_then_trimmed(monitored, mo
 
     crossing = "x" * 490 + FAKE_KEY + "y" * 100
     parsed = monitor.REQUESTS[operation][0].model_validate(data(crossing), context=monitor.Redactor(FAKE_KEY))
-    assert parsed.model_dump() == data("x" * 490 + "[redacted]")
-    model.turns.extend(reply(**data(value)) for value in ("short", "x" * 600, ""))
+    assert parsed.model_dump() == data("x" * 490 + "[redacted]" + "y" * 100)
+    model.turns.extend(reply(**data(value)) for value in ("short", "x" * 3000, ""))
     async with host.h.bound():
-        for expected in ("short", "x" * 500):
+        for expected in ("short", "x" * 3000):
             answer, cause = await monitor.ask(operation, {"catalogue": []})
             assert cause is None and answer.model_dump() == data(expected)
+            assert host.trace.rows[-1]["monitor_reply"] == data(expected)
         assert await monitor.ask(operation, {"catalogue": []}) == (None, "malformed")
-    assert [r.get("trimmed", False) for r in host.trace.rows] == [False, True, False]
+    assert not any(r.get("trimmed") for r in host.trace.rows)
     schema = model.requests[0]["tools"][0]["function"]["parameters"]
     if operation != "relation":
         schema = schema["$defs"]["Pick" if operation == "select" else "Parameter"]
-    assert schema["properties"]["description" if operation == "parameterize" else "why"]["maxLength"] == 500
+    assert "maxLength" not in schema["properties"]["description" if operation == "parameterize" else "why"]
 
 
 async def test_roles_budget_first_derived_and_plain_write(monitored, model, tmp_path, revit):
@@ -323,7 +324,8 @@ async def test_reask_has_own_usage_and_one_execution(monitored, model, tmp_path,
     model.turns.extend([fail, reply(**APPROVE), reply(**REJECT)])
     async with connect(host, accepting([])) as client, connect(host) as other:
         assert (await call(client, "status"))["monitor"] == dict.fromkeys(
-            ["calls", "approvals", "rejections", "questions", "timeouts", "reasks", "trimmed", "median_ms", "max_ms", "skipped"], 0)
+            ["calls", "approvals", "rejections", "questions", "timeouts", "reasks", "trimmed", "median_ms", "max_ms",
+             "skipped", "after", "after_rejected"], 0)
         done = await call(client, "call", **DERIVED)
         assert done["monitor_reviewed"] and done["execution"]["success"]
         assert done["usage"][0]["calls"] == 2 and done["usage"][0]["output"] is None
@@ -338,7 +340,7 @@ async def test_reask_has_own_usage_and_one_execution(monitored, model, tmp_path,
         assert len(model.requests) == 3 and identities() == [IDENTITY]
         times = [r["ms"] for r in host.trace.rows]
         expected = dict(calls=3, approvals=1, rejections=1, questions=0, timeouts=int(failure == "timeout"), reasks=1,
-                        trimmed=0, median_ms=median(times), max_ms=max(times), skipped=0)
+                        trimmed=0, median_ms=median(times), max_ms=max(times), skipped=0, after=0, after_rejected=0)
         assert (await call(other, "status"))["monitor"] == expected
         assert (await call(client, "status", session_id=done["session_id"]))["monitor"] == expected
 

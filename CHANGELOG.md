@@ -4,6 +4,31 @@
 
 ### Changed
 
+- Under autonomy and grants for every change, fast add-only changes can
+  run after a verified rollback check and receive their monitor review
+  in the background. Use `--review-first` to opt out. Results explain
+  `review_first_because` or show the pending review. Status counts
+  `after` and `after_rejected`. Tool review waits at task end, and
+  `ran_before_review` lists runs needing the designer's decision.
+- MCP runs up to four monitor reviews concurrently by default. Set
+  `--monitor-parallel` from 1 to 8. Writes, including late form replies,
+  keep arrival order. A limit of 1 also serializes review with verification.
+  Status shows in-flight calls and uses cached connectivity during work.
+  Clients can wait for each result without polling.
+- Verified written runs return before parameterization and atomic publication.
+  Calls wait for the save outside the write lock. Tool review waits up to
+  the save deadline. Failed replacements leave installed versions callable.
+  Shutdown stops saves before rewrites.
+- Pending user tools can share one monitored batch. Eligible calls with
+  checks reuse an approved template for up to 19 consecutive calls. The
+  twentieth gets a fresh review. See `monitor_evidence_id`, the skipped
+  count and `--review-every-call`. Rejection and unavailability revoke
+  reuse across the card. Reviews refresh after intervening failures and
+  cancelled retries count against the retry limit.
+- Monitor reasons, questions, notes, selection and duplicate explanations and
+  parameter descriptions retain the complete redacted text. Length alone
+  never invalidates a reply. Traces include `monitor_reply`, and the ledger
+  and histories retain the review text. The `trimmed` counter stays at zero.
 - T75 filters proposed parameters by their literal sites and reports up
   to five dropped names and grounds in `parameterization_dropped`.
   `harness_code` completes missing base helper calls in `uses` and reports

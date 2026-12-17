@@ -1400,8 +1400,8 @@ async def _proposal(args, session, request, *, client_options, infer, fingerprin
     if lineage:
         request["name"] = request["name"] or lineage
     if target is not None:
-        if work and target.casefold() in work.host.saves.active:
-            await work.host.saves.require(target)
+        if work:
+            await work.host.saves.wait(work, {target.casefold()})
         try:
             replacement, _, _ = await asyncio.to_thread(evolution.extension_target, revit, target, request["name"],
                                                         request["parameters"], allow_single=active_replacement)
@@ -1681,6 +1681,8 @@ async def save(revit, spec: CodeSpec, *, execution=None, probes=(), author_templ
         result["scene_default"] = defaults
     if job and stamp and job.evidence_id and outcome in ("applied", "nothing_to_add"):
         await job.remember(spec, stamp)
+    elif job and stamp and job.after:
+        job.after.published(stamp, False)
     if registry is not None:
         event = "replaced" if spec.replacement else "single_use" if result.get("single_use") else "saved"
         registry.changes.append({"event": event, "name": saved.name, "state": "stored",

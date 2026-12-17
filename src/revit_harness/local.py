@@ -18,17 +18,18 @@ from revit_harness.document_changes import execution_ledger
 from revit_harness.direct_reads import DirectReaderStore
 from revit_harness.new_tools import NewTools
 from revit_harness.ports import bound_writes
-from revit_harness.read_client import ObservedClient, before_background_dry_run, current_wait
+from revit_harness.read_client import ObservedClient, before_background_dry_run, current_wait, review_dry_run
 from revit_harness.revit_dialogs import Dialogs
 from revit_harness.confirm_reads import ConfirmReads
 
 
-class _GeneralizeLedger:
-    def __init__(self, ledger):
+class _DryRunLedger:
+    def __init__(self, ledger, action):
         self.ledger = ledger
+        self.action = action
 
     def append(self, record):
-        return self.ledger.append({**record, "action": "generalize_dry_run"})
+        return self.ledger.append({**record, "action": self.action})
 
 
 class LocalRevit:
@@ -104,7 +105,11 @@ class LocalRevit:
         return await checking.check_code(await self.client(), code, parameters)
 
     async def dry_run_code(self, code: str, parameters: list) -> dict:
-        ledger = _GeneralizeLedger(self.ledger) if before_background_dry_run.get() else self.ledger
+        ledger = self.ledger
+        if review_dry_run.get():
+            ledger = _DryRunLedger(ledger, "review_dry_run")
+        elif before_background_dry_run.get():
+            ledger = _DryRunLedger(ledger, "generalize_dry_run")
         return await dry_run.dry_run_code(await self.client(), code, parameters, ledger=ledger,
                                           host=self.host, scope=self.scope)
 

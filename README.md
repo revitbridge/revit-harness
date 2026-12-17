@@ -315,6 +315,9 @@ milliseconds and input, output, cache-read and cache-write tokens. Unknown
 counts are JSON null. Failed or interrupted calls carry `"failed": true` in
 the trace and can have a row without an engine usage event. MCP model and
 structured-call timing rows carry the server's `route` (`direct` or `delegate`).
+Monitor rows include the full redacted `monitor_reply`. Reasons, questions,
+notes and explanations have no harness length limit. The status counter
+`trimmed` remains zero. The brief and the model's output budget still apply.
 
 Each model row also says how much of the reply was thinking. `reasoning` is the
 provider's own count of reasoning tokens
@@ -1358,7 +1361,7 @@ The owner sets the mode when registering the server.
 
 | `--confirm` | Approval for `harness_call` writes and `harness_confirm` proposals |
 | --- | --- |
-| `ask` (default) | The client shows the tool, an indented line per parameter and a labeled task when present. String values appear in double quotes, followed by any unit and server annotation. Choosing **Execute once** or an offered grant executes the change. If the client cannot show a form or answers it unseen (a non-accept reply in under two seconds), the direct route defaults to approval in chat. The harness skips later card prompts on that connection after an unseen reply. The calling agent relays approval and the harness cannot verify a person typed it. Use `--no-chat-approval` to refuse writes when no form is shown. With chat grants and a configured monitor, direct ask mode enables autonomy by default (`--no-autonomy` disables it), records runs as `agent:mcp-autonomy` and requires monitor approval for the first card, each renewal and later changes except eligible calls to approved templates. At save time the harness can turn literals into parameters after verifying C# token equality at their defaults and repeating sandbox and compile checks. A decline, cancellation, timeout or unavailable prompt leaves the card pending. |
+| `ask` (default) | The client shows the tool, an indented line per parameter and a labeled task when present. String values appear in double quotes, followed by any unit and server annotation. Choosing **Execute once** or an offered grant executes the change. If the client cannot show a form or answers it unseen (a non-accept reply in under two seconds), the direct route defaults to approval in chat. The harness skips later card prompts on that connection after an unseen reply. The calling agent relays approval and the harness cannot verify a person typed it. Use `--no-chat-approval` to refuse writes when no form is shown. With chat grants and a configured monitor, direct ask mode enables autonomy by default (`--no-autonomy` disables it), records runs as `agent:mcp-autonomy` and applies monitor review to the first card, renewals and later changes, subject to the approved-template and measured add-only rules below. At save time the harness can turn literals into parameters after verifying C# token equality at their defaults and repeating sandbox and compile checks. A decline, cancellation, timeout or unavailable prompt leaves the card pending. |
 | `auto` | Eligible structured writes with stated values use the server budget. The harness checks types, Revit choices and the exclusion list. Model cards and structured writes with derived values receive `lean_needs_person`. |
 | `client` | The owner configures the client to prompt the designer before every `harness_call` and `harness_confirm`. The harness receives no per-card review from that prompt. Model cards and structured writes with derived values receive `lean_needs_person`. |
 | `never` | The server displays cards and refuses their execution. Direct built-in reads are available. |
@@ -1574,7 +1577,7 @@ the available mode. The ticket stays valid.
 
 - **Ask** keeps card approval forms and falls back to personal approval
   in chat when needed.
-- **Unattended** requires monitor approval for changes. The agent cannot
+- **Unattended** uses monitor review for changes. The agent cannot
   save with unverified writes. Read the short defaults guide with
   `harness_tools({"kind":"guides","names":["defaults"]})`. Apply the
   defaults without asking and list those used and any assumptions in the
@@ -1589,11 +1592,31 @@ monitor-approved user template on the same connection and mode ticket.
 Only tools pending designer review qualify. The version, file digest and
 helper pins must match. An approved written run qualifies when the saved
 defaults reproduce its code. Derived values, other careful code, previous
-failures on the document and every twentieth use require review. Every
-entry must qualify to skip a batch review. The result identifies the
+failures on the document and an unavailable or rejected review require a
+fresh review. 19 calls in a row may skip; the twentieth is reviewed and
+resets the count. Every entry must qualify to skip a batch review. The result identifies the
 approving run with `monitor: "template_approved"` and `monitor_evidence_id`.
 These calls still spend grant capacity. Check `harness_status.monitor.skipped`
 for the count. The owner can disable reuse with `mcp --review-every-call`.
+
+In unattended mode or under a grant for every change, the harness may
+run a fast add-only change before review. The caller cannot request it.
+The harness checks the combined code, dry-runs the exact change, verifies
+rollback and compares the additions with `expect`. The dry run must take
+less than a third of the median review time, or less than five seconds
+until three reviews have completed. Personal approvals, batches, replacements
+and careful code are ineligible. Three unfinished reviews of the same code
+force the next review to finish before that write. Results show
+`monitor: "after"` and `review_state` or explain `review_first_because`.
+The owner can require review first with `mcp --review-first`. The stricter
+`--review-every-call` also disables template reuse.
+
+At task end call `harness_review_tools`, then check `harness_status`.
+The monitor counters include `after` and `after_rejected`. A rejected or
+unfinished review leaves the change in place. The next result carries a
+notice. Show the designer `ran_before_review` in the unattended report.
+They can keep the change, undo it in Revit or request a separately approved
+change to remove the listed elements.
 
 The owner can repeat `mcp --unattended-client NAME`. A matching client
 starts unattended with `mode_by: "owner:policy"` and gets no question.

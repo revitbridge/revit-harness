@@ -182,7 +182,9 @@ async def test_conversation_requires_expect_before_code_or_review(server, compil
                               review="approve", review_reason="The designer asked to remove this specific item.")
         assert reviewed["agent_reviewed"] and reviewed["execution"]["success"]
         observed.clear()
-        held = await call(client, "code", **ARGS, expect=EXPECT)
+        # The first tool may still be visible in the saving catalogue.
+        considered = [*ARGS["considered"], "drop_marked: removes levels and cannot label their count"]
+        held = await call(client, "code", **dict(ARGS, considered=considered), expect=EXPECT)
         assert held["code"] == "agent_review_required" and held["monitor_cause"] == "not_configured"
         done = await call(client, "confirm", session_id=held["session_id"], card_id=held["card"]["card_id"],
                           review="approve", review_reason="This code uses the requested levels and label.")

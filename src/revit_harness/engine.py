@@ -21,7 +21,7 @@ from revit_harness.cards import CodeSpec, OpenViewSpec, positive_zeros, single_c
 from revit_harness.code_checks import CountedCode, changed_instead, failure_fingerprint
 from revit_harness.context import parse_context
 from revit_harness.direct_reads import BuiltinStore, reserve_direct_run, retire_token
-from revit_harness.document_changes import UNSUPPORTED, append_batch_record, document_state, state_evidence
+from revit_harness.document_changes import UNSUPPORTED, append_batch_record, document_changes, document_state, state_evidence
 from revit_harness.call_timing import set_stage, timed
 from revit_harness.errors import ApiError, ProjectCheckError, revit_unreachable, turn_in_progress
 from revit_harness.events import Event
@@ -50,10 +50,11 @@ class RunAudit:
     track_failures: bool = False
     fingerprint: str | None = None
     template_evidence: tuple[str, ...] = ()
+    monitor_fields: dict | None = None
 
     def review_fields(self, batch):
         if not self.template_evidence:
-            return {}
+            return self.monitor_fields or {}
         index = batch["index"] - 1 if batch else 0
         return {"monitor": "template_approved", "monitor_evidence_id": self.template_evidence[index]}
 
@@ -786,6 +787,15 @@ class Harness:
                 if after is UNSUPPORTED:
                     after = None
                 self.ports.writes.after_write(after)
+                if (review.get("monitor") == "after" and after and state and after.same_document(state)
+                        and after.change_seq > state.change_seq):
+                    try:
+                        journal = await document_changes(client, state.change_seq, after, self.ports.writes)
+                        if journal and journal.complete and journal.same_project(after) and not any(
+                                change.truncated for change in journal.changes):
+                            execution["created_ids"] = sorted({i for change in journal.changes for i in change.added})
+                    except Exception:
+                        pass  # The receipt still carries the IDs returned by the write.
             elif failed_check:
                 audit = replace(audit, fingerprint=await failure_fingerprint(client, spec.snapshot_document_id))
             if mismatch:

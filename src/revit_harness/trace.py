@@ -269,6 +269,12 @@ class CallTrace(ports.MemoryCallLog):
             except Exception:
                 pass
 
+    def review_threshold(self):
+        with self._record_lock:
+            times = [r["ms"] for r in self.rows if r.get("operation") == "review"
+                     and r.get("outcome") in ("approve", "reject", "ask")]
+        return median(times) / 3000 if len(times) >= 3 else 5
+
     def monitor_status(self):
         """All connections share these per-attempt rows, even without a trace file."""
         with self._record_lock:
@@ -279,7 +285,7 @@ class CallTrace(ports.MemoryCallLog):
                 "rejections": sum(r.get("outcome") == "reject" for r in rows),
                 "timeouts": sum(r.get("outcome") == "timeout" for r in rows),
                 "reasks": sum(r.get("attempt") == 2 for r in rows),
-                "trimmed": sum(bool(r.get("trimmed")) for r in rows),
+                "trimmed": 0,  # Retained for clients of the original status schema.
                 "median_ms": median(times) if times else 0, "max_ms": max(times, default=0)}
 
     def record_phases(self, report):

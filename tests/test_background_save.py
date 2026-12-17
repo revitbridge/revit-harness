@@ -65,7 +65,7 @@ async def test_confirm_returns_before_save_and_call_waits(monitored, monkeypatch
 
 
 async def test_saving_preview_pending_duplicate_relation_and_wait(monitored, monkeypatch, compiling):
-    host = monitored()
+    host = monitored(monitor_budget=.05)
     release = asyncio.Event()
     compared = []
 
@@ -85,7 +85,6 @@ async def test_saving_preview_pending_duplicate_relation_and_wait(monitored, mon
         assert row["state"] == "saving" and row["pending_review"]
         pending = await call(client, "review_tools")
         assert pending["still_pending"] == [NAME] and pending["tools_to_review"][0]["state"] == "saving"
-        assert (await call(client, "code", **REQUEST))["code"] == "name_taken"
         other = dict(REQUEST, name="different_label")
         assert (await call(client, "code", **other))["code"] == "duplicate_code"
         assert NAME in compared
@@ -95,6 +94,7 @@ async def test_saving_preview_pending_duplicate_relation_and_wait(monitored, mon
         release.set()
         stored, = (await lookup)["tools"]
         assert stored["state"] == "stored" and "x" in [p["name"] for p in stored["parameters"]]
+        assert (await call(client, "code", **REQUEST))["code"] == "name_taken"
 
 
 async def test_different_names_save_concurrently_outside_write_lock(monitored, compiling, monkeypatch):
