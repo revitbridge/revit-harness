@@ -25,6 +25,12 @@ NOTICE = "A tool now exists for work you ran as code. Call it with harness_call 
 UNVERIFIED = "It has not been run yet; give expect on its first call."
 
 
+@pytest.fixture(autouse=True)
+def enabled_discovery(monkeypatch):
+    # Keep exercising the dormant implementation with its feature switch enabled.
+    monkeypatch.setattr(discovery, "DISCOVER_REPEATS", True)
+
+
 def wall(i):
     return dict(CODE, code=CODE["code"].replace("XYZ.BasisX", f"XYZ.BasisX * {i}"))
 

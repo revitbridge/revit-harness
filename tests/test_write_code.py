@@ -847,13 +847,16 @@ async def test_the_code_and_review_tools_have_flat_schemas_and_name_wrong_argume
             assert tool.annotations.destructive_hint is True and tool.annotations.read_only_hint is False
         assert list(code.input_schema["properties"]) == ["task", "context", "code", "name", "description", "considered",
                                                          "parameters", "session_id", "expect", "replaces", "single_use", "probe",
-                                                         "on_generalizing", "uses", "derived", "wait", "after", "prepare"]
-        assert code.input_schema["required"] == ["task", "code"]
+                                                         "on_generalizing", "uses", "derived", "rows", "rows_from", "verify", "wait", "after", "prepare",
+                                                         "repairs", "abandon"]
+        assert code.input_schema["if"] == {"required": ["abandon"]}
+        assert code.input_schema["else"]["required"] == ["task", "code"]
         assert list(review.input_schema["properties"]) == ["keep", "discard", "retry", "accept_generalized",
                                                           "review_ticket", "designer_reply"]
         wrong = await call(client, "code", task="secret words", snippet="x")
         assert wrong["code"] == "invalid_arguments" and "secret words" not in str(wrong)
-        assert "unknown field: snippet" in wrong["text"] and "missing field: code, description, considered" in wrong["text"]
+        assert "unknown field: snippet" in wrong["text"] and "missing field: code" in wrong["text"]
+        assert "missing field: code, description" not in wrong["text"]
         typed = await call(client, "review_tools", keep="label_level_count")
         assert "wrong type or value in: keep" in typed["text"]
         assert (await call(client, "code", **{**ARGS, "session_id": "nope"}))["code"] == "unknown_session"

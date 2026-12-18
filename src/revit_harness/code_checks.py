@@ -1,5 +1,6 @@
 """Count expectations on an approved code or user tool call, including its single ledger record."""
 from collections import Counter
+from dataclasses import replace
 
 from revit_bridge.execution import document_info
 from revit_bridge.snapshot.query import CATEGORY_RE
@@ -8,7 +9,8 @@ from revit_bridge.validators import Check, ValidationReport, ValidatorError, get
 from revit_harness.cards import Added, Deleted
 from revit_harness.call_timing import ExecutionTiming
 from revit_harness.document_changes import document_changes, document_state
-from revit_harness.read_client import ClientAdapter, StampedClient
+from revit_harness.loop_results import confirm_loop, guarded_loop, is_loop
+from revit_harness.read_client import ClientAdapter, StampedClient, _CountSample, count_query
 
 
 def expected_counts(spec):
@@ -96,13 +98,15 @@ def change_counts(raw):
 class CountedCode(ClientAdapter):
     """Wrap only the approved dispatch. Probes use the same verified client as the body."""
 
-    def __init__(self, client, spec):
+    def __init__(self, client, spec, *, loops=False):
         super().__init__(client)
         self.spec = spec
         self.configs = expected_counts(spec)
         self.report = None
         self.error = None
         self.pack_dispatch = False
+        self.loops = loops
+        self.loop_fields = {}
 
     def pack_consumed(self):
         # run_pack sends its one rendered body immediately after consuming the token.
@@ -120,6 +124,10 @@ class CountedCode(ClientAdapter):
             gate.dispatching = False
         try:
             before = [await validator.before(self.client, self.spec, cfg) for cfg in self.configs]
+            queries = []
+            if self.loops and before and ("TryEach" in code or "created" in code and "failed" in code):
+                queries = [await count_query(self.spec, cfg) for cfg in self.configs]
+                code = guarded_loop(code, queries, self.configs, before)
         except Exception as exc:
             self.error = "validator_before_failed"
             raise ValidatorError("Could not read the starting category counts. No code ran.") from exc
@@ -128,12 +136,38 @@ class CountedCode(ClientAdapter):
         reply = await self.client.send_code(code, *args, **kwargs)
         if not reply.success:
             return reply
+        counts = None
+        if queries and isinstance(reply.result, dict) and "HarnessLoopCounts" in reply.result:
+            counts = reply.result["HarnessLoopCounts"]
+            if reply.result.get("RolledBack") is True:
+                self.loop_fields["rolled_back"] = True
+            reply = replace(reply, result=reply.result.get("Value"))
+        loop = self.loops and is_loop(reply.result)
+        allowance = len(reply.result["failed"]) if loop else 0
+        if loop:
+            from revit_harness.board import MAP_WARNINGS
+
+            if self.loop_fields.get("rolled_back"):
+                self.loop_fields["failed"] = reply.result["failed"]
+            else:
+                self.loop_fields = await confirm_loop(self.client, self.spec.snapshot_document_id, reply.result)
+            if MAP_WARNINGS:
+                warned = reply.result.get("warned")
+                self.loop_fields["warned"] = warned if isinstance(warned, list) else []
+            else:
+                # Earlier loop bodies may still include warnings in the nested result.
+                reply.result.pop("warned", None)
+        if not self.configs:
+            return reply
         checks, rows = [], []
-        for cfg, baseline in zip(self.configs, before):
+        for i, (cfg, baseline) in enumerate(zip(self.configs, before)):
             try:
-                report = await validator.after(self.client, self.spec, cfg, baseline, reply.result)
+                reader = self.client if counts is None else _CountSample(queries[i], counts[i])
+                report = await validator.after(reader, self.spec, cfg, baseline, reply.result)
                 actual = report.after["delta"]
                 check, = report.checks
+                if 0 < cfg["expected"] - actual <= allowance:
+                    check = Check(name=check.name, passed=True, detail=f"{check.detail}, {allowance} failed rows")
             except Exception:
                 # The write happened. Never retry it or turn a missing sample into a zero.
                 actual = None
@@ -149,6 +183,8 @@ class CountedCode(ClientAdapter):
         return reply
 
     def verdict(self, success, validation=None):
+        if not self.configs:
+            return {}
         if self.report is not None:
             report = self.report
             if validation is not None:
@@ -179,4 +215,4 @@ class CountedLedger:
         verdict = self.client.verdict(record["success"], record.get("validation"))
         if report := verdict.get("validation"):
             verdict["validation"] = report.model_dump()
-        return self.ledger.append({**record, **verdict})
+        return self.ledger.append({**record, **verdict, **self.client.loop_fields})

@@ -153,11 +153,11 @@ async def test_planning_guide_is_short_and_on_demand(server, model):
         assert "together" in guide["rules"][0]
         assert any("in order" in rule and "dependent work" in rule for rule in guide["rules"])
         assert any("prepare: true" in rule and "expect" in rule for rule in guide["rules"])
-        for word in ("needs", "prepare: true", "for all storeys", "LevelElements", "CopyToLevel", "TopsNotAtALevel",
+        for word in ("needs", "prepare: true", "one kind per call", "LevelElements", "CopyToLevel", "TopsNotAtALevel",
                      "wait: false", "after", "harness_state",
                      "wait_s", "harness_result", "expect", "review_s", "write_s_per_entry", "synchronously",
-                     "two or more", "write order", "second per entry", "built-in creating tools",
-                     "do not spend the grant", "500"):
+                     "two or more", "write order", "second per entry", "rows_from",
+                     "builtin_left", "grant_left", "500"):
             assert word in " ".join(guide["rules"])
         assert "planning" in (await call(client, "status"))["guides_read"]
     assert not model.requests

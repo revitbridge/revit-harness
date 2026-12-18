@@ -32,7 +32,7 @@ STOREY = {"LevelElements", "CopyToLevel", "TopsNotAtALevel"}
 ORIGINAL = set("ArcOf AreaM2 ById CurveInfo DuplicateType Ft IdOf LevelByName LocationCurve LoopFrom LoopOf "
                "MaterialByName Mm OffsetLoop Pt SetSingleLayer TypeByName WallLines".split())
 VERSIONS = {"SetSingleLayer": 2, "OffsetLoopEach": 5, "OffsetLoopEachOn": 4, "UnionStatus": 8, "OuterBoundary": 7, "LinkedElements": 2,
-            "CircuitLoops": 2, "PlanFootprint": 2, "RoomLoops": 2, "BoundaryOffsetsMm": 3}
+            "CircuitLoops": 2, "PlanFootprint": 2, "RoomLoops": 2, "BoundaryOffsetsMm": 3, "TryEach": 2}
 ROOM_REFERENCE = dict(referenceM2=100.0, levelId=23, exteriorIds=list(range(101, 115)), width=200 / 304.8,
                       verticesMm=[[0, 0], [10000, 0], [10000, 10000], [0, 10000]])
 
@@ -50,6 +50,7 @@ def test_monitor_effects_cover_every_shipped_model_edit():
         ("CircuitLoops", 2): {"write", "delete"},
         ("CopyBy", 1): {"write"},
         ("CopyToLevel", 1): {"write"},
+        ("TryEach", 2): {"write"},
         ("DuplicateType", 1): {"write"},
         ("MoveBy", 1): {"write"},
         ("SetLocationCurve", 1): {"write"},
@@ -87,6 +88,149 @@ def test_published_v1_bodies_have_not_changed():
         "e02b91d3b7f8799f83dca0c6fbb099f6a1935aa905f889b282e58fbd4a1d3f9b")
 
 
+def test_is_created_is_the_fixed_creation_check():
+    from scripts import check_helpers
+
+    item = ITEMS["IsCreated"]
+    assert item.signature == "bool IsCreated(Element e)"
+    assert item.summary == "True when Revit returned a valid element. The fixed check for a created element."
+    assert item.body == item.signature + "\n{\n  return e != null && e.IsValidObject;\n}"
+    assert hashlib.sha256(item.body.encode()).hexdigest() == SHIPPED_BODIES["IsCreated", 1]
+    probe = check_helpers.request("IsCreated", "doc-1")
+    assert "IsCreated(" in probe["code"] and "!IsCreated(null)" in probe["code"]
+    assert helpers.catalogue.resolve(["TryEach"]) == (item, ITEMS["TryEach"])
+
+
+def test_try_each_isolates_rows_and_records_hosts_without_mapping_warnings():
+    from scripts import check_helpers
+
+    item = ITEMS["TryEach"]
+    assert item.signature == "Dictionary<string, object> TryEach<T>(Document d, IList<T> rows, Func<T, Element> make)"
+    assert item.needs == ["IsCreated"]
+    for phrase in ("sub-transaction per row", "valid element", "roll back", "list failed rows", "make", "throw"):
+        assert phrase in item.summary
+    body = item.body
+    assert hashlib.sha256(body.encode()).hexdigest() == SHIPPED_BODIES["TryEach", 2]
+    assert body.count("catch") == 1 and "Regenerate" not in body and "BoundingBox" not in body
+    assert "BuiltInCategory" not in body
+    assert body.index("d.GetWarnings()") < body.index("new SubTransaction(d)") < body.index("make(row)")
+    assert "IsValidObject" not in body and "element == null" not in body
+    assert body.index("make(row)") < body.index("!IsCreated(element)") < body.index(".Commit()") < body.index("created.Add(")
+    assert body.index("catch") < body.index(".RollBack()") < body.rindex("d.GetWarnings()")
+    assert "// Off by the owner's decision (2026-12-18): warnings are not mapped to rows." in body
+    active = re.sub(r"//.*", "", body)
+    assert all(token not in active for token in ("GetWarnings", "WarningKey", "indices", "warned"))
+    for token in ("TransactionStatus.Started", "TransactionStatus.Committed", "FamilyInstance", ".Host",
+                  "FAMILY_HOSTING_BEHAVIOR", '"wall", "floor", "ceiling", "roof", "face"', "GetFailingElements",
+                  "GetFailureDefinitionId", "GetDescriptionText", "not_created", "exception", "row.ToString()"):
+        assert token in body
+    probe = check_helpers.request("TryEach", "doc-1")
+    assert all(word in probe["code"] for word in ("return null", "throw", "GetElement", "TryEach"))
+    assert '!result.ContainsKey("warned")' in probe["code"]
+
+
+def test_try_each_executes_with_nested_rollback_and_warning_standins(tmp_path):
+    from revit_harness.loop_results import guarded_loop
+
+    # Run the actual generated C# with reversible edits and no Revit assemblies.
+    make = helpers.Source("", helpers.catalogue.resolve(["TryEach"])).code + """
+if (ordinary) return new { HarnessLoopCounts = new[] { 99 } };
+return TryEach(document, new[] { 1, 2, 3, 4, 5 }, i => {
+    document.Ids.Add(i);
+    if (i == 2) return null;
+    if (i == 3) throw new InvalidOperationException("wrong level");
+    if (i == 4) return new Element(i) { IsValidObject = false };
+    return new FamilyInstance(i);
+});"""
+    queries = ["return document.Ids.Count;", "return 1;"]
+    def guarded(second):
+        return guarded_loop(make, queries, [{"expected": 5}, {"expected": second}], [{"count": 0}, {"count": 0}])
+
+    program = """
+using System;
+using System.Linq;
+using System.Collections.Generic;
+using System.Text.Json;
+var document = new Document();
+object Run(bool ordinary) {
+// RUN
+}
+object Reject(bool ordinary) {
+// REJECT
+}
+object WithWarnings(bool ordinary) {
+// WITH_WARNINGS
+}
+JsonElement Data(object result) => JsonSerializer.SerializeToElement(result);
+var rejected = Data(Reject(false));
+if (!rejected.GetProperty("RolledBack").GetBoolean() || document.Ids.Any()) throw new Exception("second count");
+var run = Data(Run(false)).GetProperty("Value");
+var failed = run.GetProperty("failed");
+if (!document.Ids.SequenceEqual(new[] { 1, 5 }) || failed.GetArrayLength() != 3 ||
+    failed[0].GetProperty("check").GetString() != "not_created" ||
+    failed[1].GetProperty("error").GetString() != "wrong level" ||
+    failed[2].GetProperty("index").GetInt32() != 3 ||
+    failed[2].GetProperty("check").GetString() != "not_created" ||
+    run.GetProperty("hosted")[0].GetProperty("hosting").GetString() != "face" ||
+    run.TryGetProperty("warned", out _) || document.WarningReads != 0)
+    throw new Exception("incorrect row evidence");
+if (!Data(Run(true)).TryGetProperty("Value", out var payload) ||
+    payload.GetProperty("HarnessLoopCounts")[0].GetInt32() != 99) return 1;
+document = new Document();
+var warned = Data(WithWarnings(false)).GetProperty("warned");
+if (document.WarningReads != 2 || warned.GetArrayLength() != 1 || warned[0].GetProperty("index").GetInt32() != 4)
+    throw new Exception("incorrect warning mapping when re-enabled");
+return 0;
+class Document {
+    public List<int> Ids = new();
+    public int WarningReads;
+    public IEnumerable<FailureMessage> GetWarnings() {
+        WarningReads++;
+        return Ids.Prepend(1).Distinct().Select(i => new FailureMessage(i));
+    }
+}
+record ElementId(long Value);
+record FailureMessage(int Id) {
+    public (Guid Guid, int Code) GetFailureDefinitionId() => (Guid.Empty, 0);
+    public ElementId[] GetFailingElements() => new[] { new ElementId(Id), new ElementId(77) };
+    public string GetDescriptionText() => "same warning text";
+}
+enum BuiltInParameter { FAMILY_HOSTING_BEHAVIOR }
+class Element {
+    public ElementId Id;
+    public bool IsValidObject = true;
+    public Element(int id) { Id = new ElementId(id); }
+}
+class FamilyInstance : Element {
+    public FamilyInstance(int id) : base(id) {}
+    public Element Host => new Element(10);
+    public FamilyInstance Symbol => this;
+    public FamilyInstance Family => this;
+    public FamilyInstance get_Parameter(BuiltInParameter p) => this;
+    public int AsInteger() => 5;
+}
+enum TransactionStatus { Initial, Started, RolledBack, Committed }
+class SubTransaction : IDisposable {
+    Document doc;
+    int start;
+    TransactionStatus status;
+    public SubTransaction(Document d) { doc = d; }
+    public TransactionStatus Start() { start = doc.Ids.Count; return status = TransactionStatus.Started; }
+    public TransactionStatus GetStatus() => status;
+    public TransactionStatus Commit() => status = TransactionStatus.Committed;
+    public TransactionStatus RollBack() {
+        doc.Ids.RemoveRange(start, doc.Ids.Count - start);
+        return status = TransactionStatus.RolledBack;
+    }
+    public void Dispose() { if (status == TransactionStatus.Started) throw new Exception("open scope"); }
+}
+"""
+    # Only the test's second copy restores the commented warning code.
+    with_warnings = re.sub(r"(?m)^( *)// (?!Off by the owner)", r"\1", make)
+    program = program.replace("// RUN", guarded(3)).replace("// REJECT", guarded(0))
+    compile_standins(tmp_path, program.replace("// WITH_WARNINGS", with_warnings))
+
+
 def test_geometry_helpers_have_pinned_v1_bodies_and_rollback_checks():
     from scripts import check_helpers
 
@@ -96,11 +240,12 @@ def test_geometry_helpers_have_pinned_v1_bodies_and_rollback_checks():
     experimental = {"ElementSolids", "LinkedElements", "UnionStatus", "OuterBoundary", "PlanFootprint", "LoopRoles",
                     "SlabRegions"}
     previous = set(ITEMS) - set(check_geometry_helpers.CHECKS)
-    assert previous == ORIGINAL | names | loops | experimental | STOREY == set(check_helpers.CHECKS)
+    creation = {"IsCreated", "TryEach", "HostWallAt"}
+    assert previous == ORIGINAL | names | loops | experimental | STOREY | creation == set(check_helpers.CHECKS)
     bodies = "".join(helpers.catalogue.versions[name, 1].body for name in sorted(names))
     assert hashlib.sha256(bodies.encode()).hexdigest() == (
         "7df8b8c491ffaf6143fac5528914479a7fb13eafa460f519689ef3a0c0110d5e")
-    for name in names | loops | experimental | STOREY:
+    for name in names | loops | experimental | STOREY | creation:
         request = check_helpers.request(name, "doc-1", ROOM_REFERENCE)
         source = helpers.Source(request["code"], helpers.catalogue.resolve(request["uses"]))
         assert request["probe"] and source.pins[name] == VERSIONS.get(name, 1)

@@ -265,7 +265,47 @@ foreach (var level in levels)
 if (lower == null)
     return new { checkDoc, value = new { skip = "Need two distinct levels with elements on the lower level." } };
 """
+HOST_TIMING = """
+var sample = new FilteredElementCollector(document).OfClass(typeof(Wall)).Cast<Wall>()
+    .Where(w => (w.Location as LocationCurve)?.Curve?.IsBound == true).Take(500).ToList();
+if (sample.Count < 500) return new { checkDoc, value = new { skip = "Need 500 walls with bounded curves." } };
+var walls = sample.GroupBy(w => w.LevelId.Value).ToDictionary(g => g.Key, g => g.ToList());
+var points = sample.Select(w => new { id = w.Id, level = w.LevelId.Value,
+    point = ((LocationCurve)w.Location).Curve.Evaluate(0.5, true) }).ToList();
+var started = DateTime.UtcNow;
+int found = 0;
+foreach (var item in points)
+    if (HostWallAt(walls, item.level, item.point, "sample") != null) found++;
+var split = DateTime.UtcNow;
+foreach (var item in points)
+    if (document.GetElement(item.id) != null) found++;
+var value = new { hostWallAtMs = (split - started).TotalMilliseconds,
+                  getElementMs = (DateTime.UtcNow - split).TotalMilliseconds, found };
+"""
+
 CHECKS = {
+    "HostWallAt": ("""var level = new FilteredElementCollector(document).OfClass(typeof(Level)).Cast<Level>().First();
+var start = new XYZ(0, 0, 0);
+var wall = Wall.Create(document, Line.CreateBound(start, new XYZ(10, 0, 0)), level.Id, false);
+var walls = new Dictionary<long, List<Wall>> { [level.Id.Value] = new List<Wall> { wall } };
+var value = HostWallAt(walls, level.Id.Value, new XYZ(5, 0, 0), level.Name).Id == wall.Id;""", [], True),
+    "IsCreated": ("var value = IsCreated(Level.Create(document, 1001.0)) && !IsCreated(null);", [], True),
+    "TryEach": ("""var ids = new List<ElementId>();
+var result = TryEach(document, new[] { 1, 2, 3, 4 }, i => {
+    var level = Level.Create(document, 1000.0 + i);
+    ids.Add(level.Id);
+    if (i == 2) return null;
+    if (i == 3) throw new InvalidOperationException("wrong level");
+    return level;
+});
+var failed = (List<Dictionary<string, object>>)result["failed"];
+var value = (int)result["rows"] == 4 && ids.Count == 4 && !result.ContainsKey("warned") &&
+    ((List<object>)result["hosted"]).Count == 0 &&
+    ((List<long>)result["created"]).SequenceEqual(new[] { ids[0].Value, ids[3].Value }) &&
+    ids.Select(id => document.GetElement(id) != null).SequenceEqual(new[] { true, false, false, true }) &&
+    failed.Count == 2 && (string)failed[0]["check"] == "not_created" && (int)failed[0]["index"] == 1 &&
+    (string)failed[1]["row"] == "3" && (string)failed[1]["check"] == "exception" &&
+    (string)failed[1]["error"] == "wrong level";""", [], True),
     "LevelElements": (STOREY + """var value = members.Distinct().Count() == members.Count &&
     members.Select(id => document.GetElement(id)).All(e => e != null && !e.ViewSpecific &&
         !(e is Level || e is Grid || e is View || e is IndependentTag));""", [], True),
@@ -550,7 +590,8 @@ var t = TilingCheck(r.parts,r.outline);
 var overlapsM2 = r.parts.SelectMany((a,i) => r.parts.Skip(i+1)
     .Select(b => RegionBoolean(a,b,"intersect").Sum(l => LoopAreaM2(l,XYZ.BasisZ)))).ToArray();
 var value = new { shared, t.tiles, t.areasM2, t.outlineM2, t.uncoveredM2, t.outsideM2, overlapsM2 };"""
-EXTRA = {"footprint_sections": (SECTIONS, ["PlanFootprint"], True),
+EXTRA = {"host_timing": (HOST_TIMING, ["HostWallAt"], "host_timing"),
+         "footprint_sections": (SECTIONS, ["PlanFootprint"], True),
          "non_overlapping_slabs": (SLABS, ["CircuitLoops", "BoundaryOffsetsMm", "SlabRegions", "Mm",
                                           "TilingCheck", "RegionBoolean", "LoopAreaM2"], "slabs")}
 SETUP = {"room_reference": (REFERENCE, ["CircuitLoops", "FaceLoops", "OffsetLoop", "Mm"], "reference")}
@@ -846,6 +887,11 @@ def figure_difference(value, to):
 
 
 def difference(actual, expected, path="value"):
+    if path == "value" and expected == "host_timing":
+        if (isinstance(actual, dict) and actual.get("found") == 1000
+                and all(number(actual.get(k)) and actual[k] >= 0 for k in ("hostWallAtMs", "getElementMs"))):
+            return None
+        return mismatch(path, "500 successful lookups by each method with both times", actual)
     # Only top-level check labels select special comparisons. Nested strings are data.
     if path == "value" and expected in ("probe", "enclosed", "shortened", "bridged", "straight", "band", "core", "deleted", "column"):
         return boundary_difference(actual, expected)
@@ -1022,7 +1068,7 @@ async def run(service):
         value = payload.get("value")
         if (not problem and isinstance(value, dict) and value.get("skip") and name in (
                 "room_reference", "column_corner", "missing_span_between_columns", "LinkedElements",
-                "LevelElements", "CopyToLevel", "TopsNotAtALevel")):
+                "LevelElements", "CopyToLevel", "TopsNotAtALevel", "host_timing")):
             reason = value["skip"]
             print("NOT RUN", name, reason, flush=True)
             continue

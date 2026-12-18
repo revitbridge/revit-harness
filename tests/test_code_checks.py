@@ -156,7 +156,7 @@ async def test_unavailable_counts_never_save(server, compiling, revit, fail):
 async def test_bad_expect_is_refused_before_any_card(server, compiling, revit):
     host, prompts = server(), []
     async with connect(host, accepting(prompts)) as client:
-        for invalid in (None, [], EXPECT * 2, "OST_Walls", [{}], [{"added": 2}],
+        for invalid in (None, [], EXPECT * 5, "OST_Walls", [{}], [{"added": 2}],
                         [dict(EXPECT[0], category="Walls")], [dict(EXPECT[0], category="OST_Walls\n")],
                         [dict(EXPECT[0], added=-1)], [dict(EXPECT[0], added=True)], [dict(EXPECT[0], added="two")],
                         [dict(EXPECT[0], deleted=0)], [dict(EXPECT[0], extra=True)], [dict(EXPECT[1], deleted=1.5)],
@@ -167,16 +167,16 @@ async def test_bad_expect_is_refused_before_any_card(server, compiling, revit):
 
 
 @pytest.mark.anyio
-async def test_conversation_requires_expect_before_code_or_review(server, compiling, revit):
+async def test_conversation_missing_expect_requires_review(server, compiling, revit):
     host, prompts = server(), []
     host.grants = {mcp_server.ALL_TOOLS}
     observed = live_counts(revit)
     async with connect(host, accepting(prompts)) as client:
         for args in (ARGS, DELETING):
-            refused = await call(client, "code", **args)
-            assert refused["state"] == "error" and refused["code"] == "expect_required"
-            assert "card" not in refused and all(k in refused["next"] for k in ("added", "deleted", "unchanged"))
-        assert not revit.requests and not prompts and not host.granted_runs
+            pending = await call(client, "code", **args)
+            assert pending["code"] == "agent_review_required" and "card" in pending
+            await call(client, "decline", session_id=pending["session_id"])
+        assert not ran(revit) and not prompts and not host.granted_runs
         held = await call(client, "code", **DELETING, expect=EXPECT)
         assert held["code"] == "agent_review_required" and not ran(revit)
         reviewed = await call(client, "confirm", session_id=held["session_id"], card_id=held["card"]["card_id"],
@@ -194,15 +194,15 @@ async def test_conversation_requires_expect_before_code_or_review(server, compil
 
 
 @pytest.mark.anyio
-async def test_chat_once_optional_then_chat_grant_requires_expect(server, compiling, revit):
+async def test_chat_once_optional_then_chat_grant_reviews_missing_expect(server, compiling, revit):
     async with connect(server()) as client:
         pending = await call(client, "code", **ARGS)
         assert pending["code"] == "ask_in_chat" and "expect" not in pending["card"]["spec"]
         done = await call(client, "confirm", session_id=pending["session_id"], card_id=pending["card"]["card_id"],
                           designer_reply="Approve this and future changes", designer_decision="conversation")
         assert done["execution"]["success"] and "no check was defined" in done["text"]
-        assert (await call(client, "code", **DELETING))["code"] == "expect_required"
-        assert len(checked(revit)) == 1
+        assert (await call(client, "code", **DELETING))["code"] == "agent_review_required"
+        assert len(checked(revit)) == 2 and len(ran(revit)) == 1
 
 
 @pytest.mark.anyio
@@ -285,7 +285,7 @@ async def test_user_write_requires_expect_and_reports_actual_on_card_and_ledger(
         host.project_grants.allow(project_from_roots([URI], str), "Fake designer")
     async with designer(host, choose([], 0), uris=[URI]) as client:
         assert (await call(client, "call", **args))["code"] == "expect_required"
-        assert (await call(client, "code", **ARGS))["code"] == "expect_required"
+        assert (await call(client, "code", **ARGS))["code"] == "name_taken"
         for invalid in (None, [], [{"category": "Walls", "added": 1}], [{"category": "OST_Walls", "deleted": -2}]):
             assert (await call(client, "call", **args, expect=invalid))["code"] == "invalid_arguments"
         assert not samples and not Ledger().recent()
@@ -422,6 +422,7 @@ async def test_last_twenty_failed_tool_document_pairs_only(server, compiling, re
 
 
 @pytest.mark.anyio
+@pytest.mark.usefixtures("individual_entries")
 async def test_partial_batch_counts_once_and_reports_previous_failure_by_entry(server, revit, compiling):
     from tests.test_evolution import NAME, install
     from tests.test_write_batch import card_ids
@@ -434,7 +435,9 @@ async def test_partial_batch_counts_once_and_reports_previous_failure_by_entry(s
     async with connect(host, accepting([])) as client:
         issued = await call(client, "call", calls=[entry] * 3)
         partial = await call(client, "confirm", **card_ids(issued))
-        assert [r["status"] for r in partial["results"]] == ["done", "failed", "not_run"]
+        assert partial["results"][0] == dict(index=1, ids=[4242])
+        assert [r["status"] for r in partial["results"][1:]] == ["failed", "not_run"]
+        assert partial["counts"] == {"OST_Walls": 2} and partial["text"] == "Completed 1 of 3 writes. Failed: 2."
         status = await call(client, "status")
         assert status["unverified_writes"]["count"] == 1
         assert "expect_mismatch" in status["unverified_writes"]["recent"][0]["error"]

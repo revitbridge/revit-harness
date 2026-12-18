@@ -517,6 +517,7 @@ async def test_current_document_fingerprint_still_checked(server, revit):
     assert not ran(revit, "Floor.Create(")
 
 
+@pytest.mark.usefixtures("individual_entries")
 async def test_batch_uses_one_chat_approval_without_charging_or_renewing_a_grant(server, revit):
     floors(revit)
     host = server()
@@ -529,7 +530,7 @@ async def test_batch_uses_one_chat_approval_without_charging_or_renewing_a_grant
         assert asked(prompt) == ids and not identities()
         assert all(part in prompt["text"] for part in ("2 writes", "1. Tool:", "2. Tool:", "agent:derived"))
         done = await call(client, "confirm", **ids, designer_reply="Both please")
-        assert done["chat_approved"] and [r["status"] for r in done["results"]] == ["done", "done"]
+        assert done["chat_approved"] and done["results"] == [dict(index=1, ids=[4242]), dict(index=2, ids=[4242])]
         assert "granted" not in done and len(host.chat_approved) == 1
     assert identities() == [CHAT, CHAT] and host.granted_runs == mcp_server.MAX_GRANTED_RUNS - 1
     assert not host.grants and not host.agent_reviewed

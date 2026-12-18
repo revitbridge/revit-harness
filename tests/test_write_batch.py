@@ -25,12 +25,16 @@ from tests.test_mcp_server import anyio_backend, approval_options, ask_each_then
 from tests.test_project_grants import URI, designer
 
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.usefixtures("individual_entries")]
 REVIEW = {"review": "approve", "review_reason": "The designer requested the floor at each of these offsets."}
 
 
 def entries(count=2):
     return [{"tool": "create_floor", "params": {**FLOOR, "x": i * 2000}} for i in range(count)]
+
+
+def batch_evidence(record):
+    return json.loads((Ledger().directory / f"batch-{record['id']}.json").read_text(encoding="utf-8"))
 
 
 def card_ids(result):
@@ -80,9 +84,11 @@ async def test_five_entries_share_review_but_keep_gate_validator_ledger_and_wire
                     assert any("agent:derived" in line for line in entry["lines"])
                     assert row["batch"] == {"card_id": shown["card_id"], "index": index, "of": 5}
                     assert row["document"]["document_state"]["basis"] == ("reread" if index == 1 else "batch")
-                    assert receipt["status"] == "done" and receipt["execution"]["evidence_id"] == row["id"]
-                    assert receipt["execution"]["validation"]["validator"] == "created_ids"
-                assert "4242" in done["text"] and len(host.agent_reviewed) == 1
+                    assert receipt == dict(index=index, ids=[4242])
+                    full = batch_evidence(row)
+                    assert full["status"] == "done" and full["execution"]["evidence_id"] == row["id"]
+                    assert full["execution"]["validation"]["validator"] == "created_ids"
+                assert done["text"] == "Completed 5 of 5 writes." and len(host.agent_reviewed) == 1
             else:
                 assert all("batch" not in row for row in rows) and len(host.agent_reviewed) == 5
     assert counts == [Counter({CAPS: 1, STATE: 15, CHANGES: 4, CODE: 25, "get_available_family_types": 5}),
@@ -192,18 +198,52 @@ async def test_legacy_write_batches_stop_at_twenty(server, revit):
         assert len((await call(client, "call", calls=entries(20)))["card"]["entries"]) == 20
 
 
+@pytest.mark.parametrize("route", ["direct", "delegate"])
+async def test_write_batch_receipt_by_protocol(server, revit, route):
+    floors(revit)
+    async with connect(server(route=route, no_chat_approval=True), accepting([])) as client:
+        card = await call(client, "call", calls=entries(1))
+        done = await call(client, "confirm", **card_ids(card))
+        row, = done["results"]
+        if route == "delegate":
+            assert row == {"index": 1, "ids": [4242]}
+            assert done["text"] == "Completed 1 of 1 writes." and done["counts"] == {"OST_Floors": 1}
+        else:
+            assert row["status"] == "done" and row["execution"]["evidence_id"] == Ledger().recent()[0]["id"]
+            assert row["params"] == entries(1)[0]["params"] and row["tool"] == "create_floor"
+            assert done["text"] == "Completed 1 of 1 writes. Entry 1 created element IDs 4242."
+            assert "counts" not in done
+
+
+async def test_compact_write_keeps_notices_and_all_ids_before_cut(server, revit, monkeypatch):
+    floors(revit)
+    host = server()
+    execute = host.h.execute_batch
+
+    async def with_notices(*args, **kwargs):
+        rows, _ = await execute(*args, **kwargs)
+        rows[0]["execution"].update(result={"Message": "x" * 30000, "ElementIds": [41, 42]}, notices=["Check height"])
+        return rows, ["Check offset"]
+
+    monkeypatch.setattr(host.h, "execute_batch", with_notices)
+    async with connect(host, accepting([])) as client:
+        done = await call(client, "confirm", **card_ids(await call(client, "call", calls=entries())))
+        assert done["results"] == [dict(index=1, ids=[41, 42], notices=["Check height"]), dict(index=2, ids=[4242])]
+        assert done["notices"] == ["Check offset"] and done["text"] == "Completed 2 of 2 writes."
+
+
 @pytest.mark.parametrize("count", [21, 50])
 async def test_large_write_batch_keeps_every_entry(server, revit, count):
     floors(revit)
     async with connect(server(), accepting([])) as client:
-        assert "Batch 1-50 writes" in (await client.initialize()).instructions
+        assert "Send one kind per call" in (await client.initialize()).instructions
         tool = next(t for t in (await client.list_tools()).tools if t.name == "harness_call")
         assert "writes of the same kind (up to 50)" in tool.description
         batch = await call(client, "call", calls=entries(count))
         assert [r["params"] for r in batch["card"]["entries"]] == [e["params"] for e in entries(count)]
         assert not Ledger().recent()
         done = await call(client, "confirm", **card_ids(batch))
-        assert [r["status"] for r in done["results"]] == ["done"] * count
+        assert done["results"] == [dict(index=i, ids=[4242]) for i in range(1, count + 1)]
         assert len(Ledger().recent(count)) == count
 
 
@@ -232,7 +272,7 @@ async def test_grant_with_two_runs_left_prompts_for_three_writes(server, revit, 
         card = await call(client, "call", calls=calls)
         assert card["card"]["confirm"]["allowed"] and "review" not in card
         done = await call(client, "confirm", **card_ids(card))
-    assert [r["status"] for r in done["results"]] == ["done"] * 3
+    assert done["results"] == [dict(index=i, ids=[4242]) for i in range(1, 4)]
     assert len(prompts) == 1 and host.granted_runs == 18
     assert [r["confirmed_by"] for r in Ledger().recent()] == ["designer:mcp-call"] * 3
 
@@ -245,7 +285,7 @@ async def test_seven_designer_approved_batches_pass_the_grant_cap(server, revit)
         for _ in range(7):
             ids = card_ids(await call(client, "call", calls=entries(3)))
             done = await call(client, "confirm", **ids)
-            assert [r["status"] for r in done["results"]] == ["done"] * 3
+            assert done["results"] == [dict(index=i, ids=[4242]) for i in range(1, 4)]
     assert len(prompts) == 7 and host.granted_runs == 0
     assert [r["confirmed_by"] for r in Ledger().recent(21)] == ["designer:mcp-call"] * 21
 
@@ -605,7 +645,8 @@ async def test_silent_selection_change_refuses_pending_move(server, model, revit
             entry = {"tool": "select_elements", "params": {"element_ids": "99", "mode": "replace"}}
             if writer == "batch":
                 selected = await call(client, "confirm", **card_ids(await call(client, "call", calls=[entry])))
-                assert selected["results"][0]["execution"]["success"]
+                assert selected["results"] == [dict(index=1, ids=[4242])]
+                assert batch_evidence(Ledger().recent()[0])["execution"]["success"]
             else:
                 assert (await call(client, "call", **entry))["execution"]["success"]
         assert revit.selected == [99] and (revit.selection_seq, revit.change_seq) == (1, 0)

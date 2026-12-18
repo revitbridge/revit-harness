@@ -323,9 +323,11 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   For subsequent watched entries, compare the current project revision with
   this batch's preceding post-write observation. On legacy add-ins only the
   document identity can be verified between entries. Stop on the first
-  failure, document/watcher switch or interrupt between entries. Return ordered
-  done/failed/not_run results, keep completed writes, and bound receipts as
-  for read batches. A partial batch cannot be replayed.
+  failure, document/watcher switch or interrupt between entries. Keep completed writes and the read batch receipt limits.
+  On run-once routes omit the executed batch card and return ordered successes with `index`, `ids`, any `notices` and available journal classifications.
+  Keep full redacted successes beside the ledger, full `failed` and `not_run` details in the reply and 0.2.0 replies unchanged.
+  Report completed and total writes followed only by failed indexes, with category totals in `counts` and placement notices once per batch.
+  A partial batch cannot be replayed.
   Keep the card pending if a prompt fails. Client mode requires the owner's
   per-call permission prompt for structured calls. Never accept a caller-provided confirmer.
   The one exception is the MCP approval prompt in ask mode: it may return `service.Approved`
@@ -382,17 +384,20 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Hash, compile and run the rendered proposal with pinned helpers. Save
   the wrapped template with the usual brace escapes and pins. Never mutate
   the approved body or its receipt during save.
-  Require `expect` for `harness_code` and for
-  writing user tools on `harness_call` under conversation or project
-  grants for every change and under autonomy. Require it for every
-  replacement. It is optional for personal approval of a new tool or a
-  user tool call. A per-tool grant alone does not require it.
-  Show 1-5 expected category changes (`added`, `deleted` or `unchanged: true`)
+  Under autonomy or wide grants, require `expect` for writing user tools and saved code.
+  With chat approval require `description` and `expect` for preparation and replacement.
+  Default an omitted description to the task for probes and run-once code.
+  Default `considered` to an empty list and allow free text of any length up to the existing limits.
+  Require a non-empty reason for similar user tools.
+  Review a run-once write without `expect` first and report `expect_missing: true`
+  and signed journal counts by category in `counts_measured` (null without a reliable slice).
+  Personal approval and per-tool grants still allow omitted expectations.
+  Show 1-12 expected category changes for chat `harness_code`, otherwise 1-5 (`added`, `deleted` or `unchanged: true`)
   after the summary and before the code on both surfaces. Run the bridge's
   `count_delta` reads around the guarded write. Report signed expected and actual
   changes. Preserve the installed pack validator alongside these checks
-  in the receipt and ledger. On `expect_mismatch` or `expect_unverified`
-  the write stands. Never retry, save or queue it
+  in the receipt and ledger. Post-commit check failures leave the write in place.
+  Never retry, save or queue it
   for review. Report up to five changed categories on a mismatch using
   verified counts and the write's journal interval. With chat approval
   keep the last 20 failures by tool and document in process memory.
@@ -408,10 +413,10 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   saved row regardless of parameter count. Include numeric defaults used
   as IDs there. Keep the digest in `single_use_tools.json` and omit these
   tools from duplicates except during active generalization.
-  New `harness_code` writes run once with an optional label, skipping relation and saving.
+  Without rows, new `harness_code` writes run once with an optional label, skipping relation and saving.
   Ignore `single_use` on this path and preserve preparation and replacement.
   On the 0.2.0 protocol, save by default and honor `single_use: true` for a one-off write without discovery.
-  Keep description, considered, review, compile, approval, grant, expect and evidence rules.
+  Preserve the 0.2.0 field, review, compile, approval, grant and evidence rules.
   For run-once writes, block exact duplicate code and keep `similar_tools` for installed and pending
   user tools. On success show up to three lexical built-in matches in `builtin_alternatives`.
   Use `run_once_<digest>` as the identity and show any supplied name only as `label` on the card and report row.
@@ -423,6 +428,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Read candidates on a worker thread outside the lock.
   Record run-first writes immediately and compare them only after clean approval.
   Mark unapproved or problem runs `rejected` and exclude them from both sides of discovery.
+  `DISCOVER_REPEATS = False` disables background compare and extract and hides their status fields.
+  Keep parameterization and the generalization queue independent. The following discovery rules apply only when enabled.
   After the reply, `discovery.py` uses background monitor slots to compare up to three earlier runs
   and three user tools across documents in this data folder.
   Serialize discovery per host and report drops beyond five waiting jobs.
@@ -443,7 +450,44 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   and `next_tools` entry and request `expect` on the first call.
   Report discovery in `tool_changes` and suggest each tool once per connection on each of
   `harness_state` and `harness_code` via `next_tools`.
-  Build each kind of element across all storeys in one pass for a new building.
+  Chat execution paths are reads, one kind of element per table, and run-once code without rows.
+  Split creation by kind. Give `harness_call` a tool and 1-500 typed `rows`, or use `rows_from` for
+  up to 5,000 rows in key order (each product, consecutive pairs, constants, skip, then plus).
+  Combine repeated creators in `calls` at the first occurrence and keep the surrounding entries in order.
+  Bind every row, the program chunks and the installed file hashes before approval.
+  In `harness_code`, supply a snake_case name, camelCase parameters and one element body.
+  Use ASCII letters and digits for identifiers within the method and PascalCase for methods and row properties.
+  Give optional additions defaults to upgrade the version. Use a same-name overload for a different input shape.
+  Group ordinary packs by the public name in the first C# comment. The first pack uses that name.
+  Further packs append `__overload_` and 12 hex digits from a hash of sorted parameter names and types.
+  The comment also stores the verifier body and the first successful category. Each pack keeps its own usage.
+  Resolve rows to the same signature, include referenced overloads and built-ins, and reject recursion.
+  Save a checked function as pending after at least one success. Use `replaces` for changed code of the same shape.
+  The monitor reviews a new user function once per identity on the connection for the five grounds.
+  Built-in tables bypass review and the built-in skip limit. Fixed checks alone decide the result.
+  Generate a method and a sealed row class beside Execute in the add-in wrapper. Use a typed List and
+  one SubTransaction per row. Roll back exceptions and failed IsCreated or Verify checks inside the loop.
+  Memoize TypeByName, LevelByName, MaterialByName and TypeOfCategory within each callback.
+  Bridge 0.15.1 has no separate send_code size cap in revit/client.py. The 400,000-byte dry-run limit
+  applies to source includes. SocketService.MaxRequestBytes limits a UTF-8 request to 16 MiB.
+  Split at row boundaries within the harness budget of 176,000 guarded characters and recheck the document
+  between transactions. Merge journals, IDs, notices and zero-based failure indices in order.
+  Compare journal additions in the creator category (validator.category in the pinned built-ins) with successes.
+  Ignore dependants. Return done for five passes, partial for rows_ok alone failing, and check otherwise.
+  Report failed rows, count_ok, nothing_removed, nothing_moved and verified through the reply and repairs.
+  HostWallAt searches the level's walls collected once per callback within 1 mm of the point.
+  Use the greatest distance from the nearer end. Report no_host or ambiguous_host and honor explicit wall IDs.
+  For door and window rows, x, y and level_name can replace wall_id and offset_along_wall.
+  For face hosting, require projection of the point onto the bounded host face. The pinned bridge has no
+  face-based creating tool. The HostWallAt probe and 500-wall timing await the planner's real-machine run.
+  Reserve `TryEach` for run-once code that must loop. Explain in context why one function per kind cannot work.
+  Roll back failed rows and list them in `failed`.
+  Count `hosted` by hosting kind from the creation records. The real `IsCreated` and `TryEach` probes are pending.
+  `MAP_WARNINGS` and `CONFIRM_AFTER_COMMIT` are off by the owner's decision (2026-12-18).
+  On run-once routes, roll back the loop before commit on a surplus or a shortfall beyond the failed rows in any check.
+  Keep explained shortfalls as answered, approved `partial` examples after normal review.
+  Keep failed rows with the write's evidence ID. Preserve 0.2.0 behavior.
+  With `--no-code`, omit `harness_code` and disable planner code generation. Installed tools remain available.
   To repeat existing storeys, use `LevelElements` and `CopyToLevel`, adjust differences and check
   `TopsNotAtALevel` on the top storey. Apply the same offset notices to copies.
   Reject levels, grids and views before copying. Translate by the difference in `ProjectElevation`
@@ -451,6 +495,16 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Record `fixed_units` on save when three or more final parameter names differ only in one digit run.
   Replace that run with N, show it at every catalogue detail level and explain the reuse limit in `tool_changes`.
   Omit `fixed_units` from the monitor's `select` catalogue.
+  On run-once and reuse routes, keep up to 50,000 position marks per connection and
+  (`watch_id`, `document_id`). Before the first code or user tool write, take one guarded baseline of
+  model instances with locations, excluding view-specific elements. Report `marks_baseline`
+  and `marks_full` in status. Discard a failed or oversized baseline and learn from later reads.
+  Limit the baseline scan to 250 ms. Invalidate stale marks after intervening edits.
+  Read added and modified IDs as data in the offsets callback. Compare curve endpoints or
+  point and rotation, rounding coordinates to millimetres and including the level ID.
+  For each complete slice report unique `added`, `touched`, `moved` and `removed` counts in
+  `classes` and up to 20 moved and 20 removed items in the reply and report row.
+  Count unchanged or unknown positions as touched and exclude new IDs from removals.
   After successful code or user tool writes, check the newest 2,000 additions in one guarded offset read.
   For a batch, read once after the last entry, check against all user code and parameter values together
   and put notices on the batch result and the last spent entry's report row.
@@ -808,7 +862,10 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Show up to 20 outstanding calls in `in_flight` with tool, session ID
   when known, stage and elapsed milliseconds.
   With chat approval expose `harness_state` from connection memory only.
-  Return at most 3,000 JSON characters, prioritizing the first 20 open
+  Outside the progress budget, show up to 50 open `repairs` immediately, including asynchronous writes, and count `repairs_more`.
+  Close named items on a successful write on that connection or use `abandon` with at least 20 characters of reason.
+  Both status views show `repairs_open` and every outcome in the unattended report.
+  Limit progress to 3,000 JSON characters, prioritizing the first 20 open
   calls, recently changed tools and the latest 20 of 50 completion summaries.
   Limit progress rows to names, progress, counts, verdicts and identifiers.
   Tool suggestions include descriptions and parameters, using parameter names alone when space is tight.
@@ -962,9 +1019,9 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   `mode_by` and retain `autonomy_policy` for receipt compatibility, using
   redacted policy text, redacted mode reply or the mode name in that order.
   The monitor receives a fixed instruction to judge the change and never
-  receives the mode notes. The monitor must approve the exact first card and each renewal
-  before execution. Review later unattended cards before execution except
-  for structured calls to built-in creating tools, approved templates and measured add-only changes.
+  receives the mode notes. Review the first card and each renewal before execution
+  unless run-once code qualifies for measured execution before review.
+  Later cards also allow qualifying built-in creating tools and template reuse.
   The harness owns and checks the built-in code, and the calling agent owns the values.
   Require every entry to use the built-in pack for a name in `CREATING_BUILTINS`
   in `src/revit_harness/mcp_server.py`. Ignore missing packs. User packs with
@@ -982,7 +1039,7 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Count cards in `harness_status.monitor.builtin` and report the period's
   total skipped built-in writes and how many used derived values in one line.
   Use `--review-every-call` to review every unattended card.
-  Require `expect` for code and writing user tools,
+  Require `expect` for saved code and writing user tools,
   including each such batch entry. Refuse excluded tools before card
   preparation. Correct a rejected card and submit the change for fresh
   review or decline it, continue and list skipped work in the final report.
@@ -1001,17 +1058,17 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   must be the only reason for care. The calling agent has no say in it.
   Exclude derived writes, personal approvals, batches, replacements, excluded or hard-to-undo
   tools, careful code, open questions, retries and the twentieth template call.
-  Require additive `expect`, no previous failure on this document, no adverse
+  Require `expect` without deletions, no previous failure on this document, no adverse
   review of the code on this connection and fewer than three unfinished
-  reviews of it. Match written code by normalized tokens and tools by file digest.
+  reviews of it. Match run-once code by `run_once_<digest>` and user tools by name.
   Check the combined source against probe refusals. Before measuring, require
   `features.document_changes: true` and a valid `get_document_state` header
   for the card's document, or review first with `no_change_journal`. Measure the guarded
   card with `dry_run_code` and ledger action `review_dry_run`. Require success,
-  confirmed rollback, exact additions in only the expected categories and
-  no deletions or modifications. Without a category breakdown require the
-  total added to equal the sum of expected additions. Review first on extra
-  additions (`unexpected_additions`) or a dry-run exception (`dry_run_failed`).
+  confirmed rollback, exact expected deltas and no deletions. Allow modifications,
+  unchanged counts and extra non-model dependants. Without a category breakdown
+  require the total added to equal the sum of expected additions. Review first on
+  unexpected model additions (`unexpected_additions`) or a dry-run exception (`dry_run_failed`).
   Stop on unconfirmed rollback, warn the designer
   and disable this path and background rewrites for the process.
   Require less than one third of this connection's median card review time,
@@ -1022,15 +1079,17 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Keep the ordered write, checks and receipt. Record `monitor: "after"`
   and `review_state` on the result, ledger and histories. Review the same
   brief in a background slot behind waiting reviews, without questions.
+  Lead with moved and removed items under `notices` and check whether the task names them.
+  Omit touches from the brief. Any move or a removal outside `expect` precludes automatic template approval.
   Append the verdict linked to the execution and apply the usual template
   proof on approval. Compare the real counts with the dry run immediately.
   If the receipt indicates failure even with matching counts, or counts are
-  unknown or unequal, block the code, disable run-first for the process and
+  unknown or unequal beyond verified partial additions, block the code, disable run-first for the process and
   flag the run in `ran_before_review` with ground `run_differs_from_dry_run`
   while review continues.
   A rejection, unavailable or failed review, unreviewed expiry or cancellation
-  of a started review disables run-first on that connection for the rest of
-  the connection. Leave the write in place.
+  of a started review blocks run-first only for the same code identity for the rest of the connection.
+  Leave the write in place.
   Diagnose each unapproved run with its tool, evidence ID and ground.
   At shutdown mark unfinished reviews `unreviewed`, including those starting
   during shutdown, and allow one second for pending `after_review` ledger rows.
@@ -1087,6 +1146,7 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Keep grant accounting unchanged and list all pending tools with `saved_in_this_document` when known.
   Default to `brief` with up to ten runs, `older`, `report_next`, no earlier summaries and only name, description, state
   and known document membership on pending tools.
+  In brief chat status, share a 600-character description budget across pending tools with a 28-character minimum per tool.
   Start with ten entries per review history and ten tool changes, plus five recent document changes.
   In brief histories and runs, show 160 characters plus `...` for longer text and at most two notes.
   Mark shortened entries with `cut` and count omitted notes in `notes_more`. Above 20,000 wire characters,

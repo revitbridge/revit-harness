@@ -189,6 +189,7 @@ class Proposal:
     autonomy_retry: AutonomyRetry | None = None
     # Keep the original completion objects even after their results age off the board.
     dependencies: tuple = ()
+    repair_plan: tuple | None = None
     # A reissued identical spec has the same card ID but needs a new decision.
     instance: object = field(default_factory=object, init=False, repr=False, compare=False)
 
@@ -279,12 +280,13 @@ class Connection:
 class Service:
     def __init__(self, harness, approvals=Approvals(), *, run_label=None, on_decision=None,
                  batch_eligibility=None, max_batch_writes=write_batch.LEGACY_MAX_WRITES, grant_limit=None,
-                 delegate=False, on_run=None, track_failures=False):
+                 delegate=False, on_run=None, track_failures=False, compact_writes=False):
         if isinstance(approvals, str):
             approvals = Approvals(approvals)
         self.on_decision = on_decision
         self.on_run = on_run
         self.track_failures = track_failures
+        self.compact_writes = compact_writes
         self.harness = harness
         self.approvals = approvals
         self.delegate = delegate
@@ -580,6 +582,8 @@ class Service:
         return outcome(thread.harness, session, events, redactor=None)
 
     def _publish(self, thread, session, proposal, events=()):
+        if (call := activity.get()) and call.progress and call.progress.repair_plan:
+            proposal.repair_plan = self.connection.get(), call.progress.repair_plan
         thread.proposal = proposal
         try:
             return self._snapshot(thread, session, events)
@@ -807,7 +811,8 @@ class Service:
         elif not reason and (not who or not who.strip()):
             raise ApiError(500, "approval_misconfigured", "Model card approval requires a person label.")
         audit = RunAudit(self.on_run, approval.monitor_notes if approval else (), p.card["spec"].get("task"),
-                         track_failures=self.track_failures, review_skip=approval.review_skip if approval else None,
+                         track_failures=self.track_failures, loops=self.compact_writes,
+                         review_skip=approval.review_skip if approval else None,
                          monitor_fields=approval.monitor_fields if approval else None)
         if batch and not reason:
             fresh = who == AUTONOMY_IDENTITY and approval and approval.fresh_autonomy
@@ -924,12 +929,16 @@ class Service:
         elif spent and budget is not None and budget is self.grant_budget:
             reviewed = {AGENT_REVIEW_IDENTITY: "agent_reviewed", MONITOR_REVIEW_IDENTITY: "monitor_reviewed"}
             summary[reviewed.get(who, "granted")] = True
-        for row in rows:
-            receipt = row.get("execution") or row.get("error") or {}
-            ids = extract_ids(receipt.get("result"))
-            if ids:
-                label = "created" if row["tool"].startswith("create_") else "reported"
-                summary["text"] += f" Entry {row['index']} {label} element IDs {', '.join(map(str, ids[:50]))}."
+        if self.compact_writes:
+            if failed:
+                summary["text"] += f" Failed: {failed}."
+        else:
+            for row in rows:
+                receipt = row.get("execution") or row.get("error") or {}
+                ids = extract_ids(receipt.get("result"))
+                if ids:
+                    label = "created" if row["tool"].startswith("create_") else "reported"
+                    summary["text"] += f" Entry {row['index']} {label} element IDs {', '.join(map(str, ids[:50]))}."
 
         def entry_outcome(first, last, outcome):
             subject = f"Entry {first} was" if first == last else f"Entries {first}-{last} were"
@@ -945,7 +954,7 @@ class Service:
             summary.update(state="partial", next=f"Entry {failed} did not run; see results[{failed - 1}].error "
                            f"(zero-based index). {kept}{remaining}{advice}")
         elif failed and failure["error"].get("error") in ("expect_mismatch", "expect_unverified"):
-            if changes := failure["error"].get("changed_instead"):
+            if not self.compact_writes and (changes := failure["error"].get("changed_instead")):
                 summary["text"] += " changed instead: " + ", ".join(changes)
             remaining = " " + entry_outcome(failed + 1, count, "not run") if failed < count else ""
             summary.update(state="partial", next=f"Entry {failed} ran. Inspect the category counts and the model "
@@ -957,7 +966,8 @@ class Service:
         elif completed < count:
             remaining = entry_outcome(completed + 1, count, "not run")
             summary.update(state="partial", next=f"Interrupted. {remaining} Check the reported elements before continuing.")
-        return await asyncio.to_thread(batch_response, session.session_id, rows, revit.ledger, summary=summary)
+        return await asyncio.to_thread(batch_response, session.session_id, rows, revit.ledger,
+                                       summary=summary, compact_writes=self.compact_writes)
 
     async def read_batch(self, calls):
         sid = (await self.thread_start(profile="lean"))["thread_id"]
@@ -1042,6 +1052,12 @@ class Service:
             result.update(state="error", code="execution_failed")
         return result
 
+    async def elements(self, request, thread_id=None):
+        sid = thread_id or (await self.thread_start())["thread_id"]
+        async with aclosing(self._stream(sid, self._code, request, True)) as stream:
+            async for frame in stream:
+                yield frame
+
     async def code(self, request, thread_id=None):
         """Select the rollback-only read before entering any card or approval handling."""
         sid = thread_id or (await self.thread_start())["thread_id"]
@@ -1094,11 +1110,11 @@ class Service:
             result["cut"] = True
         return result
 
-    async def _code(self, thread, session, emit, request):
+    async def _code(self, thread, session, emit, request, elements=False):
         context = request.pop("context", None)
         if context and written_code.secret_in(context, thread.harness.ports.known_secrets()):
             raise ApiError(422, "secret_in_code", "The request contains a configured key value.")
-        stream = thread.harness.prepare_code(session, request, profile=thread.profile, run_label=self.run_label,
+        stream = thread.harness.prepare_code(session, request, profile=thread.profile, run_label=self.run_label, elements=elements,
                                              context=context)
         result = await self._drive(thread, session, emit, stream, context=context)
         if "card" in result and result["state"] == "card":

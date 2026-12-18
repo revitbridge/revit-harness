@@ -3,14 +3,16 @@ version: 1
 summary: Plan repeated work and prepare tools early.
 when: []
 rules:
-  - Send up to twelve needed capabilities together in harness_tools with needs. Check matches and parameter names.
-  - 'With autonomy or a wide grant, prepare missing tools early with harness_code and prepare: true. Give expect for the defaults. Do independent built-in work during review and the rollback check. Wait for publication before use.'
-  - For a new building, create each kind of element for all storeys in one piece of code.
-  - To add or repeat storeys in a model that already has them, copy with the helpers LevelElements and CopyToLevel, change what differs and check TopsNotAtALevel on the top storey.
-  - Submit dependent work in order and synchronously. Use after only for real dependencies. Send independent calls first because a waiting call holds the write order.
-  - 'Use harness_state.gates.review_s and write_s_per_entry to compare times. wait: false pays only for two or more independent cards that each need monitor review, such as new code or the first call of a new tool.'
-  - Calls to built-in creating tools and reused templates take about a second per entry and gain nothing from asynchronous submission.
-  - Under active autonomy, built-in creating tools that skip review do not spend the grant. Any card review resets builtin_left to 500. A card that would exceed it needs review. Check grant_left for the remaining runs.
-  - Read harness_state between steps. Pass its seq as since and add wait_s when nothing else is ready. Collect full results with harness_result and check them before using their outputs.
-  - Keep accepted IDs and handle approval cards before proceeding.
+  - Send up to twelve needs together in harness_tools. Check matches and parameter names.
+  - 'For early preparation use harness_code, prepare: true and expect for defaults. Wait for publication.'
+  - 'Split the task by kind of element. Send one kind per call: the tool and a rows table with what varies (type, position, levels).'
+  - 'No tool for a kind: write harness_code for ONE element with parameters and pass rows. It becomes a tool. Write a larger body only when one element cannot express the work, and say why in context.'
+  - Give optional additions defaults. Add a same-name overload for a different shape. Use rows for 1-500 items or rows_from for up to 5,000.
+  - Repeat storeys with LevelElements and CopyToLevel. Adjust differences and check TopsNotAtALevel on the top storey.
+  - Submit dependent work synchronously in order. Use after only for dependencies. Send independent calls first as waiting holds the write order.
+  - 'Compare harness_state.gates.review_s and write_s_per_entry. Use wait: false only for two or more independent cards needing monitor review, such as new code or first tool calls.'
+  - Async saves no time on built-in creation or template reuse at about a second per entry.
+  - Built-in rows skip review without spending builtin_left. Check grant_left for remaining runs. Read failed checks and repairs after a partial or check result.
+  - Read harness_state between steps with seq as since. Add wait_s when idle. Check full results with harness_result before use.
+  - Keep accepted IDs. Handle approvals before continuing.
 helpers: []

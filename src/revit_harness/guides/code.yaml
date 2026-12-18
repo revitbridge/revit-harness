@@ -1,0 +1,39 @@
+name: code
+version: 1
+summary: Create elements from a table and handle individual failures.
+when: [create elements in a loop, repeat beams from a table, TryEach]
+rules:
+  - Write one element function and pass rows or rows_from. The harness runs IsCreated and any verify body. Repair what it lists in failed.
+  - Use defaults for optional inputs. For a different input shape add an overload with the same name. Call the earlier method by its PascalCase name.
+  - Use TryEach only in run-once code that must loop itself. Explain in context why one function per kind does not fit.
+helpers: [TryEach, IsCreated, TypeByName, LevelByName, Ft]
+example: |-
+  // harness_code
+  name: place_beam
+  parameters: [{name: x1, type: double}, {name: x2, type: double}, {name: levelName, type: string}]
+  rows:
+    - {x1: 0, x2: 6000, levelName: F2}
+    - {x1: 6000, x2: 12000, levelName: F2}
+    - {x1: 12000, x2: 18000, levelName: F2}
+  code: |
+    var type = TypeByName<FamilySymbol>(document, "KL-300x600");
+    if (!type.IsActive) type.Activate();
+    var level = LevelByName(document, levelName);
+    var z = level.ProjectElevation;
+    var line = Line.CreateBound(new XYZ(Ft(x1), 0, z), new XYZ(Ft(x2), 0, z));
+    return document.Create.NewFamilyInstance(line, type, level,
+        Autodesk.Revit.DB.Structure.StructuralType.Beam);
+
+  // Overload with a required mark
+  name: place_beam
+  parameters: [{name: x1, type: double}, {name: x2, type: double}, {name: levelName, type: string}, {name: mark, type: string}]
+  rows:
+    - {x1: 0, x2: 6000, levelName: F3, mark: B301}
+  code: |
+    var beam = (Element)PlaceBeam(x1, x2, levelName);
+    beam.get_Parameter(BuiltInParameter.ALL_MODEL_MARK).Set(mark);
+    return beam;
+
+  // Run once only. TryEach checks IsCreated(element) in each sub-transaction.
+  // A row without a valid element is rolled back and listed in failed.
+  return TryEach(document, levels, level => MakeOne(level));

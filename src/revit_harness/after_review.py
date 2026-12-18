@@ -7,7 +7,7 @@ from statistics import median
 
 from revit_bridge.validators.base import extract_ids
 
-from revit_harness import generalize, generalize_checks, helpers, monitor, ports, template_review, written_code
+from revit_harness import generalize, generalize_checks, helpers, loop_results, monitor, ports, template_review, written_code
 from revit_harness.call_timing import Activity
 from revit_harness.cards import CodeSpec, careful_code
 from revit_harness.code_checks import change_counts, expected_counts
@@ -21,13 +21,18 @@ from revit_harness.write_batch import execution_ok
 DECISION = ("Keep the change, undo it in Revit, or ask the agent to remove the listed elements. "
             "Removal is a separate change requiring its own approval.")
 DIFFERS = "run_differs_from_dry_run"
+# Some dependants have model category metadata, or no category. Never
+# exempt a category explicitly counted by the caller.
+DEPENDANTS = frozenset({
+    "(none)", "(types)", "OST_SketchLines", "OST_SketchPlanes", "OST_Sketch",
+    "OST_Dimensions", "OST_Constraints", "OST_PreviewComponents", "OST_PreviewElements",
+})
 
 
 @dataclass
 class History:
     active: set = field(default_factory=set)
     records: set = field(default_factory=set)
-    disabled: bool = False
     journal: bool = False
     runs: int = 0
     review_first_because: Counter[str] = field(default_factory=Counter)
@@ -46,8 +51,6 @@ class History:
             return DIFFERS
         if generalize.QUEUE.halted:
             return "dry_run_not_rolled_back"
-        if self.disabled:
-            return "review_not_approved"
 
     def status(self, host):
         reason = self.stop_reason(host)
@@ -58,10 +61,10 @@ class History:
             result["disabled_because"] = reason
         return result
 
-    def reason(self, key):
-        if self.disabled or key in self.blocked:
+    def reason(self, key, tool):
+        if key in self.blocked or tool in self.blocked:
             return "prior_review"
-        if sum(key in job.keys and not job.finished for job in self.active) >= 3:
+        if sum((key in job.keys or tool in job.keys) and not job.finished for job in self.active) >= 3:
             return "three_unfinished"
 
     async def wait(self, seconds):
@@ -104,7 +107,7 @@ def qualify(spec, tool):
     if written_code._probe_effect(source.code, source=source):
         return None, "probe_refused"
     expected = expected_counts(spec)
-    if not any(e["expected"] > 0 for e in expected) or any(e["expected"] < 0 for e in expected):
+    if any(e["expected"] < 0 for e in expected):
         return None, "expect_not_additive"
     return (source.code, values, expected), None
 
@@ -114,7 +117,7 @@ def measured_reason(reply, expected, document, *, preparing=False):
     for field in ("deleted", "modified"):
         if counts[field] is None:
             return "unknown_counts"
-        if counts[field] and not preparing:
+        if field == "deleted" and counts[field] and not preparing:
             return field
     if counts["added"] is None:
         return "unknown_counts"
@@ -122,7 +125,7 @@ def measured_reason(reply, expected, document, *, preparing=False):
     # Only positive deltas contribute to the expected addition breakdown.
     wanted = {item["category"]: max(0, item["expected"]) for item in expected}
     total = sum(max(0, item["expected"]) for item in expected)
-    if not counts["added"] and (total or not preparing):
+    if not counts["added"] and total:
         return "no_additions"
     result = reply.get("result")
     payload = result if isinstance(result, dict) else {}
@@ -131,8 +134,10 @@ def measured_reason(reply, expected, document, *, preparing=False):
             or reply.get("document_id", document) != document):
         return "document_changed"
     before, after = payload.get("Before", reply.get("before")), payload.get("After", reply.get("after"))
-    if counts["added"] > total:
-        return "unexpected_additions"
+    ignored = set() if preparing else set(DEPENDANTS)
+    if not preparing and isinstance(payload.get("NonModel"), list):
+        ignored.update(name for name in payload["NonModel"] if isinstance(name, str))
+    ignored.difference_update(wanted)
     added = reply["changes"]["added"]
     categories = reply["changes"].get("added_by_category")
     if isinstance(added, dict):
@@ -143,12 +148,16 @@ def measured_reason(reply, expected, document, *, preparing=False):
         for name, count in categories.items():
             if type(count) is not int or count < 0:
                 return "expect_unverified"
-            if count > wanted.get(name, 0):
+            if name not in ignored and count > wanted.get(name, 0):
                 return "unexpected_additions"
+        if sum(categories.values()) != counts["added"]:
+            return "expect_unverified"
         if any(categories.get(name, 0) != count for name, count in wanted.items()):
             return "expect_mismatch"
+    elif counts["added"] > total:
+        return "unexpected_additions"
     if isinstance(before, dict) and isinstance(after, dict):
-        for name in after.keys() - wanted.keys():
+        for name in after.keys() - wanted.keys() - ignored:
             if after[name] != before.get(name, 0):
                 return "unexpected_additions"
     if before is None or after is None:
@@ -168,7 +177,7 @@ def measured_reason(reply, expected, document, *, preparing=False):
 
 async def measured_callback(spec, code, expected):
     queries = [await count_query(spec, cfg) for cfg in expected]
-    return callback(code, expected=spec.snapshot_document_id, counts=queries)
+    return callback(code, expected=spec.snapshot_document_id, counts=queries, non_model=True)
 
 
 async def measure(host, state, spec, tool, candidate):
@@ -245,7 +254,7 @@ class Deferred:
 
     def __init__(self, host, state, tool, key, spec, brief, rejection_keys, measured, **options):
         self.host, self.state, self.mode = host, state, state.mode
-        self.tool, self.keys, self.stamp = tool, {key}, getattr(spec, "published", None)
+        self.tool, self.keys, self.stamp = tool, {key, tool}, getattr(spec, "published", None)
         self.run_once = isinstance(spec, CodeSpec) and spec.run_once
         self.revocations = state.template_revocations[tool]
         self.brief, self.options = brief, options
@@ -260,7 +269,6 @@ class Deferred:
     def published(self, stamp, proven):
         # Publication and the verdict can arrive in either order.
         self.stamp, self.proven = stamp, proven
-        self.keys.add(stamp.file_sha256)
         if self.finished or self.mismatch:
             self.apply()
 
@@ -268,7 +276,8 @@ class Deferred:
         history = self.state.after
         if self.mismatch or not self.approved:
             history.blocked.update(self.keys)
-            history.disputed.update(self.keys)
+            if self.stamp:
+                history.disputed.add((self.tool, self.stamp.file_sha256))
             self.state.revoke_template(self.tool)
         elif (self.proven and self.success and self.evidence and self.mode is self.state.mode
               and self.revocations == self.state.template_revocations[self.tool]
@@ -281,11 +290,31 @@ class Deferred:
         self.rows.append(row)
         self.evidence = receipt.get("evidence_id")
         self.success = execution_ok(receipt)
+        if receipt.get("moved") or receipt.get("removed"):
+            notices = {k: row[k] for k in ("moved", "removed") if row[k]}
+            for kind in tuple(notices):
+                if more := row["classes"][kind] - len(notices[kind]):
+                    notices[kind + "_more"] = more
+            self.brief = {"notices": notices, **self.brief}
         self.ids = receipt.get("created_ids")
         self.ids_source = "document_changes" if self.ids is not None else "result"
         if self.ids is None:
             self.ids = extract_ids(receipt.get("result"))
-        if not self.success or row["changes"] != self.measured:
+        matches = row["changes"] == self.measured
+        if not matches and self.success and receipt.get("partial"):
+            # A reviewed, verified shortfall only accounts for missing additions.
+            # Unknown totals and any other change still trigger the dry-run warning.
+            actual = row["changes"]
+            checks = receipt.get("checks", [])
+            gone = 0
+            if loop_results.CONFIRM_AFTER_COMMIT:
+                gone = sum(f["check"] == "gone_after_commit" for f in receipt["failed"])
+            matches = (bool(checks) and actual["modified"] == actual["deleted"] == 0
+                       and self.measured["modified"] == self.measured["deleted"] == 0
+                       and all(c["passed"] and c["actual"] is not None and c["actual"] >= 0 for c in checks)
+                       and sum(c["actual"] for c in checks) - gone == actual["added"]
+                       and sum(c["expected"] for c in checks) == self.measured["added"])
+        if not self.success or not matches:
             self.host.run_differs = True
             self.host.output.diagnostic(f"{self.tool} run {self.evidence} requires attention ({DIFFERS}).")
             reason = ("The real change counts are unknown or differ from the dry run." if self.success else
@@ -317,6 +346,8 @@ class Deferred:
     def problem(self, fields, reason):
         detail = dict(time=self.row["time"], task=self.brief["task"], tool=self.tool, ids=self.ids,
                       ids_source=self.ids_source, reason=reason, next=DECISION, **fields)
+        if "notices" in self.brief:
+            detail["notices"] = self.brief["notices"]
         if doc := self.row.get("document_id"):
             detail["document_id"] = doc
         if self.ids_source == "result":
@@ -367,7 +398,6 @@ class Deferred:
             self.mismatch["grounds"] = DIFFERS
             fields["run_problem"] = DIFFERS
         if not self.approved:
-            self.state.after.disabled = True
             if not self.mismatch:
                 self.problem(fields, reason)
             ground = fields.get("grounds") or fields.get("monitor_cause") or status

@@ -158,3 +158,10 @@ def model(monkeypatch):
 
     monkeypatch.setattr(httpx, "AsyncClient", patched)
     return fake
+
+
+@pytest.fixture
+def individual_entries(monkeypatch):
+    """Exercise the per-entry gate when a template cannot become an element method."""
+    from revit_harness import element_source
+    monkeypatch.setattr(element_source, "from_pack", lambda pack, builtin: None)

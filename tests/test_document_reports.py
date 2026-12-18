@@ -127,13 +127,15 @@ async def test_path_reuse_checks_newest_created_ids_once(monitored, revit, model
             assert same["tools_to_review"][0]["saved_in_this_document"] == (outcome != "absent")
 
 
-async def test_closed_path_does_not_remove_discovery_examples(monitored, revit, model, level_counts):
+async def test_closed_path_does_not_remove_discovery_examples(monitored, revit, model, level_counts, monkeypatch):
     from tests.test_extraction import history, idle
+    from revit_harness import discovery
+    monkeypatch.setattr(discovery, "DISCOVER_REPEATS", True)
 
     placements(revit)
     revit.path_hash = "P"
     reads = watch_created_ids(revit, "absent")
-    host = monitored()
+    host = monitored(review_first=True)
     async with connect(host) as client:
         model.turns.append(reply(**APPROVE))
         await unattended(client)
@@ -605,7 +607,7 @@ async def test_status_contracts_and_report_instruction(server, enabled):
         assert "tools_to_review" not in session_fields or session_fields["tools_to_review"]["items"] == fields["tools_to_review"]["items"]
         assert tools["harness_code"].input_schema["properties"]["single_use"]["default"] is False
         code = tools["harness_code"]
-        assert ("New code runs once." in code.description) == enabled
+        assert ("Without rows run once" in code.description) == enabled
         assert ("A successful run is saved" in code.description) != enabled
         if enabled:
             assert code.input_schema["properties"]["single_use"]["description"] == (

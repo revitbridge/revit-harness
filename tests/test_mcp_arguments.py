@@ -123,12 +123,13 @@ async def test_written_schema_and_errors_before_duplication(server, compiling, r
         tools = {t.name: t for t in (await client.list_tools()).tools}
         fields = tools["harness_code"].input_schema["properties"]
         params = fields["parameters"]["items"]
-        assert params["additionalProperties"] is False and set(params["required"]) == {"name", "default"}
+        assert params["additionalProperties"] is False and set(params["required"]) == {"name"}
         assert set(params["properties"]) == {"name", "type", "description", "default", "unit"}
         assert params["properties"]["unit"]["enum"] == ["mm", "m", "feet"]
         assert "90%" in params["properties"]["description"]["description"]
         assert all(s in fields["parameters"]["description"] for s in ("area_m2", "angle_deg", "one string"))
-        assert fields["expect"]["description"] == tools["harness_call"].input_schema["properties"]["expect"]["description"]
+        assert "counts_measured" in fields["expect"]["description"] and fields["expect"]["maxItems"] == 12
+        assert tools["harness_call"].input_schema["properties"]["expect"]["maxItems"] == 5
         assert "Changing it" not in fields["context"]["description"]
         assert "Changing it" not in tools["harness_call"].input_schema["properties"]["context"]["description"]
         assert "ById" in fields["code"]["description"] and "deletion" in fields["probe"]["description"]
@@ -136,11 +137,11 @@ async def test_written_schema_and_errors_before_duplication(server, compiling, r
         for args in (bad, dict(bad, considered=["short"], description="楼层")):
             refusal = await call(client, "code", **args)
             assert "unit on a non-numeric parameter" in refusal["text"] and refusal["code"] != "name_taken"
-        assert "considered entry" in refusal["text"] and "90%" in refusal["text"]
+        assert "considered entry" not in refusal["text"] and "90%" in refusal["text"]
         incomplete = dict(ARGS, parameters=[dict(name="depth", type="int64", default=2, unit="mm", min=1)])
         del incomplete["description"]
         detail = (await call(client, "code", **incomplete))["text"]
-        assert "description" in detail and "omit unsupported key min" in detail
+        assert "missing field: description" not in detail and "omit unsupported key min" in detail
         assert "unknown type" not in detail and "non-numeric" not in detail
         for key in ("choices_from", "required", "min", "max", "enum"):
             bad = dict(ARGS, parameters=[dict(ARGS["parameters"][0], **{key: 1})])

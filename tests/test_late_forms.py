@@ -173,6 +173,7 @@ async def test_late_mode_requires_the_original_project_and_no_other_choice(serve
 
 @pytest.mark.parametrize("batch", [False, True])
 @pytest.mark.parametrize("decision", ["once", "decline"])
+@pytest.mark.usefixtures("individual_entries")
 async def test_only_a_foreground_retry_of_the_same_card_can_use_a_late_decision(server, revit, batch, decision):
     """Mutations: execute in the listener, substitute a new grant for decline, or prompt the same card twice."""
     host = server(form_wait=.05)

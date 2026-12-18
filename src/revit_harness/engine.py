@@ -10,11 +10,12 @@ from copy import deepcopy
 from dataclasses import dataclass, replace
 
 from pydantic import ValidationError
+from revit_bridge.validators.base import extract_ids
 from revit_bridge.revit.capabilities import MethodUnavailable
 from revit_bridge.execution import document_info, snapshot_document
 from revit_bridge.spec.gate import GateError, confirmation_invalid
 
-from revit_harness import evolution, lean, lean_spec, placement_offsets, ports, profiles, run_history, template_review, write_batch, written_code
+from revit_harness import element_rows, evolution, lean, lean_spec, placement_offsets, ports, profiles, run_history, template_review, write_batch, written_code
 from revit_harness.approval import check_prompt_size
 from revit_harness.batch_results import batch_data
 from revit_harness.cards import CodeSpec, OpenViewSpec, positive_zeros, single_card, validate_pack_spec
@@ -22,7 +23,8 @@ from revit_harness.code_checks import CountedCode, changed_instead, failure_fing
 from revit_harness.context import parse_context
 from revit_harness.direct_reads import BuiltinStore, reserve_direct_run, retire_token
 from revit_harness.document_changes import (
-    UNSUPPORTED, append_batch_record, check_report_path, document_changes, document_state, report_identity, state_evidence,
+    UNSUPPORTED, DocumentHeader, append_batch_record, check_report_path, document_changes, document_state,
+    report_identity, state_evidence,
 )
 from revit_harness.call_timing import set_stage, timed
 from revit_harness.errors import ApiError, ProjectCheckError, revit_unreachable, turn_in_progress
@@ -54,6 +56,7 @@ class RunAudit:
     review_skip: template_review.Skipped | None = None
     monitor_fields: dict | None = None
     created_ids: tuple[int, ...] = ()
+    loops: bool = False
 
     def review_fields(self, batch):
         if not self.review_skip:
@@ -76,6 +79,9 @@ def _validate_card(session, given, approved_hash=None):
             raise ApiError(409, "card_changed", "This code card has no project identity. Request a new card.")
         if errors := spec.validation_errors():  # Review the same pinned source again.
             raise ApiError(422, "invalid_spec", errors=[e.model_dump() for e in errors])
+        if spec.elements:
+            element_rows.recheck(revit, spec)
+            return spec, None
         if spec.run_once:
             return spec, None
         if (not spec.generalizing and (work := written_code.generalization.get())
@@ -234,7 +240,7 @@ async def _open_confirmed_view(revit, session, approval, projection, scope, on_w
     return {**reply, "tool": "open_view", "success": reply.get("error") is None}
 
 
-async def _run_verified(revit, client, session, spec, pack, on_write_start, execute, *, batch_continuation=False, **kwargs):
+async def _run_verified(revit, client, session, spec, pack, on_write_start, execute, *, loops, batch_continuation=False, **kwargs):
     checked = None
     try:
         if spec.snapshot_fingerprint:
@@ -251,8 +257,8 @@ async def _run_verified(revit, client, session, spec, pack, on_write_start, exec
                         raise ProjectCheckError(409, "card_changed", ProjectCheckError.DOCUMENT_CHANGED)
                 else:
                     _compare_project(spec, snapshot)
-        if spec.expect:
-            client = CountedCode(client, spec)
+        if spec.expect or loops:
+            client = CountedCode(client, spec, loops=loops)
         if on_write_start is not None:
             on_write_start()
         pins = getattr(pack, "uses", {}) if pack is not None else spec.save.uses
@@ -264,10 +270,16 @@ async def _run_verified(revit, client, session, spec, pack, on_write_start, exec
             raise checked.verification_error
         # A post-write validator can also see a switch. Preserve its failed
         # validation and receipt: the approved write already ran in that case.
-        if getattr(checked, "changed", False) and result.validation is None:
+        if (getattr(checked, "changed", False) and result.validation is None
+                and not (isinstance(client, CountedCode) and client.loop_fields.get("created_unverified"))):
             raise ProjectCheckError(409, "card_changed", ProjectCheckError.PROJECT_CHANGED,
                                     evidence_id=result.evidence_id)
-        return result
+        execution = revit.execution_payload(result)
+        if isinstance(client, CountedCode):
+            execution.update(client.loop_fields)
+        if spec.expect and result.validation is not None and "checks" in result.validation.after:
+            execution["checks"] = result.validation.after["checks"]
+        return execution
     except ApiError as exc:
         if exc.payload["error"] == "card_changed":
             session.ready_card = session.spec = None
@@ -284,7 +296,7 @@ def _compare_project(spec, snapshot):
         raise ProjectCheckError(409, "card_changed", ProjectCheckError.PROJECT_CHANGED)
 
 
-async def _run_confirmed_pack(revit, client, session, spec, pack, token, projection, on_write_start, batch, state):
+async def _run_confirmed_pack(revit, client, session, spec, pack, token, projection, on_write_start, batch, state, loops):
     if spec.published:
         _verify_published(revit, session, spec, pack)
     store = ApprovedPackStore(revit.store, pack) if batch or spec.published else revit.store
@@ -292,11 +304,10 @@ async def _run_confirmed_pack(revit, client, session, spec, pack, token, project
                         and revit.pack_origin(pack.name)[0] == "builtin")
     if selection_writer and not batch:
         store = BuiltinStore(user_dir=store.user_dir, builtin_dir=store.builtin_dir)
-    result = await _run_verified(revit, client, session, spec, pack, on_write_start,
-                                 revit.run_pack, batch_continuation=batch is not None and batch["index"] > 1,
-                                 store=store, name=projection["tool"],
-                                 params=projection["params"], token=token)
-    execution = revit.execution_payload(result)
+    execution = await _run_verified(revit, client, session, spec, pack, on_write_start, revit.run_pack,
+                                    loops=loops and bool(spec.published),
+                                    batch_continuation=batch is not None and batch["index"] > 1,
+                                    store=store, name=projection["tool"], params=projection["params"], token=token)
     if (spec.published and not pack.execution_count and not pack.failure_count
             and getattr(revit, "new_tools", None)):
         try:
@@ -305,8 +316,6 @@ async def _run_confirmed_pack(revit, client, session, spec, pack, token, project
                 await asyncio.to_thread(revit.new_tools.first_run, pack, document)
         except (OSError, ValueError):
             pass  # Review metadata cannot change a completed execution.
-    if spec.expect and result.validation is not None and "checks" in result.validation.after:
-        execution["checks"] = result.validation.after["checks"]
     if not execution.get("success") and pack.failure_count == 1 and hasattr(revit, "new_tools"):
         usage = await asyncio.to_thread(store.usage.get, pack.name)
         if usage["failure_count"] == 2:
@@ -318,16 +327,13 @@ async def _run_confirmed_pack(revit, client, session, spec, pack, token, project
     return execution
 
 
-async def _run_confirmed_code(revit, client, session, spec, token, projection, on_write_start):
+async def _run_confirmed_code(revit, client, session, spec, token, projection, on_write_start, loops, continuation=False):
     """Run approved code through the bridge (sandbox review, gate, ledger)."""
     run_code = code_runner(revit)
     if run_code is None:
         return {"success": False, "error": "unsupported_addin", "message": written_code.CANNOT_COMPILE}
-    result = await _run_verified(revit, client, session, spec, None, on_write_start,
-                                 run_code, code=projection["code"], parameters=projection["parameters"], token=token)
-    execution = revit.execution_payload(result)
-    if spec.expect and result.validation is not None:
-        execution["checks"] = result.validation.after["checks"]
+    execution = await _run_verified(revit, client, session, spec, None, on_write_start, run_code, loops=loops, batch_continuation=continuation,
+                                    code=projection["code"], parameters=projection["parameters"], token=token)
     if execution.get("success") is True:
         session.ready_card = None
     return execution
@@ -601,10 +607,10 @@ class Harness:
                     work.state.probes.append(session.executions[-1]["result"])
             return receipt
 
-    async def prepare_code(self, session, request, *, context=None, profile: HarnessProfile | str | None = None, run_label=None):
+    async def prepare_code(self, session, request, *, elements=False, context=None, profile: HarnessProfile | str | None = None, run_label=None):
         """Check code a client wrote and prepare its card. The card is
         a model card: only a person, or the designer's grant for every tool, lets it run."""
-        if not self._profile(profile).write_code:
+        if not self._profile(profile).write_code and not (elements and "tool" in request):
             raise ApiError(403, "write_code_off", "Writing code is turned off for this profile.")
         with self._turn(session):
             session.next_turn()
@@ -615,8 +621,11 @@ class Harness:
             session.ready_card = session.spec = session.confirmed_spec = session.pending_form = None
             session.model_card = False
             try:
-                result = await written_code.propose(request, session, client_options=self.options, context=context,
-                                                    profile=self._profile(profile).name, label=run_label)
+                if elements:
+                    result = await element_rows.propose(request, session)
+                else:
+                    result = await written_code.propose(request, session, client_options=self.options, context=context,
+                                                        profile=self._profile(profile).name, label=run_label)
             except ValueError as exc:
                 raise ApiError(422, "invalid_args", str(exc)) from None
             if not result.spec_event:
@@ -693,9 +702,15 @@ class Harness:
             check_prompt_size(spec, pack, self.ports.known_secrets(), structured=not session.model_card)
             placements = placement_offsets.Placements() if isinstance(spec, CodeSpec) and spec.run_once else None
             with self.ports.writes.executing():
-                execution, read_version, before, after = await self._execute(
-                    session, spec, pack, card[0], confirmed_by, on_write_start, audit=audit, placements=placements)
-            if isinstance(spec, CodeSpec) and spec.run_once:
+                if isinstance(spec, CodeSpec) and spec.elements:
+                    execution, read_version = await self._elements(
+                        session, spec, card[0], confirmed_by, on_write_start, audit)
+                else:
+                    execution, read_version, before, after = await self._execute(
+                        session, spec, pack, card[0], confirmed_by, on_write_start, audit=audit, placements=placements)
+            if isinstance(spec, CodeSpec) and spec.elements:
+                execution["message"] = "Element rows processed." if execution_ok(execution) else execution.get("error")
+            elif isinstance(spec, CodeSpec) and spec.run_once:
                 if execution.get("success") is True:
                     execution["message"] = "Run once and not saved."
                 if (work := written_code.generalization.get()) and work.host.run_once_default:
@@ -736,8 +751,103 @@ class Harness:
                 async for event in stream:
                     yield event
 
+    async def _elements(self, session, spec, scope, who, start, audit):
+        """Each chunk has its own consumed gate token, guard and complete journal slice."""
+        clock = self.ports.clock.monotonic
+        started = clock()
+        plan = spec.elements
+        parts = []
+        first = previous = None
+        spent = []
+        calls = plan["calls"]
+        results = [None] * len(calls)
+
+        async def read(index, entry):
+            local = Session(session.session_id)
+            value = await lean_spec.run_pack(entry["tool"], entry["params"], entry["tool"], local, direct=True,
+                                             derived=entry.get("derived", ()), read_only=True)
+            results[index] = {"index": index + 1, "tool": entry["tool"], "params": entry["params"],
+                              "execution" if value.read_tool else "error": value.result}
+
+        groups = {plan["name"]: spec}
+        groups.update((name, CodeSpec.model_validate(value)) for name, value in plan.get("siblings", {}).items())
+        summaries = []
+        total = sum(len(item.elements["programs"]) for item in groups.values())
+        order = [(i, e["tool"]) for i, e in enumerate(calls)] if calls else [(0, plan["name"])]
+        for pos, name in order:
+            if name not in groups:
+                await read(pos, calls[pos])
+                continue
+            indices = [i for i, e in enumerate(calls) if e["tool"] == name]
+            if indices and indices[0] != pos:
+                continue
+            item = groups[name]
+            group = item.elements
+            slices = []
+            for i, (code, size) in enumerate(group["programs"]):
+                more = bool(parts)
+                if group["looped"]:
+                    chunk = item.model_copy(update={"elements": {**group, "programs": [(code, size)]}})
+                    pack = mark = None
+                else:
+                    given, digest = group["entries"][i]
+                    chunk, pack = _validate_card(session, given, digest)
+                    mark = {"card_id": spec.spec_hash(), "index": len(parts) + 1, "of": total}
+                part, version, before, after = await self._execute(
+                    session, chunk, pack, scope, who, start, audit=replace(audit, on_run=None, loops=False),
+                    previous_after=previous, on_spent=lambda: spent.append(True), continuation=more and group["looped"],
+                    batch=mark, element_entry=not group["looped"])
+                if not more:
+                    first = before
+                previous = after
+                if not execution_ok(part):
+                    if spent and audit.on_run:
+                        audit.on_run(spec, who, part, audit, first, after, None)
+                    return part, version
+                if not group["looped"]:
+                    part["result"] = dict(created=extract_ids(part.get("result")), failed=[])
+                parts.append((part, size))
+                slices.append((part, size))
+            outcome = element_rows.judge(group["rows"], slices, group, clock() - started)
+            work = written_code.generalization.get()
+            try:
+                document = report_identity(first, work.state if work else None)
+                await asyncio.to_thread(element_rows.finish, self.ports.revit, item, outcome, document)
+            except (ValueError, OSError) as exc:
+                outcome["save_error"] = str(exc)
+            failed = {row["index"]: row for row in outcome["failed"]}
+            ids = iter(outcome["ids"])
+            for position, index in enumerate(indices):
+                if position in failed:
+                    results[index] = dict(index=index + 1, tool=name, params=calls[index]["params"],
+                                          status="failed", error=failed[position])
+                else:
+                    key = next(ids, None)
+                    results[index] = dict(index=index + 1, ids=[key] if key else [])
+            summaries.append(outcome)
+        summary = element_rows.combine(summaries, calls)
+        if calls:
+            summary["results"] = results
+        summary.pop("name", None)
+        summary.pop("category", None)
+        receipt = {**part, "element_result": summary, "failed": summary["failed"], "rows": summary["rows"],
+                   "result": dict(created=summary["ids"], failed=summary["failed"])}
+        for key in ("addition_ids", "additions", "first_category", "element_write"):
+            receipt.pop(key, None)
+        if summary["failed"]:
+            receipt["partial"] = True
+        if len(parts) > 1:
+            receipt["classes"] = {key: sum(p.get("classes", {}).get(key, 0) for p, _ in parts)
+                                  for key in ("added", "removed", "touched", "moved")}
+            for key in ("moved", "removed"):
+                receipt[key] = [item for p, _ in parts for item in p.get(key, ())][:20]
+        if spent and audit.on_run:
+            audit.on_run(spec, who, receipt, audit, first, after, None)
+        return receipt, version
+
     async def _execute(self, session, spec, pack, scope, confirmed_by, on_write_start, *,
-                       batch=None, on_spent=None, previous_after=None, audit=RunAudit(), placements=None):
+                       batch=None, on_spent=None, previous_after=None, audit=RunAudit(), placements=None, continuation=False,
+                       element_entry=False):
         """One gate token, document check, bridge execution and post-write observation."""
         set_stage("write")
         revit = self.ports.revit
@@ -781,6 +891,10 @@ class Harness:
                          and state.document_id == spec.snapshot_document_id
                          and state.document_id == getattr(spec.action, "document_id", state.document_id))
             basis = "unchanged" if unchanged else "reread"
+            if continuation:
+                if not isinstance(state, DocumentHeader) or not state.same_project(previous_after):
+                    raise ProjectCheckError(409, "card_changed", ProjectCheckError.BETWEEN_WRITES)
+                basis = "batch"
             if batch and batch["index"] > 1:
                 stamp = spec.snapshot_document_state
                 if stamp and (state is UNSUPPORTED or state is None or not stamp.same_document(state)
@@ -790,6 +904,10 @@ class Harness:
                 # Earlier writes may have changed the fingerprint. The executor still checks
                 # the approved document inside each request and runs its own preconditions.
                 basis = "batch"
+            marks = None
+            track = (work and work.host.run_once_default and (element_entry or isinstance(spec, CodeSpec) or spec.published))
+            if track and isinstance(state, DocumentHeader) and state.document_id == spec.snapshot_document_id:
+                marks = await work.state.marks.before(client, state, self.ports.writes)
             if token is None:
                 read_version = stack.enter_context(self.ports.writes.attempt(False))
                 if not native:
@@ -801,15 +919,20 @@ class Harness:
                     execution = await _open_confirmed_view(revit, session, approval, projection, scope,
                                                            on_write_start, unchanged, watched_spec)
                 elif isinstance(spec, CodeSpec):
-                    execution = await _run_confirmed_code(revit, client, session, spec, token, projection, on_write_start)
+                    execution = await _run_confirmed_code(revit, client, session, spec, token, projection, on_write_start,
+                                                         audit.loops, continuation)
                 else:
                     execution = await _run_confirmed_pack(revit, client, session, spec, pack, token, projection,
-                                                          on_write_start, batch, state)
+                                                          on_write_start, batch, state, audit.loops)
             execution.update(review)
+            if element_entry or isinstance(spec, CodeSpec) and spec.elements:
+                execution["element_write"] = True
+            if track and isinstance(spec, CodeSpec) and spec.run_once and not spec.expect:
+                execution.update(expect_missing=True, counts_measured=None)
             set_stage("verify")
             mismatch = execution.get("error") == "expect_mismatch"
             failed_check = audit.track_failures and (mismatch or execution.get("error") == "expect_unverified")
-            if (execution.get("success") or mismatch or failed_check) and state is not UNSUPPORTED:
+            if (execution.get("success") or mismatch or failed_check or marks and spent) and state is not UNSUPPORTED:
                 after = await document_state(client, self.ports.writes)
                 if after is None and batch and batch["index"] < batch["of"]:
                     after = await document_state(client, self.ports.writes)
@@ -822,7 +945,13 @@ class Harness:
                     if placements is None:
                         placements = placement_offsets.Placements()
                     placements.include(spec, pack)
-                if ((deferred or check_offsets) and after and state and after.same_document(state)
+                if marks and after and after.same_project(state):
+                    marks.classify(execution, set(), set(), set(), {})
+                    if execution.get("element_write"):
+                        execution["additions"] = {}
+                    if deferred:
+                        execution.setdefault("changes", dict(added=0, modified=0, deleted=0))
+                if ((deferred or check_offsets or marks) and after and state and after.same_document(state)
                         and after.change_seq > state.change_seq):
                     try:
                         journal = await document_changes(client, state.change_seq, after, self.ports.writes)
@@ -837,7 +966,10 @@ class Harness:
                                 execution["changes"] = {
                                     kind: sum(len(getattr(change, kind)) for change in journal.changes)
                                     for kind in ("added", "modified", "deleted")}
-                        if check_offsets and journal and journal.same_project(after):
+                        if marks and journal and journal.same_project(after):
+                            placements = placements or placement_offsets.Placements()
+                            await placements.observe(revit, marks, journal, execution, batch=batch, offsets=check_offsets)
+                        elif check_offsets and journal and journal.same_project(after):
                             placements.additions(journal)
                             if not batch and (lines := await placements.check(revit)):
                                 execution["notices"] = lines
@@ -845,7 +977,7 @@ class Harness:
                         pass  # The receipt still carries the IDs returned by the write.
             elif failed_check:
                 audit = replace(audit, fingerprint=await failure_fingerprint(client, spec.snapshot_document_id))
-            if mismatch:
+            if mismatch and not execution.get("rolled_back"):
                 execution["changed_instead"] = await changed_instead(
                     client, self.ports.writes, state, after, execution["checks"])
         return execution, read_version, state, after

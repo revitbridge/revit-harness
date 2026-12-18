@@ -25,7 +25,7 @@ def placements(revit, top=2500, *, fail=False):
         code = request.get("params", {}).get("code", "")
         if request["method"] == "send_code_to_revit":
             if "FAMILY_TOP_LEVEL_OFFSET_PARAM" in code:
-                reads.append(code)
+                reads.append(request["params"])
                 if fail:
                     return revit.error(request["id"], -32000, "No offsets")
                 return revit.code_result(request["id"], [["OST_StructuralColumns", 0, top]] * 48)
@@ -51,7 +51,8 @@ async def test_new_columns_notice(monitored, revit, model, level_counts, top, li
         ids = unattended_card(await call(client, "code", **args))
         done = await call(client, "confirm", **ids, **AUTO)
         assert done["execution"]["success"] and done["execution"]["checks"][0]["passed"]
-        assert len(reads) == 1 and "501" in reads[0] and "548" in reads[0]
+        assert len(reads) == 1 and reads[0]["parameters"] == [48, *range(548, 500, -1), revit.document_id]
+        assert "501" not in reads[0]["code"] and "548" not in reads[0]["code"]
         for row in (done, (await call(client, "status"))["unattended_report"]["runs"][0]):
             if expected:
                 assert row["notices"] == [MESSAGE]
@@ -82,9 +83,10 @@ async def test_builtin_never_reads_offsets(server, revit):
 
 
 @pytest.mark.usefixtures("saving_cards")
+@pytest.mark.usefixtures("individual_entries")
 async def test_batch_checks_newest_additions_once_after_last_write(monitored, revit, level_counts, model):
     revit.document_changes = True
-    host = monitored()
+    host = monitored(review_first=True)
     host.grants.add("*")
     async with connect(host, accepting([])) as client:
         await publication(client, await approve_code(client, model))
@@ -95,7 +97,7 @@ async def test_batch_checks_newest_additions_once_after_last_write(monitored, re
             code = request.get("params", {}).get("code", "")
             if request["method"] == "send_code_to_revit":
                 if "FAMILY_TOP_LEVEL_OFFSET_PARAM" in code:
-                    events.append(code)
+                    events.append(request["params"]["parameters"])
                     return revit.code_result(request["id"], [["OST_Walls", 0, v] for v in (2500, 2600, 2700)])
                 if "LabelMarker" in code:
                     events.append("write")
@@ -105,10 +107,10 @@ async def test_batch_checks_newest_additions_once_after_last_write(monitored, re
 
         revit.handler = handle
         result = await call(client, "call", calls=[dict(CALL, params={"factor": v}) for v in (2500, 2600)])
-        assert all(r["status"] == "done" for r in result["results"]), result
+        assert result["results"] == [dict(index=i, ids=[4242], moved=[], removed=[],
+                                         classes=dict(added=1100, touched=0, moved=0, removed=0)) for i in (1, 2)]
         assert len(events) == 3 and events[:2] == ["write", "write"]
-        ids = events[-1].split("new long[] { ", 1)[1].split(" }", 1)[0]
-        assert list(map(int, ids.split(","))) == list(range(2200, 200, -1))
+        assert events[-1] == [2000, *range(2200, 200, -1), revit.document_id]
         notice, = result["notices"]
         assert "top offset 2700 mm" in notice
         runs = (await call(client, "status"))["unattended_report"]["runs"]
@@ -118,7 +120,7 @@ async def test_batch_checks_newest_additions_once_after_last_write(monitored, re
 @pytest.mark.usefixtures("saving_cards")
 async def test_batch_suppresses_literals_from_entries_without_additions(monitored, revit, level_counts, model):
     reads = placements(revit)
-    host = monitored()
+    host = monitored(review_first=True)
     host.grants.add("*")
     async with connect(host, accepting([])) as client:
         await publication(client, await approve_code(client, model))
@@ -128,7 +130,9 @@ async def test_batch_suppresses_literals_from_entries_without_additions(monitore
         port.new_tools.add(**extra, task="Build another unit")
         model.turns.append(reply(**APPROVE))
         done = await call(client, "call", calls=[CALL, dict(tool=extra["name"], params={}, expect=LEVELS_UNCHANGED)])
-        assert all(r["status"] == "done" for r in done["results"]), done
+        assert done["results"] == [dict(index=i, ids=[4242], moved=[], removed=[],
+                                       classes=dict(added=n, touched=0, moved=0, removed=0))
+                                   for i, n in [(1, 48), (2, 0)]]
         assert len(reads) == 2 and "notices" not in done
         assert all("notices" not in r for r in (await call(client, "status"))["unattended_report"]["runs"][-2:])
 

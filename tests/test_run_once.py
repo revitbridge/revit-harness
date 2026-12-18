@@ -225,6 +225,11 @@ async def test_run_once_user_match_still_refused(server, compiling, pending):
         refused = await call(client, "code", task=task, description=task + ".", code=BODY, considered=[])
         assert refused["code"] == "similar_tools" and refused["text"].startswith("Call it with harness_call")
         assert [t["name"] for t in refused["errors"][0]["candidates"]] == [tool["name"]]
+        for reason in ("", "  ", "fix_column_offsets: "):
+            assert (await call(client, "code", task=task, code=BODY, considered=[reason]))["code"] == "similar_tools"
+        for reason in ("curves", "fix_column_offsets: x", "why: curves"):
+            allowed = await call(client, "code", task=task, code=BODY, considered=[reason])
+            assert allowed["code"] == "ask_in_chat"
 
 
 async def test_run_once_alternatives_on_confirmation_only(server, compiling):
@@ -251,9 +256,10 @@ def test_run_once_still_refuses_exact_builtin_body(local):
 
 def test_repeating_unit_advice():
     guide = guides.catalogue["planning"]
-    assert ("For a new building, create each kind of element for all storeys in one piece of code. "
-            "To add or repeat storeys in a model that already has them, copy with the helpers LevelElements "
-            "and CopyToLevel, change what differs and check TopsNotAtALevel on the top storey.") in " ".join(guide.rules)
+    assert ("Split the task by kind of element. Send one kind per call: the tool and a rows table with what varies "
+            "(type, position, levels).") in guide.rules
+    assert ("No tool for a kind: write harness_code for ONE element with parameters and pass rows. It becomes a "
+            "tool. Write a larger body only when one element cannot express the work, and say why in context.") in guide.rules
     assert all(name in " ".join(guide.rules) for name in ("LevelElements", "CopyToLevel", "TopsNotAtALevel"))
     for name in ("CLAUDE.md", "README.md", "CHANGELOG.md"):
         text = (Path(__file__).parents[1] / name).read_text(encoding="utf-8")

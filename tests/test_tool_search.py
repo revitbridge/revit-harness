@@ -31,12 +31,76 @@ def before_t72(tools):
     if "derived" not in by_name["harness_code"].input_schema["properties"]:
         return prior
     old = fixture("mcp_direct_protocol.json")["inputs"]
+    call = by_name["harness_call"].output_schema["properties"]
+    assert "template" not in call
+    if "harness_mode" in by_name:
+        for name in ("harness_call", "harness_code", "harness_confirm"):
+            item = by_name[name]
+            output = item.output_schema["properties"]
+            if name != "harness_confirm":
+                fields = item.input_schema["properties"]
+                assert fields.pop("rows")["maxItems"] == 500
+                assert "5000" in fields.pop("rows_from")["description"]
+                if name == "harness_code":
+                    assert "bool" in fields.pop("verify")["description"]
+                    item.description = item.description.replace("Only run-once parameters need defaults.", "Every parameter needs a default.")
+                    output.pop("counts")
+                else:
+                    item.description = item.description.replace("Use tool with rows or rows_from to create one kind. ", "")
+            else:
+                output.pop("tool")
+            for key in ("rows", "ok", "ids", "seconds", "element_level", "first", "last", "save_error"):
+                assert output.pop(key)
+            for key in ("rows_ok", "count_ok", "nothing_removed", "nothing_moved", "verified", "verifier", "looped"):
+                assert output.pop(key) == {"type": "boolean"}
+            assert output["state"]["enum"][-2:] == ["done", "check"]
+            del output["state"]["enum"][-2:]
+    for name in ("harness_call", "harness_confirm"):
+        output = by_name[name].output_schema["properties"]
+        assert "loop_declined" not in output
+        assert output.pop("counts")["additionalProperties"] == {"type": "integer"}
+        results = output["results"]
+        results["items"], success = results["items"]["anyOf"]
+        assert success["required"] == ["index", "ids"] and success["additionalProperties"] is False
+        assert success["properties"]["ids"]["items"] == {"type": "integer"}
+        assert success["properties"]["notices"]["type"] == "array"
+    assert "loop_instead" not in by_name["harness_status"].output_schema["properties"]
     chat = "harness_mode" in by_name
     suggestions = by_name["harness_code"].output_schema["properties"].pop("next_tools")
     assert suggestions["items"]["required"] == ["name", "description", "parameters"]
+    if "marks_baseline" in by_name["harness_status"].output_schema["properties"]:
+        for name in ("harness_call", "harness_code", "harness_confirm"):
+            props = by_name[name].output_schema["properties"]
+            assert props.pop("classes")["required"] == ["added", "touched", "moved", "removed"]
+            for key in ("moved", "removed"):
+                assert props.pop(key)["maxItems"] == 20
+            if name != "harness_call":
+                assert props.pop("expect_missing") == {"const": True}
+                assert "object" in props.pop("counts_measured")["type"]
+                if chat:
+                    assert props["checks"]["maxItems"] == 12
+                    props["checks"]["maxItems"] = 5
+        status = by_name["harness_status"].output_schema["properties"]
+        for flag in ("marks_baseline", "marks_full"):
+            assert status.pop(flag) == {"type": "boolean"}
+        reasons = status["run_first"]["properties"]["disabled_because"]["enum"]
+        assert "review_not_approved" not in reasons
+        reasons.insert(1, "review_not_approved")
+        run = status["unattended_report"]["properties"]["runs"]["items"]["properties"]
+        for field in ("classes", "removed", "moved", "expect_missing", "counts_measured"):
+            assert run.pop(field)
     if chat:
+        code = by_name["harness_code"]
+        assert code.output_schema["properties"].pop("description") == {"type": "string"}
+        assert code.output_schema["properties"].pop("considered")["type"] == "array"
+        assert code.input_schema["properties"]["expect"]["maxItems"] == 12
+        code.input_schema["properties"]["expect"]["maxItems"] = 5
         state = by_name["harness_state"]
         props = state.output_schema["properties"]
+        assert props["repairs"]["maxItems"] == 50 and props["repairs_more"]["minimum"] == 1
+        status = by_name["harness_status"].output_schema["properties"]
+        assert status.pop("repairs_open")["minimum"] == 0
+        assert status["unattended_report"]["properties"].pop("repairs")["type"] == "array"
         assert props["tool_changes"]["maxItems"] == 20
         assert props["next_tools"] == suggestions
         assert set(state.input_schema["properties"]) == {"since", "wait_s"}
@@ -62,6 +126,19 @@ def before_t72(tools):
         for name in ("harness_call", "harness_code", "harness_confirm"):
             tool = by_name[name]
             fields = tool.input_schema["properties"]
+            if name in ("harness_call", "harness_code"):
+                assert fields.pop("repairs")["items"] == {"type": "string"}
+                assert fields.pop("abandon")["items"]["properties"]["reason"]["minLength"] == 20
+                if name == "harness_code":
+                    assert tool.input_schema.pop("if") == {"required": ["abandon"]}
+                    tool.input_schema.update(tool.input_schema.pop("else"))
+            else:
+                assert "repairs" not in fields and "abandon" not in fields
+            props = tool.output_schema["properties"]
+            assert props.pop("partial") == {"const": True}
+            assert props.pop("failed")["type"] == "array"
+            assert not {"warned", "host_changed", "created_unverified"}.intersection(props)
+            assert props.pop("hosted")["additionalProperties"]["type"] == "integer"
             if name == "harness_code":
                 assert fields.pop("prepare")["default"] is False
             assert fields.pop("wait")["default"] is True
@@ -123,6 +200,7 @@ def before_t72(tools):
             assert all(s in wording for s in ("conversation", "project", "autonomy", "replaces", "background rewrite"))
             if tool.name == "harness_call":
                 entry = tool.input_schema["$defs"]["BatchCall"]["properties"]["expect"]
+                assert ("For written code and writing" not in wording) == chat
                 assert entry["description"] == wording
                 fields["expect"]["description"] = ("For a single writing user tool. Required under "
                                                    "conversation or project grants and autonomy. " + EXPECT_HELP)
@@ -155,12 +233,13 @@ def before_t72(tools):
             assert fields["single_use"]["description"].startswith("No effect: new code runs once")
             fields["single_use"] = previous["single_use"]
             if chat:
-                advice = ("New code runs once. The harness compares what you run and prepares a tool when it sees the "
-                          "same work twice; harness_state and harness_status list it under tool_changes. Call that tool "
-                          "for the next unit.")
-                assert advice in tool.description
-            for key in ("description", "considered"):
-                assert "(required unless probe: true)" in fields[key]["description"]
+                assert "same-name overload" in tool.description
+            if chat:
+                assert "prepare" in fields["description"]["description"] and "replaces" in fields["description"]["description"]
+                assert "Optional" in fields["considered"]["description"]
+            else:
+                for key in ("description", "considered"):
+                    assert "(required unless probe: true)" in fields[key]["description"]
             for key in ("description", "name", "considered", "parameters", "probe", "code"):
                 fields[key] = previous[key]
             if chat:

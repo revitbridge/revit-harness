@@ -129,6 +129,8 @@ def _driving_options(commands):
                      help="hide comma-separated installed tool names on this server (repeatable)")
     mcp.add_argument("--no-autonomy", action="store_true",
                      help="disable unattended execution (direct ask mode only)")
+    mcp.add_argument("--no-code", action="store_true",
+                     help="omit harness_code and disable planner code generation")
     mcp.add_argument("--no-generalize", action="store_true",
                      help="disable background rewrites, comparison of code runs and tool extraction")
     app.add_argument("--planner-code", action="store_true",
@@ -147,7 +149,7 @@ def _driving_options(commands):
     mcp.add_argument("--monitor-budget", type=float, metavar="SECONDS", default=MONITOR_SECONDS,
                      help=f"base deadline per monitor attempt (default: {MONITOR_SECONDS} seconds)")
     mcp.add_argument("--review-first", action="store_true",
-                     help="Wait for monitor review even for measured add-only changes.")
+                     help="Wait for monitor review even for measured changes.")
     mcp.add_argument("--review-every-call", action="store_true",
                      help="Require review before execution even for built-in creating tools and approved templates.")
     mcp.add_argument("--monitor-parallel", type=int, choices=range(1, 9), default=4, metavar="N",
@@ -210,6 +212,8 @@ class BuildOptions:
             values["entry"] = "terminal"
         elif command == "mcp":
             values["entry"] = "mcp"
+            if getattr(args, "no_code", False):
+                values["planner_code"] = False
             values["chat_approval"] = (getattr(args, "confirm", None) == "ask" and values["route"] == "direct"
                                        and not getattr(args, "no_chat_approval", False))
             values["chat_grant"] = values["chat_approval"] and not getattr(args, "no_chat_grant", False)

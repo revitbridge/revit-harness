@@ -100,7 +100,9 @@ async def test_only_probe_ignores_card_fields_and_preserves_argument_binding(mon
         assert body == checked(revit)[0]["params"]
         assert "parameters[0]" in body["code"] and body["parameters"] == [value]
         assert not model.requests and not host.granted_runs
-        for bad in ({"probe": False}, {"probe": 1}, {"probe": "true"}, {"review": "approve"}):
+        # With optional description and considered, false is a valid write and requires approval.
+        assert (await call(client, "code", **(TITLE | {"probe": False})))["code"] == "ask_in_chat"
+        for bad in ({"probe": 1}, {"probe": "true"}, {"review": "approve"}):
             assert (await call(client, "code", **(TITLE | bad)))["code"] == "invalid_arguments"
         for key in ("task", "code"):
             missing = await call(client, "code", **{k: v for k, v in TITLE.items() if k != key})

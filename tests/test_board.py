@@ -19,6 +19,7 @@ from tests.test_write_code import ARGS, LEVELS_UNCHANGED, call, compiling, level
 pytestmark = pytest.mark.anyio
 
 
+@pytest.mark.usefixtures("individual_entries")
 async def test_gate_medians_are_per_connection_and_per_entry(monitored, model, revit, monkeypatch, conversations):
     host = monitored()
     host.grants.add("*")
@@ -41,7 +42,7 @@ async def test_gate_medians_are_per_connection_and_per_entry(monitored, model, r
             batch = [dict(e, derived=["x"]) for e in entries()]
             result = await call(client, "call", calls=batch)
             assert result["review_waited_s"] >= 0 and result["monitor_reviewed"]
-            assert all(r["status"] == "done" for r in result["results"])
+            assert result["results"] == [dict(index=1, ids=[4242]), dict(index=2, ids=[4242])]
             gates = (await call(client, "state"))["gates"]
             assert gates["write_s_per_entry"] == [4.5, 3.5, 3.5][i]
             assert ("review_s" in gates) == (i == 2)

@@ -4,22 +4,36 @@
 
 ### Changed
 
+- Run-once and reused code report journal additions, touches, moves and removals.
+  Eligible changes can run before review even on a first run-once card.
+  The monitor sees moved and removed elements first. An adverse verdict blocks
+  that code identity on the connection. Other tools remain eligible.
+- Chat `harness_code` accepts optional `considered` reasons and up to 12 expectations.
+  Probes and run-once calls default the description to the task. Run-once writes
+  without expectations receive review first and report measured category counts.
 - New `harness_code` writes run once by default and ignore `single_use`.
   Preparation and replacements still save. The 0.2.0 protocol still honors `single_use`.
   The harness trims `harness/run_history.jsonl` to 200 rows above 260 and skips
-  rows over 80,000 JSON characters. Discovery waits for clean deferred approval.
-  The monitor compares examples with twice the base deadline and reviews
-  pending tools extracted by the background rewrite writer.
+  rows over 80,000 JSON characters. Discovery by compare and extract is now disabled.
   Built-in matches on run-once writes appear in `builtin_alternatives`.
   Exact duplicate code still blocks the write.
-  See `tool_changes` and `next_tools` for matches and
-  `verified: false` when another document prevented verification.
-  The owner can disable discovery with `--no-generalize`.
+  The dormant discovery path retains `tool_changes`, `next_tools` and `verified: false`.
   One-off names are display labels. Reserved names return `name_taken`.
   Saved tools with three or more numbered inputs following the same pattern
   show `fixed_units` and a note about reuse across different unit counts.
-- The planning guide recommends building each kind of element across all
-  storeys in one pass and copying storeys when extending an existing model.
+- `TryEach` checks each element with `IsCreated` in its own sub-transaction,
+  rolls back and lists failed rows, and totals hosting kinds at creation.
+  Explained shortfalls return `partial: true`. Chat clients can repair or `abandon` items from
+  `harness_state.repairs` and track `repairs_open` and outcomes in status.
+- Create one kind per call with `rows` or `rows_from`. A new element function
+  becomes a pending tool. Use defaults for optional inputs and overloads for different shapes.
+  Fixed row, verifier, journal and movement checks decide done, partial or check.
+  HostWallAt resolves door and window hosts by level and point.
+  The new `mcp --no-code` option disables caller and planner code submission.
+  Successful batch entries return only their index, `ids` and any notices.
+  Category totals appear in `counts`. Full records remain in evidence.
+  The 0.2.0 protocol is unchanged.
+- The planning guide recommends copying storeys when extending an existing model.
   The new helpers are `LevelElements`, `CopyToLevel` and `TopsNotAtALevel`.
   Copies must reference the existing target level and receive the usual placement offset notices.
 - Brief `harness_status` shortens review text and notes and counts older entries.
@@ -86,26 +100,26 @@
 - A question converted to rejection now revokes template approval and
   counts toward rejection limits. Cancelling a started review revokes
   approvals and blocks the card's code without counting a rejection.
-- The monitor must approve the exact first unattended card and every
-  renewal before execution. Derived values still rule out run-first. Only
+- Except for eligible run-once code, the monitor must approve the first
+  unattended card and renewals before execution. Derived values still rule out run-first. Only
   pending user tools with readable review records qualify for run-first
   structured calls. Mode and grant notices honor both review switches.
 - Run-first requires a document watcher and a valid state header before
   measurement. Otherwise cards get prior review with `no_change_journal`.
   Checks use this connection's card review times and exact expected
-  additions. A dry-run exception falls back to prior review. Only an
+  additions, allowing identified dependants. A dry-run exception falls back to prior review. Only an
   unconfirmed rollback halts rewrites. Unknown or different real counts
   and unsuccessful receipts even with matching counts trigger
   `run_differs_from_dry_run` and stop run-first process-wide.
   A failed check follows written code across save names.
 - Rejection, unavailability, failure, expiry or cancellation during a
-  review stops run-first for the rest of the connection across mode changes.
+  review stops run-first for that identity for the rest of the connection across mode changes.
   Rejection memory, counts and template revocation apply immediately,
   even on declined cards or cancellation while waiting to write. Earlier
   writes and saves cannot restore a revoked template approval. Shutdown
   records unfinished and newly arriving reviews as `unreviewed`, diagnoses
   unapproved runs and waits up to one second for pending `after_review` records.
-- Under autonomy and grants for every change, fast add-only changes can
+- Under autonomy and grants for every change, eligible measured changes can
   run after a verified rollback check and receive their monitor review
   in the background. Use `--review-first` to opt out. Results explain
   `review_first_because` or show the pending review. Status counts
@@ -282,8 +296,8 @@
   `harness_status.helpers` reports the catalogue count and digest.
 - Direct ask mode enables autonomy by default with chat grants and a
   configured monitor. The owner can disable it with `--no-autonomy`.
-  The monitor must approve the first card and each renewal before execution.
-  Later changes follow the template and add-only rules above. Runs use
+  The monitor reviews the first card and each renewal before execution
+  unless run-once code qualifies for measured execution first. Runs use
   `agent:mcp-autonomy`.
 - At save time the monitor can suggest parameters for literals. The harness
   accepts them only after verifying C# token equality at the original

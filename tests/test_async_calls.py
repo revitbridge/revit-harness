@@ -162,9 +162,9 @@ async def test_async_code_decline_and_sync_receipt(monitored, level_counts, monk
     monkeypatch.setattr(monitor, "ask", review)
     async with connect(host, accepting([])) as client:
         try:
-            failed = await call(client, "code", **ARGS, wait=False)
+            failed = await call(client, "code", **ARGS, prepare=True, wait=False)
             assert failed["code"] == "expect_required" and "accepted" not in failed
-            job = await call(client, "code", **ARGS, expect=LEVELS_UNCHANGED, wait=False)
+            job = await call(client, "code", **ARGS, wait=False)
             await asyncio.wait_for(started.wait(), 2)
             assert (await call(client, "decline", session_id=job["session_id"], card_id=job["card_id"]))["state"] == "answered"
         finally:

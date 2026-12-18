@@ -182,6 +182,8 @@ def bound_card(card, *, clean=None):
         # A pending unattended proposal can be revisited after a mode change.
         if problem := code_too_long(action["code"]):
             raise ApiError(422, "code_too_long", f"Ask mode requires a complete code card: {problem}.")
+    if spec.get("elements"):
+        measured["spec"] = {key: value for key, value in spec.items() if key != "elements"}
     if selection := spec.get("selection"):
         # bind_card records provenance when it copies Revit's selection into a picker.
         # Keep all other fields, including the preview, evidence and any caller-supplied IDs.
@@ -293,6 +295,7 @@ class Unchanged(_Category):
 
 
 Expectations = Annotated[list[Added | Deleted | Unchanged], Field(min_length=1, max_length=5)]
+CodeExpectations = Annotated[list[Added | Deleted | Unchanged], Field(min_length=1, max_length=12)]
 EXPECT_HELP = ('Give expect 1-5 entries such as [{"category":"OST_Walls","added":2}]. '
                'Use exactly one of added, deleted (nonnegative integers), or unchanged (true) per entry.')
 
@@ -553,7 +556,9 @@ def numbered_code(code, clean=None):
 class CodeSpec(CardSpec):
     """A card for code the model wrote: the bridge's ``execute_code`` action plus the tool it is
     saved as. The action's code is the template rendered with the declared defaults."""
+    elements: dict | None = Field(None, exclude_if=lambda v: v is None)
     save: SavedTool
+    expect: CodeExpectations | None = None
     run_once: bool = Field(False, exclude_if=lambda v: not v)
     builtin_alternatives: list[str] = Field(default_factory=list, max_length=3, exclude_if=lambda v: not v)
     label: str | None = Field(None, exclude_if=lambda v: v is None)
@@ -567,6 +572,8 @@ class CodeSpec(CardSpec):
         return helpers.Source(self.action.code, helpers.pinned(self.save.uses))
 
     def execution_projection(self):
+        if self.elements:
+            return {**super().execution_projection(), "code": self.elements["programs"][0][0]}
         return {**super().execution_projection(), "code": self.source().code}
 
     def validation_errors(self):
@@ -612,13 +619,34 @@ class CodeSpec(CardSpec):
         """Number and wrap code on both surfaces. In a form, redact fields first and wrap values too."""
         tidy = clean or (lambda text: text)
         fields = [f"Task: {escape_controls(tidy(self.task))}", WRITTEN_BY_MODEL]
+        if self.elements:
+            plan = self.elements
+            if plan["builtin"]:
+                fields.pop()
+            tables = {plan["name"]: plan}
+            tables.update((name, sibling["elements"]) for name, sibling in plan.get("siblings", {}).items())
+            for name in dict.fromkeys(e["tool"] for e in plan["calls"]) or tables:
+                if name not in tables:
+                    fields.append("Read: " + escape_controls(tidy(name)))
+                    continue
+                table = tables[name]
+                data = table["rows"]
+                fields.append(f"Tool: {escape_controls(tidy(name))} ({len(data)} rows)")
+                if table["derived"]:
+                    fields.append("agent:derived " + ", ".join(table["derived"]))
+                if len(data) > 10:
+                    fields.append("First and last rows shown. All rows are bound to this card.")
+                    data = [data[0], data[-1]]
+                fields.extend(escape_controls(tidy(compact(row))) for row in data)
         if self.deletes():
             fields.append(CODE_DELETES)
         if self.opaque():
             fields.append(CODE_OPAQUE)
         if self.lingers():
             fields.append(CODE_LINGERS)
-        if self.run_once:
+        if self.elements and not self.elements["publish"]:
+            pass
+        elif self.run_once:
             fields.append("Run once without saving a tool.")
             if self.label:
                 fields.append(f"Label: {escape_controls(tidy(self.label))}")
@@ -639,7 +667,7 @@ class CodeSpec(CardSpec):
             fields.extend(wrapped_field(line))
         if self.save.uses:
             fields.append(tidy(helpers.label(self.save.uses, self.uses_added)))
-        if self.save.parameters:
+        if self.save.parameters and not self.elements:
             items = [f"{escape_controls(tidy(str(p.get('name'))))}="
                      + escaped_prefix(tidy(json.dumps(p.get("default"), ensure_ascii=False)), json_spaces=True)[0]
                      + (" " + escape_controls(tidy(str(p["unit"]))) if p.get("unit") else "")

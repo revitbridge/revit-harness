@@ -342,7 +342,7 @@ class _DocumentLedger:
             record = {**record, "document": {**(record.get("document") or {}), **self.meta}}
         if self.review:
             record = {**record, **self.review}
-        if self.batch or self.notes or self.review:
+        if self.batch or self.notes or self.review or "failed" in record:
             return append_batch_record(self.ledger, record, self.batch, self.notes)
         return self.ledger.append(record)
 

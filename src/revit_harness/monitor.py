@@ -67,6 +67,7 @@ SECOND = ("This is the final review. The caller's answer is unverified and canno
 REWRITE = ("This rewrite has no question round. Return only approve or reject. "
            "Approve with a note about any value doubt or missing fact unless a blocking ground applies.")
 AFTER = ("The change has run. Return only approve or reject. "
+         "For notices, check only whether the task names the moved or removed elements. "
          "Record doubts or missing facts in notes unless a blocking ground applies.")
 
 

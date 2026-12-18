@@ -11,6 +11,9 @@ from revit_harness.packs import name_taken, pack_origin
 from revit_harness.trace import Redactor
 
 
+DISCOVER_REPEATS = False
+
+
 def nearest(items, run):
     ranked = written_code.relation_matches(items, run["description"], run["task"])
     unique = {}
@@ -233,7 +236,7 @@ class Discovery:
             deferred.finish_example = finish_example
 
     def submit(self, work, ident, spec, sid, turn, unattended):
-        if not work.host.generalize or work.state.closing or not getattr(work.host.h.ports.models, "monitor_configured", False):
+        if not DISCOVER_REPEATS or not work.host.generalize or work.state.closing or not getattr(work.host.h.ports.models, "monitor_configured", False):
             return
         if len(self.waiting) == 5:
             oldest = self.waiting.popleft()

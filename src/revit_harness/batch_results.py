@@ -1,9 +1,11 @@
-"""Bound the caller's batch receipts and retain shortened entries with their ledger evidence."""
+"""Bound batch replies and retain complete redacted entries alongside their ledger evidence."""
 import re
 import stat
+from collections import Counter
 
 from revit_bridge.jsonfile import LockedJsonFile
 from revit_bridge.evidence.ledger import new_id
+from revit_bridge.validators.base import extract_ids
 
 from revit_harness.cards import bounded_result, line_json
 from revit_harness.call_timing import timed
@@ -112,11 +114,43 @@ def _cut_batch_entry(row, limit):
     return cut
 
 
+def _write_item(row, counts):
+    if row["status"] != "done":
+        return row
+    receipt = row["execution"]
+    ids = (receipt["result"]["created"] if "failed" in receipt else
+           receipt.get("created_ids") or extract_ids(receipt.get("result")))
+    item = {"index": row["index"], "ids": ids}
+    for key in ("classes", "moved", "removed"):
+        if key in receipt:
+            item[key] = receipt[key]
+    if notices := receipt.get("notices") or row.get("notices"):
+        item["notices"] = notices
+    validation = receipt.get("validation") or {}
+    after = validation.get("after") or {}
+    # An expect validator can report several signed deltas under the same count_delta name.
+    if checks := receipt.get("checks"):
+        for check in checks:
+            if type(check.get("actual")) is int:
+                counts[check["category"]] += check["actual"]
+    elif category := after.get("category"):
+        if validation.get("validator") == "created_ids":
+            counts[category] += len(ids)
+        elif validation.get("validator") == "count_delta" and type(after.get("delta")) is int:
+            counts[category] += after["delta"]
+    return item
+
+
 @timed("response_build")
-def batch_response(session_id, rows, ledger, *, summary=None):
+def batch_response(session_id, rows, ledger, *, summary=None, compact_writes=False):
     response = {"session_id": session_id, "state": "answered", "text": f"Processed {len(rows)} reads.", "results": []}
     if summary:
         response.update(summary)
+    full = rows
+    if compact_writes:
+        counts = Counter()
+        rows = [_write_item(row, counts) for row in full]
+        response["counts"] = dict(counts)
     # MCP adds an empty usage array to a structured batch. Count its envelope and the list separators.
     remaining = BATCH_RESULT_CHARS - len(line_json({**response, "usage": []})) - 2 * (len(rows) - 1)
     sizes = sorted((len(line_json(row)), i) for i, row in enumerate(rows))
@@ -124,8 +158,8 @@ def batch_response(session_id, rows, ledger, *, summary=None):
     # Keep small rows whole before sharing the remaining space among the larger receipts.
     for n, (size, i) in enumerate(sizes):
         limit = min(BATCH_ENTRY_CHARS, remaining // (len(rows) - n))
-        if size > limit:
-            row = rows[i]
+        if size > limit or rows[i] is not full[i]:
+            row = full[i]
             if row.get("status") == "not_run":
                 # Large unsent parameters still get a full copy, without inventing a ledger run.
                 evidence_id = new_id()
@@ -140,9 +174,14 @@ def batch_response(session_id, rows, ledger, *, summary=None):
                 file.write(row)
                 saved = True
             except (OSError, ValueError):
-                row = {**row, "evidence_warning": "Full batch entry could not be saved."}
-            rows[i] = _cut_batch_entry(row, limit)
-            size = len(line_json(rows[i]))
+                warning = "Full batch entry could not be saved."
+                if size > limit:
+                    row = {**row, "evidence_warning": warning}
+                else:
+                    response["evidence_warning"] = warning
+            if size > limit:
+                rows[i] = _cut_batch_entry(row, limit)
+                size = len(line_json(rows[i]))
         remaining -= size
     if saved:
         try:

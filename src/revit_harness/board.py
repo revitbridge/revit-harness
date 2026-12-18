@@ -1,11 +1,13 @@
 """Connection-local public progress. All mutations run on the MCP event loop."""
 import asyncio
 import json
+import secrets
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from itertools import count, islice
 from statistics import median
 
+from revit_harness import loop_results
 from revit_harness.code_checks import change_counts
 from revit_harness.errors import ApiError
 from revit_harness.write_batch import execution_ok
@@ -16,8 +18,80 @@ HISTORY = 50
 TOOL_LIMIT = 100
 STAGE_SAMPLES = 200
 LIMIT = 3000
+MAP_WARNINGS = False
 TOOL_NOTICE = "A tool now exists for work you ran as code. Call it with harness_call for the next unit."
 UNVERIFIED_NOTICE = "It has not been run yet; give expect on its first call."
+
+
+def repair_groups():
+    yield "failed"
+    if loop_results.CONFIRM_AFTER_COMMIT:
+        yield "host_changed"
+    if MAP_WARNINGS:
+        yield "warned"
+
+
+class Repairs:
+    """The board owns both the open work and its outcomes, independently of call retention."""
+    def __init__(self):
+        self.open = {}
+        self.history = []
+
+    def plan(self, raw, clean):
+        ids = raw.pop("repairs", [])
+        abandon = raw.pop("abandon", [])
+        if not isinstance(ids, list) or not isinstance(abandon, list):
+            raise ApiError(422, "invalid_args", "Use lists for repairs and abandon.")
+        actions = [(key, None) for key in ids]
+        for item in abandon:
+            if (not isinstance(item, dict) or set(item) != {"id", "reason"}
+                    or not isinstance(item["reason"], str) or len(item["reason"].strip()) < 20):
+                raise ApiError(422, "invalid_args", "Each abandon item needs an id and a reason of at least 20 characters.")
+            actions.append((item["id"], clean(item["reason"].strip())))
+        if (any(not isinstance(key, str) or key not in self.open for key, _ in actions)
+                or len(dict(actions)) != len(actions)):
+            raise ApiError(422, "invalid_args", "Name each open repair on this connection only once.")
+        return actions
+
+    def close(self, actions):
+        for key, reason in actions:
+            # Two queued writes can name the same item. Keep the first successful outcome.
+            if item := self.open.pop(key, None):
+                item.update(outcome="repaired" if reason is None else "abandoned")
+                if reason is not None:
+                    item["reason"] = reason
+
+    def record(self, call, task, receipt, clean):
+        if summary := receipt.get("element_result"):
+            for check in ("count_ok", "nothing_removed", "nothing_moved"):
+                if not summary[check]:
+                    key = secrets.token_hex(10)
+                    item = clean(dict(id=key, call=call, task=task, index=None, row=None, check=check, error=f"{check} failed",
+                                      notices=summary.get("notices", []), moved=receipt.get("moved", []),
+                                      removed=receipt.get("removed", [])))
+                    self.open[key] = item
+                    self.history.append(item)
+        for group in repair_groups():
+            for row in receipt.get(group, ()):
+                if group == "warned":
+                    if (not isinstance(row, dict) or type(row.get("index")) is not int
+                            or type(row.get("id")) is not int or not isinstance(row.get("text"), str)):
+                        continue
+                    row = dict(index=row["index"], row="", error=row["text"], check="warning", element_id=row["id"])
+                key = secrets.token_hex(10)
+                item = clean(dict(id=key, call=call, task=task, **{k: row[k] for k in
+                                  ("index", "row", "error", "check", "element_id") if k in row}))
+                self.open[key] = item
+                self.history.append(item)
+
+    def public(self):
+        result = {"repairs": list(islice(self.open.values(), HISTORY))}
+        if len(self.open) > HISTORY:
+            result["repairs_more"] = len(self.open) - HISTORY
+        return result
+
+    def report(self):
+        return [{"outcome": "open", **r} for r in self.history]
 
 
 class Suggestions:
@@ -82,6 +156,7 @@ class Call:
     handoff: asyncio.Future | None = None
     accepted: bool = False
     prepare: bool = False
+    repair_plan: list = field(default_factory=list)
     write_started: float | None = None
 
     def accept(self, **ids):
@@ -132,9 +207,14 @@ class Call:
 def summary(call, result):
     receipt = result.get("execution") or {}
     entries = result.get("results") or []
-    ok = execution_ok(receipt) if receipt else bool(entries) and all(e.get("status") == "done" for e in entries)
+    ok = execution_ok(receipt) if receipt else bool(entries) and all(
+        e.get("status") == "done" or "ids" in e and "index" in e for e in entries)
+    if "rows_ok" in result:
+        ok = result.get("state") == "done"
     if call.prepare:
         ok = result.get("prepared") is True
+    elif call.repair_plan and not receipt and not entries and result.get("state") == "answered":
+        ok = True
     state = result.get("state")
     pending = state in ("card", "ask_in_chat", "autonomy_ready", "input_required")
     if pending:
@@ -178,6 +258,7 @@ class Board:
         self.tools = {}
         self.tool_changes = deque(maxlen=20)
         self.suggestions = Suggestions()
+        self.repairs = Repairs()
         self.samples = defaultdict(lambda: deque(maxlen=STAGE_SAMPLES))
         self.mode = self.gates = None
 
@@ -285,7 +366,8 @@ class Board:
                         await self.event.wait()
             except TimeoutError:
                 pass
-        return self.snapshot(since or 0)
+        # The 3,000-character progress budget must never truncate repair rows.
+        return {**self.snapshot(since or 0), **self.repairs.public()}
 
     def snapshot(self, since):
         now = self.clock()

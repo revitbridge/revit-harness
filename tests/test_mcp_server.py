@@ -22,7 +22,6 @@ from revit_harness.console import Output
 from revit_harness.llm import LLMError
 from revit_harness.mcp_server import MCPHost
 from revit_harness.trace import Redactor
-from revit_harness.written_code import MIN_REASON_CHARS
 from tests.fake_model import FAKE_KEY, tool_turn
 from tests.fake_revit import WALL, spec_for
 from tests.test_command_line import writes
@@ -179,7 +178,8 @@ async def test_list_and_status(server, monkeypatch):
     async with connect(server()) as client:
         tools = {tool.name: tool for tool in (await client.list_tools()).tools}
         review = ["review", "review_reason"]
-        fields = {"call": ["tool", "params", "task", "context", "derived", "expect", "calls", "on_generalizing", "session_id"],
+        fields = {"call": ["tool", "params", "task", "context", "derived", "expect", "calls", "on_generalizing",
+                           "session_id", "rows", "rows_from", "repairs", "abandon"],
                   "request": ["message", "context", "session_id", "profile", "language"], "answer": ["answers", "session_id", "designer_reply"],
                   "confirm": ["session_id", "card_id", "monitor_answer", *review,
                               "designer_reply", "designer_decision", "reason", "on_generalizing"],
@@ -716,8 +716,7 @@ async def test_call_shape_errors_explain_the_fix(server, arguments, expected):
      "wrong type or value in: derived", "derived is a list of parameter names."),
     ("code", {"task": "private_task", "name": "private_name", "code": "private_code",
               "description": "private_description", "considered": "private_reason"},
-     "wrong type or value in: considered", "considered is a list of strings, each 'tool_name: why it does not fit', "
-     f"with a reason of at least {MIN_REASON_CHARS} characters."),
+     "wrong type or value in: considered", mcp_server.CONSIDERED_HELP),
 ], ids=["parameters", "derived", "considered"])
 async def test_argument_errors_include_field_hints(server, name, arguments, problem, hint):
     async with connect(server()) as client:
@@ -751,9 +750,10 @@ async def test_considered_example_and_batch_expect_placement(server, opt_out, re
     entry = {"tool": "query_levels", "params": {}}
     expect = [{"category": "OST_Levels", "unchanged": True}]
     async with connect(server(no_chat_approval=opt_out)) as client:
-        missing = await call(client, "code", task="test", code="return 1;", description="Read one value.")
-        assert missing["code"] == "invalid_arguments" and "missing field: considered" in missing["text"]
-        assert ('"considered": ["create_wall: cannot create a curved floor"]' in missing["text"]) is not opt_out
+        missing = await call(client, "code", task="test", description="Read one value.")
+        assert missing["code"] == "invalid_arguments" and "missing field: code" in missing["text"]
+        assert ("missing field: code, considered" in missing["text"]) is opt_out
+        assert '"considered": ["create_wall: cannot create a curved floor"]' not in missing["text"]
         for checks in (expect, []):
             result = await call(client, "call", calls=[entry], expect=checks)
             assert result["code"] == "invalid_args" and "inside each writing user tool entry" in result["text"]

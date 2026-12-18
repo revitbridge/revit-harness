@@ -40,6 +40,7 @@ class Skipped:
 
 
 class Builtin(Skipped):
+    reason = "The harness supplies this built-in function."
     def fields(self, index=None):
         return {"monitor": "builtin", **super().fields(index)}
 

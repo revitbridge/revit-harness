@@ -11,6 +11,7 @@ from tests.test_grants_and_review import accepting
 from tests.test_mcp_server import anyio_backend, connect, server
 from tests.test_monitor import APPROVE, DERIVED, IDENTITY, brief, monitored, reply
 from tests.test_parameterize import PARAMS, REQUEST
+from tests.test_write_batch import batch_evidence
 from tests.test_write_code import (
     ARGS, DELETING, LEVEL_DELETED, LEVELS_UNCHANGED, call, compiling, level_counts, publication, ran,
 )
@@ -219,6 +220,7 @@ async def test_template_evidence_does_not_cross_change(monitored, model, level_c
 
 @pytest.mark.parametrize("mixed_entry", [dict(CALL, derived=["prefix"]), CALL])
 @pytest.mark.usefixtures("saving_cards")
+@pytest.mark.usefixtures("individual_entries")
 async def test_batch_reuses_all_entries_or_reviews_whole_card(monitored, model, level_counts, mixed_entry):
     host = monitored()
     host.grants.add("*")
@@ -227,9 +229,9 @@ async def test_batch_reuses_all_entries_or_reviews_whole_card(monitored, model, 
         evidence = done["execution"]["evidence_id"]
         result = await call(client, "call", calls=[CALL, dict(CALL, params={"prefix": "C"})])
         check_evidence(result, [evidence, evidence])
-        for row in result["results"]:
-            check_evidence(row["execution"], evidence)
+        assert result["results"] == [dict(index=1, ids=[4242]), dict(index=2, ids=[4242])]
         for row in Ledger().recent()[:2]:
+            check_evidence(batch_evidence(row)["execution"], evidence)
             check_evidence(row, evidence)
         assert host.granted_runs == 3 and len(model.requests) == 1
         model.turns.append(reply(**APPROVE))
@@ -240,6 +242,7 @@ async def test_batch_reuses_all_entries_or_reviews_whole_card(monitored, model, 
 
 
 @pytest.mark.usefixtures("saving_cards")
+@pytest.mark.usefixtures("individual_entries")
 async def test_batch_reuse_records_only_derived_entries(monitored, model, level_counts):
     host = monitored()
     host.grants.add("*")
@@ -254,7 +257,8 @@ async def test_batch_reuse_records_only_derived_entries(monitored, model, level_
         report = (await call(client, "status"))["unattended_report"]
         assert report["derived_unreviewed"] == (
             "2 calls reused an approved template with derived values; checked by expect only")
-        for rows in ([r["execution"] for r in result["results"]], Ledger().recent()[:3][::-1], report["runs"][-3:]):
+        records = Ledger().recent(3)[::-1]
+        for rows in ([batch_evidence(r)["execution"] for r in records], records, report["runs"][-3:]):
             assert [r.get("derived_unreviewed") for r in rows] == [None, ["prefix"], ["factor"]]
 
 

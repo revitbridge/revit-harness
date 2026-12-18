@@ -298,6 +298,7 @@ async def test_preflight_refusal_cannot_grant(server, revit):
 
 
 @pytest.mark.parametrize("derived", [False, True])
+@pytest.mark.usefixtures("individual_entries")
 async def test_batch_uses_the_same_all_option_and_budget(server, revit, derived):
     host = server()
     floors(revit)

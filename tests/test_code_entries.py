@@ -233,17 +233,17 @@ async def test_harness_code_states_its_rules_and_reports_all_problems_at_once(se
         fields = tool.input_schema["properties"]
         for rule in ("only document and parameters", "120 lines, 8000 characters and 400 characters per line",
                      "placeholder only when name is a declared parameter", "all other braces are plain C#",
-                     "Every parameter needs a default", "already has is refused", "lists every problem"):
+                     "Only run-once parameters need defaults", "already has is refused", "lists every problem"):
             assert rule in " ".join(tool.description.split()), rule
         assert "only document and parameters are in scope" in fields["code"]["description"]
         assert "inside an ordinary string literal, or bare for a number or boolean" in fields["code"]["description"]
-        assert "at least 20 characters" in fields["considered"]["description"]
-        assert "'tool_name: reason it does not fit'" in fields["considered"]["description"]
-        assert "Every parameter needs a default" in fields["parameters"]["description"]
+        assert "Optional" in fields["considered"]["description"]
+        assert "non-empty" in fields["considered"]["description"]
+        assert "Defaults are optional" in fields["parameters"]["description"]
         refused = await call(client, "code", **{**ARGS, "name": "Bad-Name", "considered": ["count_by_level"],
                                                 "parameters": [{"name": "prefix", "type": "string"}]})
-        assert refused["code"] == "invalid_args" and refused["text"].startswith("3 problems.")
-        for part in ("name must be snake_case", "parameter prefix needs a default", "considered entry 1:"):
+        assert refused["code"] == "invalid_args" and refused["text"].startswith("2 problems.")
+        for part in ("name must be snake_case", "parameter prefix needs a default"):
             assert part in refused["text"], part
         assert not checked(revit)
 

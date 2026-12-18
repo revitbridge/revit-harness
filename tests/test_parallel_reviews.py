@@ -52,6 +52,7 @@ async def test_confirm_reviews_overlap_but_writes_follow_arrival(monitored, monk
         assert sum("Floor.Create(" in r["params"].get("code", "") for r in revit.requests) == 2
 
 
+@pytest.mark.usefixtures("individual_entries")
 async def test_structured_and_batch_reviews_overlap(monitored, monkeypatch, revit):
     host = monitored()
     host.grants.add("*")
@@ -71,7 +72,7 @@ async def test_structured_and_batch_reviews_overlap(monitored, monkeypatch, revi
         a, b, c = [dict(row, derived=["x"]) for row in entries(3)]
         single, batch = await asyncio.gather(call(client, "call", **a), call(client, "call", calls=[b, c]))
         assert sizes == [1, 2]
-        assert single["execution"]["success"] and [r["status"] for r in batch["results"]] == ["done", "done"]
+        assert single["execution"]["success"] and batch["results"] == [dict(index=1, ids=[4242]), dict(index=2, ids=[4242])]
         assert host.granted_runs == 3
 
 
@@ -114,7 +115,7 @@ async def test_review_rechecks_before_applying_verdict(monitored, revit, monkeyp
 
 
 async def test_rejections_count_in_arrival_order(monitored, monkeypatch, conversations, level_counts):
-    host = monitored()
+    host = monitored(review_first=True)
     host.grants.add("*")
     entered, release = asyncio.Event(), asyncio.Event()
 

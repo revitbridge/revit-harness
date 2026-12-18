@@ -21,7 +21,7 @@ from tests.test_late_forms import conversations
 from tests.test_mcp_server import anyio_backend, connect, server
 from tests.test_project_grants import URI, choose, designer
 from tests.test_tool_search import pack
-from tests.test_write_batch import card_ids, entries, floors
+from tests.test_write_batch import batch_evidence, card_ids, entries, floors
 from tests.test_write_code import ARGS, DELETING, LEVELS_UNCHANGED, call, checked, compiling, level_counts, ran, publication
 
 pytestmark = pytest.mark.anyio
@@ -394,6 +394,7 @@ async def test_approval_usage_separates_timed_out_save_mapping(monitored, model,
         assert (await call(client, "status"))["monitor"]["reasks"] == 1
 
 
+@pytest.mark.usefixtures("individual_entries")
 async def test_project_review_batch_and_no_http_retry(monitored, model, revit, conversations):
     floors(revit)
     host = monitored()
@@ -478,7 +479,8 @@ async def test_review_renders_saved_tool_and_inputs(monitored, model, level_coun
         data = brief(model.requests[-1])
         if route == "batch":
             data, = data["entries"]
-            assert data["expect"] == LEVELS_UNCHANGED and done["results"][0]["execution"]["checks"][0]["passed"]
+            assert data["expect"] == LEVELS_UNCHANGED and done["counts"] == {"OST_Levels": 0}
+            assert batch_evidence(Ledger().recent()[0])["execution"]["checks"][0]["passed"]
         else:
             assert data["expect"] == LEVELS_UNCHANGED and done["checks"][0]["passed"]
         assert data["description"] == ARGS["description"]
@@ -540,6 +542,7 @@ async def test_installed_review_reverses_only_bridge_escapes_and_hashes_rendered
         assert port.store.load(name).code_template == template
 
 
+@pytest.mark.usefixtures("individual_entries")
 async def test_batch_shares_helper_sources(monitored, model, level_counts):
     host = monitored()
     host.grants.add("*")
@@ -715,6 +718,7 @@ async def test_missing_batch_expect_refuses_all_before_reads(monitored, model, r
 
 
 @pytest.mark.parametrize("scope", ["personal", "conversation", "autonomy"])
+@pytest.mark.usefixtures("individual_entries")
 async def test_batch_counts_around_each_dispatch_and_stops_on_mismatch(monitored, model, level_counts, revit, scope):
     from tests.test_autonomy import AUTO, unattended
     from tests.test_evolution import NAME, install
@@ -737,8 +741,9 @@ async def test_batch_counts_around_each_dispatch_and_stops_on_mismatch(monitored
             assert (await call(client, "confirm", **card_ids(proposal)))["code"] == "autonomy_ready"
             model.turns.append(reply(**APPROVE))
         done = await call(client, "confirm", **card_ids(proposal), **(AUTO if scope == "autonomy" else {}))
-        assert [r["status"] for r in done["results"]] == ["done", "failed", "not_run"], done
-        assert done["results"][0]["execution"]["checks"][0]["passed"]
+        assert done["results"][0] == dict(index=1, ids=[4242])
+        assert [r["status"] for r in done["results"][1:]] == ["failed", "not_run"], done
+        assert batch_evidence(Ledger().recent()[1])["execution"]["checks"][0]["passed"]
         failure = done["results"][1]["error"]
         assert failure["error"] == "expect_mismatch" and failure["checks"][0]["actual"] == 0
         assert "Do not repeat" in done["next"]

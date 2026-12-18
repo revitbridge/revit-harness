@@ -136,7 +136,7 @@ async def test_replay_floor_extent(monitored, model, revit, correct):
         assert first[monitor.ACCOUNT] == ACCOUNT and "-10689.8" in str(first["entries"])
         if correct:
             done = await call(client, "call", **dict(floor_card(-9901.8), task="Use the corrected extent."))
-            assert done["card"]["card_id"] != ids["card_id"]
+            assert Ledger().recent()[0]["batch"]["card_id"] != ids["card_id"]
             assert done["session_id"] != ids["session_id"]
             assert host.service.has_pending_card(ids["session_id"])
             assert (await call(client, "status", session_id=ids["session_id"]))["question"] == QUESTION
@@ -161,7 +161,7 @@ async def test_replay_floor_extent(monitored, model, revit, correct):
             assert Ledger().recent()[0]["monitor_notes"] == done["monitor_notes"] == [NOTE]
             assert (await call(client, "status", session_id=ids["session_id"]))["usage"][0]["calls"] == 2
         assert done["monitor_reviewed"] and len(model.requests) == 2 and host.granted_runs == 1
-        assert revit.change_seq == 1 and done["results"][0]["status"] == "done"
+        assert revit.change_seq == 1 and done["results"] == [dict(index=1, ids=[4242])]
         status = await call(client, "status")
         assert status["monitor"]["questions"] == status["monitor"]["approvals"] == 1
         row, = status["unattended_report"]["runs"]
@@ -463,6 +463,7 @@ async def test_question_limit_slides_by_executed_cards(monitored, model, revit, 
         assert (await call(client, "status"))["monitor"]["questions"] == 7
 
 
+@pytest.mark.usefixtures("individual_entries")
 async def test_report_bounds_per_connection_and_per_executed_entry(monitored, revit, monkeypatch):
     monkeypatch.setattr(mcp_server, "MAX_GRANTED_RUNS", 60)
     revit.document_changes = True

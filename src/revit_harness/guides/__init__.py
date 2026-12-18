@@ -19,6 +19,7 @@ class Guide(BaseModel):
     when: list[Line]
     rules: list[Annotated[Line, Field(max_length=240)]] = Field(min_length=1, max_length=12)
     helpers: list[Line]
+    example: str | None = Field(None, min_length=1, max_length=1500)
     version: int = Field(ge=1)
 
     @model_validator(mode="after")
@@ -38,7 +39,7 @@ class Guide(BaseModel):
     def row(self, full=False):
         row = dict(kind="guide", name=self.name, summary=self.summary)
         if full:
-            row.update(self.model_dump())
+            row.update(self.model_dump(exclude_none=True))
             row["signatures"] = {n: helpers.catalogue.latest[n].signature for n in self.helpers}
         return row
 
@@ -71,4 +72,5 @@ def advice(task):
         return ""
     guide = hits[0]
     return (f"\nGuide {guide.name}\n" + "\n".join(guide.rules)
-            + "\nBase helpers: " + ", ".join(guide.helpers) + ".")
+            + "\nBase helpers: " + ", ".join(guide.helpers) + "."
+            + ("\n" + guide.example if guide.example else ""))

@@ -130,4 +130,4 @@ def example(spec, source, receipt, document, counts, categories):
                 code=source, parameters=[dict(p, value=p["default"]) for p in spec.save.parameters],
                 uses=spec.save.uses, expect=[item.model_dump() for item in spec.expect or ()],
                 changes=changes, checks=checks, created_categories=sorted(made.union(categories)),
-                evidence_id=receipt.get("evidence_id"))
+                evidence_id=receipt.get("evidence_id"), **({"partial": True} if receipt.get("partial") else {}))

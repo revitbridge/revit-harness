@@ -65,7 +65,7 @@ def recheck(revit, spec, *, generalized=False):
     stamp, path, original = extension_target(revit, saved.name, saved.name, saved.parameters,
                                              allow_single=generalized or spec.active_replacement,
                                              preserve_defaults=generalized)
-    if stamp != spec.replacement or not spec.expect:
+    if stamp != spec.replacement or not (spec.expect or getattr(spec, "elements", None)):
         raise ValueError("The extension target changed or the expected checks are missing.")
     return path, original
 

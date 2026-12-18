@@ -752,6 +752,7 @@ async def test_pending_card_bad_write_and_dismiss(server, conversations):
 
 
 @pytest.mark.parametrize("failure", ["expect_unverified", "expect_mismatch", "batch"])
+@pytest.mark.usefixtures("individual_entries")
 async def test_save_guard_tracks_actual_write_outcomes_and_ignores_reads(server, compiling, revit, failure):
     host = server()
     tree = attach(host)

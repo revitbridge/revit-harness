@@ -100,6 +100,9 @@ REVIEWED = {
     ("RayHits", 1): ("4679a9237acad252a609894da8123fdc48cfb10de25a6063381a36c1699b262c", ()),
     ("GeometryPoints", 1): ("d74f537b8634205b0d2e5b3753fd1c8a7986ceb86aa569ab67e638368a4b3e97", ()),
     ("ScreenMap", 1): ("a1764736ee817f02db147fa0e76811d3c402a2ba7865423f91e22d9e4a1efd5e", ()),
+    ("HostWallAt", 1): ("3e12ff9ac5f5b379f6ab08ec746c90ac7933ff8b94e08b8df8cf3ac45ca663b9", ()),
+    ("IsCreated", 1): ("f0917f504cf95855aa4d220971a5518fa2bbfa0befb89cbac829abcf4ab88a3b", ()),
+    ("TryEach", 2): ("c84837cc071356a6e35a1dd5b5fe29401256fdf8109a7ddfa4aeedf4cdb6e359", ("write",)),
 }
 
 SHIPPED_BODIES = {key: digest for key, (digest, _) in REVIEWED.items()}

@@ -1,0 +1,618 @@
+"""Bind one element method to a typed table, without invoking a planner or a writer."""
+import asyncio
+from collections import Counter
+import hashlib
+from itertools import product
+import json
+import re
+from types import SimpleNamespace
+
+from revit_bridge.capabilities.store import ToolStore, normalize_pack
+from revit_bridge.revit import sandbox
+from revit_bridge.spec.models import projection_hash
+
+from revit_harness import code_literals, element_source as cs, evolution, helpers, lean_spec, written_code
+from revit_harness.cards import CodeSpec, SavedTool, code_too_long, single_card, unattended_code
+from revit_harness.errors import ApiError
+from revit_harness.lean_context import Reads, choice_source
+from revit_harness.new_tools import pack_lock
+from revit_harness.packs import ApprovedPackStore, name_taken
+from revit_harness.write_batch import pack_hash
+from revit_harness.ports import current
+from revit_harness.snapshots import project_snapshot
+
+
+# The Python client has no separate send_code character limit. Bound the generated
+# body as for unattended code + helpers and also check the encoded socket request.
+CODE_LIMIT = 176_000
+WIRE_LIMIT = 16 * 1024 * 1024
+NOTICE = "Write the code for one element and pass what varies as rows."
+CREATING_BUILTINS = frozenset({
+    "create_level", "create_grid", "create_grids_array", "create_wall", "create_walls_by_points",
+    "create_wall_from_element", "create_floor", "create_floor_by_points", "create_ceiling",
+    "create_ceiling_by_points", "create_roof_by_footprint", "create_roof_by_points", "create_column",
+    "create_structural_column", "create_beam", "create_door", "create_door_on_wall", "create_window",
+    "create_window_on_wall", "create_room", "place_family_instance", "create_pipe", "create_pipes_by_points",
+    "create_duct",
+})
+
+
+def expand(data):
+    if not isinstance(data, dict) or data.keys() - {"each", "pairs", "with", "skip", "plus"}:
+        raise ValueError("rows_from accepts each, pairs, with, skip and plus.")
+    each, constants = data.get("each", {}), data.get("with", {})
+    skip, plus = data.get("skip", []), data.get("plus", [])
+    if (not isinstance(each, dict) or not isinstance(constants, dict)
+            or any(not isinstance(v, list) or not v for v in each.values())
+            or any(not isinstance(v, list) or not all(isinstance(r, dict) for r in v) for v in (skip, plus))):
+        raise ValueError("rows_from needs lists in each, constants in with and objects in skip and plus.")
+    pairs = data.get("pairs", {})
+    fields, along = [], [None, None]
+    if "pairs" in data:
+        if not isinstance(pairs, dict) or set(pairs) != {"fields", "along"}:
+            raise ValueError("Give one pairs object with fields and along.")
+        fields, along = pairs["fields"], pairs["along"]
+        if (not isinstance(fields, list) or len(fields) != 2 or not all(isinstance(f, str) for f in fields)
+                or not isinstance(along, list) or len(along) < 2):
+            raise ValueError("pairs needs two field names and at least two values in along.")
+    names = [*each, *fields, *constants]
+    if len(names) != len(set(names)):
+        raise ValueError("Duplicate rows_from field.")
+    size = len(along) - 1
+    for values in each.values():
+        size *= len(values)
+        if size > 5000:
+            break
+    if max(size, len(skip), len(plus)) > 5000:
+        raise ValueError("rows_from exceeds 5000 rows.")
+    for item in skip:
+        if unknown := item.keys() - set(names):
+            raise ValueError("Unknown skip field " + sorted(unknown)[0])
+    rows = []
+    for values in product(*each.values()):
+        for a, b in zip(along, along[1:]):
+            row = dict(zip(each, values)) | dict(zip(fields, (a, b))) | constants
+            if not any(all(lean_spec.same_json(row[k], v) for k, v in match.items()) for match in skip):
+                rows.append(row)
+    if not 1 <= len(rows) + len(plus) <= 5000:
+        raise ValueError("rows_from must produce 1 to 5000 rows.")
+    return rows + plus
+
+
+def signature(parameters):
+    return frozenset((p["name"], cs.kind(p)) for p in parameters)
+
+
+def public_name(pack):
+    text = pack.code_template or ""
+    if text.startswith(cs.HEADER):
+        try:
+            name = json.loads(text.splitlines()[0][len(cs.HEADER):])["name"]
+            if re.fullmatch(re.escape(name) + r"__overload_[a-f0-9]{12}", pack.name):
+                return name
+        except (ValueError, KeyError, TypeError):
+            pass
+    return pack.name
+
+
+def families(tools):
+    groups = {}
+    for tool in tools:
+        groups.setdefault(public_name(tool), []).append(tool)
+    for name, items in groups.items():
+        items.sort(key=lambda p: (p.name != name, p.name))
+    return groups
+
+
+def pack_template(method, category):
+    # A normal, directly renderable pack. One versioned C# comment travels with
+    # the function through archive, restore, review and the ordinary file digest.
+    meta = dict(name=method.name, verify=method.verify, category=category)
+    # JSON delimiters are not placeholders. Escape braces only in the verifier.
+    header = cs.HEADER + json.dumps(meta, ensure_ascii=True)
+    header = re.sub(r"\{(\w+)\}", lambda m: r"\u007b" + m[1] + r"\u007d", header)
+    lines = [header]
+    for p in method.parameters:
+        name = p["name"]
+        slot = "{" + name + "}"
+        if cs.kind(p) == "string":
+            slot = '"' + slot + '"'
+        lines.append(f"{cs.kind(p)} {name} = {slot};")
+    body, problems = written_code.shielded(method.body, set())
+    if problems:
+        raise ValueError("; ".join(problems))
+    return "\n".join([*lines, "// Element body", body])
+
+
+def check_identifiers(body):
+    words = list(helpers._code_words(body))
+    for index, name in enumerate(words):
+        if name == "#" or not name.isascii():
+            raise ValueError(f"Invalid identifier or directive {name}.")
+        if index == 0 or index + 1 == len(words) or not name.isidentifier():
+            continue
+        previous, following = words[index - 1], words[index + 1]
+        if previous in ("return", "throw", "new", "case", "yield", "else", "await", "is", "as"):
+            continue
+        if previous.isidentifier() and following in ("=", ";", "in") and name not in code_literals.KEYWORDS:
+            if not re.fullmatch("[a-z][a-zA-Z0-9]*", name):
+                raise ValueError(f"Invalid camelCase local {name}.")
+
+
+def new_method(args, revit, installed):
+    name = args.get("name", "")
+    if not written_code.TOOL_NAME.fullmatch(name) or not re.fullmatch("[a-z][a-z0-9]*(?:_[a-z0-9]+)*", name):
+        raise ValueError(f"Invalid snake_case name {name}.")
+    revit.require_tool_name(name)
+    if "parameters" not in args:
+        raise ValueError("parameters are required with rows.")
+    problems = []
+    params = written_code._parameters(args["parameters"], problems, client=True, extending=True)
+    names = set()
+    for p in params:
+        key = p.get("name", "")
+        if (not isinstance(key, str) or not re.fullmatch("[a-z][a-zA-Z0-9]{0,63}", key)
+                or key in names or key in code_literals.KEYWORDS or key in ("document", "parameters")):
+            raise ValueError(f"Invalid or duplicate camelCase parameter {key}.")
+        if not p.get("type") or p.get("default", 1) is None:
+            problems.append(f"Give a type and a non-null default if optional for {key}.")
+        names.add(key)
+    if problems:
+        raise ValueError(" ".join(problems))
+    code, verify = args["code"], args.get("verify", "")
+    if not code.strip() or "verify" in args and (not isinstance(verify, str) or not verify.strip()):
+        raise ValueError("Provide a method body for code and verify.")
+    if issue := code_too_long(code + ("\n" + verify if verify else ""), unattended=unattended_code.get()):
+        raise ApiError(422, "code_too_long", issue)
+    code = cs.substitute(code, params)
+    if code is None:
+        raise ValueError("Use parameter identifiers in expressions or ordinary strings.")
+    for body in (code, verify):
+        check_identifiers(body)
+        if not helpers._function_body("{\n" + body + "\n}"):
+            raise ValueError("Expected a single method body.")
+    calls, declared = helpers.identifiers(code + "\n" + verify)
+    if declared:
+        raise ValueError("Reserved helper name " + sorted(declared)[0])
+    written_code._complete_uses(args, args.get("uses", []), calls)
+    params = normalize_pack({"parameters": params})["parameters"]
+    method = cs.Method(name, params, code, verify, pins=args["uses"])
+    shape = signature(params)
+    matches = []
+    for pack in installed:
+        if revit.pack_origin(pack.name)[0] != "user":
+            raise ValueError(f"{name} is a built-in tool.")
+        old = signature(pack.parameters)
+        if old <= shape and all("default" in p for p in params if p["name"] not in dict(old)):
+            matches.append((len(old), pack))
+    if args.get("replaces") and (args["replaces"] != name or not matches):
+        raise ValueError("replaces must identify an existing version of this function.")
+    if matches:
+        _, pack = max(matches, key=lambda pair: pair[0])
+        if signature(pack.parameters) == shape and not args.get("replaces"):
+            original = cs.from_pack(pack, False)
+            if not original or (original.body, original.verify, original.pins) != (code, verify, method.pins):
+                raise ValueError(f"{name} already has these parameters. Supply replaces to change its code.")
+            return original, pack.name, None, False
+        stamp, _, _ = evolution.extension_target(revit, pack.name, pack.name, params)
+        return method, pack.name, stamp, True
+    physical = name if not installed else name + "__overload_" + projection_hash(sorted(shape))[:12]
+    if name_taken(revit.store, physical):
+        raise ValueError(f"Name already taken: {physical}.")
+    return method, physical, None, True
+
+
+def match(pack, row, hosted=False):
+    fields = {p["name"]: p for p in pack.parameters}
+    if hosted:
+        fields.update(x=dict(type="double"), y=dict(type="double"))
+        if "wall_id" not in row:
+            if not all(k in row for k in ("x", "y", "level_name")) or not row["level_name"]:
+                raise ValueError("Without wall_id give x, y and level_name.")
+            if "offset_along_wall" in row:
+                raise ValueError("offset_along_wall requires wall_id.")
+            fields.pop("wall_id")
+            fields.pop("offset_along_wall", None)
+        elif row["wall_id"] == 0:
+            raise ValueError("wall_id must be positive.")
+        elif pack.name.endswith("_on_wall"):
+            fields.pop("x")
+            fields.pop("y")
+    params = [dict(p, name=k) for k, p in fields.items()]
+    target = SimpleNamespace(parameters=params)
+    lean_spec.check_params(target, row)
+    for p in params:
+        key = p["name"]
+        if key in row and cs.kind(p).rstrip("?") == "int" and type(row[key]) is int and not -2**31 <= row[key] < 2**31:
+            raise ValueError(f"{key} is outside the C# int range.")
+    valid, problems, _ = ToolStore._fill_params(target, row)
+    if not valid:
+        raise ValueError(", ".join(problems))
+    return len(params) - len(row)
+
+
+def resolve(packs, rows, builtin):
+    chosen = None
+    for index, row in enumerate(rows):
+        valid, errors = [], []
+        for pack in packs:
+            try:
+                score = match(pack, row, builtin and pack.name in cs.HOSTED)
+                valid.append((score, pack))
+            except ValueError as exc:
+                errors.append(str(exc))
+        best = min((score for score, _ in valid), default=None)
+        found = [pack for score, pack in valid if score == best]
+        if len(found) != 1 or chosen and chosen != found[0]:
+            shapes = [[(p["name"], p["type"]) for p in pack.parameters] for pack in packs]
+            why = errors[0] if not found else "ambiguous or mixed overloads"
+            raise ValueError(f"Row {index}: {why}. Fields {list(row)}. Overloads: {shapes}")
+        chosen = found[0]
+    return chosen
+
+
+def references(method, groups, revit, physical):
+    """Resolve unqualified tool calls by arity. Keep declarations out of literal and comment text."""
+    included, visiting = {}, set()
+    methods = {cs.pascal(k): v for k, v in groups.items()}
+    methods.setdefault(method.title, [])
+
+    def visit(item, key):
+        if key in visiting:
+            raise ValueError(f"Recursive call to {item.title} is not allowed.")
+        if key in included or item.builtin:
+            return
+        visiting.add(key)
+        words = list(helpers._code_words(item.body + "\n" + item.verify))
+        ends, parents = code_literals.groups(words)
+        types = {cs.camel(p["name"]): cs.kind(p) for p in item.parameters}
+        for left, right in zip(words, words[1:]):
+            if left in ("int", "double", "string", "bool", "long") and right.isidentifier():
+                types[right] = left
+        for i, word in enumerate(words):
+            if word not in methods or i and words[i - 1] in (".", "?.", "new") or words[i + 1:i + 2] != ["("]:
+                continue
+            end = ends.get(i + 1, i + 2)
+            bounds = [i + 1, *(j for j in range(i + 2, end) if words[j] == "," and parents.get(j) == i + 1), end]
+            arguments = [words[a+1:b] for a, b in zip(bounds, bounds[1:]) if b > a + 1]
+
+            def accepts(params):
+                if len(arguments) > len(params) or any("default" not in p for p in params[len(arguments):]):
+                    return False
+                for arg, p in zip(arguments, params):
+                    if len(arg) == 1 and (t := types.get(arg[0])):
+                        expected = cs.kind(p).rstrip("?")
+                        if t != expected and not (t == "int" and expected in ("double", "long")):
+                            return False
+                return True
+
+            if word == method.title and accepts(method.parameters):
+                raise ValueError(f"Recursive call to {word} is not allowed.")
+            for pack in methods[word]:
+                if pack.name == physical or not accepts(pack.parameters):
+                    continue
+                builtin = revit.pack_origin(pack.name)[0] == "builtin"
+                if builtin and pack.name not in CREATING_BUILTINS:
+                    continue
+                other = cs.from_pack(pack, builtin)
+                if not other:
+                    raise ValueError(f"Cannot call {word} as an element method.")
+                visit(other, pack.name)
+                included[pack.name] = other
+        visiting.remove(key)
+
+    visit(method, physical)
+    return included
+
+
+def chunks(method, rows, dependencies, document):
+    from revit_harness.read_client import callback
+    head, tail = cs.frame(method, dependencies)
+    overhead = len(callback(head + tail, expected=document, elements=True))
+    size, lines = overhead, []
+    for row in rows:
+        line = cs.initializer(method, row)
+        if size + len(line) > CODE_LIMIT:
+            if not lines or overhead + len(line) > CODE_LIMIT:
+                raise ValueError("One element exceeds the generated code limit.")
+            yield head + "".join(lines) + tail, len(lines)
+            size, lines = overhead, []
+        size += len(line)
+        lines.append(line)
+    if lines:
+        yield head + "".join(lines) + tail, len(lines)
+
+
+def bind(args, revit):
+    generated = "rows_from" in args
+    if generated == ("rows" in args):
+        raise ValueError("Give exactly one of rows and rows_from.")
+    rows = expand(args["rows_from"]) if generated else args["rows"]
+    if not isinstance(rows, list) or not 1 <= len(rows) <= (5000 if generated else 500):
+        raise ValueError("Give 1 to 500 rows.")
+    if written_code.secret_in(args, current().known_secrets()):
+        raise ApiError(422, "secret_in_code", "The request contains a configured key value.")
+    groups = families(revit.store.list_tools())
+    name = args.get("tool") or args.get("name")
+    installed = groups.get(name, [])
+    stamp = None
+    builtin = publish = False
+    looped = True
+    if "code" in args:
+        method, physical, stamp, publish = new_method(args, revit, installed)
+        resolve([method], rows, False)
+        errors = written_code.pack_problems(pack_template(method, ""), method.parameters)
+        if errors:
+            raise ValueError("; ".join(errors))
+    else:
+        revit.require_tool_name(name)
+        if not installed:
+            raise ValueError(f"Unknown tool {name}.")
+        builtin = revit.pack_origin(installed[0].name)[0] == "builtin"
+        if builtin and name not in CREATING_BUILTINS and not args.get("sibling"):
+            raise ValueError(f"{name} is not a creating tool.")
+        selected = resolve(installed, rows, builtin)
+        physical = selected.name
+        if selected.validation_errors:
+            raise ValueError(", ".join(selected.validation_errors))
+        method = cs.from_pack(selected, builtin)
+        if not method or builtin and name not in CREATING_BUILTINS:
+            looped = False
+            method = cs.Method(name, selected.parameters, selected.code_template, builtin=builtin,
+                               category=(selected.validator or {}).get("category", ""),
+                               pins=getattr(selected, "uses", {}))
+    if not (args.get("batch_entries") or args.get("sibling")):
+        for row in rows:
+            lean_spec.check_derived(row, args.get("derived", []))
+    dependencies = references(method, groups, revit, physical) if looped else {}
+    fingerprints = {}
+    for key in [*dependencies, *([] if publish else [physical])]:
+        origin, path = revit.pack_origin(key)
+        if not path:
+            raise ValueError(f"Missing installed tool {key}.")
+        fingerprints[key] = [origin, hashlib.sha256(path.read_bytes()).hexdigest()]
+    methods = list(dependencies.values())
+    identity = projection_hash([method.declaration(), method.verify, [m.declaration() for m in methods],
+                                [(h.name, h.version) for h in cs.library(method, methods)]])
+    return method, methods, rows, stamp, dict(
+        name=name, physical=physical, publish=publish, builtin=builtin, identity=identity, files=fingerprints,
+        generated=generated, looped=looped, verifier=bool(method.verify), category=method.category, derived=args.get("derived", []),
+        notice="code" in args and (not method.parameters or len(rows) == 1 and len(method.body) > 1500))
+
+
+def recheck(revit, spec):
+    plan = spec.elements
+    for name, expected in plan["files"].items():
+        origin, path = revit.pack_origin(name)
+        if not path or [origin, hashlib.sha256(path.read_bytes()).hexdigest()] != expected:
+            raise ApiError(409, "tool_changed", f"The approved tool {name} changed.")
+    if plan["publish"] and not spec.replacement and name_taken(revit.store, plan["physical"]):
+        raise ApiError(409, "tool_changed", "The name was taken while the card was pending.")
+    if spec.replacement:
+        evolution.recheck(revit, spec)
+
+
+async def per_entry(session, reads, plan, rows):
+    """Use the original approved pack, preconditions, renderer and validator for a non-method template."""
+    revit = current().revit
+    name = plan["physical"]
+    pack = lean_spec.load_pack(name)
+    store = ApprovedPackStore(revit.store, pack)
+    plan["entries"] = []
+    programs = []
+    for index, row in enumerate(rows):
+        prepared = await lean_spec.prepare_pack(name, row, name, session, reads=reads, direct=True,
+                                                derived=plan["derived"], expect=plan.get("expect"))
+        if not prepared.spec_event or prepared.read_tool:
+            raise ValueError(f"Row {index}: {prepared.result}")
+        code, problems = store.render(name, row)
+        if not code or problems:
+            raise ValueError(f"Row {index}: {problems}")
+        programs.append((code, 1))
+        plan["entries"].append((prepared.spec_event["spec"], pack_hash(pack)))
+    return programs
+
+
+async def propose(args, session, reads=None):
+    revit = current().revit
+    bound = await asyncio.to_thread(bind, args, revit)
+    method, dependencies, rows, stamp, plan = bound
+    reads = reads or Reads(await project_snapshot(fresh=True))
+    if not reads.snapshot.fingerprint or not reads.snapshot.document.get("document_id"):
+        raise ApiError(503, "revit_unreachable", "Could not identify the active document.")
+    document = reads.snapshot.document["document_id"]
+    choices = {}
+    for index, row in enumerate(rows):
+        for p in method.parameters:
+            key = p["name"]
+            if key not in row or not choice_source(p):
+                continue
+            try:
+                cache = (key, row[key])
+                if cache not in choices:
+                    choices[cache], _ = lean_spec._match(row[key], await reads.choices(p, supplied=row[key]), key)
+                row[key] = choices[cache]
+            except (ApiError, ValueError) as exc:
+                raise ValueError(f"Row {index}, {key}: {exc}") from None
+    if plan["looped"]:
+        programs = await asyncio.to_thread(lambda: list(chunks(method, rows, dependencies, document)))
+    else:
+        plan["expect"] = args.get("expect")
+        programs = await per_entry(session, reads, plan, rows)
+    for code, size in programs:
+        if len(json.dumps(code, ensure_ascii=False).encode()) + 4096 > WIRE_LIMIT:
+            raise ValueError("Generated code exceeds the socket request limit.")
+        safe, warnings = await asyncio.to_thread(sandbox.review, code)
+        if not safe:
+            raise ApiError(422, "blocked_code", "; ".join(warnings))
+        if not method.builtin and plan["looped"]:
+            check = written_code.RenderedCode(helpers.Source(code, ()), [], [])
+            if failure := await written_code._compile(check, client=True):
+                return failure
+    plan.update(rows=rows, programs=programs, calls=args.get("batch_entries", []))
+    shown = "Use installed " + method.name if method.builtin else method.declaration()
+    if method.verify and not method.builtin:
+        shown += "\n" + f"bool Verify({method.title}Row row, Element element) {{\n{method.verify}\n}}"
+    for other in dependencies:
+        shown += "\n" + ("Use installed " + other.name if other.builtin else other.declaration())
+    if calls := plan["calls"]:
+        plan["siblings"] = {}
+        for name in dict.fromkeys(e["tool"] for e in calls):
+            entries = [e for e in calls if e["tool"] == name]
+            for entry in entries:
+                lean_spec.check_derived(entry["params"], entry.get("derived", []))
+            if name == method.name:
+                continue
+            if name in args["readers"]:
+                for entry in entries:
+                    lean_spec.check_batch_entry(name, entry["params"], entry.get("derived", []))
+                continue
+            sibling = dict(tool=name, rows=[e["params"] for e in entries], sibling=True,
+                           derived=list(dict.fromkeys(k for e in entries for k in e.get("derived", []))))
+            if len(entries) == 1 and entries[0].get("expect"):
+                sibling["expect"] = entries[0]["expect"]
+            outcome = await propose(sibling, session, reads)
+            if not outcome.spec_event:
+                return outcome
+            other = outcome.spec_event["spec"]
+            plan["siblings"][name] = other
+            fields = other["elements"]
+            plan["builtin"] &= fields["builtin"] and name in CREATING_BUILTINS
+            plan["files"].update(fields["files"])
+            plan["identity"] = projection_hash([plan["identity"], fields["identity"]])
+            shown += "\n" + other["action"]["code"]
+    session.author_template = shown
+    saved = SavedTool(name=plan["physical"], description=args.get("description") or method.title,
+                      parameters=method.parameters, uses=method.pins,
+                      code_template=pack_template(method, "") if plan["publish"] else shown)
+    spec = CodeSpec(task=args.get("task") or method.name, parameters=[], replacement=stamp, save=saved,
+                    elements=plan, action=dict(kind="execute_code", code=shown), uses_added=args.get("uses_added", []),
+                    snapshot_fingerprint=reads.snapshot.fingerprint, snapshot_document_id=document,
+                    snapshot_document_state=reads.stamp, language=session.language or "en")
+    return lean_spec.ToolOutcome({"accepted": True}, spec_event=single_card(spec, {
+        "errors": [], "reconcile": {"ready": True}, "run": "confirm", "run_reason": "lean_needs_person"}))
+
+
+def finish(revit, spec, summary, document):
+    plan, name = spec.elements, spec.save.name
+    if not plan["publish"] and revit.pack_origin(name)[0] == "builtin":
+        return
+    if plan["publish"]:
+        if not summary["ok"] or summary["state"] == "check":
+            return
+        saved = spec.save
+        meta, _, rest = saved.code_template.partition("\n")
+        facts = json.loads(meta[len(cs.HEADER):])
+        facts["category"] = summary["category"]
+        saved = saved.model_copy(update={"code_template": cs.HEADER + json.dumps(facts, ensure_ascii=True) + "\n" + rest})
+        result = {}
+        if spec.replacement:
+            evolution.replace_tool(revit, spec.model_copy(update={"save": saved}), result,
+                                   single_use=False, document_id=document)
+        else:
+            registry = revit.new_tools
+            with registry.file.locked(required=True), pack_lock(revit.store, name):
+                written_code.install(revit.store, registry, saved, spec.task, result, fixed=False, offsets=None,
+                                     size=None, defaults=[], units=[], document_id=document)
+    summary["tool"] = plan["name"]
+    if plan["looped"]:
+        revit.store.record_usage(name, success=bool(summary["ok"]))
+
+
+def combine(summaries, calls):
+    if len(summaries) == 1:
+        return summaries[0]
+    merged = dict(rows=0, ok=0, failed=[], ids=[], counts={}, seconds=summaries[-1]["seconds"])
+    counts = Counter()
+    for item in summaries:
+        merged["rows"] += item["rows"]
+        merged["ok"] += item["ok"]
+        counts.update(item["counts"])
+        indices = [i for i, e in enumerate(calls) if e["tool"] == item["name"]]
+        merged["failed"].extend(dict(row, index=indices[row["index"]]) for row in item["failed"])
+        merged["ids"].extend(item["ids"])
+        if item.get("notices"):
+            merged.setdefault("notices", []).extend(item["notices"])
+        if "looped" in item:
+            merged["looped"] = False
+    merged["counts"] = dict(counts)
+    for key in ("rows_ok", "count_ok", "nothing_removed", "nothing_moved", "verified", "verifier"):
+        merged[key] = all(item[key] for item in summaries)
+    merged["state"] = max((item["state"] for item in summaries), key=("done", "partial", "check").index)
+    return merged
+
+
+def rows_ok(failed):
+    return not failed
+
+
+def count_ok(known, additions, successes):
+    return known and additions == successes
+
+
+def nothing_removed(known, removed):
+    return known and not removed
+
+
+def nothing_moved(moved):
+    return not moved
+
+
+def verified(failed):
+    return all(row["check"] != "verify" for row in failed)
+
+
+def valid_receipt(data, size):
+    if not isinstance(data, dict) or not isinstance(data.get("created"), list) or not isinstance(data.get("failed"), list):
+        return False
+    if not all(type(key) is int for key in data["created"]):
+        return False
+    indices = set()
+    for item in data["failed"]:
+        if (not isinstance(item, dict) or type(item.get("index")) is not int or not 0 <= item["index"] < size
+                or not isinstance(item.get("check"), str) or not isinstance(item.get("error"), str)
+                or item["index"] in indices):
+            return False
+        indices.add(item["index"])
+    return isinstance(data.get("category") or "", str)
+
+
+def judge(rows, parts, plan, elapsed):
+    failed, ids, notices, counts = [], [], [], Counter()
+    category = plan["category"]
+    removed = moved = unknown = False
+    cursor = 0
+    for part, size in parts:
+        data = part.get("result")
+        if not valid_receipt(data, size):
+            message = "The row receipt is incomplete. Inspect the changes before retrying."
+            notices.append(message)
+            data = dict(created=[], failed=[dict(index=i, error=message, check="receipt") for i in range(size)])
+            unknown = True
+        category = category or data.get("category") or part.get("first_category")
+        failed.extend(dict(item, index=cursor + item["index"], row=rows[cursor + item["index"]])
+                      for item in data["failed"])
+        ids.extend(data["created"] or [key for key, value in part.get("addition_ids", {}).items() if value == category])
+        counts.update(part.get("additions", {}))
+        unknown |= "additions" not in part
+        removed |= bool(part.get("classes", {}).get("removed"))
+        moved |= bool(part.get("moved"))
+        notices.extend(part.get("notices", []))
+        cursor += size
+    ok = len(rows) - len(failed)
+    checks = dict(rows_ok=rows_ok(failed), count_ok=count_ok(not unknown, counts[category], ok),
+                  nothing_removed=nothing_removed(not unknown, removed), nothing_moved=nothing_moved(moved),
+                  verified=verified(failed))
+    state = "done" if all(checks.values()) else "partial" if sum(checks.values()) == 4 and failed else "check"
+    summary = dict(name=plan["name"], rows=len(rows), ok=ok, failed=failed, ids=ids, category=category,
+                   counts={category: counts[category]} if category else {}, seconds=round(elapsed, 3),
+                   verifier=plan["verifier"], state=state, **checks)
+    if not plan["looped"]:
+        summary["looped"] = False
+    if plan["generated"]:
+        summary.update(first=rows[0], last=rows[-1])
+    if unknown:
+        notices.append("The document journal could not confirm this change.")
+    if notices:
+        summary.update(notices=notices)
+    return summary

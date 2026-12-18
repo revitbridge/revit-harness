@@ -26,7 +26,7 @@ _EOL = re.compile(r"\r\n|[\r\n\x85\u2028\u2029]")
 
 def _model_effects(words):
     """Identify direct model edits in the reviewed catalogue. Exclude detached geometry."""
-    writes = {"CopyElements", "Duplicate", "MoveElement", "NewRoom", "SetCompoundStructure", "SetLayers"}
+    writes = {"CopyElements", "Duplicate", "MoveElement", "NewRoom", "SetCompoundStructure", "SetLayers", "Commit"}
     effects = set()
     for prefix, member, after in zip(words, words[1:], words[2:]):
         if prefix not in (".", "?."):
@@ -87,10 +87,12 @@ class Helper(BaseModel):
         rest = self.body[len(self.signature):].strip()
         if not _function_body(rest):
             raise ValueError("Expected a complete local function")
-        if (not self.summary.isascii() or not re.fullmatch(r"[A-Za-z][^.!?\r\n]*\.", self.summary)
+        sentence = r"[A-Za-z][^.!?\r\n]*\."
+        summary_pattern = f"{sentence} {sentence}" if self.name == "IsCreated" else sentence
+        if (not self.summary.isascii() or not re.fullmatch(summary_pattern, self.summary)
                 or len(self.example.splitlines()) not in (2, 3)
                 or not re.search(r"\b" + self.name + r"(?:<\w+>)?\s*\(", self.example)):
-            raise ValueError("Expected one English sentence and a two or three line call example")
+            raise ValueError("Expected an English summary and a two or three line call example")
         safe, warnings = sandbox.review(self.body)
         if not safe:
             raise ValueError("Sandbox refused helper: " + ", ".join(warnings))

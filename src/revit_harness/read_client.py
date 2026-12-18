@@ -243,12 +243,19 @@ def element_guard(parameter, value, snapshot):
     return f"var element = document.GetElement(new ElementId({value}));\nreturn {condition};"
 
 
-def callback(code, *, expected=None, count=None, guards=(), counts=()):
+def callback(code, *, expected=None, count=None, guards=(), counts=(), non_model=False, guard_parameter=False, elements=False):
     """Stamp the observation. A document switch exits before any pack code sees the new model."""
+    suffix = ""
+    if elements:
+        from revit_harness.element_source import ENTRY
+        if not code.startswith(ENTRY):
+            raise ValueError("Invalid element entry.")
+        code, suffix = ENTRY, code[len(ENTRY):]
     parts = ["// revit-harness: document read", "object HarnessValue() {", code, "}",
              "var harnessDoc = document.GetHashCode().ToString();"]
     if expected is not None:
-        parts += [f"if (harnessDoc != {json.dumps(expected)})",
+        guard = "(string)parameters[parameters.Length - 1]" if guard_parameter else json.dumps(expected)
+        parts += [f"if (harnessDoc != {guard})",
                   "    return new { HarnessDocument = harnessDoc, Changed = true };"]
     for i, guard in enumerate(guards):
         parts += [f"bool HarnessChoice{i}() {{", guard, "}", f"if (!HarnessChoice{i}())",
@@ -257,15 +264,21 @@ def callback(code, *, expected=None, count=None, guards=(), counts=()):
         for i, query in enumerate(counts):
             parts += [f"int HarnessCount{i}() {{", query, "}"]
         sample = "new int[] { " + ", ".join(f"HarnessCount{i}()" for i in range(len(counts))) + " }"
-        parts += [f"var before = {sample};", "var value = HarnessValue();", f"var after = {sample};",
-                  "return new { HarnessDocument = harnessDoc, Value = value, Before = before, After = after };"]
+        parts += [f"var before = {sample};", "var value = HarnessValue();", f"var after = {sample};"]
+        if non_model:
+            parts += ["var harnessNonModel = new List<string>();",
+                      "foreach (Category cat in document.Settings.Categories)",
+                      "    if (cat.CategoryType != CategoryType.Model)",
+                      "        harnessNonModel.Add(((BuiltInCategory)cat.Id.Value).ToString());"]
+        extra = ", NonModel = harnessNonModel" if non_model else ""
+        parts.append("return new { HarnessDocument = harnessDoc, Value = value, Before = before, After = after" + extra + " };")
     elif count is not None:
         parts += ["int HarnessCount() {", count, "}", "var before = HarnessCount();",
                   "var value = HarnessValue();", "var after = HarnessCount();",
                   "return new { HarnessDocument = harnessDoc, Value = value, Before = before, After = after };"]
     else:
         parts += ["return new { HarnessDocument = harnessDoc, Value = HarnessValue() };"]
-    return "\n".join(parts)
+    return "\n".join(parts) + suffix
 
 
 class StampedClient(ClientAdapter):
@@ -277,9 +290,12 @@ class StampedClient(ClientAdapter):
         super().__init__(client)
         self.expected = expected
 
-    async def send_code(self, code, *args, **kwargs):
+    async def send_code(self, code, *args, guard_parameter=False, elements=False, **kwargs):
         expected = self.expected
-        reply = await self.client.send_code(callback(code, expected=expected), *args, **kwargs)
+        if guard_parameter:
+            kwargs["parameters"] = [*kwargs.get("parameters", ()), expected]
+        body = callback(code, expected=expected, guard_parameter=guard_parameter, elements=elements)
+        reply = await self.client.send_code(body, *args, **kwargs)
         if not reply.success:
             return reply
         value = reply.result

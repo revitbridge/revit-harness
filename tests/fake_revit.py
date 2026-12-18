@@ -157,7 +157,10 @@ class FakeRevit:
             return failure
         doc = stamp["document"]
         expected = re.search(r'^if \(harnessDoc != (.+)\)$', tail, re.M)
-        if expected and json.loads(expected[1]) != doc:
+        guard = expected and expected[1]
+        if guard == "(string)parameters[parameters.Length - 1]":
+            guard = json.dumps(request["params"]["parameters"][-1])
+        if guard and json.loads(guard) != doc:
             return self.code_result(request["id"], {"HarnessDocument": doc, "Changed": True})
         for guard in re.findall(r"bool HarnessChoice\d+\(\) \{\n(.+?)\n\}", tail, re.S):
             number = int(re.search(r"new ElementId\((\d+)\)", guard)[1])
@@ -174,6 +177,9 @@ class FakeRevit:
             result["Before"], failure = evaluate(sample[1])
             if failure:
                 return failure
+        # Element methods and the row class are nested in the wrapper, outside HarnessValue.
+        if body == "return new ElementRun().Run(document, parameters);":
+            body = code
         result["Value"], failure = evaluate(body)
         if failure:
             return failure
@@ -350,6 +356,10 @@ def model_handler(walls_before: int = 1, walls_after: int = 2, result=None, *, v
             return FakeRevit.ok(rid, {"view_id": active_id, "view_name": view["Name"], "view_type": view["Type"]})
         if method == "send_code_to_revit":
             code = request["params"]["code"]
+            if "harnessBaseline" in code:
+                return FakeRevit.code_result(rid, [])
+            if "harnessPositions" in code:
+                return FakeRevit.code_result(rid, {"positions": [], "offsets": []})
             if code == DOCUMENT_STAMP:
                 return FakeRevit.code_result(rid, {"document": document_id, "version": "v1", "modified": False})
             if "CategoryNames" in code:                                    # the snapshot block

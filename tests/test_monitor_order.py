@@ -157,10 +157,10 @@ async def test_final_question_rejection_revokes_and_counts(monitored, model, lev
         monkeypatch.setattr(monitor, "ask", review)
         denied = await call(client, "code", **EXTEND)
         assert denied["code"] == "monitor_rejected"
-        assert NAME not in state.templates and state.after.disabled
+        assert NAME not in state.templates and not state.after.stop_reason(host)
         assert state.code_rejections[NAME] == 1 and len(state.code_rejections) == 2
         assert [r.verdict for r in state.rejections.values()] == ["reject"]
-        assert state.after.blocked == set(state.code_rejections) - {NAME}
+        assert state.after.blocked == set(state.code_rejections)
 
 
 @pytest.mark.usefixtures("saving_cards")
@@ -177,7 +177,6 @@ async def test_cancelled_batch_review_revokes_and_blocks_without_rejection(
     async with connect(host, accepting([])) as client:
         await publication(client, await approve_code(client, model))
         state = conversations[-1]
-        digest = state.templates[NAME].stamp.file_sha256
         with monkeypatch.context() as patch:
             patch.setattr(monitor, "ask", review)
             task = asyncio.create_task(call(client, "call", calls=[CALL, DERIVED]))
@@ -188,8 +187,8 @@ async def test_cancelled_batch_review_revokes_and_blocks_without_rejection(
             async with asyncio.timeout(3):
                 while state.order.waiters:
                     await asyncio.sleep(.01)
-        assert NAME not in state.templates and digest in state.after.blocked
-        assert state.after.disabled and not state.rejections and not state.code_rejections
+        assert NAME not in state.templates and NAME in state.after.blocked
+        assert not state.after.stop_reason(host) and not state.rejections and not state.code_rejections
         model.turns.append(reply(**APPROVE))
         assert (await call(client, "call", **CALL))["monitor_reviewed"]
 

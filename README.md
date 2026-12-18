@@ -628,8 +628,14 @@ entry's error. Entry numbers start at 1, so entry 2 has its error at
 `results[1].error`. If a project check stopped an entry before execution,
 check the model and send only the unrun entries in a new call. For other
 refusals, resolve the reported cause before resending the entry.
-Ordered results have `status` of `done`, `failed` or
-`not_run`. Completed changes remain in Revit. The same receipt and evidence
+On the direct chat-approval and delegate routes, each successful result gives
+its one-based `index`, element `ids` and any `notices`. The completed batch
+reports totals by category in `counts` and placement notices once. The text
+gives the completed and total writes and lists failed indexes. Failed and
+skipped entries keep their details with `status` of `failed` or `not_run`.
+The full redacted record of each success is in `batch-<evidence_id>.json`
+beside the ledger. The 0.2.0 protocol still returns full `done` entries.
+Completed changes remain in Revit. The same receipt and evidence
 limits apply as for reads.
 An oversized `not_run` entry has its own `evidence_id` for the full copy.
 Only attempted writes have ledger rows. Interrupting between entries keeps
@@ -712,19 +718,25 @@ preconditions directly from the receipt.
 When no installed tool can do a request, the harness can run C# written for it.
 The planner or its configured coder calls the internal `write_code`
 function. An MCP client can call `harness_code` with code its own agent wrote.
-Both give a task, the code, optional parameters, a description and
-`considered`, which lists the installed
-tools the author looked at, each as `tool_name: why it does not fit` with a
-reason of at least 20 characters. Give up to 20 entries of at most 400
-characters each. Omit the name for an extension with `replaces`. Include
-`expect` for every replacement and for user writes under conversation
-grants, project grants or autonomy. Only submissions with `expect` can
-queue a background rewrite.
+Both give a task, the code and any parameters. With chat approval, a
+run-once write or probe defaults its description to the task. The optional
+`considered` list defaults to empty and accepts up to 20 free-text entries
+of up to 400 characters each. Give a nonempty reason if a similar user
+tool does not fit. For `prepare: true` or `replaces`, supply both a description
+and `expect`. Omit the name for an extension with `replaces`.
+
+Chat `harness_code` accepts up to 12 expectations. Under autonomy or a
+wide grant, a run-once write without them goes to review first. Its reply
+includes `expect_missing: true` and `counts_measured`, the signed changes
+by category, or null without a complete journal. Only submissions with
+`expect` can queue a background rewrite. Writing user tool calls still need
+`expect` under those grants. The planner and direct `--no-chat-approval`
+protocol keep their original field requirements.
 
 By default, new `harness_code` writes run once and ignore the compatibility input `single_use`.
 The run uses a generated `run_once_<digest>` identity. An optional snake_case `name`
 appears as a `label` on the card and report row. Installed, pending, hidden
-and helper names are reserved. Supply `description` and `considered` as usual.
+and helper names are reserved.
 Exact duplicate code is refused. Similar installed or pending user tools still require
 an explanation in `considered`. A successful run can list up to three built-in matches in
 `builtin_alternatives`. Compile, approval, review and `expect` checks still apply.
@@ -737,28 +749,43 @@ runs code once without saving or discovery. The name is optional for that call.
 The harness appends redacted code and parameter values to `<data>/harness/run_history.jsonl`.
 It skips rows over 80,000 JSON characters and trims the file to the newest 200 valid
 rows when it exceeds 260. A run that precedes its review enters history immediately.
-Only approval without a reported problem makes it eligible for discovery. After the reply, a configured
-monitor compares the new example with similar runs and user tools in this data
-folder, including work in other documents. Comparison has twice the base monitor deadline.
-When two runs do the same work, the background rewrite writer extracts a template
-with the newer example's defaults. Without a writer, discovery skips model requests
-and reports `no_writer` once per connection. The harness checks
-the template and, when that document is open, runs it with rollback to verify
-that it creates at least one element in each observed category. A failed check
-allows one repair. An uncertain rollback stops background checks. Before publication,
-a configured monitor reviews the template against both examples without asking questions.
-If the newer example created nothing, the harness skips extraction.
-If another document is open, the pending tool, `extracted` event and `next_tools`
-entry show `verified: false`. Supply `expect` on the first call.
-The owner can disable background rewrites, `compare` and `extract` with `mcp --no-generalize`.
+Background discovery is off. The earlier `compare` and `extract` path, including
+`next_tools`, `tool_changes` and cross-document `verified: false`, is dormant.
+The owner can disable parameterization with `mcp --no-generalize`.
 
-Look for `extracted`, `repeat_seen` or failure events in `tool_changes` on
-`harness_state` and `harness_status`. Both the board and the next `harness_code`
-reply suggest the tool once in `next_tools`. Call it with `harness_call` and
-`expect` for the next unit. Extracted tools await designer review and the
-first call gets the usual review for new tools.
+Split creation by kind of element. Send one table with the values that vary.
 
-For a new building, create each kind of element for all storeys in one piece of code.
+```json
+{"tool":"create_level","rows":[{"name":"L2","elevation":3000},{"name":"L3","elevation":6000}]}
+```
+
+Use `rows` for 1 to 500 objects. For regular layouts use `rows_from` with
+`each`, consecutive `pairs`, constants in `with`, `skip` matches and `plus` rows.
+Check the count and the first and last rows in the reply. The limit is 5,000.
+Door and window rows can give x, y and level_name. HostWallAt finds a wall
+within 1 mm and reports a missing or ambiguous host on that row.
+
+If no tool fits, send `harness_code` with a name, typed parameters, the body
+for one element and the table. Optionally provide a bool `verify` body.
+After a successful checked run, use the pending tool by name in `harness_call`.
+Use defaults to extend the same signature or add a same-name overload for
+a different input shape. The code guide shows a beam example.
+Each row has its own sub-transaction. Check `failed`, `ids`, `counts` and
+the five flags in the reply. Repair failed rows and investigate `check`
+before continuing. Repeated creators in `calls` also use the table path.
+The owner can use `mcp --no-code` to omit code submission.
+
+Use run-once code for other work, such as editing parameters or renaming levels.
+Explain in context why several kinds cannot use separate functions.
+For a run-once body that needs a loop, `TryEach` calls `IsCreated`
+to check that Revit returned a valid element. You can throw in `make` to
+reject a row with a reason. Failed rows are rolled back and listed in `failed`.
+On run-once routes, any surplus or any
+shortfall larger than the failed row count rolls back the loop before commit.
+An explained shortfall returns `partial: true` and keeps the successful rows.
+The `hosted` totals group instances by hosting kind at creation time.
+The harness skips warning mapping and post-commit checks of IDs and hosts.
+
 To repeat a storey in an existing model, use `LevelElements` to collect its elements and `CopyToLevel` to copy
 them together to an existing level. Levels, grids and views cannot be copied.
 The helper checks level assignments after regeneration and throws on a mismatch
@@ -905,7 +932,15 @@ the lexical results against the full descriptions. Undecided rows carry
 `judged: false`. A busy connection uses local results immediately.
 
 With chat approval, `harness_state` reads progress from memory in at most
-3,000 JSON characters. Pass its `seq` as `since` for changed rows only.
+3,000 JSON characters plus the open repair list. Pass its `seq` as `since` for changed progress rows only.
+Check `harness_state.repairs` before finishing. It lists up to 50 open
+failed rows for this connection, including completed background
+writes. Close some to see the rest counted by `repairs_more`.
+Name repair IDs in `repairs` on the corrective `harness_code` or `harness_call`.
+They close when the write succeeds. To leave an item unresolved, send
+`abandon: [{id, reason}]` on either tool, alone or with a write, with at
+least 20 characters of explanation. Check `harness_status.repairs_open`
+and the outcomes in `unattended_report.repairs`.
 Add `wait_s` (up to 60) to wait for an event. Other results carry
 `state_seq`. The board retains 50 completions and shows up to 20 at once.
 When `more` is true, older completions or tool rows may be omitted.
@@ -1182,13 +1217,24 @@ and `LevelF3Name` give `LevelFNName`. Check the note in `tool_changes`
 before applying the tool to another building. The older `single_use` flag
 on a saved tool still marks a template tied to scene values.
 
-After a successful code or user tool write, one read checks up to 2,000
+Before the first write to a watched document the harness takes a guarded
+baseline of up to 50,000 model instances with locations. Status shows
+`marks_baseline` and `marks_full`. After an unavailable or oversized baseline
+the harness learns marks from subsequent writes. It records curve endpoints
+or a point and rotation, with coordinates rounded to millimetres and the
+level ID when present. A complete journal yields `classes` with counts of
+added, touched, moved and removed IDs. A touched element has no comparable
+mark or its mark stayed the same. The reply and report show up to 20 items
+each in `moved` and `removed`. Unknown deletion categories use `(unknown)`
+in measured counts.
+
+After a successful code or user tool write, the position read also checks up to 2,000
 new elements from the change journal, newest first. For walls and columns
 it checks the base offset and, with a constrained top, the top offset.
 The result and report row list up to five common unexplained pairs in
 `notices`. A value in the code or inputs in millimetres or feet within
 0.5 mm counts as intentional. Check both offsets when assigning levels.
-For a batch the harness reads once after the last entry and considers
+For a batch the harness checks offsets once after the last entry and considers
 the code and inputs of all user tools together. Look for notices on the
 batch result and the report row of the last executed entry.
 Built-ins skip the read. Missing journal data or a failed read adds no
@@ -1486,7 +1532,7 @@ The owner sets the mode when registering the server.
 
 | `--confirm` | Approval for `harness_call` writes and `harness_confirm` proposals |
 | --- | --- |
-| `ask` (default) | The client shows the tool, an indented line per parameter and a labeled task when present. String values appear in double quotes, followed by any unit and server annotation. Choosing **Execute once** or an offered grant executes the change. If the client cannot show a form or answers it unseen (a non-accept reply in under two seconds), the direct route defaults to approval in chat. The harness skips later card prompts on that connection after an unseen reply. The calling agent relays approval and the harness cannot verify a person typed it. Use `--no-chat-approval` to refuse writes when no form is shown. With chat grants and a configured monitor, direct ask mode enables autonomy by default (`--no-autonomy` disables it), records runs as `agent:mcp-autonomy` and requires monitor approval of the exact first card and each renewal before execution. The rules below for built-in creating tools, approved templates and measured add-only changes apply to later cards. At save time the harness can turn literals into parameters after verifying C# token equality at their defaults and repeating sandbox and compile checks. A decline, cancellation, timeout or unavailable prompt leaves the card pending. |
+| `ask` (default) | The client shows the tool, an indented line per parameter and a labeled task when present. String values appear in double quotes, followed by any unit and server annotation. Choosing **Execute once** or an offered grant executes the change. If the client cannot show a form or answers it unseen (a non-accept reply in under two seconds), the direct route defaults to approval in chat. The harness skips later card prompts on that connection after an unseen reply. The calling agent relays approval and the harness cannot verify a person typed it. Use `--no-chat-approval` to refuse writes when no form is shown. With chat grants and a configured monitor, direct ask mode enables autonomy by default (`--no-autonomy` disables it), records runs as `agent:mcp-autonomy` and normally requires approval before the first card and renewals. Qualifying run-once code can run before review. Later cards can also qualify for built-in creation or approved template reuse. At save time the harness can turn literals into parameters after verifying C# token equality at their defaults and repeating sandbox and compile checks. A decline, cancellation, timeout or unavailable prompt leaves the card pending. |
 | `auto` | Eligible structured writes with stated values use the server budget. The harness checks types, Revit choices and the exclusion list. Model cards and structured writes with derived values receive `lean_needs_person`. |
 | `client` | The owner configures the client to prompt the designer before every `harness_call` and `harness_confirm`. The harness receives no per-card review from that prompt. Model cards and structured writes with derived values receive `lean_needs_person`. |
 | `never` | The server displays cards and refuses their execution. Direct built-in reads are available. |
@@ -1708,7 +1754,7 @@ that a file reached disk. The limit is five answers in a rolling 20 minutes.
 
 ### Failed write checks
 
-`expect_mismatch` and `expect_unverified` leave the write in the model.
+Post-commit `expect_mismatch` and `expect_unverified` leave the write in the model.
 The harness never retries or removes it. In direct ask mode with chat
 approval, the process keeps the latest failure for up to 20 tool and
 document pairs in memory. It records the time, expectations, observed
@@ -1757,8 +1803,9 @@ the available mode. The ticket stays valid.
 
 - **Ask** keeps card approval forms and falls back to personal approval
   in chat when needed.
-- **Unattended** requires monitor approval of the first card and each
-  renewal. Later built-in creating tools can skip review. The agent cannot
+- **Unattended** normally reviews the first card and each renewal before
+  execution. Qualifying run-once code can run before review, including on
+  the first card. Later built-in creating tools can skip review. The agent cannot
   save with unverified writes. Read the short defaults guide with
   `harness_tools({"kind":"guides","names":["defaults"]})`. Apply the
   defaults without asking and list those used and any assumptions in the
@@ -1780,7 +1827,7 @@ Excluded tools, hard-to-undo operations and current selection targets
 cannot use this path. Types, units, choices, bound levels, types and IDs,
 document guards and validators still apply.
 
-After the first reviewed card opens an autonomy period, qualifying calls
+After the first card opens an autonomy period, qualifying calls
 and batches run immediately without spending any of its 20 runs. Each
 connection can run up to 500 such writes between monitor reviews. If the
 next card would exceed 500, the monitor reviews that whole card once.
@@ -1821,8 +1868,8 @@ summarizes how many such calls ran on this connection, counting each
 executed batch entry separately. Derived writes to kept tools still need
 review, as do derived built-in writes under ask-mode grants.
 
-After the initial approval under autonomy or a grant for every change,
-the harness may run a fast add-only change before review. The caller cannot
+Under autonomy or a grant for every change, the harness may run a
+measured change before review. The caller cannot
 request it. Only new written code and structured calls whose sole reason
 for care is pending designer review qualify. Derived values, unreadable
 review files, personal approvals, batches, replacements and careful code
@@ -1837,10 +1884,13 @@ header for the document. Otherwise the monitor reviews the card first
 with `review_first_because: "no_change_journal"`. The harness skips the dry
 run and can measure a later card when the watcher is available again.
 
-The harness dry-runs the exact change and verifies rollback. Additions
-must match the categories and counts in `expect`. Without a category
-breakdown, the total must equal the sum of expected additions. Extra
-additions give `unexpected_additions`. A dry-run exception gives
+The harness dry-runs the exact change and verifies rollback. It permits
+modifications and unchanged counts. Deletions require review first.
+Additions must match the model categories and counts in `expect`.
+The harness ignores identified dependants such as sketch lines and constraints
+unless explicitly counted. Without a category breakdown, the total must
+equal the sum of expected additions. Surplus or unexpected model additions
+give `unexpected_additions`. A dry-run exception gives
 `dry_run_failed` and sends the card to review first. An unconfirmed
 rollback stops the write and disables both run-first and background
 rewrites for the process. The dry run must take less than a third of
@@ -1857,10 +1907,12 @@ run in `ran_before_review` with ground
 `run_differs_from_dry_run`, blocks the code and disables run-first for
 the process. The background review still runs.
 
-A rejected, unavailable, failed or expired review of any card disables
-run-first for the rest of the connection, even across mode changes.
-Cancelling a review in progress also stops run-first and revokes the
-card's template approvals without counting a rejection. A question that
+After execution, notices of moved or removed elements lead the review.
+The monitor checks whether the task names those elements. A move or an
+unanticipated removal prevents automatic template approval.
+A review that does not approve a change blocks run-first for that code
+identity for the rest of the connection. Cancelling a review also revokes the card's
+template approvals without counting a rejection. A question that
 becomes a rejection counts like any other rejection. The harness revokes
 template approvals and records rejections as soon as the monitor returns,
 even if the caller declines the card or cancels while waiting to write.
@@ -1869,8 +1921,7 @@ An earlier write or save finishing later cannot restore the revoked approval.
 `harness_status.run_first` shows whether the path is `enabled`, how many
 cards ran before review (`after`) and how often each `review_first_because`
 reason occurred on this connection. When off, `disabled_because` identifies
-the owner setting (`owner_flag`), a review that did not approve
-(`review_not_approved`), a discrepancy (`run_differs_from_dry_run`),
+the owner setting (`owner_flag`), a discrepancy (`run_differs_from_dry_run`),
 an unconfirmed rollback (`dry_run_not_rolled_back`) or a missing watcher
 (`no_change_journal`).
 

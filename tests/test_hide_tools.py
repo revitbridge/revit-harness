@@ -70,7 +70,8 @@ async def test_hidden_catalogue_counts_names_search_and_needs(monitored, model, 
         assert [brief(r)["operation"] for r in model.requests] == ["select", "needs"]
         for request in model.requests:
             assert HIDDEN.isdisjoint(row["name"] for row in brief(request)["catalogue"])
-        missing = await call(client, "code", task="Draw", code="return 1;", description="Draws an arc.")
+        missing = await call(client, "code", task="Draw", description="Draws an arc.")
+        assert "missing field: code" in missing["text"]
         assert "create_wall" not in missing["text"]
         assert not revit.requests
 

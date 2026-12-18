@@ -4,6 +4,7 @@ from dataclasses import replace
 from datetime import datetime
 
 import pytest
+from revit_bridge.evidence.ledger import Ledger
 
 from revit_harness import cli, engine, mcp_server
 from revit_harness.errors import ApiError
@@ -18,7 +19,7 @@ from tests.test_mcp_server import anyio_backend, connect, server
 from tests.test_monitor import APPROVE, DERIVED, REJECT, REVIEW, brief, monitored, reply
 from tests.test_project_grants import MODE, choose, designer
 from tests.test_unshown_prompts import threshold
-from tests.test_write_batch import card_ids, entries, floors
+from tests.test_write_batch import batch_evidence, card_ids, entries, floors
 from tests.test_write_code import ARGS, LEVELS_UNCHANGED, call, checked, compiling, level_counts, ran
 
 pytestmark = pytest.mark.anyio
@@ -643,23 +644,21 @@ async def test_two_timed_out_attempts_leave_a_repeatable_autonomy_ticket(monitor
         assert (stats["calls"], stats["timeouts"], stats["reasks"], stats["approvals"]) == (3, 2, 1, 1)
 
 
-async def test_first_and_later_code_require_expect_and_review(monitored, model, level_counts, revit):
-    host = monitored()
-    model.turns.extend([reply(**APPROVE), reply(**APPROVE)])
+async def test_first_and_later_code_review_without_expect(monitored, model, level_counts, revit):
+    host = monitored(no_generalize=True)
+    model.turns.extend([reply(**APPROVE)] * 3)
     async with connect(host) as client:
         await unattended(client)
         ids = unattended_card(await call(client, "code", **ARGS))
-        assert (await call(client, "confirm", **ids, **AUTO))["code"] == "expect_required"
-        assert not identities() and not model.requests
-        await call(client, "decline", session_id=ids["session_id"])
-        ids = unattended_card(await call(client, "call", **GRID_CALL))
-        await call(client, "confirm", **ids, **AUTO)
-        assert (await call(client, "code", **ARGS))["code"] == "expect_required"
-        assert len(checked(revit)) == 1
+        first = await call(client, "confirm", **ids, **AUTO)
+        second = await call(client, "code", **ARGS)
+        for done in (first, second):
+            assert done["monitor_reviewed"] and done["expect_missing"] and done["counts_measured"] is None
+        assert len(checked(revit)) == 2
         done = await call(client, "code", **ARGS, expect=LEVELS_UNCHANGED)
-        assert done["monitor_reviewed"] and done["execution"]["success"] and len(ran(revit)) == 1
-        assert brief(model.requests[-1])["expect"] == LEVELS_UNCHANGED
-    assert identities() == [IDENTITY] * 2
+        assert done["monitor_reviewed"] and done["execution"]["success"] and len(ran(revit)) == 3
+        assert any(brief(r).get("expect") == LEVELS_UNCHANGED for r in model.requests)
+    assert identities() == [IDENTITY] * 3
 
 
 async def test_ordinary_planner_card_and_native_view_each_need_a_verdict(monitored, model):
@@ -679,6 +678,7 @@ async def test_ordinary_planner_card_and_native_view_each_need_a_verdict(monitor
         assert brief(model.requests[-1])["view"]["name"] == "Level 2"
 
 
+@pytest.mark.usefixtures("individual_entries")
 async def test_batch_fresh_then_whole_derived_card(monitored, model, revit):
     floors(revit)
     host = monitored()
@@ -693,12 +693,15 @@ async def test_batch_fresh_then_whole_derived_card(monitored, model, revit):
         calls[1]["derived"] = ["width"]
         done = await call(client, "call", calls=calls)
         assert done["monitor"] == "builtin" and not host.granted_runs
-        assert [e["execution"].get("derived_unreviewed") for e in done["results"]] == [None, ["width"]]
+        assert done["results"] == [dict(index=1, ids=[4242]), dict(index=2, ids=[4242])]
+        full = [batch_evidence(r)["execution"] for r in reversed(Ledger().recent(2))]
+        assert [e.get("derived_unreviewed") for e in full] == [None, ["width"]]
         assert [len(brief(r)["entries"]) for r in model.requests] == [2]
     assert identities() == [IDENTITY] * 4
 
 
 @pytest.mark.parametrize("decision", [AUTO, {}])
+@pytest.mark.usefixtures("individual_entries")
 async def test_unmarked_creating_batch_only_needs_confirmation_at_renewal(monitored, model, revit, decision):
     floors(revit)
     host = monitored()

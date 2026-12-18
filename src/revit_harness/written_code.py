@@ -26,7 +26,7 @@ from revit_harness import code_literals, evolution, helpers, monitor, scene_inpu
 from revit_harness.approval import check_prompt_size
 from revit_harness.cards import (
     CODE_CARD_CHARS, CODE_CARD_LINES, CODE_LINE_CHARS, CODE_PROBE_CHARS, CODE_UNATTENDED_CHARS, DESCRIPTION_LIMIT,
-    EXPECT_HELP, TASK_LIMIT, CodeSpec, SavedTool, careful_code,
+    EXPECT_HELP, TASK_LIMIT, CodeExpectations, CodeSpec, SavedTool, careful_code,
     Expectations, _readable, code_too_long, combined_limit, csharp_lines, one_line, single_card,
     unattended_code, value_size_problems,
 )
@@ -55,6 +55,7 @@ generalization = ContextVar("generalization", default=None)
 # The host supplies this hint only for a planner turn under a wide grant. Confirmation checks scope again.
 planner_expect = ContextVar("planner_expect", default=False)
 _EXPECT = TypeAdapter(Expectations)
+_CHAT_EXPECT = TypeAdapter(CodeExpectations)
 FIELDS = ("task", "code", "parameters", "name", "description", "considered", "expect", "uses")
 REQUIRED = ("task", "code", "name", "description", "considered")
 PROBE_IGNORED = ("name", "description", "considered", "expect", "replaces", "single_use", "context")
@@ -133,7 +134,7 @@ def _parameters(parameters, problems, *, client, extending):
     return parameters
 
 
-def arguments(args, *, client=False, infer=False, probe=False, run_once=False) -> dict:
+def arguments(args, *, client=False, infer=False, probe=False, run_once=False, chat=False) -> dict:
     """The request with its shapes checked. ValueError names everything that is wrong at once,
     never a value, so one refusal is enough to fix the call."""
     if not isinstance(args, dict):
@@ -143,6 +144,8 @@ def arguments(args, *, client=False, infer=False, probe=False, run_once=False) -
     extending = replaces is not None or infer or run_once
     unknown = [key for key in args if key not in FIELDS and not (client and key in ("replaces", "single_use"))]
     required = ("task", "code") if probe else REQUIRED
+    if chat:
+        required = ("task", "code") if run_once or probe else ("task", "code", "name", "description")
     missing = [key for key in required if key not in args and not (key == "name" and extending)]
     if unknown or missing:
         tool = "harness_code" if client else "write_code"
@@ -168,16 +171,17 @@ def arguments(args, *, client=False, infer=False, probe=False, run_once=False) -
     expect = None
     if "expect" in args:
         try:
-            expect = _EXPECT.validate_python(args["expect"], strict=True)
+            expect = (_CHAT_EXPECT if chat else _EXPECT).validate_python(args["expect"], strict=True)
         except ValidationError:
             problems.append(EXPECT_HELP.rstrip("."))
-    considered = args.get("considered")
+    considered = args.get("considered", [])
     if "considered" in args:
         if (not isinstance(considered, list) or len(considered) > MAX_CONSIDERED
                 or not all(isinstance(item, str) and len(item) <= CONSIDERED_CHARS for item in considered)):
-            problems.append(f"considered takes at most {MAX_CONSIDERED} 'tool_name: why it does not fit' strings "
+            form = "" if chat else "'tool_name: why it does not fit' "
+            problems.append(f"considered takes at most {MAX_CONSIDERED} {form}strings "
                             f"of at most {CONSIDERED_CHARS} characters each")
-        else:
+        elif not chat:
             bad = [number for number, item in enumerate(considered, 1)
                    if not item.partition(":")[1] or not item.partition(":")[0].strip()
                    or len(" ".join(item.partition(":")[2].split())) < MIN_REASON_CHARS]
@@ -204,7 +208,10 @@ def arguments(args, *, client=False, infer=False, probe=False, run_once=False) -
     if probe:
         request["probe"] = True
     else:
-        request.update(name=name, description=" ".join(description.split()), considered=considered, expect=expect)
+        request.update(name=name, description=" ".join(description.split()) if description else request["task"],
+                       considered=considered, expect=expect)
+        if chat:
+            request["chat"] = True
         if run_once:
             request.update(run_once=True, name=name or "")
     return request
@@ -503,7 +510,17 @@ def size_fields(tool):
 
 
 def _listed(request):
-    return {item.partition(":")[0].strip().casefold() for item in request["considered"]}
+    return {item.partition(":")[0].strip().casefold() for item in request["considered"]
+            if not request.get("chat") or item.partition(":")[2].strip()}
+
+
+def _explained(request, installed):
+    if not request.get("chat"):
+        return False
+    # A reason explicitly scoped to one installed tool only explains that tool.
+    names = {t.name.casefold() for t in installed}
+    return any(item.strip() and (":" not in item or item.partition(":")[0].strip().casefold() not in names)
+               for item in request["considered"])
 
 
 def _installed(revit):
@@ -514,6 +531,8 @@ def _installed(revit):
 
 def _candidates(revit, request):
     installed = _installed(revit)
+    if _explained(request, installed):
+        return {}
     tools = _reusable(revit, installed)
     if work := generalization.get():
         tools.extend(t for t in installed if t not in tools and work.active(t.name))
@@ -610,14 +629,15 @@ def _guard(revit, request: dict, *, client=False, replacement=False, considered=
     listed.update(name.casefold() for name in considered)
     alternatives = request.setdefault("builtin_alternatives", []) if request.get("run_once") else None
     similar = similar_tools(store, tools, request, alternatives=alternatives)
-    unseen = [tool for tool in similar if tool.name.casefold() not in listed]
+    unseen = [] if _explained(request, tools) else [tool for tool in similar if tool.name.casefold() not in listed]
     if unseen:
         advice = ("Call it with harness_call" if request.get("run_once") else
                   f"These installed tools may already do this. Use {run} with one of them")
+        explain = ("give a non-empty reason in considered" if request.get("chat") else
+                   "list each of them in considered as 'tool_name: why it does not fit'")
         return refused(
             "similar_tools",
-            f"{advice}, or call {write} again "
-            "and list each of them in considered as 'tool_name: why it does not fit'.",
+            f"{advice}, or call {write} again and {explain}.",
             candidates=[{"name": tool.name, "description": one_line(tool.description, 300),
                          **size_fields(tool)} for tool in unseen])
     return None
@@ -1379,7 +1399,8 @@ async def propose(args, session, *, fingerprint=None, document_id=None, stamp=No
         # Base helper names may also be invalid snake_case. Report the reservation first.
         if any(name.casefold() == helper.casefold() for helper in helpers.catalogue.latest):
             return _label_taken(name)
-    request = await asyncio.to_thread(arguments, args, client=client, infer=infer, run_once=run_once)
+    request = await asyncio.to_thread(arguments, args, client=client, infer=infer, run_once=run_once,
+                                      chat=bool(client and work and work.host.chat_approval))
     if problem := _check_request(args):
         return problem
     for attempt in range(2):

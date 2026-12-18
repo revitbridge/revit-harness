@@ -987,7 +987,7 @@ class DelegateWalk:
             stop = result.get("stop_code")
             decision = (result.get("confirm") or {}).get("reason")
             if result.get("execution", {}).get("success") or (
-                    result.get("results") and all(row["status"] == "done" for row in result["results"])):
+                    result.get("results") and all("ids" in row for row in result["results"])):
                 return "written"
             reason = result.get("code") or decision
             self.instruction = reason, stop

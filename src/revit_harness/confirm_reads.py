@@ -62,6 +62,8 @@ class ConfirmReads(StampedClient):
                 self.changed = self.invalid = True
                 raise ConnectionError("The document watcher or the active document changed.")
             self.expected = self.spec.snapshot_document_id or self.expected
+            if getattr(self.spec, "elements", None) and args[0] == self.spec.execution_projection()["code"]:
+                kwargs["elements"] = self.spec.elements.get("looped", True)
             reply = await super().send_code(*args, **kwargs)
             if self.changed:
                 self.invalid = True
