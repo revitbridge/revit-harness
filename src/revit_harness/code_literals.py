@@ -234,6 +234,29 @@ def _string_input(words, i, text):
     return not any(ch == "{" and text[n + 1:n + 2].isdigit() for n, ch in enumerate(text))
 
 
+def _signed(words, i, value):
+    if i and words[i - 1] in ("-", "+") and (i == 1 or words[i - 2] in (
+            "(", "[", "{", ",", "=", "=>", "?", ":", "return", "case", "+", "-", "*", "/", "%", "==", "!=",
+            ">", "<", ">=", "<=", "+=", "-=", "*=", "/=", "??")):
+        return i - 1, -value if words[i - 1] == "-" else value
+    return i, value
+
+
+def numbers(code):
+    """All numeric literals, including constants ineligible for parameterization."""
+    spans = [t for t in tokens(code) if t.context not in _COMMENTS]
+    words = [code[t.start:t.end] for t in spans]
+    for i, word in enumerate(words):
+        if spans[i].context != CODE or word[0] not in digits + "." or word in (".", ".."):
+            continue
+        raw = word.replace("_", "").lower()
+        if raw.startswith(("0x", "0b")):
+            value = int(raw.rstrip("ul"), 0)
+        else:
+            value = float(raw.rstrip("ulfdm"))
+        yield _signed(words, i, value)[1]
+
+
 def _numeric(words, i):
     raw = words[i].replace("_", "").lower()
     if raw.startswith(("0x", "0b")):
@@ -251,13 +274,7 @@ def _numeric(words, i):
         return None
     if value in (0, 1) or 0 < abs(value) <= 0.001:
         return None
-    first = i
-    if i and words[i - 1] in ("-", "+") and (i == 1 or words[i - 2] in (
-            "(", "[", "{", ",", "=", "=>", "?", ":", "return", "case", "+", "-", "*", "/", "%", "==", "!=",
-            ">", "<", ">=", "<=", "+=", "-=", "*=", "/=", "??")):
-        first -= 1
-        if words[first] == "-":
-            value = -value
+    first, value = _signed(words, i, value)
     if abs(value) in (304.8, 0.3048, 152.4) and ((first and words[first - 1] in ("*", "/"))
                                         or (i + 1 < len(words) and words[i + 1] in ("*", "/"))):
         return None

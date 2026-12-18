@@ -32,7 +32,7 @@ from revit_harness.cards import (
 )
 from revit_harness.errors import ApiError
 from revit_harness.lean_spec import ToolOutcome
-from revit_harness.new_tools import pack_lock, single_use_names
+from revit_harness.new_tools import code_digest, fixed_units, pack_lock, single_use_names
 from revit_harness.packs import LocalToolStore, name_taken, pack_origin, ranked_tools, tool_row, tool_words
 from revit_harness.ports import code_checker, current, writes_code
 from revit_harness.snapshots import project_snapshot
@@ -57,7 +57,7 @@ planner_expect = ContextVar("planner_expect", default=False)
 _EXPECT = TypeAdapter(Expectations)
 FIELDS = ("task", "code", "parameters", "name", "description", "considered", "expect", "uses")
 REQUIRED = ("task", "code", "name", "description", "considered")
-PROBE_IGNORED = ("name", "description", "considered", "expect", "replaces", "context")
+PROBE_IGNORED = ("name", "description", "considered", "expect", "replaces", "single_use", "context")
 TOOL_NAME = re.compile(r"[a-z][a-z0-9_]{2,63}")
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
 _UTF8_SUFFIX = re.compile(r"[uU]8\b")
@@ -140,13 +140,14 @@ def arguments(args, *, client=False, infer=False, probe=False) -> dict:
         raise ValueError("arguments must be a JSON object")
     problems = []
     replaces = args.get("replaces") if client else None
-    extending = replaces is not None or infer
-    unknown = [key for key in args if key not in FIELDS and not (client and key == "replaces")]
+    run_once = client and args.get("single_use") is True
+    extending = replaces is not None or infer or run_once
+    unknown = [key for key in args if key not in FIELDS and not (client and key in ("replaces", "single_use"))]
     required = ("task", "code") if probe else REQUIRED
     missing = [key for key in required if key not in args and not (key == "name" and extending)]
     if unknown or missing:
         tool = "harness_code" if client else "write_code"
-        fields = (*FIELDS, "replaces", "probe", "session_id", "context", "on_generalizing") if client else FIELDS
+        fields = (*FIELDS, "replaces", "single_use", "probe", "session_id", "context", "on_generalizing") if client else FIELDS
         problems.append(f"{tool} takes {', '.join(fields)} (parameters and expect are optional). "
                         f"Unknown: {', '.join(map(str, unknown[:8])) or 'none'}. Missing: {', '.join(missing) or 'none'}")
     task, code, name, description = (args.get(key) for key in ("task", "code", "name", "description"))
@@ -205,6 +206,8 @@ def arguments(args, *, client=False, infer=False, probe=False) -> dict:
         request["probe"] = True
     else:
         request.update(name=name, description=" ".join(description.split()), considered=considered, expect=expect)
+        if run_once:
+            request.update(run_once=True, name=name or "")
     return request
 
 
@@ -557,6 +560,10 @@ def _duplicate_message(tool, request, why=None, *, client=False):
     return f"The installed tool {tool.name} has exactly this code. Use {run} with it. Nothing new is saved."
 
 
+def _label_taken(name):
+    return refused("name_taken", f"The name {name} is not available for a single_use write. Omit name or use another.")
+
+
 def _name_taken(name, client):
     run, write = ("harness_call", "harness_code") if client else ("run", "write_code")
     extend = (f" To extend a user tool, pass replaces: {name} and expect, and omit name." if client else "")
@@ -571,9 +578,13 @@ def _guard(revit, request: dict, *, client=False, replacement=False, considered=
     name = request["name"]
     store = revit.store
     tools = _installed(revit)
-    if not replacement and name != lineage and (name_taken(store, name) or
-                            any(tool.name.casefold() == name.casefold() for tool in tools)):
-        return _name_taken(name, client)
+    if not replacement and name != lineage:
+        reserved = {tool.name.casefold() for tool in tools}
+        if request.get("run_once") and (registry := getattr(revit, "new_tools", None)):
+            reserved.update(row["name"].casefold() for row in registry.pending())
+        for candidate in (request.get("label"), name):
+            if candidate and (candidate.casefold() in reserved or name_taken(store, candidate)):
+                return _label_taken(candidate) if candidate == request.get("label") else _name_taken(candidate, client)
     tools = _reusable(revit, tools)
     if not unattended_code.get():
         tools = [tool for tool in tools if pack_origin(store, tool.name)[0] != "user" or not installed_size(tool)]
@@ -1337,7 +1348,7 @@ def _required_brief(request, rendered, lineage, context, designer_request):
                       code_template=request["template"], parameters=rendered.parameters, uses=rendered.source.pins)
     brief = {"task": request["task"], "tool": saved.name, "why": careful_code(rendered.source.code) or "written code",
              "expect": [item.model_dump() for item in request["expect"] or ()],
-             **monitor.written_facts(saved, rendered.source, request["code"], lineage)}
+             **monitor.written_facts(saved, rendered.source, request["code"], lineage, run_once=request.get("run_once"))}
     if context:
         brief[monitor.ACCOUNT] = context
     if designer_request:
@@ -1350,6 +1361,10 @@ async def propose(args, session, *, fingerprint=None, document_id=None, stamp=No
     """Run the guard and the checks. A refusal is a tool result; success carries the card's event."""
     client = client_options is not None
     infer = client and getattr(current().models, "monitor_configured", False)
+    if client and args.get("single_use") and isinstance(name := args.get("name"), str):
+        # Base helper names may also be invalid snake_case. Report the reservation first.
+        if any(name.casefold() == helper.casefold() for helper in helpers.catalogue.latest):
+            return _label_taken(name)
     request = await asyncio.to_thread(arguments, args, client=client, infer=infer)
     if problem := _check_request(args):
         return problem
@@ -1385,7 +1400,11 @@ async def _proposal(args, session, request, *, client_options, infer, fingerprin
         # A relation verdict could otherwise redirect a reserved name to a visible tool.
         return refused("name_taken", f"The name {request['name']} is not available. Call harness_code with another name.")
     work = generalization.get()
-    lineage = work.lineage if work and client and not target else None
+    run_once = request.get("run_once", False)
+    if run_once:
+        request["label"] = request["name"] or None
+        request["name"] = "run_once_" + code_digest(rendered.source.body)[:12]
+    lineage = work.lineage if work and client and not target and not run_once else None
     if unattended_code.get():
         limit = monitor.MONITOR_BRIEF_CHARS * 3 // 4
         measured = await asyncio.to_thread(_required_brief, request, rendered, lineage, context,
@@ -1393,15 +1412,16 @@ async def _proposal(args, session, request, *, client_options, infer, fingerprin
         if measured > limit:
             return refused("code_too_long", f"The required monitor brief has {measured} characters, "
                            f"limit {limit} of {monitor.MONITOR_BRIEF_CHARS}. Shorten the code or split the work.")
-    if not lineage:
+    if not lineage and not run_once:
         sites = await asyncio.to_thread(scene_literals, original, declared)
         if sites:
             where = "; ".join(f"line {n} ({', '.join(values)})" for n, values in sites.items())
             return refused("scene_literal", f"Fixed scene targets on {where}. Use LevelByName, TypeByName, "
-                           "MaterialByName, a declared parameter or read the element in this code.")
+                           "MaterialByName, a declared parameter or read the element in this code. "
+                           "For code that will not be used again, send single_use: true.")
     active_replacement = bool(target and work and work.active(target))
     replacement, considered = None, set()
-    if target is None and infer and not lineage:
+    if target is None and infer and not lineage and not run_once:
         target, considered, refusal = await _relation(revit, request, session, client_options.monitor_budget, profile, label)
         if refusal:
             return refusal
@@ -1440,7 +1460,7 @@ async def _proposal(args, session, request, *, client_options, infer, fingerprin
                                            considered=considered, lineage=lineage):
         return duplicate
     spec = CodeSpec(task=request["task"], parameters=[], card_hint=session.entry.card_hint, replacement=replacement,
-                    uses_added=list(rendered.uses_added),
+                    uses_added=list(rendered.uses_added), run_once=run_once, label=request.get("label"),
                     generalizing=lineage, active_replacement=active_replacement,
                     lineage_token=work.lineage_token if lineage else None,
                     action={"kind": "execute_code", "code": rendered.source.body, "code_parameters": rendered.values},
@@ -1472,6 +1492,8 @@ async def _proposal(args, session, request, *, client_options, infer, fingerprin
     if errors:
         return refused("invalid_spec", one_line("; ".join(e.message for e in errors), 600))
     session.author_template = request["code"] if request["template"] != request["code"] else None
+    if run_once:
+        return ToolOutcome({"accepted": True, "note": "Run once without saving a tool."}, spec_event=event)
     note = f"A successful run is saved as tool {request['name']}."
     if unattended_code.get() and not lineage:
         if warning := size_warning(request["code"], spec.action.code):
@@ -1594,7 +1616,8 @@ async def _parameterize(revit, spec, *, dropped, author_template=None, offsets=N
     return candidate, single_use, details, offsets
 
 
-async def save(revit, spec: CodeSpec, *, execution=None, probes=(), author_template=None, job=None, **options) -> dict:
+async def save(revit, spec: CodeSpec, *, execution=None, probes=(), author_template=None, job=None,
+               document_id=None, **options) -> dict:
     """Save code that ran as a user tool and list it for the designer's review. Never raises:
     the execution report stands whatever happens here."""
     original = author_template or review_template(spec.save)
@@ -1630,13 +1653,15 @@ async def save(revit, spec: CodeSpec, *, execution=None, probes=(), author_templ
     size = card_size(template, spec.action.code) if unattended_code.get() else None
     defaults = scene_defaults(template, saved.parameters)
     prepare_check = getattr(job, "prepare_check", None)
+    units = fixed_units(saved.parameters)
 
     def write():
         store = revit.store
         fixed = (mapped and single_use) or hard_coded_targets(template, saved.parameters)
         if spec.replacement:
             return evolution.replace_tool(revit, spec, result, single_use=fixed, brace_escapes=offsets, size=size,
-                                          scene_default=defaults, before_publish=job.commit if job else None)
+                                          scene_default=defaults, before_publish=job.commit if job else None,
+                                          document_id=document_id)
         with (registry.file.locked(required=True) if registry else nullcontext()), pack_lock(store, saved.name):
             return install(store, fixed)
 
@@ -1658,7 +1683,8 @@ async def save(revit, spec: CodeSpec, *, execution=None, probes=(), author_templ
         if registry is not None:
             fields = dict(name=saved.name, description=saved.description, task=spec.task,
                           code=saved.code_template, uses=saved.uses, single_use=fixed, locked=True, size=size,
-                          scene_default=defaults)
+                          scene_default=defaults, fixed_units=units,
+                          document_id=None if prepare_check else document_id)
             if prepare_check:
                 fields["prepared"] = True
             try:
@@ -1699,6 +1725,9 @@ async def save(revit, spec: CodeSpec, *, execution=None, probes=(), author_templ
         result.update(oversize=True, size=size)
     if defaults:
         result["scene_default"] = defaults
+    if units:
+        result.update(fixed_units=units, note=f"This tool fixes the number of {units} units. "
+                      "For a model with another number it cannot be used; a tool for one unit, called once per unit, can.")
     if job and stamp and job.evidence_id and outcome in ("applied", "nothing_to_add"):
         await job.remember(spec, stamp)
     elif job and stamp and job.after:
@@ -1708,7 +1737,8 @@ async def save(revit, spec: CodeSpec, *, execution=None, probes=(), author_templ
         registry.changes.append({"event": event, "name": saved.name, "state": "stored",
                                  "parameterization": outcome,
                                  **({"parameterization_dropped": dropped} if dropped else {}),
-                                 **{k: result[k] for k in ("version", "changed_from", "keep_ended", "single_use")
+                                 **{k: result[k] for k in ("version", "changed_from", "keep_ended", "single_use",
+                                                          "fixed_units", "note")
                                     if k in result}})
         if mapped:
             registry.changes.append({"event": "parameterized", "name": saved.name, "state": "stored", **details})

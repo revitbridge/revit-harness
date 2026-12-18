@@ -85,7 +85,7 @@ async def test_circuit_options_are_not_scene_inputs(monitored, model, level_coun
         assert tool.code_template == CIRCUITS
         assert [(p["name"], p["default"]) for p in tool.parameters] == [
             (p["name"], p["default"]) for p in CIRCUIT_PARAMS]
-        status = await call(client, "status")
+        status = await call(client, "status", report="full")
         change, = status["tool_changes"]
         assert change["parameterization"] == "nothing_to_add"
         assert change["parameterization_dropped"] == [

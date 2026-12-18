@@ -4,14 +4,14 @@ import hashlib
 import json
 import secrets
 import warnings
-from collections import Counter, deque
+from collections import Counter, OrderedDict, deque
 from datetime import datetime, timezone
 from contextlib import aclosing, asynccontextmanager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from itertools import zip_longest
 from typing import Annotated, Literal
-from weakref import WeakSet
+from weakref import WeakSet, ref
 
 from anyio import CancelScope
 from mcp import types
@@ -31,7 +31,7 @@ from revit_harness.clients import MONITOR_REVIEW, RUN_FIRST_NOTICE, ClientAdapte
 from revit_harness.config_file import ConfigError
 from revit_harness.console import Output
 from revit_harness.context import RawContext, context_error
-from revit_harness.document_changes import DocumentStamp, read_status
+from revit_harness.document_changes import DocumentStamp, read_status, report_identity
 from revit_harness.code_checks import change_counts, expected_counts, failure_stale
 from revit_harness.driver import raise_for_status, repeat_advice
 from revit_harness.cards import (
@@ -71,7 +71,8 @@ DIRECT_APPROVAL = (
     "things fit, the harness asks; do not choose for the designer. Ask in chat only when a form comes back as a "
     "tool result, then pass the answer with harness_answer.\n"
 )
-REPORT_NEXT = "At the end of the task, show the designer harness_status.unattended_report."
+REPORT_NEXT = "At task end show the designer harness_status.unattended_report with report: 'full'."
+FULL_REPORT = "Call harness_status with report: 'full' for every row of unattended_report and of the review histories."
 ASK_NOTICE = "Ask - I show each change in chat and wait for your answer."
 DEFAULTS = "Unattended defaults: guide defaults."
 SKIP_NOTICE = "Built-in creating tools and approved templates can skip review."
@@ -157,7 +158,7 @@ INSTRUCTIONS = (
     "Otherwise call harness_decline and say why.\n"
     "4. Written code. " + GUIDE_ADVICE + " Submit a C# method body ending in return. Only document and parameters "
     "are in scope in an open transaction. Give defaults and list tools considered. "
-    "Success saves a new tool. Continue.\n"
+    "By default it saves a new tool. Continue.\n"
     "5. End of task. For new_tools call harness_review_tools once. "
     "Leave tools pending unattended or without a designer reply. "
     "List each change you approved by review and why. "
@@ -239,6 +240,9 @@ HELPERS_MAX = max(100, len(helpers.catalogue.latest))
 HELPER_ADVICE = "Base helpers for written code: harness_tools with kind helpers."
 HELPER_DESCRIPTION = ("List base helpers with harness_tools (kind helpers) and call one by putting only "
                       "its name in uses.")
+REUSE_ADVICE = ("Save a tool only for a unit that repeats: one kind of element for one storey, one bay or one table "
+                "of rows, with the unit as parameters, and call it once per unit. Code for a whole stage of one "
+                "building is not reusable: send it with single_use: true.")
 CODE_SIZE_ADVICE = (f"Those card limits apply only in ask mode. Probes allow {CODE_PROBE_CHARS} characters "
                     f"and unattended writes {CODE_UNATTENDED_CHARS}, without line limits. "
                     "Above 120 lines or 8000 characters after wrapping, saved tools are callable only unattended "
@@ -306,6 +310,10 @@ UNATTENDED_STEPS = {
     "form_limit": SKIP_CARD,
 }
 REPORT_LIMIT = 50
+BRIEF_RUNS = 10
+REPORT_DOCUMENTS = 8
+HOST_HISTORIES = ("agent_reviewed", "chat_approved", "monitor_reviewed")
+REVIEW_HISTORIES = (*HOST_HISTORIES, "autonomy_runs")
 EARLIER_ACTIONS_LIMIT = 50
 EARLIER_ACTIONS_CHARS = 16_000
 UNATTENDED = {AUTONOMY_IDENTITY, MONITOR_REVIEW_IDENTITY, AGENT_REVIEW_IDENTITY, GRANT_IDENTITY,
@@ -477,6 +485,75 @@ class Invocation(Activity):
     review_waited_s: float | None = None
 
 
+def same_document(row, document_id):
+    return not document_id or not row.get("document_id") or row["document_id"] == document_id
+
+
+class HostReview(dict):
+    """Keep ownership off the wire and do not keep a closed connection alive."""
+    def __init__(self, state, row):
+        super().__init__(row)
+        self.owner = ref(state)
+
+    def belongs_to(self, state, document_id):
+        return self.owner() is state and self.get("document_id") == document_id
+
+
+@dataclass
+class ActionHistory:
+    """Bound each document independently. Sequence numbers also order unscoped actions."""
+    recent: deque = field(default_factory=lambda: deque(maxlen=REPORT_LIMIT))
+    earlier: deque = field(default_factory=deque)
+    earlier_chars: int = 0
+    count: int = 0
+    review_only: int = 0
+    derived: int = 0
+    builtin: int = 0
+    builtin_derived: int = 0
+
+    def summarize(self, seq, row):
+        keys = ("time", "tool", "label", "task", "success", "batch", "class", "choice", "text", "document_id")
+        summary = {key: row[key] for key in keys if key in row}
+        self.earlier.append((seq, summary))
+        self.earlier_chars += len(line_json(summary)) + 2
+        while len(self.earlier) > EARLIER_ACTIONS_LIMIT or self.earlier_chars > EARLIER_ACTIONS_CHARS:
+            self.earlier_chars -= len(line_json(self.earlier.popleft()[1])) + 2
+
+    def append(self, seq, row, interval):
+        if len(self.recent) == REPORT_LIMIT:
+            n, old, _ = self.recent[0]
+            if old.get("unattended"):
+                self.summarize(n, old)
+        self.recent.append((seq, row, interval))
+        self.count += 1
+        if row.get("monitor") == "builtin":
+            self.builtin += 1
+            self.builtin_derived += bool(row.get("derived_unreviewed"))
+        elif row.get("derived_unreviewed"):
+            self.derived += 1
+
+    def move_to_path(self, path, previous):
+        """A newly saved file may already have history from a previous opening."""
+        recent, summaries = list(self.recent), list(self.earlier)
+        if previous:
+            recent = sorted(recent + list(previous.recent))
+            summaries.extend(previous.earlier)
+            self.count += previous.count
+            self.review_only += previous.review_only
+            self.derived += previous.derived
+            self.builtin += previous.builtin
+            self.builtin_derived += previous.builtin_derived
+        for _, row, _ in recent:
+            row["document_id"] = path
+        self.recent = deque(recent, maxlen=REPORT_LIMIT)
+        summaries.extend((seq, row) for seq, row, _ in recent[:-REPORT_LIMIT] if row.get("unattended"))
+        self.earlier.clear()
+        self.earlier_chars = 0
+        for seq, summary in sorted(summaries):
+            summary["document_id"] = path
+            self.summarize(seq, summary)
+
+
 @dataclass(eq=False)
 class ApprovalConversation:
     board: "board.Board | None" = None
@@ -492,14 +569,12 @@ class ApprovalConversation:
     code_rejections: dict[str, int] = field(default_factory=dict)
     executed_cards: int = 0
     questions: deque = field(default_factory=deque)
-    unattended: deque = field(default_factory=lambda: deque(maxlen=REPORT_LIMIT))
+    unattended: OrderedDict[str | None, ActionHistory] = field(default_factory=OrderedDict)
+    report_paths: OrderedDict[str, str] = field(default_factory=OrderedDict)
     unattended_count: int = 0
-    derived_unreviewed: int = 0
+    dropped_documents: int = 0
+    dropped_actions: int = 0
     builtin_since_review: int = 0
-    builtin_period: int = 0
-    builtin_derived_unreviewed: int = 0
-    earlier_actions: deque = field(default_factory=deque)
-    earlier_chars: int = 0
     adapter: ClientAdapter | None = None
     project: Project | None = None
     roots_digest: str | None = None
@@ -513,6 +588,7 @@ class ApprovalConversation:
     tool_reviews: list = field(default_factory=list)
     declines: deque = field(default_factory=lambda: deque(maxlen=REPORT_LIMIT))
     conversation_grant: Literal["form", "chat", "autonomy"] | None = None
+    host: "MCPHost | None" = None
     autonomy_runs: list = field(default_factory=list)
     templates: dict[str, template_review.Approval] = field(default_factory=dict)
     template_revocations: Counter[str] = field(default_factory=Counter)
@@ -560,48 +636,135 @@ class ApprovalConversation:
             self.questions.popleft()
         return len(self.questions) < 5
 
+    def resolve_document(self, key):
+        return self.report_paths.get(key, key)
+
+    def remember_path(self, pair, path):
+        if self.report_paths.get(pair) == path:
+            self.report_paths.move_to_end(pair)
+            return
+        self.bind_path(pair, path)
+        for key in HOST_HISTORIES:
+            for row in getattr(self.host, key, ()):
+                if row.get("document_id") == pair:
+                    row["document_id"] = path
+                    # A second connection can be the first to see the save.
+                    if isinstance(row, HostReview) and (owner := row.owner()) and pair in owner.unattended:
+                        owner.bind_path(pair, path)
+
+    def bind_path(self, pair, path):
+        self.report_paths[pair] = path
+        self.report_paths.move_to_end(pair)
+        if len(self.report_paths) > REPORT_DOCUMENTS:
+            self.report_paths.popitem(last=False)
+        if log := self.unattended.pop(pair, None):
+            log.move_to_path(path, self.unattended.get(path))
+            self.unattended[path] = log
+            for rows in (self.autonomy_runs, self.after.problems):
+                for row in rows:
+                    if row.get("document_id") == pair:
+                        row["document_id"] = path
+
+    def touch_document(self, document_id):
+        self.unattended.move_to_end(document_id)
+        for pair in [p for p, path in self.report_paths.items() if path == document_id]:
+            self.report_paths.move_to_end(pair)
+
+    def action_log(self, document_id):
+        # Unknown actions always remain visible and do not occupy a document slot.
+        if document_id in self.unattended:
+            self.touch_document(document_id)
+            return self.unattended[document_id]
+        log = self.unattended[document_id] = ActionHistory()
+        if len(self.unattended) - (None in self.unattended) > REPORT_DOCUMENTS:
+            oldest = next(doc for doc in self.unattended if doc is not None)
+            dropped = self.unattended.pop(oldest)
+            self.dropped_documents += 1
+            self.dropped_actions += dropped.count + dropped.review_only
+            for pair in [p for p, path in self.report_paths.items() if path == oldest]:
+                del self.report_paths[pair]
+            if self.host:
+                # A different connection may still have reviews of this file on the host.
+                for key in HOST_HISTORIES:
+                    rows = getattr(self.host, key)
+                    rows[:] = [r for r in rows if not (isinstance(r, HostReview) and r.belongs_to(self, oldest))]
+            self.autonomy_runs[:] = [r for r in self.autonomy_runs if r.get("document_id") != oldest]
+            self.after.problems[:] = [r for r in self.after.problems if r.get("document_id") != oldest]
+        return log
+
+    def review_histories(self, document_id, *, brief):
+        result, other = {}, Counter()
+        for key in REVIEW_HISTORIES:
+            history = self.autonomy_runs if key == "autonomy_runs" else getattr(self.host, key, ())
+            rows = []
+            for row in history:
+                if same_document(row, document_id):
+                    rows.append(row)
+                elif isinstance(row, HostReview) and row.owner() is not self:
+                    # This connection's own reviews already count through runs or review_only.
+                    other[row["document_id"]] += 1
+            if brief and len(rows) > BRIEF_RUNS:
+                result[key + "_older"] = len(rows) - BRIEF_RUNS
+                rows = rows[-BRIEF_RUNS:]
+            if rows:
+                result[key] = rows
+        return result, other
+
     def record_action(self, row, interval=None):
-        # Preserve the newest summaries within both limits. "older" counts all displaced receipts.
-        if len(self.unattended) == self.unattended.maxlen:
-            old, _ = self.unattended[0]
-            if old.get("unattended"):
-                keys = ("time", "tool", "task", "success", "batch", "class", "choice", "text")
-                summary = {key: old[key] for key in keys if key in old}
-                self.earlier_actions.append(summary)
-                self.earlier_chars += len(line_json(summary)) + 2  # array brackets or separator
-                while len(self.earlier_actions) > EARLIER_ACTIONS_LIMIT or self.earlier_chars > EARLIER_ACTIONS_CHARS:
-                    self.earlier_chars -= len(line_json(self.earlier_actions.popleft())) + 2
         if self.mode.name == "unattended" or row["confirmed_by"] == AUTONOMY_IDENTITY:
             row["unattended"] = True
-        self.unattended.append((row, interval))
         self.unattended_count += 1
-        if row.get("derived_unreviewed"):
-            if row.get("monitor") == "builtin":
-                self.builtin_derived_unreviewed += 1
-            else:
-                self.derived_unreviewed += 1
+        actions = self.action_log(row.get("document_id"))
+        actions.append(self.unattended_count, row, interval)
 
-    def report(self, history):
+    def report(self, history, document_id=None, *, brief=False, other_reviews=None):
+        if document_id and document_id in self.unattended:
+            self.touch_document(document_id)
+        groups = [log for doc, log in self.unattended.items() if not document_id or not doc or doc == document_id]
+        total = sum(log.count for log in groups)
+        recent = sorted(item for log in groups for item in log.recent)
+        limit = BRIEF_RUNS if brief else REPORT_LIMIT
         runs = []
-        for row, interval in self.unattended:
+        for _, row, interval in recent[-limit:]:
             if interval and (counts := history.counts(*interval)):
                 row["changes"] = counts
             runs.append(row)
-        report = {"runs": runs, "older": self.unattended_count - len(runs)}
-        if count := self.derived_unreviewed:
+        report = {"runs": runs, "older": total - len(runs)}
+        other = Counter(other_reviews)
+        for doc, log in self.unattended.items():
+            if document_id and doc and doc != document_id:
+                other[doc] += log.count + log.review_only
+        if count := self.dropped_actions + sum(other.values()):
+            report["other_documents"] = dict(documents=self.dropped_documents + len(other), actions=count)
+        if brief:
+            report["report_next"] = FULL_REPORT
+        elif total > REPORT_LIMIT:
+            # Merging documents (or unknown rows) can displace more receipts.
+            earlier = ActionHistory()
+            for n, old, _ in recent[:-REPORT_LIMIT]:
+                if old.get("unattended"):
+                    earlier.summarize(n, old)
+            summaries = sorted(item for log in [*groups, earlier] for item in log.earlier)
+            rows, chars = [], 0
+            for _, summary in reversed(summaries[-EARLIER_ACTIONS_LIMIT:]):
+                chars += len(line_json(summary)) + 2
+                if chars > EARLIER_ACTIONS_CHARS:
+                    break
+                rows.append(summary)
+            if rows:
+                report["earlier_actions"] = rows[::-1]
+        if count := sum(log.derived for log in groups):
             calls = "call" if count == 1 else "calls"
             report["derived_unreviewed"] = (
                 f"{count} {calls} reused an approved template with derived values; checked by expect only")
-        if count := self.builtin_period:
+        if count := sum(log.builtin for log in groups):
+            used = sum(log.builtin_derived for log in groups)
             writes = "write" if count == 1 else "writes"
-            derived = ("with derived values" if self.builtin_derived_unreviewed == count
-                       else f"({self.builtin_derived_unreviewed} with derived values)")
+            derived = "with derived values" if used == count else f"({used} with derived values)"
             report["builtin_derived_unreviewed"] = (
                 f"{count} built-in {writes} {derived}; checked by the harness's own checks only")
-        if self.after.problems:
-            report["ran_before_review"] = list(self.after.problems)
-        if self.earlier_actions:
-            report["earlier_actions"] = list(self.earlier_actions)
+        if problems := [r for r in self.after.problems if same_document(r, document_id)]:
+            report["ran_before_review"] = problems
         return report
 
     def drop(self, slot):
@@ -892,6 +1055,8 @@ class Code(Arguments):
                                  "conversation. The harness checks signed category count changes. " + EXPECT_HELP)
     replaces: str | None = Field(None, description="Extend this installed user tool in place. Omit name or use the "
                                  "same name. Preserve old parameters and default new ones. Use English descriptions.")
+    single_use: bool = Field(False, description="Run once without saving. Name is optional. Incompatible with prepare "
+                             "or replaces. Ignored for probes.")
     probe: bool = Field(False, description="Set true to run this code as a read: it is compiled, run and always "
                         "rolled back, needs no approval and saves nothing. Use it to read exact facts the built-in "
                         "reads do not return (curve kind and radius, face geometry, type layers) before writing a change.")
@@ -907,6 +1072,7 @@ class Probe(Code):
     considered: object = None
     expect: object = None
     replaces: object = None
+    single_use: object = None
 
 
 class Tools(Arguments):
@@ -1048,6 +1214,7 @@ class Status(Arguments):
     Supply a session ID to see its pending card, questions and total usage."""
 
     session_id: str | None = Field(None, description=SESSION_ID + " Omit to inspect the server configuration.")
+    report: Literal["brief", "full"] = Field("brief", description="Show ten recent runs or full history for the open document.")
 
 
 ESCAPE_HELP = ("Unattended only, use status first and choice escape with a reason why no answer or save is needed. "
@@ -1111,7 +1278,13 @@ NEAREST_ROWS = {"type": "array", "items": {"type": "object", "required": ["name"
                                            "properties": {"name": {"type": "string"}, "description": {"type": "string"},
                                                           "parameters": PARAMETER_ROWS}}}
 NAMES = {"type": "array", "items": {"type": "string"}}
-BRIEF_FIELDS = {"params": NAMES, "runs": {"type": "integer"}, "failures": {"type": "integer"}}
+NOTICES = {**NAMES, "maxItems": 5}
+BRIEF_TOOL_FIELDS = {"name": {"type": "string"}, "description": {"type": "string"},
+                     "state": {"enum": ["saving", "stored", "generalizing"]}, "saved_in_this_document": {"type": "boolean"}}
+BRIEF_TOOLS = {"type": "array", "items": {"type": "object", "required": ["name", "description", "state"],
+                                         "additionalProperties": False, "properties": BRIEF_TOOL_FIELDS}}
+BRIEF_FIELDS = {"params": NAMES, "runs": {"type": "integer"}, "failures": {"type": "integer"},
+                "fixed_units": {"type": "string"}}
 HELPER_ROW = {"type": "object", "required": ["kind", "name", "signature", "summary", "units", "version"],
               "properties": {"kind": {"const": "helper"}, "version": {"type": "integer"},
                              **{key: {"type": "string"} for key in
@@ -1259,7 +1432,8 @@ CONFIG_RESULT = {
 
 def status_branch(turn):
     # Status reports the review history at the top level, including for a single session.
-    return {**turn, "properties": {k: v for k, v in turn["properties"].items() if k != "agent_reviewed"}}
+    return {**turn, "properties": {k: v for k, v in turn["properties"].items()
+                                   if k not in ("agent_reviewed", "tools_to_review")}}
 
 
 MONITOR_FIELDS = ["calls", "approvals", "rejections", "questions", "timeouts", "reasks", "median_ms", "max_ms",
@@ -1282,11 +1456,19 @@ STATUS_RESULT = {
                                           "dry_run_not_rolled_back", "no_change_journal"]},
             "review_first_because": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}}}},
         "unattended_report": {"type": "object", "required": ["runs", "older"], "properties": {
+            "report_next": {"const": FULL_REPORT},
+            "other_documents": {"type": "object", "required": ["documents", "actions"],
+                                "properties": {k: {"type": "integer", "minimum": 1} for k in ("documents", "actions")}},
             "derived_unreviewed": {"type": "string"},
             "builtin_derived_unreviewed": {"type": "string"},
-            "runs": {"type": "array", "maxItems": REPORT_LIMIT, "items": {"type": "object", "required": [
-                "time", "tool", "task", "confirmed_by", "monitor_reason", "monitor_notes", "checks", "changes"]}},
-            "older": {"type": "integer", "minimum": 0}}},
+            "runs": {"type": "array", "maxItems": REPORT_LIMIT, "items": {"type": "object",
+                "properties": {"notices": NOTICES, "document_id": {"type": "string"}, "label": {"type": "string"}},
+                "required": ["time", "tool", "task", "confirmed_by", "monitor_reason", "monitor_notes",
+                             "checks", "changes"]}},
+            "older": {"type": "integer", "minimum": 0}},
+            "if": {"required": ["report_next"]},
+            "then": {"properties": {"runs": {"maxItems": BRIEF_RUNS}, "tools_to_review": BRIEF_TOOLS},
+                     "not": {"required": ["earlier_actions"]}}},
         "helpers": {"type": "object", "required": ["count", "set"],
                     "properties": {"count": {"type": "integer"}, "set": {"type": "string"}}},
         "notes": {"type": "array", "items": {"type": "string"}},
@@ -1381,9 +1563,9 @@ def input_contract(model, schema, *, frozen, chat):
     if model is Code:
         fields["code"]["description"] += (" In saved tools select by name, level or category read from the "
                                             "model and never use literal element ids or coordinates. " + HELPER_NAMES)
-        for key in ("name", "description", "considered"):
+        for key in ("description", "considered"):
             fields[key]["description"] += " (required unless probe: true)"
-        fields["name"]["description"] += " Omit when using replaces."
+        fields["name"]["description"] += " Optional with probe, single_use or replaces."
         fields["description"]["description"] += " " + ASCII_RULE
         considered = fields["considered"]
         considered["maxItems"] = written_code.MAX_CONSIDERED
@@ -1588,7 +1770,7 @@ class MCPHost:
                            "harness_result": Result}
         self.grants = set()  # tools the designer told this server, in a prompt, to stop asking about
         self.project_grants = ProjectGrants()
-        self.agent_reviewed = []  # careful changes run on the calling agent's review, this process only
+        self.agent_reviewed = []
         self.monitor_reviewed = []
         self.guides_read = set()
         self.previous_failures = {}
@@ -1651,6 +1833,7 @@ class MCPHost:
     @asynccontextmanager
     async def lifespan(self, server):
         async with approval_conversation(server) as state:
+            state.host = self
             if self.chat_approval:
                 state.board = board.Board(self.h.ports.clock.monotonic)
                 self.boards.add(state)
@@ -1684,7 +1867,7 @@ class MCPHost:
         if not batch or batch["index"] == 1:
             state.executed_cards += 1
         tool = spec.save.name if isinstance(spec, CodeSpec) else spec.execution_projection().get("tool", "open_view")
-        if state.board and (isinstance(spec, CodeSpec) or spec.published):
+        if state.board and (not spec.run_once if isinstance(spec, CodeSpec) else spec.published):
             box = self.asking.get()
             review = ("template_approved" if audit.review_skip else "pending" if box.get("after")
                       else "approved" if box.get("monitor_approved") else "unreviewed")
@@ -1710,12 +1893,12 @@ class MCPHost:
             self.previous_failures[tool] = (receipt["checks"], receipt["changed_instead"])
         elif receipt.get("success") and tool in self.previous_failures and not self.dropped_checks(spec, tool):
             del self.previous_failures[tool]
+        box = self.asking.get()
+        doc = box["document_id"] = report_identity(before, state)
         if who not in UNATTENDED:
             return
-        box = self.asking.get()
         if isinstance(audit.review_skip, template_review.Builtin):
             state.builtin_since_review += 1
-            state.builtin_period += 1
             if not batch or batch["index"] == 1:
                 self.builtin_cards += 1
         elif audit.review_skip:
@@ -1735,11 +1918,20 @@ class MCPHost:
                "changes": change_counts(receipt.get("changes")), "success": receipt.get("success") is True}
         if batch:
             row["batch"] = batch
+        if isinstance(spec, CodeSpec) and spec.label:
+            row["label"] = spec.label
+        if notices := receipt.get("notices"):
+            row["notices"] = notices
         if who == AUTONOMY_IDENTITY:
             row.update(mode_by=box["mode_by"], autonomy_policy=box["autonomy_policy"])
+        if doc:
+            row["document_id"] = doc
         interval = self.h.ports.writes.history.interval(before, after) if isinstance(before, DocumentStamp) else None
         row = self.redactor.clean(row)
         state.record_action(row, interval)
+        box["reported"] = True
+        if batch:
+            box["batch_run"] = row  # The card's one offsets read follows the last spent entry.
         if deferred := box.get("after"):
             deferred.start(row, receipt)
             if deferred.finished:
@@ -1775,6 +1967,9 @@ class MCPHost:
             if len(self.previous_failures) > 20:
                 self.previous_failures.pop(next(iter(self.previous_failures)))
         elif execution_ok(receipt) and checks and all(row["passed"] for row in checks):
+            if isinstance(spec, CodeSpec) and spec.run_once:
+                self.previous_failures.pop(key, None)
+                return
             for failed, _ in list(self.matching_failures(spec, tool)):
                 if failed[1] == spec.snapshot_document_id:
                     del self.previous_failures[failed]
@@ -1984,6 +2179,7 @@ class MCPHost:
                 description = DELEGATE_DESCRIPTIONS.get(model, description)
             if model is Code and not frozen:
                 schema["properties"]["code"]["description"] += " " + CODE_SIZE_ADVICE
+                description = description.replace(" Rules:", " " + REUSE_ADVICE + " Rules:", 1)
                 description = " ".join((CODE_SIZE_ADVICE, description, HELPER_DESCRIPTION, HELPER_NAMES,
                                         CODE_DEFAULTS, GUIDE_ADVICE))
             if model is Tools and not frozen:
@@ -2020,7 +2216,7 @@ class MCPHost:
                 output = {**output, "properties": {**output["properties"], "chat_approved": {"type": "boolean"},
                           "designer_reply": {"type": "string", "maxLength": 400}}}
             if model in (Call, Code, Confirm, ChatConfirm):
-                output = {**output, "properties": {**output["properties"], "checks": COUNT_CHECKS}}
+                output = {**output, "properties": {**output["properties"], "checks": COUNT_CHECKS, "notices": NOTICES}}
             if model is Code:
                 output = {**output, "properties": {**output["properties"], "probe": {"type": "boolean"},
                           "rolled_back": {"type": "boolean"}, "uses_added": NAMES, "ignored": NAMES, "cut": {"const": True},
@@ -2104,6 +2300,18 @@ class MCPHost:
                                  "mode_notice": MODE_OFFER["mode_notice"], "tools_to_review": PENDING_TOOLS,
                                  "earlier_actions": {"type": "array", "maxItems": EARLIER_ACTIONS_LIMIT,
                                                      "items": {"type": "object"}}}})
+            if model is Status:
+                for key in REVIEW_HISTORIES:
+                    if key in props:
+                        item = props[key]["items"]
+                        fields = {**item.get("properties", {}), "document_id": {"type": "string"}}
+                        props[key] = {**props[key], "items": {**item, "properties": fields}}
+                        props[key + "_older"] = {"type": "integer", "minimum": 1}
+                item = props["tools_to_review"]["items"]
+                listed = {"type": "array", "items": {**item, "properties": {**item["properties"], **BRIEF_TOOL_FIELDS}}}
+                props["tools_to_review"] = listed
+                if self.chat_approval:
+                    props["unattended_report"]["properties"]["tools_to_review"] = listed
             if model is Dialog:
                 props.update(ask_in_chat={"type": "string"}, confirmed_by={"type": "string"},
                              stop_code={"const": "dialog_needs_person"}, cause={"type": "string"},
@@ -2210,6 +2418,8 @@ class MCPHost:
                     scheduling = CodeSchedule if params.name == "harness_code" else Schedule
                     schedule = scheduling.model_validate({k: raw.pop(k) for k in scheduling.model_fields if k in raw})
                     if isinstance(schedule, CodeSchedule) and schedule.prepare:
+                        if raw.get("single_use") is True and not raw.get("probe"):
+                            raise ApiError(422, "invalid_args", "Do not combine single_use and prepare.")
                         if raw.get("probe") or raw.get("replaces") or not raw.get("name"):
                             raise ApiError(422, "invalid_args", "Prepare a new named tool without probe or replaces.")
                         schedule.wait = False
@@ -2305,7 +2515,7 @@ class MCPHost:
         tool = params.name
         if params.name == "harness_call":
             tool = "batch" if args.get("calls") else args.get("tool")
-        elif params.name == "harness_code" and not args.get("probe"):
+        elif params.name == "harness_code" and not args.get("probe") and not args.get("single_use"):
             tool = args.get("name") or args.get("replaces")
         call = Invocation(tool if isinstance(tool, str) and len(tool) <= 100 else params.name,
                           self.h.ports.clock.monotonic(), sid if isinstance(sid, str) and len(sid) <= 128 else None)
@@ -2501,6 +2711,9 @@ class MCPHost:
             prepare = current and current.progress and current.progress.prepare
             if model is Call:
                 await self.wait_for_saves(state, supplied_args)
+            elif model is Code and supplied_args.get("single_use") is True:
+                if supplied_args.get("replaces") is not None:
+                    raise ApiError(422, "invalid_args", "Do not combine single_use and replaces.")
             elif model is Code and not prepare:
                 names = {v.casefold() for v in (supplied_args.get("name"), supplied_args.get("replaces"))
                          if isinstance(v, str)}
@@ -2638,7 +2851,7 @@ class MCPHost:
                     names = []
                     if isinstance(args, Call):
                         names = [entry.tool for entry in args.calls] if args.calls else [args.tool]
-                    elif type(args) is Code:
+                    elif type(args) is Code and not args.single_use:
                         names = [args.name or args.replaces]
                     if any(name and not self.grantable(None, name) for name in names):
                         raise ApiError(403, "excluded_tool", "The owner excludes this tool from unattended execution.")
@@ -2698,10 +2911,8 @@ class MCPHost:
                                          after_rejected=self.after_rejected)
                 result.update(route=self.route, planner_code=self.h.options.entry.planner_code, client_adapter=adapter.key)
                 result.update(chat_approval=self.chat_approval, chat_grant=self.chat_grant, autonomy_access=self.autonomy())
-                if ctx.lifespan_context.autonomy_runs:
-                    result["autonomy_runs"] = list(ctx.lifespan_context.autonomy_runs)
-                if self.chat_approved:
-                    result["chat_approved"] = list(self.chat_approved)
+                brief = args.report == "brief"
+                document_id = None
                 keys = configured_keys(getattr(self.h.ports.models, "models", None))
                 self.redactor.add(*keys.values())
                 notes = short_key_notes(keys)
@@ -2713,14 +2924,19 @@ class MCPHost:
                     async with self.h.bound():
                         try:
                             client = await self.h.ports.revit.client()
-                            if document := await read_status(client, self.h.ports.writes):
-                                result["document"] = document
+                            if observation := await read_status(client, self.h.ports.writes, state):
+                                result["document"], document_id = observation
                         except ApiError:
                             pass
                         state.after.journal = "document" in result
                 result["run_first"] = state.after.status(self)
                 result["grant_scope"] = await self.grant_scope(ctx)
-                result["unattended_report"] = ctx.lifespan_context.report(self.h.ports.writes.history)
+                reviews, other = state.review_histories(document_id, brief=brief)
+                result.update(reviews)
+                result["unattended_report"] = state.report(self.h.ports.writes.history, document_id, brief=brief,
+                                                          other_reviews=other)
+                if problems := result["unattended_report"].get("ran_before_review"):
+                    result["ran_before_review"] = problems
                 if self.chat_approval:
                     result.update(state.remaining())
                     writes = ctx.lifespan_context.connection_id.unverified_writes
@@ -2728,20 +2944,21 @@ class MCPHost:
                 project = ctx.lifespan_context.project
                 result["project_label"] = project.label if project else None
                 if pending := await self.pending_tools():
-                    result["tools_to_review"] = await self.review_rows(ctx, pending)
+                    listed = await self.review_rows(ctx, pending, brief=brief)
+                    for row, raw in zip(listed, pending):
+                        saved = raw.get("document_id")
+                        if document_id and isinstance(saved, str) and saved:
+                            row["saved_in_this_document"] = state.resolve_document(saved) == document_id
+                    result["tools_to_review"] = listed
+                    if self.chat_approval:
+                        result["unattended_report"]["tools_to_review"] = listed
                 if self.chat_approval:
                     if state.mode.name == "unattended" or state.autonomy_runs:
                         result["unattended_report"] = {"mode_notice": self.mode_notice, **result["unattended_report"]}
                     if state.tool_reviews:
                         result["tool_reviews"] = list(state.tool_reviews)
-                    if pending:
-                        result["unattended_report"]["tools_to_review"] = result["tools_to_review"]
                 if state.declines:
                     result["declines"] = list(state.declines)
-                if self.agent_reviewed:
-                    result["agent_reviewed"] = list(self.agent_reviewed)
-                if self.monitor_reviewed:
-                    result["monitor_reviewed"] = list(self.monitor_reviewed)
                 revit = self.h.ports.revit
                 result["tool_changes"] = new_tools.visible_rows(revit.store, generalize.changes(revit.new_tools))
         except Exception as exc:
@@ -2812,7 +3029,7 @@ class MCPHost:
                     tickets.pop(next(iter(tickets)))
             if delegate and "last_tool_error" in result:
                 result["last_tool_error"] = result["last_tool_error"][:TOOL_ERROR_TEXT]
-            if model in (Status, ReviewTools, ChatReviewTools) and state.after.problems:
+            if model in (ReviewTools, ChatReviewTools) and state.after.problems:
                 result["ran_before_review"] = list(state.after.problems)
             if ((notice := state.background_notice) and result.get("code") != "dry_run_not_rolled_back"
                     and not ((call := activity.get()) and call.progress and call.progress.accepted)):
@@ -3177,7 +3394,7 @@ class MCPHost:
                 self.saves.check(name, result)
 
     async def generalizing_choice(self, args, params):
-        if not isinstance(args, (Call, Code)) or isinstance(args, Probe):
+        if not isinstance(args, (Call, Code)) or isinstance(args, Probe) or isinstance(args, Code) and args.single_use:
             return
         work = written_code.generalization.get()
         work.proceed = args.on_generalizing == "proceed"
@@ -3708,6 +3925,10 @@ class MCPHost:
             result = self.present(result)
             if checks := (result.get("execution") or {}).get("checks"):
                 result["checks"] = checks
+            if notices := (result.get("execution") or {}).get("notices"):
+                result["notices"] = notices
+            if result.get("notices") and (last := self.asking.get().get("batch_run")):
+                last["notices"] = result["notices"]
             if card := result.get("card"):
                 if size := self.asking.get().get("proposal_size"):
                     if "execution" not in result:
@@ -3745,49 +3966,54 @@ class MCPHost:
             if self.asking.get().get("granted") and ran:
                 result["granted"] = True
             if ran or "results" in result:
+                state = ctx.lifespan_context
+                box = self.asking.get()
                 success = (result["execution"].get("success") is True if "execution" in result
                            else result["state"] == "answered")
-                if ran and (entry := self.asking.get().get("reviewed")):
-                    deferred = self.asking.get().get("after")
-                    by_monitor = self.asking.get().get("monitor_approved")
-                    if reuse := self.asking.get().get("reuse"):
+                action = {"session_id": sid, "success": success}
+                if doc := box.get("document_id"):
+                    action["document_id"] = doc
+                if not box.get("reported") and (box.get("chat_approved") or ran and box.get("reviewed")):
+                    # One card can have several histories, and a batch already has one run per spent entry.
+                    state.action_log(doc).review_only += 1
+                if ran and (entry := box.get("reviewed")):
+                    deferred = box.get("after")
+                    by_monitor = box.get("monitor_approved")
+                    if reuse := box.get("reuse"):
                         result.pop("monitor_reviewed", None)
                         result.update(reuse.fields())
                         entry = {**entry, **reuse.fields()}
                     elif not deferred:
                         result["monitor_reviewed" if by_monitor else "agent_reviewed"] = True
                     history = self.monitor_reviewed if by_monitor or deferred else self.agent_reviewed
-                    history.append({**entry, **self.asking.get().get("monitor_fields", {}),
-                                    "session_id": sid, "success": success})
+                    history.append(HostReview(state, {**entry, **box.get("monitor_fields", {}), **action}))
                     if deferred:
                         deferred.rows.append(history[-1])
                         result.pop("monitor_reviewed", None)
                     if by_monitor:
                         result.update(monitor_reason=entry["reason"], monitor_notes=entry["monitor_notes"])
-                if (ran and (entry := self.asking.get().get("autonomy"))
-                        and entry["mode"] is ctx.lifespan_context.mode):
-                    state = ctx.lifespan_context
+                if ran and (entry := box.get("autonomy")) and entry["mode"] is state.mode:
                     state.conversation_grant = "autonomy"
-                    state.builtin_period = state.builtin_derived_unreviewed = 0
+                    for log in state.unattended.values():
+                        log.builtin = log.builtin_derived = 0
                     self.service.grant_budget.renew()
                     self.output.diagnostic(UNATTENDED_NOTICE if self.review_first else AUTONOMY_NOTICE)
                 if ran and result.get("autonomous"):
-                    ctx.lifespan_context.autonomy_runs.append({
-                        **self.asking.get().get("monitor_fields", {}),
-                        **self.asking.get()["run"], "session_id": sid, "success": success,
+                    state.autonomy_runs.append({
+                        **box.get("monitor_fields", {}), **box["run"], **action,
                         "autonomy_policy": result["autonomy_policy"], "monitor_reason": result.get("monitor_reason", ""),
                         "monitor_notes": result.get("monitor_notes", [])})
-                    if deferred := self.asking.get().get("after"):
-                        deferred.rows.append(ctx.lifespan_context.autonomy_runs[-1])
-                if entry := self.asking.get().get("chat_approved"):
+                    if deferred := box.get("after"):
+                        deferred.rows.append(state.autonomy_runs[-1])
+                if entry := box.get("chat_approved"):
                     result.update(chat_approved=True, designer_reply=entry["reply"])
                     if entry["decision"] == "conversation":
                         # A refused preflight must not leave a grant behind.
-                        ctx.lifespan_context.conversation_grant = "chat"
+                        state.conversation_grant = "chat"
                         self.service.grant_budget.renew()
                         self.output.diagnostic("Granted every change for this conversation on the designer's "
                                                "choice relayed in chat.")
-                    self.chat_approved.append({**entry, "session_id": sid, "success": success})
+                    self.chat_approved.append(HostReview(state, {**entry, **action}))
                     self.output.diagnostic(f"Executed on the designer's reply relayed in chat: {entry['tool']}.")
             if not ran:
                 self.refund()
@@ -4020,6 +4246,8 @@ class MCPHost:
                 row["kind"] = "tool"
             if issue := getattr(tool, "helper_error", None):
                 row["unhealthy"] = issue
+            if not catalogue and not builtin and (units := new_tools.fixed_units(row["parameters"])):
+                row["fixed_units"] = units
             if saving_now:
                 row.update(state="saving", pending_review=True)
             elif not builtin:
@@ -4915,7 +5143,7 @@ class MCPHost:
             if prompt is None:
                 return "prompt_unsafe"
             code = isinstance(spec, CodeSpec)
-            if code and unattended_code.get() and not spec.generalizing:
+            if code and unattended_code.get() and not spec.generalizing and not spec.run_once:
                 template = session.author_template or spec.save.code_template
                 if warning := written_code.size_warning(template, spec.action.code):
                     prompt += "\n" + warning
@@ -5027,7 +5255,7 @@ class MCPHost:
             call.tool, call.session_id = tool, sid
             if call.progress:
                 call.progress.move(call.stage, self.redactor.clean_text(tool))
-                if isinstance(spec, CodeSpec):
+                if isinstance(spec, CodeSpec) and not spec.run_once:
                     state.board.touch(tool, state="preparing", review="pending",
                                       params=[p["name"] for p in spec.save.parameters])
                 else:
@@ -5732,7 +5960,11 @@ class MCPHost:
         state = ctx.lifespan_context
         return self.chat_approval and (state.unshown or not can_ask(ctx) or state.mode.name == "unattended")
 
-    async def review_rows(self, ctx, pending, *, review=False):
+    async def review_rows(self, ctx, pending, *, review=False, brief=False):
+        if brief:
+            self.redactor.add(*self.h.ports.known_secrets())
+            return [dict(name=row["name"], description=one_line(self.redactor.clean_text(row["description"]), 600),
+                         state=row.get("state", "stored")) for row in pending]
         listed = [new_tools.review_summary(row, review=review) for row in pending]
         for row, summary in zip(pending, listed):
             if row.get("prepared") and await asyncio.to_thread(preparing.unused, self.h.ports.revit, row["name"], [row]):

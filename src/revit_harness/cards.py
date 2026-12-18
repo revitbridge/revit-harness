@@ -554,6 +554,8 @@ class CodeSpec(CardSpec):
     """A card for code the model wrote: the bridge's ``execute_code`` action plus the tool it is
     saved as. The action's code is the template rendered with the declared defaults."""
     save: SavedTool
+    run_once: bool = Field(False, exclude_if=lambda v: not v)
+    label: str | None = Field(None, exclude_if=lambda v: v is None)
     uses_added: list[str] = Field(default_factory=list, exclude_if=lambda v: not v)
     replacement: Replacement | None = None
     generalizing: str | None = None
@@ -615,7 +617,11 @@ class CodeSpec(CardSpec):
             fields.append(CODE_OPAQUE)
         if self.lingers():
             fields.append(CODE_LINGERS)
-        if self.generalizing:
+        if self.run_once:
+            fields.append("Run once without saving a tool.")
+            if self.label:
+                fields.append(f"Label: {escape_controls(tidy(self.label))}")
+        elif self.generalizing:
             fields.append(f"Run once while {escape_controls(tidy(self.generalizing))} is being generalized.")
         else:
             fields.append(f"Save as tool: {escape_controls(tidy(self.save.name))}")

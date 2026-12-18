@@ -197,7 +197,7 @@ async def test_autonomy_question_keeps_ticket_and_records_notes(monitored, model
         assert status["autonomy_runs"][0]["monitor_notes"] == status["monitor_reviewed"][0]["monitor_notes"] == notes
         assert status["unattended_report"]["runs"][0]["monitor_notes"] == notes
         assert status["monitor"]["questions"] == 1 and POLICY not in str(model.requests)
-        other_status = await call(other, "status")
+        other_status = await call(other, "status", report="full")
         assert other_status["unattended_report"] == {"runs": [], "older": 0} and "autonomy_runs" not in other_status
         assert (await call(client, "confirm", **ids, monitor_answer="again"))["code"] == "invalid_args"
         assert len(model.requests) == 2 and not host.granted_runs
@@ -467,7 +467,7 @@ async def test_report_bounds_per_connection_and_per_executed_entry(monitored, re
         for index in range(3):
             card = await call(client, "call", calls=entries(18), task=f"Floor group {index}")
             assert (await call(client, "confirm", **card_ids(card)))["granted"]
-        report = (await call(client, "status"))["unattended_report"]
+        report = (await call(client, "status", report="full"))["unattended_report"]
         assert report["older"] == 4 and len(report["runs"]) == 50
         assert report["runs"][0]["batch"]["index"] == 5 and report["runs"][-1]["task"] == "Floor group 2"
         assert all(row["monitor_reason"] is None and row["monitor_notes"] == [] and row["changes"]["added"] == 1

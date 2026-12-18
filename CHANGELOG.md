@@ -4,6 +4,20 @@
 
 ### Changed
 
+- `harness_code` accepts `single_use: true` to run once without saving.
+  One-off names are display labels. Reserved names return `name_taken`.
+  Saved tools with three or more numbered inputs following the same pattern
+  show `fixed_units` and a note about reuse across different unit counts.
+- `harness_status` defaults to ten recent runs and ten entries per review
+  history for the open document, with counts for older entries.
+  Each connection tracks eight documents. Unsaved documents have separate
+  reports and keep their history on first save. Agent reviews, monitor
+  reviews and chat approvals remain available across connections.
+  `other_documents` counts omitted work and pending tools remain shared.
+  Use `report: 'full'` for all retained history and tool details.
+- Successful code and user tool writes report unexplained placement offsets
+  on new columns and walls in `notices`. A batch gets one advisory check.
+
 - For benchmarks, the owner can repeat `mcp --hide-tools NAMES` to hide
   built-in and user tools for one server process. Equivalent code can be
   saved under a new name. Unknown names stop startup. Refused calls show
@@ -238,7 +252,8 @@
   IDs. The monitor sees new probes and can ask once per card, up to five
   times per connection per 20 executed cards.
 - Approvals carry `monitor_notes` through the result, ledger and status.
-  `harness_status.monitor` counts questions. Show the designer
+  `harness_status.monitor` counts questions. Call `harness_status` with
+  `report: 'full'` and show the designer
   `harness_status.unattended_report` at task end for the last 50 runs
   on this connection, including count checks and changed-element counts.
 - Read `reference-geometry` with `harness_tools` using `kind: guides` for

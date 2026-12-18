@@ -250,7 +250,7 @@ def publish(revit, row, proposal, check=None):
         raise Failed("scene_literal")
     fixed = written_code.hard_coded_targets(template, saved.parameters)
     result = {}
-    evolution.replace_tool(revit, spec, result, single_use=fixed, locked=True,
+    evolution.replace_tool(revit, spec, result, single_use=fixed, locked=True, document_id=row.get("document_id"),
                            scene_default=written_code.scene_defaults(template, saved.parameters),
                            rewrite={**row.get("rewrite", {}), "state": "published", "via": proposal["via"]},
                            limits=proposal["limits"], before_publish=check, brace_escapes=proposal.get("brace_escapes"))

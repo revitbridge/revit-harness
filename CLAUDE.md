@@ -29,7 +29,7 @@ The suite runs in parallel worker processes. Add `-n 0` to run one test in a sin
 
 ## Layout
 
-- `written_code.py` checks code the model wrote (duplicate guard, pack validation, sandbox review, compile check), builds its card and saves it after a successful run. `evolution.py` verifies and archives replacements. `new_tools.py` stores pending reviews, kept template digests and the process's recent tool changes.
+- `written_code.py` checks code the model wrote (duplicate guard, pack validation, sandbox review, compile check), builds its card and saves reusable tools after a successful run. `evolution.py` verifies and archives replacements. `new_tools.py` stores pending reviews, kept template digests and the process's recent tool changes.
 - `engine.py` owns session locking, pending cards, confirmation tokens and execution. `lean.py` runs the planner, meters model calls and reports execution receipts. `lean_context.py` builds the pack index, reads live project facts and remembers execution results. `lean_spec.py` binds typed parameters and Revit choices for model cards and structured calls.
 - `models.py` resolves the configured roles. `monitor.py` requests a single structured assessment for review, tool selection, duplicate classification or parameterization. `profiles.py` loads lean variants and budgets. `llm.py` implements the model transport. `trace.py` records usage and optional redacted request bodies.
 - `ports.py` binds dependencies to the consuming task. `local.py` implements the Revit port, `packs.py` adapts bridge pack data and `direct_reads.py` executes built-in read-only packs. Tests use a private TCP fake in `tests/fake_revit.py`.
@@ -402,10 +402,26 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   be saved with literal element IDs (also through locals and casts) or
   groups of at least three four-digit coordinates in XYZ, point or array
   expressions. Give lines, literals and model lookup or parameter advice.
-  Exempt probes. Use the same sites for `single_use` in the monitor and
+  Exempt probes and one-off writes. Use the same sites for `single_use` in the monitor and
   saved row regardless of parameter count. Include numeric defaults used
   as IDs there. Keep the digest in `single_use_tools.json` and omit these
   tools from duplicates except during active generalization.
+  Use `harness_code` with `single_use: true` for whole stages and save only repeating units.
+  This option (`run_once` internally) makes the name optional, skips relation and all saving work,
+  and preserves description, considered, duplicate, review, compile, approval, grant, expect and evidence rules.
+  Use `run_once_<digest>` as the identity and show any supplied name only as `label` on the card and report row.
+  Refuse installed, pending, helper and hidden names with `name_taken`.
+  For a taken one-off label, suggest omitting or changing the name. Keep the hidden-name message unchanged.
+  Reject combinations with prepare or replaces and ignore the option on probes.
+  Record `fixed_units` on save when three or more final parameter names differ only in one digit run.
+  Replace that run with N, show it at every catalogue detail level and explain the reuse limit in `tool_changes`.
+  Omit `fixed_units` from the monitor's `select` catalogue.
+  After successful code or user tool writes, check the newest 2,000 additions in one guarded offset read.
+  For a batch, read once after the last entry, check against all user code and parameter values together
+  and put notices on the batch result and the last spent entry's report row.
+  Report up to five frequent unexplained column or wall offset pairs in `notices` on the result and report row.
+  Ignore values supplied in code or inputs within 0.5 mm in either millimetres or feet.
+  Missing matching offsets are a review concern only, and a failed read leaves the write unchanged.
   Ask for optional parameterization only with scene inputs. Keep model
   names in lookups or comparisons, quantities with units, creation counts,
   element IDs and coordinates.
@@ -781,7 +797,7 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   asynchronous submission to the agent.
 - Each route's MCP instructions are the whole operating protocol for the calling agent and stay under
   2500 characters. Preserve the 0.2.0 direct instructions and tool descriptions
-  byte for byte with `--no-chat-approval`. Delegate
+  byte for byte with `--no-chat-approval`. Add reuse advice only to unfrozen descriptions. Delegate
   returns final text and complete forms and cards. Keep intermediate read results with the planner,
   including on exhaustion and repeats. Delegate reports write execution and the last failed tool run
   independently of model text. Every delegate stop names its `stop_code`. Its `next`
@@ -1015,15 +1031,28 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Report `enabled`, `disabled_because` when off, the number of runs before
   review (`after`) and counts by `review_first_because` for this connection
   in `harness_status.run_first`.
-  When present, `agent_reviewed`, `monitor_reviewed`, `chat_approved`
-  and `autonomy_runs` are history arrays. Chat rows contain designer
+  Keep `agent_reviewed`, `monitor_reviewed` and `chat_approved` on the host across connections.
+  Keep `autonomy_runs` on the connection. Chat rows contain designer
   decisions (`once` or `conversation`). Autonomy rows record initial,
   renewed and subsequent runs with `autonomy_policy`, `monitor_reason`
-  and `monitor_notes`. At task end show the designer `unattended_report`.
-  Include the descriptive notice without the question for unattended work. Include a summary of
+  and `monitor_notes`. At task end call `harness_status` with `report: 'full'` and show the designer `unattended_report`.
+  Scope runs, summaries, derived counts, review problems and all four histories to the open document
+  plus unidentified actions. Identify an open document by the pair (`watch_id`, `document_id`).
+  Once a read supplies a nonempty `path_hash`, use it for the pair, including earlier actions and pending tools.
+  A failed pre-write header read leaves the action and any first-run tool unidentified.
+  Keep the eight most recently used documents per connection and forget their mappings on eviction.
+  Count omitted documents and actions,
+  including evictions, in `other_documents` without counting a reviewed run twice.
+  Without a current document read, include all retained documents.
+  Keep grant accounting unchanged and list all pending tools with `saved_in_this_document` when known.
+  Default to `brief` with ten runs, `older`, `report_next`, no earlier summaries and only name, description, state
+  and known document membership on pending tools.
+  In brief status show the ten newest entries of each review history and give any omitted count in
+  `<field>_older`. Full status shows every retained entry for the same scope.
+  Include the descriptive notice without the question for unattended work. In full mode include a summary of
   older unattended actions in `earlier_actions`, retaining the latest 50
-  summaries within 16,000 JSON characters. Both status and the report
-  list pending tools with their names, one-line descriptions and tasks.
+  summaries within 16,000 JSON characters. List pending tools in status and, only with chat approval,
+  in the report. Include their names, one-line descriptions and tasks in full status.
   Its `runs` contain this connection's last 50 executions under autonomy,
   monitor review or grants, including agent review under a grant. Count
   omitted runs in `older`. Each spent batch entry has its own row. Include

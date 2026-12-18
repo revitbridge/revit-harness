@@ -146,7 +146,8 @@ def before_t72(tools):
             assert "90%" in fields["description"]["description"]
             assert fields["parameters"]["maxItems"] == fields["considered"]["maxItems"] == 20
             assert fields["considered"]["items"]["maxLength"] == 400
-            for key in ("description", "name", "considered"):
+            assert "Optional with probe, single_use or replaces." in fields["name"]["description"]
+            for key in ("description", "considered"):
                 assert "(required unless probe: true)" in fields[key]["description"]
             for key in ("description", "name", "considered", "parameters", "probe", "code"):
                 fields[key] = previous[key]
@@ -295,11 +296,27 @@ def before_t53(tools):
 def before_t45(tools):
     """Pin the new optional fields separately so older protocol snapshots remain byte-for-byte intact."""
     prior = before_t53(tools)
+    pending_turn = next(t.output_schema["properties"]["tools_to_review"] for t in prior if t.name == "harness_call")
+    session_pending = deepcopy(pending_turn)
     for tool in prior:
         inputs = tool.input_schema["properties"]
         props = tool.output_schema["properties"]
         if tool.name == "harness_status":
             run_first = props.pop("run_first")
+            for key in ("autonomy_runs", "monitor_reviewed", "agent_reviewed", "chat_approved"):
+                if key in props:
+                    assert props.pop(key + "_older") == {"type": "integer", "minimum": 1}
+                    item = props[key]["items"]
+                    assert item["properties"].pop("document_id") == {"type": "string"}
+                    if not item["properties"]:
+                        item.pop("properties")
+            pending = props["tools_to_review"]["items"]["properties"]
+            assert pending.pop("saved_in_this_document") == {"type": "boolean"}
+            assert pending["state"] == {"enum": ["saving", "stored", "generalizing"]}
+            pending["state"] = {"const": "saving"}
+            session = tool.output_schema["oneOf"][1]["properties"]
+            assert "tools_to_review" not in session
+            session["tools_to_review"] = session_pending
             assert set(run_first["required"]) == {"enabled", "after", "review_first_because"}
             fields = run_first["properties"]
             assert fields["enabled"] == {"type": "boolean"}
@@ -315,6 +332,7 @@ def before_t45(tools):
         if tool.name in ("harness_status", "harness_review_tools"):
             assert props.pop("ran_before_review") == {"type": "array", "items": {"type": "object"}}
         if tool.name in ("harness_call", "harness_code", "harness_confirm"):
+            assert props.pop("notices") == {"type": "array", "maxItems": 5, "items": {"type": "string"}}
             assert props.pop("monitor") == {"enum": ["unavailable", "template_approved", "after", "builtin"]}
             assert props.pop("review_state") == props.pop("review_first_because") == {"type": "string"}
             assert props.pop("monitor_evidence_id") == {
@@ -364,6 +382,7 @@ def before_t45(tools):
             assert kind["default"] == "tools" and kind["enum"] == ["tools", "helpers", "all"]
             for key in ("tools", "nearest"):
                 pack, helper = props[key]["items"]["oneOf"]
+                assert pack["properties"].pop("fixed_units") == {"type": "string"}
                 assert helper["required"] == ["kind", "name", "signature", "summary", "units", "version"]
                 assert helper["properties"]["kind"] == {"const": "helper"}
                 props[key]["items"] = pack

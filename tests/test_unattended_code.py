@@ -56,7 +56,7 @@ async def test_full_unattended_source_and_t68_library(monitored, model, level_co
         assert all("body" not in item for item in facts["trusted library source"])
         assert checked(revit)[0]["params"]["code"] == source.code
         assert len(ran(revit)) == 1
-        report = (await call(client, "status"))["unattended_report"]
+        report = (await call(client, "status", report="full"))["unattended_report"]
         row, = report["tools_to_review"]
         assert row["oversize"] and row["size"]["characters"] == 64_000 and row["size"]["lines"] == 132
         run, = report["runs"]
@@ -114,7 +114,7 @@ async def test_only_review_describes_unattended_rewrite(monitored, model, level_
             assert row["rewrite"]["state"] == "pending"
             if not single:
                 assert row["oversize"] and row["size"] == {"characters": len(BODY), "lines": 3, "longest_line": 8502}
-            status = await call(client, "status")
+            status = await call(client, "status", report="full")
             assert "rewrite" not in status["tools_to_review"][0]
             assert status["tools_to_review"] == status["unattended_report"]["tools_to_review"]
             review = await call(client, "review_tools")
@@ -169,7 +169,7 @@ async def test_unavailable_or_failed_rewrite_survives_reconnect(monitored, model
                    following=[rewrite(code=BODY + "x" * cards.CODE_UNATTENDED_CHARS)] if why == "invalid_tool" else [])
         await wait(client)
     async with connect(host) as client:
-        status = await call(client, "status")
+        status = await call(client, "status", report="full")
         row, = status["tools_to_review"]
         assert row["oversize"] and row["size"]["lines"] == 122 and "rewrite" not in row
         assert "condensed" not in json.dumps(status).lower() and "generalize_failed" not in str(status)

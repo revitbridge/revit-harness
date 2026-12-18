@@ -37,6 +37,19 @@ def code_digest(code: str, uses=None) -> str:
     return hashlib.sha256(code.encode("utf-8", errors="surrogatepass")).hexdigest()
 
 
+def fixed_units(parameters):
+    """Vary exactly one digit run. Other digits in the same name stay literal."""
+    groups = {}
+    for param in parameters:
+        name = param["name"]
+        for match in re.finditer(r"[0-9]+", name):
+            head, tail = name[:match.start()], name[match.end():]
+            values = groups.setdefault((head, tail), set())
+            values.add(match[0])
+            if len(values) == 3:
+                return head + "N" + tail
+
+
 def publish_bytes(path, data):
     out = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
     temp = Path(out.name)
@@ -292,6 +305,21 @@ class NewTools:
             raise ValueError(problem)
         return self._update_kept(name, None)
 
+    def first_run(self, pack, document_id):
+        """A rollback-only preparation has no execution document until its first call."""
+        def prepared(rows):
+            return next((r for r in rows if r["name"] == pack.name and r.get("prepared")
+                         and not r.get("document_id")), None)
+
+        if not prepared(self.pending()):
+            return
+        with self.file.locked(required=True):
+            rows = self.pending(strict=True)
+            row = prepared(rows)
+            if row and row.get("code_sha256") == code_digest(pack.code_template, getattr(pack, "uses", None)):
+                row["document_id"] = document_id
+                self.file.write({"tools": rows})
+
     def add(self, *, locked=False, **fields) -> dict:
         if locked:
             return self.add_locked(**fields)
@@ -300,13 +328,17 @@ class NewTools:
 
     def add_locked(self, *, name: str, description: str, task: str, code: str, single_use=False, changed_from=None,
                    limits=None, file_sha256=None, restore=None, uses=None, size=None, scene_default=None, rewrite=None,
-                   prepared=False):
+                   prepared=False, fixed_units=None, document_id=None):
         """Replace the pending row while holding the same lock as a designer's keep or discard."""
         row = {"name": name, "description": description, "task": task,
                "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                "code_sha256": code_digest(code, uses), "state": "stored"}
         if prepared:
             row["prepared"] = True
+        if fixed_units:
+            row["fixed_units"] = fixed_units
+        if document_id:
+            row["document_id"] = document_id
         if scene_default:
             row["scene_default"] = scene_default
         if rewrite:

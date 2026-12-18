@@ -235,14 +235,27 @@ async def document_changes(client, since, state, writes):
     return report
 
 
-async def read_status(client, writes):
+def report_identity(state, reports=None):
+    """Only a successful header read identifies a run. Never use this key for a live write guard."""
+    if not isinstance(state, DocumentHeader):
+        return None
+    # Both the wire schema and the pending-tool registry store a string.
+    pair = json.dumps([state.watch_id, state.document_id], separators=(",", ":"))
+    if state.path_hash:
+        if reports is not None:
+            reports.remember_path(pair, state.path_hash)
+        return state.path_hash
+    return reports.resolve_document(pair) if reports is not None else pair
+
+
+async def read_status(client, writes, reports=None):
     state = await document_state(client, writes)
     if isinstance(state, DocumentHeader):
         cursor = writes.history.cursor
         if state.same_document(cursor) and state.change_seq > cursor.change_seq:
             if await document_changes(client, cursor.change_seq, state, writes) is None:
                 writes.forget_snapshot()
-        return writes.history.status()
+        return writes.history.status(), report_identity(state, reports)
 
 
 _evidence = ContextVar("document_state_evidence", default=None)

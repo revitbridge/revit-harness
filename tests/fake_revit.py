@@ -25,12 +25,13 @@ from revit_harness.snapshots import SELECTION_CODE, VIEW_CODE
 class FakeRevit:
     """``handler(request: dict) -> dict`` answers each JSON-RPC request."""
 
-    def __init__(self, handler=None, *, document_changes=False):
+    def __init__(self, handler=None, *, document_changes=False, path_hash=""):
         self._model = handler or self.default_handler
         self.handler = self._watch
         self.document_changes = document_changes
         self.watch_id = uuid4().hex
         self.document_id = "doc-1"
+        self.path_hash = path_hash  # Empty until saved. Reopening a file supplies its hash again.
         self.change_seq = self.selection_seq = 0
         self.active_view_id = 1
         self.selected = []
@@ -73,8 +74,9 @@ class FakeRevit:
         if self.selection_seq is not None:
             self.selection_seq += 1
 
-    def switch_document(self):
+    def switch_document(self, *, path_hash=""):
         self.document_id = uuid4().hex
+        self.path_hash = path_hash
         self.events.clear()
         self.change_seq = 0
         self.change_selection()
@@ -103,7 +105,8 @@ class FakeRevit:
             return self.ok(rid, info)
         if method in ("get_document_state", "get_document_changes"):
             oldest = self.events[0]["seq"] if self.events else self.change_seq + 1
-            header = dict(watch_id=self.watch_id, document_id=self.document_id, title="Project1", path_hash="fake",
+            header = dict(watch_id=self.watch_id, document_id=self.document_id, title="Project1",
+                          path_hash=self.path_hash,
                           change_seq=self.change_seq, selection_seq=self.selection_seq, active_view_id=self.active_view_id,
                           is_modifiable=False, oldest_seq=oldest)
             if method == "get_document_changes":

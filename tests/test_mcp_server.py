@@ -183,7 +183,7 @@ async def test_list_and_status(server, monkeypatch):
                   "request": ["message", "context", "session_id", "profile", "language"], "answer": ["answers", "session_id", "designer_reply"],
                   "confirm": ["session_id", "card_id", "monitor_answer", *review,
                               "designer_reply", "designer_decision", "reason", "on_generalizing"],
-                  "decline": ["session_id", "card_id", "designer_reply", "reason"], "status": ["session_id"]}
+                  "decline": ["session_id", "card_id", "designer_reply", "reason"], "status": ["session_id", "report"]}
         assert tools["harness_confirm"].input_schema["required"] == ["session_id"]
         rule = ("Only the designer approves a write outside unattended mode. Call harness_call or harness_confirm only for a change the "
                 "designer asked for. In harness_call, say which values you derived; never present a derived value "

@@ -171,7 +171,7 @@ async def test_prepare_publishes_without_write_and_reuses_only_with_proof(monito
         assert Ledger().recent()[0]["action"] == "prepare_dry_run"
         assert saved["evidence_id"] == Ledger().recent()[0]["id"]
         assert brief(model.requests[0])["task"] == CODE["task"]
-        status = await call(client, "status")
+        status = await call(client, "status", report="full")
         row, = (await call(client, "state"))["tools"]
         assert row == dict(name=NAME, state="ready", review="approved", params=[], runs=0)
         for result in (status["unattended_report"], await call(client, "review_tools")):
@@ -185,6 +185,23 @@ async def test_prepare_publishes_without_write_and_reuses_only_with_proof(monito
         else:
             assert result["monitor_reviewed"] and len(model.requests) == 2 and len(dry_runs(walls)) == 1
         assert "prepared, never run" not in str(await call(client, "review_tools"))
+        assert (await call(client, "status"))["tools_to_review"][0]["saved_in_this_document"] is True
+
+
+async def test_prepared_first_run_without_header_stays_unidentified(monitored, model, walls, monkeypatch):
+    host = monitored()
+    async with connect(host) as client:
+        await begin_autonomy(client, monkeypatch)
+        model.turns.append(reply(**APPROVE))
+        saved = await collect(client, await call(client, "code", **CODE, prepare=True))
+        assert saved["prepared"]
+        with monkeypatch.context() as patch:
+            patch.setattr(host.h.ports.writes.history, "observe", lambda state: False)
+            assert (await call(client, "call", **CALL))["execution"]["success"]
+        assert (await call(client, "call", **CALL))["execution"]["success"]
+        status = await call(client, "status")
+        assert "document" in status and "saved_in_this_document" not in status["tools_to_review"][0]
+        assert "document_id" not in host.h.ports.revit.new_tools.pending()[0]
 
 
 @pytest.mark.parametrize("reject", [True, False])

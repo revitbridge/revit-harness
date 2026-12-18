@@ -894,8 +894,8 @@ class Service:
         try:
             if self.on_decision:
                 self.on_decision("confirm", who)
-            rows = await thread.harness.execute_batch(session, card_id, who, self.batch_eligibility,
-                                                      thread.mark_write_started, consumed, stop, audit)
+            rows, notices = await thread.harness.execute_batch(session, card_id, who, self.batch_eligibility,
+                                                               thread.mark_write_started, consumed, stop, audit)
             if self.track_failures and spent and (connection := self.connection.get()):
                 # Account once, including interruption or a guard failure between spent entries.
                 incomplete = next((row for row in rows if row["status"] != "done"), None)
@@ -917,6 +917,8 @@ class Service:
         rows = redactor.clean(batch_data(rows))
         completed = sum(r["status"] == "done" for r in rows)
         summary = {"text": f"Completed {completed} of {count} writes."}
+        if notices:
+            summary["notices"] = redactor.clean(notices)
         if spent and who == AUTONOMY_IDENTITY:
             summary["autonomous"] = True
         elif spent and budget is not None and budget is self.grant_budget:

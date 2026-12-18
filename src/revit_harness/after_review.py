@@ -246,6 +246,7 @@ class Deferred:
     def __init__(self, host, state, tool, key, spec, brief, rejection_keys, measured, **options):
         self.host, self.state, self.mode = host, state, state.mode
         self.tool, self.keys, self.stamp = tool, {key}, getattr(spec, "published", None)
+        self.run_once = isinstance(spec, CodeSpec) and spec.run_once
         self.revocations = state.template_revocations[tool]
         self.brief, self.options = brief, options
         self.rejection_keys = rejection_keys
@@ -315,6 +316,8 @@ class Deferred:
     def problem(self, fields, reason):
         detail = dict(time=self.row["time"], task=self.brief["task"], tool=self.tool, ids=self.ids,
                       ids_source=self.ids_source, reason=reason, next=DECISION, **fields)
+        if doc := self.row.get("document_id"):
+            detail["document_id"] = doc
         if self.ids_source == "result":
             detail["next"] = "Only IDs returned by the tool are available. Verify them in Revit. " + DECISION
         detail.setdefault("grounds", None)
@@ -341,7 +344,7 @@ class Deferred:
             status = "unreviewed"
         else:
             status = "failed" if cause == "failed" else "unavailable"
-        if self.state.board:
+        if self.state.board and not self.run_once:
             self.state.board.touch(self.tool, review=status if status in ("approved", "rejected") else "unreviewed")
         reason = review.reason if review else f"The monitor did not complete this review ({cause})."
         fields = dict(monitor="after", review_state=status, monitor_reason=reason,

@@ -30,6 +30,8 @@ class SaveJob:
         self.preview.saving = True
         self.pending = dict(name=self.name, description=saved.description, task=spec.task, state="saving")
         box = work.host.asking.get() or {}
+        if not self.prepare_check and (doc := box.get("document_id")):
+            self.pending["document_id"] = self.options["document_id"] = doc
         self.row = box.get("code_run")
         self.mode = work.state.mode
         self.revocations = box.get("template_revocations", {}).get(self.name)

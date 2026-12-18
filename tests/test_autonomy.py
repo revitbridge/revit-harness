@@ -284,8 +284,9 @@ def test_earlier_actions_bound_storage_and_wire_size(text):
         state.record_action(dict(confirmed_by=IDENTITY, tool=str(i), task=text, success=True))
     report = state.report(None)
     early = report["earlier_actions"]
-    assert report["older"] == 200 and early == list(state.earlier_actions)
-    assert len(mcp_server.line_json(early)) == state.earlier_chars <= mcp_server.EARLIER_ACTIONS_CHARS
+    log = state.unattended[None]
+    assert report["older"] == 200 and early == [row for _, row in log.earlier]
+    assert len(mcp_server.line_json(early)) == log.earlier_chars <= mcp_server.EARLIER_ACTIONS_CHARS
     assert 0 < len(early) <= mcp_server.EARLIER_ACTIONS_LIMIT
     assert (len(early) < mcp_server.EARLIER_ACTIONS_LIMIT) == bool(text)
     assert [row["tool"] for row in early] == list(map(str, range(200 - len(early), 200)))
@@ -418,7 +419,7 @@ async def test_unattended_leaves_tools_usable_pending_and_reports_tasks(monitore
         assert blocked["code"] == "mode_required" and mcp_server.LEAVE_TOOLS in blocked["next"]
         for action in ("keep", "discard", "accept_generalized"):
             assert (await call(client, "review_tools", **{action: ["tool_a"]}))["code"] == "mode_required"
-        status = await call(client, "status")
+        status = await call(client, "status", report="full")
         assert status["tools_to_review"] == status["unattended_report"]["tools_to_review"] == result["tools_to_review"]
         assert status["tools_to_review"][0] == dict(name="tool_a", description="Does tool_a.", task="Task of tool_a")
         assert not host.h.ports.revit.new_tools.kept() and stored(host) == {"tool_a", "tool_b"}

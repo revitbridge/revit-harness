@@ -112,7 +112,7 @@ async def test_guard_defaults_persist_and_writer_condenses_only(monitored, model
         writer = model.requests[1]["messages"]
         assert "Condense only" in writer[0]["content"] and "Compute every flagged" not in writer[0]["content"]
         assert json.loads(writer[1]["content"])["scene_default"] == flags
-        report = (await call(client, "status"))["unattended_report"]
+        report = (await call(client, "status", report="full"))["unattended_report"]
         assert report["runs"][0]["scene_default"] == report["tools_to_review"][0]["scene_default"] == flags
         assert (await call(client, "review_tools"))["tools_to_review"][0]["scene_default"] == flags
         assert (await call(client, "tools", names=[NAME]))["tools"][0]["oversize"]

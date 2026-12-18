@@ -52,7 +52,8 @@ async def test_kept_replacement_after_verification_and_review(server, level_coun
         listed, = (await call(client, "tools", query=NAME))["tools"]
         assert "kept" not in listed and listed["pending_review"] and listed["careful"]
         assert port.new_tools.pending()[0]["changed_from"] == "1.0.0"
-        status = await call(client, "status")
+        assert "document_id" not in port.new_tools.pending()[0]  # No document watcher for this run.
+        status = await call(client, "status", report="full")
         change, = status["tool_changes"]
         assert change["event"] == "replaced" and change["keep_ended"] and change["name"] == NAME
         assert status["tools_to_review"][0]["changed_from"] == "1.0.0"
@@ -259,7 +260,7 @@ async def test_discard_replacement_uses_last_kept_bytes(server, level_counts, pr
                 port.new_tools.trust(port.store, NAME, pending=port.new_tools.pending()[0])
                 version, original = "1.1.0", path.read_bytes()
         changed = path.read_bytes()
-        action = (await call(client, "status"))["tools_to_review"][0]["discard_action"]
+        action = (await call(client, "status", report="full"))["tools_to_review"][0]["discard_action"]
         if prior == "tampered":
             (folder / f"{NAME}@{version}.yaml").write_bytes(b"changed")
     prompts = []

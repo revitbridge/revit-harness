@@ -37,6 +37,8 @@ REVIEW = (
     "mismatch means the code or call does something other than described or requested, or hides its actions. "
     "Failure history, including a dropped check, is information only. Never reject because of history alone. "
     "Record any doubt in notes. "
+    "When code sets a top level or top constraint on a column or wall without setting the matching offset, "
+    "name it as a concern in notes, which alone is no reason to reject. "
     "unsafe_code means writing in an unfiltered loop over the whole model, swallowing exceptions around writes, "
     "or hard-coding element IDs or coordinates in the template of a tool being saved for reuse. "
     "Code is shown as its template. Only placeholders explicitly marked in the parameters table represent "
@@ -379,7 +381,7 @@ def review_brief(spec, tool, why, session, *, planner=False, prior_probes=(), pr
     return result
 
 
-def code_facts(tool, source, bindings=(), *, template=None):
+def code_facts(tool, source, bindings=(), *, template=None, run_once=False):
     """Show the caller template, but fingerprint the exact rendered source including pinned helpers."""
     from revit_harness.written_code import scene_literals
 
@@ -396,7 +398,7 @@ def code_facts(tool, source, bindings=(), *, template=None):
             row.update(value=row["default"], source="default")
         parameters.append(row)
     template = template or tool.code_template
-    sites = scene_literals(template, {p["name"] for p in parameters}, parameters=parameters)
+    sites = {} if run_once else scene_literals(template, {p["name"] for p in parameters}, parameters=parameters)
     return {"code": numbered_code(template), "parameters": parameters,
             "rendered_sha256": code_digest(source.code),
             "flagged": [{"line": line, "literals": literals} for line, literals in sites.items()]}
@@ -419,10 +421,10 @@ def _careful_lines(code):
     return {"careful_lines": warnings} if warnings else {}
 
 
-def written_facts(saved, source, template, lineage):
-    facts = code_facts(saved, source, template=template)
+def written_facts(saved, source, template, lineage, *, run_once=False):
+    facts = code_facts(saved, source, template=template, run_once=run_once)
     return {**facts, **_careful_lines(source.body), **helpers.library(saved.uses),
-            "description": saved.description, "saving_as_tool": not bool(lineage),
+            "description": saved.description, "saving_as_tool": not (lineage or run_once),
             "single_use": bool(not lineage and facts["flagged"])}
 
 
@@ -434,7 +436,7 @@ def _card_facts(spec, tool, why, *, template=None, batch_entry=False):
     elif isinstance(spec, OpenViewSpec):
         result["view"] = spec.execution_projection()
     elif isinstance(spec, CodeSpec):
-        result.update(written_facts(spec.save, spec.source(), template, spec.generalizing))
+        result.update(written_facts(spec.save, spec.source(), template, spec.generalizing, run_once=spec.run_once))
     elif spec.published:
         from revit_harness.evolution import file_stamp
         from revit_harness.packs import ApprovedPackStore

@@ -149,6 +149,8 @@ async def test_planning_guide_is_short_and_on_demand(server, model):
     async with connect(server()) as client:
         guide, = (await call(client, "tools", kind="guides", names=["planning"]))["tools"]
         assert not guide["when"] and len(json.dumps(guide)) < 1800
+        assert "together" in guide["rules"][0]
+        assert any("in order" in rule and "dependent work" in rule for rule in guide["rules"])
         assert any("prepare: true" in rule and "expect" in rule for rule in guide["rules"])
         for word in ("needs", "prepare: true", "one storey", "wait: false", "after", "harness_state",
                      "wait_s", "harness_result", "expect", "review_s", "write_s_per_entry", "synchronously",

@@ -14,14 +14,16 @@ from revit_bridge.revit.capabilities import MethodUnavailable
 from revit_bridge.execution import document_info, snapshot_document
 from revit_bridge.spec.gate import GateError, confirmation_invalid
 
-from revit_harness import evolution, lean, lean_spec, ports, profiles, template_review, write_batch, written_code
+from revit_harness import evolution, lean, lean_spec, placement_offsets, ports, profiles, template_review, write_batch, written_code
 from revit_harness.approval import check_prompt_size
 from revit_harness.batch_results import batch_data
 from revit_harness.cards import CodeSpec, OpenViewSpec, positive_zeros, single_card, validate_pack_spec
 from revit_harness.code_checks import CountedCode, changed_instead, failure_fingerprint
 from revit_harness.context import parse_context
 from revit_harness.direct_reads import BuiltinStore, reserve_direct_run, retire_token
-from revit_harness.document_changes import UNSUPPORTED, append_batch_record, document_changes, document_state, state_evidence
+from revit_harness.document_changes import (
+    UNSUPPORTED, append_batch_record, document_changes, document_state, report_identity, state_evidence,
+)
 from revit_harness.call_timing import set_stage, timed
 from revit_harness.errors import ApiError, ProjectCheckError, revit_unreachable, turn_in_progress
 from revit_harness.events import Event
@@ -73,6 +75,8 @@ def _validate_card(session, given, approved_hash=None):
             raise ApiError(409, "card_changed", "This code card has no project identity. Request a new card.")
         if errors := spec.validation_errors():  # Review the same pinned source again.
             raise ApiError(422, "invalid_spec", errors=[e.model_dump() for e in errors])
+        if spec.run_once:
+            return spec, None
         if (not spec.generalizing and (work := written_code.generalization.get())
                 and spec.save.name.casefold() in work.host.saves.active):
             raise ApiError(409, "card_changed", f"A tool named {spec.save.name} is saving. Request a new card.")
@@ -279,7 +283,7 @@ def _compare_project(spec, snapshot):
         raise ProjectCheckError(409, "card_changed", ProjectCheckError.PROJECT_CHANGED)
 
 
-async def _run_confirmed_pack(revit, client, session, spec, pack, token, projection, on_write_start, batch):
+async def _run_confirmed_pack(revit, client, session, spec, pack, token, projection, on_write_start, batch, state):
     if spec.published:
         _verify_published(revit, session, spec, pack)
     store = ApprovedPackStore(revit.store, pack) if batch or spec.published else revit.store
@@ -292,6 +296,14 @@ async def _run_confirmed_pack(revit, client, session, spec, pack, token, project
                                  store=store, name=projection["tool"],
                                  params=projection["params"], token=token)
     execution = revit.execution_payload(result)
+    if (spec.published and not pack.execution_count and not pack.failure_count
+            and getattr(revit, "new_tools", None)):
+        try:
+            work = written_code.generalization.get()
+            if document := report_identity(state, work.state if work else None):
+                await asyncio.to_thread(revit.new_tools.first_run, pack, document)
+        except (OSError, ValueError):
+            pass  # Review metadata cannot change a completed execution.
     if spec.expect and result.validation is not None and "checks" in result.validation.after:
         execution["checks"] = result.validation.after["checks"]
     if not execution.get("success") and pack.failure_count == 1 and hasattr(revit, "new_tools"):
@@ -679,11 +691,13 @@ class Harness:
             single_card(spec, {})
             check_prompt_size(spec, pack, self.ports.known_secrets(), structured=not session.model_card)
             with self.ports.writes.executing():
-                execution, read_version, _ = await self._execute(session, spec, pack, card[0], confirmed_by,
-                                                                 on_write_start, audit=audit)
+                execution, read_version, before, _ = await self._execute(
+                    session, spec, pack, card[0], confirmed_by, on_write_start, audit=audit)
             if isinstance(spec, CodeSpec) and execution.get("success") is True:
                 # Release the write token and observe the post-write document before the optional monitor request.
-                if spec.generalizing:
+                if spec.run_once:
+                    execution["message"] = "Run once and not saved."
+                elif spec.generalizing:
                     from revit_harness.generalize import RAN
                     execution.update(generalizing=spec.generalizing, message=RAN)
                     if work := written_code.generalization.get():
@@ -701,7 +715,8 @@ class Harness:
                         execution["saved_tool"] = work.host.saves.start(work, spec, **options)
                     else:
                         set_stage("save")
-                        execution["saved_tool"] = await written_code.save(self.ports.revit, spec, **options)
+                        execution["saved_tool"] = await written_code.save(
+                            self.ports.revit, spec, document_id=report_identity(before), **options)
             session.confirmed_spec = spec.model_dump(mode="json")
             stream = self._report_turn(session, execution, language or self.language or session.language, read_version)
             async with aclosing(stream):
@@ -709,7 +724,7 @@ class Harness:
                     yield event
 
     async def _execute(self, session, spec, pack, scope, confirmed_by, on_write_start, *,
-                       batch=None, on_spent=None, previous_after=None, audit=RunAudit()):
+                       batch=None, on_spent=None, previous_after=None, audit=RunAudit(), placements=None):
         """One gate token, document check, bridge execution and post-write observation."""
         set_stage("write")
         revit = self.ports.revit
@@ -774,7 +789,7 @@ class Harness:
                     execution = await _run_confirmed_code(revit, client, session, spec, token, projection, on_write_start)
                 else:
                     execution = await _run_confirmed_pack(revit, client, session, spec, pack, token, projection,
-                                                          on_write_start, batch)
+                                                          on_write_start, batch, state)
             execution.update(review)
             set_stage("verify")
             mismatch = execution.get("error") == "expect_mismatch"
@@ -786,11 +801,17 @@ class Harness:
                 if after is UNSUPPORTED:
                     after = None
                 self.ports.writes.after_write(after)
-                if (review.get("monitor") == "after" and after and state and after.same_document(state)
+                deferred = review.get("monitor") == "after"
+                check_offsets = execution_ok(execution) and (isinstance(spec, CodeSpec) or spec.published)
+                if check_offsets:
+                    if placements is None:
+                        placements = placement_offsets.Placements()
+                    placements.include(spec, pack)
+                if ((deferred or check_offsets) and after and state and after.same_document(state)
                         and after.change_seq > state.change_seq):
                     try:
                         journal = await document_changes(client, state.change_seq, after, self.ports.writes)
-                        if journal and journal.complete and journal.same_project(after) and not any(
+                        if deferred and journal and journal.complete and journal.same_project(after) and not any(
                                 change.truncated for change in journal.changes):
                             execution["created_ids"] = sorted({i for change in journal.changes for i in change.added})
                             # Bridge 0.15.1 supplies real write counts via the journal.
@@ -798,6 +819,10 @@ class Harness:
                                 execution["changes"] = {
                                     kind: sum(len(getattr(change, kind)) for change in journal.changes)
                                     for kind in ("added", "modified", "deleted")}
+                        if check_offsets and journal and journal.same_project(after):
+                            placements.additions(journal)
+                            if not batch and (lines := await placements.check(revit)):
+                                execution["notices"] = lines
                     except Exception:
                         pass  # The receipt still carries the IDs returned by the write.
             elif failed_check:
@@ -805,7 +830,7 @@ class Harness:
             if mismatch:
                 execution["changed_instead"] = await changed_instead(
                     client, self.ports.writes, state, after, execution["checks"])
-        return execution, read_version, after
+        return execution, read_version, state, after
 
     async def execute_batch(self, session, expected, confirmed_by, eligibility, on_write_start, on_spent, stop,
                             audit=RunAudit()):
@@ -822,6 +847,7 @@ class Harness:
             results = []
             failed = False
             previous_after = None
+            placements = placement_offsets.Placements()
             for index, entry in enumerate(batch.entries, 1):
                 name = entry.spec.action.tool
                 row = {"index": index, "tool": name, "params": entry.params, "status": "not_run"}
@@ -833,9 +859,9 @@ class Harness:
                     check_writer(name, entry.params, entry.derived, eligibility)
                     given = entry.spec.model_dump(mode="json")
                     spec, pack = _validate_card(session, given, entry.pack_hash)
-                    receipt, version, previous_after = await self._execute(
+                    receipt, version, _, previous_after = await self._execute(
                         session, spec, pack, self.ports.revit.scope, confirmed_by, on_write_start,
-                        batch=mark, on_spent=on_spent, previous_after=previous_after, audit=audit)
+                        batch=mark, on_spent=on_spent, previous_after=previous_after, audit=audit, placements=placements)
                     session.confirmed_spec = given
                     remember_execution(session, receipt, version, spec=given)
                 except ApiError as exc:
@@ -862,7 +888,7 @@ class Harness:
                         receipt.setdefault("warnings", []).append("Evidence could not be recorded.")
                 row.update(status="failed" if failed else "done")
                 row["error" if failed else "execution"] = receipt
-            return results
+            return results, await placements.check(self.ports.revit)
 
     async def decline(self, session: Session, *, form=False) -> None:
         """Dismiss the displayed proposal without issuing a token or starting a report."""

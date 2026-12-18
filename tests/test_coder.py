@@ -160,7 +160,8 @@ async def test_coder_uses_same_card_approval_save_and_review(server, models_file
         done = await call(client, "confirm", session_id=result["session_id"])
         assert (await publication(client, done))["review"] == "pending" and len(prompts) == len(ran(revit)) == 1
         assert host.h.ports.revit.store.load(ARGS["name"]).code_template == ARGS["code"]
-        assert (await call(client, "status"))["tools_to_review"] == [{"name": ARGS["name"], "description": ARGS["description"]}]
+        assert (await call(client, "status", report="full"))["tools_to_review"] == [
+            {"name": ARGS["name"], "description": ARGS["description"]}]
         assert (await call(client, "review_tools"))["kept"] == [ARGS["name"]]
     row, = [r for r in Ledger().recent() if r["action"] == "execute_code"]
     assert row["confirmed_by"] == "designer:mcp"

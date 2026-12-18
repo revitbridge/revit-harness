@@ -128,9 +128,13 @@ async def test_nonempty_unit_on_text_still_fails_pack_validation(server, revit):
 
 # -- the planner route ------------------------------------------------------------------------------
 
-def test_written_code_runs_after_approval_is_saved_and_a_later_run_uses_the_tool(harness, runner, model, revit, local):
+@pytest.mark.parametrize("watch", [False, True])
+def test_written_code_runs_after_approval_is_saved_and_a_later_run_uses_the_tool(harness, runner, model, revit, local,
+                                                                               watch):
     """Mutations: execute before approval, skip the save, save the rendered code instead of the
     template, or leave saved tools out of what the planner is shown."""
+    revit.document_changes = watch
+    revit.path_hash = "levels-file"
     h = harness()
     session, events = propose(h, runner, model)
     assert "write_code" in tool_names(model.requests[0])
@@ -153,6 +157,8 @@ def test_written_code_runs_after_approval_is_saved_and_a_later_run_uses_the_tool
     row, = Ledger().recent()
     assert row["action"] == "execute_code" and len(ran(revit)) == 1
     saved = local.store.load("label_level_count")
+    pending, = local.new_tools.pending()
+    assert pending.get("document_id") == ("levels-file" if watch else None)
     assert saved.code_template == CODE and [p["name"] for p in saved.parameters] == ["prefix", "factor"]
     # A later session sees the tool with its description and runs it with other values.
     later = h.session()
@@ -775,7 +781,7 @@ async def test_harness_code_takes_the_same_pipeline_and_a_person_approves(server
         assert "Saving tool label_level_count" in done["text"]
         assert (await publication(client, done))["saved"]
         assert "granted" not in done and "agent_reviewed" not in done
-        status = await call(client, "status")
+        status = await call(client, "status", report="full")
         assert status["tools_to_review"] == [{"name": ARGS["name"], "description": ARGS["description"]}]
     prompt, = prompts
     shown = prompt.message.splitlines()
@@ -788,7 +794,8 @@ async def test_harness_code_takes_the_same_pipeline_and_a_person_approves(server
     assert row["confirmed_by"] == "designer:mcp" and len(ran(revit)) == 1
     # The record of unreviewed tools is on disk: a new server process still lists it.
     async with connect(server("ask")) as client:
-        assert (await call(client, "status"))["tools_to_review"] == [dict(status["tools_to_review"][0], task=ARGS["task"])]
+        assert (await call(client, "status", report="full"))["tools_to_review"] == [
+            dict(status["tools_to_review"][0], task=ARGS["task"])]
 
 
 @pytest.mark.anyio
@@ -835,7 +842,7 @@ async def test_the_code_and_review_tools_have_flat_schemas_and_name_wrong_argume
             assert schema["type"] == "object" and schema["additionalProperties"] is False
             assert tool.annotations.destructive_hint is True and tool.annotations.read_only_hint is False
         assert list(code.input_schema["properties"]) == ["task", "context", "code", "name", "description", "considered",
-                                                         "parameters", "session_id", "expect", "replaces", "probe",
+                                                         "parameters", "session_id", "expect", "replaces", "single_use", "probe",
                                                          "on_generalizing", "uses", "derived", "wait", "after", "prepare"]
         assert code.input_schema["required"] == ["task", "code"]
         assert list(review.input_schema["properties"]) == ["keep", "discard", "retry", "accept_generalized",

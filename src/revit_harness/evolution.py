@@ -7,7 +7,7 @@ from revit_bridge.capabilities.schema import SEMVER_RE, validate_pack
 from revit_bridge.capabilities.store import PACK_FIELDS, normalize_pack
 
 from revit_harness.cards import Replacement
-from revit_harness.new_tools import code_digest, pack_lock, publish_bytes, single_use_names
+from revit_harness.new_tools import code_digest, fixed_units, pack_lock, publish_bytes, single_use_names
 from revit_harness.packs import healthy, pack_origin, tool_name_problem
 
 
@@ -84,7 +84,7 @@ def _prune(folder, name, restore):
 
 
 def replace_tool(revit, spec, result, *, single_use, limits=None, locked=False, before_publish=None, brace_escapes=None,
-                 size=None, scene_default=None, rewrite=None):
+                 size=None, scene_default=None, rewrite=None, document_id=None):
     """Archive the exact previous bytes before atomically switching the live file."""
     registry = revit.new_tools
     saved = spec.save
@@ -144,6 +144,7 @@ def replace_tool(revit, spec, result, *, single_use, limits=None, locked=False, 
         except OSError:
             result["warning"] = "Check the tool usage counters and version archive."
         registry.add_locked(name=name, description=saved.description, task=spec.task, code=saved.code_template,
+                            fixed_units=fixed_units(saved.parameters), document_id=document_id,
                             single_use=single_use, changed_from=previous, limits=limits, uses=saved.uses,
                             file_sha256=stamp.file_sha256, restore=restore, size=size, scene_default=scene_default, rewrite=rewrite)
         result["review"] = "pending"

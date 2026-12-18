@@ -59,7 +59,10 @@ def pause(monkeypatch):
     return entered, release
 
 
-async def test_success_after_response_with_host_probes_and_repair(monitored, model, level_counts, revit, tmp_path):
+@pytest.mark.parametrize("watch", [False, True])
+async def test_success_after_response_with_host_probes_and_repair(monitored, model, level_counts, revit, tmp_path, watch):
+    revit.document_changes = watch
+    revit.path_hash = "courtyard"
     host = monitored(trace=tmp_path / "usage.jsonl")
     port = host.h.ports.revit
     order = []
@@ -111,13 +114,17 @@ async def test_success_after_response_with_host_probes_and_repair(monitored, mod
         assert review["new_body"] == numbered_code(NEW) and review["saving_as_tool"]
         assert review["old_flagged"] == [{"line": 2, "literals": ["{source_id}"]}] and not review["flagged"]
         assert review["old_result"] == execution["result"] and review["new_result"]["rolled_back"]
-        status = await call(client, "status")
+        status = await call(client, "status", report="full")
         changes = status["tool_changes"]
         assert [r["event"] for r in changes] == ["single_use", "generalize_queued", "generalized"]
         assert changes[-1]["limits"] == LIMITS and changes[-1]["via"] == "planner"
         assert changes[-1]["comparison"] == "changes and in-group expect"
         row, = status["tools_to_review"]
         assert row["generalized"] and row["limits"] == LIMITS and not port.new_tools.single_use()
+        if watch:
+            assert row["saved_in_this_document"] and port.new_tools.pending()[0]["document_id"] == "courtyard"
+        else:
+            assert "document_id" not in port.new_tools.pending()[0]
         assert port.store.load(NAME).code_template == NEW
         archive = port.new_tools.file.path.parent / "tool_versions" / f"{NAME}@1.0.0.yaml"
         assert "7001" in archive.read_text(encoding="utf-8") and not disk.marker(port.store, NAME).path.exists()

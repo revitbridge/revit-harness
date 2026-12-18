@@ -721,6 +721,17 @@ characters each. Omit the name for an extension with `replaces`. Include
 grants, project grants or autonomy. Only submissions with `expect` can
 queue a background rewrite.
 
+Save a tool for the smallest unit that repeats, such as one storey, bay
+or table of rows. Pass the unit as parameters and call it once per unit.
+For a whole stage of one building, use `harness_code` with `single_use: true`.
+The run uses a generated `run_once_<digest>` identity. An optional `name`
+appears as a `label` on the card and report row. Installed, pending, hidden
+and helper names are reserved. Supply `description` and `considered` as usual.
+The same duplicate, compile, approval, review and `expect` checks apply.
+The harness skips the scene literal check, relation, parameterization,
+publication and rewrite. The receipt and report remain available.
+Do not combine this option with `prepare: true` or `replaces`. Probes ignore it.
+
 For `harness_code`, use English for tool and parameter descriptions
 (at least 90% of letters must be ASCII). Give up to 20 parameters, each
 with a name and default. Omit `type` to infer it from the JSON default,
@@ -1071,7 +1082,7 @@ Before any card the harness checks, in this order:
 4. A tool to be saved must select by name, level or category read from the
    model. `scene_literal` identifies fixed element IDs and coordinate groups
    before a monitor call. Use `LevelByName`, `TypeByName`, `MaterialByName`,
-   a declared input or a value read in this code. Probes are exempt.
+   a declared input or a value read in this code. Probes and one-off writes are exempt.
    The duplicate guard checks names and identical code with whitespace
    collapsed. It ranks descriptions against descriptions and tasks against
    saved queries using BM25, including adjacent Chinese character pairs.
@@ -1123,7 +1134,7 @@ modes `auto`, `client` and `never` refuse it. Under the designer's grant for
 every change, code that passes every check and trips none of these three
 runs without a prompt and is reported.
 
-After a successful verified run, MCP returns the execution receipt with
+For a reusable tool, a successful verified run returns the MCP receipt with
 `saved_tool.saved: false` and `saved_tool.state: "saving"`. Parameterization
 finishes before the tool is published. Pending lists show the saving tool.
 `harness_call` waits for publication. To inspect the final parameters, use
@@ -1131,6 +1142,24 @@ finishes before the tool is published. Pending lists show the saving tool.
 receipt intact and reports the reason in `tool_changes` and to waiting calls.
 Terminal chat waits for the save. Use `harness_review_tools` in MCP to keep
 or discard published tools. A declined or failed run saves nothing.
+
+If three final parameter names differ only in one digit sequence, the
+catalogue shows `fixed_units`. For example, `LevelF1Name`, `LevelF2Name`
+and `LevelF3Name` give `LevelFNName`. Check the note in `tool_changes`
+before applying the tool to another building. The older `single_use` flag
+on a saved tool still marks a template tied to scene values.
+
+After a successful code or user tool write, one read checks up to 2,000
+new elements from the change journal, newest first. For walls and columns
+it checks the base offset and, with a constrained top, the top offset.
+The result and report row list up to five common unexplained pairs in
+`notices`. A value in the code or inputs in millimetres or feet within
+0.5 mm counts as intentional. Check both offsets when assigning levels.
+For a batch the harness reads once after the last entry and considers
+the code and inputs of all user tools together. Look for notices on the
+batch result and the report row of the last executed entry.
+Built-ins skip the read. Missing journal data or a failed read adds no
+warning and leaves the write and its checks unchanged.
 
 Only a save over 120 lines or 8,000 characters after wrapping counts as
 `oversize`. The unattended proposal, `harness_tools`, duplicate candidates,
@@ -1517,6 +1546,29 @@ also closes an open question form when the session has no card. `harness_status`
 an ID for the pending work and session usage totals, or no arguments for
 model routing, key availability, Revit reachability and the confirmation
 mode. A busy session returns status 409 and code `turn_in_progress`.
+
+The default `report: 'brief'` returns the ten newest runs and an `older`
+count. Pending tools show their name, description, state and, when known,
+`saved_in_this_document`. Each of `agent_reviewed`, `chat_approved`,
+`monitor_reviewed` and `autonomy_runs` shows its ten newest entries.
+When more exist, a separate count such as `chat_approved_older` tells you
+how many were omitted. Use `report: 'full'` for the complete retained
+histories, earlier summaries and pending tool details.
+The host shares agent reviews, monitor reviews and chat approvals across
+connections. Each connection keeps its own runs and autonomy history.
+Runs, summaries, derived counts, pre-review problems and review histories
+cover the open document and actions with unknown identity. Each unsaved
+document has its own (`watch_id`, `document_id`) pair. Once Revit reports
+a `path_hash`, the connection uses it for the pair's earlier actions and
+pending tools too. Reopening the same file preserves its report.
+If the pre-write header is unavailable, the action stays visible in all
+documents and a tool first run then has no `saved_in_this_document` flag.
+Each connection retains the eight most recently used documents and drops
+their mappings on eviction.
+`other_documents` counts omitted documents and actions, including evictions,
+and counts each reviewed run once. If the current document cannot be read,
+all retained documents contribute. Tools remain shared across documents.
+Switching documents does not renew grants or reset the built-in counter.
 Clients that request progress receive stage and tool names. Both stdio servers
 write UTF-8 diagnostics to stderr from a background queue. They drop diagnostics
 when 1000 lines are waiting, drop individual write errors, and allow up to one
@@ -1669,7 +1721,8 @@ the available mode. The ticket stays valid.
   save with unverified writes. Read the short defaults guide with
   `harness_tools({"kind":"guides","names":["defaults"]})`. Apply the
   defaults without asking and list those used and any assumptions in the
-  final report. New tools stay pending. At task end, show
+  final report. New tools stay pending. At task end, call
+  `harness_status` with `report: 'full'` and show
   `harness_status.unattended_report`, including the notice, any
   `earlier_actions`, recent runs and pending tools. The report keeps the
   last 50 runs. It counts all displaced runs in `older` and retains up to
@@ -1780,7 +1833,7 @@ the owner setting (`owner_flag`), a review that did not approve
 an unconfirmed rollback (`dry_run_not_rolled_back`) or a missing watcher
 (`no_change_journal`).
 
-At task end call `harness_review_tools`, then check `harness_status`.
+At task end call `harness_review_tools`, then check `harness_status` with `report: 'full'`.
 The monitor counters include `after` and `after_rejected`. A rejected or
 unfinished review leaves the change in place. The next result carries a
 notice. Show the designer `ran_before_review` in the unattended report.
