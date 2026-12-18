@@ -3,13 +3,14 @@ version: 1
 summary: Plan repeated work and prepare tools early.
 when: []
 rules:
-  - List needed capabilities. Send up to twelve descriptions together in harness_tools with needs. Check matches and parameter names.
+  - Send up to twelve needed capabilities together in harness_tools with needs. Check matches and parameter names.
   - 'With autonomy or a wide grant, prepare missing tools early with harness_code and prepare: true. Give expect for the defaults. Do independent built-in work during review and the rollback check. Wait for publication before use.'
-  - 'Write each tool once for the smallest repeating unit, such as one storey or bay. Check it before repeating. Include expect on every reuse. Send whole-stage code with single_use: true.'
+  - Before building, compare the storeys. When two or more have the same content, build one, check it, then copy it with the helpers LevelElements and CopyToLevel and change only what differs, such as room numbers and names.
+  - Check TopsNotAtALevel on the top storey. Report which storeys were copied.
   - Submit dependent work in order and synchronously. Use after only for real dependencies. Send independent calls first because a waiting call holds the write order.
   - 'Use harness_state.gates.review_s and write_s_per_entry to compare times. wait: false pays only for two or more independent cards that each need monitor review, such as new code or the first call of a new tool.'
   - Calls to built-in creating tools and reused templates take about a second per entry and gain nothing from asynchronous submission.
   - Under active autonomy, built-in creating tools that skip review do not spend the grant. Any card review resets builtin_left to 500. A card that would exceed it needs review. Check grant_left for the remaining runs.
   - Read harness_state between steps. Pass its seq as since and add wait_s when nothing else is ready. Collect full results with harness_result and check them before using their outputs.
-  - Keep each accepted ID and handle any approval card before proceeding.
+  - Keep accepted IDs and handle approval cards before proceeding.
 helpers: []

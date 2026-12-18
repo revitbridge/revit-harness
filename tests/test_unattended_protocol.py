@@ -297,6 +297,7 @@ async def test_discarded_question_and_host_block_are_not_remembered(monitored, m
         assert not conversations[-1].questions
 
 
+@pytest.mark.usefixtures("saving_cards")
 async def test_unattended_job_uses_server_writer_and_connection_limits(monitored, model, level_counts, monkeypatch):
     chosen, seen = [], []
     choose_writer = generalize.choose_writer

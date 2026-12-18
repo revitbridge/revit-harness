@@ -72,6 +72,7 @@ async def test_one_slot_waits_through_verification(monitored, monkeypatch, revit
 
 
 @pytest.mark.parametrize("unavailable", [False, True])
+@pytest.mark.usefixtures("saving_cards")
 async def test_negative_batch_review_revokes_template(monitored, model, level_counts, unavailable):
     host = monitored()
     host.grants.add("*")
@@ -85,6 +86,7 @@ async def test_negative_batch_review_revokes_template(monitored, model, level_co
 
 
 @pytest.mark.parametrize("unavailable", [False, True])
+@pytest.mark.usefixtures("saving_cards")
 async def test_declined_during_review_revokes_template(monitored, model, level_counts, monkeypatch, unavailable):
     host = monitored()
     host.grants.add("*")
@@ -134,10 +136,12 @@ async def test_declined_code_rejection_still_counts(monitored, level_counts, mon
             release.set()
         assert (await running)["code"] == "declined_while_queued"
         state = conversations[-1]
-        assert state.code_rejections[NAME] == 1 and len(state.code_rejections) == 2
+        assert state.code_rejections[row["tool"]] == 1 and row["tool"].startswith("run_once_")
+        assert len(state.code_rejections) == 2
         assert len(state.rejections) == 1
 
 
+@pytest.mark.usefixtures("saving_cards")
 async def test_final_question_rejection_revokes_and_counts(monitored, model, level_counts, monkeypatch, conversations):
     host = monitored()
     host.grants.add("*")
@@ -159,6 +163,7 @@ async def test_final_question_rejection_revokes_and_counts(monitored, model, lev
         assert state.after.blocked == set(state.code_rejections) - {NAME}
 
 
+@pytest.mark.usefixtures("saving_cards")
 async def test_cancelled_batch_review_revokes_and_blocks_without_rejection(
         monitored, model, level_counts, monkeypatch, conversations):
     host = monitored()
@@ -189,6 +194,7 @@ async def test_cancelled_batch_review_revokes_and_blocks_without_rejection(
         assert (await call(client, "call", **CALL))["monitor_reviewed"]
 
 
+@pytest.mark.usefixtures("saving_cards")
 async def test_failed_replacement_only_fails_waiters(monitored, model, level_counts, monkeypatch):
     host = monitored()
     host.grants.add("*")
@@ -211,6 +217,7 @@ async def test_failed_replacement_only_fails_waiters(monitored, model, level_cou
         assert (await call(client, "call", **CALL))["execution"]["success"]
 
 
+@pytest.mark.usefixtures("saving_cards")
 async def test_code_waits_for_save_without_write_lock(monitored, level_counts, monkeypatch, conversations):
     host = monitored()
     release, waiting = asyncio.Event(), asyncio.Event()
@@ -239,6 +246,7 @@ async def test_code_waits_for_save_without_write_lock(monitored, level_counts, m
 
 
 @pytest.mark.parametrize("verdict", ["approve", "reject", "unavailable"])
+@pytest.mark.usefixtures("saving_cards")
 async def test_queued_review_reloads_failure_history(monitored, model, level_counts, monkeypatch, verdict):
     host = monitored(review_every_call=True)
     host.grants.add("*")
@@ -303,6 +311,7 @@ async def test_late_save_cannot_start_rewrite_after_shutdown(monitored, monkeypa
     assert not called
 
 
+@pytest.mark.usefixtures("saving_cards")
 async def test_review_waits_for_save_and_keeps_ticket_on_refusal(monitored, compiling, monkeypatch):
     host = monitored()
     seed(host, "existing_tool")
@@ -352,6 +361,7 @@ async def test_cancelled_retry_is_charged(monitored, monkeypatch):
 
 
 @pytest.mark.parametrize("personal", [False, True])
+@pytest.mark.usefixtures("saving_cards")
 async def test_only_monitor_creates_template_evidence(monitored, model, level_counts, personal):
     host = monitored()
     async with connect(host, accepting([])) as client:
@@ -368,6 +378,7 @@ async def test_only_monitor_creates_template_evidence(monitored, model, level_co
         assert (await call(client, "call", **CALL))["monitor_reviewed"]
 
 
+@pytest.mark.usefixtures("saving_cards")
 async def test_replaces_needs_its_own_review(monitored, model, level_counts):
     host = monitored()
     host.grants.add("*")
@@ -379,6 +390,7 @@ async def test_replaces_needs_its_own_review(monitored, model, level_counts):
         assert (await publication(client, done))["changed_from"] == "1.0.0"
 
 
+@pytest.mark.usefixtures("saving_cards")
 async def test_long_relation_explanation_allows_new_tool(monitored, model, level_counts):
     host = monitored()
     host.grants.add("*")

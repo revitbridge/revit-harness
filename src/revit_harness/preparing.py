@@ -67,11 +67,12 @@ async def publish(host, work, spec, session, answer):
                 monitor_reason=answer.reason, monitor_notes=answer.notes)
 
 
-def unused(revit, name, rows=None):
+def unused(revit, name, rows=None, *, include_extracted=False):
     """Use the installed version's usage counters, including runs on other connections."""
     if rows is None:
         rows = revit.new_tools.pending(strict=True)
-    if any(row["name"] == name and row.get("prepared") for row in rows):
+    if any(row["name"] == name and (row.get("prepared") or include_extracted and row.get("extracted_from"))
+           for row in rows):
         pack = revit.store.load(name)
         return not pack or not (pack.execution_count or pack.failure_count)
     return False

@@ -252,6 +252,7 @@ class Deferred:
         self.rejection_keys = rejection_keys
         self.measured = measured
         self.mismatch = None
+        self.finish_example = None
         self.rows = []
         self.finished = self.approved = self.expired = False
         self.proven = self.stamp is not None
@@ -387,6 +388,11 @@ class Deferred:
                 await asyncio.to_thread(append_batch_record, revit.ledger, record, None)
         except Exception:
             host.output.diagnostic(f"Could not record the after-review for {self.evidence}.")
+        if self.finish_example:
+            try:
+                await self.finish_example(self.approved and not self.mismatch)
+            except Exception:
+                host.output.diagnostic(f"Could not update the code example for {self.evidence}.")
 
     async def run(self, ready):
         host = self.host

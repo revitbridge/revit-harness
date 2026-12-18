@@ -28,6 +28,7 @@ BODY = "// LabelMarker\nreturn Pt(350, 0).X;"
 REQUEST = dict(ARGS, code=BODY, parameters=[], uses=["Pt"], expect=LEVELS_UNCHANGED)
 PINS = {"Ft": 1, "Pt": 1}
 LIBRARY = "trusted library source"
+STOREY = {"LevelElements", "CopyToLevel", "TopsNotAtALevel"}
 ORIGINAL = set("ArcOf AreaM2 ById CurveInfo DuplicateType Ft IdOf LevelByName LocationCurve LoopFrom LoopOf "
                "MaterialByName Mm OffsetLoop Pt SetSingleLayer TypeByName WallLines".split())
 VERSIONS = {"SetSingleLayer": 2, "OffsetLoopEach": 5, "OffsetLoopEachOn": 4, "UnionStatus": 8, "OuterBoundary": 7, "LinkedElements": 2,
@@ -48,6 +49,7 @@ def test_monitor_effects_cover_every_shipped_model_edit():
         ("CircuitLoops", 1): {"write", "delete"},
         ("CircuitLoops", 2): {"write", "delete"},
         ("CopyBy", 1): {"write"},
+        ("CopyToLevel", 1): {"write"},
         ("DuplicateType", 1): {"write"},
         ("MoveBy", 1): {"write"},
         ("SetLocationCurve", 1): {"write"},
@@ -94,11 +96,11 @@ def test_geometry_helpers_have_pinned_v1_bodies_and_rollback_checks():
     experimental = {"ElementSolids", "LinkedElements", "UnionStatus", "OuterBoundary", "PlanFootprint", "LoopRoles",
                     "SlabRegions"}
     previous = set(ITEMS) - set(check_geometry_helpers.CHECKS)
-    assert previous == ORIGINAL | names | loops | experimental == set(check_helpers.CHECKS)
+    assert previous == ORIGINAL | names | loops | experimental | STOREY == set(check_helpers.CHECKS)
     bodies = "".join(helpers.catalogue.versions[name, 1].body for name in sorted(names))
     assert hashlib.sha256(bodies.encode()).hexdigest() == (
         "7df8b8c491ffaf6143fac5528914479a7fb13eafa460f519689ef3a0c0110d5e")
-    for name in names | loops | experimental:
+    for name in names | loops | experimental | STOREY:
         request = check_helpers.request(name, "doc-1", ROOM_REFERENCE)
         source = helpers.Source(request["code"], helpers.catalogue.resolve(request["uses"]))
         assert request["probe"] and source.pins[name] == VERSIONS.get(name, 1)
@@ -300,13 +302,79 @@ def test_any_plane_offsets_follow_winding_and_widths_come_from_the_right_documen
     assert "OfType<Arc>()" in checks.CHECKS["OffsetLoopEachOn"][0]
 
 
+@pytest.mark.anyio
+async def test_storey_helpers_compile_and_list(server, compiling, revit):
+    async with connect(server()) as client:
+        tools = await call(client, "tools", kind="helpers", names=sorted(STOREY))
+        assert {r["name"] for r in tools["tools"]} == STOREY
+        code = ("var a = LevelByName(document, \"A\"); var b = LevelByName(document, \"B\");\n"
+                "var ids = CopyToLevel(document, LevelElements(document, a), a, b);\n"
+                "return TopsNotAtALevel(document, ids);")
+        result = await call(client, "code", probe=True, task="Check the copied storey", code=code)
+        assert result.get("rolled_back"), result
+        for name in STOREY:
+            assert ITEMS[name].revit == 2024 and ITEMS[name].body in checked(revit)[0]["params"]["code"]
+
+
 def test_offset_bodies_against_standins(tmp_path):
     """Compile the exact current and pinned C# locally when an SDK is already installed."""
-    import os
     from pathlib import Path
+    from scripts import check_helpers
+
+    functions = helpers.catalogue.resolve(["LoopOf", "OffsetLoopEach", "BoundaryOffsetsMm"])
+    old = helpers.catalogue.versions["OffsetLoopEachOn", 3].body.replace("OffsetLoopEachOn(", "Previous(")
+    template = Path(__file__).with_name("offset_standins.cs").read_text(encoding="utf-8")
+    local = (ITEMS["SlabRegions"], ITEMS["TilingCheck"])
+    code = template.replace("// HELPERS", helpers.Source(old, (*functions, *local)).code)
+    code = code.replace("// SLAB FIXTURE", check_helpers.CHECKS["SlabRegions"][0])
+    compile_standins(tmp_path, code)
+
+
+def test_storey_probes_skip_missing_fixture(monkeypatch, runner, capsys):
+    from scripts import check_helpers as checks
+
+    reason = "Need two distinct levels with elements on the lower level."
+    seen = []
+
+    class Service:
+        async def code(self, req):
+            name = req["uses"][0]
+            assert req["probe"] and name in STOREY and reason in req["code"]
+            seen.append(name)
+            execution = dict(success=True, rolled_back=True, result=dict(checkDoc="doc", value=dict(skip=reason)))
+            yield dict(event="turn_completed", data=dict(state="answered", execution=execution))
+
+    monkeypatch.setattr(checks, "CHECKS", {n: checks.CHECKS[n] for n in (*STOREY, "OuterBoundary")})
+    monkeypatch.setattr(helpers.catalogue, "latest", checks.CHECKS)
+    monkeypatch.setattr(checks, "EXTRA", {})
+    monkeypatch.setattr(checks, "SETUP", {})
+    assert runner.run(checks.run(Service())) == 0
+    assert sorted(seen) == sorted(STOREY)
+    output = capsys.readouterr().out
+    assert all(f"NOT RUN {name} {reason}" in output for name in STOREY)
+
+
+def test_copy_storey_against_standins(tmp_path):
+    from pathlib import Path
+    from scripts import check_helpers
+
+    template = Path(__file__).with_name("storey_standins.cs").read_text(encoding="utf-8")
+    probes = []
+    for name in sorted(STOREY):
+        body = check_helpers.request(name, None)["code"]
+        probes.append(f"""
+        dynamic Probe{name}(Document document) {{ {body} }}
+        if (Probe{name}(d).value != true) throw new Exception("{name} check failed");
+        if (!Probe{name}(new Document {{ a, b }}).value.skip.Contains("lower level"))
+            throw new Exception("{name} did not skip an empty lower level");""")
+    code = template.replace("// PROBES", "\n".join(probes))
+    compile_standins(tmp_path, code.replace("// HELPERS", "\n".join(ITEMS[n].body for n in sorted(STOREY))))
+
+
+def compile_standins(tmp_path, code):
+    import os
     import shutil
     import subprocess
-    from scripts import check_helpers
 
     dotnet = shutil.which("dotnet")
     if not dotnet:
@@ -325,12 +393,6 @@ def test_offset_bodies_against_standins(tmp_path):
     (tmp_path / "Test.csproj").write_text(f"""<Project Sdk="Microsoft.NET.Sdk">
         <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net{major}.0</TargetFramework>
         <UseSharedCompilation>false</UseSharedCompilation></PropertyGroup></Project>""")
-    functions = helpers.catalogue.resolve(["LoopOf", "OffsetLoopEach", "BoundaryOffsetsMm"])
-    old = helpers.catalogue.versions["OffsetLoopEachOn", 3].body.replace("OffsetLoopEachOn(", "Previous(")
-    template = Path(__file__).with_name("offset_standins.cs").read_text(encoding="utf-8")
-    local = (ITEMS["SlabRegions"], ITEMS["TilingCheck"])
-    code = template.replace("// HELPERS", helpers.Source(old, (*functions, *local)).code)
-    code = code.replace("// SLAB FIXTURE", check_helpers.CHECKS["SlabRegions"][0])
     (tmp_path / "Program.cs").write_text(code, encoding="utf-8")
     run = subprocess.run([dotnet, "run"], cwd=tmp_path, capture_output=True, encoding="utf-8", errors="replace",
                          env=env, timeout=60)
@@ -1009,7 +1071,7 @@ def test_each_body_passes_sandbox_and_probe_review(name, version):
 
 @pytest.mark.anyio
 async def test_single_layer_saves_v2_and_renders_existing_v1(server, compiling, revit):
-    host = server()
+    host = server(no_chat_approval=True)
     store = host.h.ports.revit.store
     old, current = (helpers.catalogue.versions["SetSingleLayer", n] for n in (1, 2))
     assert "CreateSingleLayerCompoundStructure" in old.body
@@ -1307,7 +1369,7 @@ async def test_compile_locations_after_helper_completion(server, compiling, revi
 
 @pytest.mark.anyio
 async def test_card_hash_saved_pins_upgrade_and_missing(server, level_counts, revit, tmp_path, monkeypatch):
-    host = server()
+    host = server(no_chat_approval=True)
     store = host.h.ports.revit.store
     prompts = []
     async with connect(host, accepting(prompts)) as client:
@@ -1348,6 +1410,7 @@ async def test_card_hash_saved_pins_upgrade_and_missing(server, level_counts, re
 
 
 @pytest.mark.anyio
+@pytest.mark.usefixtures("saving_cards")
 async def test_parameterization_review_and_replacement(monitored, model, level_counts, revit):
     host = monitored()
     host.grants.add("*")
@@ -1381,7 +1444,7 @@ async def test_parameterization_review_and_replacement(monitored, model, level_c
 
 @pytest.mark.anyio
 async def test_generalization_changes_library(monitored, model, level_counts, revit):
-    host = monitored()
+    host = monitored(no_chat_approval=True)
     old = "// LabelMarker\nreturn ById(document, {source_id})?.Name;"
     new = "return IdOf(document.ActiveView);"
     model.turns.extend([rewrite(code=new), reply(**APPROVE)])

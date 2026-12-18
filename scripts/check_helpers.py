@@ -251,7 +251,45 @@ if (stepped.IsOpen() || !stepped.HasPlane() || stepped.Count() != 6 ||
     step.GetEndPoint(0).DistanceTo(Pt(1000,-100)) > 1e-9 || step.GetEndPoint(1).DistanceTo(Pt(1000,0)) > 1e-9)
     throw new InvalidOperationException("Expected a perpendicular step from 100 mm to the centre line.");
 """
+STOREY = """var levels = new FilteredElementCollector(document).OfClass(typeof(Level)).Cast<Level>()
+    .OrderBy(l => l.ProjectElevation).ToList();
+Level lower = null, upper = null;
+var members = new List<ElementId>();
+foreach (var level in levels)
+{
+    upper = levels.FirstOrDefault(l => l.ProjectElevation > level.ProjectElevation);
+    if (upper == null) break;
+    members = LevelElements(document, level);
+    if (members.Count > 0) { lower = level; break; }
+}
+if (lower == null)
+    return new { checkDoc, value = new { skip = "Need two distinct levels with elements on the lower level." } };
+"""
 CHECKS = {
+    "LevelElements": (STOREY + """var value = members.Distinct().Count() == members.Count &&
+    members.Select(id => document.GetElement(id)).All(e => e != null && !e.ViewSpecific &&
+        !(e is Level || e is Grid || e is View || e is IndependentTag));""", [], True),
+    "CopyToLevel": (STOREY + """var source = members.FirstOrDefault(id => document.GetElement(id) is Wall) ?? members.First();
+var copied = CopyToLevel(document, new[] { source }, lower, upper);
+var target = new HashSet<ElementId>(LevelElements(document, upper));
+var value = copied.Any(target.Contains) && !copied.Intersect(members).Any()
+    && copied.All(id => document.GetElement(id) != null);""", ["LevelElements"], True),
+    "TopsNotAtALevel": (STOREY + """var expected = new HashSet<ElementId>();
+foreach (var id in members)
+{
+    var e = document.GetElement(id);
+    var category = (BuiltInCategory?)e.Category?.Id.Value;
+    if (category == BuiltInCategory.OST_Walls)
+    {
+        var top = e.get_Parameter(BuiltInParameter.WALL_HEIGHT_TYPE)?.AsElementId();
+        if (!(document.GetElement(top ?? ElementId.InvalidElementId) is Level) ||
+            (e.get_Parameter(BuiltInParameter.WALL_TOP_OFFSET)?.AsDouble() ?? 0) != 0) expected.Add(id);
+    }
+    else if ((category == BuiltInCategory.OST_Columns || category == BuiltInCategory.OST_StructuralColumns)
+        && (e.get_Parameter(BuiltInParameter.FAMILY_TOP_LEVEL_OFFSET_PARAM)?.AsDouble() ?? 0) != 0) expected.Add(id);
+}
+var flagged = TopsNotAtALevel(document, members);
+var value = expected.SetEquals(flagged) && expected.Count == flagged.Count;""", ["LevelElements"], True),
     "PlanFootprint": (WALL + """var z = ((Level)document.GetElement(wall.LevelId)).ProjectElevation;
 var plan = PlanFootprint(wall, Transform.Identity, z);
 var value = plan.footprint == "top" && !plan.partialTop && plan.slabs.Any() && plan.slabs.All(s =>
@@ -982,7 +1020,9 @@ async def run(service):
             print("Revit", payload.get("year"), flush=True)
         problem = receipt_difference(result, receipt, payload, document_id)
         value = payload.get("value")
-        if not problem and name in ("room_reference", "column_corner", "missing_span_between_columns", "LinkedElements") and isinstance(value, dict) and value.get("skip"):
+        if (not problem and isinstance(value, dict) and value.get("skip") and name in (
+                "room_reference", "column_corner", "missing_span_between_columns", "LinkedElements",
+                "LevelElements", "CopyToLevel", "TopsNotAtALevel")):
             reason = value["skip"]
             print("NOT RUN", name, reason, flush=True)
             continue

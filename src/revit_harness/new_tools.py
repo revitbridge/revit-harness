@@ -27,7 +27,7 @@ def default_path() -> Path:
 def visible_rows(store, rows):
     """Filter the reviewer's view while retaining every row for registry writes."""
     if hidden := getattr(store, "hidden_names", ()):
-        return [row for row in rows if row["name"].casefold() not in hidden]
+        return [row for row in rows if (row.get("name") or row.get("tool") or "").casefold() not in hidden]
     return rows
 
 
@@ -70,6 +70,10 @@ def discard_action(row):
 def review_summary(row, *, review=False):
     result = {key: row[key] for key in ("name", "description", "single_use", "changed_from",
                                         "oversize", "size", "generalized", "limits", "scene_default") if key in row}
+    if row.get("extracted_from"):
+        result.update(state="stored", extracted_from=row["extracted_from"])
+        if row.get("verified") is False:
+            result["verified"] = False
     if row.get("state") == "saving":
         result["state"] = "saving"
     if review and "rewrite" in row:
@@ -169,6 +173,7 @@ def _discard_locked(store, row, registry, relayed):
 class NewTools:
     def __init__(self, path: Path | str | None = None):
         self.changes = deque(maxlen=20)
+        self.history_size = (0, 0)  # Bytes and rows, accessed under the registry lock.
         self.file = LockedJsonFile(path if path is not None else default_path())
         self.kept_file = LockedJsonFile(self.file.path.with_name("kept_tools.json"))
         self.single_use_file = LockedJsonFile(self.file.path.with_name("single_use_tools.json"))
@@ -328,13 +333,17 @@ class NewTools:
 
     def add_locked(self, *, name: str, description: str, task: str, code: str, single_use=False, changed_from=None,
                    limits=None, file_sha256=None, restore=None, uses=None, size=None, scene_default=None, rewrite=None,
-                   prepared=False, fixed_units=None, document_id=None):
+                   prepared=False, fixed_units=None, document_id=None, extracted_from=None, verified=True):
         """Replace the pending row while holding the same lock as a designer's keep or discard."""
         row = {"name": name, "description": description, "task": task,
                "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                "code_sha256": code_digest(code, uses), "state": "stored"}
         if prepared:
             row["prepared"] = True
+        if extracted_from:
+            row["extracted_from"] = extracted_from
+            if not verified:
+                row["verified"] = False
         if fixed_units:
             row["fixed_units"] = fixed_units
         if document_id:

@@ -48,7 +48,7 @@ from revit_harness.packs import ranked_tools, tool_name_problem, tool_row
 from revit_harness.project_grants import GrantChanged, Project, ProjectGrants, project_from_roots
 from revit_harness.read_client import BridgeWait, DIALOG_OPEN, DialogObservations, current_wait
 from revit_harness.revit_dialogs import known_dialog, save_prompt
-from revit_harness import after_review, board, preparing, saving, template_review
+from revit_harness import after_review, board, discovery, preparing, saving, template_review
 from revit_harness.scheduling import MonitorSlots, WriteOrder, WriteTurn
 from revit_harness.service import (
     AGENT_REVIEW_IDENTITY, AUTONOMY_IDENTITY, BLOCK_REASONS, CALL_GRANT_IDENTITY, CALL_PROJECT_GRANT_IDENTITY, CHAT_IDENTITY,
@@ -145,20 +145,19 @@ DROPPED_HINT = "This card drops a check that failed earlier for the same tool, s
 PREVIOUS_FAILURE_NEXT = ("An earlier run of this tool failed its check and its changes are still in the model "
                          "unless they were removed. Probe for what it left before running again.")
 INSTRUCTIONS = (
-    "On an unsettled connection the first tool call returns the mode question, mode_notice and mode_ticket. "
-    "Answer once with harness_mode using mode (unattended or ask) and mode_ticket. Then retry the task call.\n"
+    "If the first tool call asks for mode with mode_notice and mode_ticket, retry after answering. "
+    "Answer once with harness_mode, mode (unattended or ask) and mode_ticket.\n"
 ) + ROUTING_START + (
     "Group lookups and reads. "
-    "See the planning guide in harness_tools and harness_state for timing. "
+    "For timing see the planning guide and harness_state. "
     "Batch 1-50 writes of one kind in calls. If no tool fits, use harness_code. "
     "Use harness_request only for unmapped sentences. "
 ) + NO_RETRY + ROUTING_END + CHAT_APPROVAL + (
-    "3. agent_review_required. Check tool, values and elements against the request. "
-    "If they match, call harness_confirm with session_id, card_id, review \"approve\" and a review_reason. "
-    "Otherwise call harness_decline and say why.\n"
-    "4. Written code. " + GUIDE_ADVICE + " Submit a C# method body ending in return. Only document and parameters "
-    "are in scope in an open transaction. Give defaults and list tools considered. "
-    "By default it saves a new tool. Continue.\n"
+    "3. agent_review_required. If tool, values and elements match the request, call harness_confirm with "
+    "session_id, card_id, review \"approve\" and a review_reason. Else call harness_decline and say why.\n"
+    "4. Written code. " + GUIDE_ADVICE + " End the C# method body with return. Only document and parameters "
+    "are in scope in an open transaction. Give defaults and tools considered. "
+    "Before building, compare the storeys. When two or more have the same content, build one, check it, then copy it.\n"
     "5. End of task. For new_tools call harness_review_tools once. "
     "Leave tools pending unattended or without a designer reply. "
     "List each change you approved by review and why. "
@@ -240,9 +239,9 @@ HELPERS_MAX = max(100, len(helpers.catalogue.latest))
 HELPER_ADVICE = "Base helpers for written code: harness_tools with kind helpers."
 HELPER_DESCRIPTION = ("List base helpers with harness_tools (kind helpers) and call one by putting only "
                       "its name in uses.")
-REUSE_ADVICE = ("Save a tool only for a unit that repeats: one kind of element for one storey, one bay or one table "
-                "of rows, with the unit as parameters, and call it once per unit. Code for a whole stage of one "
-                "building is not reusable: send it with single_use: true.")
+SAVE_ADVICE_020 = "A successful run is saved as the named tool and listed for the designer's review."
+REUSE_ADVICE = ("New code runs once. The harness compares what you run and prepares a tool when it sees the same "
+                "work twice; harness_state and harness_status list it under tool_changes. Call that tool for the next unit.")
 CODE_SIZE_ADVICE = (f"Those card limits apply only in ask mode. Probes allow {CODE_PROBE_CHARS} characters "
                     f"and unattended writes {CODE_UNATTENDED_CHARS}, without line limits. "
                     "Above 120 lines or 8000 characters after wrapping, saved tools are callable only unattended "
@@ -557,6 +556,7 @@ class ActionHistory:
 @dataclass(eq=False)
 class ApprovalConversation:
     board: "board.Board | None" = None
+    suggestions: "board.Suggestions | None" = None
     closing: bool = False
     jobs: set = field(default_factory=set)
     saves: set = field(default_factory=set)
@@ -821,6 +821,8 @@ async def approval_conversation(server):
             state.after.expire_all()
             if state.board:
                 await state.board.shutdown()
+            if state.host:
+                await state.host.discovery.shutdown(state)
             await saving.shutdown(state)
             await state.after.drain_records()
             await generalize.shutdown(state)
@@ -1030,7 +1032,8 @@ class Code(Arguments):
     duplicate of an installed tool, reviews and compiles the code, and prepares a code card the designer
     approves under the server confirmation mode. It never runs in the auto, client or never modes. Under
     the designer's grant for every change, code that passes every check runs without a prompt and is
-    reported. A successful run is saved as the named tool and listed for the designer's review.
+    reported. New code runs once. The harness compares what you run and prepares a tool when it sees the same
+    work twice; harness_state and harness_status list it under tool_changes. Call that tool for the next unit.
     Rules: the code is a C# method body, already inside a transaction, with only document and parameters
     in scope, ending with return <object>;. {name} is a placeholder only when name is a declared
     parameter; all other braces are plain C#. Every parameter needs a default. Code an installed tool
@@ -1055,8 +1058,7 @@ class Code(Arguments):
                                  "conversation. The harness checks signed category count changes. " + EXPECT_HELP)
     replaces: str | None = Field(None, description="Extend this installed user tool in place. Omit name or use the "
                                  "same name. Preserve old parameters and default new ones. Use English descriptions.")
-    single_use: bool = Field(False, description="Run once without saving. Name is optional. Incompatible with prepare "
-                             "or replaces. Ignored for probes.")
+    single_use: bool = Field(False, description="No effect: new code runs once and the harness decides what becomes a tool.")
     probe: bool = Field(False, description="Set true to run this code as a read: it is compiled, run and always "
                         "rolled back, needs no approval and saves nothing. Use it to read exact facts the built-in "
                         "reads do not return (curve kind and radius, face geometry, type layers) before writing a change.")
@@ -1255,7 +1257,7 @@ DELEGATE_DESCRIPTIONS = {
     Call: "Call an installed tool " + DELEGATE_FALLBACK + ", or after client_approves directs you to replace "
           "a model card. Send the designer's message to harness_request first.",
     Code: "Submit a C# card when no installed tool fits, " + DELEGATE_FALLBACK + ". Use harness_request first. "
-          "The harness reviews and compiles the code. A successful run saves the tool for designer review.",
+          "The harness reviews and compiles the code. New code runs once. Check tool_changes in harness_status.",
 }
 TOOL_ROWS = {"type": "array", "items": {"type": "object", "required": ["name", "description"],
                                         "properties": {"name": {"type": "string"}, "description": {"type": "string"},
@@ -1277,6 +1279,11 @@ PARAMETER_ROWS = {"type": "array", "description": "The tool's declared parameter
 NEAREST_ROWS = {"type": "array", "items": {"type": "object", "required": ["name", "description", "parameters"],
                                            "properties": {"name": {"type": "string"}, "description": {"type": "string"},
                                                           "parameters": PARAMETER_ROWS}}}
+NEXT_TOOLS = {"type": "array", "items": {"type": "object", "required": ["name", "description", "parameters"],
+                                       "properties": {"name": {"type": "string"}, "description": {"type": "string"},
+                                                      "verified": {"type": "boolean"},
+                                                      "parameters": {**PARAMETER_ROWS, "items": {
+                                                          **PARAMETER_ROWS["items"], "required": ["name"]}}}}}
 NAMES = {"type": "array", "items": {"type": "string"}}
 NOTICES = {**NAMES, "maxItems": 5}
 BRIEF_TOOL_FIELDS = {"name": {"type": "string"}, "description": {"type": "string"},
@@ -1344,6 +1351,8 @@ MODE_OFFER = {"mode_notice": {"type": "string", "maxLength": 600}, "mode_ticket"
               "mode_pending": {"type": "boolean"}}
 PENDING_TOOLS = {"type": "array", "items": {**TOOL_ROWS["items"], "properties": {
     **TOOL_ROWS["items"]["properties"], "task": {"type": "string"}, "oversize": {"const": True},
+    "extracted_from": {**NAMES, "minItems": 2, "maxItems": 2}, "state": BRIEF_TOOL_FIELDS["state"],
+    "verified": {"type": "boolean"},
     "scene_default": {"type": "array", "items": {"type": "object", "required": ["name", "line"]}},
     "size": {"type": "object", "required": ["characters", "lines", "longest_line"],
              "properties": {key: {"type": "integer"} for key in ("characters", "lines", "longest_line")}}}}}
@@ -1511,6 +1520,9 @@ def input_contract(model, schema, *, frozen, chat):
     if model is Tools and not chat:
         fields.pop("needs")
     if frozen:
+        if model is Code:
+            fields["single_use"]["description"] = ("Run once without saving. Name is optional. Incompatible with prepare "
+                                                   "or replaces. Ignored for probes.")
         if model is ReviewTools:
             fields.pop("retry", None)
         # Restore Pydantic's key order too. Clients cache the serialized declaration.
@@ -1565,7 +1577,9 @@ def input_contract(model, schema, *, frozen, chat):
                                             "model and never use literal element ids or coordinates. " + HELPER_NAMES)
         for key in ("description", "considered"):
             fields[key]["description"] += " (required unless probe: true)"
-        fields["name"]["description"] += " Optional with probe, single_use or replaces."
+        fields["name"]["description"] = ("Optional snake_case label for one run. Required as the save name with prepare. "
+                                         "Use a lowercase letter, then 2 to 63 lowercase letters, digits or _. "
+                                         "A name that exists is refused.")
         fields["description"]["description"] += " " + ASCII_RULE
         considered = fields["considered"]
         considered["maxItems"] = written_code.MAX_CONSIDERED
@@ -1743,6 +1757,7 @@ class MCPHost:
         self.route = built.route
         self.mode = options.confirm
         self.chat_approval = built.chat_approval
+        self.run_once_default = self.chat_approval or self.route == "delegate"
         self.helper_hints = not getattr(options, "no_chat_approval", False)
         self.guide_catalogue = self.helper_hints or self.route == "delegate"
         self.result_hints = self.guide_catalogue and self.helper_hints
@@ -1752,6 +1767,7 @@ class MCPHost:
         self.boards = WeakSet()
         self.monitor_slots.on_change = self.sync_boards
         self.saves = saving.Saves()
+        self.discovery = discovery.Discovery()
         self.review_every_call = getattr(options, "review_every_call", False)
         self.review_first = self.review_every_call or getattr(options, "review_first", False)
         self.mode_notice = MODE_NOTICE.replace(RUN_FIRST_NOTICE + " ", "") if self.review_first else MODE_NOTICE
@@ -1838,6 +1854,7 @@ class MCPHost:
                 state.board = board.Board(self.h.ports.clock.monotonic)
                 self.boards.add(state)
                 state.board.sync(state, self)
+            state.suggestions = state.board.suggestions if state.board else board.Suggestions()
             request = generalize.Request(self, state, None)
             with request.bound():
                 await request.recover()
@@ -2179,9 +2196,10 @@ class MCPHost:
                 description = DELEGATE_DESCRIPTIONS.get(model, description)
             if model is Code and not frozen:
                 schema["properties"]["code"]["description"] += " " + CODE_SIZE_ADVICE
-                description = description.replace(" Rules:", " " + REUSE_ADVICE + " Rules:", 1)
                 description = " ".join((CODE_SIZE_ADVICE, description, HELPER_DESCRIPTION, HELPER_NAMES,
                                         CODE_DEFAULTS, GUIDE_ADVICE))
+            elif model is Code:
+                description = description.replace(REUSE_ADVICE, SAVE_ADVICE_020)
             if model is Tools and not frozen:
                 subject = "task or needs" if self.chat_approval else "task"
                 description = description.replace("No model is asked", f"Only {subject} may ask a configured monitor")
@@ -2284,7 +2302,7 @@ class MCPHost:
             if self.chat_approval and model in (Mode, Status):
                 props.update(MODE_FIELDS)
             if not frozen and model is Code:
-                props.update(oversize={"const": True}, size={"type": "object"})
+                props.update(oversize={"const": True}, size={"type": "object"}, next_tools=NEXT_TOOLS)
             if not frozen and issubclass(model, ReviewTools):
                 props.update(retried=NAMES)
             if model is ChatReviewTools:
@@ -2359,6 +2377,8 @@ class MCPHost:
                 props["hint"] = {"type": "string"}
             if model is State:
                 output = {"type": "object", "properties": {
+                    "tool_changes": {"type": "array", "maxItems": 20, "items": {"type": "object"}},
+                    "next_tools": NEXT_TOOLS, "next": {"type": "string"},
                     "seq": {"type": "integer"}, "mode": {"type": "string"}, "more": {"type": "boolean"},
                     "calls": {"type": "array", "maxItems": 20}, "done": {"type": "array", "maxItems": 20},
                     "tools": {"type": "array"}, "gates": {"type": "object", "properties": {
@@ -2418,18 +2438,26 @@ class MCPHost:
                     scheduling = CodeSchedule if params.name == "harness_code" else Schedule
                     schedule = scheduling.model_validate({k: raw.pop(k) for k in scheduling.model_fields if k in raw})
                     if isinstance(schedule, CodeSchedule) and schedule.prepare:
-                        if raw.get("single_use") is True and not raw.get("probe"):
-                            raise ApiError(422, "invalid_args", "Do not combine single_use and prepare.")
                         if raw.get("probe") or raw.get("replaces") or not raw.get("name"):
                             raise ApiError(422, "invalid_args", "Prepare a new named tool without probe or replaces.")
                         schedule.wait = False
                     params = params.model_copy(update={"arguments": raw})
                     for key in schedule.after:
                         state.board.lookup(key)
-                    return await self.submit(ctx, params, schedule)
+                    reply = await self.submit(ctx, params, schedule)
+                    return self.with_suggestions(state, params, reply)
             except (ValidationError, ApiError) as exc:
                 return self.board_error(state, exc)
-        return await self.run_call(ctx, params, self.arrive(state, params, schedule))
+        reply = await self.run_call(ctx, params, self.arrive(state, params, schedule))
+        return self.with_suggestions(state, params, reply)
+
+    def with_suggestions(self, state, params, reply):
+        if (params.name == "harness_code" and state.suggestions and state.suggestions.for_code
+                and isinstance(reply, types.CallToolResult) and reply.structured_content):
+            result = reply.structured_content.copy()
+            state.suggestions.advise(result)
+            return self.response(result)
+        return reply
 
     def board_error(self, state, exc):
         if isinstance(exc, ValidationError):
@@ -2507,19 +2535,25 @@ class MCPHost:
         return types.CallToolResult(structured_content=result, is_error=result.get("state") == "error",
                                     content=[types.TextContent(text=line_json(result))])
 
+    def runs_once(self, args, prepare=False):
+        if self.run_once_default:
+            replaces = args.replaces if isinstance(args, Code) else args.get("replaces")
+            return replaces is None and not prepare
+        return args.single_use if isinstance(args, Code) else args.get("single_use") is True
+
     def arrive(self, state, params, schedule, handoff=None):
         if params.name in ("harness_status", "harness_decline"):
             return
         args = params.arguments or {}
         sid = args.get("session_id") if params.name not in ("harness_call", "harness_tools") else None
         tool = params.name
+        prepare = isinstance(schedule, CodeSchedule) and schedule.prepare
         if params.name == "harness_call":
             tool = "batch" if args.get("calls") else args.get("tool")
-        elif params.name == "harness_code" and not args.get("probe") and not args.get("single_use"):
+        elif params.name == "harness_code" and not args.get("probe") and not self.runs_once(args, prepare):
             tool = args.get("name") or args.get("replaces")
         call = Invocation(tool if isinstance(tool, str) and len(tool) <= 100 else params.name,
                           self.h.ports.clock.monotonic(), sid if isinstance(sid, str) and len(sid) <= 128 else None)
-        prepare = isinstance(schedule, CodeSchedule) and schedule.prepare
         call.lock = nullcontext() if prepare else self.call_lock(state, params)
         if params.name in ("harness_call", "harness_code", "harness_confirm"):
             if state.board:
@@ -2711,10 +2745,10 @@ class MCPHost:
             prepare = current and current.progress and current.progress.prepare
             if model is Call:
                 await self.wait_for_saves(state, supplied_args)
-            elif model is Code and supplied_args.get("single_use") is True:
+            elif model is Code and not self.run_once_default and self.runs_once(supplied_args):
                 if supplied_args.get("replaces") is not None:
                     raise ApiError(422, "invalid_args", "Do not combine single_use and replaces.")
-            elif model is Code and not prepare:
+            elif model is Code and not prepare and not self.runs_once(supplied_args):
                 names = {v.casefold() for v in (supplied_args.get("name"), supplied_args.get("replaces"))
                          if isinstance(v, str)}
                 await self.saves.wait(written_code.generalization.get(), names)
@@ -2851,7 +2885,7 @@ class MCPHost:
                     names = []
                     if isinstance(args, Call):
                         names = [entry.tool for entry in args.calls] if args.calls else [args.tool]
-                    elif type(args) is Code and not args.single_use:
+                    elif type(args) is Code and not self.runs_once(args, prepare):
                         names = [args.name or args.replaces]
                     if any(name and not self.grantable(None, name) for name in names):
                         raise ApiError(403, "excluded_tool", "The owner excludes this tool from unattended execution.")
@@ -3394,7 +3428,8 @@ class MCPHost:
                 self.saves.check(name, result)
 
     async def generalizing_choice(self, args, params):
-        if not isinstance(args, (Call, Code)) or isinstance(args, Probe) or isinstance(args, Code) and args.single_use:
+        if (not isinstance(args, (Call, Code)) or isinstance(args, Probe)
+                or isinstance(args, Code) and self.runs_once(args)):
             return
         work = written_code.generalization.get()
         work.proceed = args.on_generalizing == "proceed"
@@ -4802,7 +4837,7 @@ class MCPHost:
             if why != PENDING_WHY:
                 return "not_pending_review"
             try:
-                if await asyncio.to_thread(preparing.unused, self.h.ports.revit, tool):
+                if await asyncio.to_thread(preparing.unused, self.h.ports.revit, tool, include_extracted=True):
                     return "prepared_without_approval"
             except (OSError, ValueError, RecursionError):
                 return "not_pending_review"

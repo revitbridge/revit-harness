@@ -119,6 +119,7 @@ async def test_needs_filters_exclusions_for_current_mode(monitored, model):
             assert "create_wall" not in {row["name"] for row in brief(request)["catalogue"]}
 
 
+@pytest.mark.usefixtures("saving_cards")
 async def test_needs_includes_saving_tool(monitored, level_counts, monkeypatch):
     host = monitored()
     host.grants.add("*")
@@ -152,7 +153,8 @@ async def test_planning_guide_is_short_and_on_demand(server, model):
         assert "together" in guide["rules"][0]
         assert any("in order" in rule and "dependent work" in rule for rule in guide["rules"])
         assert any("prepare: true" in rule and "expect" in rule for rule in guide["rules"])
-        for word in ("needs", "prepare: true", "one storey", "wait: false", "after", "harness_state",
+        for word in ("needs", "prepare: true", "compare the storeys", "LevelElements", "CopyToLevel", "TopsNotAtALevel",
+                     "wait: false", "after", "harness_state",
                      "wait_s", "harness_result", "expect", "review_s", "write_s_per_entry", "synchronously",
                      "two or more", "write order", "second per entry", "built-in creating tools",
                      "do not spend the grant", "500"):

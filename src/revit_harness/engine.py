@@ -14,7 +14,7 @@ from revit_bridge.revit.capabilities import MethodUnavailable
 from revit_bridge.execution import document_info, snapshot_document
 from revit_bridge.spec.gate import GateError, confirmation_invalid
 
-from revit_harness import evolution, lean, lean_spec, placement_offsets, ports, profiles, template_review, write_batch, written_code
+from revit_harness import evolution, lean, lean_spec, placement_offsets, ports, profiles, run_history, template_review, write_batch, written_code
 from revit_harness.approval import check_prompt_size
 from revit_harness.batch_results import batch_data
 from revit_harness.cards import CodeSpec, OpenViewSpec, positive_zeros, single_card, validate_pack_spec
@@ -690,14 +690,26 @@ class Harness:
                 raise ApiError(409, "card_changed", "A different card is pending.")
             single_card(spec, {})
             check_prompt_size(spec, pack, self.ports.known_secrets(), structured=not session.model_card)
+            placements = placement_offsets.Placements() if isinstance(spec, CodeSpec) and spec.run_once else None
             with self.ports.writes.executing():
-                execution, read_version, before, _ = await self._execute(
-                    session, spec, pack, card[0], confirmed_by, on_write_start, audit=audit)
-            if isinstance(spec, CodeSpec) and execution.get("success") is True:
-                # Release the write token and observe the post-write document before the optional monitor request.
-                if spec.run_once:
+                execution, read_version, before, after = await self._execute(
+                    session, spec, pack, card[0], confirmed_by, on_write_start, audit=audit, placements=placements)
+            if isinstance(spec, CodeSpec) and spec.run_once:
+                if execution.get("success") is True:
                     execution["message"] = "Run once and not saved."
-                elif spec.generalizing:
+                if (work := written_code.generalization.get()) and work.host.run_once_default:
+                    deferred = work.host.asking.get().get("after")
+                    if execution_ok(execution) or deferred:
+                        try:
+                            history = self.ports.writes.history
+                            interval = history.interval(before, after) if before and before is not UNSUPPORTED else None
+                            row = run_history.example(spec, session.author_template, execution, report_identity(before, work.state),
+                                                      history.counts(*interval) if interval else None, placements.categories)
+                            await work.host.discovery.remember(work, row, spec, session.session_id, session.turns + 1, deferred)
+                        except Exception:
+                            work.host.output.diagnostic("Could not record the code example.")
+            elif isinstance(spec, CodeSpec) and execution.get("success") is True:
+                if spec.generalizing:
                     from revit_harness.generalize import RAN
                     execution.update(generalizing=spec.generalizing, message=RAN)
                     if work := written_code.generalization.get():

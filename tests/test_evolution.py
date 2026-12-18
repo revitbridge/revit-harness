@@ -168,6 +168,7 @@ async def test_replacement_with_fixed_targets_becomes_single_use(server, level_c
 
 
 @pytest.mark.parametrize("relation", ["same", "new", "extension", "reject", "bad_type", "different_name"])
+@pytest.mark.usefixtures("saving_cards")
 async def test_monitor_relations_use_same_gate(monitored, model, revit, level_counts, relation):
     host = monitored()
     port, path, folder = install(host)
@@ -207,7 +208,7 @@ async def test_monitor_relations_use_same_gate(monitored, model, revit, level_co
 
 
 async def test_english_threshold_and_source_query(server, compiling, revit):
-    host = server()
+    host = server(no_chat_approval=True)
     async with connect(host, accepting([])) as client:
         for bad in (dict(ARGS, description="说明 12345"), dict(ARGS, description="abcdefgh墙"),
                     dict(ARGS, parameters=[dict(ARGS["parameters"][0], description="标签"), ARGS["parameters"][1]])):
@@ -221,7 +222,7 @@ async def test_english_threshold_and_source_query(server, compiling, revit):
 
 
 async def test_change_history_records_quarantine_and_single_use(server, compiling, revit):
-    host = server()
+    host = server(no_chat_approval=True)
     original = revit.handler
     async with connect(host, accepting([])) as client:
         done = await call(client, "code", **DELETING)
@@ -277,6 +278,7 @@ async def test_discard_replacement_uses_last_kept_bytes(server, level_counts, pr
         assert host.user_review(NAME) == (None, True)
 
 
+@pytest.mark.usefixtures("saving_cards")
 async def test_considered_overrides_same_once_without_another_comparison(monitored, model, level_counts):
     host = monitored()
     port, path, folder = install(host)

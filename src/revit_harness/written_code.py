@@ -133,14 +133,13 @@ def _parameters(parameters, problems, *, client, extending):
     return parameters
 
 
-def arguments(args, *, client=False, infer=False, probe=False) -> dict:
+def arguments(args, *, client=False, infer=False, probe=False, run_once=False) -> dict:
     """The request with its shapes checked. ValueError names everything that is wrong at once,
     never a value, so one refusal is enough to fix the call."""
     if not isinstance(args, dict):
         raise ValueError("arguments must be a JSON object")
     problems = []
     replaces = args.get("replaces") if client else None
-    run_once = client and args.get("single_use") is True
     extending = replaces is not None or infer or run_once
     unknown = [key for key in args if key not in FIELDS and not (client and key in ("replaces", "single_use"))]
     required = ("task", "code") if probe else REQUIRED
@@ -165,7 +164,7 @@ def arguments(args, *, client=False, infer=False, probe=False) -> dict:
     elif client and isinstance(description, str) and not _english(description):
         problems.append("Write description in English (at least 90% of letters must be ASCII). "
                         "Keep the designer's original words in task")
-    parameters = _parameters(args.get("parameters"), problems, client=client, extending=extending)
+    parameters = _parameters(args.get("parameters"), problems, client=client, extending=extending and not run_once)
     expect = None
     if "expect" in args:
         try:
@@ -1361,11 +1360,13 @@ async def propose(args, session, *, fingerprint=None, document_id=None, stamp=No
     """Run the guard and the checks. A refusal is a tool result; success carries the card's event."""
     client = client_options is not None
     infer = client and getattr(current().models, "monitor_configured", False)
-    if client and args.get("single_use") and isinstance(name := args.get("name"), str):
+    work = generalization.get()
+    run_once = bool(client and work and work.host.runs_once(args, getattr(work, "prepare_check", None)))
+    if run_once and isinstance(name := args.get("name"), str):
         # Base helper names may also be invalid snake_case. Report the reservation first.
         if any(name.casefold() == helper.casefold() for helper in helpers.catalogue.latest):
             return _label_taken(name)
-    request = await asyncio.to_thread(arguments, args, client=client, infer=infer)
+    request = await asyncio.to_thread(arguments, args, client=client, infer=infer, run_once=run_once)
     if problem := _check_request(args):
         return problem
     for attempt in range(2):
@@ -1417,8 +1418,7 @@ async def _proposal(args, session, request, *, client_options, infer, fingerprin
         if sites:
             where = "; ".join(f"line {n} ({', '.join(values)})" for n, values in sites.items())
             return refused("scene_literal", f"Fixed scene targets on {where}. Use LevelByName, TypeByName, "
-                           "MaterialByName, a declared parameter or read the element in this code. "
-                           "For code that will not be used again, send single_use: true.")
+                           "MaterialByName, a declared parameter or read the element in this code.")
     active_replacement = bool(target and work and work.active(target))
     replacement, considered = None, set()
     if target is None and infer and not lineage and not run_once:
@@ -1493,6 +1493,7 @@ async def _proposal(args, session, request, *, client_options, infer, fingerprin
         return refused("invalid_spec", one_line("; ".join(e.message for e in errors), 600))
     session.author_template = request["code"] if request["template"] != request["code"] else None
     if run_once:
+        session.author_template = original
         return ToolOutcome({"accepted": True, "note": "Run once without saving a tool."}, spec_event=event)
     note = f"A successful run is saved as tool {request['name']}."
     if unattended_code.get() and not lineage:
@@ -1616,6 +1617,64 @@ async def _parameterize(revit, spec, *, dropped, author_template=None, offsets=N
     return candidate, single_use, details, offsets
 
 
+def unit_note(units):
+    return (f"This tool fixes the number of {units} units. "
+            "For a model with another number it cannot be used; a tool for one unit, called once per unit, can.")
+
+
+def install(store, registry, saved, task, result, *, fixed, offsets, size, defaults, units, document_id,
+            job=None, prepare_check=None, extracted_from=None, verified=True):
+    """Publish one new pack and its pending review under the registry and pack locks."""
+    if name_taken(store, saved.name):
+        raise ValueError(f"a tool named {saved.name} exists now")
+    if extracted_from:
+        if any(r["name"].casefold() == saved.name.casefold() for r in registry.pending(strict=True)):
+            raise ValueError("Tool name is pending")
+    if job:
+        job.commit()
+    if registry is not None:
+        registry.untrust(saved.name)  # a fresh pack must not inherit an old keep of the same template
+        registry.mark_single_use(saved.name, saved.code_template if fixed else None, uses=saved.uses)
+    extra = {"uses": saved.uses} if saved.uses else {}
+    if offsets is not None and isinstance(store, LocalToolStore):
+        extra["brace_escapes"] = offsets
+    store.solidify(name=saved.name, code=saved.code_template, description=saved.description,
+                   parameters=deepcopy(saved.parameters), source_query=task, **extra)
+    if fixed:
+        result["single_use"] = True
+    if registry is not None:
+        fields = dict(name=saved.name, description=saved.description, task=task,
+                      code=saved.code_template, uses=saved.uses, single_use=fixed, locked=True, size=size,
+                      scene_default=defaults, fixed_units=units,
+                      document_id=None if prepare_check else document_id)
+        if extracted_from:
+            fields.update(extracted_from=extracted_from, verified=verified)
+        if prepare_check:
+            fields["prepared"] = True
+        try:
+            registry.add(**fields)
+        except Exception:
+            try:
+                registry.add(**fields)
+            except Exception:
+                # Roll back only this fresh user file under the same review and pack locks.
+                origin, path = pack_origin(store, saved.name)
+                if (origin == "user" and path and not path.is_symlink()
+                        and path.resolve().parent == store.user_dir.resolve()
+                        and (installed := store.load(saved.name))
+                        and installed.code_template == saved.code_template
+                        and getattr(installed, "uses", {}) == saved.uses):
+                    path.unlink()
+                    if fixed:
+                        registry.mark_single_use(saved.name, None)
+                raise
+        result["saved"] = True
+        result["review"] = "pending"
+        if fixed or size or job and job.evidence_id:
+            return evolution.file_stamp(store.path_of(saved.name), "1.0.0")
+    result["saved"] = True
+
+
 async def save(revit, spec: CodeSpec, *, execution=None, probes=(), author_template=None, job=None,
                document_id=None, **options) -> dict:
     """Save code that ran as a user tool and list it for the designer's review. Never raises:
@@ -1663,52 +1722,8 @@ async def save(revit, spec: CodeSpec, *, execution=None, probes=(), author_templ
                                           scene_default=defaults, before_publish=job.commit if job else None,
                                           document_id=document_id)
         with (registry.file.locked(required=True) if registry else nullcontext()), pack_lock(store, saved.name):
-            return install(store, fixed)
-
-    def install(store, fixed):
-        if name_taken(store, saved.name):
-            raise ValueError(f"a tool named {saved.name} exists now")
-        if job:
-            job.commit()
-        if registry is not None:
-            registry.untrust(saved.name)  # a fresh pack must not inherit an old keep of the same template
-            registry.mark_single_use(saved.name, saved.code_template if fixed else None, uses=saved.uses)
-        extra = {"uses": saved.uses} if saved.uses else {}
-        if offsets is not None and isinstance(store, LocalToolStore):
-            extra["brace_escapes"] = offsets
-        store.solidify(name=saved.name, code=saved.code_template, description=saved.description,
-                       parameters=deepcopy(saved.parameters), source_query=spec.task, **extra)
-        if fixed:
-            result["single_use"] = True
-        if registry is not None:
-            fields = dict(name=saved.name, description=saved.description, task=spec.task,
-                          code=saved.code_template, uses=saved.uses, single_use=fixed, locked=True, size=size,
-                          scene_default=defaults, fixed_units=units,
-                          document_id=None if prepare_check else document_id)
-            if prepare_check:
-                fields["prepared"] = True
-            try:
-                registry.add(**fields)
-            except Exception:
-                try:
-                    registry.add(**fields)
-                except Exception:
-                    # Roll back only this fresh user file under the same review and pack locks.
-                    origin, path = pack_origin(store, saved.name)
-                    if (origin == "user" and path and not path.is_symlink()
-                            and path.resolve().parent == store.user_dir.resolve()
-                            and (installed := store.load(saved.name))
-                            and installed.code_template == saved.code_template
-                            and getattr(installed, "uses", {}) == saved.uses):
-                        path.unlink()
-                        if fixed:
-                            registry.mark_single_use(saved.name, None)
-                    raise
-            result["saved"] = True
-            result["review"] = "pending"
-            if fixed or size or job and job.evidence_id:
-                return evolution.file_stamp(store.path_of(saved.name), "1.0.0")
-        result["saved"] = True
+            return install(store, registry, saved, spec.task, result, fixed=fixed, offsets=offsets, size=size,
+                           defaults=defaults, units=units, document_id=document_id, job=job, prepare_check=prepare_check)
 
     stamp = None
     try:
@@ -1726,8 +1741,7 @@ async def save(revit, spec: CodeSpec, *, execution=None, probes=(), author_templ
     if defaults:
         result["scene_default"] = defaults
     if units:
-        result.update(fixed_units=units, note=f"This tool fixes the number of {units} units. "
-                      "For a model with another number it cannot be used; a tool for one unit, called once per unit, can.")
+        result.update(fixed_units=units, note=unit_note(units))
     if job and stamp and job.evidence_id and outcome in ("applied", "nothing_to_add"):
         await job.remember(spec, stamp)
     elif job and stamp and job.after:

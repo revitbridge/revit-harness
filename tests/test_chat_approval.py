@@ -124,7 +124,9 @@ async def test_only_the_owner_can_disable_the_chat_protocol(server, capsys):
             assert enabled[name].input_schema == tool.input_schema
             description = enabled[name].description
             if name == "harness_code":
-                for addition in (mcp_server.HELPER_DESCRIPTION, mcp_server.CODE_SIZE_ADVICE, mcp_server.REUSE_ADVICE):
+                assert mcp_server.REUSE_ADVICE in description
+                description = description.replace(mcp_server.REUSE_ADVICE, mcp_server.SAVE_ADVICE_020)
+                for addition in (mcp_server.HELPER_DESCRIPTION, mcp_server.CODE_SIZE_ADVICE):
                     assert addition in description
                     description = description.replace(addition + " ", "")
             if name == "harness_call":
@@ -534,7 +536,7 @@ async def test_batch_uses_one_chat_approval_without_charging_or_renewing_a_grant
 
 
 @pytest.mark.parametrize("args", [ARGS, DELETING], ids=["ordinary", "careful"])
-async def test_whole_checked_code_approved_once_then_saved(server, compiling, revit, args):
+async def test_whole_checked_code_approved_once_then_recorded(server, compiling, revit, args):
     host = server()
     async with connect(host) as client:
         result = await call(client, "code", **args)
@@ -542,8 +544,8 @@ async def test_whole_checked_code_approved_once_then_saved(server, compiling, re
         assert len(checked(revit)) == 1 and not ran(revit)
         assert args["name"] in result["text"] and "  3: return " in result["text"]
         done = await call(client, "confirm", **ids, designer_reply="Run this once")
-        assert done["execution"]["success"] and done["new_tools"][0]["name"] == args["name"]
-        assert done["chat_approved"] and "harness_review_tools" in done["next"]
+        assert done["execution"]["success"] and "new_tools" not in done
+        assert done["chat_approved"] and "harness_review_tools" not in done.get("next", "")
     assert len(ran(revit)) == 1 and identities() == [CHAT]
     assert not host.grants and not host.agent_reviewed and not host.granted_runs
 

@@ -105,6 +105,8 @@ The suite runs in parallel worker processes. Add `-n 0` to run one test in a sin
   have compile checks only. The `SlabRegions` helper check and two
   runs yielding seven slabs passed on Revit 2026.5. By owner decision retain
   `status: experimental` for `SlabRegions` and `BoundaryOffsetsMm`.
+  The `LevelElements`, `CopyToLevel` and `TopsNotAtALevel` checks passed on
+  Revit 2026. Compare a level's document with `Equals`, never by reference.
 
 ## Hard constraints
 
@@ -406,13 +408,37 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   saved row regardless of parameter count. Include numeric defaults used
   as IDs there. Keep the digest in `single_use_tools.json` and omit these
   tools from duplicates except during active generalization.
-  Use `harness_code` with `single_use: true` for whole stages and save only repeating units.
-  This option (`run_once` internally) makes the name optional, skips relation and all saving work,
-  and preserves description, considered, duplicate, review, compile, approval, grant, expect and evidence rules.
+  New `harness_code` writes run once with an optional label, skipping relation and saving.
+  Ignore `single_use` on this path and preserve preparation and replacement.
+  On the 0.2.0 protocol, save by default and honor `single_use: true` for a one-off write without discovery.
+  Keep description, considered, duplicate, review, compile, approval, grant, expect and evidence rules.
   Use `run_once_<digest>` as the identity and show any supplied name only as `label` on the card and report row.
   Refuse installed, pending, helper and hidden names with `name_taken`.
   For a taken one-off label, suggest omitting or changing the name. Keep the hidden-name message unchanged.
-  Reject combinations with prepare or replaces and ignore the option on probes.
+  Append redacted rows to `harness/run_history.jsonl` under the registry lock.
+  Skip rows above 80,000 JSON characters with `history_skipped` and reason `too_large`.
+  Above 260 rows, compact to the newest 200 valid rows.
+  Read candidates on a worker thread outside the lock.
+  Record run-first writes immediately and compare them only after clean approval.
+  Mark unapproved or problem runs `rejected` and exclude them from both sides of discovery.
+  After the reply, `discovery.py` uses background monitor slots to compare up to three earlier runs
+  and three user tools across documents in this data folder.
+  Serialize discovery per host and report drops beyond five waiting jobs.
+  Give `compare` one base deadline and `extract` three.
+  The owner's `--no-generalize` disables both operations and background rewrites.
+  If the newer match created nothing, report `extract_skipped` with reason `nothing_created`.
+  Check the pack, scene literals, sandbox and compilation, then verify defaults with confirmed rollback
+  on the matching open document, requiring a positive delta for each observed created category.
+  Allow one repair and apply the usual stop on uncertain rollback.
+  Mark both examples, record `extracted_from` on the pending tool and review its first call normally.
+  With another document open, save with `verified: false` on the pending row, `extracted` event
+  and `next_tools` entry and request `expect` on the first call.
+  Report discovery in `tool_changes` and suggest each tool once per connection on each of
+  `harness_state` and `harness_code` via `next_tools`.
+  For identical storeys, check one, copy with `LevelElements` and `CopyToLevel`, adjust differences
+  and check `TopsNotAtALevel` on the top storey. Apply the same offset notices to copies.
+  Reject levels, grids and views before copying. Translate by the difference in `ProjectElevation`
+  between existing levels, regenerate and throw if any copy references the wrong base or reference level.
   Record `fixed_units` on save when three or more final parameter names differ only in one digit run.
   Replace that run with N, show it at every catalogue detail level and explain the reuse limit in `tool_changes`.
   Omit `fixed_units` from the monitor's `select` catalogue.
@@ -643,7 +669,7 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   (`mm`, `m` or `feet`). Every written default is the agent's.
   Merge pack and argument problems
   before comparing with installed code. Keep bridge metadata out of writer inputs.
-  Accept `replaces` for an installed user tool with `expect`. Otherwise
+  Accept `replaces` for an installed user tool with `expect`. For other save proposals,
   compare descriptions to descriptions and tasks to `source_query` with
   BM25 including CJK bigrams. Send similar user tools' parameters and
   bodies to a configured monitor. A reason in `considered` takes that
@@ -775,7 +801,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   With chat approval expose `harness_state` from connection memory only.
   Return at most 3,000 JSON characters, prioritizing the first 20 open
   calls, recently changed tools and the latest 20 of 50 completion summaries.
-  Include only names, progress, counts, verdicts and identifiers on rows.
+  Limit progress rows to names, progress, counts, verdicts and identifiers.
+  Tool suggestions include descriptions and parameters, using parameter names alone when space is tight.
   Keep the latest 200 samples per stage and the 100 most recently changed tools.
   Show connection medians in `gates.write_s_per_entry` after a spent write
   and `gates.review_s` after three card reviews. Include `review_waited_s`

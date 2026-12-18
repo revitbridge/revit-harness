@@ -130,6 +130,7 @@ async def test_roles_budget_first_derived_and_plain_write(monitored, model, tmp_
 
 
 @pytest.mark.parametrize("args", [ARGS, DELETING])
+@pytest.mark.usefixtures("saving_cards")
 async def test_review_whole_code(monitored, model, level_counts, revit, args):
     host = monitored()
     host.grants.add("*")
@@ -362,6 +363,7 @@ async def test_live_chat_stream_reschedules_the_asyncio_timeout(monitored, model
     assert not cause and answer.verdict == "approve" and len(host.trace.rows) == 1
 
 
+@pytest.mark.usefixtures("saving_cards")
 async def test_approval_usage_separates_timed_out_save_mapping(monitored, model, level_counts, revit):
     host = monitored(no_generalize=True)
     host.grants.add("*")

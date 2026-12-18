@@ -61,8 +61,9 @@ async def test_new_columns_notice(monitored, revit, model, level_counts, top, li
 
 async def test_user_tool_and_one_off_offsets(server, revit, level_counts):
     reads = placements(revit)
-    async with connect(server(), accepting([])) as client:
+    async with connect(server(no_chat_approval=True), accepting([])) as client:
         await publication(client, await call(client, "code", **ARGS))
+    async with connect(server(), accepting([])) as client:
         for params, expected in [({"factor": 2500}, []), ({"factor": 2}, [MESSAGE])]:
             done = await call(client, "call", tool=ARGS["name"], params=params)
             assert done.get("notices", []) == expected, done
@@ -80,6 +81,7 @@ async def test_builtin_never_reads_offsets(server, revit):
     assert "matching offset" in monitor.REVIEW and "top constraint" in monitor.REVIEW
 
 
+@pytest.mark.usefixtures("saving_cards")
 async def test_batch_checks_newest_additions_once_after_last_write(monitored, revit, level_counts, model):
     revit.document_changes = True
     host = monitored()
@@ -113,6 +115,7 @@ async def test_batch_checks_newest_additions_once_after_last_write(monitored, re
         assert "notices" not in runs[-2] and runs[-1]["notices"] == [notice]
 
 
+@pytest.mark.usefixtures("saving_cards")
 async def test_batch_suppresses_literals_from_entries_without_additions(monitored, revit, level_counts, model):
     reads = placements(revit)
     host = monitored()

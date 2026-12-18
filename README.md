@@ -712,8 +712,8 @@ preconditions directly from the receipt.
 When no installed tool can do a request, the harness can run C# written for it.
 The planner or its configured coder calls the internal `write_code`
 function. An MCP client can call `harness_code` with code its own agent wrote.
-Both give a task, the code, optional parameters, a snake_case name and a
-description for the tool the code is saved as, and `considered`: the installed
+Both give a task, the code, optional parameters, a description and
+`considered`, which lists the installed
 tools the author looked at, each as `tool_name: why it does not fit` with a
 reason of at least 20 characters. Give up to 20 entries of at most 400
 characters each. Omit the name for an extension with `replaces`. Include
@@ -721,16 +721,44 @@ characters each. Omit the name for an extension with `replaces`. Include
 grants, project grants or autonomy. Only submissions with `expect` can
 queue a background rewrite.
 
-Save a tool for the smallest unit that repeats, such as one storey, bay
-or table of rows. Pass the unit as parameters and call it once per unit.
-For a whole stage of one building, use `harness_code` with `single_use: true`.
-The run uses a generated `run_once_<digest>` identity. An optional `name`
+By default, new `harness_code` writes run once and ignore the compatibility input `single_use`.
+The run uses a generated `run_once_<digest>` identity. An optional snake_case `name`
 appears as a `label` on the card and report row. Installed, pending, hidden
 and helper names are reserved. Supply `description` and `considered` as usual.
 The same duplicate, compile, approval, review and `expect` checks apply.
-The harness skips the scene literal check, relation, parameterization,
-publication and rewrite. The receipt and report remain available.
-Do not combine this option with `prepare: true` or `replaces`. Probes ignore it.
+The harness skips the scene literal refusal, relation and parameterization for this run.
+Use `prepare: true` to check and publish a named tool in advance, or `replaces` to
+extend a user tool. The planner's `write_code` and the direct `--no-chat-approval`
+protocol still save successful named writes. On that older protocol, `single_use: true`
+runs code once without saving or discovery. The name is optional for that call.
+
+The harness appends redacted code and parameter values to `<data>/harness/run_history.jsonl`.
+It skips rows over 80,000 JSON characters and trims the file to the newest 200 valid
+rows when it exceeds 260. A run that precedes its review enters history immediately.
+Only approval without a reported problem makes it eligible for discovery. After the reply, a configured
+monitor compares the new example with similar runs and user tools in this data
+folder, including work in other documents. When two runs do the same work, the
+monitor proposes a template with the newer example's defaults. The harness checks
+the template and, when that document is open, runs it with rollback to verify
+that it creates at least one element in each observed category. A failed check
+allows one repair. An uncertain rollback stops background checks.
+If the newer example created nothing, the harness skips extraction.
+If another document is open, the pending tool, `extracted` event and `next_tools`
+entry show `verified: false`. Supply `expect` on the first call.
+The owner can disable background rewrites, `compare` and `extract` with `mcp --no-generalize`.
+
+Look for `extracted`, `repeat_seen` or failure events in `tool_changes` on
+`harness_state` and `harness_status`. Both the board and the next `harness_code`
+reply suggest the tool once in `next_tools`. Call it with `harness_call` and
+`expect` for the next unit. Extracted tools await designer review and the
+first call gets the usual review for new tools.
+
+Before building, compare the storeys. Build and check one of each repeated
+layout. Use `LevelElements` to collect its elements and `CopyToLevel` to copy
+them together to an existing level. Levels, grids and views cannot be copied.
+The helper checks level assignments after regeneration and throws on a mismatch
+so the transaction can roll back. Adjust room names, numbers and any other differences. Check
+`TopsNotAtALevel` on the highest storey and report which storeys were copied.
 
 For `harness_code`, use English for tool and parameter descriptions
 (at least 90% of letters must be ASCII). Give up to 20 parameters, each
@@ -1086,7 +1114,7 @@ Before any card the harness checks, in this order:
    The duplicate guard checks names and identical code with whitespace
    collapsed. It ranks descriptions against descriptions and tasks against
    saved queries using BM25, including adjacent Chinese character pairs.
-   A monitor can judge a candidate `same`, `new` or `extension`. For `same`
+   For save proposals a monitor can judge a candidate `same`, `new` or `extension`. For `same`
    use the existing tool or explain in `considered` why it cannot do the job.
    `new` accounts for the compared tools. A suggested extension that fails
    the compatibility checks can proceed under its own new name.

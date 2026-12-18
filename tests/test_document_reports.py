@@ -71,6 +71,7 @@ async def save_first_tool(client, model):
     assert (await publication(client, await call(client, "confirm", **ids, **AUTO)))["saved"]
 
 
+@pytest.mark.usefixtures("saving_cards")
 async def test_report_identity_survives_reopen(monitored, revit, model, level_counts):
     revit.document_changes = True
     revit.path_hash = "file-hash"
@@ -98,6 +99,7 @@ async def test_report_identity_survives_reopen(monitored, revit, model, level_co
 
 
 @pytest.mark.parametrize("switch", ["document", "bridge"])
+@pytest.mark.usefixtures("saving_cards")
 async def test_unsaved_documents_need_both_ids(monitored, revit, model, level_counts, switch):
     revit.document_changes = True
     revit.path_hash = ""
@@ -118,6 +120,7 @@ async def test_unsaved_documents_need_both_ids(monitored, revit, model, level_co
 
 
 @pytest.mark.parametrize("first_seen", ["status", "write"])
+@pytest.mark.usefixtures("saving_cards")
 async def test_first_save_unites_rows_and_pending_tool(monitored, revit, model, level_counts, first_seen):
     revit.document_changes = True
     revit.path_hash = ""
@@ -152,6 +155,7 @@ async def test_first_save_unites_rows_and_pending_tool(monitored, revit, model, 
 
 
 @pytest.mark.parametrize("failure", ["unsupported", "command", "observe"])
+@pytest.mark.usefixtures("saving_cards")
 async def test_unreadable_prewrite_header_leaves_no_identity(monitored, revit, model, level_counts, failure, monkeypatch):
     revit.document_changes = failure != "unsupported"
     revit.path_hash = "file-A"
@@ -312,6 +316,7 @@ async def test_first_save_seen_by_another_connection(server, revit):
             assert status["unattended_report"]["other_documents"] == {"documents": 1, "actions": 1}
 
 
+@pytest.mark.usefixtures("saving_cards")
 async def test_switch_document_and_return(monitored, revit, model, level_counts, monkeypatch):
     revit.document_changes = True
     model.turns.append(reply(**APPROVE))
@@ -369,6 +374,7 @@ def test_document_windows_counters_and_unknown_rows():
     assert state.report(None)["older"] == 116
 
 
+@pytest.mark.usefixtures("saving_cards")
 async def test_brief_report_size_and_full_history(monitored, conversations, level_counts, revit, model):
     host = monitored()
     revit.document_changes = True
@@ -448,5 +454,10 @@ async def test_status_contracts_and_report_instruction(server, enabled):
         session_fields = status.output_schema["oneOf"][1]["properties"]
         assert "tools_to_review" not in session_fields or session_fields["tools_to_review"]["items"] == fields["tools_to_review"]["items"]
         assert tools["harness_code"].input_schema["properties"]["single_use"]["default"] is False
-        assert ("Save a tool only for a unit that repeats" in tools["harness_code"].description) == enabled
+        code = tools["harness_code"]
+        assert ("New code runs once." in code.description) == enabled
+        assert ("A successful run is saved" in code.description) != enabled
+        if enabled:
+            assert code.input_schema["properties"]["single_use"]["description"] == (
+                "No effect: new code runs once and the harness decides what becomes a tool.")
         assert "report: 'full'" in mcp_server.REPORT_NEXT

@@ -233,6 +233,7 @@ async def test_careful_builtin_refused_in_unattended_batch(monitored, model, wal
 
 
 @pytest.mark.parametrize("kind", ["user", "owner"])
+@pytest.mark.usefixtures("saving_cards")
 async def test_whole_unattended_batch_review(monitored, model, level_counts, kind):
     host = monitored(review_every_call=kind == "owner")
     async with connect(host) as client:

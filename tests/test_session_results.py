@@ -528,7 +528,7 @@ def test_the_instructions_hold_the_six_rules_and_stay_short(chat):
     approval = (("first tool call", "mode_notice", "harness_mode", "mode_ticket", "Answer once",
                  "ask_in_chat", "ask_options", "designer_reply", "never answer for the designer",
                  "Leave tools pending unattended", "autonomy_ready", "report every assumption", "use harness_code",
-                 "only for unmapped sentences", "saves a new tool. Continue.", "call harness_review_tools once") if chat else
+                 "only for unmapped sentences", "Before building, compare the storeys.", "call harness_review_tools once") if chat else
                 ("Never ask the designer in chat to confirm", "typed confirmation", "covers later runs",
                  "submit code with harness_code", "only for a sentence you cannot map", "saves the code as a new tool",
                  "do not stop to report it", "call harness_review_tools once before your final summary"))
@@ -580,9 +580,11 @@ async def test_results_carry_the_next_step(server, model, opt_out):
         assert none["no_tool_fits"] is True and none["next"] == mcp_server.NEXT_NO_PLANNER
         done = await call(client, "code", **ARGS)
         expected = "Keep working; call harness_review_tools once before your final summary."
-        if not opt_out:
-            expected += " Report in text and draw no picture unless asked."
-        assert done["execution"]["success"] and done["new_tools"] and done["next"] == expected
+        assert done["execution"]["success"]
+        if opt_out:
+            assert done["new_tools"] and done["next"] == expected
+        else:
+            assert "new_tools" not in done and "harness_review_tools" not in done.get("next", "")
         assert "next" not in await call(client, "status")
         tools = await client.list_tools()
         schema = next(tool for tool in tools.tools if tool.name == "harness_request").output_schema

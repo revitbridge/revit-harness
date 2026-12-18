@@ -209,8 +209,7 @@ async def test_coordinate_hint_only_for_flagged_template(server, compiling, revi
     async with connect(server()) as client:
         result = await call(client, "code", **args)
         if not probe and "1, 2, 3" not in literal:
-            assert result["code"] == "scene_literal" and not checked(revit)
-            return
+            assert result["card"]["spec"]["run_once"]
         assert result["state"] == ("answered" if probe else "card"), result
         if "7100" in literal:
             assert result["hint"] == mcp_server.COORDINATE_HINT and GUIDE.name in result["hint"]

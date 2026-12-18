@@ -12,7 +12,7 @@ from tests.test_late_forms import conversations
 from tests.test_mcp_server import anyio_backend, connect, server
 from tests.test_monitor import APPROVE, REJECT, brief, monitored, reply
 from tests.test_parameterize import param
-from tests.test_template_review import approve_code
+from tests.test_extraction import idle
 from tests.test_write_code import (
     ARGS, LEVEL_DELETED, LEVELS_UNCHANGED, call, checked, compiling, level_counts, publication, ran,
 )
@@ -44,19 +44,25 @@ async def test_run_once_keeps_installed_failure_and_review(monitored, model, lev
     name = "place_columns"
     entry = dict(tool=name, params={}, expect=LEVELS_UNCHANGED)
     async with connect(host, accepting([])) as client:
-        await publication(client, await approve_code(client, model, args=dict(ARGS, name=name)))
+        host.h.ports.revit.store.solidify(name=name, code=ARGS["code"], parameters=ARGS["parameters"],
+                                         description=ARGS["description"])
+        host.h.ports.revit.new_tools.add(name=name, code=ARGS["code"], task=ARGS["task"],
+                                        description=ARGS["description"])
+        model.turns.append(reply(**APPROVE))
+        assert (await call(client, "call", **entry))["monitor_reviewed"]
         failed = await call(client, "call", **dict(entry, expect=LEVEL_DELETED))
         assert failed["code"] == "expect_mismatch" and failed["monitor"] == "template_approved"
         original = host.previous_failures[name, revit.document_id]
-        model.turns.extend([reply(**APPROVE)] * 2)
+        model.turns.extend([reply(**APPROVE), reply(match=None, why="Different action."), reply(**APPROVE)])
         once = await call(client, "code", **dict(ONCE, single_use=True, name="stage_one",
                           considered=[*ARGS["considered"], "place_columns: This checks a different point."]))
         assert once.get("execution", {}).get("success"), once
         assert host.previous_failures[name, revit.document_id] == original
         row = (await call(client, "status"))["unattended_report"]["runs"][-1]
-        review = brief(model.requests[-1])
+        review = brief(model.requests[1])
         assert row["tool"].startswith("run_once_") and row["label"] == "stage_one"
         assert review["tool"] == row["tool"] and "stage_one" not in str(review)
+        await idle(host)
         reviewed = await call(client, "call", **entry)
         assert reviewed["monitor_reviewed"] and brief(model.requests[-1])["previous_failure"]
 
@@ -117,7 +123,7 @@ async def test_run_once_keeps_review_and_evidence_only(monitored, model, revit, 
     request = {k: v for k, v in ONCE.items() if k != "name"}
     request["considered"] = [*ARGS["considered"], "another_stage: This reads a different point entirely.",
                              "delete_elements: No elements are deleted here."]
-    model.turns.append(reply(**APPROVE))
+    model.turns.extend([reply(**APPROVE), reply(match=None, why="Different action.")])
     async with connect(host) as client:
         await unattended(client)
         card = await call(client, "code", **request, single_use=True)
@@ -133,26 +139,51 @@ async def test_run_once_keeps_review_and_evidence_only(monitored, model, revit, 
         assert row["task"] == ARGS["task"] and row["checks"] == receipt["checks"]
         assert [r["name"] for r in status["tools_to_review"]] == ["another_stage"]
         assert not status["tool_changes"] and not host.saves.active
-    review, = map(brief, model.requests)
+    review = brief(model.requests[0])
+    assert all(brief(r)["operation"] == "compare" for r in model.requests[1:])
     assert review["operation"] == "review" and not review["saving_as_tool"] and not review["single_use"]
     assert port.new_tools.file.path.read_bytes() == registry
     assert {p: p.read_bytes() for p in port.store.user_dir.iterdir()} == files
 
 
-async def test_scene_literal_advice_and_probe(monitored, compiling):
-    async with connect(monitored()) as client:
-        refused = await call(client, "code", **ONCE)
-        assert refused["code"] == "scene_literal" and refused["text"].endswith(
-            "For code that will not be used again, send single_use: true.")
+@pytest.mark.parametrize("fields", [{}, {"single_use": False}, {"single_use": True}])
+async def test_new_code_runs_once_by_default(monitored, level_counts, model, fields):
+    host = monitored()
+    async with connect(host, accepting([])) as client:
+        request = {k: v for k, v in ONCE.items() if k != "name"}
+        done = await call(client, "code", **request, **fields)
+        assert done.get("execution", {}).get("success") and "saved_tool" not in done["execution"], done
+        assert not host.h.ports.revit.new_tools.pending() and not host.saves.active and not model.requests
         assert (await call(client, "code", task="Inspect", code=BODY, probe=True, single_use=True,
                            replaces="ignored"))["rolled_back"]
 
 
 @pytest.mark.parametrize("field", ["prepare", "replaces"])
-async def test_run_once_conflicts(monitored, field):
-    async with connect(monitored()) as client:
+async def test_single_use_does_not_override_saves(monitored, field, compiling):
+    host = monitored()
+    host.grants.add("*")
+    async with connect(host, accepting([])) as client:
         error = await call(client, "code", **ONCE, single_use=True, **{field: True if field == "prepare" else "other"})
-        assert error["code"] == "invalid_args" and "single_use" in error["text"] and field in error["text"]
+        if field == "prepare":
+            error = await call(client, "result", id=error["id"], wait_s=3)
+        assert error["code"] == "scene_literal" and "single_use" not in error["text"], error
+
+
+@pytest.mark.parametrize("single_use", [False, True])
+async def test_legacy_code_saves_without_discovery(monitored, model, level_counts, single_use):
+    host = monitored(no_chat_approval=True)
+    async with connect(host, accepting([])) as client:
+        if single_use:
+            request = {k: v for k, v in ONCE.items() if k != "name"}
+            result = await call(client, "code", **request, single_use=True)
+            assert result.get("execution", {}).get("success"), result
+            assert "saved_tool" not in result["execution"] and not host.h.ports.revit.new_tools.pending()
+            refused = await call(client, "code", **ONCE, single_use=True, replaces="other")
+            assert refused["code"] == "invalid_args" and "single_use and replaces" in refused["text"]
+        else:
+            result = await call(client, "code", **ARGS, single_use=False)
+            assert (await publication(client, result))["saved"]
+    assert not model.requests and not host.h.ports.revit.new_tools.file.path.with_name("run_history.jsonl").exists()
 
 
 async def test_run_once_still_checks_installed_body(monitored, model, compiling):
@@ -165,11 +196,11 @@ async def test_run_once_still_checks_installed_body(monitored, model, compiling)
 
 def test_repeating_unit_advice():
     guide = guides.catalogue["planning"]
-    assert any(rule.startswith("Write each tool once") and "Send whole-stage code with single_use: true." in rule
-               for rule in guide.rules)
+    assert "Before building, compare the storeys." in " ".join(guide.rules)
+    assert all(name in " ".join(guide.rules) for name in ("LevelElements", "CopyToLevel", "TopsNotAtALevel"))
     for name in ("CLAUDE.md", "README.md", "CHANGELOG.md"):
         text = (Path(__file__).parents[1] / name).read_text(encoding="utf-8")
-        for term in ("single_use: true", "fixed_units", "report: 'full'", "other_documents", "notices"):
+        for term in ("run_history.jsonl", "next_tools", "CopyToLevel", "fixed_units", "report: 'full'", "other_documents", "notices"):
             assert term in text, (name, term)
 
 
@@ -188,7 +219,7 @@ def test_fixed_units(names, expected):
 
 @pytest.mark.parametrize("declared", [True, False])
 async def test_fixed_units_on_publication(monitored, model, compiling, declared):
-    host = monitored()
+    host = monitored(no_chat_approval=True)
     names = [f"floor_{i}_height" for i in range(1, 4)]
     params = [dict(name=n, type="int", default=200 + i) for i, n in enumerate(names)]
     values = ["{" + n + "}" for n in names] if declared else [str(p["default"]) for p in params]

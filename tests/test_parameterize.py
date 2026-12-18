@@ -55,6 +55,7 @@ def test_token_equality_ignores_only_between_token_whitespace():
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("route", ["personal", "grant", "autonomy"])
+@pytest.mark.usefixtures("saving_cards")
 async def test_rendered_defaults_are_the_only_executed_body(monitored, model, revit, level_counts, route):
     host = monitored()
     if route == "grant":
@@ -104,7 +105,7 @@ async def test_rendered_defaults_are_the_only_executed_body(monitored, model, re
 
 @pytest.mark.anyio
 async def test_save_mapping_recovers_on_one_retry_without_replaying_write(monitored, model, compiling, revit):
-    host = monitored(monitor_budget=.1)
+    host = monitored(no_chat_approval=True, monitor_budget=.1)
     model.turns.extend([{"hang": True}, reply(parameters=PARAMS, leave=[])])
     async with connect(host, accepting([])) as client:
         done = await call(client, "code", **REQUEST)
@@ -119,7 +120,7 @@ async def test_save_mapping_recovers_on_one_retry_without_replaying_write(monito
                                   "bad_index", "missing", "non_english", "secret", "unavailable", "compile",
                                   "token_change", "sandbox", "over_limit", "timeout"])
 async def test_invalid_mapping_is_discarded_whole(monitored, model, compiling, revit, monkeypatch, kind):
-    host = monitored(monitor_budget=.08 if kind == "timeout" else 20)
+    host = monitored(no_chat_approval=True, monitor_budget=.08 if kind == "timeout" else 20)
     params = list(PARAMS)
     if kind == "mixed":
         params[4:] = [param("all", "int", 5, 6, 7)]
@@ -177,7 +178,7 @@ async def test_invalid_mapping_is_discarded_whole(monitored, model, compiling, r
 @pytest.mark.anyio
 @pytest.mark.parametrize("left", [[5], [6, 7], [5, 6, 7]])
 async def test_partial_mapping_preserves_single_use_id(monitored, model, compiling, left):
-    host = monitored()
+    host = monitored(no_chat_approval=True)
     params = [p for p in PARAMS if p["candidates"][0] not in left]
     model.turns.append(reply(parameters=params, leave=left))
     async with connect(host, accepting([])) as client:
@@ -191,7 +192,7 @@ async def test_partial_mapping_preserves_single_use_id(monitored, model, compili
 @pytest.mark.anyio
 @pytest.mark.parametrize("keep_id", [True, False])
 async def test_fixed_id_and_unrelated_literal(monitored, model, compiling, keep_id):
-    host = monitored()
+    host = monitored(no_chat_approval=True)
     args = dict(REQUEST, code='var x = new ElementId({source}); return document.ActiveView.Name == "Roof";',
                 parameters=[dict(name="source", type="int", default=1234)])
     params = [param("levelName", "string", 1)] if keep_id else []
@@ -261,7 +262,7 @@ async def test_planner_save_reuses_existing_argument_binding(monitored, model, c
 
 @pytest.mark.anyio
 async def test_relation_and_parameterization_record_run_label(monitored, model, level_counts):
-    host = monitored(label="floor-study")
+    host = monitored(no_chat_approval=True, label="floor-study")
     install(host)
     args = dict(EXTEND, code=EXTEND["code"].replace(" + {offset}", " + {offset} + 12345"))
     del args["replaces"]

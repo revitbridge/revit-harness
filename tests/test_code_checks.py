@@ -58,7 +58,8 @@ async def test_wrong_category_and_followup_check(monitored, compiling, revit, mo
         assert next_card["code"] == "monitor_rejected" and len(ran(revit)) == 1
         previous = next_card["previous_failure"]
         assert previous == data["previous_failure"]
-        assert previous["tool"] == ARGS["name"] and previous["document_id"] == revit.document_id
+        assert previous["tool"] == brief(model.requests[0])["tool"] and previous["tool"].startswith("run_once_")
+        assert previous["document_id"] == revit.document_id
         assert previous["checks"] == failed["checks"] and previous["changed_instead"] == changed
         assert previous["revision"]["change_seq"] == revit.change_seq and previous["time"]
         assert previous["expect"] == floors and mcp_server.PREVIOUS_FAILURE_NEXT in next_card["next"]
@@ -97,7 +98,7 @@ def live_counts(revit, *, fail=None):
 @pytest.mark.anyio
 @pytest.mark.parametrize("mismatch", [False, True])
 async def test_expect_surrounds_one_approved_write(server, compiling, revit, mismatch):
-    host, prompts = server(), []
+    host, prompts = server(no_chat_approval=True), []
     observed = live_counts(revit)
     expect = [dict(row) for row in EXPECT]
     if mismatch:
@@ -238,6 +239,7 @@ def test_no_fixed_targets(body):
 
 
 @pytest.mark.anyio
+@pytest.mark.usefixtures("saving_cards")
 async def test_single_use_review_inspection_keep_and_duplicate_guard(server, compiling, revit):
     host = server()
     args = dict(DELETING, name="aaa_fixed_target", task="Isolate a proprietary fixture",

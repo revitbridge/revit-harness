@@ -160,6 +160,7 @@ async def test_hidden_tool_references_in_catalogue_advice(server, model, hidden)
         assert all(name not in str(model.requests[0]["tools"]) for name in hidden)
 
 
+@pytest.mark.usefixtures("saving_cards")
 async def test_hidden_duplicates_allow_a_new_wall_tool(monitored, model, walls):
     port = monitored().h.ports.revit
     for name, code in (("private_wall", BODY), ("wall_survey", "return 2;")):

@@ -974,7 +974,7 @@ async def test_save_history_survives_success_and_shows_last_five_only(server, co
         denied = await answer(client, record)
         assert denied["code"] == "declined" and denied["unverified_writes"] == 1
         row, = denied["unverified_details"]
-        assert row["tool"] == ARGS["name"] and row["time"] and row["error"] == "expect_mismatch"
+        assert row["tool"].startswith("run_once_") and row["time"] and row["error"] == "expect_mismatch"
         for i in range(5):
             state.connection_id.unverified("tool_" + str(i), "execution_failed")
         # A chat reply cannot bypass this connection's form.

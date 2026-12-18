@@ -36,6 +36,7 @@ def check_evidence(row, evidence):
 
 
 @pytest.mark.parametrize("autonomy", [True, False])
+@pytest.mark.usefixtures("saving_cards")
 async def test_verified_template_skips_review_and_records_evidence(monitored, model, level_counts, revit, autonomy):
     host = monitored()
     if not autonomy:
@@ -62,6 +63,7 @@ async def test_verified_template_skips_review_and_records_evidence(monitored, mo
 
 
 @pytest.mark.parametrize("autonomy", [True, False])
+@pytest.mark.usefixtures("saving_cards")
 async def test_derived_template_reuse_requires_expect_and_records_names(monitored, model, level_counts, autonomy):
     host = monitored()
     if not autonomy:
@@ -101,6 +103,7 @@ async def test_derived_template_reuse_requires_expect_and_records_names(monitore
 
 
 @pytest.mark.parametrize("kind", ["applied", "not_proven_equal"])
+@pytest.mark.usefixtures("saving_cards")
 async def test_proof_controls_reuse_of_written_approval(monitored, model, level_counts, kind):
     host = monitored()
     host.grants.add("*")
@@ -123,6 +126,7 @@ async def test_proof_controls_reuse_of_written_approval(monitored, model, level_
 
 @pytest.mark.parametrize("kind", ["delete", "opaque", "lingers", "derived", "owner", "owner_derived",
                                   "rendered", "hard", "excluded"])
+@pytest.mark.usefixtures("saving_cards")
 async def test_careful_or_owner_forced_calls_always_reviewed(monitored, model, level_counts, kind, monkeypatch):
     host = monitored(no_generalize=True, review_every_call=kind.startswith("owner"))
     host.grants.add("*")
@@ -155,6 +159,7 @@ async def test_careful_or_owner_forced_calls_always_reviewed(monitored, model, l
         assert len(model.requests) == 3 and (await call(client, "status"))["monitor"]["skipped"] == 0
 
 
+@pytest.mark.usefixtures("saving_cards")
 async def test_expect_and_prior_mismatch_require_fresh_review(monitored, model, level_counts):
     host = monitored()
     host.grants.add("*")
@@ -169,6 +174,7 @@ async def test_expect_and_prior_mismatch_require_fresh_review(monitored, model, 
         check_evidence(await call(client, "call", **CALL), reviewed["execution"]["evidence_id"])
 
 
+@pytest.mark.usefixtures("saving_cards")
 async def test_twentieth_call_refreshes_under_concurrent_arrival(monitored, model, level_counts):
     host = monitored()
     async with connect(host) as client:
@@ -185,6 +191,7 @@ async def test_twentieth_call_refreshes_under_concurrent_arrival(monitored, mode
 
 
 @pytest.mark.parametrize("change", ["digest", "version", "mode", "connection"])
+@pytest.mark.usefixtures("saving_cards")
 async def test_template_evidence_does_not_cross_change(monitored, model, level_counts, change):
     host = monitored()
     host.grants.add("*")
@@ -211,6 +218,7 @@ async def test_template_evidence_does_not_cross_change(monitored, model, level_c
 
 
 @pytest.mark.parametrize("mixed_entry", [dict(CALL, derived=["prefix"]), CALL])
+@pytest.mark.usefixtures("saving_cards")
 async def test_batch_reuses_all_entries_or_reviews_whole_card(monitored, model, level_counts, mixed_entry):
     host = monitored()
     host.grants.add("*")
@@ -231,6 +239,7 @@ async def test_batch_reuses_all_entries_or_reviews_whole_card(monitored, model, 
         assert len(model.requests) == 2 and host.granted_runs == 5
 
 
+@pytest.mark.usefixtures("saving_cards")
 async def test_batch_reuse_records_only_derived_entries(monitored, model, level_counts):
     host = monitored()
     host.grants.add("*")

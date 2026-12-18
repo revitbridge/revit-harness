@@ -134,7 +134,9 @@ async def test_rejections_count_in_arrival_order(monitored, monkeypatch, convers
             call(client, "code", **first), call(client, "code", **second)), 4)
         assert [r["code"] for r in results] == ["monitor_rejected"] * 2
         state = conversations[-1]
-        assert state.code_rejections[ARGS["name"]] == 2
+        identities_seen = [r["card"]["spec"]["save"]["name"] for r in results]
+        assert len(set(identities_seen)) == 2 and ARGS["name"] not in state.code_rejections
+        assert all(state.code_rejections[key] == 1 for key in identities_seen)
         assert len(state.rejections) == 2 and not identities()
 
 

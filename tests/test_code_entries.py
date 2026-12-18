@@ -145,7 +145,7 @@ async def test_the_mcp_result_tells_the_agent_to_write_the_code_and_harness_code
         assert "submit it with harness_code" in result["text"] and "considered" in result["text"]
         assert not prompts and not checked(revit)
         done = await call(client, "code", **ARGS)
-        assert done["execution"]["success"] and done["new_tools"][0]["name"] == "label_level_count"
+        assert done["execution"]["success"] and "new_tools" not in done and "Run once" in done["text"]
         assert len(prompts) == 1 and len(ran(revit)) == 1 and "no_tool_fits" not in done
         tools = {tool.name: tool for tool in (await client.list_tools()).tools}
         assert {"no_tool_fits", "nearest_tools", "no_tool_reason"} <= set(tools["harness_request"].output_schema["properties"])

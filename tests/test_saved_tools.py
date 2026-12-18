@@ -30,6 +30,7 @@ def test_wrap_opaque_tokens(opaque):
 
 
 @pytest.mark.anyio
+@pytest.mark.usefixtures("saving_cards")
 async def test_wrapped_pinned_body_is_checked_run_and_saved(monitored, model, revit, level_counts):
     host = monitored()
     body = "// LabelMarker\nif (" + "document.IsFamilyDocument || " * 15 + "false) return 0;\nreturn Mm(1);"
@@ -48,6 +49,7 @@ async def test_wrapped_pinned_body_is_checked_run_and_saved(monitored, model, re
 
 
 @pytest.mark.anyio
+@pytest.mark.usefixtures("saving_cards")
 async def test_refuse_scene_before_relation_or_compile(monitored, model, compiling, revit):
     host = monitored()
     host.h.ports.revit.store.solidify(name=NAME, code=NEW, description=ARGS["description"])
@@ -62,6 +64,7 @@ async def test_refuse_scene_before_relation_or_compile(monitored, model, compili
 
 
 @pytest.mark.anyio
+@pytest.mark.usefixtures("saving_cards")
 async def test_required_budget_counts_flagged_before_compile(monitored, model, revit, compiling):
     body = "new ElementId(123456);\n" * 2700
     assert len(body) < 64000
@@ -81,7 +84,7 @@ def test_decoded_string_equality(name):
 
 @pytest.mark.anyio
 async def test_mapping_decodes_escaped_name_and_filters_noise(monitored, model, level_counts):
-    host = monitored()
+    host = monitored(no_chat_approval=True)
     code = ('// LabelMarker\nvar name = types.Single(t => t.Name == "floor-150mm"); '
             'double tolerance = 0.05; if (Math.Abs(diff) > 1e-6) '
             'throw new InvalidOperationException("Wrong type"); return name;')
@@ -94,6 +97,7 @@ async def test_mapping_decodes_escaped_name_and_filters_noise(monitored, model, 
 
 
 @pytest.mark.anyio
+@pytest.mark.usefixtures("saving_cards")
 async def test_guard_defaults_persist_and_writer_condenses_only(monitored, model, level_counts):
     host = monitored()
     code = ("// LabelMarker\nint count={expected_regions};\nif (count < 1 || count > 12 || regions.Count != count || "
@@ -122,7 +126,7 @@ async def test_guard_defaults_persist_and_writer_condenses_only(monitored, model
 async def test_writer_retries_once_per_cause_and_uses_connection_probes(monitored, model, level_counts, tmp_path):
     path = tmp_path / "roles.yml"
     path.write_text(path.read_text().replace("model: planner", "model: planner, reasoning_effort: high"))
-    host = monitored()
+    host = monitored(no_chat_approval=True)
 
     def interrupted(request):
         raise httpx.ReadError("lost stream")
@@ -146,7 +150,7 @@ async def test_writer_retries_once_per_cause_and_uses_connection_probes(monitore
 @pytest.mark.anyio
 @pytest.mark.parametrize("failure", ["output_cut", "provider_error", "cancelled", "dead", "missing"])
 async def test_startup_retries_once(server, model, level_counts, monkeypatch, failure):
-    host = server()
+    host = server(no_chat_approval=True)
     port = host.h.ports.revit
     cut = dict(rewrite(), finish="length")
 
@@ -177,7 +181,7 @@ async def test_startup_retries_once(server, model, level_counts, monkeypatch, fa
             port.new_tools.file.write({"tools": pending})
     model.turns.extend([cut, cut])
     count = len(model.requests)
-    async with connect(server()) as client:
+    async with connect(server(no_chat_approval=True)) as client:
         await wait(client)
         assert len(model.requests) == count + 2
         assert port.new_tools.pending()[0]["rewrite"]["cause"] == "output_cut"
@@ -193,7 +197,7 @@ async def test_startup_retries_once(server, model, level_counts, monkeypatch, fa
 
 @pytest.mark.anyio
 async def test_no_recovery_after_pack_changes(server, model, level_counts):
-    host = server()
+    host = server(no_chat_approval=True)
     model.turns.extend([dict(rewrite(), finish="length")] * 2)
     async with connect(host, accepting([])) as client:
         await call(client, "code", **ARGS)
@@ -209,7 +213,7 @@ async def test_no_recovery_after_pack_changes(server, model, level_counts):
 @pytest.mark.anyio
 @pytest.mark.parametrize("persistent", [False, True])
 async def test_pending_row_write_retries_or_removes_pack(server, level_counts, monkeypatch, persistent):
-    host = server(no_generalize=True)
+    host = server(no_chat_approval=True, no_generalize=True)
     port = host.h.ports.revit
     original, attempts = port.new_tools.add, []
 
@@ -231,7 +235,7 @@ async def test_pending_row_write_retries_or_removes_pack(server, level_counts, m
 async def test_rewrite_io_errors_are_actionable(server, model, level_counts, monkeypatch, stage):
     from revit_harness import generalize
 
-    host = server()
+    host = server(no_chat_approval=True)
     if stage == "heartbeat":
         pause(monkeypatch)
         monkeypatch.setattr(generalize, "HEARTBEAT_SECONDS", .05)
@@ -246,7 +250,7 @@ async def test_rewrite_io_errors_are_actionable(server, model, level_counts, mon
     async with connect(host, accepting([])) as client:
         await call(client, "code", **ARGS)
         await wait(client)
-    async with connect(server()) as client:
+    async with connect(server(no_chat_approval=True)) as client:
         review = await call(client, "review_tools")
         info = review["tools_to_review"][0]["rewrite"]
         assert info["cause"] == "io" and info["via"] == "planner" and info["model"] == "scripted"
@@ -256,7 +260,7 @@ async def test_rewrite_io_errors_are_actionable(server, model, level_counts, mon
 
 @pytest.mark.anyio
 async def test_restart_checks_original_document_before_probe(server, model, level_counts, monkeypatch, revit):
-    host = server()
+    host = server(no_chat_approval=True)
     model.turns.extend([dict(rewrite(), finish="length")] * 2)
     async with connect(host, accepting([])) as client:
         await call(client, "code", **ARGS)
@@ -267,7 +271,7 @@ async def test_restart_checks_original_document_before_probe(server, model, leve
 
     monkeypatch.setattr(generalize_checks, "active_document_id", changed)
     model.turns.append(rewrite())
-    async with connect(server()) as client:
+    async with connect(server(no_chat_approval=True)) as client:
         await wait(client)
         review = await call(client, "review_tools")
         info = review["tools_to_review"][0]["rewrite"]
@@ -292,6 +296,7 @@ async def test_duplicate_ranking_compares_like_fields_in_both_directions(server)
 
 
 @pytest.mark.anyio
+@pytest.mark.usefixtures("saving_cards")
 async def test_unattended_invalid_writer_reply_has_cause_and_next_step(monitored, model, level_counts):
     host = monitored()
     async with connect(host) as client:
@@ -311,7 +316,7 @@ async def test_rewrite_budget_includes_both_bodies_before_dry_run(monitored, mod
     from revit_harness import monitor
     from tests.test_probe import dry_runs
 
-    host = monitored()
+    host = monitored(no_chat_approval=True)
     measured = []
     original = monitor.required_size
 

@@ -186,6 +186,7 @@ def test_board_bounds_retention_priority_and_stage_estimates():
     assert len(json.dumps(b.snapshot(0))) <= 3000
 
 
+@pytest.mark.usefixtures("saving_cards")
 async def test_board_waits_for_review_and_never_returns_body_or_reason(monitored, level_counts, monkeypatch, revit):
     host = monitored()
     host.grants.add("*")

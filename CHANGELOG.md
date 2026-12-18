@@ -4,10 +4,20 @@
 
 ### Changed
 
-- `harness_code` accepts `single_use: true` to run once without saving.
+- New `harness_code` writes run once by default and ignore `single_use`.
+  Preparation and replacements still save. The 0.2.0 protocol still honors `single_use`.
+  The harness trims `harness/run_history.jsonl` to 200 rows above 260 and skips
+  rows over 80,000 JSON characters. Discovery waits for clean deferred approval.
+  The monitor compares examples in the background and extracts pending tools
+  for repeated work. See `tool_changes` and `next_tools` for matches and
+  `verified: false` when another document prevented verification.
+  The owner can disable discovery with `--no-generalize`.
   One-off names are display labels. Reserved names return `name_taken`.
   Saved tools with three or more numbered inputs following the same pattern
   show `fixed_units` and a note about reuse across different unit counts.
+- The planning guide recommends checking one storey before copying it.
+  The new helpers are `LevelElements`, `CopyToLevel` and `TopsNotAtALevel`.
+  Copies must reference the existing target level and receive the usual placement offset notices.
 - `harness_status` defaults to ten recent runs and ten entries per review
   history for the open document, with counts for older entries.
   Each connection tracks eight documents. Unsaved documents have separate

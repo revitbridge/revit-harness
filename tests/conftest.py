@@ -15,6 +15,18 @@ import httpx
 from tests.fake_model import FakeModel
 
 
+@pytest.fixture
+def saving_cards(monkeypatch):
+    """Exercise named publication under grants and reviews independently of the MCP default.
+
+    Older scenarios start with a save-capable card, including some combinations of
+    chat approval and saving no longer selectable on the wire. Keep the real guard,
+    review, write, publication and rewrite machinery under test.
+    """
+    from revit_harness.mcp_server import MCPHost
+    monkeypatch.setattr(MCPHost, "runs_once", lambda self, replaces, prepare=False: False)
+
+
 def _saved_user_path():
     """The user's PATH as Windows keeps it for new processes; None where there is no such store."""
     if sys.platform != "win32":

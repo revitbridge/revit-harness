@@ -317,7 +317,8 @@ async def test_later_autonomy_code_answer_with_checks_and_redacted_note(monitore
         assert host.granted_runs == 1 and len(ran(revit)) == 1
         status = await call(client, "status")
         row = status["unattended_report"]["runs"][-1]
-        assert row["tool"] == ARGS["name"] and row["checks"] == done["checks"] and row["checks"][0]["passed"]
+        assert row["tool"] == first["tool"] == second["tool"] and row["label"] == ARGS["name"]
+        assert row["checks"] == done["checks"] and row["checks"][0]["passed"]
         assert row["monitor_notes"] == status["autonomy_runs"][-1]["monitor_notes"] == [NOTE + "[redacted]"]
         assert Ledger().recent()[0]["monitor_notes"] == done["monitor_notes"] == row["monitor_notes"]
         assert row["changes"] == dict.fromkeys(("added", "modified", "deleted"))
@@ -475,6 +476,7 @@ async def test_report_bounds_per_connection_and_per_executed_entry(monitored, re
         assert not (await call(other, "status"))["unattended_report"]["runs"]
 
 
+@pytest.mark.usefixtures("saving_cards")
 async def test_reusable_coordinates_rejection_cap_and_designer_override(monitored, model, level_counts, revit):
     host = monitored()
     model.turns.extend([reply(**dict(REJECT, grounds="unsafe_code",

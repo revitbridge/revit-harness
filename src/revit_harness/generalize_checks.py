@@ -9,6 +9,7 @@ from revit_harness import evolution, guides, helpers, monitor, ports, written_co
 from revit_harness.batch_results import batch_data
 from revit_harness.cards import SavedTool, careful_code, code_too_long, compact, csharp_lines
 from revit_harness.code_checks import change_counts, expected_counts
+from revit_harness.document_changes import UNSUPPORTED, document_state, report_identity
 from revit_harness.lean import parse_arguments, provider_messages
 from revit_harness.llm import CallStats, OutputLimitError, TransportError
 from revit_harness.packs import ranked_tools
@@ -178,7 +179,7 @@ def refused_source(source):
     return careful_code(rest.code) or written_code._probe_effect(source.code, source=source)
 
 
-async def candidate(job, answer):
+async def candidate(job, answer, *, extracting=False):
     spec = job.spec
     job.check = "structural"
     # A rewrite may echo the bridge metadata from the installed table in its brief.
@@ -189,12 +190,13 @@ async def candidate(job, answer):
     request = written_code.arguments({"name": job.name, "task": spec.task, "considered": [], "code": answer.code,
                                       "description": answer.description, "parameters": parameters,
                                       "uses": answer.uses}, client=True)
-    stamp, _, _ = await asyncio.to_thread(evolution.extension_target, ports.current().revit, job.name, job.name,
-                                           request["parameters"], allow_single=True, preserve_defaults=True)
-    if stamp != job.stamp:
-        raise Failed("superseded")
+    if not extracting:
+        stamp, _, _ = await asyncio.to_thread(evolution.extension_target, ports.current().revit, job.name, job.name,
+                                               request["parameters"], allow_single=True, preserve_defaults=True)
+        if stamp != job.stamp:
+            raise Failed("superseded")
     declared = {p["name"] for p in request["parameters"]}
-    if written_code._target_sites(answer.code, declared):
+    if written_code._target_sites(answer.code, declared, parameters=parameters if extracting else ()):
         raise Failed("scene_literal")
     template, problems = written_code.shielded(answer.code, declared)
     if problems or code_too_long(answer.code) or written_code._check_request(request):
@@ -279,18 +281,47 @@ def compare(reply, document_id, original, expected, details):
     return {"result": clean_result(payload.get("Value", result)), "changes": changes, "rolled_back": True}
 
 
-async def dry_run(job, rendered):
+def check_created(reply, document, expected):
+    """Extraction proves category coverage at defaults, independent of the original quantities."""
+    check_rollback(reply)
+    if not expected:
+        raise Failed("nothing_created")
+    result = reply.get("result")
+    payload = result if isinstance(result, dict) else {}
+    if payload.get("Changed") is True and payload.get("HarnessDocument") and payload["HarnessDocument"] != document:
+        return False  # The guard returned before calling the template.
+    if (payload.get("Changed") or payload.get("HarnessDocument", reply.get("document_id")) != document
+            or reply.get("document_id", document) != document):
+        raise Failed("document_changed")
+    for index, item in enumerate(expected):
+        category = item["category"]
+
+        def sample(key):
+            counts = payload.get(key, reply.get(key.lower()))
+            if isinstance(counts, dict):
+                return counts.get(category)
+            if isinstance(counts, list) and index < len(counts):
+                return counts[index]
+
+        first, last = sample("Before"), sample("After")
+        if type(first) is not int or type(last) is not int or last <= first:
+            raise Failed(f"Expected at least one new element of {category}.")
+    return True
+
+
+async def dry_run(job, rendered, *, example=None):
     job.check_cancelled()
     bound = ports.current()
     run = ports.code_prober(bound.revit)
-    if not run:
+    if not run and example is None:
         raise Failed("dry_run_unavailable")
-    expected = expected_counts(job.spec)
+    expected = (expected_counts(job.spec) if example is None else
+                [dict(category=c, expected=1) for c in example["created_categories"]])
     queries = [await count_query(job.spec, item) for item in expected]
     document = job.spec.snapshot_document_id
-    code = callback(rendered.code, expected=document, counts=queries)
-    original = await asyncio.to_thread(ledger_counts, bound.revit, job.evidence_id)
-    original.update({k: v for k, v in job.changes.items() if original[k] is None})
+    if example is None:
+        original = await asyncio.to_thread(ledger_counts, bound.revit, job.evidence_id)
+        original.update({k: v for k, v in job.changes.items() if original[k] is None})
     # No reservation or session lock. If a foreground write starts during the identity read,
     # leave the document to it and observe the new state before dispatch.
     loop = asyncio.get_running_loop()
@@ -314,10 +345,24 @@ async def dry_run(job, rendered):
         version = await idle()
         client = await bound.revit.client()
         job.check_cancelled()
-        if await active_document_id(client) != document:
+        if example is not None:
+            header = await document_state(client, bound.writes)
+            if header is UNSUPPORTED:
+                if example["document_id"] or await active_document_id(client) != document:
+                    return False
+            elif not header or not example["document_id"]:
+                raise Failed("document_unverified")
+            elif report_identity(header, job.owner) != job.owner.resolve_document(example["document_id"]):
+                return False
+            else:
+                document = header.document_id
+        elif await active_document_id(client) != document:
             raise Failed("document_changed")
         if bound.writes.idle_version() == version:
             break
+    if not run:
+        raise Failed("dry_run_unavailable")
+    code = callback(rendered.code, expected=document, counts=queries)
     # The bridge can yield during discovery. Check again at the actual dry-run RPC.
     async def dispatch():
         await idle()
@@ -332,6 +377,8 @@ async def dry_run(job, rendered):
         before_background_dry_run.reset(token)
     if expired:  # The bridge translates dispatch exceptions into failure receipts.
         raise Failed("document_busy")
+    if example is not None:
+        return check_created(reply, document, expected)
     return compare(reply, document, original, expected, job.details)
 
 

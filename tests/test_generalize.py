@@ -60,6 +60,7 @@ def pause(monkeypatch):
 
 
 @pytest.mark.parametrize("watch", [False, True])
+@pytest.mark.usefixtures("saving_cards")
 async def test_success_after_response_with_host_probes_and_repair(monitored, model, level_counts, revit, tmp_path, watch):
     revit.document_changes = watch
     revit.path_hash = "courtyard"
@@ -138,7 +139,7 @@ async def test_success_after_response_with_host_probes_and_repair(monitored, mod
                                      "dry_run_not_rolled_back", "changes", "expect", "document_changed", "monitor"])
 async def test_failed_checks_never_replace(failure, monitored, model, level_counts, revit, monkeypatch):
     monkeypatch.setattr(generalize, "QUEUE", generalize.Queue())
-    host = monitored()
+    host = monitored(no_chat_approval=True)
     port = host.h.ports.revit
     old = []
     bodies = {"scene_literal": EXECUTED, "sandbox": 'return System.IO.File.ReadAllText("x");',
@@ -182,6 +183,7 @@ OLD_PRIVATE = "7001"
 
 
 @pytest.mark.parametrize("form", [False, True])
+@pytest.mark.usefixtures("saving_cards")
 async def test_proposal_needs_explicit_acceptance(server, model, level_counts, form):
     host = server()
     port = host.h.ports.revit
@@ -220,7 +222,7 @@ async def test_partial_parameterization_precedes_coder_and_default_dry_run(monit
     roles.write_text(roles.read_text(encoding="utf-8").replace(
         "roles: {", "  writer: {base_url: https://fake.example/v1, model: writer, api_key_env: LLM_API_KEY}\n"
                    "roles: {coder: writer, "), encoding="utf-8")
-    host = monitored()
+    host = monitored(no_chat_approval=True)
     port = host.h.ports.revit
     code = ('var walls = new FilteredElementCollector(document).OfClass(typeof(Wall));\n'
             'var typeName = "{floorType}"; var face = "{face}"; return walls.FirstElement().Location;')
@@ -258,7 +260,7 @@ async def test_partial_parameterization_precedes_coder_and_default_dry_run(monit
 
 
 async def test_rewrite_review_keeps_braces_in_old_and_new_bodies(monitored, model, level_counts):
-    host = monitored()
+    host = monitored(no_chat_approval=True)
     prefix = 'var s = "{literal}"; var values = new[]{s}; var spaced = new[]{ s }; // {values}\n'
     original, updated = prefix + BODY, prefix + NEW
     model.turns.extend([rewrite(code=updated), reply(**APPROVE)])
@@ -337,7 +339,7 @@ async def test_writer_order_and_deprecation():
 
 @pytest.mark.parametrize("explicit", [True, False])
 async def test_choice_then_published_call_and_shutdown(server, model, level_counts, revit, monkeypatch, explicit):
-    host = server()
+    host = server(no_chat_approval=True)
     port = host.h.ports.revit
     entered, release = pause(monkeypatch)
     async with connect(host, accepting([])) as client:
@@ -365,7 +367,7 @@ async def test_choice_then_published_call_and_shutdown(server, model, level_coun
 
 
 async def test_wait_times_out_without_locking_and_returns_early(server, model, level_counts, monkeypatch):
-    host = server()
+    host = server(no_chat_approval=True)
     entered, release = pause(monkeypatch)
     model.turns.append(rewrite())
     async with connect(host, accepting([])) as client:
@@ -390,6 +392,7 @@ async def test_wait_times_out_without_locking_and_returns_early(server, model, l
         assert (await waiting)["version"] == "1.0.0" and time.monotonic() - start < 5
 
 
+@pytest.mark.usefixtures("saving_cards")
 async def test_card_against_previous_version_does_not_run(monitored, model, level_counts, revit, monkeypatch):
     host = monitored()
     entered, release = pause(monkeypatch)
@@ -407,6 +410,7 @@ async def test_card_against_previous_version_does_not_run(monitored, model, leve
 
 
 @pytest.mark.parametrize("action", ["discard", "replace", "edit"])
+@pytest.mark.usefixtures("saving_cards")
 async def test_foreground_wins(monitored, server, model, level_counts, monkeypatch, action):
     host, other = monitored(), server()
     port = host.h.ports.revit
@@ -436,7 +440,7 @@ async def test_foreground_wins(monitored, server, model, level_counts, monkeypat
 
 
 async def test_other_scene_only_one_followup(server, model, level_counts, monkeypatch, revit):
-    host = server()
+    host = server(no_chat_approval=True)
     entered, release = pause(monkeypatch)
     model.turns.extend([rewrite(), rewrite()])
     async with connect(host, accepting([])) as client:
@@ -458,7 +462,7 @@ async def test_other_scene_only_one_followup(server, model, level_counts, monkey
 
 
 async def test_foreground_card_starts_during_bridge_preparation(server, model, level_counts, monkeypatch, revit):
-    host = server()
+    host = server(no_chat_approval=True)
     port = host.h.ports.revit
     entered, release = asyncio.Event(), asyncio.Event()
     original = port.dry_run_code
@@ -482,7 +486,7 @@ async def test_foreground_card_starts_during_bridge_preparation(server, model, l
 
 
 async def test_busy_write_has_priority(server, model, level_counts, monkeypatch, revit):
-    host = server()
+    host = server(no_chat_approval=True)
     entered, release = pause(monkeypatch)
     model.turns.append(rewrite())
     monkeypatch.setattr(checks, "BUSY_SECONDS", .15)
@@ -500,7 +504,7 @@ async def test_busy_write_has_priority(server, model, level_counts, monkeypatch,
 async def test_no_job(server, model, level_counts, monkeypatch, reason):
     if reason == "no_writer":
         monkeypatch.delenv("LLM_API_KEY")
-    host = server(no_generalize=reason == "disabled")
+    host = server(no_chat_approval=True, no_generalize=reason == "disabled")
     args = ARGS.copy()
     if reason == "no_expect":
         args.pop("expect")
@@ -520,7 +524,7 @@ def distinct(n):
 
 
 async def test_one_running_three_waiting_and_shutdown(server, model, level_counts, monkeypatch):
-    host = server()
+    host = server(no_chat_approval=True)
     port = host.h.ports.revit
     entered, _ = pause(monkeypatch)
     async with connect(host, accepting([])) as client:
@@ -541,7 +545,7 @@ async def test_one_running_three_waiting_and_shutdown(server, model, level_count
 
 
 async def test_queued_other_scene_across_two_hosts_and_exclusive_takeover(server, model, level_counts, monkeypatch):
-    host, other = server(), server()
+    host, other = server(no_chat_approval=True), server(no_chat_approval=True)
     entered, release = pause(monkeypatch)
     model.turns.extend([rewrite(), rewrite()])
     store = host.h.ports.revit.store
@@ -572,7 +576,7 @@ async def test_queued_other_scene_across_two_hosts_and_exclusive_takeover(server
 @pytest.mark.parametrize("relation", ["extension", "same"])
 async def test_monitor_includes_hidden_lineage_before_execution(monitored, model, level_counts, revit,
                                                                 monkeypatch, relation):
-    host = monitored()
+    host = monitored(no_chat_approval=True)
     entered, _ = pause(monkeypatch)
     decision = reply(relation=relation, tool=NAME, why="Same wall survey in a different view.")
     model.turns.extend([decision])
@@ -599,7 +603,7 @@ async def test_changes_only_and_signed_in_group_comparisons(server):
                                     'document.Application.SharedParametersFilename = "x";'])
 async def test_external_effect_in_either_candidate_stops_before_compile(server, model, level_counts, revit, repair,
                                                                       effect):
-    host = server()
+    host = server(no_chat_approval=True)
     if repair:
         model.turns.append(rewrite(code="return undefined_name;"))
     model.turns.append(rewrite(code=effect + " " + NEW, uses=["Pt"]))
@@ -612,7 +616,7 @@ async def test_external_effect_in_either_candidate_stops_before_compile(server, 
 
 
 async def test_rewrite_question_becomes_a_note(monitored, model, level_counts):
-    host = monitored()
+    host = monitored(no_chat_approval=True)
     model.turns.extend([rewrite(), reply(verdict="ask", question="Which wall?",
                                                    reason="The wall could refer to either extent.")])
     async with connect(host, accepting([])) as client:
@@ -627,7 +631,7 @@ async def test_rewrite_question_becomes_a_note(monitored, model, level_counts):
 
 @pytest.mark.parametrize("version", [1, 2])
 async def test_circuit_cleanup_is_exempt_for_rewrite_but_still_careful(server, model, level_counts, revit, version):
-    host = server()
+    host = server(no_chat_approval=True)
     port = host.h.ports.revit
     model.turns.append(rewrite(uses=["CircuitLoops"]))
     async with connect(host, accepting([])) as client:
@@ -647,7 +651,7 @@ async def test_circuit_cleanup_is_exempt_for_rewrite_but_still_careful(server, m
 
 @pytest.mark.parametrize("stage", ["probe", "writer", "publish"])
 async def test_refuse_effect_in_pinned_dependency(server, model, level_counts, revit, monkeypatch, stage):
-    host = server()
+    host = server(no_chat_approval=True)
     port = host.h.ports.revit
     async with connect(host, accepting([])) as client:
         if stage == "publish":
@@ -715,7 +719,7 @@ async def test_single_use_replacement_proposal_preserves_kept_restore(server, mo
 
 async def test_heartbeat_keeps_waiting_and_writing_claims_live(server, model, level_counts, monkeypatch):
     assert 0 < generalize.HEARTBEAT_SECONDS <= 30
-    host = server()
+    host = server(no_chat_approval=True)
     store = host.h.ports.revit.store
     entered, release = pause(monkeypatch)
     monkeypatch.setattr(generalize, "HEARTBEAT_SECONDS", .03)
@@ -743,7 +747,7 @@ async def test_heartbeat_keeps_waiting_and_writing_claims_live(server, model, le
 
 @pytest.mark.parametrize("error", ["no_dry_run", "blocked", "timeout: capabilities unavailable"])
 async def test_predispatch_refusal_allows_second_scene(server, model, level_counts, monkeypatch, error):
-    host = server()
+    host = server(no_chat_approval=True)
     port = host.h.ports.revit
     entered, release = pause(monkeypatch)
     model.turns.extend([rewrite(), rewrite()])
@@ -769,7 +773,7 @@ async def test_predispatch_refusal_allows_second_scene(server, model, level_coun
 
 async def test_unconfirmed_rollback_warns_once_and_stops_all_jobs(server, model, level_counts, revit, monkeypatch):
     monkeypatch.setattr(generalize, "QUEUE", generalize.Queue())
-    host, other = server(), server()
+    host, other = server(no_chat_approval=True), server(no_chat_approval=True)
     port = host.h.ports.revit
     diagnostics = []
     monkeypatch.setattr(host.output, "diagnostic", diagnostics.append)
@@ -807,7 +811,7 @@ async def test_unconfirmed_rollback_warns_once_and_stops_all_jobs(server, model,
 
 
 async def test_stop_between_ready_and_writing_sends_nothing(server, model, level_counts, revit, monkeypatch):
-    host = server()
+    host = server(no_chat_approval=True)
     enter = generalize.Job.enter
 
     async def stop_on_entry(job, stage):

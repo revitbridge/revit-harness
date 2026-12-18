@@ -110,7 +110,7 @@ async def test_harness_code_omits_blank_units_and_keeps_valid_units(server, loca
 
     prefix, factor = ARGS["parameters"]
     params = [dict(prefix, unit=unit) if unit is not None else prefix, dict(factor, unit="mm")]
-    async with connect(server(), once) as client:
+    async with connect(server(no_chat_approval=True), once) as client:
         result = await call(client, "code", **dict(ARGS, parameters=params))
     assert result.get("execution", {}).get("success"), result["text"]
     text, number = local.store.load(ARGS["name"]).parameters
@@ -175,6 +175,7 @@ def test_written_code_runs_after_approval_is_saved_and_a_later_run_uses_the_tool
 
 
 @pytest.mark.anyio
+@pytest.mark.usefixtures("saving_cards")
 async def test_newly_saved_code_rolls_back_when_pending_write_fails(server, monkeypatch, level_counts):
     """Mutations: trust absence from pending, or let a fresh save inherit a previous identical keep."""
     host = server("ask")
@@ -213,6 +214,7 @@ def test_the_harness_refuses_a_duplicate_tool(harness, runner, model, revit, loc
 
 
 @pytest.mark.anyio
+@pytest.mark.usefixtures("saving_cards")
 async def test_geometry_default_is_checked_shown_and_dispatched_whole(server, revit):
     """Mutations: count coordinates as code, put values first, cut a prompt, or save positional code as a pack."""
     outline = ("1.25,2.75;" * 56)[:-2]
@@ -757,6 +759,7 @@ async def test_code_ticket_declines_the_checked_card_or_refuses_a_different_invo
 
 
 @pytest.mark.anyio
+@pytest.mark.usefixtures("saving_cards")
 async def test_harness_code_takes_the_same_pipeline_and_a_person_approves(server, revit):
     """Mutations: skip the guard or a check on the client route, execute without the prompt, leave
     the name, description, code or the model's authorship off the prompt, or show a key."""
@@ -814,6 +817,7 @@ async def test_harness_code_never_runs_unattended(mode, reason, server, revit):
 
 
 @pytest.mark.anyio
+@pytest.mark.usefixtures("saving_cards")
 async def test_a_declined_code_card_stays_pending_and_saves_nothing(server, revit):
     """Mutations: save on a declined prompt, or drop the card so it cannot be confirmed later."""
     answers = [{"decision": "decline"}, {"decision": "once"}]
@@ -863,6 +867,7 @@ async def test_the_code_and_review_tools_have_flat_schemas_and_name_wrong_argume
 # -- grants --------------------------------------------------------------------------------------------
 
 @pytest.mark.anyio
+@pytest.mark.usefixtures("saving_cards")
 async def test_only_the_grant_for_everything_covers_clean_written_code(server, revit, level_counts):
     """Mutations: let the per-tool grant cover a code card, ask under the wide grant, or record
     a granted run as a prompted one."""
@@ -886,6 +891,7 @@ async def test_only_the_grant_for_everything_covers_clean_written_code(server, r
 
 
 @pytest.mark.anyio
+@pytest.mark.usefixtures("saving_cards")
 async def test_deleting_code_under_the_wide_grant_needs_the_agents_review(server, revit, level_counts):
     """Mutations: run deleting code unseen under the wide grant, ask the designer instead of the
     agent, accept a review without a reason, or leave the run out of the ledger and the status."""
@@ -1053,6 +1059,7 @@ def test_a_request_with_a_configured_key_is_found_wherever_the_key_is():
 
 
 @pytest.mark.anyio
+@pytest.mark.usefixtures("saving_cards")
 async def test_a_granted_run_that_is_never_sent_is_not_counted(server, revit, level_counts):
     """Mutation: spend a run of the grant when the approval is given, though the card is then
     refused before anything is sent to Revit."""

@@ -71,6 +71,7 @@ async def test_autonomy_ready_keeps_original_after(monitored, model, revit, batc
         assert not host.granted_runs and (await call(client, "status"))["grant_scope"] == "none"
 
 
+@pytest.mark.usefixtures("saving_cards")
 async def test_failed_chain_cannot_pass_template_reuse(monitored, model, level_counts, revit, monkeypatch):
     host = monitored()
     host.grants.add("*")

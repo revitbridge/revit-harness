@@ -150,7 +150,7 @@ async def test_written_schema_and_errors_before_duplication(server, compiling, r
                             ({"considered": ["x" * 401]}, "400")):
             assert bound in (await call(client, "code", **(ARGS | args)))["text"]
         taken = await call(client, "code", **ARGS)
-        assert "harness_call" in taken["text"] and "harness_code" in taken["text"] and "replaces" in taken["text"]
+        assert taken["code"] == "name_taken" and "Omit name or use another" in taken["text"]
         duplicate = await call(client, "code", **dict(ARGS, name="another_counter"))
         assert "harness_call" in duplicate["text"] and "Use run" not in duplicate["text"]
         helper = await call(client, "code", **dict(TITLE, code="int Ft(int x) => x; return Ft(1);"))

@@ -32,6 +32,7 @@ async def save(client, model, args=LARGE, *, following=()):
     return done
 
 
+@pytest.mark.usefixtures("saving_cards")
 async def test_full_unattended_source_and_t68_library(monitored, model, level_counts, revit):
     host = monitored(no_generalize=True)
     pins = {name: item.version for name, item in helpers.catalogue.latest.items()}
@@ -92,6 +93,7 @@ async def test_required_code_overflow_fails_closed(monitored, model, level_count
 
 @pytest.mark.parametrize("single", [False, True])
 @pytest.mark.parametrize("every", [False, True])
+@pytest.mark.usefixtures("saving_cards")
 async def test_only_review_describes_unattended_rewrite(monitored, model, level_counts, monkeypatch, single, every):
     host = monitored(review_every_call=every)
     port = host.h.ports.revit
@@ -152,6 +154,7 @@ async def test_only_review_describes_unattended_rewrite(monitored, model, level_
 
 
 @pytest.mark.parametrize("why", ["writer_not_configured", "queue", "invalid_tool"])
+@pytest.mark.usefixtures("saving_cards")
 async def test_unavailable_or_failed_rewrite_survives_reconnect(monitored, model, level_counts, monkeypatch, why):
     host = monitored()
     missing = why == "writer_not_configured"

@@ -17,6 +17,7 @@ NAME = REQUEST["name"]
 
 
 @pytest.mark.parametrize("failure", [False, True])
+@pytest.mark.usefixtures("saving_cards")
 async def test_confirm_returns_before_save_and_call_waits(monitored, monkeypatch, level_counts, revit, failure):
     host = monitored()
     store = host.h.ports.revit.store
@@ -64,6 +65,7 @@ async def test_confirm_returns_before_save_and_call_waits(monitored, monkeypatch
             assert change["parameterization"] == "applied"
 
 
+@pytest.mark.usefixtures("saving_cards")
 async def test_saving_preview_pending_duplicate_relation_and_wait(monitored, monkeypatch, compiling):
     host = monitored(monitor_budget=.05)
     release = asyncio.Event()
@@ -97,6 +99,7 @@ async def test_saving_preview_pending_duplicate_relation_and_wait(monitored, mon
         assert (await call(client, "code", **REQUEST))["code"] == "name_taken"
 
 
+@pytest.mark.usefixtures("saving_cards")
 async def test_different_names_save_concurrently_outside_write_lock(monitored, compiling, monkeypatch):
     host = monitored(monitor_parallel=2)
     release, both = asyncio.Event(), asyncio.Event()
@@ -126,6 +129,7 @@ async def test_different_names_save_concurrently_outside_write_lock(monitored, c
         assert [row["state"] for row in rows] == ["stored", "stored"]
 
 
+@pytest.mark.usefixtures("saving_cards")
 async def test_save_shutdown_cancels_without_publication(monitored, compiling, monkeypatch):
     host = monitored()
     entered, cancelled = asyncio.Event(), asyncio.Event()

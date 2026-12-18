@@ -130,7 +130,7 @@ def _driving_options(commands):
     mcp.add_argument("--no-autonomy", action="store_true",
                      help="disable unattended execution (direct ask mode only)")
     mcp.add_argument("--no-generalize", action="store_true",
-                     help="leave saved single-use tools unchanged after execution")
+                     help="disable background rewrites, comparison of code runs and tool extraction")
     app.add_argument("--planner-code", action="store_true",
                      help="let the planner write code itself when no tool fits (off by default here: "
                           "the calling program writes it)")

@@ -32,8 +32,13 @@ def before_t72(tools):
         return prior
     old = fixture("mcp_direct_protocol.json")["inputs"]
     chat = "harness_mode" in by_name
+    suggestions = by_name["harness_code"].output_schema["properties"].pop("next_tools")
+    assert suggestions["items"]["required"] == ["name", "description", "parameters"]
     if chat:
         state = by_name["harness_state"]
+        props = state.output_schema["properties"]
+        assert props["tool_changes"]["maxItems"] == 20
+        assert props["next_tools"] == suggestions
         assert set(state.input_schema["properties"]) == {"since", "wait_s"}
         assert state.input_schema["properties"]["wait_s"]["maximum"] == 60
         assert state.output_schema["properties"]["calls"]["maxItems"] == 20
@@ -146,7 +151,14 @@ def before_t72(tools):
             assert "90%" in fields["description"]["description"]
             assert fields["parameters"]["maxItems"] == fields["considered"]["maxItems"] == 20
             assert fields["considered"]["items"]["maxLength"] == 400
-            assert "Optional with probe, single_use or replaces." in fields["name"]["description"]
+            assert "Optional snake_case label" in fields["name"]["description"]
+            assert fields["single_use"]["description"].startswith("No effect: new code runs once")
+            fields["single_use"] = previous["single_use"]
+            if chat:
+                advice = ("New code runs once. The harness compares what you run and prepares a tool when it sees the "
+                          "same work twice; harness_state and harness_status list it under tool_changes. Call that tool "
+                          "for the next unit.")
+                assert advice in tool.description
             for key in ("description", "considered"):
                 assert "(required unless probe: true)" in fields[key]["description"]
             for key in ("description", "name", "considered", "parameters", "probe", "code"):
@@ -222,6 +234,12 @@ def before_t62(tools):
             assert report.pop("tools_to_review") == props["tools_to_review"]
         if tool.name in ("harness_status", "harness_review_tools"):
             fields = props["tools_to_review"]["items"]["properties"]
+            origin = fields.pop("extracted_from")
+            assert origin["minItems"] == origin["maxItems"] == 2
+            assert fields.pop("verified") == {"type": "boolean"}
+            if tool.name == "harness_review_tools":
+                assert "stored" in fields["state"]["enum"]
+                fields["state"] = {"const": "saving"}
             assert fields.pop("task") == {"type": "string"}
             assert fields.pop("scene_default")["items"]["required"] == ["name", "line"]
             assert fields.pop("oversize") == {"const": True}

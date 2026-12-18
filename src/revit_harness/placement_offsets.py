@@ -4,6 +4,8 @@ from bisect import bisect_left
 from collections import Counter
 from math import isfinite
 
+from revit_bridge.snapshot.query import CATEGORY_RE
+
 from revit_harness import code_literals
 from revit_harness.read_client import StampedClient
 
@@ -17,16 +19,18 @@ foreach (long id in new long[] { IDS }) {
     if (e == null || e is ElementType || e.Category == null) continue;
     var category = (BuiltInCategory)e.Category.Id.Value;
     bool wall = category == BuiltInCategory.OST_Walls;
-    if (!wall && category != BuiltInCategory.OST_StructuralColumns && category != BuiltInCategory.OST_Columns) continue;
+    if (!wall && category != BuiltInCategory.OST_StructuralColumns && category != BuiltInCategory.OST_Columns) {
+        offsets.Add(new object[] { category.ToString(), null, null });
+        continue;
+    }
     var bottom = e.get_Parameter(wall ? BuiltInParameter.WALL_BASE_OFFSET : BuiltInParameter.FAMILY_BASE_LEVEL_OFFSET_PARAM);
     var level = e.get_Parameter(wall ? BuiltInParameter.WALL_HEIGHT_TYPE : BuiltInParameter.FAMILY_TOP_LEVEL_PARAM);
-    if (bottom == null || !bottom.HasValue) continue;
     double? top = null;
     if (level != null && level.HasValue && level.AsElementId().Value > 0) {
         var p = e.get_Parameter(wall ? BuiltInParameter.WALL_TOP_OFFSET : BuiltInParameter.FAMILY_TOP_LEVEL_OFFSET_PARAM);
         if (p != null && p.HasValue) top = p.AsDouble() * 304.8;
     }
-    offsets.Add(new object[] { category.ToString(), bottom.AsDouble() * 304.8, top });
+    offsets.Add(new object[] { category.ToString(), bottom != null && bottom.HasValue ? bottom.AsDouble() * 304.8 : (double?)null, top });
 }
 return offsets;"""
 
@@ -93,6 +97,7 @@ class Placements:
         self.sources = set()
         self.values = []
         self.document_id = None
+        self.categories = set()
 
     def include(self, spec, pack):
         if pack is None:
@@ -115,7 +120,10 @@ class Placements:
             reader = StampedClient(await revit.client(), expected=self.document_id)
             result = await reader.send_code(READ.replace("IDS", ",".join(map(str, self.ids))))
             if result.success and isinstance(result.result, list):
-                return await asyncio.to_thread(notices, result.result[:len(self.ids)], self.sources, self.values)
+                rows = result.result[:len(self.ids)]
+                self.categories.update(row[0] for row in rows if isinstance(row, list) and len(row) == 3
+                                       and isinstance(row[0], str) and CATEGORY_RE.fullmatch(row[0]))
+                return await asyncio.to_thread(notices, rows, self.sources, self.values)
         except Exception:
             pass  # An advisory read cannot invalidate a completed write.
         return []

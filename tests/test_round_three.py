@@ -63,6 +63,7 @@ CIRCUIT_PARAMS = [
 
 
 @pytest.mark.anyio
+@pytest.mark.usefixtures("saving_cards")
 async def test_circuit_options_are_not_scene_inputs(monitored, model, level_counts, revit):
     host = monitored()
     args = dict(ARGS, code=CIRCUITS, parameters=CIRCUIT_PARAMS, expect=LEVELS_UNCHANGED)
@@ -99,7 +100,7 @@ async def test_circuit_options_are_not_scene_inputs(monitored, model, level_coun
 
 @pytest.mark.anyio
 async def test_material_survives_rejected_factor(monitored, model, compiling, revit):
-    host = monitored()
+    host = monitored(no_chat_approval=True)
     code = '// LabelMarker\nvar mat = MaterialByName(document, "Concrete"); return mat.Id.Value / 2;'
     model.turns.append(reply(parameters=[param("divisor", "int", 2), param("material", "string", 1)], leave=[]))
     async with connect(host, accepting([])) as client:
@@ -149,6 +150,7 @@ async def test_dsh_probe_adds_level_once(server, compiling, revit):
 
 
 @pytest.mark.anyio
+@pytest.mark.usefixtures("saving_cards")
 async def test_dsh_card_completes_and_binds_nine_helpers(server, compiling, revit):
     host = server()
     names = ["LevelByName", "TypeOfCategory", "DuplicateType", "Ft", "CircuitLoops",
@@ -285,7 +287,7 @@ def test_gate_uses_caller_tokens_and_pinned_signatures(code, expected):
 
 @pytest.mark.anyio
 async def test_drops_whole_mixed_group_and_reports_first_five(monitored, model, compiling):
-    host = monitored()
+    host = monitored(no_chat_approval=True)
     code = ('// LabelMarker\nvar mat = MaterialByName(document, "Steel"); '
             'return new {label = "Steel", a = true, b = true, c = true, d = true, e = true};')
     params = [param("material", "string", 1, 2), *(param("flag" + str(i), "bool", i) for i in range(3, 8))]

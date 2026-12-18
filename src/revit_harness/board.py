@@ -16,6 +16,45 @@ HISTORY = 50
 TOOL_LIMIT = 100
 STAGE_SAMPLES = 200
 LIMIT = 3000
+TOOL_NOTICE = "A tool now exists for work you ran as code. Call it with harness_call for the next unit."
+UNVERIFIED_NOTICE = "It has not been run yet; give expect on its first call."
+
+
+class Suggestions:
+    """A connection delivers each tool once on code replies and once on its board, if present."""
+    def __init__(self):
+        self.suggested = set()
+        self.for_code = {}
+        self.for_state = {}
+
+    def add(self, tool, board):
+        name = tool["name"]
+        if name in self.suggested:
+            return
+        self.suggested.add(name)
+        self.for_code[name] = tool
+        if board:
+            self.for_state[name] = tool
+            board.touch(name, state="ready", params=[p["name"] for p in tool["parameters"]])
+            board.changed()
+
+    def advise(self, reply, *, bounded=False):
+        pending = self.for_state if bounded else self.for_code
+        base = " ".join(filter(None, (reply.get("next"), TOOL_NOTICE)))
+        for name, tool in list(pending.items()):
+            rows = [*reply.get("next_tools", []), tool]
+            note = base + (" " + UNVERIFIED_NOTICE if any(r.get("verified") is False for r in rows) else "")
+            if bounded and len(json.dumps(dict(reply, next_tools=rows, next=note))) > LIMIT:
+                if len(rows) > 1:
+                    reply["more"] = True
+                    break
+                # Full parameter declarations are also delivered on the next code reply.
+                rows = [dict(tool, parameters=[{"name": p["name"]} for p in tool["parameters"]])]
+                if len(json.dumps(dict(reply, next_tools=rows, next=note))) > LIMIT:
+                    reply["more"] = True
+                    break
+            reply.update(next_tools=rows, next=note)
+            del pending[name]
 
 
 @dataclass
@@ -137,6 +176,8 @@ class Board:
         self.results = {}
         self.workers = set()
         self.tools = {}
+        self.tool_changes = deque(maxlen=20)
+        self.suggestions = Suggestions()
         self.samples = defaultdict(lambda: deque(maxlen=STAGE_SAMPLES))
         self.mode = self.gates = None
 
@@ -232,6 +273,9 @@ class Board:
             if len(self.tools) > TOOL_LIMIT:
                 del self.tools[next(iter(self.tools))]
 
+    def record_change(self, change):
+        self.tool_changes.append((self.changed(), change))
+
     async def read(self, since, wait_s):
         target = self.seq if since is None else since
         if wait_s:
@@ -253,6 +297,13 @@ class Board:
         while len(json.dumps(reply)) > LIMIT:
             reply["calls"].pop()
             reply["more"] = True
+        self.suggestions.advise(reply, bounded=True)
+        changes = [row for seq, row in self.tool_changes if seq > since]
+        while changes and len(json.dumps(dict(reply, tool_changes=changes))) > LIMIT:
+            changes.pop(0)
+            reply["more"] = True
+        if changes:
+            reply["tool_changes"] = changes
         for name in reversed(self.tools):
             seq, row = self.tools[name]
             if seq <= since:
