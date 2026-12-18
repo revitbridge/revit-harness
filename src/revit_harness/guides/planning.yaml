@@ -5,8 +5,8 @@ when: []
 rules:
   - Send up to twelve needed capabilities together in harness_tools with needs. Check matches and parameter names.
   - 'With autonomy or a wide grant, prepare missing tools early with harness_code and prepare: true. Give expect for the defaults. Do independent built-in work during review and the rollback check. Wait for publication before use.'
-  - Before building, compare the storeys. When two or more have the same content, build one, check it, then copy it with the helpers LevelElements and CopyToLevel and change only what differs, such as room numbers and names.
-  - Check TopsNotAtALevel on the top storey. Report which storeys were copied.
+  - For a new building, create each kind of element for all storeys in one piece of code.
+  - To add or repeat storeys in a model that already has them, copy with the helpers LevelElements and CopyToLevel, change what differs and check TopsNotAtALevel on the top storey.
   - Submit dependent work in order and synchronously. Use after only for real dependencies. Send independent calls first because a waiting call holds the write order.
   - 'Use harness_state.gates.review_s and write_s_per_entry to compare times. wait: false pays only for two or more independent cards that each need monitor review, such as new code or the first call of a new tool.'
   - Calls to built-in creating tools and reused templates take about a second per entry and gain nothing from asynchronous submission.

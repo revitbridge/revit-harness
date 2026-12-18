@@ -77,7 +77,13 @@ async def test_long_review_fields_survive_execution_and_trace(monitored, model):
         held = await call(client, "confirm", **ids, **AUTO)
         assert held["question"] == question and held["monitor_reason"] == reason and held["monitor_notes"] == notes
         done = await call(client, "confirm", **card_ids(held), monitor_answer="As requested.")
-        status = await call(client, "status")
+        short = await call(client, "status")
+        for row in (short["monitor_reviewed"][0], short["autonomy_runs"][0], short["unattended_report"]["runs"][0]):
+            assert row["monitor_reason"] == reason[:160] + "..." and row["cut"]
+            assert row["monitor_notes"] == [note[:160] + "..." for note in notes[:2]] and row["notes_more"] == 4
+            assert row["monitor_question"] == question[:160] + "..."
+            assert row["monitor_ask"]["notes_more"] == 4 and row["monitor_ask"]["reason"] == row["monitor_reason"]
+        status = await call(client, "status", report="full")
         for row in (done, Ledger().recent()[0], status["monitor_reviewed"][0], status["autonomy_runs"][0],
                     status["unattended_report"]["runs"][0]):
             assert row["monitor_reason"] == reason and row["monitor_notes"] == notes

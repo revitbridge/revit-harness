@@ -991,9 +991,11 @@ async def test_harness_status_bounds_events_and_ids_and_deduplicates_polls(serve
         for _ in range(103):
             revit.outside_edit(modified=range(100, 180))
         revit.change_selection(2)
-        doc = (await call(client, "status"))["document"]
+        brief = (await call(client, "status"))["document"]
+        doc = (await call(client, "status", report="full"))["document"]
+        assert brief["recent_changes"] == doc["recent_changes"][-5:] and brief["recent_changes_older"] == 95
         assert (doc["change_seq"], doc["selection_seq"], doc["changes_since_start"]) == (103, 1, 103)
         assert [event["seq"] for event in doc["recent_changes"]] == list(range(4, 104))
         event = doc["recent_changes"][-1]
         assert event["counts"]["modified"] == 80 and event["modified"] == list(range(100, 150))
-        assert (await call(client, "status"))["document"] == doc
+        assert (await call(client, "status", report="full"))["document"] == doc

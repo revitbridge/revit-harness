@@ -153,7 +153,7 @@ async def test_planning_guide_is_short_and_on_demand(server, model):
         assert "together" in guide["rules"][0]
         assert any("in order" in rule and "dependent work" in rule for rule in guide["rules"])
         assert any("prepare: true" in rule and "expect" in rule for rule in guide["rules"])
-        for word in ("needs", "prepare: true", "compare the storeys", "LevelElements", "CopyToLevel", "TopsNotAtALevel",
+        for word in ("needs", "prepare: true", "for all storeys", "LevelElements", "CopyToLevel", "TopsNotAtALevel",
                      "wait: false", "after", "harness_state",
                      "wait_s", "harness_result", "expect", "review_s", "write_s_per_entry", "synchronously",
                      "two or more", "write order", "second per entry", "built-in creating tools",

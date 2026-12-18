@@ -1,8 +1,8 @@
 name: CopyToLevel
 version: 1
 signature: "List<ElementId> CopyToLevel(Document d, ICollection<ElementId> ids, Level from, Level to)"
-summary: "Copy a storey between existing levels and verify the copies' level references."
-returns: "All new element ids returned by Revit, including copied dependants."
+summary: "Copy a storey to another existing level in one call: Revit sets each copy's base to the target level and its top constraint to the level one storey above with offset 0, keeps doors and windows on their copied walls and openings on their copied floor, and keeps rooms enclosed with new numbers."
+returns: "All new element ids returned by Revit, including copied dependants. On the highest level a top constraint becomes the target level with a top offset; find those with TopsNotAtALevel."
 units: "The elevation difference is in internal feet."
 tags: [copy, storey, level, duplicate, translate]
 applies_when: ["Repeat checked storey contents at a different elevation"]

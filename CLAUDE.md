@@ -241,7 +241,7 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Redact whole monitor replies. Impose no length or note count limit on
   reasons, questions, notes, explanations or parameter descriptions.
   Preserve complete replies in the trace and review text on the run.
-  Apply display limits only to the whole item on that surface. Keep
+  Outside brief status, apply display limits only to the whole item on that surface. Keep
   brief limits and output-cut handling unchanged. Report `trimmed` as zero.
   Retry malformed verdicts once as for a timeout. If the monitor is absent,
   late, cut, still malformed or fails, report
@@ -411,7 +411,9 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   New `harness_code` writes run once with an optional label, skipping relation and saving.
   Ignore `single_use` on this path and preserve preparation and replacement.
   On the 0.2.0 protocol, save by default and honor `single_use: true` for a one-off write without discovery.
-  Keep description, considered, duplicate, review, compile, approval, grant, expect and evidence rules.
+  Keep description, considered, review, compile, approval, grant, expect and evidence rules.
+  For run-once writes, block exact duplicate code and keep `similar_tools` for installed and pending
+  user tools. On success show up to three lexical built-in matches in `builtin_alternatives`.
   Use `run_once_<digest>` as the identity and show any supplied name only as `label` on the card and report row.
   Refuse installed, pending, helper and hidden names with `name_taken`.
   For a taken one-off label, suggest omitting or changing the name. Keep the hidden-name message unchanged.
@@ -424,19 +426,26 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   After the reply, `discovery.py` uses background monitor slots to compare up to three earlier runs
   and three user tools across documents in this data folder.
   Serialize discovery per host and report drops beyond five waiting jobs.
-  Give `compare` one base deadline and `extract` three.
+  Give `compare` twice the base deadline. Use the background rewrite writer, limits and retries for
+  `extract` and trace it as `coder` or `planner`. Without a writer, report `extract_skipped` with
+  `no_writer` once per connection and make no request.
+  Preserve common code from the newer example and parameterize differences or read them from the model.
+  Use the newer defaults and a list, table or model loop for varying unit counts.
   The owner's `--no-generalize` disables both operations and background rewrites.
   If the newer match created nothing, report `extract_skipped` with reason `nothing_created`.
   Check the pack, scene literals, sandbox and compilation, then verify defaults with confirmed rollback
   on the matching open document, requiring a positive delta for each observed created category.
   Allow one repair and apply the usual stop on uncertain rollback.
+  After checks, a configured monitor reviews the tool with both examples and no question round.
+  A rejection records `extract_failed` with its ground and prevents publication.
   Mark both examples, record `extracted_from` on the pending tool and review its first call normally.
   With another document open, save with `verified: false` on the pending row, `extracted` event
   and `next_tools` entry and request `expect` on the first call.
   Report discovery in `tool_changes` and suggest each tool once per connection on each of
   `harness_state` and `harness_code` via `next_tools`.
-  For identical storeys, check one, copy with `LevelElements` and `CopyToLevel`, adjust differences
-  and check `TopsNotAtALevel` on the top storey. Apply the same offset notices to copies.
+  Build each kind of element across all storeys in one pass for a new building.
+  To repeat existing storeys, use `LevelElements` and `CopyToLevel`, adjust differences and check
+  `TopsNotAtALevel` on the top storey. Apply the same offset notices to copies.
   Reject levels, grids and views before copying. Translate by the difference in `ProjectElevation`
   between existing levels, regenerate and throw if any copy references the wrong base or reference level.
   Record `fixed_units` on save when three or more final parameter names differ only in one digit run.
@@ -1066,16 +1075,23 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Scope runs, summaries, derived counts, review problems and all four histories to the open document
   plus unidentified actions. Identify an open document by the pair (`watch_id`, `document_id`).
   Once a read supplies a nonempty `path_hash`, use it for the pair, including earlier actions and pending tools.
+  On the first status or write for a new pair at that path, check up to 20 newest created IDs
+  in one guarded read. Only a successful read finding none of the sampled IDs closes the previous
+  generation. Count it in `other_documents`, mark its pending tools as saved elsewhere and keep
+  discovery history intact.
   A failed pre-write header read leaves the action and any first-run tool unidentified.
   Keep the eight most recently used documents per connection and forget their mappings on eviction.
   Count omitted documents and actions,
   including evictions, in `other_documents` without counting a reviewed run twice.
   Without a current document read, include all retained documents.
   Keep grant accounting unchanged and list all pending tools with `saved_in_this_document` when known.
-  Default to `brief` with ten runs, `older`, `report_next`, no earlier summaries and only name, description, state
+  Default to `brief` with up to ten runs, `older`, `report_next`, no earlier summaries and only name, description, state
   and known document membership on pending tools.
-  In brief status show the ten newest entries of each review history and give any omitted count in
-  `<field>_older`. Full status shows every retained entry for the same scope.
+  Start with ten entries per review history and ten tool changes, plus five recent document changes.
+  In brief histories and runs, show 160 characters plus `...` for longer text and at most two notes.
+  Mark shortened entries with `cut` and count omitted notes in `notes_more`. Above 20,000 wire characters,
+  reduce these lists to five then two, preserving `older` and `<field>_older` counts.
+  Set `brief_overflow` if still oversized. Full status shows every retained entry for the same scope.
   Include the descriptive notice without the question for unattended work. In full mode include a summary of
   older unattended actions in `earlier_actions`, retaining the latest 50
   summaries within 16,000 JSON characters. List pending tools in status and, only with chat approval,

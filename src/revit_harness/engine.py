@@ -22,7 +22,7 @@ from revit_harness.code_checks import CountedCode, changed_instead, failure_fing
 from revit_harness.context import parse_context
 from revit_harness.direct_reads import BuiltinStore, reserve_direct_run, retire_token
 from revit_harness.document_changes import (
-    UNSUPPORTED, append_batch_record, document_changes, document_state, report_identity, state_evidence,
+    UNSUPPORTED, append_batch_record, check_report_path, document_changes, document_state, report_identity, state_evidence,
 )
 from revit_harness.call_timing import set_stage, timed
 from revit_harness.errors import ApiError, ProjectCheckError, revit_unreachable, turn_in_progress
@@ -53,6 +53,7 @@ class RunAudit:
     fingerprint: str | None = None
     review_skip: template_review.Skipped | None = None
     monitor_fields: dict | None = None
+    created_ids: tuple[int, ...] = ()
 
     def review_fields(self, batch):
         if not self.review_skip:
@@ -771,6 +772,8 @@ class Harness:
                 raise revit_unreachable(exc) from None
             previous = self.ports.writes.history.latest
             state = await document_state(client, self.ports.writes)
+            if work := written_code.generalization.get():
+                await check_report_path(client, state, work.state)
             if isinstance(spec, lean_spec.SelectionSpec):
                 await _check_selection(session, spec)
             unchanged = (native and state is not UNSUPPORTED and state is not None
@@ -823,6 +826,9 @@ class Harness:
                         and after.change_seq > state.change_seq):
                     try:
                         journal = await document_changes(client, state.change_seq, after, self.ports.writes)
+                        if journal and journal.same_project(after):
+                            ids = placement_offsets.newest([change.added for change in journal.changes])
+                            audit = replace(audit, created_ids=tuple(ids[:20]))
                         if deferred and journal and journal.complete and journal.same_project(after) and not any(
                                 change.truncated for change in journal.changes):
                             execution["created_ids"] = sorted({i for change in journal.changes for i in change.added})

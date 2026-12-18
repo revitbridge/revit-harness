@@ -5,6 +5,7 @@ from collections import deque
 from types import SimpleNamespace
 
 from revit_harness import generalize, generalize_checks as checks, helpers, monitor, new_tools, run_history, written_code
+from revit_harness.cards import unattended_code
 from revit_harness.errors import ApiError
 from revit_harness.packs import name_taken, pack_origin
 from revit_harness.trace import Redactor
@@ -68,12 +69,16 @@ def publish(revit, saved, answer, run, ids, keys, verified):
 
 
 class Job:
-    def __init__(self, work, ident, spec, sid, turn):
+    def __init__(self, work, ident, spec, sid, turn, unattended):
         self.host, self.owner, self.returned = work.host, work.state, work.returned
         self.revit = self.host.h.ports.revit
         self.ident, self.spec = ident, spec.model_copy(deep=True)
+        self.unattended = unattended
+        self.sampling = None if unattended else work.sampling
+        self.sid, self.turn, self.progress = sid, turn, None
+        self.label, self.profile = self.host.label, self.host.h.profile.name
         self.options = dict(session_id=sid, turn=turn, budget=self.host.h.options.monitor_budget,
-                            profile=self.host.h.profile.name, label=self.host.label)
+                            profile=self.profile, label=self.label)
         self.operation = "compare"
         self.dispatched = self.publishing = False
         self.name = None
@@ -88,10 +93,10 @@ class Job:
         if self.owner.closing or generalize.QUEUE.halted:
             raise checks.Failed("cancelled")
 
-    async def ask(self, data):
+    async def ask(self, operation, data, **options):
         async with self.host.monitor_slots.slot(save=True):
             self.check_cancelled()
-            answer, cause = await monitor.ask(self.operation, data, **self.options)
+            answer, cause = await monitor.ask(operation, data, **self.options, **options)
         if answer is None:
             raise checks.Failed(cause or "unavailable")
         return answer
@@ -110,10 +115,17 @@ class Job:
         run, earlier, tools = found
         if not earlier and not tools:
             return
+        self.check_cancelled()
+        self.writer = await checks.choose_writer(self.host.h.ports.models, self.sampling)
+        if not self.writer:
+            if not self.owner.no_writer_reported:
+                self.owner.no_writer_reported = True
+                self.record("extract_skipped", reason="no_writer")
+            return
         choices = [{k: r[k] for k in ("id", "task", "description", "code", "parameters")} for r in earlier.values()]
         choices.extend(dict(name=t.name, description=t.description, task=t.source_query, code=t.code_template,
                             parameters=t.parameters) for t in tools.values())
-        match = (await self.ask(dict(run=run, candidates=choices))).match
+        match = (await self.ask("compare", dict(run=run, candidates=choices))).match
         if match is None:
             return
         if match in tools:
@@ -128,12 +140,13 @@ class Job:
             return
         self.operation = "extract"
         ids = [match, self.ident]
-        data = dict(examples=[earlier[match], run])
+        examples = [earlier[match], run]
+        repair = None
         for attempt in range(2):
-            answer = await self.ask(data)
+            answer = await checks.write_with_retries(self, repair, examples=examples)
             self.name = answer.name
             try:
-                verified = await self.verify(answer, run)
+                verified, rendered = await self.verify(answer, run)
                 break
             except (ApiError, ValueError, checks.Failed) as exc:
                 if str(exc) == "dry_run_not_rolled_back":
@@ -141,7 +154,14 @@ class Job:
                     raise
                 if attempt or str(exc) in ("cancelled", "document_busy", "document_unverified", "dry_run_unavailable"):
                     raise
-                data.update(failure=str(exc), candidate=answer.model_dump())
+                repair = dict(failure=str(exc), candidate=answer.model_dump())
+        if getattr(self.host.h.ports.models, "monitor_configured", False):
+            brief = checks.rewrite_brief(self.spec, self.saved, rendered, answer, examples=examples)
+            brief["new_result"] = (dict(rolled_back=True, created_categories=run["created_categories"])
+                                   if verified else dict(verified=False))
+            review = await self.ask("review", brief, kind="extract_review")
+            if review.verdict != "approve":
+                raise checks.Failed(review.grounds or "monitor")
         self.check_cancelled()
         self.publishing = True
         units = await asyncio.to_thread(publish, self.revit, self.saved, answer, run, ids,
@@ -161,7 +181,7 @@ class Job:
         self.saved, rendered = await checks.candidate(self, answer, extracting=True)
         if not self.saved:
             raise checks.Failed("compile: " + str(rendered))
-        return await checks.dry_run(self, rendered, example=run)
+        return await checks.dry_run(self, rendered, example=run), rendered
 
     async def run(self):
         try:
@@ -170,7 +190,11 @@ class Job:
                 await self.process()
         except (Exception, asyncio.CancelledError) as exc:
             why = str(exc) if isinstance(exc, checks.Failed) else type(exc).__name__
-            self.record(self.operation + "_failed", run=self.ident, check=self.host.redactor.clean_text(why))
+            why = self.host.redactor.clean_text(why)
+            details = {}
+            if self.operation == "extract":
+                details["grounds" if why in monitor.GROUNDS else "cause"] = why
+            self.record(self.operation + "_failed", run=self.ident, check=why, **details)
 
 
 class Discovery:
@@ -191,15 +215,16 @@ class Discovery:
                 work.state.board.record_change(change)
             return
         ident = row["id"]
+        unattended = unattended_code.get()
         if not deferred:
-            self.submit(work, ident, spec, sid, turn)
+            self.submit(work, ident, spec, sid, turn, unattended)
             return
         if deferred.mismatch:
             return
 
         async def finish_example(approved):
             if await asyncio.to_thread(run_history.reviewed, registry, ident, approved) and approved:
-                self.submit(work, ident, spec, sid, turn)
+                self.submit(work, ident, spec, sid, turn, unattended)
 
         # A normal review waits for the reply. Shutdown may expire it during the append.
         if deferred.finished:
@@ -207,13 +232,13 @@ class Discovery:
         else:
             deferred.finish_example = finish_example
 
-    def submit(self, work, ident, spec, sid, turn):
+    def submit(self, work, ident, spec, sid, turn, unattended):
         if not work.host.generalize or work.state.closing or not getattr(work.host.h.ports.models, "monitor_configured", False):
             return
         if len(self.waiting) == 5:
             oldest = self.waiting.popleft()
             oldest.record("compare_dropped", run=oldest.ident)
-        self.waiting.append(Job(work, ident, spec, sid, turn))
+        self.waiting.append(Job(work, ident, spec, sid, turn, unattended))
         if self.running is None:
             self.advance()
 
@@ -221,7 +246,9 @@ class Discovery:
         self.running = None
         if self.waiting:
             job = self.running = self.waiting.popleft()
-            job.task = asyncio.create_task(job.run(), context=contextvars.Context())
+            context = contextvars.Context()
+            context.run(unattended_code.set, job.unattended)
+            job.task = asyncio.create_task(job.run(), context=context)
             job.task.add_done_callback(self.advance)
 
     async def shutdown(self, state):

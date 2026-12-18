@@ -235,12 +235,38 @@ async def document_changes(client, since, state, writes):
     return report
 
 
+def report_pair(state):
+    return json.dumps([state.watch_id, state.document_id], separators=(",", ":"))
+
+
+async def check_report_path(client, state, reports):
+    if isinstance(state, DocumentHeader) and state.path_hash and reports is not None:
+        await reports.check_path(client, state, report_pair(state))
+
+
+async def missing_creations(client, state, ids):
+    """Only a successful, guarded negative answer establishes a new file generation."""
+    from revit_harness.read_client import StampedClient
+
+    if not ids:
+        return False
+    code = ("var harnessCreatedIds = new long[] { " + ",".join(map(str, ids)) + " };\n"
+            "foreach (long id in harnessCreatedIds)\n"
+            "    if (document.GetElement(new ElementId(id)) != null) return true;\n"
+            "return false;")
+    try:
+        reply = await StampedClient(client, expected=state.document_id).send_code(code)
+        return reply.success and reply.result is False
+    except Exception:
+        return False
+
+
 def report_identity(state, reports=None):
     """Only a successful header read identifies a run. Never use this key for a live write guard."""
     if not isinstance(state, DocumentHeader):
         return None
     # Both the wire schema and the pending-tool registry store a string.
-    pair = json.dumps([state.watch_id, state.document_id], separators=(",", ":"))
+    pair = report_pair(state)
     if state.path_hash:
         if reports is not None:
             reports.remember_path(pair, state.path_hash)
@@ -251,6 +277,7 @@ def report_identity(state, reports=None):
 async def read_status(client, writes, reports=None):
     state = await document_state(client, writes)
     if isinstance(state, DocumentHeader):
+        await check_report_path(client, state, reports)
         cursor = writes.history.cursor
         if state.same_document(cursor) and state.change_seq > cursor.change_seq:
             if await document_changes(client, cursor.change_seq, state, writes) is None:

@@ -319,12 +319,22 @@ def before_t45(tools):
     for tool in prior:
         inputs = tool.input_schema["properties"]
         props = tool.output_schema["properties"]
+        if tool.name in ("harness_code", "harness_confirm"):
+            assert props.pop("builtin_alternatives") == {"type": "array", "maxItems": 3, "items": {"type": "string"}}
         if tool.name == "harness_status":
             run_first = props.pop("run_first")
+            assert props.pop("brief_overflow") == {"const": True}
+            assert props.pop("tool_changes_older") == {"type": "integer", "minimum": 1}
+            assert props["document"]["properties"].pop("recent_changes_older") == {"type": "integer", "minimum": 1}
+            runs = props["unattended_report"]["properties"]["runs"]["items"]["properties"]
+            assert runs.pop("cut") == {"const": True}
+            assert runs.pop("notes_more") == {"type": "integer", "minimum": 1}
             for key in ("autonomy_runs", "monitor_reviewed", "agent_reviewed", "chat_approved"):
                 if key in props:
                     assert props.pop(key + "_older") == {"type": "integer", "minimum": 1}
                     item = props[key]["items"]
+                    assert item["properties"].pop("cut") == {"const": True}
+                    assert item["properties"].pop("notes_more") == {"type": "integer", "minimum": 1}
                     assert item["properties"].pop("document_id") == {"type": "string"}
                     if not item["properties"]:
                         item.pop("properties")

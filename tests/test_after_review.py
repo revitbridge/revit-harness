@@ -307,8 +307,11 @@ async def test_after_review_schema_has_no_question(monitored, walls, model, monk
         assert props["verdict"]["enum"] == ["approve", "reject"] and "question" not in props
         assert brief(request)["task"] == CODE["task"]
         status = await call(client, "status")
-        assert status["autonomy_runs"][-1]["monitor_notes"] == ["v" * 800]
+        run = status["autonomy_runs"][-1]
+        assert run["monitor_notes"] == ["v" * 160 + "..."] and run["cut"] is True
         assert status["monitor"]["approvals"] == 1
+        full = await call(client, "status", report="full")
+        assert full["autonomy_runs"][-1]["monitor_notes"] == ["v" * 800]
 
 
 async def test_review_tools_marks_never_finished_review(monitored, walls, monkeypatch):

@@ -20,6 +20,7 @@ from mcp.server.stdio import stdio_server
 from mcp.shared.exceptions import NoBackChannelError
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 from revit_bridge.spec.models import projection_hash
+from revit_bridge.validators.base import extract_ids
 
 from revit_harness import (
     __version__, cli, code_literals, generalize, generalize_store, guides, helpers, monitor, new_tools, window, written_code,
@@ -31,7 +32,7 @@ from revit_harness.clients import MONITOR_REVIEW, RUN_FIRST_NOTICE, ClientAdapte
 from revit_harness.config_file import ConfigError
 from revit_harness.console import Output
 from revit_harness.context import RawContext, context_error
-from revit_harness.document_changes import DocumentStamp, read_status, report_identity
+from revit_harness.document_changes import DocumentStamp, missing_creations, read_status, report_identity
 from revit_harness.code_checks import change_counts, expected_counts, failure_stale
 from revit_harness.driver import raise_for_status, repeat_advice
 from revit_harness.cards import (
@@ -156,8 +157,7 @@ INSTRUCTIONS = (
     "3. agent_review_required. If tool, values and elements match the request, call harness_confirm with "
     "session_id, card_id, review \"approve\" and a review_reason. Else call harness_decline and say why.\n"
     "4. Written code. " + GUIDE_ADVICE + " End the C# method body with return. Only document and parameters "
-    "are in scope in an open transaction. Give defaults and tools considered. "
-    "Before building, compare the storeys. When two or more have the same content, build one, check it, then copy it.\n"
+    "are in scope in an open transaction. Give defaults and tools considered.\n"
     "5. End of task. For new_tools call harness_review_tools once. "
     "Leave tools pending unattended or without a designer reply. "
     "List each change you approved by review and why. "
@@ -488,6 +488,53 @@ def same_document(row, document_id):
     return not document_id or not row.get("document_id") or row["document_id"] == document_id
 
 
+def brief_status(result):
+    """Work on the final wire copy so the full histories keep their original text and counts."""
+    report = result["unattended_report"]
+    document = result.get("document", {})
+
+    def shorten(row, notes_key="monitor_notes"):
+        def preview(value):
+            if isinstance(value, str) and len(value) > 160:
+                row["cut"] = True
+                return value[:160] + "..."
+            return value
+
+        for key in ("reason", "review_reason", "monitor_reason", "reply", "designer_reply", "task", "text",
+                    "autonomy_policy", "monitor_question", "question"):
+            if key in row:
+                row[key] = preview(row[key])
+        if notes := row.get(notes_key):
+            row[notes_key] = [preview(note) for note in notes[:2]]
+            if len(notes) > 2:
+                row.update(notes_more=len(notes) - 2, cut=True)
+        if question := row.get("monitor_ask"):
+            shorten(question, "notes")
+            if question.get("cut"):
+                row["cut"] = True
+
+    def newest(container, key, limit):
+        rows = container.get(key, ())
+        if len(rows) > limit:
+            count = "older" if key == "runs" else key + "_older"
+            container[count] = container.get(count, 0) + len(rows) - limit
+            container[key] = rows[-limit:]
+
+    for key in REVIEW_HISTORIES:
+        for row in result.get(key, ()):
+            shorten(row)
+    for row in report["runs"]:
+        shorten(row)
+    for limit in (BRIEF_RUNS, 5, 2):
+        for key in (*REVIEW_HISTORIES, "tool_changes"):
+            newest(result, key, limit)
+        newest(report, "runs", limit)
+        newest(document, "recent_changes", min(5, limit))
+        if len(line_json(result)) <= 20_000:
+            return
+    result["brief_overflow"] = True
+
+
 class HostReview(dict):
     """Keep ownership off the wire and do not keep a closed connection alive."""
     def __init__(self, state, row):
@@ -496,6 +543,56 @@ class HostReview(dict):
 
     def belongs_to(self, state, document_id):
         return self.owner() is state and self.get("document_id") == document_id
+
+
+def pending_identity(row):
+    return row["name"], str(row.get("created")), str(row.get("code_sha256"))
+
+
+class ReportDocuments:
+    """Share the evidence for a reopen across connections without changing the discovery history."""
+    def __init__(self):
+        self.connections = WeakSet()
+        self.lock = asyncio.Lock()
+        self.checked = OrderedDict()
+        self.samples = OrderedDict()
+        self.closed_tools = set()
+
+    def record(self, doc, ids):
+        if doc and ids:
+            recent = (i for i in ids if type(i) is int and 0 < i < 2**63)
+            self.samples[doc] = list(dict.fromkeys([*recent, *self.samples.get(doc, ())]))[:20]
+            self.samples.move_to_end(doc)
+            if len(self.samples) > REPORT_DOCUMENTS:
+                self.samples.popitem(last=False)
+
+    async def check(self, host, client, header, pair):
+        path = header.path_hash
+        async with self.lock:
+            if self.checked.get(pair) == path:
+                self.checked.move_to_end(pair)
+                return
+            if await missing_creations(client, header, self.samples.get(path)):
+                pending = await host.pending_tools()
+                closed = "closed:" + secrets.token_hex(16)
+                self.samples.pop(path, None)
+                # Old pending files still carry the path. Identify the particular save, not its reusable name.
+                self.closed_tools.intersection_update(map(pending_identity, pending))
+                self.closed_tools.update(pending_identity(r) for r in pending if r.get("document_id") == path)
+                for state in self.connections:
+                    state.move_actions(path, closed)
+                    for key, doc in state.report_paths.items():
+                        if doc == path:
+                            state.report_paths[key] = closed
+                for key in HOST_HISTORIES:
+                    for row in getattr(host, key):
+                        if row.get("document_id") == path:
+                            row["document_id"] = closed
+            self.record(path, self.samples.pop(pair, ()))
+            self.checked[pair] = path
+            self.checked.move_to_end(pair)
+            if len(self.checked) > REPORT_DOCUMENTS:
+                self.checked.popitem(last=False)
 
 
 @dataclass
@@ -557,6 +654,7 @@ class ActionHistory:
 class ApprovalConversation:
     board: "board.Board | None" = None
     suggestions: "board.Suggestions | None" = None
+    no_writer_reported: bool = False
     closing: bool = False
     jobs: set = field(default_factory=set)
     saves: set = field(default_factory=set)
@@ -639,6 +737,10 @@ class ApprovalConversation:
     def resolve_document(self, key):
         return self.report_paths.get(key, key)
 
+    async def check_path(self, client, header, pair):
+        if self.host:
+            await self.host.report_documents.check(self.host, client, header, pair)
+
     def remember_path(self, pair, path):
         if self.report_paths.get(pair) == path:
             self.report_paths.move_to_end(pair)
@@ -657,6 +759,9 @@ class ApprovalConversation:
         self.report_paths.move_to_end(pair)
         if len(self.report_paths) > REPORT_DOCUMENTS:
             self.report_paths.popitem(last=False)
+        self.move_actions(pair, path)
+
+    def move_actions(self, pair, path):
         if log := self.unattended.pop(pair, None):
             log.move_to_path(path, self.unattended.get(path))
             self.unattended[path] = log
@@ -710,12 +815,14 @@ class ApprovalConversation:
                 result[key] = rows
         return result, other
 
-    def record_action(self, row, interval=None):
+    def record_action(self, row, interval=None, *, created_ids=()):
         if self.mode.name == "unattended" or row["confirmed_by"] == AUTONOMY_IDENTITY:
             row["unattended"] = True
         self.unattended_count += 1
         actions = self.action_log(row.get("document_id"))
         actions.append(self.unattended_count, row, interval)
+        if self.host:
+            self.host.report_documents.record(row.get("document_id"), created_ids or row.get("created_ids"))
 
     def report(self, history, document_id=None, *, brief=False, other_reviews=None):
         if document_id and document_id in self.unattended:
@@ -1448,6 +1555,7 @@ def status_branch(turn):
 MONITOR_FIELDS = ["calls", "approvals", "rejections", "questions", "timeouts", "reasks", "median_ms", "max_ms",
                   "skipped", "after", "after_rejected", "builtin"]
 MONITOR_NOTES = {"type": "array", "items": {"type": "string"}}
+BRIEF_FIELDS = {"cut": {"const": True}, "notes_more": {"type": "integer", "minimum": 1}}
 STATUS_RESULT = {
     "type": "object",
     "oneOf": [CONFIG_RESULT, status_branch(TURN_RESULT)],
@@ -1471,7 +1579,8 @@ STATUS_RESULT = {
             "derived_unreviewed": {"type": "string"},
             "builtin_derived_unreviewed": {"type": "string"},
             "runs": {"type": "array", "maxItems": REPORT_LIMIT, "items": {"type": "object",
-                "properties": {"notices": NOTICES, "document_id": {"type": "string"}, "label": {"type": "string"}},
+                "properties": {"notices": NOTICES, "document_id": {"type": "string"}, "label": {"type": "string"},
+                               **BRIEF_FIELDS},
                 "required": ["time", "tool", "task", "confirmed_by", "monitor_reason", "monitor_notes",
                              "checks", "changes"]}},
             "older": {"type": "integer", "minimum": 0}},
@@ -1488,6 +1597,7 @@ STATUS_RESULT = {
                      "properties": {
                          "change_seq": {"type": "integer"}, "selection_seq": {"type": ["integer", "null"]},
                          "changes_since_start": {"type": "integer"},
+                         "recent_changes_older": {"type": "integer", "minimum": 1},
                          "recent_changes": {"type": "array", "maxItems": 100, "items": {"type": "object",
                                             "required": ["seq", "counts", "transactions", "added", "modified", "deleted"]}}}},
         "auto": {"type": "object", "required": ["budget", "used"],
@@ -1495,6 +1605,8 @@ STATUS_RESULT = {
         "tools_to_review": TOOL_ROWS,
         "monitor_reviewed": {"type": "array", "items": {"type": "object"}},
         "tool_changes": {"type": "array", "maxItems": 20, "items": {"type": "object"}},
+        "tool_changes_older": {"type": "integer", "minimum": 1},
+        "brief_overflow": {"const": True},
         "grant_scope": {"enum": ["none", "conversation", "project"]},
         "project_label": {"type": ["string", "null"], "description": "Client project folder name(s), when available."},
         "agent_reviewed": {"type": "array", "items": {"type": "object"},
@@ -1788,6 +1900,7 @@ class MCPHost:
         self.project_grants = ProjectGrants()
         self.agent_reviewed = []
         self.monitor_reviewed = []
+        self.report_documents = ReportDocuments()
         self.guides_read = set()
         self.previous_failures = {}
         self.chat_approved = []
@@ -1850,6 +1963,7 @@ class MCPHost:
     async def lifespan(self, server):
         async with approval_conversation(server) as state:
             state.host = self
+            self.report_documents.connections.add(state)
             if self.chat_approval:
                 state.board = board.Board(self.h.ports.clock.monotonic)
                 self.boards.add(state)
@@ -1912,7 +2026,14 @@ class MCPHost:
             del self.previous_failures[tool]
         box = self.asking.get()
         doc = box["document_id"] = report_identity(before, state)
+        if isinstance(spec, CodeSpec) and spec.run_once and spec.builtin_alternatives and execution_ok(receipt):
+            box["builtin_alternatives"] = spec.builtin_alternatives
+        created = audit.created_ids or (receipt.get("created_ids") or [])[-20:][::-1]
+        if not created and doc and tool in CREATING_BUILTINS and not spec.published and execution_ok(receipt):
+            created = extract_ids(receipt.get("result"))[-20:][::-1]
         if who not in UNATTENDED:
+            if who == CHAT_IDENTITY:
+                self.report_documents.record(doc, created)
             return
         if isinstance(audit.review_skip, template_review.Builtin):
             state.builtin_since_review += 1
@@ -1945,7 +2066,7 @@ class MCPHost:
             row["document_id"] = doc
         interval = self.h.ports.writes.history.interval(before, after) if isinstance(before, DocumentStamp) else None
         row = self.redactor.clean(row)
-        state.record_action(row, interval)
+        state.record_action(row, interval, created_ids=created)
         box["reported"] = True
         if batch:
             box["batch_run"] = row  # The card's one offsets read follows the last spent entry.
@@ -2322,7 +2443,7 @@ class MCPHost:
                 for key in REVIEW_HISTORIES:
                     if key in props:
                         item = props[key]["items"]
-                        fields = {**item.get("properties", {}), "document_id": {"type": "string"}}
+                        fields = {**item.get("properties", {}), "document_id": {"type": "string"}, **BRIEF_FIELDS}
                         props[key] = {**props[key], "items": {**item, "properties": fields}}
                         props[key + "_older"] = {"type": "integer", "minimum": 1}
                 item = props["tools_to_review"]["items"]
@@ -2330,6 +2451,8 @@ class MCPHost:
                 props["tools_to_review"] = listed
                 if self.chat_approval:
                     props["unattended_report"]["properties"]["tools_to_review"] = listed
+            if model in (Code, Confirm, ChatConfirm):
+                props["builtin_alternatives"] = {"type": "array", "maxItems": 3, "items": {"type": "string"}}
             if model is Dialog:
                 props.update(ask_in_chat={"type": "string"}, confirmed_by={"type": "string"},
                              stop_code={"const": "dialog_needs_person"}, cause={"type": "string"},
@@ -2527,6 +2650,9 @@ class MCPHost:
                                               state="saving" if row.get("state") == "saving" else "ready")
                 self.sync_boards()
                 result["state_seq"] = state.board.seq
+            if result is not None and (state.board or params.name == "harness_status"):
+                if params.name == "harness_status" and "report_next" in result.get("unattended_report", {}):
+                    brief_status(result)
                 return self.response(result)
             return reply
 
@@ -2982,7 +3108,9 @@ class MCPHost:
                     for row, raw in zip(listed, pending):
                         saved = raw.get("document_id")
                         if document_id and isinstance(saved, str) and saved:
-                            row["saved_in_this_document"] = state.resolve_document(saved) == document_id
+                            row["saved_in_this_document"] = (
+                                state.resolve_document(saved) == document_id
+                                and pending_identity(raw) not in self.report_documents.closed_tools)
                     result["tools_to_review"] = listed
                     if self.chat_approval:
                         result["unattended_report"]["tools_to_review"] = listed
@@ -3958,6 +4086,8 @@ class MCPHost:
                 reason = await self.prompt(spec, pack, proposal.structured, preview_sid=sid)
                 result.update(confirm={"allowed": False}, refusal=reason)
             result = self.present(result)
+            if alternatives := self.asking.get().get("builtin_alternatives"):
+                result["builtin_alternatives"] = alternatives
             if checks := (result.get("execution") or {}).get("checks"):
                 result["checks"] = checks
             if notices := (result.get("execution") or {}).get("notices"):

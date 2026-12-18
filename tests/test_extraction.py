@@ -5,8 +5,8 @@ import threading
 
 import pytest
 
-from revit_harness import discovery, monitor, run_history
-from tests.fake_model import FAKE_KEY
+from revit_harness import discovery, generalize_checks as checks, mcp_server, monitor, run_history
+from tests.fake_model import FAKE_KEY, tool_turn
 from tests.test_after_review import CODE, EXPECT, walls
 from tests.test_grants_and_review import accepting
 from tests.test_late_forms import conversations
@@ -27,6 +27,19 @@ UNVERIFIED = "It has not been run yet; give expect on its first call."
 
 def wall(i):
     return dict(CODE, code=CODE["code"].replace("XYZ.BasisX", f"XYZ.BasisX * {i}"))
+
+
+def extract(data=TEMPLATE):
+    return tool_turn(("extract", data))
+
+
+def writer_brief(request):
+    assert request["model"] == "planner" and request["max_tokens"] == 32768
+    tool, = request["tools"]
+    assert tool["function"]["name"] == "extract"
+    assert set(tool["function"]["parameters"]["properties"]) == {"name", "description", "parameters", "code"}
+    assert "Do not restate either example in prose." in request["messages"][0]["content"]
+    return json.loads(request["messages"][-1]["content"])
 
 
 def history(host):
@@ -239,7 +252,7 @@ async def test_matching_writes_extract_after_reply(monitored, walls, model, monk
         first = await call(client, "code", **wall(1))
         one, = rows(host)
         assert not model.requests and first["execution"]["success"]
-        model.turns.extend([reply(match=one["id"], why="Same wall operation."), reply(**TEMPLATE)])
+        model.turns.extend([reply(match=one["id"], why="Same wall operation."), extract(), reply(**APPROVE)])
         try:
             second = await asyncio.wait_for(call(client, "code", **wall(2), single_use=False), 3)
             assert second["execution"]["success"] and "saved_tool" not in second["execution"]
@@ -252,13 +265,18 @@ async def test_matching_writes_extract_after_reply(monitored, walls, model, monk
         examples = rows(host)
         ids = [r["id"] for r in examples]
         assert all(r["extracted_as"] == NAME for r in examples)
-        compare, extract = map(brief, model.requests)
+        compare, writer, review = model.requests
+        compare = brief(compare)
         assert compare["operation"] == "compare" and compare["candidates"][0]["code"] == wall(1)["code"]
-        assert extract["operation"] == "extract" and extract["examples"] == [
+        assert writer_brief(writer)["examples"] == brief(review)["examples"] == [
             {k: v for k, v in r.items() if k != "extracted_as"} for r in examples]
-        assert [r["operation"] for r in host.trace.rows if "operation" in r] == ["compare", "extract"]
+        assert brief(review)["operation"] == "review" and brief(review)["saving_as_tool"]
+        assert "{length}" in " ".join(brief(review)["new_body"]) and brief(review)["new_result"]["rolled_back"]
+        assert "no question round" in review["messages"][0]["content"]
+        assert "question" not in review["tools"][0]["function"]["parameters"]["properties"]
+        assert [r["operation"] for r in host.trace.rows if "operation" in r] == ["compare", "review"]
+        assert [r["role"] for r in host.trace.rows if r.get("kind") == "extract"] == ["planner"]
         assert len(dry_runs(walls)) == 1
-        assert monitor.deadline_seconds("compare", 10, 4) == 4 and monitor.deadline_seconds("extract", 10, 4) == 12
         stored, = host.h.ports.revit.new_tools.pending()
         assert stored["state"] == "stored" and stored["extracted_from"] == ids
         status = await call(client, "status", report="full")
@@ -286,6 +304,111 @@ async def test_matching_writes_extract_after_reply(monitored, walls, model, monk
         assert done["execution"]["success"]
         assert [r.get("id") for r in brief(model.requests[-1])["candidates"]] == [None]
         assert "next_tools" not in await call(client, "state")
+
+
+def test_compare_deadline_and_monitor_operations():
+    assert monitor.deadline_seconds("compare", 10, 4) == 8
+    assert "extract" not in monitor.REQUESTS
+
+
+@pytest.mark.parametrize("failure", ["output_cut", "provider_error", "rejected"])
+async def test_writer_or_review_failure_does_not_publish(monitored, walls, model, failure):
+    host = monitored()
+
+    def offline(request):
+        raise TimeoutError
+
+    bad = offline if failure == "provider_error" else dict(extract(), finish="length")
+    async with connect(host, accepting([])) as client:
+        await call(client, "code", **wall(1))
+        model.turns.append(reply(match=rows(host)[0]["id"], why="Same wall."))
+        model.turns.extend([extract(), reply(**REJECT)] if failure == "rejected" else [bad, bad])
+        await call(client, "code", **wall(2))
+        await idle(host)
+        assert len(model.requests) == 3
+        writer_brief(model.requests[1])
+        if failure == "rejected":
+            assert brief(model.requests[-1])["operation"] == "review" and len(dry_runs(walls)) == 1
+        else:
+            assert model.requests[1] == model.requests[2] and not dry_runs(walls)
+        change, = (await call(client, "status"))["tool_changes"]
+        assert change["event"] == "extract_failed"
+        assert change["check"] == (REJECT["grounds"] if failure == "rejected" else failure)
+        if failure == "rejected":
+            assert change["grounds"] == REJECT["grounds"]
+        else:
+            assert change["cause"] == failure
+        assert not host.h.ports.revit.new_tools.pending() and not host.h.ports.revit.store.path_of(NAME)
+        assert not any("extracted_as" in r for r in rows(host))
+
+
+async def test_no_writer_skips_once_per_connection(monitored, walls, model, monkeypatch):
+    host = monitored()
+    roles = type(host.h.ports.models)
+    resolve = roles.resolve
+
+    async def unavailable(self, role):
+        if role == "monitor":
+            return await resolve(self, role)
+        return None
+
+    monkeypatch.setattr(roles, "resolve", unavailable)
+    for count in (1, 2):
+        async with connect(host, accepting([])) as client:
+            for i in range(3):
+                await call(client, "code", **wall(i + 1))
+                await idle(host)
+            assert not model.requests
+            assert (await call(client, "status"))["tool_changes"] == [
+                dict(event="extract_skipped", reason="no_writer")] * count
+
+
+async def test_extract_uses_sampling_when_allowed(monitored, walls, model, monkeypatch):
+    calls = []
+
+    async def sample(messages):
+        calls.append(messages)
+        return json.dumps(TEMPLATE)
+
+    monkeypatch.setattr(mcp_server, "sampling_writer", lambda ctx: sample)
+    host = monitored()
+    async with connect(host, accepting([])) as client:
+        await call(client, "code", **wall(1))
+        model.turns.extend([reply(match=rows(host)[0]["id"], why="Same wall."), reply(**APPROVE)])
+        await call(client, "code", **wall(2))
+        await idle(host)
+        assert len(calls) == 1 and json.loads(calls[0][-1]["content"])["examples"][1]["code"] == wall(2)["code"]
+        assert [brief(r)["operation"] for r in model.requests] == ["compare", "review"]
+        assert host.h.ports.revit.new_tools.pending()[0]["name"] == NAME
+
+
+async def test_extract_coder_limits_and_pending_without_monitor(server, walls, model, tmp_path, monkeypatch):
+    path = tmp_path / "models.yml"
+    path.write_text("""
+models:
+  main: {base_url: https://fake.example/v1, model: planner, api_key_env: LLM_API_KEY}
+  writer: {base_url: https://fake.example/v1, model: writer, api_key_env: LLM_API_KEY, reasoning_effort: high}
+  flash: {base_url: https://fake.example/v1, model: deepseek-flash, api_key_env: LLM_API_KEY}
+roles: {planner: main, coder: writer, monitor: flash}
+""", encoding="utf-8")
+    host = server(models=path, trace=tmp_path / "usage.jsonl")
+
+    def disable_monitor(request):
+        monkeypatch.setattr(type(host.h.ports.models), "monitor_configured", False)
+        return extract()
+
+    async with connect(host, accepting([])) as client:
+        await call(client, "code", **wall(1))
+        model.turns.extend([reply(match=rows(host)[0]["id"], why="Same wall."), disable_monitor])
+        await call(client, "code", **wall(2))
+        await idle(host)
+        compare, writer = model.requests
+        assert brief(compare)["operation"] == "compare" and writer["model"] == "writer"
+        assert writer["max_tokens"] == 32768 and writer["reasoning_effort"] == "low"
+        assert host.h.ports.revit.new_tools.pending()[0]["name"] == NAME
+        trace = [json.loads(line) for line in host.trace.path.read_text(encoding="utf-8").splitlines()]
+        timed, = [r for r in trace if r.get("event") == "timing" and r.get("kind") == "extract"]
+        assert timed["role"] == "coder"
 
 
 @pytest.mark.parametrize("outcome", ["none", "tool", "timeout"])
@@ -336,7 +459,7 @@ async def test_delegate_gets_next_tool_once(monitored, walls, model):
 async def test_extracted_table_default_preserves_whitespace():
     table = "  North,3\n  South,5\n"
     data = dict(TEMPLATE, parameters=[dict(PARAM, type="string", unit="", default=table)])
-    assert monitor.Extraction.model_validate(data).parameters[0].default == table
+    assert checks.Extraction.model_validate(data).parameters[0].default == table
 
 
 async def test_history_measured_categories(server, compiling, monkeypatch):
@@ -369,12 +492,12 @@ async def test_literal_retried_once_before_publication(monitored, walls, model, 
     bad = dict(TEMPLATE, code="var p = new XYZ(1234, 2456, 7890);\n" + TEMPLATE["code"])
     async with connect(host, accepting([])) as client:
         await call(client, "code", **wall(1))
-        model.turns.extend([reply(match=rows(host)[0]["id"], why="Same action."), reply(**bad),
-                            reply(**(TEMPLATE if repair else bad))])
+        model.turns.extend([reply(match=rows(host)[0]["id"], why="Same action."), extract(bad),
+                            extract(TEMPLATE if repair else bad), reply(**APPROVE)])
         await call(client, "code", **wall(2))
         await idle(host)
-        assert [brief(r)["operation"] for r in model.requests] == ["compare", "extract", "extract"]
-        assert "scene_literal" in brief(model.requests[-1])["failure"]
+        assert len(model.requests) == 3 + int(repair)
+        assert "scene_literal" in writer_brief(model.requests[2])["failure"]
         port = host.h.ports.revit
         assert bool(port.store.path_of(NAME)) == repair and bool(port.new_tools.pending()) == repair
         assert port.new_tools.changes[-1]["event"] == ("extracted" if repair else "extract_failed")
@@ -441,19 +564,16 @@ async def test_extract_guard_skips_template_only_on_confirmed_rollback():
 @pytest.mark.parametrize("prober", [True, False])
 async def test_extract_skips_other_open_document(monitored, walls, model, monkeypatch, prober):
     host = monitored()
-    ask = monitor.ask
 
-    async def switch(operation, data, **options):
-        if operation == "extract":
-            walls.switch_document()
-            if not prober:
-                monkeypatch.setattr(host.h.ports.revit, "dry_run_code", None)
-        return await ask(operation, data, **options)
+    def switch(request):
+        walls.switch_document()
+        if not prober:
+            monkeypatch.setattr(host.h.ports.revit, "dry_run_code", None)
+        return extract()
 
-    monkeypatch.setattr(monitor, "ask", switch)
     async with connect(host, accepting([])) as client:
         await call(client, "code", **wall(1))
-        model.turns.extend([reply(match=rows(host)[0]["id"], why="Same action."), reply(**TEMPLATE)])
+        model.turns.extend([reply(match=rows(host)[0]["id"], why="Same action."), switch, reply(**APPROVE)])
         await call(client, "code", **wall(2))
         await idle(host)
         assert not dry_runs(walls) and host.h.ports.revit.new_tools.pending()[0]["name"] == NAME
@@ -525,16 +645,20 @@ async def test_extraction_repair_and_cleanup(monitored, walls, model, monkeypatc
         monkeypatch.setattr(port.new_tools, "add", fail)
     async with connect(host, accepting([])) as client:
         await call(client, "code", **wall(1))
-        model.turns.extend([reply(match=rows(host)[0]["id"], why="Same wall."), reply(**bad), reply(**TEMPLATE)])
+        model.turns.extend([reply(match=rows(host)[0]["id"], why="Same wall."), extract(bad)])
+        if failure not in ("registry", "rollback"):
+            model.turns.append(extract())
+        model.turns.append(reply(**APPROVE))
         await call(client, "code", **wall(2))
         await idle(host)
         if failure in ("registry", "rollback"):
             assert not port.store.path_of(NAME) and not port.new_tools.pending()
             assert not any("extracted_as" in r for r in rows(host))
-            assert len(model.requests) == 2 and port.new_tools.changes[-1]["event"] == "extract_failed"
+            assert len(model.requests) == 2 + (failure == "registry")
+            assert port.new_tools.changes[-1]["event"] == "extract_failed"
             assert generalize.QUEUE.halted == (failure == "rollback")
         else:
-            assert len(model.requests) == 3 and brief(model.requests[-1])["failure"]
+            assert len(model.requests) == 4 and writer_brief(model.requests[2])["failure"]
             assert port.new_tools.pending()[0]["name"] == NAME and len(dry_runs(walls)) == 1
 
 
@@ -546,7 +670,7 @@ async def test_extracted_fixed_units_and_helper_pins(monitored, walls, model):
     async with connect(host, accepting([])) as client:
         await call(client, "code", **wall(1))
         model.turns.extend([reply(match=rows(host)[0]["id"], why="Same wall."),
-                            reply(**dict(TEMPLATE, code=code, parameters=params))])
+                            extract(dict(TEMPLATE, code=code, parameters=params)), reply(**APPROVE)])
         await call(client, "code", **wall(2))
         await idle(host)
         status = await call(client, "status", report="full")

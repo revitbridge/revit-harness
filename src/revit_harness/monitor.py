@@ -129,24 +129,6 @@ class Comparison(Explanation):
     match: str | None
 
 
-class ExtractedParameter(Reply):
-    # Whitespace is data in defaults, particularly multiline row tables.
-    model_config = ConfigDict(str_strip_whitespace=False)
-    name: str
-    type: Literal["int", "double", "string", "bool"]
-    unit: Literal["mm", "m", "feet", ""] = ""
-    description: str = Field(min_length=1)
-    default: str | int | float | bool
-
-
-class Extraction(Reply):
-    name: str
-    description: str
-    parameters: list[ExtractedParameter]
-    code: str
-    uses: list[str] = Field(default_factory=list, max_length=helpers.MAX_USES)
-
-
 class Parameter(Reply):
     name: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")
     type: Literal["int", "double", "string", "bool"]
@@ -166,15 +148,6 @@ REQUESTS = {
                 "kinds of elements created the same way despite different counts, levels, coordinates, names or "
                 "table rows. A whole-building stage matches the same stage of another building. Prefer an existing "
                 "tool. Return its name, an earlier run id, or null if none match. Explain why."),
-    "extract": (Extraction, "Turn the two successful examples into one reusable C# method body for a Revit pack. "
-                "Every difference must be a parameter or derived from the open model. For different numbers of "
-                "storeys, bays or rows, parse a list or table from one string parameter or loop over the model, "
-                "never use numbered parameters. Defaults must reproduce the newer (second) example's inputs. "
-                "No literal element ids or coordinates. Use base helpers by name. A transaction is open with document "
-                "in scope. Use {name} bare for numbers and booleans, inside ordinary string literals for strings. "
-                "End with return. No deletion, dynamic dispatch, persistent effects, I/O, dialogs or user input. "
-                "Keep work bounded. Use a new snake_case name, English descriptions, and name, type, unit (empty "
-                "if unitless), description and default for each parameter. Repair any reported failure."),
     "needs": (Coverage, "Compare each need to the installed catalogue in order. Return one name per need "
                         "only for the same capability with suitable inputs. Use null if an extension or new "
                         "tool would be required. Keep repeated entries."),
@@ -249,7 +222,9 @@ def _messages(operation, brief, target, *, autonomous=False, rewrite=False, afte
 
 def deadline_seconds(operation, brief_chars, budget):
     """The diagnostic size no longer determines how much thinking time a card gets."""
-    return budget * 3 if operation in ("review", "parameterize", "extract") else budget
+    if operation == "compare":
+        return budget * 2
+    return budget * 3 if operation in ("review", "parameterize") else budget
 
 
 def _answer(calls, stats, model, redactor):
@@ -265,7 +240,7 @@ def _answer(calls, stats, model, redactor):
     if isinstance(parsed, Selection):
         if parsed.none_fit == bool(parsed.picks):
             return None, "malformed"
-    elif isinstance(parsed, (Parameterization, Extraction)):
+    elif isinstance(parsed, Parameterization):
         if redactor.clean(parsed.model_dump()) != parsed.model_dump():
             return None, "malformed"
     return parsed, None
@@ -288,7 +263,7 @@ async def _attempt(target, messages, output, model, redactor, stats, seconds, st
                 limit += seconds / 2
                 deadline.reschedule(deadline.when() + seconds / 2)
 
-        streaming = model in (Review, Parameterization, Extraction) and target.api != RESPONSES_API
+        streaming = model in (Review, Parameterization) and target.api != RESPONSES_API
         if streaming:
             stats.argument_delta = progress
             stats.reasoning_delta = progress
@@ -322,7 +297,7 @@ async def ask(operation, brief, *, budget=MONITOR_SECONDS, session_id=None, turn
         if not target or not target.llm.configured:
             return None, "not_configured"
         redactor = Redactor(*ports.known_secrets(), target.api_key)
-        rewrite = operation == "review" and kind == "generalize"
+        rewrite = operation == "review" and kind in ("generalize", "extract_review")
         after = operation == "review" and kind == "after_review"
         messages = _messages(operation, brief, target, autonomous=autonomous, rewrite=rewrite, after=after)
         if messages is None:

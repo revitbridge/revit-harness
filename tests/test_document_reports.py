@@ -11,6 +11,7 @@ from tests.test_document_changes import FLOOR, floors
 from tests.test_late_forms import conversations
 from tests.test_mcp_server import anyio_backend, connect, server
 from tests.test_monitor import APPROVE, monitored, reply
+from tests.test_placement_offsets import placements
 from tests.test_write_batch import REVIEW, card_ids
 from tests.test_write_code import ARGS, LEVELS_UNCHANGED, call, compiling, level_counts, publication, ran
 
@@ -69,6 +70,90 @@ async def save_first_tool(client, model):
     await unattended(client)
     ids = unattended_card(await call(client, "code", **ARGS, expect=LEVELS_UNCHANGED))
     assert (await publication(client, await call(client, "confirm", **ids, **AUTO)))["saved"]
+
+
+def watch_created_ids(revit, outcome):
+    original = revit.handler
+    reads = []
+
+    def handle(request):
+        code = request.get("params", {}).get("code", "")
+        if request["method"] == "send_code_to_revit" and "harnessCreatedIds" in code:
+            reads.append(code)
+            if outcome == "failed":
+                return revit.error(request["id"], -32000, "No document read")
+            return revit.code_result(request["id"], outcome == "present" and "529" in code)
+        return original(request)
+
+    revit.handler = handle
+    return reads
+
+
+@pytest.mark.usefixtures("saving_cards")
+@pytest.mark.parametrize("first", ["status", "write"])
+@pytest.mark.parametrize("outcome", ["present", "absent", "failed"])
+async def test_path_reuse_checks_newest_created_ids_once(monitored, revit, model, level_counts, first, outcome):
+    placements(revit)
+    revit.path_hash = "P"
+    reads = watch_created_ids(revit, outcome)
+    host = monitored()
+    async with connect(host) as client:
+        await save_first_tool(client, model)
+        before = await call(client, "status")
+        assert not reads and before["tools_to_review"][0]["saved_in_this_document"]
+        revit.switch_document(path_hash="P")
+        if first == "status":
+            status = await call(client, "status")
+            assert bool(status["unattended_report"]["runs"]) == (outcome != "absent")
+        done = await call(client, "call", tool=ARGS["name"], params={"factor": 3}, expect=LEVELS_UNCHANGED)
+        assert done["execution"]["success"]
+        status = await call(client, "status", report="full")
+        report = status["unattended_report"]
+        assert len(reads) == 1
+        assert ",".join(map(str, range(548, 528, -1))) in reads[0] and "528" not in reads[0]
+        guarded, = [r["params"]["code"] for r in revit.requests if "harnessCreatedIds" in r["params"].get("code", "")]
+        assert f'if (harnessDoc != "{revit.document_id}")' in guarded
+        assert status["tools_to_review"][0]["saved_in_this_document"] == (outcome != "absent")
+        for rows in (report["runs"], status["monitor_reviewed"], status["autonomy_runs"]):
+            assert [r["document_id"] for r in rows] == ["P"] * (1 if outcome == "absent" else 2)
+        if outcome == "absent":
+            assert report["other_documents"] == {"documents": 1, "actions": 1}
+            assert status["autonomy_runs"][0]["session_id"] == done["session_id"]
+        else:
+            assert "other_documents" not in report
+        async with connect(host) as reader:
+            same = await call(reader, "status")
+            assert same["monitor_reviewed"] == status["monitor_reviewed"] and len(reads) == 1
+            assert same["tools_to_review"][0]["saved_in_this_document"] == (outcome != "absent")
+
+
+async def test_closed_path_does_not_remove_discovery_examples(monitored, revit, model, level_counts):
+    from tests.test_extraction import history, idle
+
+    placements(revit)
+    revit.path_hash = "P"
+    reads = watch_created_ids(revit, "absent")
+    host = monitored()
+    async with connect(host) as client:
+        model.turns.append(reply(**APPROVE))
+        await unattended(client)
+        ids = unattended_card(await call(client, "code", **ARGS, expect=LEVELS_UNCHANGED))
+        assert (await call(client, "confirm", **ids, **AUTO))["execution"]["success"]
+        await idle(host)
+        previous = history(host).read_bytes()
+        revit.switch_document(path_hash="P")
+        for _ in range(2):
+            status = await call(client, "status")
+            assert status["unattended_report"]["other_documents"] == {"documents": 1, "actions": 1}
+            assert not status["unattended_report"]["runs"] and "monitor_reviewed" not in status
+        assert len(reads) == 1 and history(host).read_bytes() == previous
+        model.turns.extend([reply(**APPROVE), reply(match=None, why="Different task.")])
+        done = await call(client, "code", **ARGS, expect=LEVELS_UNCHANGED)
+        assert done["execution"]["success"]
+        await idle(host)
+        comparison = json.loads(model.requests[-1]["messages"][-1]["content"])
+        assert comparison["operation"] == "compare" and comparison["candidates"][0]["id"] == json.loads(previous)["id"]
+        assert len((await call(client, "status"))["unattended_report"]["runs"]) == 1
 
 
 @pytest.mark.usefixtures("saving_cards")
@@ -407,25 +492,90 @@ async def test_brief_report_size_and_full_history(monitored, conversations, leve
         lengths = {k: len(json.dumps(v, ensure_ascii=False)) for k, v in status.items()}
         size = len(json.dumps(status, ensure_ascii=False))
         assert size < 15000, lengths
-        # With simultaneous review histories the ten complete rows take precedence over a size target.
+        # Simultaneous review histories can force a shorter window for every list.
         for i in range(1, 50):
             state.autonomy_runs.append(dict(state.autonomy_runs[0], session_id=str(i)))
             host.monitor_reviewed.append(dict(host.monitor_reviewed[0], session_id=str(i)))
         status = await call(client, "status")
-        assert status["unattended_report"] == report
+        limit = len(status["unattended_report"]["runs"])
+        assert limit in (2, 5, 10) and len(json.dumps(status, ensure_ascii=False)) <= 20000
+        assert status["unattended_report"]["older"] == 50 - limit
+        assert status["unattended_report"]["runs"] == report["runs"][-limit:]
         for key in ("autonomy_runs", "monitor_reviewed"):
-            assert len(status[key]) == 10 and status[key + "_older"] == 40
-            assert [r["session_id"] for r in status[key]] == list(map(str, range(40, 50)))
+            assert len(status[key]) == limit and status[key + "_older"] == 50 - limit
+            assert [r["session_id"] for r in status[key]] == list(map(str, range(50 - limit, 50)))
         state.record_action(dict(row, task="Last"))
         full = await call(client, "status", report="full")
         report = full["unattended_report"]
         assert report["older"] == len(report["earlier_actions"]) == 1
         assert len(report["runs"]) == len(full["autonomy_runs"]) == 50 and "report_next" not in report
         for key in ("autonomy_runs", "monitor_reviewed"):
-            assert len(full[key]) == 50 and full[key][-10:] == status[key] and key + "_older" not in full
+            assert len(full[key]) == 50 and full[key][-limit:] == status[key] and key + "_older" not in full
         assert report["tools_to_review"][0]["task"] == ARGS["task"]
         session = await call(client, "status", session_id=ids["session_id"])
         assert session["unattended_report"] == (await call(client, "status"))["unattended_report"]
+
+        reason = "a" * 3000
+        notes = ["b" * 161, "c" * 160, "third"]
+        for entry in host.monitor_reviewed[-10:]:
+            entry.update(reason=reason, monitor_notes=notes)
+        for _ in range(40):
+            revit.outside_edit(modified=[1234])
+        for i in range(15):
+            port.new_tools.changes.append(dict(event="test", name=f"tool_{i}"))
+        status = await call(client, "status")
+        assert len(json.dumps(status, ensure_ascii=False)) <= 20000 and "brief_overflow" not in status
+        limit = len(status["monitor_reviewed"])
+        assert limit in (2, 5)
+        for entry in status["monitor_reviewed"]:
+            assert entry["reason"] == "a" * 160 + "..." and entry["cut"]
+            assert entry["monitor_notes"] == ["b" * 160 + "...", notes[1]] and entry["notes_more"] == 1
+        full = await call(client, "status", report="full")
+        assert full["monitor_reviewed"][-1]["reason"] == reason
+        assert full["monitor_reviewed"][-1]["monitor_notes"] == notes and "cut" not in full["monitor_reviewed"][-1]
+        assert len(full["document"]["recent_changes"]) == 40
+        for key in ("monitor_reviewed", "autonomy_runs", "tool_changes"):
+            assert len(status[key]) == limit and status[key + "_older"] == len(full[key]) - limit
+        assert status["tool_changes"] == full["tool_changes"][-limit:]
+        assert status["document"]["recent_changes"] == full["document"]["recent_changes"][-limit:]
+        assert status["document"]["recent_changes_older"] == 40 - limit
+        assert status["unattended_report"]["older"] == 51 - limit
+
+
+async def test_brief_text_limits_and_overflow(server, conversations, revit):
+    host = server()
+    revit.document_changes = True
+    async with connect(host) as client:
+        state = conversations[-1]
+        text = "x" * 161
+        await call(client, "status")
+        for i in range(12):
+            revit.outside_edit(added=[i])
+            host.h.ports.revit.new_tools.changes.append(dict(event="example", n=i))
+        initial = await call(client, "status")
+        assert initial["document"]["recent_changes_older"] == 7 and initial["tool_changes_older"] == 2
+        assert len(initial["tool_changes"]) == 10 and len(initial["document"]["recent_changes"]) == 5
+        for i in range(12):
+            host.agent_reviewed.append(dict(review_reason=text, reason=text))
+            host.chat_approved.append(dict(decision="once", designer_reply=text, reply=text))
+            state.autonomy_runs.append(dict(mode_by="client", autonomy_policy="test", monitor_reason=text,
+                                            monitor_notes=["A", "B", "C"]))
+            state.record_action(dict(confirmed_by=IDENTITY, time="now", tool="build", task=text, text=text,
+                                     monitor_reason=None, monitor_notes=[], checks=[], changes={}))
+        status = await call(client, "status")
+        for row, keys in ((status["agent_reviewed"][0], ("reason", "review_reason")),
+                          (status["chat_approved"][0], ("reply", "designer_reply")),
+                          (status["autonomy_runs"][0], ("monitor_reason",)),
+                          (status["unattended_report"]["runs"][0], ("task", "text"))):
+            assert row["cut"] and all(row[key] == text[:160] + "..." for key in keys)
+        assert status["autonomy_runs"][0]["notes_more"] == 1
+        host.h.ports.revit.new_tools.changes.append(dict(event="large", details="y" * 20000))
+        brief = await call(client, "status", report="brief")
+        assert brief["brief_overflow"] and len(brief["tool_changes"]) == 2
+        assert brief["tool_changes_older"] == 11 and brief["unattended_report"]["older"] == 10
+        assert brief["agent_reviewed_older"] == brief["chat_approved_older"] == brief["autonomy_runs_older"] == 10
+        full = await call(client, "status", report="full")
+        assert "brief_overflow" not in full and full["unattended_report"]["runs"][0]["text"] == text
 
 
 @pytest.mark.parametrize("enabled", [True, False])

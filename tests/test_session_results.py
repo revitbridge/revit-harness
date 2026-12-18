@@ -528,11 +528,12 @@ def test_the_instructions_hold_the_six_rules_and_stay_short(chat):
     approval = (("first tool call", "mode_notice", "harness_mode", "mode_ticket", "Answer once",
                  "ask_in_chat", "ask_options", "designer_reply", "never answer for the designer",
                  "Leave tools pending unattended", "autonomy_ready", "report every assumption", "use harness_code",
-                 "only for unmapped sentences", "Before building, compare the storeys.", "call harness_review_tools once") if chat else
+                 "only for unmapped sentences", "call harness_review_tools once") if chat else
                 ("Never ask the designer in chat to confirm", "typed confirmation", "covers later runs",
                  "submit code with harness_code", "only for a sentence you cannot map", "saves the code as a new tool",
                  "do not stop to report it", "call harness_review_tools once before your final summary"))
     assert len(text) < 2500
+    assert "compare the storeys" not in text and "build one, check it" not in text
     report = ("Report the harness's results and checks in text and do not write scripts or render images, "
               "plots or files to illustrate or re-check them unless the designer asks.")
     assert (report in text) == chat

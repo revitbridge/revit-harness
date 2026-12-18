@@ -8,18 +8,24 @@
   Preparation and replacements still save. The 0.2.0 protocol still honors `single_use`.
   The harness trims `harness/run_history.jsonl` to 200 rows above 260 and skips
   rows over 80,000 JSON characters. Discovery waits for clean deferred approval.
-  The monitor compares examples in the background and extracts pending tools
-  for repeated work. See `tool_changes` and `next_tools` for matches and
+  The monitor compares examples with twice the base deadline and reviews
+  pending tools extracted by the background rewrite writer.
+  Built-in matches on run-once writes appear in `builtin_alternatives`.
+  Exact duplicate code still blocks the write.
+  See `tool_changes` and `next_tools` for matches and
   `verified: false` when another document prevented verification.
   The owner can disable discovery with `--no-generalize`.
   One-off names are display labels. Reserved names return `name_taken`.
   Saved tools with three or more numbered inputs following the same pattern
   show `fixed_units` and a note about reuse across different unit counts.
-- The planning guide recommends checking one storey before copying it.
+- The planning guide recommends building each kind of element across all
+  storeys in one pass and copying storeys when extending an existing model.
   The new helpers are `LevelElements`, `CopyToLevel` and `TopsNotAtALevel`.
   Copies must reference the existing target level and receive the usual placement offset notices.
-- `harness_status` defaults to ten recent runs and ten entries per review
-  history for the open document, with counts for older entries.
+- Brief `harness_status` shortens review text and notes and counts older entries.
+  It reduces list sizes above 20,000 characters and flags any remaining overflow.
+  A new file at the same path gets a separate report if none of the sampled
+  created IDs remain.
   Each connection tracks eight documents. Unsaved documents have separate
   reports and keep their history on first save. Agent reviews, monitor
   reviews and chat approvals remain available across connections.

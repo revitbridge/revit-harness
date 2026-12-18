@@ -555,6 +555,7 @@ class CodeSpec(CardSpec):
     saved as. The action's code is the template rendered with the declared defaults."""
     save: SavedTool
     run_once: bool = Field(False, exclude_if=lambda v: not v)
+    builtin_alternatives: list[str] = Field(default_factory=list, max_length=3, exclude_if=lambda v: not v)
     label: str | None = Field(None, exclude_if=lambda v: v is None)
     uses_added: list[str] = Field(default_factory=list, exclude_if=lambda v: not v)
     replacement: Replacement | None = None

@@ -240,24 +240,33 @@ def relation_matches(users, description, task):
             yield from ranked_tools(users, query, field=field).nearest
 
 
-def similar_tools(store: ToolStore, tools, request: dict) -> list:
+def similar_tools(store: ToolStore, tools, request: dict, *, alternatives=None) -> list:
     """Rank like fields independently, so a foreign-language task cannot dilute the description."""
     spaced = (request["name"] or "").replace("_", " ")
-    eligible = {tool.name for tool in tools}
     found = {}
     users = [t for t in tools if pack_origin(store, t.name)[0] == "user"]
+    user_names = {t.name for t in users}
+    builtins = [t for t in tools if t.name not in user_names]
+    eligible = user_names if alternatives is not None else {t.name for t in tools}
     for tool in relation_matches(users, request["description"], request["task"]):
         found.setdefault(tool.name, tool)
-    for text in (request["task"], request["description"]):
-        tool = store.match_tool(text) if text else None
+    matched = store.match_tool(request["task"]) if request["task"] else None
+    described = store.match_tool(request["description"]) if request["description"] else None
+    for tool in (matched, described):
         if tool is not None and tool.name in eligible:
             found.setdefault(tool.name, tool)
-    # Built-ins have no author query. Retain the bridge catalogue fallback for ambiguous names.
-    wanted = set(tool_words(request["task"] + " " + spaced))
-    for tool in ranked_tools([t for t in tools if t not in users], request["task"] + " " + spaced).matches:
-        hits = wanted.intersection(tool_words(" ".join([tool.name, tool.display_name, tool.description, *tool.applies_when])))
-        if len(hits) >= max(2, .6 * len(wanted)):
-            found.setdefault(tool.name, tool)
+    if alternatives is not None:
+        # The task alone determines the advisory list. Never let it displace a user candidate.
+        names = [matched.name] if matched and any(t.name == matched.name for t in builtins) else []
+        names.extend(t.name for t in ranked_tools(builtins, request["task"]).matches)
+        alternatives.extend(list(dict.fromkeys(names))[:3])
+    else:
+        # Built-ins have no author query. Retain the bridge catalogue fallback for ambiguous names.
+        wanted = set(tool_words(request["task"] + " " + spaced))
+        for tool in ranked_tools(builtins, request["task"] + " " + spaced).matches:
+            hits = wanted.intersection(tool_words(" ".join([tool.name, tool.display_name, tool.description, *tool.applies_when])))
+            if len(hits) >= max(2, .6 * len(wanted)):
+                found.setdefault(tool.name, tool)
     for query in (request["name"], spaced) if request["name"] else ():
         for tool in store.search(query):
             if tool.name in eligible:
@@ -599,11 +608,15 @@ def _guard(revit, request: dict, *, client=False, replacement=False, considered=
         return None
     listed = _listed(request)
     listed.update(name.casefold() for name in considered)
-    unseen = [tool for tool in similar_tools(store, tools, request) if tool.name.casefold() not in listed]
+    alternatives = request.setdefault("builtin_alternatives", []) if request.get("run_once") else None
+    similar = similar_tools(store, tools, request, alternatives=alternatives)
+    unseen = [tool for tool in similar if tool.name.casefold() not in listed]
     if unseen:
+        advice = ("Call it with harness_call" if request.get("run_once") else
+                  f"These installed tools may already do this. Use {run} with one of them")
         return refused(
             "similar_tools",
-            f"These installed tools may already do this. Use {run} with one of them, or call {write} again "
+            f"{advice}, or call {write} again "
             "and list each of them in considered as 'tool_name: why it does not fit'.",
             candidates=[{"name": tool.name, "description": one_line(tool.description, 300),
                          **size_fields(tool)} for tool in unseen])
@@ -1461,6 +1474,7 @@ async def _proposal(args, session, request, *, client_options, infer, fingerprin
         return duplicate
     spec = CodeSpec(task=request["task"], parameters=[], card_hint=session.entry.card_hint, replacement=replacement,
                     uses_added=list(rendered.uses_added), run_once=run_once, label=request.get("label"),
+                    builtin_alternatives=request.get("builtin_alternatives", []),
                     generalizing=lineage, active_replacement=active_replacement,
                     lineage_token=work.lineage_token if lineage else None,
                     action={"kind": "execute_code", "code": rendered.source.body, "code_parameters": rendered.values},

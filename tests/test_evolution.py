@@ -241,8 +241,10 @@ async def test_change_history_records_quarantine_and_single_use(server, compilin
         assert [c["event"] for c in changes] == ["single_use", "quarantined"]
         for n in range(25):
             port.new_tools.changes.append({"event": "saved", "name": f"tool_{n}"})
-        latest = (await call(client, "status"))["tool_changes"]
+        brief = await call(client, "status")
+        latest = (await call(client, "status", report="full"))["tool_changes"]
         assert len(latest) == 20 and latest[0]["name"] == "tool_5"
+        assert brief["tool_changes"] == latest[-10:] and brief["tool_changes_older"] == 10
 
 
 @pytest.mark.parametrize("prior", ["unkept", "kept", "two_keeps", "tampered"])

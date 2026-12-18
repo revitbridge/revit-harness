@@ -194,9 +194,66 @@ async def test_run_once_still_checks_installed_body(monitored, model, compiling)
         assert refused["code"] == "duplicate_code" and not model.requests
 
 
+STRUCTURE_TASKS = [
+    "Create 72 structural columns, 114 beams, 4 floor slabs, and 4 floor openings",
+    "Correct all structural column top offsets to 0 mm",
+    "Correct KZ-500x500 column top offsets to 0 mm",
+]
+
+
+@pytest.mark.parametrize("task", STRUCTURE_TASKS)
+async def test_run_once_builtin_matches_are_advisory(server, compiling, task):
+    host = server()
+    async with connect(host, accepting([])) as client:
+        done = await call(client, "code", task=task, description=task + ".", code=BODY, considered=[])
+        assert done.get("execution", {}).get("success"), done
+        names = done["builtin_alternatives"]
+        assert 1 <= len(names) <= 3 and len(names) == len(set(names))
+        assert all(host.h.ports.revit.pack_origin(n)[0] == "builtin" for n in names)
+
+
+@pytest.mark.parametrize("pending", [False, True])
+async def test_run_once_user_match_still_refused(server, compiling, pending):
+    host = server()
+    port = host.h.ports.revit
+    task = STRUCTURE_TASKS[1]
+    tool = dict(name="fix_column_offsets", description=task + ".", code="return 42;")
+    port.store.solidify(**tool)
+    if pending:
+        port.new_tools.add(**tool, task=task)
+    async with connect(host) as client:
+        refused = await call(client, "code", task=task, description=task + ".", code=BODY, considered=[])
+        assert refused["code"] == "similar_tools" and refused["text"].startswith("Call it with harness_call")
+        assert [t["name"] for t in refused["errors"][0]["candidates"]] == [tool["name"]]
+
+
+async def test_run_once_alternatives_on_confirmation_only(server, compiling):
+    from tests.test_chat_approval import asked
+
+    host = server()
+    async with connect(host) as client:
+        card = await call(client, "code", task=STRUCTURE_TASKS[0], description="Place the structure.",
+                          code=BODY, considered=[])
+        assert "builtin_alternatives" not in card
+        done = await call(client, "confirm", **asked(card), designer_reply="Yes")
+        assert "create_floor" in done["builtin_alternatives"]
+
+
+def test_run_once_still_refuses_exact_builtin_body(local):
+    from revit_harness import written_code
+
+    pack = local.store.load("create_wall")
+    result = written_code._guard(local, dict(name="run_once_123", run_once=True, code=pack.code_template,
+                                            template=pack.code_template, considered=[], task=STRUCTURE_TASKS[0],
+                                            description="Create a wall."), client=True)
+    assert result.result["error"] == "duplicate_code"
+
+
 def test_repeating_unit_advice():
     guide = guides.catalogue["planning"]
-    assert "Before building, compare the storeys." in " ".join(guide.rules)
+    assert ("For a new building, create each kind of element for all storeys in one piece of code. "
+            "To add or repeat storeys in a model that already has them, copy with the helpers LevelElements "
+            "and CopyToLevel, change what differs and check TopsNotAtALevel on the top storey.") in " ".join(guide.rules)
     assert all(name in " ".join(guide.rules) for name in ("LevelElements", "CopyToLevel", "TopsNotAtALevel"))
     for name in ("CLAUDE.md", "README.md", "CHANGELOG.md"):
         text = (Path(__file__).parents[1] / name).read_text(encoding="utf-8")

@@ -725,7 +725,9 @@ By default, new `harness_code` writes run once and ignore the compatibility inpu
 The run uses a generated `run_once_<digest>` identity. An optional snake_case `name`
 appears as a `label` on the card and report row. Installed, pending, hidden
 and helper names are reserved. Supply `description` and `considered` as usual.
-The same duplicate, compile, approval, review and `expect` checks apply.
+Exact duplicate code is refused. Similar installed or pending user tools still require
+an explanation in `considered`. A successful run can list up to three built-in matches in
+`builtin_alternatives`. Compile, approval, review and `expect` checks still apply.
 The harness skips the scene literal refusal, relation and parameterization for this run.
 Use `prepare: true` to check and publish a named tool in advance, or `replaces` to
 extend a user tool. The planner's `write_code` and the direct `--no-chat-approval`
@@ -737,11 +739,14 @@ It skips rows over 80,000 JSON characters and trims the file to the newest 200 v
 rows when it exceeds 260. A run that precedes its review enters history immediately.
 Only approval without a reported problem makes it eligible for discovery. After the reply, a configured
 monitor compares the new example with similar runs and user tools in this data
-folder, including work in other documents. When two runs do the same work, the
-monitor proposes a template with the newer example's defaults. The harness checks
+folder, including work in other documents. Comparison has twice the base monitor deadline.
+When two runs do the same work, the background rewrite writer extracts a template
+with the newer example's defaults. Without a writer, discovery skips model requests
+and reports `no_writer` once per connection. The harness checks
 the template and, when that document is open, runs it with rollback to verify
 that it creates at least one element in each observed category. A failed check
-allows one repair. An uncertain rollback stops background checks.
+allows one repair. An uncertain rollback stops background checks. Before publication,
+a configured monitor reviews the template against both examples without asking questions.
 If the newer example created nothing, the harness skips extraction.
 If another document is open, the pending tool, `extracted` event and `next_tools`
 entry show `verified: false`. Supply `expect` on the first call.
@@ -753,8 +758,8 @@ reply suggest the tool once in `next_tools`. Call it with `harness_call` and
 `expect` for the next unit. Extracted tools await designer review and the
 first call gets the usual review for new tools.
 
-Before building, compare the storeys. Build and check one of each repeated
-layout. Use `LevelElements` to collect its elements and `CopyToLevel` to copy
+For a new building, create each kind of element for all storeys in one piece of code.
+To repeat a storey in an existing model, use `LevelElements` to collect its elements and `CopyToLevel` to copy
 them together to an existing level. Levels, grids and views cannot be copied.
 The helper checks level assignments after regeneration and throws on a mismatch
 so the transaction can roll back. Adjust room names, numbers and any other differences. Check
@@ -1575,12 +1580,17 @@ an ID for the pending work and session usage totals, or no arguments for
 model routing, key availability, Revit reachability and the confirmation
 mode. A busy session returns status 409 and code `turn_in_progress`.
 
-The default `report: 'brief'` returns the ten newest runs and an `older`
+The default `report: 'brief'` returns up to ten recent runs and an `older`
 count. Pending tools show their name, description, state and, when known,
 `saved_in_this_document`. Each of `agent_reviewed`, `chat_approved`,
-`monitor_reviewed` and `autonomy_runs` shows its ten newest entries.
-When more exist, a separate count such as `chat_approved_older` tells you
-how many were omitted. Use `report: 'full'` for the complete retained
+`monitor_reviewed` and `autonomy_runs` shows up to ten recent entries.
+Long text ends with `...` after 160 characters and notes stop at two.
+`cut` marks shortened entries and `notes_more` counts omitted notes.
+The brief includes up to five document changes and ten tool changes.
+Above 20,000 characters the harness reduces these lists, histories and runs
+to five then two entries and flags any remaining excess with `brief_overflow`.
+Counts such as `chat_approved_older` show how many entries were omitted.
+Use `report: 'full'` for the complete retained
 histories, earlier summaries and pending tool details.
 The host shares agent reviews, monitor reviews and chat approvals across
 connections. Each connection keeps its own runs and autonomy history.
@@ -1588,7 +1598,10 @@ Runs, summaries, derived counts, pre-review problems and review histories
 cover the open document and actions with unknown identity. Each unsaved
 document has its own (`watch_id`, `document_id`) pair. Once Revit reports
 a `path_hash`, the connection uses it for the pair's earlier actions and
-pending tools too. Reopening the same file preserves its report.
+pending tools too. On reopening a path, the harness checks up to 20 recent
+created IDs once. If the read succeeds and all sampled IDs are absent,
+the old actions count under `other_documents` and their pending tools show
+`saved_in_this_document: false`. Missing evidence or a failed read preserves the report.
 If the pre-write header is unavailable, the action stays visible in all
 documents and a tool first run then has no `saved_in_this_document` flag.
 Each connection retains the eight most recently used documents and drops
