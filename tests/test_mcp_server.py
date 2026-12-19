@@ -179,7 +179,7 @@ async def test_list_and_status(server, monkeypatch):
         tools = {tool.name: tool for tool in (await client.list_tools()).tools}
         review = ["review", "review_reason"]
         fields = {"call": ["tool", "params", "task", "context", "derived", "expect", "calls", "on_generalizing",
-                           "session_id", "rows", "rows_from", "repairs", "abandon"],
+                           "session_id", "rows", "rows_from", "preview", "count_by", "rows_ticket", "repairs", "abandon"],
                   "request": ["message", "context", "session_id", "profile", "language"], "answer": ["answers", "session_id", "designer_reply"],
                   "confirm": ["session_id", "card_id", "monitor_answer", *review,
                               "designer_reply", "designer_decision", "reason", "on_generalizing"],

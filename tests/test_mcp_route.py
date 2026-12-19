@@ -845,6 +845,7 @@ def test_every_emitted_error_code_is_classified():
         "too_many_open_calls", "unknown_call", "dependency_failed", "not_an_extension",
         "input_required",  # Direct chat board summary for a client form, outside delegate routing.
         "probe_refused", "probe_unavailable", "dry_run_not_rolled_back", "use_rows",
+        "no_rows", "rows_changed", "source_read_failed",  # Chat-only row source reads.
         "ambiguous_process", "dialog_state_unknown", "dialog_not_closed", "dialog_needs_person",
     }
     stops = set(mcp_server.DELEGATE_STOPS)

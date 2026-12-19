@@ -34,9 +34,22 @@ def before_t72(tools):
     call = by_name["harness_call"].output_schema["properties"]
     assert "template" not in call
     if "harness_mode" in by_name:
+        catalogue = by_name["harness_tools"]
+        assert catalogue.input_schema["properties"]["kind"]["enum"].pop() == "sources"
+        source = catalogue.output_schema["properties"]["tools"]["items"]["oneOf"].pop()
+        assert source["required"] == ["kind", "name", "arguments", "fields"]
         for name in ("harness_call", "harness_code", "harness_confirm"):
             item = by_name[name]
             output = item.output_schema["properties"]
+            for key in ("by", "skipped", "first_two", "last_two", "rows_changed", "rows_ticket", "rows_typed"):
+                assert output.pop(key)
+            for key in ("first", "last"):
+                assert output[key]["type"] == ["object", "array"]
+            if name != "harness_confirm":
+                fields = item.input_schema["properties"]
+                assert fields.pop("preview")["type"] == "boolean"
+                assert fields.pop("rows_ticket")["type"] == "string"
+                assert fields.pop("count_by")["maxItems"] == 3
             if name != "harness_call":
                 assert output["tool"] == {"type": ["string", "object"]}
                 output["tool"] = {"type": "string"}

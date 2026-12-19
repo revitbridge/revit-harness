@@ -1,0 +1,227 @@
+"""The closed rows_from grammar. Never interpolate a source value into a query."""
+import asyncio
+from collections import Counter, defaultdict
+import json
+import math
+
+from revit_harness import lean_spec, row_sources, row_table
+
+
+OPERATIONS = {"map", "cross", "join", "where", "set", "skip", "plus"}
+
+
+def fields(rows):
+    return set().union(*(row.keys() for row in rows))
+
+
+def field(row, key):
+    if not isinstance(key, str) or key not in row:
+        raise ValueError(f"Unknown source field {key}.")
+    return row[key]
+
+
+def number(row, key):
+    value = row_table.numeric(field(row, key))
+    if type(value) not in (float, int) or not math.isfinite(value):
+        raise ValueError(f"Expected a number in {key}.")
+    return value
+
+
+def operation(form, names):
+    """Validate even if every row is later filtered out. Only fixed functions can be selected."""
+    def reference(key):
+        if not isinstance(key, str) or key not in names:
+            raise ValueError(f"Unknown source field {key}.")
+        return key
+
+    if isinstance(form, str):
+        reference(form)
+        return lambda row: field(row, form)
+    if not isinstance(form, dict) or len(form) != 1:
+        raise ValueError(f"Invalid field mapping {form}.")
+    op, args = next(iter(form.items()))
+    if op == "value":
+        return lambda row: args
+    if op == "lookup" and isinstance(args, dict) and set(args) == {"key", "table"} and isinstance(args["table"], dict):
+        key = reference(args["key"])
+
+        def lookup(row):
+            raw = field(row, key)
+            label = raw if isinstance(raw, str) else json.dumps(raw, ensure_ascii=False)
+            if label not in args["table"]:
+                raise ValueError(f"No lookup match for {key}={label}.")
+            return args["table"][label]
+        return lookup
+    if op == "concat" and isinstance(args, list) and args and all(isinstance(v, str) for v in args):
+        # Bare identifiers denote fields. Punctuation (e.g. "-") is literal.
+        parts = [(v, v in names or v.isidentifier()) for v in args]
+        for v, is_field in parts:
+            if is_field:
+                reference(v)
+        return lambda row: "".join(str(field(row, v)) if is_field else v for v, is_field in parts)
+    if isinstance(args, list) and len(args) == 2:
+        a, b = args
+        if op == "mid":
+            reference(a)
+            reference(b)
+            return lambda row: (number(row, a) + number(row, b)) / 2
+        if op == "add" and type(b) in (int, float) and math.isfinite(b):
+            reference(a)
+            return lambda row: number(row, a) + b
+    raise ValueError(f"Invalid mapping operation {op}.")
+
+
+def operations(forms, names):
+    result = {}
+    for key, form in forms.items():
+        try:
+            result[key] = operation(form, names)
+        except ValueError as exc:
+            raise ValueError(f"{key}: {exc}") from None
+    return result
+
+
+def mapped(row, functions):
+    result = {}
+    for key, function in functions.items():
+        try:
+            item = function(row)
+            result[key] = item.as_text() if isinstance(item, row_sources.Outline) else item
+        except ValueError as exc:
+            raise ValueError(f"{key}: {exc}") from None
+    return result
+
+
+def matches(row, where):
+    holds = True
+    for key, tests in where.items():
+        item = field(row, key)
+        if not isinstance(tests, dict) or not tests:
+            raise ValueError(f"Give where operators for {key}.")
+        for op, target in tests.items():
+            if op == "eq":
+                holds &= lean_spec.same_json(item, target)
+            elif op in ("in", "not_in") and isinstance(target, list):
+                holds &= (op == "in") == any(lean_spec.same_json(item, v) for v in target)
+            elif op in ("gte", "lte") and type(target) in (int, float):
+                holds &= number(row, key) >= target if op == "gte" else number(row, key) <= target
+            elif op == "contains" and isinstance(item, str) and isinstance(target, str):
+                holds &= target in item
+            else:
+                raise ValueError(f"Invalid where condition {op} on {key}.")
+    return holds
+
+
+def join_key(row, keys):
+    parts = []
+    for k in keys:
+        v = field(row, k)
+        if isinstance(v, (list, dict)):
+            raise ValueError(f"join field {k} must be scalar.")
+        parts.append((isinstance(v, bool), v))
+    return tuple(parts)
+
+
+def combine(data, left, right, lookup, skipped):
+    source = {k: v for k, v in data.items() if k not in OPERATIONS}
+    mapping, settings, where = (data.get(k, {}) for k in ("map", "set", "where"))
+    if "map" not in data or not all(isinstance(v, dict) for v in (mapping, settings, where)):
+        raise ValueError("Specify map and use objects for set and where.")
+    if "set" in mapping:
+        raise ValueError("Give set next to map.")
+    skip, plus = data.get("skip", []), data.get("plus", [])
+    for key, items in (("skip", skip), ("plus", plus)):
+        if not isinstance(items, list) or len(items) > 5000 or not all(isinstance(r, dict) for r in items):
+            raise ValueError(f"{key} needs at most 5000 objects.")
+    if len(left)*len(right) > 5000:
+        raise ValueError("rows_from exceeds 5000 rows.")
+    names, extra = fields(left), fields(right)
+    if conflict := names & extra:
+        raise ValueError(f"Duplicate cross field {sorted(conflict)[0]}.")
+    names.update(extra)
+    on = data.get("join", {}).get("on", {})
+    index = defaultdict(list)
+    if on:
+        if conflict := (fields(lookup) & names) - {k for k, v in on.items() if k == v}:
+            raise ValueError(f"Duplicate join field {sorted(conflict)[0]}.")
+        names.update(fields(lookup))
+        for item in lookup:
+            index[join_key(item, on.values())].append(item)
+    for match in skip:
+        if unknown := match.keys() - names - mapping.keys():
+            raise ValueError(f"Unknown skip field {sorted(unknown)[0]}.")
+    mapping, settings = operations(mapping, names), operations(settings, names)
+    if unknown := where.keys() - names:
+        raise ValueError(f"Unknown where field {sorted(unknown)[0]}.")
+    result = []
+    for a in left:
+        for b in right:
+            row = a | b
+            if on:
+                hits = index.get(join_key(row, on), ())
+                if len(hits) != 1:
+                    skipped["join_many" if hits else "join_none"] += 1
+                    continue
+                row.update(hits[0])
+            if not matches(row, where):
+                skipped["where"] += 1
+                continue
+            tool = mapped(row, mapping)
+            if settings:
+                tool["set"] = mapped(row, settings)
+            if skip:
+                candidate = row | tool
+                if any(all(lean_spec.same_json(field(candidate, k), v) or
+                           isinstance(candidate[k], row_table.Cell) and type(v) in (int, float)
+                           and row_table.numeric(candidate[k]) == v for k, v in match.items()) for match in skip):
+                    skipped["skip"] += 1
+                    continue
+            result.append(tool)
+    if len(result) + len(plus) > 5000:
+        raise ValueError("rows_from exceeds 5000 rows.")
+    if not result and not plus:
+        raise row_sources.empty(source, skipped)
+    return result + plus
+
+
+async def generate(data, stamp, roots):
+    from revit_harness.element_rows import expand
+    if not isinstance(data, dict):
+        raise ValueError("rows_from must be an object.")
+    skipped = Counter()
+    if "source" not in data:
+        rows = await asyncio.to_thread(expand, data)
+        n = len(rows) - len(data.get("plus", []))
+        size = math.prod(map(len, data.get("each", {}).values())) * (len(data.get("pairs", {}).get("along", [0, 1])) - 1)
+        if n < size:
+            skipped["skip"] = size - n
+        return rows, dict(skipped)
+    source = {k: v for k, v in data.items() if k not in OPERATIONS}
+    left = await row_sources.read(source, stamp, roots, skipped)
+    right, lookup = [{}], []
+    if "cross" in data:
+        cross = data["cross"]
+        if isinstance(cross, dict) and "source" not in cross and cross.keys() & {"each", "pairs"}:
+            right = await asyncio.to_thread(expand, cross)
+        else:
+            right = await row_sources.read(cross, stamp, roots, skipped)
+    if "join" in data:
+        join = data["join"]
+        if (not isinstance(join, dict) or set(join) != {"source", "on"} or not isinstance(join["on"], dict)
+                or not join["on"] or not all(isinstance(v, str) for v in join["on"].values())):
+            raise ValueError("join requires a source and on: {left_field: right_field}.")
+        lookup = await row_sources.read(join["source"], stamp, roots, skipped)
+    rows = await asyncio.to_thread(combine, data, left, right, lookup, skipped)
+    return rows, dict(skipped)
+
+
+def summary(rows, keys, skipped):
+    by = {}
+    for key in keys:
+        counts = Counter()
+        for row in rows:
+            item = field(row, key)
+            label = item if isinstance(item, str) else json.dumps(item, ensure_ascii=False, sort_keys=True)
+            counts[label] += 1
+        by[key] = dict(counts)
+    return dict(rows=len(rows), first=rows[:2], last=rows[-2:], by=by, skipped=skipped)

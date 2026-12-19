@@ -27,6 +27,7 @@ from revit_harness.document_changes import (
     report_identity, state_evidence,
 )
 from revit_harness.call_timing import set_stage, timed
+from revit_harness.confirm_reads import check_rows_guard
 from revit_harness.errors import ApiError, ProjectCheckError, revit_unreachable, turn_in_progress
 from revit_harness.events import Event
 from revit_harness.lean_context import current_selection, remember_execution, remember_selection
@@ -240,12 +241,15 @@ async def _open_confirmed_view(revit, session, approval, projection, scope, on_w
     return {**reply, "tool": "open_view", "success": reply.get("error") is None}
 
 
-async def _run_verified(revit, client, session, spec, pack, on_write_start, execute, *, loops, batch_continuation=False, **kwargs):
+async def _run_verified(revit, client, session, spec, pack, on_write_start, execute, *, loops, batch_continuation=False,
+                        row_guard=None, **kwargs):
     checked = None
     try:
         if spec.snapshot_fingerprint:
             if check := getattr(revit, "checked_client", None):
                 client = checked = check(client, spec, pack)
+                if row_guard:
+                    checked.row_guard = row_guard
                 if batch_continuation:
                     # Earlier approved writes can change the card's starting fingerprint.
                     # Keep the checked client's document guard around each remaining body.
@@ -301,7 +305,8 @@ def _compare_project(spec, snapshot):
         raise ProjectCheckError(409, "card_changed", ProjectCheckError.PROJECT_CHANGED)
 
 
-async def _run_confirmed_pack(revit, client, session, spec, pack, token, projection, on_write_start, batch, state, loops):
+async def _run_confirmed_pack(revit, client, session, spec, pack, token, projection, on_write_start, batch, state, loops,
+                              row_guard=None):
     if spec.published:
         _verify_published(revit, session, spec, pack)
     store = ApprovedPackStore(revit.store, pack) if batch or spec.published else revit.store
@@ -310,7 +315,7 @@ async def _run_confirmed_pack(revit, client, session, spec, pack, token, project
     if selection_writer and not batch:
         store = BuiltinStore(user_dir=store.user_dir, builtin_dir=store.builtin_dir)
     execution = await _run_verified(revit, client, session, spec, pack, on_write_start, revit.run_pack,
-                                    loops=loops and bool(spec.published),
+                                    loops=loops and bool(spec.published), row_guard=row_guard,
                                     batch_continuation=batch is not None and batch["index"] > 1,
                                     store=store, name=projection["tool"], params=projection["params"], token=token)
     if (spec.published and not pack.execution_count and not pack.failure_count
@@ -332,12 +337,14 @@ async def _run_confirmed_pack(revit, client, session, spec, pack, token, project
     return execution
 
 
-async def _run_confirmed_code(revit, client, session, spec, token, projection, on_write_start, loops, continuation=False):
+async def _run_confirmed_code(revit, client, session, spec, token, projection, on_write_start, loops, continuation=False,
+                              row_guard=None):
     """Run approved code through the bridge (sandbox review, gate, ledger)."""
     run_code = code_runner(revit)
     if run_code is None:
         return {"success": False, "error": "unsupported_addin", "message": written_code.CANNOT_COMPILE}
-    execution = await _run_verified(revit, client, session, spec, None, on_write_start, run_code, loops=loops, batch_continuation=continuation,
+    execution = await _run_verified(revit, client, session, spec, None, on_write_start, run_code,
+                                    loops=loops, batch_continuation=continuation, row_guard=row_guard,
                                     code=projection["code"], parameters=projection["parameters"], token=token)
     if execution.get("success") is True:
         session.ready_card = None
@@ -805,7 +812,8 @@ class Harness:
                 part, version, before, after = await self._execute(
                     session, chunk, pack, scope, who, start, audit=replace(audit, on_run=None, loops=False),
                     previous_after=previous, on_spent=lambda: spent.append(True), continuation=more and group["looped"],
-                    batch=mark, element_entry=not group["looped"])
+                    batch=mark, element_entry=not group["looped"],
+                    row_guard=(spec.snapshot_document_state, plan["rows_guard"]) if not more and plan.get("rows_guard") else None)
                 if not more:
                     first = before
                 previous = after
@@ -856,7 +864,7 @@ class Harness:
 
     async def _execute(self, session, spec, pack, scope, confirmed_by, on_write_start, *,
                        batch=None, on_spent=None, previous_after=None, audit=RunAudit(), placements=None, continuation=False,
-                       element_entry=False):
+                       element_entry=False, row_guard=None):
         """One gate token, document check, bridge execution and post-write observation."""
         set_stage("write")
         revit = self.ports.revit
@@ -917,6 +925,8 @@ class Harness:
             track = (work and work.host.run_once_default and (element_entry or isinstance(spec, CodeSpec) or spec.published))
             if track and isinstance(state, DocumentHeader) and state.document_id == spec.snapshot_document_id:
                 marks = await work.state.marks.before(client, state, self.ports.writes)
+            if row_guard:
+                check_rows_guard(state, row_guard)
             if token is None:
                 read_version = stack.enter_context(self.ports.writes.attempt(False))
                 if not native:
@@ -929,10 +939,10 @@ class Harness:
                                                            on_write_start, unchanged, watched_spec)
                 elif isinstance(spec, CodeSpec):
                     execution = await _run_confirmed_code(revit, client, session, spec, token, projection, on_write_start,
-                                                         audit.loops, continuation)
+                                                         audit.loops, continuation, row_guard)
                 else:
                     execution = await _run_confirmed_pack(revit, client, session, spec, pack, token, projection,
-                                                          on_write_start, batch, state, audit.loops)
+                                                          on_write_start, batch, state, audit.loops, row_guard)
             execution.update(review)
             if element_entry or isinstance(spec, CodeSpec) and spec.elements:
                 execution["element_write"] = True

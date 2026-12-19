@@ -470,8 +470,29 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Before monitor review reuse the safe dry run or measure once with ledger action `rows_dry_run`.
   If a safe measurement is unavailable or incomplete, retain required approvals and compare IDs inside a bounded sub-transaction before commit.
   Only a dry run and `single_body: true` exempt levels, grid arrays, views, materials and element types.
-  Split creation by kind. Give `harness_call` a tool and 1-500 typed `rows`, or use `rows_from` for
-  up to 5,000 rows in key order (each product, consecutive pairs, constants, skip, then plus).
+  Split creation by kind. Prefer `rows_from` (up to 5,000 rows) to 1-500 typed `rows`.
+  Keep `each` products in key order, consecutive pairs, constants, skip and plus.
+  List fixed readers with `harness_tools` kind `sources` and request names for examples.
+  Read grids in name order, levels by elevation then name and other elements by ID.
+  Use bounded straight grid intersections, adjacent spans and the counter-clockwise box of crossings.
+  Map outline points as semicolon-separated x,y pairs in millimetres. Report CAD rotations in degrees.
+  Skip wall spans with multiple neighbours. Count unreadable geometry and other omissions by reason.
+  Pass arguments as data to guarded reads and project copied facts outside Revit.
+  Readers open no transaction and make no edits. The add-in behind bridge 0.15.1 compiles each
+  send_code request and wraps even reads in a transaction.
+  Omit `regions` because an empty PlanCircuit exposes no bounds without creating a temporary room.
+  Read linked and imported CAD through `lines` and `cad_blocks`. Never send raster images or PDFs to a model for rows.
+  A future recogniser must store primitives (grid positions, line segments, block positions) as a `table`
+  for one designer review before deriving everything else through these sources and mappings.
+  Accept Markdown or CSV text and UTF-8 CSV, TSV or JSON files under repeatable `mcp --data-dir` roots only.
+  Keep cells as strings until numeric binding. Expose `_from` and `_to` for a whole cell matching
+  `\s*(N)\s*(?:到|-)\s*(N)\s*` where N is `[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)`.
+  Apply cross, exact one-match join, where, map and set, skip, then plus. Refuse empty sources with `no_rows`.
+  Map a field or use value, mid, add, concat or lookup. In concat use field names and literal separators.
+  Preview counts, up to three count_by fields, end samples and skipped counts without review or writes.
+  Cache 16 tickets per connection. Bind the exact rows to the input, watcher, document and change sequence.
+  On a stale ticket recount, return `rows_changed` and require a fresh preview. Recheck before dispatch.
+  Limit guarded row writes to 128 rows per callback. Suggest the closest source above 20 typed rows.
   Combine repeated creators in `calls` at the first occurrence and keep the surrounding entries in order.
   Bind every row, the program chunks and the installed file hashes before approval.
   In `harness_code`, supply a snake_case name, camelCase parameters and one element body.
@@ -494,7 +515,7 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   applies to source includes. SocketService.MaxRequestBytes limits a UTF-8 request to 16 MiB.
   Split at row boundaries within the harness budget of 176,000 guarded characters and recheck the document
   between transactions. Merge journals, IDs, notices and zero-based failure indices in order.
-  Compare journal additions in the creator category (validator.category in the pinned built-ins) with successes.
+  Compare creator-category journal additions with the parser count for generated rows and successes for typed rows.
   Ignore dependants. Return done for five passes, partial for rows_ok alone failing, and check otherwise.
   Report failed rows, count_ok, nothing_removed, nothing_moved and verified through the reply and repairs.
   HostWallAt searches the level's walls collected once per callback within 1 mm of the point.

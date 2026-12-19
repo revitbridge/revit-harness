@@ -3,9 +3,17 @@ from collections import deque
 
 from revit_bridge.execution import document_info, preconditions
 
+from revit_harness.document_changes import DocumentHeader, document_state
 from revit_harness.errors import ApiError, ProjectCheckError
 from revit_harness.ports import current
 from revit_harness.read_client import StampedClient
+
+
+def check_rows_guard(state, guard):
+    stamp, key = guard
+    if not isinstance(state, DocumentHeader) or not state.same_project(stamp):
+        raise ProjectCheckError(409, "rows_changed", "The document changed. Preview the rows again.",
+                                rows_changed=True, row_key=key)
 
 
 class ConfirmReads(StampedClient):
@@ -21,6 +29,7 @@ class ConfirmReads(StampedClient):
         self.documents = set()
         self.invalid = False
         self.verification_error = None
+        self.row_guard = None
 
     async def _read(self, method, args, kwargs):
         if self.pending:
@@ -82,6 +91,11 @@ class ConfirmReads(StampedClient):
             document = await document_info(self, warnings)
         else:
             _, document = await preconditions(self, self.pack, warnings)
+        # The bridge's own probes yield between the earlier gate check and
+        # dispatch. Only the first chunk runs _verify, before consuming the token.
+        if self.row_guard:
+            state = await document_state(self.client, current().writes)
+            check_rows_guard(state, self.row_guard)
         if (not document.get("fingerprint") or None in self.documents or not self.documents
                 or any(w.startswith("preconditions skipped:") for w in warnings)):
             raise ProjectCheckError(503, "revit_unreachable", ProjectCheckError.FINGERPRINT)

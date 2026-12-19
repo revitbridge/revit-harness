@@ -10,6 +10,7 @@ from contextlib import aclosing, asynccontextmanager, contextmanager, nullcontex
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from itertools import zip_longest
+from pathlib import Path
 from typing import Annotated, Literal
 from weakref import WeakSet, ref
 
@@ -22,7 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, Validation
 from revit_bridge.spec.models import projection_hash
 from revit_bridge.validators.base import extract_ids
 
-from revit_harness import element_rows
+from revit_harness import element_rows, row_sources
 from revit_harness.element_rows import CREATING_BUILTINS
 from revit_harness import (
     __version__, cli, code_literals, generalize, generalize_store, guides, helpers, monitor, new_tools, window, written_code,
@@ -101,10 +102,10 @@ ASK_TOOLS = ("Ask the designer which tools to keep, discard or accept for fresh 
              "Relay their choices with review_ticket and designer_reply in harness_review_tools. "
              "Without an answer, leave them pending.")
 CHAT_APPROVAL = (
-    "2. Approval. harness_confirm ready cards. For autonomy_ready use designer_decision autonomy. "
-    "Autonomous built-in creating tools may skip review and grant charges for 500 writes. "
+    "2. harness_confirm ready cards. For autonomy_ready use designer_decision autonomy. "
+    "Unattended built-in creating tools may skip review and grant charges for 500 writes. "
     "Unattended, ask nothing. Use defaults or choose and report every assumption. "
-    "In ask mode show ask_in_chat text and ask_options, wait and never answer for the designer. "
+    "Ask mode: show ask_in_chat and ask_options, wait and never answer for the designer. "
     "Pass session_id, card_id, verbatim designer_reply and designer_decision to harness_confirm. "
     "Decline via harness_decline. Forms use harness_answer. " + REPORT_NEXT + "\n"
 )
@@ -156,21 +157,24 @@ PREVIOUS_FAILURE_NEXT = ("An earlier run of this tool failed its check and its c
                          "unless they were removed. Probe for what it left before running again.")
 INSTRUCTIONS = (
     "On first tool call mode_notice, retry after answering. Answer once via harness_mode with mode (unattended or ask) and mode_ticket.\n"
-    "1. Routing. harness_tools lists tools and parameters. Use harness_call. List inferred inputs in derived, never as stated. "
-    "Batch 1-50 built-in reads with explicit targets in calls. "
-    + LOOP_ADVICE + " " + TABLE_ADVICE + " " + element_rows.LIMITS + " If needed use harness_code. "
-    "Use harness_request only for unmapped sentences. See the planning guide for timing. "
-) + NO_RETRY + ROUTING_END + CHAT_APPROVAL + (
-    "3. agent_review_required. For matching tool, values and elements use harness_confirm with "
+    "1. harness_tools lists parameters. Use harness_call. List inferences in derived, never as stated. "
+    "Batch 1-50 targeted built-in reads in calls. "
+    "Do not type element data. Name the source: grids, levels, lines, CAD layers and blocks, regions, room edges, "
+    "existing elements, or a table copied as text or given as a file. "
+    + LOOP_ADVICE + " " + TABLE_ADVICE + " " + element_rows.LIMITS + " Or use harness_code. "
+    "Use harness_request only for unmapped sentences. See planning guide. "
+    "Never send a request again if told not to. "
+) + ROUTING_END + CHAT_APPROVAL + (
+    "3. agent_review_required. If tool, values and elements match, use harness_confirm with "
     "session_id, card_id, review \"approve\" and a review_reason. Else harness_decline and explain.\n"
     "4. " + GUIDE_ADVICE + " C# method body in transaction with document and parameters. End with return. considered is optional.\n"
-    "5. End of task. Before you report the task as done, read harness_state.repairs and repair or abandon each item. "
+    "5. Before you report the task as done, read harness_state.repairs and repair or abandon each item. "
     "For new_tools call harness_review_tools once. "
     "Leave tools pending unattended or without a designer reply. "
     "List reviewed approvals and reasons. "
     "Report the harness's results and checks in text and do not write scripts or render images, "
     "plots or files to illustrate or re-check them unless the designer asks.\n"
-    "6. Results. Report element ids, use declared units and do not invent values. Follow next."
+    "6. Report element ids, use declared units and do not invent values. Follow next."
 )
 DELEGATE_STOPS = ("planner_budget", "no_tool_fits", "planner_output_cut", "model_calls", "coder_not_configured",
                   "invalid_args", "model_not_configured", "provider_error", "empty_reply", "lean_unsupported",
@@ -377,6 +381,7 @@ OPT_OUT_RETRY = ("Nothing was written and the card is still pending. The owner c
                  "in the harness window. Then call harness_confirm again with this session_id.")
 OPT_OUT_NOT_SHOWN = "The client answered the approval form itself without showing it to the designer. " + OPT_OUT_RETRY
 CONFIRM_RETRY = {
+    "rows_changed": "Preview again and use the new rows_ticket for a fresh card.",
     "invalid_choice": "Read the current choices and request a new card.",
     "selection_target": "Supply explicit element IDs in a new call.",
     AUTONOMY_READY: AUTONOMY_NEXT,
@@ -715,6 +720,8 @@ class ApprovalConversation:
     marks: MarkStore = field(default_factory=MarkStore)
     unshown: bool = False  # the client answered a prompt without showing it
     chat_tickets: dict[str, ChatTicket] = field(default_factory=dict)  # one per live session on this connection
+    row_tickets: dict = field(default_factory=dict)
+    row_queries: dict = field(default_factory=dict)
     dialog_ticket: DialogTicket | None = None
     dialog_times: deque = field(default_factory=deque)
     observations: DialogObservations = field(default_factory=DialogObservations)
@@ -1209,18 +1216,22 @@ class Probe(Code):
     single_use: object = None
 
 
-class RowCall(Call):
+class RowInput(Arguments):
     rows: list[dict] | None = None
     rows_from: dict | None = None
+    preview: bool = False
+    rows_ticket: str = Field(default="", min_length=1, max_length=128)
+    count_by: list[str] = Field(default_factory=list, max_length=3)
+
+
+class RowCall(Call, RowInput):
 
     def check_shape(self):
         if not self.tool or self.model_fields_set & {"params", "calls", "expect"}:
             raise ApiError(422, "invalid_args", "Give tool and rows or rows_from without params, calls or expect.")
 
 
-class RowCode(ChatRun):
-    rows: list[dict] | None = None
-    rows_from: dict | None = None
+class RowCode(ChatRun, RowInput):
     verify: str | None = None
 
 
@@ -1251,6 +1262,10 @@ class Tools(Arguments):
     def brief_helpers(self):
         return (self.kind == "helpers" and not self.names and not self.task
                 and ("detail" not in self.model_fields_set or self.detail == "brief"))
+
+
+class SourceTools(Tools):
+    kind: Literal["sources"]
 
 
 class ReviewTools(Arguments):
@@ -1940,6 +1955,7 @@ class MCPHost:
         self.chat_grant = built.chat_grant
         self.no_autonomy = getattr(options, "no_autonomy", False)
         self.monitor_slots = MonitorSlots(getattr(options, "monitor_parallel", 4))
+        self.data_dirs = tuple(Path(p).resolve() for p in getattr(options, "data_dir", ()))
         self.boards = WeakSet()
         self.monitor_slots.on_change = self.sync_boards
         self.saves = saving.Saves()
@@ -2411,6 +2427,9 @@ class MCPHost:
                     del schema["$defs"]
             frozen = self.route == "direct" and not self.helper_hints
             input_contract(model, schema, frozen=frozen, chat=self.chat_approval)
+            if self.chat_approval and model is Tools:
+                schema["properties"]["kind"]["enum"].append("sources")
+                schema["properties"]["kind"]["description"] += " List sources for rows_from. Use names for examples."
             description = " ".join(schema.pop("description").split())
             if self.chat_approval and model is Call:
                 description = "Use tool with rows or rows_from to create one kind. " + description
@@ -2620,6 +2639,11 @@ class MCPHost:
                     kinds = [installed, helper]
                     if self.guide_catalogue:
                         kinds.append(GUIDE_ROW)
+                    if self.chat_approval and key == "tools":
+                        kinds.append({"type": "object", "required": ["kind", "name", "arguments", "fields"],
+                                      "properties": {"kind": {"const": "source"}, "name": {"type": "string"},
+                                                     "arguments": {"type": "string"}, "fields": NAMES,
+                                                     "example": {"type": "object"}}})
                     props[key] = {**rows, "items": {"oneOf": kinds}}
             if not frozen:
                 if model in (*IGNORED_FIELDS, ChatConfirm):
@@ -2667,7 +2691,10 @@ class MCPHost:
                 props.update(rows={"type": "integer"}, ok={"type": "integer"}, ids={"type": "array"},
                              counts={"type": "object", "additionalProperties": {"type": "integer"}}, seconds={"type": "number"},
                              element_level={"type": "string"}, tool={"type": "string"},
-                             first={"type": "object"}, last={"type": "object"}, save_error={"type": "string"})
+                             first={"type": ["object", "array"]}, last={"type": ["object", "array"]},
+                             first_two={"type": "array"}, last_two={"type": "array"},
+                             by={"type": "object"}, skipped={"type": "object"}, rows_ticket={"type": "string"},
+                             rows_changed={"type": "boolean"}, rows_typed={"type": "string"}, save_error={"type": "string"})
                 for key in ("rows_ok", "count_ok", "nothing_moved", "nothing_removed", "verified", "verifier", "looped"):
                     props[key] = {"type": "boolean"}
                 if model in (Code, ChatConfirm):
@@ -2676,8 +2703,13 @@ class MCPHost:
                 if model in (Code, Call):
                     schema["properties"].update(rows={"type": "array", "minItems": 1, "maxItems": 500,
                         "items": {"type": "object"}, "description": "One object per element of the same kind. With rows omit expect."},
-                        rows_from={"type": "object", "description": "Instead of rows, expand each, consecutive pairs "
-                                   "(fields and along), with constants, skip matches and plus whole rows. Up to 5000, omit expect."})
+                        rows_from={"type": "object", "description": "Use source and map (field, value, mid, add, concat, "
+                                   "lookup), optional cross, join, where, set, skip and plus. See harness_tools kind sources. "
+                                   "Or expand each, consecutive pairs (fields and along), with constants, skip matches "
+                                   "and plus whole rows. Up to 5000, omit expect."},
+                        preview={"type": "boolean", "description": "Count and sample rows without review or execution."},
+                        count_by={**NAMES, "maxItems": 3, "description": "Group counts by mapped field names."},
+                        rows_ticket={"type": "string", "description": "Use the previewed rows with the same rows_from."})
                     if model is Code:
                         schema["properties"]["single_body"] = {"type": "boolean", "description":
                             "Only for levels, grid arrays, views, materials or element types."}
@@ -3087,6 +3119,8 @@ class MCPHost:
                 raise ApiError(422, "invalid_args", "Use rows or rows_from on a write without expect, prepare or probe.")
             supplied_args = normalize_arguments(model, supplied_args, self.h.ports.revit, ignored)
             validator = model
+            if self.chat_approval and model is Tools and supplied_args.get("kind") == "sources":
+                validator = SourceTools
             if model is Code and self.chat_approval:
                 validator = ChatRun if self.runs_once(supplied_args, prepare) else ChatSave
             if element_form:
@@ -3202,6 +3236,8 @@ class MCPHost:
                     call_kind = "read"
                 if call_kind == "read" and current and current.progress and current.progress.repair_plan:
                     raise ApiError(422, "invalid_args", "Name repairs on a write or send abandon alone.")
+            if isinstance(args, RowInput) and args.preview:
+                call_kind = "read"
             if (self.chat_approval and state.mode.name == "unsettled" and call_kind != "read"
                     and model not in (Status, Tools, Mode, Decline)):
                 raise ApiError(409, "mode_required", "The connection has a pending mode choice.")
@@ -3212,7 +3248,7 @@ class MCPHost:
             token = None
             acquired = False
             try:
-                if reading or call_kind == "read" and isinstance(args, (Call, Probe)):
+                if reading or call_kind == "read" and isinstance(args, (Call, Probe, RowCode)):
                     # A read recognized only after validation must never wait for
                     # its dependencies with the provisional write lock held.
                     if current and current.turn:
@@ -4140,6 +4176,11 @@ class MCPHost:
             return status
 
         if isinstance(args, Tools):
+            if self.chat_approval and (args.kind == "sources" or
+                    args.names and "kind" not in args.model_fields_set and all(n in row_sources.SOURCES for n in args.names)):
+                if args.names and args.query is not None or args.needs or args.wait_s:
+                    raise ApiError(422, "invalid_arguments", "Use names or query for sources, without needs or wait_s.")
+                return row_sources.catalogue(args.names, args.query, args.limit)
             if args.needs:
                 return await self.cover_needs(args.needs)
             if args.wait_s is not None:
@@ -4224,9 +4265,19 @@ class MCPHost:
                     result["state"] = "error"
             elif isinstance(args, (RowCall, RowCode)) or (
                     isinstance(args, Call) and args.calls and self.row_batch(args.calls)):
+                request = args.model_dump(exclude={"session_id", "on_generalizing"}, exclude_unset=True)
+                if isinstance(args, RowInput):
+                    try:
+                        async with self.h.bound():
+                            conn = ctx.lifespan_context
+                            preview = await element_rows.prepare_rows(request, conn.row_tickets, conn.row_queries,
+                                                                      self.data_dirs)
+                    except (ValueError, OverflowError, RecursionError) as exc:
+                        raise ApiError(422, "invalid_args", str(exc)) from None
+                    if preview:
+                        return dict(session_id=sid, state="answered", usage=[], **preview)
                 if sid:
                     self.check_replacement(sid)
-                request = args.model_dump(exclude={"session_id", "on_generalizing"}, exclude_unset=True)
                 if isinstance(args, Call) and args.calls:
                     name = self.row_batch(args.calls)
                     request.update(tool=name, batch_entries=request.pop("calls"),
@@ -4450,7 +4501,14 @@ class MCPHost:
             if isinstance(exc, ApiError) and exc.status in (403, 409, 422):
                 self.refund()  # refused before anything was sent to Revit
             sid = getattr(exc, "thread_id", sid)
+            if isinstance(exc, ApiError) and exc.payload["error"] == "rows_changed":
+                key = exc.payload.pop("row_key", None)
+                if query := ctx.lifespan_context.row_queries.get(key):
+                    async with self.h.bound():
+                        await element_rows.recount(query, self.data_dirs, exc.payload)
             result = error_result(sid, exc, self.output)
+            if result["code"] in ("rows_changed", "no_rows"):
+                result.update({k: v for k, v in exc.payload.items() if k in ("rows", "rows_changed", "skipped")})
             if result["code"] == "use_rows":
                 result.update({k: v for k, v in exc.payload.items() if k in ("tool", "call", "or_write", "next")})
             if isinstance(args, Code) and (added := result["errors"][0].pop("uses_added", None)):
@@ -4494,6 +4552,7 @@ class MCPHost:
         card = result.get("card") or {}
         raw = card.get("spec", {})
         if raw.get("elements"):
+            result.update(raw["elements"].get("summary", {}))
             result["card"] = {**card, "spec": {k: v for k, v in raw.items() if k != "elements"}}
         receipt = result.get("execution") or {}
         if receipt.get("auto_fixed"):
@@ -4786,6 +4845,12 @@ class MCPHost:
     def next_step(self, result):
         """What the calling agent does next, in one line, for a result that needs a next step. The
         same rules are in the server instructions; a client may not show those."""
+        if result.get("rows_changed"):
+            return CONFIRM_RETRY["rows_changed"]
+        if result.get("code") == "no_rows":
+            return "Check the source, filters and skipped counts, then preview again."
+        if result.get("code") == "source_read_failed":
+            return "Check the source and active document before previewing again."
         if result.get("code") == MONITOR_QUESTION and "question" in result:
             return CONFIRM_RETRY[MONITOR_QUESTION]
         if result.get("code") == MONITOR_REJECTED and result.get("reason") == NAME_LIMIT:

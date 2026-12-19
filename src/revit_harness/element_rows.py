@@ -1,10 +1,13 @@
 """Bind one element method to a typed table, without invoking a planner or a writer."""
 import asyncio
 from collections import Counter
+from copy import deepcopy
+from dataclasses import dataclass
 import hashlib
 from itertools import product
 import json
 import re
+import secrets
 from types import SimpleNamespace
 
 from revit_bridge.capabilities.store import ToolStore, normalize_pack
@@ -12,6 +15,7 @@ from revit_bridge.revit import sandbox
 from revit_bridge.spec.models import projection_hash
 
 from revit_harness import api_hints, code_literals, element_source as cs, evolution, helpers, lean_spec, written_code
+from revit_harness import row_mapping, row_sources, row_table, source_reads
 from revit_harness.cards import CodeSpec, SavedTool, code_too_long, single_card, unattended_code
 from revit_harness.errors import ApiError
 from revit_harness.lean_context import Reads, choice_source
@@ -284,23 +288,42 @@ def match(pack, row, hosted=False):
     return len(params) - len(row)
 
 
+def typed_cells(pack, row, hosted):
+    """Test each overload independently. Only numeric destinations parse table text."""
+    if not any(isinstance(v, row_table.Cell) for v in row.values()):
+        return row
+    numeric = {p["name"]: p["type"] for p in pack.parameters if p["type"] in lean_spec.NUMERIC_TYPES}
+    if hosted:
+        numeric.update(x="double", y="double")
+    typed = row.copy()
+    for key, raw in row.items():
+        if isinstance(raw, row_table.Cell):
+            value = row_table.numeric(raw) if key in numeric else str(raw)
+            if numeric.get(key) in ("int", "integer") and isinstance(value, float) and value.is_integer():
+                value = int(value)
+            typed[key] = value
+    return typed
+
+
 def resolve(packs, rows, builtin):
     chosen = None
     for index, row in enumerate(rows):
         valid, errors = [], []
         for pack in packs:
             try:
-                score = match(pack, row, builtin and pack.name in cs.HOSTED)
-                valid.append((score, pack))
+                hosted = builtin and pack.name in cs.HOSTED
+                candidate = typed_cells(pack, row, hosted)
+                score = match(pack, candidate, hosted)
+                valid.append((score, pack, candidate))
             except ValueError as exc:
                 errors.append(str(exc))
-        best = min((score for score, _ in valid), default=None)
-        found = [pack for score, pack in valid if score == best]
-        if len(found) != 1 or chosen and chosen != found[0]:
+        best = min((score for score, _, _ in valid), default=None)
+        found = [(pack, candidate) for score, pack, candidate in valid if score == best]
+        if len(found) != 1 or chosen and chosen != found[0][0]:
             shapes = [[(p["name"], p["type"]) for p in pack.parameters] for pack in packs]
             why = errors[0] if not found else "ambiguous or mixed overloads"
             raise ValueError(f"Row {index}: {why}. Fields {list(row)}. Overloads: {shapes}")
-        chosen = found[0]
+        chosen, rows[index] = found[0]
     return chosen
 
 
@@ -358,14 +381,14 @@ def references(method, groups, revit, physical):
     return included
 
 
-def chunks(method, rows, dependencies, document):
+def chunks(method, rows, dependencies, document, *, paged=False):
     from revit_harness.read_client import callback
     head, tail = cs.frame(method, dependencies, settings=any(r.get("set") for r in rows))
     overhead = len(callback(head + tail, expected=document, elements=True))
     size, lines = overhead, []
     for row in rows:
         line = cs.initializer(method, row)
-        if size + len(line) > CODE_LIMIT:
+        if size + len(line) > CODE_LIMIT or paged and len(lines) >= 128:
             if not lines or overhead + len(line) > CODE_LIMIT:
                 raise ValueError("One element exceeds the generated code limit.")
             yield head + "".join(lines) + tail, len(lines)
@@ -376,14 +399,14 @@ def chunks(method, rows, dependencies, document):
         yield head + "".join(lines) + tail, len(lines)
 
 
-def bind(args, revit):
+def bind(args, revit, parsed=None):
     generated = "rows_from" in args
     if generated == ("rows" in args):
         raise ValueError("Give exactly one of rows and rows_from.")
-    rows = expand(args["rows_from"]) if generated else args["rows"]
+    rows = parsed.rows if parsed else expand(args["rows_from"]) if generated else args["rows"]
     if not isinstance(rows, list) or not 1 <= len(rows) <= (5000 if generated else 500):
         raise ValueError("Give 1 to 500 rows.")
-    if written_code.secret_in(args, current().known_secrets()):
+    if written_code.secret_in((args, rows), current().known_secrets()):
         raise ApiError(422, "secret_in_code", "The request contains a configured key value.")
     groups = families(revit.store.list_tools())
     name = args.get("tool") or args.get("name")
@@ -471,17 +494,7 @@ async def per_entry(session, reads, plan, rows):
     return programs
 
 
-async def propose(args, session, reads=None, *, repair=None):
-    revit = current().revit
-    if repair is None and "code" in args:
-        repair = api_hints.Repair(args)
-    args = dict(args)
-    bound = await asyncio.to_thread(bind, args, revit)
-    method, dependencies, rows, stamp, plan = bound
-    reads = reads or Reads(await project_snapshot(fresh=True))
-    if not reads.snapshot.fingerprint or not reads.snapshot.document.get("document_id"):
-        raise ApiError(503, "revit_unreachable", "Could not identify the active document.")
-    document = reads.snapshot.document["document_id"]
+async def resolve_choices(method, rows, reads):
     choices = {}
     for index, row in enumerate(rows):
         for p in method.parameters:
@@ -495,8 +508,138 @@ async def propose(args, session, reads=None, *, repair=None):
                 row[key] = choices[cache]
             except (ApiError, ValueError) as exc:
                 raise ValueError(f"Row {index}, {key}: {exc}") from None
+
+
+@dataclass
+class ParsedRows:
+    rows: list
+    skipped: dict
+    count_by: list
+    reads: Reads
+    guard: str = ""
+
+    def summary(self):
+        return row_mapping.summary(self.rows, self.count_by, self.skipped)
+
+
+async def recount(query, directories, payload):
+    """A card can wait for approval after its ticket was checked. Never run it on a later revision."""
+    try:
+        if "rows" in query:
+            payload.update(rows=len(query["rows"]), skipped={})
+            return
+        stamp = Reads(await project_snapshot(fresh=True)).stamp
+        if stamp:
+            rows, skipped = await row_mapping.generate(query["rows_from"], stamp, directories)
+            await source_reads.check_stamp(stamp)
+            payload.update(rows=len(rows), skipped=skipped)
+    except ApiError as exc:
+        if exc.payload["error"] == "no_rows":
+            payload.update(rows=0, skipped=exc.payload["skipped"])
+    except (ValueError, OverflowError, RecursionError):
+        # Preserve the stale-card refusal even if the source has since disappeared.
+        return
+
+
+async def prepare_rows(args, tickets, queries, directories):
+    """Return a read-only response or hand a frozen input to the normal approval path."""
+    generated = "rows_from" in args
+    if generated == ("rows" in args):
+        raise ValueError("Give exactly one of rows and rows_from.")
+    preview, ticket = args.get("preview"), args.get("rows_ticket")
+    if preview and ticket or not generated and "code" in args and (preview or ticket):
+        raise ValueError("Preview without rows_ticket. For harness_code use rows_from.")
+    if not (generated or preview or ticket or "count_by" in args):
+        return
+    if written_code.secret_in(args, current().known_secrets()):
+        raise ApiError(422, "secret_in_code", "The request contains a configured key value.")
+    keys = args.get("count_by", [])
+    inputs = {k: args[k] for k in ("tool", "name", "code", "parameters", "verify", "rows_from", "rows") if k in args}
+    # projection_hash sorts object keys, but each's insertion order determines the product order.
+    source = args.get("rows_from")
+    if isinstance(source, dict):
+        for key, group in (("each_order", source), ("cross_order", source.get("cross"))):
+            if isinstance(group, dict) and isinstance(group.get("each"), dict):
+                inputs[key] = list(group["each"])
+    identity = projection_hash(inputs)
+    cached = tickets.get(ticket)
+    if ticket and (not cached or cached[0] != identity):
+        raise ValueError("Invalid rows_ticket for this source, mapping or tool. Preview again.")
+    if not directories and not cached and isinstance(source, dict):
+        join = source.get("join")
+        sources = (source, source.get("cross"), join.get("source") if isinstance(join, dict) else None)
+        if any(isinstance(item, dict) and "path" in item for item in sources):
+            raise ValueError("Specify --data-dir to allow table.path.")
+    reads = Reads(await project_snapshot(fresh=True))
+    stamp = reads.stamp
+    if not stamp and (preview or ticket or generated and isinstance(args["rows_from"], dict)
+                      and "source" in args["rows_from"]):
+        raise ApiError(503, "unsupported_addin", "Row sources and previews require the document change sequence.")
+    changed = bool(cached and not stamp.same_project(cached[1]))
+    if cached and not changed:
+        _, _, rows, skipped, previous = cached
+        parsed = ParsedRows(deepcopy(rows), skipped, args.get("count_by", previous), reads)
+    else:
+        try:
+            rows, skipped = (await row_mapping.generate(args["rows_from"], stamp, directories)
+                             if generated else (args["rows"], {}))
+        except ApiError as exc:
+            if changed:
+                exc.payload["rows_changed"] = True
+            raise
+        parsed = ParsedRows(rows, skipped, keys, reads)
+    if changed:
+        tickets.pop(ticket, None)
+        await source_reads.check_stamp(stamp)
+        return dict(rows=len(parsed.rows), skipped=parsed.skipped, rows_changed=True,
+                    text="The document changed. Preview again before executing.")
+    if preview:
+        method, *_ = await asyncio.to_thread(bind, dict(args), current().revit, parsed)
+        await resolve_choices(method, parsed.rows, reads)
+        await source_reads.check_stamp(stamp)
+        summary = parsed.summary()
+        if not generated and len(parsed.rows) > 20:
+            summary["rows_typed"] = row_sources.typed_notice(parsed.rows)
+        key = secrets.token_urlsafe(24)
+        tickets[key] = (identity, stamp, deepcopy(parsed.rows), skipped, keys)
+        while len(tickets) > 16:
+            tickets.pop(next(iter(tickets)))
+        return dict(summary, rows_ticket=key, text=f"Previewed {len(parsed.rows)} rows. Nothing written.")
+    if stamp and ("source" in args.get("rows_from", {}) or ticket):
+        parsed.guard = identity
+        queries[identity] = {k: args[k] for k in ("rows", "rows_from") if k in args}
+        while len(queries) > 64:
+            queries.pop(next(iter(queries)))
+    args["_parsed"] = parsed
+
+
+async def propose(args, session, reads=None, *, repair=None):
+    revit = current().revit
+    if repair is None and "code" in args:
+        repair = api_hints.Repair(args)
+    args = dict(args)
+    parsed = args.pop("_parsed", None)
+    bound = await asyncio.to_thread(bind, args, revit, parsed)
+    method, dependencies, rows, stamp, plan = bound
+    reads = reads or (parsed.reads if parsed else Reads(await project_snapshot(fresh=True)))
+    if not reads.snapshot.fingerprint or not reads.snapshot.document.get("document_id"):
+        raise ApiError(503, "revit_unreachable", "Could not identify the active document.")
+    document = reads.snapshot.document["document_id"]
+    await resolve_choices(method, rows, reads)
+    if parsed:
+        summary = parsed.summary()
+        if "source" not in args.get("rows_from", {}) and not args.get("rows_ticket"):
+            # Preserve the original each/pairs single-object fields.
+            summary["first_two"], summary["last_two"] = summary.pop("first"), summary.pop("last")
+        plan["summary"] = summary
+        if parsed.guard:
+            await source_reads.check_stamp(reads.stamp)
+            plan["rows_guard"] = parsed.guard
+    if not plan["generated"] and len(rows) > 20 and not (args.get("batch_entries") or args.get("sibling")):
+        plan.setdefault("summary", {})["rows_typed"] = row_sources.typed_notice(rows)
     if plan["looped"]:
-        programs = await asyncio.to_thread(lambda: list(chunks(method, rows, dependencies, document)))
+        programs = await asyncio.to_thread(lambda: list(chunks(method, rows, dependencies, document,
+                                                              paged=bool(plan.get("rows_guard")))))
     else:
         plan["expect"] = args.get("expect")
         programs = await per_entry(session, reads, plan, rows)
@@ -673,6 +816,8 @@ def judge(rows, parts, plan, elapsed):
         cursor += size
     ok = len(rows) - len(failed)
     expected = len(ids) if plan["name"] in cs.MULTIPLE and plan["looped"] else ok
+    if plan["generated"]:
+        expected = len(rows)
     checks = dict(rows_ok=rows_ok(failed), count_ok=count_ok(not unknown, counts[category], expected),
                   nothing_removed=nothing_removed(not unknown, removed), nothing_moved=nothing_moved(moved),
                   verified=verified(failed))
@@ -684,6 +829,7 @@ def judge(rows, parts, plan, elapsed):
         summary["looped"] = False
     if plan["generated"]:
         summary.update(first=rows[0], last=rows[-1])
+    summary.update(plan.get("summary", {}))
     if unknown:
         notices.append("The document journal could not confirm this change.")
     if notices:

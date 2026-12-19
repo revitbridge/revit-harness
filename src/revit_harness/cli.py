@@ -150,6 +150,8 @@ def _driving_options(commands):
                      help=f"base deadline per monitor attempt (default: {MONITOR_SECONDS} seconds)")
     mcp.add_argument("--review-first", action="store_true",
                      help="Wait for monitor review even for measured changes.")
+    mcp.add_argument("--data-dir", action="append", default=[], metavar="PATH",
+                     help="allow table sources under this directory (repeatable, no file access by default)")
     mcp.add_argument("--review-every-call", action="store_true",
                      help="Require review before execution even for built-in creating tools and approved templates.")
     mcp.add_argument("--monitor-parallel", type=int, choices=range(1, 9), default=4, metavar="N",
