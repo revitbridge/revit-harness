@@ -534,6 +534,9 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Apply optional row `set` values to the returned element or ID before Verify, using LookupParameter then BuiltInParameter.
   Use millimetres for lengths, Revit internal units for other quantities, and named type, level or material references for IDs.
   Fail the row on a set error and, with a verifier, require exact readback except for a tolerance of 1e-6 internal units on doubles.
+  A verifier must not depend on derived data that stays null until the document regenerates. The row loop does not
+  regenerate, and never regenerate only to verify. The built-in grid verifier checks the name and checks the ends
+  only when Revit reports a curve.
   Memoize TypeByName, LevelByName, MaterialByName and TypeOfCategory within each callback.
   Bridge 0.15.1 has no separate send_code size cap in revit/client.py. The 400,000-byte dry-run limit
   applies to source includes. SocketService.MaxRequestBytes limits a UTF-8 request to 16 MiB.
@@ -935,6 +938,12 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   With chat approval expose `harness_state` from connection memory only.
   Outside the progress budget, show up to 50 open `repairs` immediately, including asynchronous writes, and count `repairs_more`.
   Close named items on a successful write on that connection or use `abandon` with at least 20 characters of reason.
+  A successful write on the same connection and document also closes an open failed-row repair with the same
+  creation category and identity, across tools: the name for grids, levels, views, sheets and materials, otherwise
+  the coordinates within 1 mm and the base level, or the name when the row has no coordinates. Record `closed_by`
+  with the write's evidence ID. `abandon` takes a list of {id, reason}, a list of IDs with one top-level `reason`,
+  or `all_superseded` for open repairs of a category that a later successful write created. Send it alone or with
+  a write. A malformed abandon returns the expected shape and an example. `repairs_open` counts what stays open.
   Both status views show `repairs_open` and every outcome in the unattended report.
   Limit progress to 3,000 JSON characters, prioritizing the first 20 open
   calls, recently changed tools and the latest 20 of 50 completion summaries.
@@ -1211,6 +1220,20 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   array or a class in built.CLASSES, all covered by built. Check interpolation expressions too.
   Allow only the calls and members in built.METHODS and built.MEMBERS for collection, loops, lists and strings,
   with local assignments and counters. Send probes with helpers, parameters, writes or unrecognized operations through normally.
+  After the connection's first write, both chat status views carry `summary` from one fixed guarded read in
+  `model_summary.py` (arguments as data, 180 ms pages, ten seconds overall): levels, grids, model instances by
+  category, level and type, rooms with set finishes, wall lengths, floor areas, openings, structural columns and
+  framing by material, door and window sill heights, warnings, and the materials and element types among the
+  journal additions of this connection's writes outside tables. An unreadable part is null with a reason.
+  Cache it by (`watch_id`, `document_id`, `change_seq`) and reread only when the number moved. Cut it to 8,000
+  characters beside the brief and full budgets, with 60 room rows and `<list>_more` counts, and page the lists
+  with the `summary_*` sections in their own order. `harness_state` shows it from memory while no write has
+  happened since it was read.
+  While no write has happened since the summary was read and the change number is unchanged, answer a read
+  batch, or a probe without helpers or parameters whose code `built.reads_only` accepts, with `summary` and
+  notice `in_summary` instead of running it. That rule widens the counting rule: collectors, parameter reads,
+  geometry reads and string building pass; creation, deletion, parameter or member writes, transactions, files,
+  processes and calls by name run normally. `read_anyway` or `verify_anyway` runs it.
   Scope runs, summaries, derived counts, review problems and all four histories to the open document
   plus unidentified actions. Identify an open document by the pair (`watch_id`, `document_id`).
   Once a read supplies a nonempty `path_hash`, use it for the pair, including earlier actions and pending tools.

@@ -1,4 +1,5 @@
 """Bounded chat status and newest-first pages of the same retained records."""
+from revit_harness import model_summary
 from revit_harness.cards import line_json, one_line
 from revit_harness.packs import pack_origin
 
@@ -24,6 +25,13 @@ def user_tools(store):
 
 def select(result, args, tools):
     """Work on the report projection, never shorten a row in the underlying histories."""
+    if args.section in model_summary.SECTIONS:
+        # Summary lists page in their own order, not newest first.
+        rows = model_summary.rows(result.get("summary"), args.section)
+        return dict(section=args.section, offset=args.offset, total=len(rows),
+                    entries=rows[args.offset:args.offset + args.limit])
+    if "summary" in result:
+        result["summary"] = model_summary.cut(result["summary"])
     report = result["unattended_report"]
     document = result.get("document", {})
     histories = {key: result.get(key, []) for key in HISTORY}
@@ -107,15 +115,29 @@ def summary(name, row):
     return one_line(" ".join(str(v) for v in [*parts, detail] if v) or wire(row), 120)
 
 
+def beside(fit, result, budget):
+    """The model summary, already cut to its own 8,000 characters, comes on top of the budget."""
+    model = result.pop("summary", None)
+    text = fit(result, budget)
+    if model is None:
+        return text
+    result["summary"] = model
+    return wire(result)
+
+
 def full(result):
+    return beside(fit_full, result, FULL_CHARS)
+
+
+def fit_full(result, budget):
     """Keep the five summaries even when the corresponding structured rows do not fit."""
     for name, section in result["sections"].items():
         section["newest"] = [summary(name, row) for row in section["newest"]]
     for limit in (2, 1, 0):
-        if len(text := wire(result)) <= FULL_CHARS:
+        if len(text := wire(result)) <= budget:
             return text
         recent(result, limit)
-    return bounded(result, FULL_CHARS)
+    return bounded(result, budget)
 
 
 def fit_built(result, budget):

@@ -431,3 +431,97 @@ async def test_rows_pairs_chunk_and_notice(server, revit, monkeypatch):
         for i in range(2):
             args = dict(LEVEL, name="fixed_level", parameters=[], rows=[{}], code="return Level.Create(document, 1);")
             assert ("element_level" in await call(client, "code", **args)) == (i == 0)
+
+
+GRIDS = [dict(name=n, start_x=i * 6000, start_y=0, end_x=i * 6000, end_y=20000) for i, n in enumerate("ABC")]
+MAKE_GRID = dict(name="make_grid", task="Add grids", parameters=[dict(name="name", type="string"), dict(name="x", type="double")],
+                 code="var grid = Grid.Create(document, Line.CreateBound(new XYZ(x / 304.8, 0, 0), new XYZ(x / 304.8, 60, 0)));\n"
+                      "grid.Name = name;\nreturn grid;")
+ENDS = [dict(name=k, type="double") for k in ("startX", "startY", "endX", "endY")]
+MAKE_WALL = dict(name="make_wall", task="Add walls", parameters=[dict(name="levelName", type="string"), *ENDS],
+                 code="return Wall.Create(document, Line.CreateBound(new XYZ(startX, startY, 0), new XYZ(endX, endY, 0)), "
+                      "LevelByName(document, levelName).Id, false);", uses=["LevelByName"])
+
+
+async def repair_rows(client):
+    from tests.test_mcp_server import status_entries
+    return {row["id"]: row for row in await status_entries(client, "repairs")}
+
+
+async def test_failed_grid_rows_close_when_a_later_function_creates_them(server, revit):
+    """Mutations: match across kinds or documents, ignore the name, or omit closed_by."""
+    doc = Rows(revit)
+    doc.category = "OST_Levels"
+    doc.fail = {i: "verify" for i in range(3)}
+    async with connect(server(), accepting([])) as client:
+        first = await call(client, "call", tool="create_grid", rows=GRIDS)
+        assert first["ok"] == 0 and first["state"] == "check", first
+        a, b, c = (await call(client, "state"))["repairs"]
+        assert [r["row"]["name"] for r in (a, b, c)] == ["A", "B", "C"]
+        doc.fail = {}
+        doc.category = "OST_Levels"
+        # A level named A is another kind and closes nothing.
+        level = await call(client, "call", tool="create_level", rows=[dict(name="A", elevation=9000)])
+        assert level["state"] == "done" and len((await call(client, "state"))["repairs"]) == 3, level
+        doc.category = "OST_Grids"
+        made = await call(client, "code", **MAKE_GRID, rows=[dict(name="A", x=0), dict(name="B", x=50), dict(name="D", x=90)])
+        assert made["state"] == "done", made
+        board = await call(client, "state")
+        assert board["repairs"] == [c]
+        evidence = board["done"][-1]["evidence_id"]
+        assert evidence
+        for mode in ("brief", "full"):
+            assert (await call(client, "status", report=mode))["repairs_open"] == 1
+        rows = await repair_rows(client)
+        assert rows[a["id"]] == dict(a, outcome="repaired", closed_by=evidence)
+        assert rows[b["id"]] == dict(b, outcome="repaired", closed_by=evidence)
+        assert rows[c["id"]] == dict(c, outcome="open")
+
+
+async def test_placed_rows_close_by_coordinates_and_abandon_shapes(server, revit):
+    """Mutations: widen the 1 mm tolerance, ignore the level, supersede an earlier kind, or refuse ids with one reason."""
+    from revit_harness import board as progress
+    doc = Rows(revit)
+    doc.fail = {1: "exception", 2: "exception"}
+    walls = [dict(WALL, start_y=i * 1000, end_y=i * 1000) for i in range(3)]
+    ends = dict(startX=WALL["start_x"], endX=WALL["end_x"])
+    async with connect(server(), accepting([])) as client:
+        first = await call(client, "call", tool="create_wall", rows=walls)
+        assert first["ok"] == 1, first
+        moved, other = (await call(client, "state"))["repairs"]
+        doc.fail = {}
+        rows = [dict(ends, levelName="L1", startY=1000.4, endY=999.6),
+                dict(ends, levelName="L2", startY=2000, endY=2000),
+                dict(ends, levelName="L1", startY=2001.5, endY=2001.5)]
+        made = await call(client, "code", **MAKE_WALL, rows=rows)
+        assert made["state"] == "done", made
+        board = await call(client, "state")
+        assert board["repairs"] == [other]
+        walls_evidence = board["done"][-1]["evidence_id"]
+        doc.fail = {0: "verify"}
+        doc.category = "OST_Grids"
+        await call(client, "call", tool="create_grid", rows=GRIDS[:1])
+        grid = (await call(client, "state"))["repairs"][-1]
+        assert grid["row"]["name"] == "A"
+        count = len(revit.requests)
+        reason = "The owner moved this element to the next phase."
+        for bad in (dict(abandon=[other["id"]]), dict(abandon="everything"), dict(abandon=[]),
+                    dict(abandon=[dict(id=other["id"])]), dict(reason=reason),
+                    dict(repairs=[other["id"]]), dict(abandon=progress.SUPERSEDED, probe=True, code="return 1;")):
+            tool = "code" if "probe" in bad else "call"
+            refused = await call(client, tool, **bad)
+            assert refused["code"] == "invalid_args" and refused["status"] == 422, (bad, refused)
+            error, = refused["errors"]
+            assert error["expected"] == progress.ABANDON_SHAPE and error["example"] == progress.ABANDON_EXAMPLE
+            assert "Example: " in refused["text"] and "all_superseded" in refused["text"]
+        closed = await call(client, "call", abandon=progress.SUPERSEDED, task="Close what later writes replaced")
+        assert closed["state"] == "answered" and closed["text"].startswith("Closed 1 superseded repairs."), closed
+        assert (await call(client, "state"))["repairs"] == [grid] and len(revit.requests) == count
+        assert (await call(client, "status"))["repairs_open"] == 1
+        done = await call(client, "call", abandon=[grid["id"], moved["id"]], reason=reason)
+        assert done["state"] == "answered" and done["text"] == "Abandoned 1 repairs.", done
+        assert (await call(client, "status"))["repairs_open"] == 0
+        outcomes = await repair_rows(client)
+        assert outcomes[moved["id"]] == dict(moved, outcome="repaired", closed_by=walls_evidence)
+        assert outcomes[other["id"]] == dict(other, outcome="superseded", closed_by=walls_evidence)
+        assert outcomes[grid["id"]] == dict(grid, outcome="abandoned", reason=reason)

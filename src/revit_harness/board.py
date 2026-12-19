@@ -1,6 +1,7 @@
 """Connection-local public progress. All mutations run on the MCP event loop."""
 import asyncio
 import json
+import math
 import secrets
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
@@ -22,6 +23,16 @@ LIMIT = 3000
 MAP_WARNINGS = False
 TOOL_NOTICE = "A tool now exists for work you ran as code. Call it with harness_call for the next unit."
 UNVERIFIED_NOTICE = "It has not been run yet; give expect on its first call."
+# Kinds whose rows are identified by name. Other kinds are identified by coordinates and level.
+NAMED = {"OST_Grids", "OST_Levels", "OST_Views", "OST_Sheets", "OST_Materials"}
+SUPERSEDED = "all_superseded"
+ABANDON_SHAPE = ('Send abandon alone or with a write, never with a probe or a read: a list of {"id", "reason"} '
+                 'objects, a list of ids with one top-level reason, or "all_superseded" (open repairs of a kind '
+                 'that a later write created). Each reason has at least 20 characters. repairs takes ids and needs a write.')
+ABANDON_EXAMPLE = {"abandon": ["<repair id>", "<repair id>"], "reason": "These grids were created again by make_grid."}
+# A standalone abandon may carry these without a write.
+ABANDON_EXTRA = {"task", "context", "session_id", "wait", "after"}
+WRITE_KEYS = {"tool", "calls", "code"}
 
 
 def repair_groups():
@@ -32,38 +43,145 @@ def repair_groups():
         yield "warned"
 
 
+def identity(category, row):
+    """Named kinds by name; placed kinds by coordinates in mm and base level. None if neither."""
+    if not category or not isinstance(row, dict):
+        return None
+    row = {k: v for k, v in row.items() if k != "set"}
+    noun = category.removeprefix("OST_").lower().removesuffix("s")
+    name = next((row[k].strip() for k in ("name", noun + "_name")
+                 if isinstance(row.get(k), str) and row[k].strip()), None)
+    if name and category in NAMED:
+        return ("name", name)
+    from revit_harness.typed_sources import shape
+    if row and (found := shape([row])):
+        coords, levels = found
+        level = next((row[k] for k, role in levels.items() if role == "level"), None)
+        return ("at", tuple(sorted((field, float(row[key])) for key, field in coords.items())), level)
+    return ("name", name) if name else None
+
+
+class Created:
+    """The identities one successful write created, by category."""
+    def __init__(self, rows):
+        self.names, self.places = set(), defaultdict(list)
+        for row in rows:
+            ident = identity(row["category"], row["row"]) if row["ok"] else None
+            if ident and ident[0] == "name":
+                self.names.add((row["category"], ident[1]))
+            elif ident:
+                self.places[self.bucket(row["category"], ident)].append(ident)
+
+    @staticmethod
+    def bucket(category, ident, shift=0):
+        return category, ident[2], tuple(f for f, _ in ident[1]), math.floor(ident[1][0][1]) + shift
+
+    def has(self, category, ident):
+        if ident[0] == "name":
+            return (category, ident[1]) in self.names
+        return any(all(abs(a - b) <= 1 for (_, a), (_, b) in zip(ident[1], other[1]))
+                   for shift in (-1, 0, 1) for other in self.places.get(self.bucket(category, ident, shift), ()))
+
+
+def abandon_error():
+    example = json.dumps(ABANDON_EXAMPLE)
+    return ApiError(422, "invalid_args", f'{ABANDON_SHAPE} Example: {example} or {{"abandon": "{SUPERSEDED}"}}.',
+                    expected=ABANDON_SHAPE, example=ABANDON_EXAMPLE)
+
+
 class Repairs:
     """The board owns both the open work and its outcomes, independently of call retention."""
     def __init__(self):
         self.open = {}
         self.history = []
+        # Host-only: repair id -> (document, category, identity, serial of the write that recorded it).
+        self.keys = {}
+        # (document, category) -> (serial, evidence id) of the latest write that created one.
+        self.latest = {}
+        self.serial = 0
 
     def plan(self, raw, clean):
+        supplied = "abandon" in raw
         ids = raw.pop("repairs", [])
         abandon = raw.pop("abandon", [])
-        if not isinstance(ids, list) or not isinstance(abandon, list):
-            raise ApiError(422, "invalid_args", "Use lists for repairs and abandon.")
+        shared = raw.pop("reason", None)
+        everything = abandon == SUPERSEDED
+        if everything:
+            abandon = []
+        elif not isinstance(abandon, list) or supplied and not abandon:
+            raise abandon_error()
+        if not isinstance(ids, list) or not supplied and shared is not None:
+            raise abandon_error()
+
+        def reason(text):
+            if not isinstance(text, str) or len(text.strip()) < 20:
+                raise abandon_error()
+            return clean(text.strip())
+
         actions = [(key, None) for key in ids]
         for item in abandon:
-            if (not isinstance(item, dict) or set(item) != {"id", "reason"}
-                    or not isinstance(item["reason"], str) or len(item["reason"].strip()) < 20):
-                raise ApiError(422, "invalid_args", "Each abandon item needs an id and a reason of at least 20 characters.")
-            actions.append((item["id"], clean(item["reason"].strip())))
-        if (any(not isinstance(key, str) or key not in self.open for key, _ in actions)
-                or len(dict(actions)) != len(actions)):
+            if isinstance(item, str):
+                actions.append((item, reason(shared)))
+            elif isinstance(item, dict) and set(item) == {"id", "reason"}:
+                actions.append((item["id"], reason(item["reason"])))
+            else:
+                raise abandon_error()
+        known = {item["id"] for item in self.history}
+        if any(not isinstance(key, str) or key not in known for key, _ in actions) or len(dict(actions)) != len(actions):
             raise ApiError(422, "invalid_args", "Name each open repair on this connection only once.")
+        # A later write of the same element may have closed an item since it was read.
+        actions = [(key, why) for key, why in actions if key in self.open]
+        if everything:
+            actions.append((SUPERSEDED, SUPERSEDED))
         return actions
 
+    def superseded(self):
+        for key, (document, category, _, serial) in self.keys.items():
+            later = self.latest.get((document, category))
+            if key in self.open and category and later and later[0] > serial:
+                yield key, later[1]
+
     def close(self, actions):
+        closed = 0
         for key, reason in actions:
+            if key == SUPERSEDED:
+                for other, evidence in list(self.superseded()):
+                    item = self.open.pop(other)
+                    item["outcome"] = "superseded"
+                    if evidence:
+                        item["closed_by"] = evidence
+                    closed += 1
             # Two queued writes can name the same item. Keep the first successful outcome.
-            if item := self.open.pop(key, None):
+            elif item := self.open.pop(key, None):
                 item.update(outcome="repaired" if reason is None else "abandoned")
                 if reason is not None:
                     item["reason"] = reason
+                closed += 1
+        return closed
 
-    def record(self, call, task, receipt, clean):
+    def succeed(self, document, rows, evidence):
+        """A successful row with the same identifying values closes an open failed row of this document."""
+        rows = [row for row in rows if row["ok"] and row["category"]]
+        if not document or not rows:
+            return 0
+        self.serial += 1
+        for row in rows:
+            self.latest[(document, row["category"])] = (self.serial, evidence)
+        made = Created(rows)
+        closed = 0
+        for key, (doc, category, ident, _) in self.keys.items():
+            if key in self.open and doc == document and ident and made.has(category, ident):
+                item = self.open.pop(key)
+                item["outcome"] = "repaired"
+                if evidence:
+                    item["closed_by"] = evidence
+                closed += 1
+        return closed
+
+    def record(self, call, task, receipt, clean, document=None, rows=()):
         label = build_identity()["label"]
+        kinds = {row["category"] for row in rows if row["category"]}
+        failures = {row["index"]: row for row in rows if not row["ok"]}
         if summary := receipt.get("element_result"):
             for check in ("count_ok", "nothing_removed", "nothing_moved"):
                 if not summary[check]:
@@ -74,6 +192,8 @@ class Repairs:
                                       removed=receipt.get("removed", [])))
                     self.open[key] = item
                     self.history.append(item)
+                    if len(kinds) == 1:
+                        self.keys[key] = (document, *kinds, None, self.serial)
         for group in repair_groups():
             for row in receipt.get(group, ()):
                 if group == "warned":
@@ -86,6 +206,9 @@ class Repairs:
                                   ("index", "row", "error", "check", "element_id") if k in row}))
                 self.open[key] = item
                 self.history.append(item)
+                if group == "failed" and isinstance(row, dict) and (failure := failures.get(row.get("index"))):
+                    category = failure["category"]
+                    self.keys[key] = (document, category, identity(category, failure["row"]), self.serial)
 
     def public(self):
         result = {"repairs": list(islice(self.open.values(), HISTORY))}
@@ -160,6 +283,7 @@ class Call:
     accepted: bool = False
     prepare: bool = False
     repair_plan: list = field(default_factory=list)
+    abandoned: bool = False
     write_started: float | None = None
 
     def accept(self, **ids):
@@ -216,7 +340,7 @@ def summary(call, result):
         ok = result.get("state") == "done"
     if call.prepare:
         ok = result.get("prepared") is True
-    elif call.repair_plan and not receipt and not entries and result.get("state") == "answered":
+    elif (call.repair_plan or call.abandoned) and not receipt and not entries and result.get("state") == "answered":
         ok = True
     state = result.get("state")
     pending = state in ("card", "ask_in_chat", "autonomy_ready", "input_required")

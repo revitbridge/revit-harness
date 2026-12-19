@@ -1,5 +1,6 @@
 """Connection-local closing checks. Keep IDs private and independent of report history cuts."""
 import asyncio
+import re
 from collections import defaultdict
 
 from revit_bridge.capabilities.template import CODE
@@ -129,8 +130,8 @@ def literal_loop(words, start, ends):
         i += 1
 
 
-def categories(code):
-    """Conservative recognizer, not an authorization check. Unrecognized probes take the normal path."""
+def code_words(code):
+    """Executable tokens, including interpolation expressions. Literals become #. None if unreadable."""
     try:
         lexer = code_literals.ExpressionLexer(code)
         list(lexer.tokens())
@@ -143,6 +144,58 @@ def categories(code):
                     words.append("#")
             words.append(";")
     except (ValueError, RecursionError):
+        return None
+    return words
+
+
+# The widened closing rule: collectors, parameter reads, geometry reads and string building only.
+# A name that may create, write a parameter, delete, transact, touch files or call by name means a write.
+WRITES = frozenset("""
+Set Delete Create Regenerate Commit RollBack Start Assimilate Duplicate Move Rotate Mirror Copy Pin Unpin Flip
+Import Link Export Save SaveAs Close Open Insert ReInsert Erase Clear ClearValue Invoke InvokeMember Activator
+dynamic PostCommand Transaction SubTransaction TransactionGroup ElementTransformUtils JoinGeometryUtils
+SolidSolidCutUtils InstanceVoidCutUtils WallUtils PartUtils AdaptiveComponentInstanceUtils FamilyCreate FamilyManager
+File Directory Process Exit FailFast Registry WebClient HttpClient Socket Thread Task Timer Dispatcher flipFacing
+flipHand Paste Purge Rename Hide Unhide Isolate Override Apply Lock Unlock Load Reload Unload Swap Upgrade Attach
+Detach Activate Bind Register Subscribe await delegate unsafe fixed stackalloc goto
+""".split())
+WRITE_PREFIX = re.compile(
+    r"(New|Set|Delete|Create|Add|Remove|Move|Copy|Rotate|Mirror|Flip|Join|Unjoin|Split|Load|Reload|Unload|Import|"
+    r"Export|Save|Duplicate|Change|Hide|Unhide|Isolate|Override|Apply|Enable|Disable|Reset|Lock|Unlock|Pin|Unpin|"
+    r"Attach|Detach|Activate|Purge|Upgrade|Regenerate|Commit|Insert|Erase|Clear|Swap|Close|Open|Post|Modify|Update|"
+    r"Write|Assign|Bind|Register|Unregister|Subscribe|Send|Make|Replace)[A-Z0-9_]")
+# Collection and string names that the prefixes above would catch.
+READ_NAMES = frozenset("AddRange AddFirst AddLast SetEquals RemoveAll RemoveAt RemoveRange RemoveWhere NewLine".split())
+# Static factories of these classes build geometry in memory only.
+GEOMETRY = frozenset("""Line Arc Ellipse NurbSpline HermiteSpline CurveLoop Plane Transform Frame XYZ UV Outline
+BoundingBoxXYZ GeometryCreationUtilities CylindricalHelix""".split())
+ASSIGNMENTS = frozenset("= += -= *= /= %= ??= |= &= ^= >>= <<=".split())
+
+
+def reads_only(code):
+    """Conservative recognizer for read-only probe code. Anything else runs as usual."""
+    words = code_words(code)
+    if words is None:
+        return False
+    for i, word in enumerate(words):
+        before = words[i-1] if i else ""
+        if word in READ_NAMES:
+            continue
+        if word in WRITES or WRITE_PREFIX.match(word):
+            if word.startswith("Create") and before == "." and i >= 2 and words[i-2] in GEOMETRY:
+                continue
+            return False
+        if word in ASSIGNMENTS and i >= 2 and words[i-2] in (".", "?."):
+            return False  # A member write. Locals and indexers of local collections are fine.
+        if word in ("++", "--") and (i >= 2 and words[i-2] in (".", "?.") or words[i+2:i+3] in ([".",], ["?."])):
+            return False
+    return True
+
+
+def categories(code):
+    """Conservative recognizer, not an authorization check. Unrecognized probes take the normal path."""
+    words = code_words(code)
+    if words is None:
         return set()
     found = set()
     if "return" not in words or "FilteredElementCollector" not in words:

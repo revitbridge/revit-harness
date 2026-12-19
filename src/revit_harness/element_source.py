@@ -257,7 +257,10 @@ return curve.Distance(new XYZ(p.X, p.Y, curve.GetEndPoint(0).Z)) <= 1.0 / 304.8;
     && (row.TopLevelName == "" || (AtLevel(element.get_Parameter(BuiltInParameter.WALL_HEIGHT_TYPE)?.AsElementId(), row.TopLevelName)
     && Offset(BuiltInParameter.WALL_TOP_OFFSET, row.TopOffset)));"""
     if name == "create_grid":
-        return "var curve = (element as Grid)?.Curve;\n" + flat + ENDS + "return element.Name == row.Name;"
+        # Grid.Curve is derived and stays null until the document regenerates, and the
+        # template does not regenerate. Check the ends only when Revit reports a curve.
+        return ("if (!(element is Grid grid) || element.Name != row.Name) return false;\n"
+                "var curve = grid.Curve;\nif (curve == null) return true;\n" + flat + ENDS + "return true;")
     if name == "create_beam":
         return (TYPE + curve + "double? startZ = row.Elevation + row.StartOffset, endZ = row.Elevation + row.EndOffset;\n"
                 + ENDS + LEVEL + "return AtLevel(element.get_Parameter(BuiltInParameter.INSTANCE_REFERENCE_LEVEL_PARAM)?.AsElementId(), row.LevelName);")

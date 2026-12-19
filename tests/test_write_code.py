@@ -851,7 +851,7 @@ async def test_the_code_and_review_tools_have_flat_schemas_and_name_wrong_argume
                                                          "on_generalizing", "uses", "derived", "rows", "rows_from",
                                                          "preview", "count_by", "rows_ticket", "typed_rows_reason", "verify_anyway",
                                                          "single_body", "verify", "wait", "after", "prepare",
-                                                         "repairs", "abandon"]
+                                                         "repairs", "abandon", "reason", "read_anyway"]
         assert code.input_schema["if"] == {"required": ["abandon"]}
         assert code.input_schema["else"]["required"] == ["task", "code"]
         assert list(review.input_schema["properties"]) == ["keep", "discard", "retry", "accept_generalized",

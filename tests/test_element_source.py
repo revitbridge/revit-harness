@@ -129,6 +129,20 @@ def test_room_set_rollback_and_readback(tmp_path, local):
     compile_standins(tmp_path, PRELUDE + standins.replace("// BODY", body))
 
 
+def test_builtin_grid_rows_pass_before_regeneration(tmp_path, local):
+    """Mutations: require Grid.Curve before regeneration, regenerate in the loop, or drop the end or name check."""
+    from pathlib import Path
+    from revit_harness import element_source as source
+    from revit_harness.read_client import callback
+
+    method = source.from_pack(local.store.load("create_grid"), True)
+    rows = [dict(name=n, start_x=i * 6000, start_y=0, end_x=i * 6000, end_y=20000) for i, n in enumerate("ABC")]
+    body = callback(source.program(method, rows), elements=True)
+    assert "Regenerate" not in body
+    standins = Path(__file__).with_name("grid_standins.cs").read_text(encoding="utf-8")
+    compile_standins(tmp_path, PRELUDE + standins.replace("// BODY", body))
+
+
 def test_set_in_array_tools(local):
     from revit_harness import element_source as source
     for name in source.MULTIPLE:

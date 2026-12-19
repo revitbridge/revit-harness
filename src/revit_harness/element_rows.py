@@ -758,6 +758,21 @@ def finish(revit, spec, summary, document):
         revit.store.record_usage(name, success=bool(summary["ok"]))
 
 
+def row_records(plan, outcome):
+    """Private row outcomes for closing repairs. An array row makes several elements and has no identity."""
+    failed = {item["index"] for item in outcome["failed"]}
+    single = plan["name"] not in cs.MULTIPLE
+    ids = iter(outcome["ids"])
+    items = []
+    for position, row in enumerate(plan["rows"]):
+        ok = position not in failed
+        category = outcome["category"]
+        if ok and single:
+            category = outcome["categories"].get(next(ids, None)) or category
+        items.append(dict(index=position, ok=ok, category=category or None, row=row if single else None))
+    return items
+
+
 def combine(summaries, calls):
     if len(summaries) == 1:
         return summaries[0]

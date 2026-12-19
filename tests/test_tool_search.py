@@ -36,7 +36,8 @@ def before_t72(tools):
     if "harness_mode" in by_name:
         status = by_name["harness_status"]
         fields = status.input_schema["properties"]
-        names = ["tools", "pending_reviews", "repairs", "journal", "history", "built"]
+        from revit_harness import model_summary
+        names = ["tools", "pending_reviews", "repairs", "journal", "history", "built", *model_summary.SECTIONS]
         assert fields.pop("section")["enum"] == names
         assert fields.pop("offset")["minimum"] == 0
         limit = fields.pop("limit")
@@ -45,6 +46,7 @@ def before_t72(tools):
         fields["report"] = old["harness_status"]["properties"]["report"]
         props = status.output_schema["properties"]
         assert props.pop("built")["type"] == "object"
+        assert props.pop("summary")["type"] == "object"
         assert props.pop("sections")["additionalProperties"]["properties"]["newest"]["maxItems"] == 5
         assert props.pop("totals")["type"] == "object"
         page = status.output_schema["oneOf"].pop()
@@ -147,6 +149,7 @@ def before_t72(tools):
         state = by_name["harness_state"]
         props = state.output_schema["properties"]
         assert props["repairs"]["maxItems"] == 50 and props["repairs_more"]["minimum"] == 1
+        assert props.pop("summary")["type"] == "object"
         status = by_name["harness_status"].output_schema["properties"]
         build = status.pop("build")
         assert build["required"] == ["package", "commit", "tag", "label"]
@@ -186,6 +189,9 @@ def before_t72(tools):
             if name in ("harness_call", "harness_code"):
                 assert fields.pop("repairs")["items"] == {"type": "string"}
                 assert fields.pop("abandon")["items"]["properties"]["reason"]["minLength"] == 20
+                assert fields.pop("reason")["minLength"] == 20
+                assert fields.pop("read_anyway")["type"] == "boolean"
+                assert tool.output_schema["properties"].pop("summary")["type"] == "object"
                 if name == "harness_code":
                     assert tool.input_schema.pop("if") == {"required": ["abandon"]}
                     tool.input_schema.update(tool.input_schema.pop("else"))

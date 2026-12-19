@@ -14,8 +14,9 @@ from tests.test_write_batch import card_ids, entries
 
 pytestmark = pytest.mark.anyio
 CHECKS = ("rows_ok", "count_ok", "nothing_removed", "nothing_moved", "verified")
-CLOSING = ("At the end read built from harness_status. Do not write code to count or re-verify what the harness "
-           "created; probe only what built marks as failed, moved or removed.")
+CLOSING = ("When the last write has returned, call harness_status once and write the final report from built and "
+           "summary. Do not read the model again, do not write probes to count or list what was built, and do not "
+           "look up documentation for the report.")
 WALLS = "new FilteredElementCollector(document).OfCategory(BuiltInCategory.OST_Walls).WhereElementIsNotElementType()"
 
 

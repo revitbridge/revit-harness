@@ -4,6 +4,15 @@
 
 ### Changed
 
+- After the first write, chat `harness_status` and `harness_state` carry a `summary` of the open
+  model from one fixed read: levels, grids, counts by category, level and type, rooms, wall lengths,
+  floor areas, openings, structural materials, sill heights, warnings and the materials and types
+  this connection created. It is cached until the document changes, cut to 8,000 characters and
+  paged with `summary_*` sections. Read-only probes and read batches after it return the summary
+  with `in_summary` unless `read_anyway` is set.
+- Built-in grid rows no longer fail verification because a new grid has no curve before regeneration.
+- A later successful write that creates a failed row's element closes its repair with `closed_by`.
+  `abandon` also takes a list of IDs with one `reason`, or `all_superseded`.
 - Run-once and reused code report journal additions, touches, moves and removals.
   Eligible changes can run before review even on a first run-once card.
   The monitor sees moved and removed elements first. An adverse verdict blocks

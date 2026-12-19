@@ -60,6 +60,11 @@ class RunAudit:
     tables: tuple[dict, ...] = ()
     pack_category: str | None = None
     loops: bool = False
+    # Host-only row outcomes of an element table: index, ok, category and the row's values.
+    rows: tuple[dict, ...] = ()
+    # Every addition in the write's journal interval, newest first. The closing summary names
+    # the materials and element types among them.
+    added: tuple[int, ...] = ()
 
     def review_fields(self, batch):
         if not self.review_skip:
@@ -789,7 +794,7 @@ class Harness:
 
         groups = {plan["name"]: spec}
         groups.update((name, CodeSpec.model_validate(value)) for name, value in plan.get("siblings", {}).items())
-        summaries = []
+        summaries, records = [], []
         total = sum(len(item.elements["programs"]) for item in groups.values())
         order = [(i, e["tool"]) for i, e in enumerate(calls)] if calls else [(0, plan["name"])]
         for pos, name in order:
@@ -832,6 +837,7 @@ class Harness:
                 parts.append((part, size))
                 slices.append((part, size))
             outcome = element_rows.judge(group["rows"], slices, group, clock() - started)
+            records.append((name, element_rows.row_records(group, outcome)))  # before table() takes categories
             audit = replace(audit, tables=(*audit.tables, built.table(outcome)))
             work = written_code.generalization.get()
             try:
@@ -850,6 +856,12 @@ class Harness:
                     results[index] = dict(index=index + 1, ids=[key] if key else [])
             summaries.append(outcome)
         summary = element_rows.combine(summaries, calls)
+        rows = []
+        for name, items in records:
+            # Match the failed rows' indices: combine maps them to batch entries only for several kinds.
+            indices = [i for i, e in enumerate(calls) if e["tool"] == name]
+            rows.extend(dict(item, index=indices[item["index"]]) if len(summaries) > 1 else item for item in items)
+        audit = replace(audit, rows=tuple(rows))
         if calls:
             summary["results"] = results
         summary.pop("name", None)
@@ -989,7 +1001,7 @@ class Harness:
                         journal = await document_changes(client, state.change_seq, after, self.ports.writes)
                         if journal and journal.same_project(after):
                             ids = placement_offsets.newest([change.added for change in journal.changes])
-                            audit = replace(audit, created_ids=tuple(ids[:20]))
+                            audit = replace(audit, created_ids=tuple(ids[:20]), added=tuple(ids))
                         if deferred and journal and journal.complete and journal.same_project(after) and not any(
                                 change.truncated for change in journal.changes):
                             execution["created_ids"] = sorted({i for change in journal.changes for i in change.added})
