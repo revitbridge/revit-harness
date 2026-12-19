@@ -213,7 +213,7 @@ async def test_structured_write_asks_again_then_records_only_the_designers_reply
         assert status["chat_approval"] and status["chat_approved"] == host.chat_approved
         entry, = host.chat_approved
         assert entry == {**ids, "reply": done["designer_reply"], "decision": "once", "tool": "create_wall",
-                         "success": True, "time": entry["time"]} and entry["time"]
+                         "success": True, "time": entry["time"], "build": status["build"]["label"]} and entry["time"]
         assert (await call(client, "confirm", **ids, designer_reply="yes"))["code"] == "not_ready"
     assert "Executed on the designer's reply relayed in chat: create_wall." in diagnostics
     assert len(writes(revit)) == 1 and identities() == [CHAT]

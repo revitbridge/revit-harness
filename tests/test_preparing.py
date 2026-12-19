@@ -155,6 +155,21 @@ async def test_preparation_revocations_use_proposed_save_name(monitored, walls, 
         assert [row["name"] for row in (await call(client, "state"))["tools"]] == [NAME]
 
 
+async def test_preparation_reports_repaired_source(monitored, model, walls):
+    from tests.test_api_hints import compiler, diagnostic
+
+    host = monitored()
+    host.grants.add("*")
+    model.turns.append(reply(**APPROVE))
+    prefix = "Autodesk.Revit.DB.Architecture.Room"
+    calls = compiler(walls, lambda src: [] if prefix in src else [diagnostic(src, "Room", "CS0246")])
+    async with connect(host, accepting([])) as client:
+        job = await call(client, "code", **dict(CODE, code="Room room = null;\n" + CODE["code"]), prepare=True)
+        saved = await collect(client, job)
+        assert saved["prepared"] and len(calls) == 2
+        assert prefix in str(saved["auto_fixed"]) and prefix in host.h.ports.revit.store.load(NAME).code_template
+
+
 @pytest.mark.parametrize("proven", [False, True])
 async def test_prepare_publishes_without_write_and_reuses_only_with_proof(monitored, model, walls, monkeypatch, proven):
     host = monitored()

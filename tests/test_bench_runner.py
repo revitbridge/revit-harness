@@ -11,6 +11,7 @@ from revit_bridge.evidence.ledger import Ledger
 from revit_harness import cli
 from revit_harness.bench.commands import task_file
 from revit_harness.bench.runner import TaskTurn
+from revit_harness.build import build_identity
 from revit_harness.errors import ApiError
 from revit_harness.trace import ObservedModels
 from tests.fake_model import FAKE_KEY
@@ -142,6 +143,21 @@ def test_list_custom_tasks_honors_skip_filters(bench):
     tasks = [{**CHAT, "requires": ["custom"]}, LATER]
     data, out, _ = bench(tasks, "--list-tasks", "--skip-requires", "custom", "--only", "chat")
     assert out.strip() == "chat  chat  SKIPPED requires custom (--skip-requires)" and not data
+
+
+def test_bench_builds_and_comparison_with_older_rows(bench, model):
+    model.script("planner", text_turn("Hello", usage=COUNTS))
+    result, _, _ = bench([CHAT, dict(LATER, requires=["custom"])], "--skip-requires", "custom")
+    profile, = result["runs"]
+    trial, = profile["runs"]
+    rows = [result, profile, trial, *trial["tasks"], *profile["summary"]["tasks"]]
+    assert {row["build"] for row in rows} == {build_identity()["label"]}
+    assert result["label"] == "trial"
+    for row in rows:
+        del row["build"]
+    legacy = Path("old.json")
+    legacy.write_text(json.dumps(result), encoding="utf-8")
+    assert cli.main(["bench", "compare", str(legacy), "trial"]) == 0
 
 
 def test_keys_redacted_in_artifacts_and_kept_events(bench, model):

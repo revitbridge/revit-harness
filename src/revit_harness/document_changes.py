@@ -10,6 +10,7 @@ from threading import Lock
 from pydantic import BaseModel, ConfigDict, Field
 from revit_bridge.evidence.ledger import Ledger, RECORD_FIELDS, new_id
 from revit_bridge.revit.capabilities import discover
+from revit_harness.build import build_identity
 from revit_harness.call_timing import phase, timed
 
 
@@ -315,7 +316,7 @@ def append_batch_record(ledger, record, batch, notes=()):
         record = {**record, "batch": batch}
     if notes:
         record = {**record, "monitor_notes": list(notes)}
-    record = Redactor(*current().known_secrets()).clean(batch_data(record))
+    record = Redactor(*current().known_secrets()).clean(dict(batch_data(record), build=build_identity()["label"]))
     if not isinstance(ledger, Ledger) or type(ledger).append is not Ledger.append:
         return ledger.append(record)
     now = datetime.now(timezone.utc)

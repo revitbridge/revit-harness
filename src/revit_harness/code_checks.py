@@ -9,7 +9,7 @@ from revit_bridge.validators import Check, ValidationReport, ValidatorError, get
 from revit_harness.cards import Added, Deleted
 from revit_harness.call_timing import ExecutionTiming
 from revit_harness.document_changes import document_changes, document_state
-from revit_harness.loop_results import confirm_loop, guarded_loop, is_loop
+from revit_harness.loop_results import confirm_loop, guarded_loop, guarded_additions, is_loop
 from revit_harness.read_client import ClientAdapter, StampedClient, _CountSample, count_query
 
 
@@ -98,7 +98,7 @@ def change_counts(raw):
 class CountedCode(ClientAdapter):
     """Wrap only the approved dispatch. Probes use the same verified client as the body."""
 
-    def __init__(self, client, spec, *, loops=False):
+    def __init__(self, client, spec, *, loops=False, limit=False):
         super().__init__(client)
         self.spec = spec
         self.configs = expected_counts(spec)
@@ -106,6 +106,8 @@ class CountedCode(ClientAdapter):
         self.error = None
         self.pack_dispatch = False
         self.loops = loops
+        self.limit = limit
+        self.refused_rows = None
         self.loop_fields = {}
 
     def pack_consumed(self):
@@ -133,9 +135,18 @@ class CountedCode(ClientAdapter):
             raise ValidatorError("Could not read the starting category counts. No code ran.") from exc
         if gate:
             gate.dispatching = True
+        if self.limit:
+            code = guarded_additions(code)
         reply = await self.client.send_code(code, *args, **kwargs)
         if not reply.success:
             return reply
+        if self.limit and isinstance(reply.result, dict) and "HarnessRowLimit" in reply.result:
+            result = reply.result
+            if result.get("RolledBack") is True:
+                self.refused_rows = result["HarnessRowLimit"], result["Count"]
+                self.loop_fields["rolled_back"] = True
+                return replace(reply, success=False, error="use_rows", result=None)
+            reply = replace(reply, result=result["Value"])
         counts = None
         if queries and isinstance(reply.result, dict) and "HarnessLoopCounts" in reply.result:
             counts = reply.result["HarnessLoopCounts"]
@@ -183,6 +194,8 @@ class CountedCode(ClientAdapter):
         return reply
 
     def verdict(self, success, validation=None):
+        if self.refused_rows:
+            return {"success": False, "error": "use_rows"}
         if not self.configs:
             return {}
         if self.report is not None:

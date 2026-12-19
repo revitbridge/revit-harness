@@ -7,12 +7,12 @@ rules:
   - 'For early preparation use harness_code, prepare: true and expect for defaults. Wait for publication.'
   - 'Split the task by kind of element. Send one kind per call: the tool and a rows table with what varies (type, position, levels).'
   - 'No tool for a kind: write harness_code for ONE element with parameters and pass rows. It becomes a tool. Write a larger body only when one element cannot express the work, and say why in context.'
-  - Give optional additions defaults. Add a same-name overload for a different shape. Use rows for 1-500 items or rows_from for up to 5,000.
+  - 'Five or more of one kind go as an element table: a tool with rows (1 to 500) or rows_from (up to 5,000). Each row may carry set: {parameter: value}. Code that creates them in its own loop is refused.'
+  - Give optional additions defaults. Add a same-name overload for a different shape.
   - Repeat storeys with LevelElements and CopyToLevel. Adjust differences and check TopsNotAtALevel on the top storey.
-  - Submit dependent work synchronously in order. Use after only for dependencies. Send independent calls first as waiting holds the write order.
-  - 'Compare harness_state.gates.review_s and write_s_per_entry. Use wait: false only for two or more independent cards needing monitor review, such as new code or first tool calls.'
+  - Submit dependent work synchronously in order. Use after for dependencies. Send independent calls first since waiting holds the write order.
+  - 'Compare harness_state.gates.review_s and write_s_per_entry. Use wait: false only for two or more independent cards needing review.'
   - Async saves no time on built-in creation or template reuse at about a second per entry.
   - Built-in rows skip review without spending builtin_left. Check grant_left for remaining runs. Read failed checks and repairs after a partial or check result.
-  - Read harness_state between steps with seq as since. Add wait_s when idle. Check full results with harness_result before use.
-  - Keep accepted IDs. Handle approvals before continuing.
+  - Read harness_state with seq as since and wait_s when idle. Check harness_result before use. Keep accepted IDs. Handle approvals first.
 helpers: []

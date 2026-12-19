@@ -14,6 +14,7 @@ from pathlib import Path
 import yaml
 
 from revit_harness import __version__
+from revit_harness.build import build_identity
 from revit_harness.cards import line_json
 from revit_harness.config_file import ConfigError
 from revit_harness.models import configured_keys
@@ -184,7 +185,8 @@ async def command_run(args, output):
         if not target or not target.llm.configured:
             raise ConfigError(f"Profile {name}: set the planner model's API key in the environment.")
         routing[name] = {"planner": {"entry": target.entry, "model": target.model}}
-    result = {"version": 3, "package_version": __version__, "label": args.label, "profiles": profiles,
+    result = {"version": 3, "package_version": __version__, "build": build_identity()["label"],
+              "label": args.label, "profiles": profiles,
               "tasks_file": str(args.tasks), "tasks_sha256": hashlib.sha256(raw.replace(b"\r\n", b"\n")).hexdigest(),
               "repeat": args.repeat, "entry": args.entry,
               "skip_requires": list(skip),

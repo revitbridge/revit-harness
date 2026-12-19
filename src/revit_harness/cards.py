@@ -560,6 +560,8 @@ class CodeSpec(CardSpec):
     save: SavedTool
     expect: CodeExpectations | None = None
     run_once: bool = Field(False, exclude_if=lambda v: not v)
+    single_body: bool = Field(False, exclude_if=lambda v: not v)
+    auto_fixed: list[str] = Field(default_factory=list, exclude_if=lambda v: not v)
     builtin_alternatives: list[str] = Field(default_factory=list, max_length=3, exclude_if=lambda v: not v)
     label: str | None = Field(None, exclude_if=lambda v: v is None)
     uses_added: list[str] = Field(default_factory=list, exclude_if=lambda v: not v)

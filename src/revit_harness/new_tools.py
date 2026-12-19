@@ -13,10 +13,11 @@ from revit_bridge.capabilities.schema import SEMVER_RE
 from revit_bridge.jsonfile import LockedJsonFile
 from revit_bridge.paths import data_root
 
+from revit_harness.build import build_identity
 from revit_harness.packs import pack_origin, tool_name_problem
 
 FILE_NAME = "new_tools.json"
-FIELDS = ("name", "description", "task", "created", "code_sha256", "single_use", "changed_from")
+FIELDS = ("name", "description", "task", "created", "code_sha256", "single_use", "changed_from", "build")
 
 
 def default_path() -> Path:
@@ -155,6 +156,7 @@ def _discard_locked(store, row, registry, relayed):
             # Replace the pending row under both locks. The replacement's proposal and lineage end here.
             row.clear()
             row.update(name=name, description=restored.description, task=restored.source_query or "",
+                       build=build_identity()["label"],
                        created=datetime.now(timezone.utc).isoformat(timespec="seconds"), state="stored",
                        code_sha256=restore["code_sha256"], file_sha256=restore["file_sha256"])
             if restore["single_use"]:
@@ -336,6 +338,7 @@ class NewTools:
                    prepared=False, fixed_units=None, document_id=None, extracted_from=None, verified=True):
         """Replace the pending row while holding the same lock as a designer's keep or discard."""
         row = {"name": name, "description": description, "task": task,
+               "build": build_identity()["label"],
                "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                "code_sha256": code_digest(code, uses), "state": "stored"}
         if prepared:

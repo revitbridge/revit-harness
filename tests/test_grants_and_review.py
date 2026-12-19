@@ -11,6 +11,7 @@ from revit_bridge.capabilities import ToolStore
 from revit_bridge.evidence.ledger import Ledger
 
 from revit_harness import cli, mcp_server, new_tools
+from revit_harness.build import build_identity
 from revit_harness.cards import Selection, AssistantSelection
 from revit_harness.errors import ApiError
 from tests.fake_model import FAKE_KEY, tool_turn
@@ -38,7 +39,10 @@ async def grid_card(client, model, message="Grid D2 from 2,0 to 5000,3000", **ch
 
 
 def identities():
-    return [row["confirmed_by"] for row in Ledger().recent()]
+    # A rollback-only size check has no approval and spends no write token.
+    rows = Ledger().recent()
+    assert all(r["confirmed_by"] is None for r in rows if r.get("action") == "rows_dry_run")
+    return [r["confirmed_by"] for r in rows if r.get("action") != "rows_dry_run"]
 
 
 # -- what a grant may cover ------------------------------------------------------------------------
@@ -555,7 +559,8 @@ async def test_a_client_without_prompts_relays_the_designers_choice(server):
         assert (await call(client, "review_tools"))["text"] == "There are no new tools to review."
         seed(host, "tool_a", "tool_b", "tool_c")
         listed = await call(client, "review_tools")
-        assert listed["tools_to_review"] == [{"name": n, "description": f"Does {n}.", "task": "Task of " + n} for n in ("tool_a", "tool_b", "tool_c")]
+        assert listed["tools_to_review"] == [dict(name=n, description=f"Does {n}.", task="Task of " + n,
+                                                 build=build_identity()["label"]) for n in ("tool_a", "tool_b", "tool_c")]
         assert "keep and discard" in listed["text"] and listed["still_pending"] == ["tool_a", "tool_b", "tool_c"]
         unknown = await relay(client, keep=["tool_a"], discard=["create_wall", "tool_zz"])
         assert unknown["code"] == "unknown_tools" and "create_wall, tool_zz" in unknown["text"]

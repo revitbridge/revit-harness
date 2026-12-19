@@ -9,6 +9,7 @@ import yaml
 from mcp import types
 from revit_bridge.evidence.ledger import Ledger
 
+from revit_harness.build import build_identity
 from revit_harness.mcp_server import BatchCall
 from revit_harness.trace import ObservedModels
 from tests.fake_model import FAKE_KEY
@@ -507,7 +508,8 @@ def test_batch_oversized_params_and_error_leave_ordered_evidence(tmp_path):
     assert len(json.dumps(cut)) <= 20_000 and cut["cut"] is True and second == small
     assert cut["error"] == {"evidence_id": "test_error", "success": False}
     assert f"{len(json.dumps(original))} characters in total" in cut["preview"]
-    assert json.loads((tmp_path / "batch-test_error.json").read_text()) == original
+    assert json.loads((tmp_path / "batch-test_error.json").read_text()) == dict(original, build=build_identity()["label"])
+    assert "build" not in cut and "build" not in original
 
 
 def test_batch_evidence_write_failure_preserves_bounded_receipt_and_warning(tmp_path):
@@ -563,7 +565,7 @@ def test_pruning_failure_still_returns_saved_cut_receipt(tmp_path, monkeypatch, 
     row = {"tool": "query_levels", "params": {}, "execution": {"evidence_id": "test_cut", "result": "x" * 30_000}}
     cut, = batch_results.batch_response("session", [row], Ledger(tmp_path))["results"]
     assert cut["cut"] and "evidence_warning" not in cut
-    assert json.loads((tmp_path / "batch-test_cut.json").read_text()) == row
+    assert json.loads((tmp_path / "batch-test_cut.json").read_text()) == dict(row, build=build_identity()["label"])
 
 
 def test_full_batch_evidence_replaces_image_bytes_with_metadata(tmp_path):

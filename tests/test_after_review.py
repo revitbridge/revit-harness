@@ -142,9 +142,11 @@ async def test_add_only_returns_before_review_then_reuses(monitored, walls, monk
         for row in [status["monitor_reviewed"][-1], status["unattended_report"]["runs"][-1],
                     *status.get("autonomy_runs", [])[-1:]]:
             assert row["monitor"] == "after" and row["review_state"] == "approved"
+            assert row["build"] == status["build"]["label"]
             assert row["monitor_reason"] == APPROVE["reason"]
         final = Ledger().recent()[0]
         assert final["action"] == "after_review" and final["evidence_id"] == write["id"]
+        assert final["build"] == write["build"] == status["build"]["label"]
         result = await call(client, "call", **CALL)
         assert result["monitor"] == "template_approved" and result["monitor_evidence_id"] == write["id"]
         assert host.granted_runs == 2
@@ -172,6 +174,7 @@ async def test_after_review_problem_requires_designer_and_blocks_reuse(monitored
         assert "notice" not in status
         row, = status["ran_before_review"]
         assert row == status["unattended_report"]["ran_before_review"][0] == end["ran_before_review"][0]
+        assert row["build"] == status["build"]["label"]
         assert row["ids"] == [4242] and row["task"] == CODE["task"] and row["time"]
         assert row["ids_source"] == "document_changes"
         assert row["review_state"] == state and row["evidence_id"] == run_id
@@ -245,7 +248,7 @@ async def test_ineligible_changes_review_first(monitored, walls, model, monkeypa
             return
         assert done.get("code") == "monitor_rejected" and not ran(walls), done
         assert done["review_first_because"] == reason
-        assert len(dry_runs(walls)) == int(reason in ("deleted", "modified", "no_additions",
+        assert len(dry_runs(walls)) == int(reason in ("review_first", "review_every_call", "deleted", "modified", "no_additions",
                                                       "expect_mismatch", "expect_unverified", "dry_run_too_slow"))
 
 
@@ -416,7 +419,7 @@ async def test_additive_replacement_and_batch_review_first(monitored, walls, mod
         assert (await publication(client, replacement))["saved"]
         batch = await call(client, "call", calls=[CALL, GRID_CALL])
         assert batch.get("review_first_because") == "batch" and batch["monitor_reviewed"], batch
-        assert len(dry_runs(walls)) == 1
+        assert len(dry_runs(walls)) == 2  # Qualification, then replacement size check.
 
 
 @pytest.mark.usefixtures("saving_cards")
@@ -452,11 +455,12 @@ async def test_rejected_written_tokens_cannot_be_renamed_to_run_first(monitored,
         assert len(dry_runs(walls)) == 1
 
 
-async def test_personal_approval_never_measures(monitored, walls, model):
+async def test_personal_approval_checks_size_without_review(monitored, walls, model):
     async with connect(monitored(), accepting([])) as client:
         done = await call(client, "code", **CODE)
         assert done.get("execution", {}).get("success") and "monitor" not in done and "review_first_because" not in done, done
-        assert not dry_runs(walls) and not model.requests
+        assert len(dry_runs(walls)) == 1 and not model.requests
+        assert Ledger().recent()[1]["action"] == "rows_dry_run"
 
 
 def test_review_first_owner_flag():
@@ -750,7 +754,7 @@ async def test_cancel_after_verdict_preserves_review(monitored, walls, model, mo
         assert NAME not in state.templates
         later = await call(client, "call", **CALL)
         assert later.get("monitor_reviewed") and later["review_first_because"] == "prior_review", later
-        assert len(dry_runs(walls)) == 1
+        assert len(dry_runs(walls)) == 2 + int(earlier == "replacement")
 
 
 async def test_cancel_during_review_stops_run_first(monitored, walls, model, monkeypatch, conversations):

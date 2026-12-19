@@ -6,6 +6,7 @@ import os
 import pytest
 
 from revit_harness import packs
+from revit_harness.build import build_identity
 from revit_harness.call_timing import ENTRY_PHASES, PHASES, CallPhases
 from revit_harness.trace import CallTrace, Redactor
 from tests.fake_model import FAKE_KEY
@@ -18,7 +19,7 @@ def test_non_mcp_timing_omits_route(tmp_path):
     path = tmp_path / "timing.jsonl"
     report = CallPhases()
     CallTrace(path, None, Redactor()).record_phases(report)
-    assert json.loads(path.read_text(encoding="utf-8")) == report.row()
+    assert json.loads(path.read_text(encoding="utf-8")) == dict(report.row(), build=build_identity()["label"])
 
 
 @pytest.mark.anyio
@@ -38,7 +39,8 @@ async def test_each_call_has_one_content_free_row_including_preflight_refusal(se
     rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
     assert len(rows) == 3
     for row in rows:
-        assert row.keys() == {"event", "ms", "entries", "route"} and row["event"] == "harness_call"
+        assert row.keys() == {"event", "ms", "entries", "route", "build"} and row["event"] == "harness_call"
+        assert row["build"] == build_identity()["label"]
         assert row["route"] == "direct"
         assert row["ms"].keys() == {*PHASES, "total"}
         assert all(type(ms) in (int, float) and ms >= 0 for ms in row["ms"].values())

@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from revit_harness import app_server, cli as cli_module, console, llm, mcp_server
+from revit_harness.build import build_identity
 from revit_harness.trace import CallTrace, Redactor
 from tests.fake_model import FAKE_KEY, text_turn, tool_turn
 from tests.test_command_line import cli
@@ -389,6 +390,7 @@ def test_only_the_accepted_retry_has_reply_details(cli, model, tmp_path):
     model.script("planner", {"content": "OK", "reasoning": THOUGHT})
     assert run(cli).code == 0
     first, last = files(tmp_path)
-    assert first == {"request": model.refused[0], "reply": ""}
+    assert first == {"request": model.refused[0], "reply": "", "build": build_identity()["label"]}
+    assert last["build"] == first["build"]
     assert "stream_options" not in last["request"] and last["request"] == model.requests[0]
     assert (last["reply"], last["reasoning_text"], last["ended"], last["finish"]) == ("OK", THOUGHT, "completed", "stop")

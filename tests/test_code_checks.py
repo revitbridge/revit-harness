@@ -200,7 +200,8 @@ async def test_chat_once_optional_then_chat_grant_reviews_missing_expect(server,
         assert pending["code"] == "ask_in_chat" and "expect" not in pending["card"]["spec"]
         done = await call(client, "confirm", session_id=pending["session_id"], card_id=pending["card"]["card_id"],
                           designer_reply="Approve this and future changes", designer_decision="conversation")
-        assert done["execution"]["success"] and "no check was defined" in done["text"]
+        assert done["execution"]["success"] and "no check was defined" not in done["text"]
+        assert done["state"] == "check" and done["counts_measured"] is None
         assert (await call(client, "code", **DELETING))["code"] == "agent_review_required"
         assert len(checked(revit)) == 2 and len(ran(revit)) == 1
 

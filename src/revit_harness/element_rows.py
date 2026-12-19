@@ -11,12 +11,12 @@ from revit_bridge.capabilities.store import ToolStore, normalize_pack
 from revit_bridge.revit import sandbox
 from revit_bridge.spec.models import projection_hash
 
-from revit_harness import code_literals, element_source as cs, evolution, helpers, lean_spec, written_code
+from revit_harness import api_hints, code_literals, element_source as cs, evolution, helpers, lean_spec, written_code
 from revit_harness.cards import CodeSpec, SavedTool, code_too_long, single_card, unattended_code
 from revit_harness.errors import ApiError
 from revit_harness.lean_context import Reads, choice_source
 from revit_harness.new_tools import pack_lock
-from revit_harness.packs import ApprovedPackStore, name_taken
+from revit_harness.packs import ApprovedPackStore, declared_parameters, name_taken
 from revit_harness.write_batch import pack_hash
 from revit_harness.ports import current
 from revit_harness.snapshots import project_snapshot
@@ -27,6 +27,9 @@ from revit_harness.snapshots import project_snapshot
 CODE_LIMIT = 176_000
 WIRE_LIMIT = 16 * 1024 * 1024
 NOTICE = "Write the code for one element and pass what varies as rows."
+LIMITS = "rows: 1 to 500; rows_from: up to 5,000 generated rows."
+SET_FIELD = dict(name="set", type="object", required=False, description="Any instance parameter of the created element.")
+NOT_ROWABLE = frozenset({"OST_Levels", "OST_Grids", "OST_Views", "OST_Materials", "(types)"})
 CREATING_BUILTINS = frozenset({
     "create_level", "create_grid", "create_grids_array", "create_wall", "create_walls_by_points",
     "create_wall_from_element", "create_floor", "create_floor_by_points", "create_ceiling",
@@ -102,6 +105,46 @@ def families(tools):
     for name, items in groups.items():
         items.sort(key=lambda p: (p.name != name, p.name))
     return groups
+
+
+def creator(revit, category):
+    """Prefer a single-element built-in and expose the public name of an overload."""
+    tools = sorted(revit.store.list_tools(), key=lambda p: (p.name not in CREATING_BUILTINS, p.name))
+    for pack in tools:
+        if pack.validation_errors or getattr(pack, "helper_error", None):
+            continue
+        if pack.name in CREATING_BUILTINS and revit.pack_origin(pack.name)[0] == "builtin":
+            if pack.name in cs.MULTIPLE or (pack.validator or {}).get("category") != category:
+                continue
+        elif (pack.code_template or "").startswith(cs.HEADER):
+            try:
+                if json.loads(pack.code_template.splitlines()[0][len(cs.HEADER):])["category"] != category:
+                    continue
+            except (KeyError, ValueError, TypeError):
+                continue
+        else:
+            continue
+        params = declared_parameters(pack)
+        fields = [{k: field[k] for k in ("name", "type", "required")} for field in [*params, SET_FIELD]]
+        sample = {"bool": False, "boolean": False, "string": "Example"}
+        coordinates = {"start_x": 0, "start_y": 0, "end_x": 4000, "end_y": 0, "x1": 0, "x2": 4000}
+        row = {}
+        for p in params:
+            key = p["name"]
+            value = sample.get(p["type"], coordinates.get(key, 1000))
+            if key == "level_name" and p["type"] == "string":
+                value = "L1"
+            row[key] = p.get("default", value)
+        name = public_name(pack)
+        return dict(tool=dict(name=name, fields=fields), call=dict(tool=name, rows=[row]))
+    return {}
+
+
+def use_rows(revit, category, count):
+    return ApiError(422, "use_rows", f"This code creates {count} {category}. Send them as one element table.",
+                    next=LIMITS, **creator(revit, category),
+                    or_write="If no tool has the fields you need, send harness_code with name, parameters, "
+                             "the code for ONE element, and rows. It becomes a tool.")
 
 
 def pack_template(method, category):
@@ -203,6 +246,16 @@ def new_method(args, revit, installed):
 
 
 def match(pack, row, hosted=False):
+    if "set" in row:
+        values = row["set"]
+        if not isinstance(values, dict):
+            raise ValueError("set must be an object of parameter names and values.")
+        for key, value in values.items():
+            if not key.strip() or not (isinstance(value, (str, int, float)) or
+                    isinstance(value, dict) and len(value) == 1 and value.keys() <= {"type", "level", "material"}
+                    and all(isinstance(name, str) and name.strip() for name in value.values())):
+                raise ValueError(f"Invalid set value for {key}.")
+        row = {k: v for k, v in row.items() if k != "set"}
     fields = {p["name"]: p for p in pack.parameters}
     if hosted:
         fields.update(x=dict(type="double"), y=dict(type="double"))
@@ -307,7 +360,7 @@ def references(method, groups, revit, physical):
 
 def chunks(method, rows, dependencies, document):
     from revit_harness.read_client import callback
-    head, tail = cs.frame(method, dependencies)
+    head, tail = cs.frame(method, dependencies, settings=any(r.get("set") for r in rows))
     overhead = len(callback(head + tail, expected=document, elements=True))
     size, lines = overhead, []
     for row in rows:
@@ -356,7 +409,11 @@ def bind(args, revit):
         if selected.validation_errors:
             raise ValueError(", ".join(selected.validation_errors))
         method = cs.from_pack(selected, builtin)
+        if builtin and name in cs.MULTIPLE and any(row.get("set") for row in rows):
+            method = cs.array_method(selected)
         if not method or builtin and name not in CREATING_BUILTINS:
+            if any(row.get("set") for row in rows):
+                raise ValueError("set requires a creating function returning the created element or its id.")
             looped = False
             method = cs.Method(name, selected.parameters, selected.code_template, builtin=builtin,
                                category=(selected.validator or {}).get("category", ""),
@@ -401,6 +458,7 @@ async def per_entry(session, reads, plan, rows):
     plan["entries"] = []
     programs = []
     for index, row in enumerate(rows):
+        row = {k: v for k, v in row.items() if k != "set"}
         prepared = await lean_spec.prepare_pack(name, row, name, session, reads=reads, direct=True,
                                                 derived=plan["derived"], expect=plan.get("expect"))
         if not prepared.spec_event or prepared.read_tool:
@@ -413,8 +471,11 @@ async def per_entry(session, reads, plan, rows):
     return programs
 
 
-async def propose(args, session, reads=None):
+async def propose(args, session, reads=None, *, repair=None):
     revit = current().revit
+    if repair is None and "code" in args:
+        repair = api_hints.Repair(args)
+    args = dict(args)
     bound = await asyncio.to_thread(bind, args, revit)
     method, dependencies, rows, stamp, plan = bound
     reads = reads or Reads(await project_snapshot(fresh=True))
@@ -447,7 +508,17 @@ async def propose(args, session, reads=None):
             raise ApiError(422, "blocked_code", "; ".join(warnings))
         if not method.builtin and plan["looped"]:
             check = written_code.RenderedCode(helpers.Source(code, ()), [], [])
-            if failure := await written_code._compile(check, client=True):
+            regions = {}
+            if repair:
+                declaration = method.declaration()
+                start = code.index(declaration)
+                regions["code"] = (start + declaration.index("{\n") + 2, method.body)
+                if method.verify:
+                    regions["verify"] = (start + len(declaration) + 1 + len(
+                        f"bool Verify({method.title}Row row, Element element) {{\n"), method.verify)
+            if failure := await written_code._compile(check, client=True, repair=repair, regions=regions):
+                if repair and repair.retry(args, failure):
+                    return await propose({**repair.original, **repair.corrected}, session, reads, repair=repair)
                 return failure
     plan.update(rows=rows, programs=programs, calls=args.get("batch_entries", []))
     shown = "Use installed " + method.name if method.builtin else method.declaration()
@@ -486,6 +557,7 @@ async def propose(args, session, reads=None):
                       parameters=method.parameters, uses=method.pins,
                       code_template=pack_template(method, "") if plan["publish"] else shown)
     spec = CodeSpec(task=args.get("task") or method.name, parameters=[], replacement=stamp, save=saved,
+                    auto_fixed=repair.changes if repair else [],
                     elements=plan, action=dict(kind="execute_code", code=shown), uses_added=args.get("uses_added", []),
                     snapshot_fingerprint=reads.snapshot.fingerprint, snapshot_document_id=document,
                     snapshot_document_state=reads.stamp, language=session.language or "en")
@@ -600,7 +672,8 @@ def judge(rows, parts, plan, elapsed):
         notices.extend(part.get("notices", []))
         cursor += size
     ok = len(rows) - len(failed)
-    checks = dict(rows_ok=rows_ok(failed), count_ok=count_ok(not unknown, counts[category], ok),
+    expected = len(ids) if plan["name"] in cs.MULTIPLE and plan["looped"] else ok
+    checks = dict(rows_ok=rows_ok(failed), count_ok=count_ok(not unknown, counts[category], expected),
                   nothing_removed=nothing_removed(not unknown, removed), nothing_moved=nothing_moved(moved),
                   verified=verified(failed))
     state = "done" if all(checks.values()) else "partial" if sum(checks.values()) == 4 and failed else "check"

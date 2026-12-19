@@ -164,6 +164,24 @@ def _typed_builtin(body, params):
     return substitute(body, params)
 
 
+def array_method(pack):
+    """The three pinned array tools return several ids per invocation."""
+    body = _rename(pack.code_template, {camel(p["name"]) for p in pack.parameters})
+    # Keep the built-ins' own text parsers and limits on array dimensions.
+    for p in pack.parameters:
+        if kind(p) != "string":
+            slot = "{" + p["name"] + "}"
+            body = body.replace('"' + slot + '"', "Convert.ToString(" + slot + ", System.Globalization.CultureInfo.InvariantCulture)")
+    body, _, _ = body.rpartition("return new { Status =")
+    ids = "pipes.Where(p => p != null).Cast<Element>()" if pack.name == "create_pipes_by_points" else (
+        "ids.Select(i => document.GetElement(new ElementId(i)))")
+    method = substitute(body, pack.parameters)
+    if not method:
+        raise ValueError("Cannot locate the array tool's result.")
+    return Method(pack.name, pack.parameters, method + "return " + ids + ".ToList();", builtin=True,
+                  returns="List<Element>", category=(pack.validator or {}).get("category", ""))
+
+
 def from_pack(pack, builtin):
     body = pack.code_template
     params = pack.parameters
@@ -283,18 +301,44 @@ DISTANCE = """var curve = ((LocationCurve)host.Location).Curve;
     row.OffsetAlongWall = curve.ComputeNormalizedParameter(hit.Parameter) * curve.Length * 304.8;"""
 
 
-LOOP = """var created = new List<long>();
-var failed = new List<object>();
-string category = null;
-for (int index = 0; index < rows.Count; index++) {
-    var row = rows[index];
-    using (var transaction = new SubTransaction(document)) {
-        if (transaction.Start() != TransactionStatus.Started) throw new InvalidOperationException("Cannot start row.");
-        string check = "exception";
-        Element element = null;
+SET_VALUES = """void ApplyValues(Element target, Dictionary<string, object> values, bool verify) {
+    foreach (var pair in values) {
+        var key = pair.Key;
         try {
-            // host
-            object value = MakeOne();
+            var p = target?.LookupParameter(key);
+            if (p == null && Enum.TryParse(key, false, out BuiltInParameter member) &&
+                Enum.IsDefined(typeof(BuiltInParameter), key))
+                p = target?.get_Parameter(member);
+            if (p == null || p.IsReadOnly) throw new InvalidOperationException("Missing or read-only.");
+            bool accepted;
+            if (p.StorageType == StorageType.String && pair.Value is string text)
+                accepted = verify ? p.AsString() == text : p.Set(text);
+            else if (p.StorageType == StorageType.Integer && (pair.Value is bool || pair.Value is double)) {
+                double n = Convert.ToDouble(pair.Value);
+                if (n != Math.Truncate(n)) throw new InvalidOperationException("Expected an integer.");
+                int value = checked((int)n);
+                accepted = verify ? p.AsInteger() == value : p.Set(value);
+            } else if (p.StorageType == StorageType.Double && pair.Value is double number) {
+                double value = p.Definition.GetDataType() == SpecTypeId.Length
+                    ? UnitUtils.ConvertToInternalUnits(number, UnitTypeId.Millimeters) : number;
+                accepted = verify ? Math.Abs(p.AsDouble() - value) <= 1e-6 : p.Set(value);
+            } else if (p.StorageType == StorageType.ElementId && pair.Value is KeyValuePair<string,string> reference) {
+                Element found;
+                if (reference.Key == "type") found = TypeByName<ElementType>(document, reference.Value);
+                else if (reference.Key == "level") found = LevelByName(document, reference.Value);
+                else found = MaterialByName(document, reference.Value);
+                if (found == null) throw new InvalidOperationException("No such " + reference.Key + ": " + reference.Value);
+                accepted = verify ? found.Id.Equals(p.AsElementId()) : p.Set(found.Id);
+            } else throw new InvalidOperationException("Wrong value type.");
+            if (!accepted) throw new InvalidOperationException(verify ? "Readback mismatch." : "Value refused.");
+        } catch (Exception ex) {
+            throw new InvalidOperationException(key + ": " + ex.Message, ex);
+        }
+    }
+}"""
+
+
+CREATE_ONE = """object value = MakeOne();
             element = value as Element;
             if (value is ElementId id) element = document.GetElement(id);
             if (value is long number) element = document.GetElement(new ElementId(number));
@@ -302,13 +346,31 @@ for (int index = 0; index < rows.Count; index++) {
             if (value == null || value is Element || value is ElementId || value is long || value is int) {
                 check = "not_created";
                 if (!IsCreated(element)) throw new InvalidOperationException("Element was not created.");
-            }
+            }"""
+CREATE_GROUP = """group = MakeOne();
+            check = "not_created";
+            if (group.Count == 0 || !group.All(IsCreated)) throw new InvalidOperationException("Empty array.");
+            element = group[0];"""
+LOOP = """var created = new List<long>();
+var failed = new List<object>();
+string category = null;
+for (int index = 0; index < rows.Count; index++) {
+    var row = rows[index];
+    // group
+    using (var transaction = new SubTransaction(document)) {
+        if (transaction.Start() != TransactionStatus.Started) throw new InvalidOperationException("Cannot start row.");
+        string check = "exception";
+        Element element = null;
+        try {
+            // host
+            // create
+            // set
             // verify
         } catch (Exception ex) {
             if (transaction.RollBack() != TransactionStatus.RolledBack) throw;
             string error = ex.Message;
             foreach (string reason in new[] { "no_host", "ambiguous_host" })
-                if (error.StartsWith(reason + ": ", StringComparison.Ordinal)) {
+                if (check == "exception" && error.StartsWith(reason + ": ", StringComparison.Ordinal)) {
                     check = reason;
                     error = error.Substring(reason.Length + 2);
                 }
@@ -318,7 +380,7 @@ for (int index = 0; index < rows.Count; index++) {
         if (transaction.Commit() != TransactionStatus.Committed)
             throw new InvalidOperationException("Cannot commit row.");
         if (element != null) {
-            created.Add(element.Id.Value);
+            // record
             if (category == null && element.Category != null)
                 category = ((BuiltInCategory)element.Category.Id.Value).ToString();
         }
@@ -333,14 +395,34 @@ def initializer(method, row):
         key = p["name"]
         value = row.get(key, p.get("default", 0))
         values.append(pascal(key) + " = " + literal(p, value))
+    if row.get("set"):
+        values.append("Set = " + set_literal(row["set"]))
     return f"new {method.title}Row {{ " + ", ".join(values) + " },\n"
 
 
-def library(method, dependencies):
+def set_literal(data):
+    def string(text):
+        return literal(dict(type="string", name="text"), text)
+
+    def encode(value):
+        if isinstance(value, str):
+            return string(value)
+        if isinstance(value, dict):
+            key, name = next(iter(value.items()))
+            return f"new KeyValuePair<string,string>({string(key)}, {string(name)})"
+        return json.dumps(value, allow_nan=False) + ("" if isinstance(value, bool) else "d")
+
+    items = ["{" + string(k) + ", " + encode(v) + "}" for k, v in data.items()]
+    return "new Dictionary<string, object> { " + ", ".join(items) + " }"
+
+
+def library(method, dependencies, settings=False):
     pins = {}
     for item in [method, *dependencies]:
         pins.update(item.pins)
     needed = ["IsCreated"]
+    if settings:
+        needed += ["TypeByName", "LevelByName", "MaterialByName"]
     if method.hosted:
         needed += ["HostWallAt", "LevelByName"]
     for item in [method, *dependencies]:
@@ -355,11 +437,14 @@ def library(method, dependencies):
     return tuple(resolved.values())
 
 
-def frame(method, dependencies=()):
+def frame(method, dependencies=(), *, settings=False):
+    multiple = method.name in MULTIPLE and method.builtin
+    settings = settings or multiple
     row = method.title + "Row"
     props = "\n".join(f"public {kind(p)} {pascal(p['name'])} {{ get; set; }}" for p in method.fields)
     args = ", ".join("row." + pascal(p["name"]) for p in method.parameters)
-    functions = [memoized(h) for h in library(method, dependencies)]
+    props += "\npublic Dictionary<string, object> Set { get; set; }"
+    functions = [memoized(h) for h in library(method, dependencies, settings)]
     methods = "\n".join(item.declaration() for item in [*dependencies, method])
     if "ElementsOf<" in methods:
         functions.append("""List<T> ElementsOf<T>() where T : Element =>
@@ -378,7 +463,22 @@ if (rows.Any(item => item.WallId == 0))
         methods += f"\nbool Verify({row} row, Element element) {{\n{method.verify}\n}}"
         verify = """check = "verify";
             if (element == null || !Verify(row, element)) throw new InvalidOperationException("Verification failed.");"""
-    loop = LOOP.replace("// host", host).replace("MakeOne()", method.title + "(" + args + ")").replace("// verify", verify)
+    loop = LOOP.replace("// host", host).replace("// create", CREATE_GROUP if multiple else CREATE_ONE)
+    loop = loop.replace("// group", "List<Element> group = null;" if multiple else "")
+    loop = loop.replace("// record", "created.AddRange(group.Select(item => item.Id.Value));" if multiple
+                        else "created.Add(element.Id.Value);")
+    apply = ""
+    if settings:
+        functions.append(SET_VALUES)
+        setter = ("foreach (var item in group) ApplyValues(item, row.Set, false);" if multiple
+                  else "ApplyValues(element, row.Set, false);")
+        apply = """if (row.Set != null) {
+                check = "set";
+                %s
+            }""" % setter
+        if method.verify:
+            verify += "\n            if (row.Set != null) ApplyValues(element, row.Set, true);"
+    loop = loop.replace("MakeOne()", method.title + "(" + args + ")").replace("// set", apply).replace("// verify", verify)
     # The add-in supplies the closing brace of Execute. Close it here and let that
     # brace close ElementRun instead. The guarded callback moves this fixed suffix
     # outside its own local function, so no type is ever declared inside a method.
@@ -390,5 +490,5 @@ if (rows.Any(item => item.WallId == 0))
 
 
 def program(method, rows, dependencies=()):
-    head, tail = frame(method, dependencies)
+    head, tail = frame(method, dependencies, settings=any(r.get("set") for r in rows))
     return head + "".join(initializer(method, r) for r in rows) + tail

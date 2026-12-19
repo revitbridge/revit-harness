@@ -112,6 +112,32 @@ using System.Text.Json;
 """
 
 
+def test_room_set_rollback_and_readback(tmp_path, local):
+    from pathlib import Path
+    from revit_harness import element_source as source
+    from revit_harness.read_client import callback
+
+    method = source.from_pack(local.store.load("create_room"), True)
+    values = {"编号": "101", "名称": "办公室", "楼板面层": "地毯", "ROOM_NUMBER": "101",
+              "Height": 3048, "Ratio": 3.14, "Seats": 5, "Enabled": True,
+              "Type": {"type": "A"}, "Level": {"level": "L1"}, "Finish": {"material": "Oak"}}
+    rows = [dict(x=i * 100, y=10, level_name="L1", set=setting) for i, setting in
+            enumerate([values, {"名称": "bad", "wrong": "x"}, {"locked": 0}, {"drift": 2.5},
+                       {"名称": "102", "Height": 3048}])]
+    body = callback(source.program(method, rows), elements=True)
+    standins = Path(__file__).with_name("room_standins.cs").read_text(encoding="utf-8")
+    compile_standins(tmp_path, PRELUDE + standins.replace("// BODY", body))
+
+
+def test_set_in_array_tools(local):
+    from revit_harness import element_source as source
+    for name in source.MULTIPLE:
+        method = source.array_method(local.store.load(name))
+        body = source.program(method, [{"set": {"Comments": "A"}}])
+        assert "foreach (var item in group)" in body and "ApplyValues(item" in body
+        assert "created.AddRange(" in body and '{"Comments", "A"}' in body
+
+
 def test_host_wall_at_with_standins(tmp_path):
     from scripts import check_helpers
     body = helpers.catalogue.latest["HostWallAt"].body

@@ -5,6 +5,7 @@ from collections import deque
 from datetime import datetime, timezone
 
 from revit_bridge.snapshot.query import CATEGORY_RE
+from revit_harness.build import build_identity
 from revit_harness.code_checks import change_counts
 from revit_harness.new_tools import publish_bytes
 from revit_harness.trace import Redactor
@@ -74,7 +75,8 @@ def write_locked(registry, rows, redactor):
 
 def append(registry, row, keys):
     redactor = Redactor(*keys)
-    data = encode(row, redactor)
+    # Compaction and extraction rewrite existing rows without changing their provenance.
+    data = encode(dict(row, build=build_identity()["label"]), redactor)
     if len(data) > MAX_CHARS:
         return False
     path = registry.file.path.with_name(FILE)

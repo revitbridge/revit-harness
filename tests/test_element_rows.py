@@ -25,7 +25,7 @@ async def test_repeated_run_once_does_not_compare(monitored, model, revit):
         for i in (1, 2):
             doc.edit(added=[[50 + i, "OST_Walls", "wall", None]])
             result = await call(client, "code", **{k: v for k, v in wall(i).items() if k != "expect"})
-            assert result["state"] == "answered", result["text"]
+            assert result["state"] == "done", result["text"]
             await idle(client.test_host)
         assert not model.requests
 
@@ -64,6 +64,32 @@ class Rows(Model):
         self.current.update({x[0]: x for x in [*new, *self.modified]})
         self.revit.outside_edit(added=[x[0] for x in new], modified=[x[0] for x in self.modified], deleted=self.deleted)
         return self.revit.code_result(request["id"], dict(created=made, failed=failed, category=self.category))
+
+
+async def test_instance_set_is_reserved_and_reusable(server, revit):
+    from revit_harness.element_rows import CREATING_BUILTINS
+    doc = Rows(revit)
+    doc.category = "OST_Levels"
+    values = {"名称": "办公室", "Comments": 'quote"\\\n', "Type": {"type": "A"}, "Room": True}
+    async with connect(server(), accepting([])) as client:
+        first = await call(client, "code", **dict(LEVEL, rows=[dict(height=1000, set=values)]))
+        assert first["state"] == "done", first
+        assert "Dictionary<string, object> Set" in doc.writes[-1] and "办公室" in doc.writes[-1]
+        again = await call(client, "call", tool=LEVEL["name"], rows_from={"with": {"set": values, "height": 1700}})
+        assert again["state"] == "done" and again["first"]["set"] == values
+        names = [*sorted(CREATING_BUILTINS), LEVEL["name"]]
+        for start in range(0, len(names), 10):
+            tools = (await call(client, "tools", names=names[start:start + 10]))["tools"]
+            assert len(tools) == len(names[start:start + 10])
+            for tool in tools:
+                for params in [tool["parameters"], *tool.get("overloads", [])]:
+                    assert params[-1] == dict(name="set", type="object", required=False,
+                                              description="Any instance parameter of the created element.")
+        for invalid in ([], {"x": None}, {"x": {"id": 1}}, {"x": {"type": "A", "level": "B"}}):
+            denied = await call(client, "call", tool=LEVEL["name"], rows=[dict(height=1000, set=invalid)])
+            assert denied["code"] == "invalid_args" and "set" in denied["text"]
+        bad = dict(LEVEL, parameters=[dict(name="set", type="string")], rows=[{"set": "a"}])
+        assert (await call(client, "code", **bad))["code"] == "invalid_args"
 
 
 @pytest.mark.parametrize("bad", [False, True])

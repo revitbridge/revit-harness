@@ -422,7 +422,8 @@ async def test_unattended_leaves_tools_usable_pending_and_reports_tasks(monitore
             assert (await call(client, "review_tools", **{action: ["tool_a"]}))["code"] == "mode_required"
         status = await call(client, "status", report="full")
         assert status["tools_to_review"] == status["unattended_report"]["tools_to_review"] == result["tools_to_review"]
-        assert status["tools_to_review"][0] == dict(name="tool_a", description="Does tool_a.", task="Task of tool_a")
+        assert status["tools_to_review"][0] == dict(name="tool_a", description="Does tool_a.",
+                                                   task="Task of tool_a", build=status["build"]["label"])
         assert not host.h.ports.revit.new_tools.kept() and stored(host) == {"tool_a", "tool_b"}
         row, = (await call(client, "tools", names=["tool_a"]))["tools"]
         assert row["pending_review"] and row["careful"]

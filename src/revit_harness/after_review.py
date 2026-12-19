@@ -7,7 +7,7 @@ from statistics import median
 
 from revit_bridge.validators.base import extract_ids
 
-from revit_harness import generalize, generalize_checks, helpers, loop_results, monitor, ports, template_review, written_code
+from revit_harness import element_rows, generalize, generalize_checks, helpers, loop_results, monitor, ports, template_review, written_code
 from revit_harness.call_timing import Activity
 from revit_harness.cards import CodeSpec, careful_code
 from revit_harness.code_checks import change_counts, expected_counts
@@ -112,6 +112,54 @@ def qualify(spec, tool):
     return (source.code, values, expected), None
 
 
+def categories_added(reply):
+    changes = reply.get("changes")
+    if not isinstance(changes, dict):
+        return None
+    added = changes.get("added")
+    categories = changes.get("added_by_category")
+    if isinstance(added, dict):
+        categories = added.get("by_category", added.get("categories", categories))
+    return categories
+
+
+def non_model(payload):
+    ignored = set(DEPENDANTS)
+    if isinstance(payload, dict) and isinstance(payload.get("NonModel"), list):
+        ignored.update(name for name in payload["NonModel"] if isinstance(name, str))
+    return ignored
+
+
+def same_document(reply, payload, document):
+    return (not payload.get("Changed") and payload.get("HarnessDocument", reply.get("document_id")) == document
+            and reply.get("document_id", document) == document)
+
+
+async def check_table(host, spec, measured):
+    box = host.asking.get()
+    box["row_measurement"] = False
+    if isinstance(measured, str):
+        return
+    reply, _ = measured
+    payload = reply["result"] if isinstance(reply.get("result"), dict) else {}
+    if not same_document(reply, payload, spec.snapshot_document_id):
+        return
+    total = change_counts(reply.get("changes"))["added"]
+    if total is not None and total < 5:
+        box["row_measurement"] = True
+    categories = categories_added(reply)
+    if not isinstance(categories, dict):
+        return
+    ignored = non_model(reply.get("result")) - element_rows.NOT_ROWABLE
+    if spec.single_body:
+        ignored.update(element_rows.NOT_ROWABLE)
+    for name, count in categories.items():
+        if name not in ignored and type(count) is int and count >= 5:
+            raise await asyncio.to_thread(element_rows.use_rows, ports.current().revit, name, count)
+    if all(type(n) is int and n >= 0 for n in categories.values()) and sum(categories.values()) == total:
+        box["row_measurement"] = True
+
+
 def measured_reason(reply, expected, document, *, preparing=False):
     counts = change_counts(reply.get("changes"))
     for field in ("deleted", "modified"):
@@ -129,33 +177,28 @@ def measured_reason(reply, expected, document, *, preparing=False):
         return "no_additions"
     result = reply.get("result")
     payload = result if isinstance(result, dict) else {}
-    if (payload.get("Changed") or preparing and "HarnessDocument" not in payload
-            or payload.get("HarnessDocument", reply.get("document_id")) != document
-            or reply.get("document_id", document) != document):
+    if not same_document(reply, payload, document) or preparing and "HarnessDocument" not in payload:
         return "document_changed"
     before, after = payload.get("Before", reply.get("before")), payload.get("After", reply.get("after"))
-    ignored = set() if preparing else set(DEPENDANTS)
-    if not preparing and isinstance(payload.get("NonModel"), list):
-        ignored.update(name for name in payload["NonModel"] if isinstance(name, str))
+    ignored = set() if preparing else non_model(payload)
     ignored.difference_update(wanted)
-    added = reply["changes"]["added"]
-    categories = reply["changes"].get("added_by_category")
-    if isinstance(added, dict):
-        categories = added.get("by_category", added.get("categories", categories))
+    categories = categories_added(reply)
     if categories is not None:
         if not isinstance(categories, dict):
             return "expect_unverified"
         for name, count in categories.items():
             if type(count) is not int or count < 0:
                 return "expect_unverified"
-            if name not in ignored and count > wanted.get(name, 0):
+            if expected and name not in ignored and count > wanted.get(name, 0):
                 return "unexpected_additions"
         if sum(categories.values()) != counts["added"]:
             return "expect_unverified"
         if any(categories.get(name, 0) != count for name, count in wanted.items()):
             return "expect_mismatch"
-    elif counts["added"] > total:
+    elif expected and counts["added"] > total:
         return "unexpected_additions"
+    if not expected and not preparing:
+        return None
     if isinstance(before, dict) and isinstance(after, dict):
         for name in after.keys() - wanted.keys() - ignored:
             if after[name] != before.get(name, 0):
@@ -194,6 +237,8 @@ async def measure(host, state, spec, tool, candidate):
     guarded = await measured_callback(spec, code, expected)
     threshold = state.after.threshold()
     measured = await rollback_run(host, state, tool, run, guarded, values, "review_dry_run")
+    if isinstance(spec, CodeSpec) and spec.run_once and host.chat_approval:
+        await check_table(host, spec, measured)
     if isinstance(measured, str):
         return measured
     reply, elapsed = measured
@@ -203,6 +248,23 @@ async def measure(host, state, spec, tool, candidate):
     if not 0 <= elapsed < threshold:
         return "dry_run_too_slow"
     return change_counts(reply["changes"])
+
+
+async def require_table(host, state, spec):
+    """Other approval routes still need the category check. Never probe unsafe code."""
+    if not host.chat_approval or not isinstance(spec, CodeSpec) or spec.elements or "row_measurement" in host.asking.get():
+        return
+    if not (spec.run_once or spec.replacement):
+        return
+    run = ports.code_prober(ports.current().revit)
+    source = spec.source()
+    if not run or generalize.QUEUE.halted or careful_code(source.code):
+        return
+    if await asyncio.to_thread(written_code._probe_effect, source.code, source=source):
+        return
+    guarded = await measured_callback(spec, source.code, ())
+    measured = await rollback_run(host, state, spec.save.name, run, guarded, spec.action.code_parameters, "rows_dry_run")
+    await check_table(host, spec, measured)
 
 
 async def rollback_run(host, state, tool, run, guarded, values, action):
@@ -346,6 +408,8 @@ class Deferred:
     def problem(self, fields, reason):
         detail = dict(time=self.row["time"], task=self.brief["task"], tool=self.tool, ids=self.ids,
                       ids_source=self.ids_source, reason=reason, next=DECISION, **fields)
+        if "build" in self.row:
+            detail["build"] = self.row["build"]
         if "notices" in self.brief:
             detail["notices"] = self.brief["notices"]
         if doc := self.row.get("document_id"):

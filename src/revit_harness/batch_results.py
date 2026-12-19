@@ -7,6 +7,7 @@ from revit_bridge.jsonfile import LockedJsonFile
 from revit_bridge.evidence.ledger import new_id
 from revit_bridge.validators.base import extract_ids
 
+from revit_harness.build import build_identity
 from revit_harness.cards import bounded_result, line_json
 from revit_harness.call_timing import timed
 from revit_harness.context import image_metadata
@@ -171,7 +172,7 @@ def batch_response(session_id, rows, ledger, *, summary=None, compact_writes=Fal
                 if not isinstance(evidence_id, str) or not EVIDENCE_ID.fullmatch(evidence_id):
                     raise ValueError("No usable evidence ID")
                 file = LockedJsonFile(ledger.directory / f"batch-{evidence_id}.json")
-                file.write(row)
+                file.write(dict(row, build=build_identity()["label"]))
                 saved = True
             except (OSError, ValueError):
                 warning = "Full batch entry could not be saved."

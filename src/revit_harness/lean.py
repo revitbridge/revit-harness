@@ -1002,6 +1002,9 @@ async def frames(run, target, text, attachments):
 def report(receipt, session):
     zh = session.chinese
     validation = receipt.get("validation")
+    if receipt.get("expect_missing") and receipt.get("success"):
+        checks = [dict(name=k, passed=receipt[k]) for k in ("nothing_removed", "nothing_moved")]
+        validation = dict(validator="journal", passed=all(c["passed"] for c in checks), checks=checks)
     validation = validation if isinstance(validation, dict) else {}
     passed, failed = ("通过", "失败") if zh else ("passed", "failed")
     unknown = "未验证" if zh else "not verified"
@@ -1014,7 +1017,7 @@ def report(receipt, session):
     spec = session.confirmed_spec or session.spec or {}
     saving = spec.get("save") if spec.get("action", {}).get("kind") == "execute_code" else None
     name = receipt.get("tool") or spec.get("action", {}).get("tool") or ("write_code" if saving else "?")
-    no_check = success is True and receipt.get("validation") is None
+    no_check = success is True and receipt.get("validation") is None and not receipt.get("expect_missing")
     summary = ("已执行；未定义检查" if zh else "executed; no check was defined") if no_check else status(overall)
     lines = [f"{one_line(name, 160)}: {summary}"]
     if ids := extract_ids(receipt.get("result")):

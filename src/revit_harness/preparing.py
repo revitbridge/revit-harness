@@ -62,6 +62,7 @@ async def publish(host, work, spec, session, answer):
     saved = await host.saves.result(name)
     host.saves.check(name, saved)
     return dict(state="answered", session_id=None, usage=[], prepared=True, saved_tool=saved,
+                **({"auto_fixed": spec.auto_fixed} if spec.auto_fixed else {}),
                 text=f"Prepared {name}, pending designer review. Use harness_call with expect.",
                 evidence_id=receipt.get("evidence_id"), rolled_back=True, monitor_reviewed=True,
                 monitor_reason=answer.reason, monitor_notes=answer.notes)

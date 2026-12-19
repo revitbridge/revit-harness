@@ -257,8 +257,11 @@ async def _run_verified(revit, client, session, spec, pack, on_write_start, exec
                         raise ProjectCheckError(409, "card_changed", ProjectCheckError.DOCUMENT_CHANGED)
                 else:
                     _compare_project(spec, snapshot)
-        if spec.expect or loops:
-            client = CountedCode(client, spec, loops=loops)
+        work = written_code.generalization.get()
+        limit = bool(work and work.host.chat_approval and isinstance(spec, CodeSpec) and not spec.elements
+                     and (spec.run_once or spec.replacement) and not work.host.asking.get().get("row_measurement"))
+        if spec.expect or loops or limit:
+            client = CountedCode(client, spec, loops=loops, limit=limit)
         if on_write_start is not None:
             on_write_start()
         pins = getattr(pack, "uses", {}) if pack is not None else spec.save.uses
@@ -266,6 +269,8 @@ async def _run_verified(revit, client, session, spec, pack, on_write_start, exec
         result = await execute(client=client, **kwargs)
         if isinstance(client, CountedCode):
             result = result.model_copy(update=client.verdict(result.success, result.validation))
+            if client.refused_rows:
+                raise await asyncio.to_thread(element_rows.use_rows, revit, *client.refused_rows)
         if checked and checked.verification_error:
             raise checked.verification_error
         # A post-write validator can also see a switch. Preserve its failed
@@ -599,6 +604,8 @@ class Harness:
                 receipt["uses"] = rendered.source.pins
             if rendered.uses_added:
                 receipt["uses_added"] = list(rendered.uses_added)
+            if rendered.auto_fixed:
+                receipt["auto_fixed"] = list(rendered.auto_fixed)
             receipt = positive_zeros(Redactor(*current().known_secrets()).clean(receipt))
             if receipt.get("success") is True and receipt.get("rolled_back") is True:
                 spec = {"action": {"kind": "probe"}, "task": request["task"], "parameters": rendered.parameters}
@@ -745,6 +752,8 @@ class Harness:
                         set_stage("save")
                         execution["saved_tool"] = await written_code.save(
                             self.ports.revit, spec, document_id=report_identity(before), **options)
+            if isinstance(spec, CodeSpec) and spec.auto_fixed:
+                execution["auto_fixed"] = spec.auto_fixed
             session.confirmed_spec = spec.model_dump(mode="json")
             stream = self._report_turn(session, execution, language or self.language or session.language, read_version)
             async with aclosing(stream):
@@ -980,6 +989,9 @@ class Harness:
             if mismatch and not execution.get("rolled_back"):
                 execution["changed_instead"] = await changed_instead(
                     client, self.ports.writes, state, after, execution["checks"])
+            if execution.get("expect_missing"):
+                classes = execution.get("classes", {})
+                execution.update(nothing_removed=classes.get("removed") == 0, nothing_moved=classes.get("moved") == 0)
         return execution, read_version, state, after
 
     async def execute_batch(self, session, expected, confirmed_by, eligibility, on_write_start, on_spent, stop,

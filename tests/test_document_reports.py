@@ -5,6 +5,7 @@ import pytest
 
 from revit_harness import mcp_server
 from revit_harness.document_changes import DocumentHeader, report_identity
+from tests.fake_model import FAKE_KEY
 from tests.test_autonomy import AUTO, IDENTITY, unattended, unattended_card
 from tests.test_chat_approval import asked
 from tests.test_document_changes import FLOOR, floors
@@ -467,6 +468,14 @@ async def test_brief_report_size_and_full_history(monitored, conversations, leve
     revit.document_changes = True
     model.turns.append(reply(**APPROVE))
     async with connect(host) as client:
+        async def brief():
+            # Measure the exact one-line wire reply, including every build label.
+            response = await client.call_tool("harness_status", {})
+            text = response.content[0].text
+            assert FAKE_KEY not in response.model_dump_json() and len(text.splitlines()) == 1
+            assert not response.is_error and json.loads(text) == response.structured_content
+            return response.structured_content, len(text)
+
         await unattended(client)
         ids = unattended_card(await call(client, "code", **ARGS, expect=LEVELS_UNCHANGED))
         await publication(client, await call(client, "confirm", **ids, **AUTO))
@@ -483,24 +492,23 @@ async def test_brief_report_size_and_full_history(monitored, conversations, leve
                                document_id=row["document_id"])
         for i in range(1, 50):
             state.record_action(dict(row, task=f"Build stage {i}"))
-        status = await call(client, "status")
+        status, size = await brief()
         report = status["unattended_report"]
         assert len(report["runs"]) == 10 and report["older"] == 40 and "earlier_actions" not in report
         assert report["runs"][0]["task"] == "Build stage 40"
         assert report["report_next"] == NEXT
         assert status["tools_to_review"] == report["tools_to_review"] and len(status["tools_to_review"]) == 17
-        assert all(set(t) == {"name", "state", "description", "saved_in_this_document"}
+        assert all(set(t) == {"name", "state", "description", "saved_in_this_document", "build"}
                    for t in status["tools_to_review"])
         lengths = {k: len(json.dumps(v, ensure_ascii=False)) for k, v in status.items()}
-        size = len(json.dumps(status, ensure_ascii=False))
         assert size < 15000, lengths
         # Simultaneous review histories can force a shorter window for every list.
         for i in range(1, 50):
             state.autonomy_runs.append(dict(state.autonomy_runs[0], session_id=str(i)))
             host.monitor_reviewed.append(dict(host.monitor_reviewed[0], session_id=str(i)))
-        status = await call(client, "status")
+        status, size = await brief()
         limit = len(status["unattended_report"]["runs"])
-        assert limit in (2, 5, 10) and len(json.dumps(status, ensure_ascii=False)) <= 20000
+        assert limit in (2, 5, 10) and size <= 20000
         assert status["unattended_report"]["older"] == 50 - limit
         assert status["unattended_report"]["runs"] == report["runs"][-limit:]
         for key in ("autonomy_runs", "monitor_reviewed"):
@@ -525,8 +533,8 @@ async def test_brief_report_size_and_full_history(monitored, conversations, leve
             revit.outside_edit(modified=[1234])
         for i in range(15):
             port.new_tools.changes.append(dict(event="test", name=f"tool_{i}"))
-        status = await call(client, "status")
-        assert len(json.dumps(status, ensure_ascii=False)) <= 20000 and "brief_overflow" not in status
+        status, size = await brief()
+        assert size <= 20000 and "brief_overflow" not in status
         limit = len(status["monitor_reviewed"])
         assert limit in (2, 5)
         for entry in status["monitor_reviewed"]:
@@ -599,7 +607,9 @@ async def test_status_contracts_and_report_instruction(server, enabled):
         assert shape["runs"]["maxItems"] == 10
         pending = shape["tools_to_review"]["items"]
         assert pending["additionalProperties"] is False
-        assert set(pending["properties"]) == {"name", "description", "state", "saved_in_this_document"}
+        expected = {"name", "description", "state", "saved_in_this_document"}
+        assert set(pending["properties"]) == (expected | {"build"} if enabled else expected)
+        assert ("build" in fields) == enabled
         run = fields["unattended_report"]["properties"]["runs"]["items"]["properties"]
         assert run["notices"]["maxItems"] == 5 and run["document_id"]["type"] == "string"
         assert run["label"] == {"type": "string"}

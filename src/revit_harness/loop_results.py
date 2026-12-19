@@ -7,6 +7,56 @@ from revit_harness.read_client import StampedClient
 CONFIRM_AFTER_COMMIT = False
 
 
+def guarded_additions(code):
+    """The committed journal arrives too late to refuse. Diff IDs inside the transaction
+    only when a rollback-only category measurement was unavailable or incomplete."""
+    from revit_harness import after_review, element_rows
+
+    ignored = after_review.DEPENDANTS - element_rows.NOT_ROWABLE
+    explicit = element_rows.NOT_ROWABLE
+    def names(keys):
+        return ", ".join(f'"{k}"' for k in sorted(keys))
+
+    return ("object HarnessBody() {\n" + code + "\n}\n"
+            "var harnessIgnored = new HashSet<string> { " + names(ignored) + " };\n"
+            "var harnessExplicit = new HashSet<string> { " + names(explicit) + " };\n" + """
+var harnessExisting = new HashSet<long>();
+var harnessAdded = new Dictionary<string,int>();
+void HarnessScan(bool before) {
+    var deadline = DateTime.UtcNow.AddMilliseconds(250);
+    using (var collector = new FilteredElementCollector(document)) {
+        collector.WherePasses(new LogicalOrFilter(new ElementIsElementTypeFilter(), new ElementIsElementTypeFilter(true)));
+        var ids = collector.GetElementIdIterator();
+        while (ids.MoveNext()) {
+            if (DateTime.UtcNow >= deadline) throw new InvalidOperationException("Cannot verify additions within time limit.");
+            var id = ids.Current;
+            if (before) { harnessExisting.Add(id.Value); continue; }
+            if (harnessExisting.Contains(id.Value)) continue;
+            var element = document.GetElement(id);
+            var cat = element?.Category;
+            var key = element is ElementType ? "(types)" : cat == null ? "(none)" : ((BuiltInCategory)cat.Id.Value).ToString();
+            if (harnessIgnored.Contains(key) || (!harnessExplicit.Contains(key) && cat?.CategoryType != CategoryType.Model))
+                continue;
+            harnessAdded.TryGetValue(key, out int count);
+            harnessAdded[key] = count + 1;
+        }
+    }
+}
+HarnessScan(true);
+using (var harnessChange = new SubTransaction(document)) {
+    if (harnessChange.Start() != TransactionStatus.Started) throw new InvalidOperationException("Cannot start write.");
+    var harnessResult = HarnessBody();
+    HarnessScan(false);
+    foreach (var entry in harnessAdded) {
+        if (entry.Value < 5) continue;
+        if (harnessChange.RollBack() != TransactionStatus.RolledBack) throw new InvalidOperationException("Cannot roll back.");
+        return new { HarnessRowLimit = entry.Key, Count = entry.Value, RolledBack = true };
+    }
+    if (harnessChange.Commit() != TransactionStatus.Committed) throw new InvalidOperationException("Cannot commit.");
+    return new { HarnessRowLimit = (string)null, Value = harnessResult };
+}""")
+
+
 def is_loop(value):
     if not isinstance(value, dict):
         return False

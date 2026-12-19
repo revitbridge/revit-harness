@@ -260,7 +260,7 @@ def callback(code, *, expected=None, count=None, guards=(), counts=(), non_model
     for i, guard in enumerate(guards):
         parts += [f"bool HarnessChoice{i}() {{", guard, "}", f"if (!HarnessChoice{i}())",
                   "    return new { HarnessDocument = harnessDoc, InvalidChoice = true };"]
-    if counts:
+    if counts or non_model:
         for i, query in enumerate(counts):
             parts += [f"int HarnessCount{i}() {{", query, "}"]
         sample = "new int[] { " + ", ".join(f"HarnessCount{i}()" for i in range(len(counts))) + " }"

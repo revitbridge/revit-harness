@@ -37,11 +37,22 @@ def before_t72(tools):
         for name in ("harness_call", "harness_code", "harness_confirm"):
             item = by_name[name]
             output = item.output_schema["properties"]
+            if name != "harness_call":
+                assert output["tool"] == {"type": ["string", "object"]}
+                output["tool"] = {"type": "string"}
+                assert output.pop("auto_fixed")["items"] == {"type": "string"}
+                assert output.pop("call")["type"] == "object"
+                assert output.pop("or_write")["type"] == "string"
             if name != "harness_confirm":
                 fields = item.input_schema["properties"]
                 assert fields.pop("rows")["maxItems"] == 500
                 assert "5000" in fields.pop("rows_from")["description"]
                 if name == "harness_code":
+                    assert fields.pop("single_body")["type"] == "boolean"
+                    from revit_harness import element_rows, mcp_server
+                    advice = mcp_server.TABLE_ADVICE + " " + element_rows.LIMITS + " "
+                    assert advice in item.description
+                    item.description = item.description.replace(advice, "")
                     assert "bool" in fields.pop("verify")["description"]
                     item.description = item.description.replace("Only run-once parameters need defaults.", "Every parameter needs a default.")
                     output.pop("counts")
@@ -99,6 +110,14 @@ def before_t72(tools):
         props = state.output_schema["properties"]
         assert props["repairs"]["maxItems"] == 50 and props["repairs_more"]["minimum"] == 1
         status = by_name["harness_status"].output_schema["properties"]
+        build = status.pop("build")
+        assert build["required"] == ["package", "commit", "tag", "label"]
+        assert build["properties"] == {"package": {"type": "string"}, "label": {"type": "string"},
+                                       "commit": {"type": ["string", "null"]}, "tag": {"type": ["string", "null"]}}
+        report = status["unattended_report"]
+        for rows in (report["properties"]["runs"], report["then"]["properties"]["tools_to_review"],
+                     *(status[key] for key in ("autonomy_runs", "chat_approved", "agent_reviewed", "monitor_reviewed"))):
+            assert rows["items"]["properties"].pop("build") == {"type": "string"}
         assert status.pop("repairs_open")["minimum"] == 0
         assert status["unattended_report"]["properties"].pop("repairs")["type"] == "array"
         assert props["tool_changes"]["maxItems"] == 20
@@ -313,6 +332,7 @@ def before_t62(tools):
             assert report.pop("tools_to_review") == props["tools_to_review"]
         if tool.name in ("harness_status", "harness_review_tools"):
             fields = props["tools_to_review"]["items"]["properties"]
+            assert fields.pop("build") == {"type": "string"}
             origin = fields.pop("extracted_from")
             assert origin["minItems"] == origin["maxItems"] == 2
             assert fields.pop("verified") == {"type": "boolean"}
@@ -617,12 +637,17 @@ async def test_catalogue_inspection_and_original_listing(server, revit, model):
         assert listed.pop("picked_by") == "lexical"
         assert SIZE_ADVICE in listed["text"]
         listed["text"] = listed["text"].replace(SIZE_ADVICE + " ", "")
+        first_three = deepcopy(listed["tools"][:3])
+        from revit_harness.element_rows import CREATING_BUILTINS
         for row in listed["tools"]:
             assert row.pop("origin") == "builtin"
+            if row["name"] in CREATING_BUILTINS:
+                assert row["parameters"].pop() == dict(name="set", type="object", required=False,
+                                                        description="Any instance parameter of the created element.")
         # Complete wire text for the bridge 0.15 built-ins on feat/chat-approval before T41.
         assert hashlib.sha256(line_json(listed).encode()).hexdigest() == (
             "3aa777c151a6a10eeac6d638f81fd18ceb7c5dc88989f5492c8a7c3bcf222a42")
-        assert (await call(client, "tools", limit=3))["tools"] == [dict(r, origin="builtin") for r in listed["tools"][:3]]
+        assert (await call(client, "tools", limit=3))["tools"] == first_three
         for query in ("create_floor_by_points", "  CREATE floor   BY_points "):
             exact = await call(client, "tools", query=query, detail="brief")
             assert exact["matched"] == 1 and len(exact["tools"]) == 1

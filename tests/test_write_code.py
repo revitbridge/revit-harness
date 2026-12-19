@@ -785,7 +785,8 @@ async def test_harness_code_takes_the_same_pipeline_and_a_person_approves(server
         assert (await publication(client, done))["saved"]
         assert "granted" not in done and "agent_reviewed" not in done
         status = await call(client, "status", report="full")
-        assert status["tools_to_review"] == [{"name": ARGS["name"], "description": ARGS["description"]}]
+        assert status["tools_to_review"] == [{"name": ARGS["name"], "description": ARGS["description"],
+                                              "build": status["build"]["label"]}]
     prompt, = prompts
     shown = prompt.message.splitlines()
     assert shown[:4] == ["Task: Count the levels and label the count", "Written by the model",
@@ -847,7 +848,7 @@ async def test_the_code_and_review_tools_have_flat_schemas_and_name_wrong_argume
             assert tool.annotations.destructive_hint is True and tool.annotations.read_only_hint is False
         assert list(code.input_schema["properties"]) == ["task", "context", "code", "name", "description", "considered",
                                                          "parameters", "session_id", "expect", "replaces", "single_use", "probe",
-                                                         "on_generalizing", "uses", "derived", "rows", "rows_from", "verify", "wait", "after", "prepare",
+                                                         "on_generalizing", "uses", "derived", "rows", "rows_from", "single_body", "verify", "wait", "after", "prepare",
                                                          "repairs", "abandon"]
         assert code.input_schema["if"] == {"required": ["abandon"]}
         assert code.input_schema["else"]["required"] == ["task", "code"]

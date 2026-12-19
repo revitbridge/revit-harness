@@ -27,6 +27,18 @@ The suite runs in parallel worker processes. Add `-n 0` to run one test in a sin
 - Do not delete a parameter case because it reaches the same lines as another. Remove a test
   only when it asserts nothing that another test does not assert.
 
+## Build identity
+
+- `build.py` caches `build_identity()` once per process. Both chat-approval
+  `harness_status` views expose `build` with `package`, `commit`, `tag` and `label`.
+  Prefer `REVIT_HARNESS_BUILD_TAG` (1-40 ASCII letters, digits or `._/-`),
+  then the last matching `test/` tag in lexical order, then `package+commit`
+  with seven hash digits, then the package version.
+- Record the label in `build` on new history, trace, evidence companion,
+  extended ledger and report rows. Store the saving build in
+  `harness/new_tools.json` at `tools[].build`. Preserve pack files and 0.2.0
+  replies. Missing labels stay unknown through reads and rewrites.
+
 ## Layout
 
 - `written_code.py` checks code the model wrote (duplicate guard, pack validation, sandbox review, compile check), builds its card and saves reusable tools after a successful run. `evolution.py` verifies and archives replacements. `new_tools.py` stores pending reviews, kept template digests and the process's recent tool changes.
@@ -389,8 +401,11 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Default an omitted description to the task for probes and run-once code.
   Default `considered` to an empty list and allow free text of any length up to the existing limits.
   Require a non-empty reason for similar user tools.
-  Review a run-once write without `expect` first and report `expect_missing: true`
-  and signed journal counts by category in `counts_measured` (null without a reliable slice).
+  Without `expect`, report `expect_missing: true` and signed `counts_measured` by category (null without a reliable journal).
+  Return `done` only when journal classes confirm both `nothing_removed` and `nothing_moved`, otherwise `check`.
+  For `harness_code` writes and probes add a (code, message regex, action) row to `api_hints.RULES` only for a real diagnostic seen in a run.
+  Give a hint or repair only the reported caller tokens, repeat checks once and review and store the corrected source.
+  Report `auto_fixed` on success or the original code and both diagnostic lists on recompile failure.
   Personal approval and per-tool grants still allow omitted expectations.
   Show 1-12 expected category changes for chat `harness_code`, otherwise 1-5 (`added`, `deleted` or `unchanged: true`)
   after the summary and before the code on both surfaces. Run the bridge's
@@ -451,6 +466,10 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Report discovery in `tool_changes` and suggest each tool once per connection on each of
   `harness_state` and `harness_code` via `next_tools`.
   Chat execution paths are reads, one kind of element per table, and run-once code without rows.
+  Refuse five or more additions in one model category with `use_rows`, ignoring dependants.
+  Before monitor review reuse the safe dry run or measure once with ledger action `rows_dry_run`.
+  If a safe measurement is unavailable or incomplete, retain required approvals and compare IDs inside a bounded sub-transaction before commit.
+  Only a dry run and `single_body: true` exempt levels, grid arrays, views, materials and element types.
   Split creation by kind. Give `harness_call` a tool and 1-500 typed `rows`, or use `rows_from` for
   up to 5,000 rows in key order (each product, consecutive pairs, constants, skip, then plus).
   Combine repeated creators in `calls` at the first occurrence and keep the surrounding entries in order.
@@ -467,6 +486,9 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Built-in tables bypass review and the built-in skip limit. Fixed checks alone decide the result.
   Generate a method and a sealed row class beside Execute in the add-in wrapper. Use a typed List and
   one SubTransaction per row. Roll back exceptions and failed IsCreated or Verify checks inside the loop.
+  Apply optional row `set` values to the returned element or ID before Verify, using LookupParameter then BuiltInParameter.
+  Use millimetres for lengths, Revit internal units for other quantities, and named type, level or material references for IDs.
+  Fail the row on a set error and, with a verifier, require exact readback except for a tolerance of 1e-6 internal units on doubles.
   Memoize TypeByName, LevelByName, MaterialByName and TypeOfCategory within each callback.
   Bridge 0.15.1 has no separate send_code size cap in revit/client.py. The 400,000-byte dry-run limit
   applies to source includes. SocketService.MaxRequestBytes limits a UTF-8 request to 16 MiB.
@@ -1058,15 +1080,16 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   must be the only reason for care. The calling agent has no say in it.
   Exclude derived writes, personal approvals, batches, replacements, excluded or hard-to-undo
   tools, careful code, open questions, retries and the twentieth template call.
-  Require `expect` without deletions, no previous failure on this document, no adverse
+  Allow run-once code without `expect` to run before review when the dry run shows no deletion.
+  Otherwise require `expect` without deletions. Require no previous failure on this document, no adverse
   review of the code on this connection and fewer than three unfinished
   reviews of it. Match run-once code by `run_once_<digest>` and user tools by name.
   Check the combined source against probe refusals. Before measuring, require
   `features.document_changes: true` and a valid `get_document_state` header
   for the card's document, or review first with `no_change_journal`. Measure the guarded
   card with `dry_run_code` and ledger action `review_dry_run`. Require success,
-  confirmed rollback, exact expected deltas and no deletions. Allow modifications,
-  unchanged counts and extra non-model dependants. Without a category breakdown
+  confirmed rollback, exact declared deltas and no deletions. Allow modifications,
+  unchanged counts and extra non-model dependants. With `expect` but no category breakdown
   require the total added to equal the sum of expected additions. Review first on
   unexpected model additions (`unexpected_additions`) or a dry-run exception (`dry_run_failed`).
   Stop on unconfirmed rollback, warn the designer
@@ -1144,9 +1167,10 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   including evictions, in `other_documents` without counting a reviewed run twice.
   Without a current document read, include all retained documents.
   Keep grant accounting unchanged and list all pending tools with `saved_in_this_document` when known.
-  Default to `brief` with up to ten runs, `older`, `report_next`, no earlier summaries and only name, description, state
-  and known document membership on pending tools.
-  In brief chat status, share a 600-character description budget across pending tools with a 28-character minimum per tool.
+  Default to `brief` with up to ten runs, `older`, `report_next`, no earlier summaries and only name, description, state,
+  known document membership and, in chat approval, the known saving build on pending tools.
+  Use compact JSON for brief chat status and share 600 characters across pending descriptions and
+  build labels, allowing at least 28 characters per description.
   Start with ten entries per review history and ten tool changes, plus five recent document changes.
   In brief histories and runs, show 160 characters plus `...` for longer text and at most two notes.
   Mark shortened entries with `cut` and count omitted notes in `notes_more`. Above 20,000 wire characters,

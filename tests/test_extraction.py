@@ -6,13 +6,14 @@ import threading
 import pytest
 
 from revit_harness import discovery, generalize_checks as checks, mcp_server, monitor, run_history
+from revit_harness.build import build_identity
 from tests.fake_model import FAKE_KEY, tool_turn
 from tests.test_after_review import CODE, EXPECT, walls
 from tests.test_grants_and_review import accepting
 from tests.test_late_forms import conversations
 from tests.test_mcp_server import anyio_backend, connect, server
 from tests.test_monitor import APPROVE, REJECT, brief, monitored, reply
-from tests.test_probe import dry_runs
+from tests.test_probe import dry_runs as all_dry_runs
 from tests.test_placement_offsets import placements, MESSAGE
 from tests.test_write_code import ARGS, LEVEL_DELETED, LEVELS_UNCHANGED, call, compiling, level_counts
 
@@ -29,6 +30,11 @@ UNVERIFIED = "It has not been run yet; give expect on its first call."
 def enabled_discovery(monkeypatch):
     # Keep exercising the dormant implementation with its feature switch enabled.
     monkeypatch.setattr(discovery, "DISCOVER_REPEATS", True)
+
+
+def dry_runs(revit):
+    # Count extraction attempts separately from each example's pre-write size check.
+    return [r for r in all_dry_runs(revit) if "harnessNonModel" not in r["code"]]
 
 
 def wall(i):
@@ -71,6 +77,7 @@ async def test_run_history_verified_redacted_bounded(server, level_counts, revit
         receipt = result["execution"]
         row, = rows(host)
         assert row["id"] and row["time"] and row["evidence_id"] == receipt["evidence_id"]
+        assert row["build"] == build_identity()["label"]
         assert row["document_id"] == revit.path_hash and row["label"] == ARGS["name"]
         assert all(row[k] == ARGS[k] for k in ("task", "description", "code"))
         assert [p["value"] for p in row["parameters"]] == ["L", 2] and row["uses"] == {}
@@ -153,7 +160,8 @@ async def test_history_size_limit_keeps_write(monitored, walls, monkeypatch, siz
 
     def padded(*args):
         row = example(*args)
-        row["code"] += "x" * (size - len(json.dumps(row, separators=(",", ":"))))
+        stored = dict(row, build=build_identity()["label"])
+        row["code"] += "x" * (size - len(json.dumps(stored, separators=(",", ":"))))
         return row
 
     monkeypatch.setattr(run_history, "example", padded)
@@ -258,6 +266,10 @@ async def test_matching_writes_extract_after_reply(monitored, walls, model, monk
         first = await call(client, "code", **wall(1))
         one, = rows(host)
         assert not model.requests and first["execution"]["success"]
+        # Keep a legacy example through comparison, publication and the extracted_as rewrite.
+        await idle(host)
+        del one["build"]
+        history(host).write_text(json.dumps(one) + "\n", encoding="utf-8")
         model.turns.extend([reply(match=one["id"], why="Same wall operation."), extract(), reply(**APPROVE)])
         try:
             second = await asyncio.wait_for(call(client, "code", **wall(2), single_use=False), 3)
@@ -269,6 +281,7 @@ async def test_matching_writes_extract_after_reply(monitored, walls, model, monk
             release.set()
         await idle(host)
         examples = rows(host)
+        assert "build" not in examples[0] and examples[1]["build"] == build_identity()["label"]
         ids = [r["id"] for r in examples]
         assert all(r["extracted_as"] == NAME for r in examples)
         compare, writer, review = model.requests
@@ -641,6 +654,8 @@ async def test_extraction_repair_and_cleanup(monitored, walls, model, monkeypatc
         run = port.dry_run_code
 
         async def lost(*args):
+            if "harnessNonModel" in args[0]:
+                return await run(*args)
             return {**await run(*args), "rolled_back": False}
 
         monkeypatch.setattr(port, "dry_run_code", lost)

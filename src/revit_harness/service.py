@@ -1104,6 +1104,8 @@ class Service:
             result["text"] += "\n" + receipt["code"] + "\n" + helpers.label(receipt["uses"])
         if added := receipt.pop("uses_added", None):
             result["uses_added"] = added
+        if fixed := receipt.pop("auto_fixed", None):
+            result["auto_fixed"] = fixed
         value = line_json(receipt.get("result"))
         if len(value) > PROBE_RESULT_CHARS:
             receipt["result"] = json_preview(value, PROBE_RESULT_CHARS - 2)
@@ -1124,6 +1126,8 @@ class Service:
             result.setdefault("card", prepared)
             if added := prepared["spec"].get("uses_added"):
                 result["uses_added"] = added
+            if fixed := prepared["spec"].get("auto_fixed"):
+                result["auto_fixed"] = fixed
         return result
 
     def read_only_pack(self, tool, params=None):

@@ -12,7 +12,7 @@ example: |-
   name: place_beam
   parameters: [{name: x1, type: double}, {name: x2, type: double}, {name: levelName, type: string}]
   rows:
-    - {x1: 0, x2: 6000, levelName: F2}
+    - {x1: 0, x2: 6000, levelName: F2, set: {ALL_MODEL_MARK: B201}}
     - {x1: 6000, x2: 12000, levelName: F2}
     - {x1: 12000, x2: 18000, levelName: F2}
   code: |

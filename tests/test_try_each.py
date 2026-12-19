@@ -96,7 +96,7 @@ async def test_loop_counts_hosting_without_post_commit_reads(server, compiling, 
         del args["expect"]
     async with connect(server(), accepting([])) as client:
         result = await call(client, "code", **args)
-        assert result["state"] == "answered" and len(state["writes"]) == 1
+        assert result["state"] == ("answered" if expect else "check") and len(state["writes"]) == 1
         assert not state["reads"]
         calls = [r["params"]["code"] for r in revit.requests if r["method"] == "send_code_to_revit"]
         assert "MakeLevels" in calls[-1]
@@ -257,7 +257,7 @@ async def test_no_expect_switch_on_post_commit_read_preserves_receipt(server, co
     revit.handler = switch
     async with connect(server(), accepting([])) as client:
         result = await call(client, "code", **{k: v for k, v in LOOP.items() if k != "expect"})
-        assert result["state"] == "answered" and result["created_unverified"], result["text"]
+        assert result["state"] == "check" and result["created_unverified"], result["text"]
         assert len((await call(client, "state"))["repairs"]) == 2
 
 
@@ -339,6 +339,7 @@ async def test_repairs_require_same_connection_success_or_reason(server, compili
         for mode in ("brief", "full"):
             status = await call(client, "status", report=mode)
             assert status["repairs_open"] == 0
+            assert a["build"] == b["build"] == status["build"]["label"]
             assert status["unattended_report"]["repairs"] == [dict(a, outcome="repaired"),
                                                                dict(b, outcome="abandoned", reason=reason)]
 

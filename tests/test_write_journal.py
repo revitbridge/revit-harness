@@ -201,7 +201,7 @@ async def test_floor_dependants_run_first(monitored, model, walls, monkeypatch, 
 
 
 @pytest.mark.parametrize("grant", [False, True])
-async def test_no_expect_reviews_first_and_measures(monitored, model, revit, grant):
+async def test_no_expect_runs_first_and_measures(monitored, model, revit, grant):
     doc = Model(revit)
     host = monitored()
     if grant:
@@ -213,11 +213,200 @@ async def test_no_expect_reviews_first_and_measures(monitored, model, revit, gra
         done = await call(client, "code", **{k: v for k, v in PLACE.items() if k != "expect"})
         if not grant:
             done = await call(client, "confirm", **unattended_card(done), **AUTO)
-        assert done.get("monitor_reviewed") and done["review_first_because"] == "expect_missing", done
-        assert not dry_runs(revit) and doc.reads[0][0] == "baseline"
+        assert done.get("monitor") == "after" and done["state"] == "done", done
+        assert "no check was defined" not in done["text"]
+        assert done["nothing_removed"] and done["nothing_moved"]
+        assert len(dry_runs(revit)) == 1 and doc.reads[0][0] == "baseline"
         for row in (done, (await call(client, "status"))["unattended_report"]["runs"][-1]):
             assert row["expect_missing"] is True
             assert row["counts_measured"] == {"OST_Doors": 1, "OST_Walls": 0}
+
+
+@pytest.mark.parametrize("remove", [True, False])
+async def test_no_expect_changes_need_check(monitored, model, revit, remove):
+    doc = Model(revit)
+    doc.edit(**(dict(deleted=[41]) if remove else dict(modified=[[*WALL[:3], END]])))
+    host = monitored()
+    host.grants.add("*")
+    model.turns.append(reply(**APPROVE))
+    async with connect(host, accepting([])) as client:
+        done = await call(client, "code", task="Update the wall", code=EDIT["code"])
+        assert done["state"] == "check" and "no check was defined" not in done["text"], done
+        assert done["nothing_moved"] is remove and done["nothing_removed"] is not remove
+        assert done["counts_measured"] == {"OST_Walls": -int(remove)}
+        if remove:
+            assert done["review_first_because"] == "deleted" and done["monitor_reviewed"]
+        else:
+            assert done["monitor"] == "after"
+
+
+def measured_categories(monkeypatch, host, categories):
+    port = host.h.ports.revit
+    original = port.dry_run_code
+
+    async def dry(*args):
+        reply = await original(*args)
+        reply["changes"]["added"] = dict(count=sum(categories.values()), by_category=categories)
+        reply["result"]["NonModel"] = ["OST_TextNotes", "OST_Levels"]
+        return reply
+
+    monkeypatch.setattr(port, "dry_run_code", dry)
+
+
+@pytest.mark.parametrize("review_first,expect", [(True, True), (False, True), (False, False)])
+async def test_use_rows_before_review(monitored, model, revit, monkeypatch, review_first, expect):
+    doc = Model(revit)
+    host = monitored(review_first=review_first)
+    host.grants.add("*")
+    measured_categories(monkeypatch, host, {"OST_SketchLines": 20, "OST_Levels": 7, "OST_Rooms": 5})
+    async with connect(host, accepting([])) as client:
+        for n in (1, 2):
+            result = await call(client, "code", task="Place rooms", code=PLACE["code"], single_body=True,
+                                context="Only a loop works.", **({"expect": PLACE["expect"]} if expect else {}))
+            assert result.get("code") == "use_rows" and result["status"] == 422, result
+            assert result["text"] == "This code creates 5 OST_Rooms. Send them as one element table."
+            assert result["tool"]["name"] == "create_room" and result["call"]["tool"] == "create_room"
+            fields = result["tool"]["fields"]
+            assert dict(name="level_name", type="string", required=True) in fields
+            assert dict(name="set", type="object", required=False) in fields
+            assert set(result["call"]["rows"][0]) >= {"level_name", "x", "y"}
+            assert "ONE element" in result["or_write"] and "5,000" in result["next"]
+            assert len(dry_runs(revit)) == n and not doc.reads and not model.requests
+
+
+@pytest.mark.parametrize("category", ["OST_Levels", "OST_Grids", "OST_Views", "OST_Materials", "(types)"])
+async def test_single_body_only_fixed_categories(server, revit, monkeypatch, category):
+    doc = Model(revit)
+    host = server()
+    counts = {"OST_TextNotes": 12, "OST_Constraints": 8, "OST_Dimensions": 15, "OST_Walls": 4, category: 6}
+    measured_categories(monkeypatch, host, counts)
+    async with connect(host, accepting([])) as client:
+        args = dict(task="Create elements", code=PLACE["code"])
+        refused = await call(client, "code", **args)
+        assert refused.get("code") == "use_rows" and category in refused["text"] and not doc.reads, refused
+        allowed = await call(client, "code", single_body=True, **args)
+        assert "execution" in allowed, allowed
+
+
+async def test_use_rows_suggests_saved_category(server, revit, monkeypatch):
+    from tests.test_element_rows import LEVEL, Rows
+    doc = Rows(revit)
+    doc.category = "OST_Furniture"
+    host = server()
+    measured_categories(monkeypatch, host, {doc.category: 10})
+    async with connect(host, accepting([])) as client:
+        made = await call(client, "code", **LEVEL)
+        assert made["tool"] == LEVEL["name"]
+        denied = await call(client, "code", task="Place items", code=PLACE["code"])
+        assert denied.get("code") == "use_rows" and denied["tool"]["name"] == made["tool"], denied
+        assert "height" in denied["call"]["rows"][0]
+
+
+@pytest.mark.parametrize("measurement", ["unavailable", "switched"])
+async def test_use_rows_without_dry_run_rolls_back_inside_write(server, revit, monkeypatch, measurement):
+    host = server()
+    async def switched(*args):
+        return dict(success=True, rolled_back=True, result=dict(Changed=True, HarnessDocument="other"),
+                    changes=dict(added=0, modified=0, deleted=0))
+
+    monkeypatch.setattr(host.h.ports.revit, "dry_run_code", None if measurement == "unavailable" else switched)
+    original = revit.handler
+    writes = []
+
+    def handle(request):
+        code = request.get("params", {}).get("code", "")
+        if request["method"] == "send_code_to_revit" and "LabelMarker" in code:
+            writes.append(code)
+            if "HarnessRowLimit" in code and "RollBack()" in code:
+                return revit.code_result(request["id"], dict(HarnessRowLimit="OST_Walls", Count=7, RolledBack=True))
+        return original(request)
+
+    revit.handler = handle
+    async with connect(host, accepting([])) as client:
+        result = await call(client, "code", task="Place walls", code=PLACE["code"])
+        assert result.get("code") == "use_rows" and result["tool"]["name"] == "create_wall", result
+        example, = result["call"]["rows"]
+        assert example["level_name"] and example["start_x"] != example["end_x"]
+        assert result["status"] == 422 and len(writes) == 1 and "SubTransaction" in writes[0]
+
+
+def test_subtransaction_counts_new_ids_before_commit(tmp_path):
+    from revit_harness.loop_results import guarded_additions
+    from tests.test_helpers import compile_standins
+    from tests.test_element_source import PRELUDE
+
+    body = guarded_additions("""
+document.Items.RemoveAt(0);
+for (int i=1; i<=count; i++) document.Items.Add(new Element(i));
+for (int i=10; i<18; i++) document.Items.Add(new Element(i, BuiltInCategory.OST_Constraints));
+return count;""")
+    compile_standins(tmp_path, PRELUDE + """
+var doc = new Document();
+var denied = JsonSerializer.SerializeToElement(Execute(doc, 5));
+if (denied.GetProperty("HarnessRowLimit").GetString() != "OST_Walls" || doc.Items.Count != 1)
+    throw new Exception("Must count additions independently of deletions and roll back.");
+var allowed = JsonSerializer.SerializeToElement(Execute(doc, 4));
+if (allowed.GetProperty("Value").GetInt32() != 4 || doc.Items.Count != 12)
+    throw new Exception("Must ignore dependants and commit.");
+object Execute(Document document, int count) {
+""" + body + """
+}
+enum BuiltInCategory { OST_Walls, OST_Constraints }
+enum CategoryType { Model }
+record ElementId(long Value);
+record Category(ElementId Id) { public CategoryType CategoryType => CategoryType.Model; }
+class Element {
+    public ElementId Id;
+    public Category Category;
+    public Element(long id, BuiltInCategory c=BuiltInCategory.OST_Walls) { Id=new(id); Category=new(new((int)c)); }
+}
+class ElementType : Element { public ElementType() : base(-1) {} }
+class Document {
+    public List<Element> Items = new() { new Element(99) };
+    public Element GetElement(ElementId id) => Items.Single(x => x.Id == id);
+}
+record ElementIsElementTypeFilter(bool Invert=false);
+record LogicalOrFilter(object A, object B);
+class FilteredElementCollector : IDisposable {
+    Document doc;
+    public FilteredElementCollector(Document d) => doc = d;
+    public void WherePasses(object filter) {}
+    public IEnumerator<ElementId> GetElementIdIterator() => doc.Items.Select(e=>e.Id).GetEnumerator();
+    public void Dispose() {}
+}
+enum TransactionStatus { Started, Committed, RolledBack }
+class SubTransaction : IDisposable {
+    Document doc;
+    List<Element> items;
+    public SubTransaction(Document d) { doc = d; items = new(doc.Items); }
+    public TransactionStatus Start() => TransactionStatus.Started;
+    public TransactionStatus Commit() => TransactionStatus.Committed;
+    public TransactionStatus RollBack() { doc.Items = items; return TransactionStatus.RolledBack; }
+    public void Dispose() {}
+}
+""")
+
+
+async def test_no_expect_without_journal_cannot_pass(server, revit):
+    async with connect(server(), accepting([])) as client:
+        result = await call(client, "code", task="Place walls", code=PLACE["code"])
+        assert result["state"] == "check" and result["counts_measured"] is None
+        assert not result["nothing_moved"] and not result["nothing_removed"]
+
+
+async def test_table_limits_and_set_in_guidance(server):
+    async with connect(server()) as client:
+        instructions = (await client.initialize()).instructions
+        tools = {t.name: t for t in (await client.list_tools()).tools}
+        rules = (await call(client, "tools", kind="guides", names=["planning", "code"]))["tools"]
+        guide = {t["name"]: t for t in rules}
+        text = ("Five or more of one kind go as an element table: a tool with rows (1 to 500) or rows_from "
+                "(up to 5,000). Each row may carry set: {parameter: value}. Code that creates them in its own loop is refused.")
+        assert text in instructions and len(instructions) < 2500
+        assert text in guide["planning"]["rules"] and "set:" in guide["code"]["example"]
+        for where in (instructions, tools["harness_code"].description):
+            assert "rows: 1 to 500; rows_from: up to 5,000 generated rows." in where
+        assert "single_body" in tools["harness_code"].input_schema["properties"]
 
 
 @pytest.mark.parametrize("considered", [None, ["short"], ["a: x"], [""]])
@@ -256,7 +445,7 @@ async def test_prior_review_is_per_identity(monitored, walls, model, conversatio
         await state.after.wait(2)
         same = await call(client, "code", **dict(CODE, name="renamed"))
         assert same["monitor_reviewed"] and same["review_first_because"] == "prior_review"
-        assert len(dry_runs(walls)) == 2
+        assert len(dry_runs(walls)) == 3  # Two qualifications, one size check.
 
 
 async def test_mark_capacity_keeps_tracking_known_ids(server, revit, monkeypatch):

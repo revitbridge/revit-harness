@@ -726,9 +726,11 @@ tool does not fit. For `prepare: true` or `replaces`, supply both a description
 and `expect`. Omit the name for an extension with `replaces`.
 
 Chat `harness_code` accepts up to 12 expectations. Under autonomy or a
-wide grant, a run-once write without them goes to review first. Its reply
-includes `expect_missing: true` and `counts_measured`, the signed changes
-by category, or null without a complete journal. Only submissions with
+wide grant, a run-once write without them can run before review if the
+dry run shows no deletion and the other safety checks pass. Its reply includes
+`expect_missing: true` and `counts_measured`, the signed changes by category,
+or null without a complete journal. Check `nothing_removed` and `nothing_moved`.
+Both must pass for `done`. Otherwise the result is `check`. Only submissions with
 `expect` can queue a background rewrite. Writing user tool calls still need
 `expect` under those grants. The planner and direct `--no-chat-approval`
 protocol keep their original field requirements.
@@ -753,7 +755,10 @@ Background discovery is off. The earlier `compare` and `extract` path, including
 `next_tools`, `tool_changes` and cross-document `verified: false`, is dormant.
 The owner can disable parameterization with `mcp --no-generalize`.
 
-Split creation by kind of element. Send one table with the values that vary.
+Split creation by kind of element. Five or more of one kind require a table.
+The `use_rows` error shows a matching tool and a sample call when available.
+Only levels, grid arrays, views, materials and element types can use
+`single_body: true` with a confirming dry run.
 
 ```json
 {"tool":"create_level","rows":[{"name":"L2","elevation":3000},{"name":"L3","elevation":6000}]}
@@ -762,6 +767,15 @@ Split creation by kind of element. Send one table with the values that vary.
 Use `rows` for 1 to 500 objects. For regular layouts use `rows_from` with
 `each`, consecutive `pairs`, constants in `with`, `skip` matches and `plus` rows.
 Check the count and the first and last rows in the reply. The limit is 5,000.
+Use `set` on a row to write instance parameters in its sub-transaction.
+Return the created element or its ID from a user function that accepts these values.
+Lengths use millimetres and other numeric quantities use Revit internal units.
+Supply IDs by name with `{"level":"L1"}`, `{"material":"Oak"}` or `{"type":"A"}`.
+
+```json
+{"tool":"create_room","rows":[{"level_name":"L1","x":2000,"y":2000,"set":{"编号":"101","名称":"办公室","楼板面层":"地毯"}}]}
+```
+
 Door and window rows can give x, y and level_name. HostWallAt finds a wall
 within 1 mm and reports a missing or ambiguous host on that row.
 
@@ -774,6 +788,10 @@ Each row has its own sub-transaction. Check `failed`, `ids`, `counts` and
 the five flags in the reply. Repair failed rows and investigate `check`
 before continuing. Repeated creators in `calls` also use the table path.
 The owner can use `mcp --no-code` to omit code submission.
+
+For known compiler errors the harness adds a hint or corrects the reported
+tokens and compiles once more. Inspect `auto_fixed` for corrections. A failed
+retry includes the original code and both lists of diagnostics.
 
 Use run-once code for other work, such as editing parameters or renaming levels.
 Explain in context why several kinds cannot use separate functions.
@@ -1626,6 +1644,16 @@ an ID for the pending work and session usage totals, or no arguments for
 model routing, key availability, Revit reachability and the confirmation
 mode. A busy session returns status 409 and code `turn_in_progress`.
 
+With chat approval, `harness_status.build` gives the installed package version,
+seven-digit Git commit when available, test tag and display label. Set
+`REVIT_HARNESS_BUILD_TAG` before starting the harness to identify an uncommitted
+build or a wheel (1-40 ASCII letters, digits or `._/-`). Otherwise the label is
+the matching `test/` tag, `package+commit` or just the package version.
+The harness reads this once per process. History, trace, batch evidence and
+report rows carry the label as `build`. Older rows without a label have
+unknown provenance. Pending tools retain the saving build in
+`harness/new_tools.json` and show it in chat approval when known.
+
 The default `report: 'brief'` returns up to ten recent runs and an `older`
 count. Pending tools show their name, description, state and, when known,
 `saved_in_this_document`. Each of `agent_reviewed`, `chat_approved`,
@@ -1881,14 +1909,14 @@ next review to finish before that write.
 Before measuring a change, the harness checks that the add-in advertises
 `features.document_changes: true` and returns a valid `get_document_state`
 header for the document. Otherwise the monitor reviews the card first
-with `review_first_because: "no_change_journal"`. The harness skips the dry
-run and can measure a later card when the watcher is available again.
+with `review_first_because: "no_change_journal"`. The separate category limit
+on written code still applies.
 
 The harness dry-runs the exact change and verifies rollback. It permits
 modifications and unchanged counts. Deletions require review first.
-Additions must match the model categories and counts in `expect`.
+When supplied, `expect` must match the model categories and counts added.
 The harness ignores identified dependants such as sketch lines and constraints
-unless explicitly counted. Without a category breakdown, the total must
+unless explicitly counted. With `expect` but no category breakdown, the total must
 equal the sum of expected additions. Surplus or unexpected model additions
 give `unexpected_additions`. A dry-run exception gives
 `dry_run_failed` and sends the card to review first. An unconfirmed

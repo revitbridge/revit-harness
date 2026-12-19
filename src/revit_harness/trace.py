@@ -15,6 +15,7 @@ from pathlib import Path
 from statistics import median
 
 from revit_harness import ports
+from revit_harness.build import build_identity
 from revit_harness.config_file import is_secret_key
 from revit_harness.llm import REASONING_TEXT_CHARS, _count as llm_count, clean_surrogates
 
@@ -221,6 +222,10 @@ class CallTrace(ports.MemoryCallLog):
             self.number = max((int(p.stem) for p in directory.glob("*.json")
                                if p.stem.isascii() and p.stem.isdecimal() and len(p.stem) <= 12), default=0)
 
+    def _write_row(self, out, row):
+        row = dict(row, build=build_identity()["label"])
+        out.write(json.dumps(self.redactor.clean(row), ensure_ascii=False) + "\n")
+
     def record_call(self, *, failed=False, reasoning=None, finish=None, cut=False, monitor=None, **fields):
         with self._record_lock:
             super().record_call(**fields)
@@ -246,11 +251,11 @@ class CallTrace(ports.MemoryCallLog):
             row["time"] = datetime.now(timezone.utc).isoformat()
             try:
                 with self.path.open("a", encoding="utf-8") as out:
-                    out.write(json.dumps(self.redactor.clean(row), ensure_ascii=False) + "\n")
+                    self._write_row(out, row)
                     if row.get("kind") in ("generalize", "extract"):
                         timing = {"event": "timing", "kind": row["kind"], "role": row["role"],
                                   "ms": {"total": row["ms"]}, "route": self.route}
-                        out.write(json.dumps(timing) + "\n")
+                        self._write_row(out, timing)
             except OSError as exc:
                 self._unwritten(exc)
 
@@ -289,7 +294,7 @@ class CallTrace(ports.MemoryCallLog):
                 row["route"] = self.route
             try:
                 with self.path.open("a", encoding="utf-8") as out:
-                    out.write(json.dumps(row) + "\n")
+                    self._write_row(out, row)
             except OSError as exc:
                 self._unwritten(exc)
 
@@ -308,6 +313,7 @@ class CallTrace(ports.MemoryCallLog):
                     data["tool_calls"] = calls
                 if details:
                     data.update(details)
+                data["build"] = build_identity()["label"]
                 json.dump(self.redactor.clean(data), out, ensure_ascii=False)
         except OSError as exc:
             self._unwritten(exc)

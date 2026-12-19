@@ -29,6 +29,7 @@ from revit_harness import (
 )
 from revit_harness.approval import _prompt_field, _prompt_redact, approval_prompt
 from revit_harness.batch_results import BATCH_ENTRY_CHARS, BATCH_RESULT_CHARS
+from revit_harness.build import build_identity
 from revit_harness.call_timing import Activity, activity, call_times, entry_timing, phase, set_stage, timed
 from revit_harness.clients import MONITOR_REVIEW, RUN_FIRST_NOTICE, ClientAdapter, adapter_for
 from revit_harness.config_file import ConfigError
@@ -100,12 +101,12 @@ ASK_TOOLS = ("Ask the designer which tools to keep, discard or accept for fresh 
              "Relay their choices with review_ticket and designer_reply in harness_review_tools. "
              "Without an answer, leave them pending.")
 CHAT_APPROVAL = (
-    "2. Approval. Call harness_confirm on ready cards. On autonomy_ready use designer_decision autonomy. "
-    "Under autonomy, built-in creating tools can skip review for up to 500 writes between reviews without spending the grant. "
-    "Unattended, ask nothing. Use stated defaults or choose and report every assumption. "
-    "Only in ask mode, show ask_in_chat text and ask_options, wait and never answer for the designer. "
-    "Then pass session_id, card_id, designer_reply verbatim and designer_decision to harness_confirm. "
-    "Decline with harness_decline. Answer forms via harness_answer, asking only in ask mode. " + REPORT_NEXT + "\n"
+    "2. Approval. harness_confirm ready cards. For autonomy_ready use designer_decision autonomy. "
+    "Autonomous built-in creating tools may skip review and grant charges for 500 writes. "
+    "Unattended, ask nothing. Use defaults or choose and report every assumption. "
+    "In ask mode show ask_in_chat text and ask_options, wait and never answer for the designer. "
+    "Pass session_id, card_id, verbatim designer_reply and designer_decision to harness_confirm. "
+    "Decline via harness_decline. Forms use harness_answer. " + REPORT_NEXT + "\n"
 )
 DIRECT_INTRO_020 = (
     "revit-harness runs Revit changes for a designer; each change is a card a person approves. Follow this "
@@ -146,28 +147,27 @@ INSTRUCTIONS_020 = DIRECT_ROUTING + DIRECT_APPROVAL + DIRECT_REVIEW_AND_CODE + (
 GUIDE_ADVICE = 'Before geometry edits or creation, call harness_tools with names: ["reference-geometry"].'
 LOOP_ADVICE = ("Split the task by kind of element. Send one kind per call: the tool and a rows table with "
                "what varies (type, position, levels).")
+TABLE_ADVICE = ("Five or more of one kind go as an element table: a tool with rows (1 to 500) or rows_from "
+                "(up to 5,000). Each row may carry set: {parameter: value}. Code that creates them in its own loop is refused.")
 COORDINATE_HINT = ("These values look like coordinates typed from the model, so derive them from the elements "
                    'as shown by harness_tools with names: ["reference-geometry"].')
 DROPPED_HINT = "This card drops a check that failed earlier for the same tool, so explain why in the code and description."
 PREVIOUS_FAILURE_NEXT = ("An earlier run of this tool failed its check and its changes are still in the model "
                          "unless they were removed. Probe for what it left before running again.")
 INSTRUCTIONS = (
-    "If the first tool call returns mode_notice, retry after answering. "
-    "Answer once with harness_mode, mode (unattended or ask) and mode_ticket.\n"
-) + ROUTING_START + (
-    "Group lookups and reads. "
-    "Timing in the planning guide and harness_state. "
-    + LOOP_ADVICE + " If no tool fits, use harness_code. "
-    "Use harness_request only for unmapped sentences. "
+    "On first tool call mode_notice, retry after answering. Answer once via harness_mode with mode (unattended or ask) and mode_ticket.\n"
+    "1. Routing. harness_tools lists tools and parameters. Use harness_call. List inferred inputs in derived, never as stated. "
+    "Batch 1-50 built-in reads with explicit targets in calls. "
+    + LOOP_ADVICE + " " + TABLE_ADVICE + " " + element_rows.LIMITS + " If needed use harness_code. "
+    "Use harness_request only for unmapped sentences. See the planning guide for timing. "
 ) + NO_RETRY + ROUTING_END + CHAT_APPROVAL + (
-    "3. agent_review_required. If tool, values and elements match the request, call harness_confirm with "
-    "session_id, card_id, review \"approve\" and a review_reason. Else call harness_decline and say why.\n"
-    "4. Written code. " + GUIDE_ADVICE + " End the C# method body with return. Only document and parameters "
-    "are in scope in an open transaction. considered is optional.\n"
+    "3. agent_review_required. For matching tool, values and elements use harness_confirm with "
+    "session_id, card_id, review \"approve\" and a review_reason. Else harness_decline and explain.\n"
+    "4. " + GUIDE_ADVICE + " C# method body in transaction with document and parameters. End with return. considered is optional.\n"
     "5. End of task. Before you report the task as done, read harness_state.repairs and repair or abandon each item. "
     "For new_tools call harness_review_tools once. "
     "Leave tools pending unattended or without a designer reply. "
-    "List each change you approved by review and why. "
+    "List reviewed approvals and reasons. "
     "Report the harness's results and checks in text and do not write scripts or render images, "
     "plots or files to illustrate or re-check them unless the designer asks.\n"
     "6. Results. Report element ids, use declared units and do not invent values. Follow next."
@@ -260,7 +260,7 @@ EXPECT_USAGE = ("For written code and writing user tools, include expect under c
                 "for every change and under autonomy. Every replaces needs expect. A background rewrite is queued "
                 "only with expect. Built-ins ignore it. " + EXPECT_HELP)
 CODE_EXPECT_USAGE = ("Required for prepare and replaces. Under autonomy or a conversation or project grant, "
-                     "omitting expect on a run-once write requires review first and returns counts_measured. "
+                     "omitting expect on a run-once write returns counts_measured, nothing_removed and nothing_moved. "
                      "A background rewrite is queued only with expect. " + EXPECT_HELP.replace("1-5", "1-12"))
 CONSIDERED_HELP = ("Optional list of strings. If a similar user tool does not fit, give a non-empty reason "
                    "in considered. No special format is needed.")
@@ -541,14 +541,17 @@ def brief_status(result):
             shorten(row)
     for row in report["runs"]:
         shorten(row)
+    separators = (",", ":") if "build" in result else None
     for limit in (BRIEF_RUNS, 5, 2):
         for key in (*REVIEW_HISTORIES, "tool_changes"):
             newest(result, key, limit)
         newest(report, "runs", limit)
         newest(document, "recent_changes", min(5, limit))
-        if len(line_json(result)) <= 20_000:
-            return
+        text = line_json(result, separators=separators)
+        if len(text) <= 20_000:
+            return text
     result["brief_overflow"] = True
+    return line_json(result, separators=separators)
 
 
 class HostReview(dict):
@@ -624,7 +627,7 @@ class ActionHistory:
     builtin_derived: int = 0
 
     def summarize(self, seq, row):
-        keys = ("time", "tool", "label", "task", "success", "batch", "class", "choice", "text", "document_id")
+        keys = ("time", "build", "tool", "label", "task", "success", "batch", "class", "choice", "text", "document_id")
         summary = {key: row[key] for key in keys if key in row}
         self.earlier.append((seq, summary))
         self.earlier_chars += len(line_json(summary)) + 2
@@ -835,6 +838,8 @@ class ApprovalConversation:
         return result, other
 
     def record_action(self, row, interval=None, *, created_ids=()):
+        if self.host is None or self.host.chat_approval:
+            row.setdefault("build", build_identity()["label"])
         if self.mode.name == "unattended" or row["confirmed_by"] == AUTONOMY_IDENTITY:
             row["unattended"] = True
         self.unattended_count += 1
@@ -1185,6 +1190,7 @@ class Code(Arguments):
 
 
 class ChatSave(Code):
+    single_body: bool = False
     considered: list[str] = Field(default_factory=list)
     expect: CodeExpectations = Field(default_factory=list)
 
@@ -1498,8 +1504,12 @@ MODE_FIELDS = {"mode": {"enum": ["unsettled", "ask", "unattended"]},
 REMAINING = {key: {"type": "integer", "minimum": 0} for key in ("grant_left", "builtin_left")}
 MODE_OFFER = {"mode_notice": {"type": "string", "maxLength": 600}, "mode_ticket": {"type": "string"},
               "mode_pending": {"type": "boolean"}}
+BUILD = {"type": "object", "required": ["package", "commit", "tag", "label"],
+         "properties": {"package": {"type": "string"}, "commit": {"type": ["string", "null"]},
+                        "tag": {"type": ["string", "null"]}, "label": {"type": "string"}}}
 PENDING_TOOLS = {"type": "array", "items": {**TOOL_ROWS["items"], "properties": {
-    **TOOL_ROWS["items"]["properties"], "task": {"type": "string"}, "oversize": {"const": True},
+    **TOOL_ROWS["items"]["properties"], "build": {"type": "string"}, "task": {"type": "string"},
+    "oversize": {"const": True},
     "extracted_from": {**NAMES, "minItems": 2, "maxItems": 2}, "state": BRIEF_TOOL_FIELDS["state"],
     "verified": {"type": "boolean"},
     "scene_default": {"type": "array", "items": {"type": "object", "required": ["name", "line"]}},
@@ -2405,6 +2415,7 @@ class MCPHost:
             if self.chat_approval and model is Call:
                 description = "Use tool with rows or rows_from to create one kind. " + description
             if self.chat_approval and model is Code:
+                description = TABLE_ADVICE + " " + element_rows.LIMITS + " " + description
                 description = description.replace("Every parameter needs a default.", "Only run-once parameters need defaults.")
             if model is Call and not self.chat_approval:
                 description = description.replace("(up to 50)", "(up to 20)")
@@ -2522,8 +2533,10 @@ class MCPHost:
                     if self.run_once_default:
                         runs = report["properties"]["runs"]
                         item = runs["items"]
-                        props["unattended_report"]["properties"]["runs"] = {**runs, "items": {**item,
-                            "properties": {**item["properties"], **JOURNAL_FIELDS, **MEASURED_FIELDS}}}
+                        fields = {**item["properties"], **JOURNAL_FIELDS, **MEASURED_FIELDS}
+                        if self.chat_approval:
+                            fields["build"] = {"type": "string"}
+                        props["unattended_report"]["properties"]["runs"] = {**runs, "items": {**item, "properties": fields}}
             if self.chat_approval and model is not Tools:
                 props["revit_dialog"] = {"type": ["object", "null"]}
             if self.chat_approval and model in (Call, Code, ChatConfirm):
@@ -2557,6 +2570,11 @@ class MCPHost:
                                  **rows["properties"], "rewrite": {"type": "object"}}}})
             if self.chat_approval and model is Status:
                 report = props["unattended_report"]
+                props["build"] = BUILD
+                brief_tools = {**BRIEF_TOOLS, "items": {**BRIEF_TOOLS["items"],
+                               "properties": {**BRIEF_TOOL_FIELDS, "build": {"type": "string"}}}}
+                report["then"] = {**report["then"], "properties": {**report["then"]["properties"],
+                                                                   "tools_to_review": brief_tools}}
                 props.update(REMAINING)
                 props["repairs_open"] = {"type": "integer", "minimum": 0}
                 props.update(tools_to_review=PENDING_TOOLS, tool_reviews={"type": "array", "items": {"type": "object"}},
@@ -2570,6 +2588,8 @@ class MCPHost:
                     if key in props:
                         item = props[key]["items"]
                         fields = {**item.get("properties", {}), "document_id": {"type": "string"}, **BRIEF_FIELDS}
+                        if self.chat_approval:
+                            fields["build"] = {"type": "string"}
                         props[key] = {**props[key], "items": {**item, "properties": fields}}
                         props[key + "_older"] = {"type": "integer", "minimum": 1}
                 item = props["tools_to_review"]["items"]
@@ -2650,12 +2670,17 @@ class MCPHost:
                              first={"type": "object"}, last={"type": "object"}, save_error={"type": "string"})
                 for key in ("rows_ok", "count_ok", "nothing_moved", "nothing_removed", "verified", "verifier", "looped"):
                     props[key] = {"type": "boolean"}
+                if model in (Code, ChatConfirm):
+                    props.update(tool={"type": ["string", "object"]}, call={"type": "object"},
+                                 or_write={"type": "string"}, auto_fixed={"type": "array", "items": {"type": "string"}})
                 if model in (Code, Call):
                     schema["properties"].update(rows={"type": "array", "minItems": 1, "maxItems": 500,
                         "items": {"type": "object"}, "description": "One object per element of the same kind. With rows omit expect."},
                         rows_from={"type": "object", "description": "Instead of rows, expand each, consecutive pairs "
                                    "(fields and along), with constants, skip matches and plus whole rows. Up to 5000, omit expect."})
                     if model is Code:
+                        schema["properties"]["single_body"] = {"type": "boolean", "description":
+                            "Only for levels, grid arrays, views, materials or element types."}
                         schema["properties"]["verify"] = {"type": "string", "description":
                             "Optional bool method body with row (PascalCase properties) and Element element."}
                 scheduling = CodeSchedule if model is Code else Schedule
@@ -2812,14 +2837,14 @@ class MCPHost:
                 result["state_seq"] = state.board.seq
             if result is not None and (state.board or params.name == "harness_status"):
                 if params.name == "harness_status" and "report_next" in result.get("unattended_report", {}):
-                    brief_status(result)
+                    return self.response(result, text=brief_status(result))
                 return self.response(result)
             return reply
 
     @staticmethod
-    def response(result):
+    def response(result, *, text=None):
         return types.CallToolResult(structured_content=result, is_error=result.get("state") == "error",
-                                    content=[types.TextContent(text=line_json(result))])
+                                    content=[types.TextContent(text=text or line_json(result))])
 
     def runs_once(self, args, prepare=False):
         if self.run_once_default:
@@ -3376,6 +3401,7 @@ class MCPHost:
             if self.chat_approval:
                 if model is Status:
                     result.update(state.mode.status())
+                    result["build"] = build_identity()
                 if state.mode.name == "unsettled":
                     result.update(mode_pending=True, mode_ticket=state.mode.ticket)
             self.refusal_step(model, result, state)
@@ -4370,6 +4396,8 @@ class MCPHost:
                 success = (result["execution"].get("success") is True if "execution" in result
                            else result["state"] == "answered")
                 action = {"session_id": sid, "success": success}
+                if self.chat_approval:
+                    action["build"] = build_identity()["label"]
                 if not box.get("reported"):
                     action.update(self.redactor.clean({k: receipt[k] for k in REPORT_FIELDS if k in receipt}))
                 if doc := box.get("document_id"):
@@ -4423,6 +4451,8 @@ class MCPHost:
                 self.refund()  # refused before anything was sent to Revit
             sid = getattr(exc, "thread_id", sid)
             result = error_result(sid, exc, self.output)
+            if result["code"] == "use_rows":
+                result.update({k: v for k, v in exc.payload.items() if k in ("tool", "call", "or_write", "next")})
             if isinstance(args, Code) and (added := result["errors"][0].pop("uses_added", None)):
                 result["uses_added"] = added
             if result["code"] in ("invalid_approval_reply", "form_limit"):
@@ -4465,7 +4495,13 @@ class MCPHost:
         raw = card.get("spec", {})
         if raw.get("elements"):
             result["card"] = {**card, "spec": {k: v for k, v in raw.items() if k != "elements"}}
-        if summary := (result.get("execution") or {}).get("element_result"):
+        receipt = result.get("execution") or {}
+        if receipt.get("auto_fixed"):
+            result["auto_fixed"] = receipt["auto_fixed"]
+        if self.chat_approval and receipt.get("expect_missing") and execution_ok(receipt):
+            checks = {k: receipt[k] for k in ("nothing_removed", "nothing_moved")}
+            result.update(checks, state="done" if all(checks.values()) else "check")
+        if summary := receipt.get("element_result"):
             execution = result.pop("execution")
             result.update(summary, evidence_id=execution.get("evidence_id"),
                           text=f"{summary['ok']} of {summary['rows']} rows succeeded.")
@@ -4659,6 +4695,11 @@ class MCPHost:
             if not builtin and tool.name in groups and (len(groups[tool.name]) > 1 or
                                                         tool.code_template.startswith(element_rows.cs.HEADER)):
                 row["overloads"] = [tool_row(p)["parameters"] for p in groups[tool.name]]
+            if self.chat_approval and (tool.name in CREATING_BUILTINS or not builtin and (
+                    (tool.code_template or "").startswith(element_rows.cs.HEADER)
+                    or (getattr(tool, "validator", None) or {}).get("category"))):
+                for params in [row["parameters"], *row.get("overloads", [])]:
+                    params.append(element_rows.SET_FIELD.copy())
             if mixed:
                 row["kind"] = "tool"
             if issue := getattr(tool, "helper_error", None):
@@ -5233,7 +5274,7 @@ class MCPHost:
             key = tool
         else:
             return "not_user_code"
-        if not spec.expect:
+        if not spec.expect and not (isinstance(spec, CodeSpec) and spec.run_once):
             return "expect_missing"
         if tool.casefold() in CAREFUL or not self.grantable(None, tool):
             return "excluded_or_hard_to_undo"
@@ -5359,6 +5400,7 @@ class MCPHost:
         if answer is None and not elements:
             decision = await self.try_after_review(spec, tool, why, sid, structured, scope, fresh, retry, keys)
             if isinstance(decision, str):
+                await after_review.require_table(self, state, spec)
                 state.after.review_first_because[decision] += 1
                 box["monitor_fields"] = {"review_first_because": decision}
             else:
@@ -5625,6 +5667,8 @@ class MCPHost:
             self.check_waiting(sid, proposal, spec, mode, instance)
             pack = None if isinstance(spec, (BatchSpec, OpenViewSpec)) else self.h.ports.revit.pack_for(spec)
             return await self.prompt(spec, pack, structured)
+        if result is None or isinstance(result, Approved):
+            await after_review.require_table(self, state, spec)
         return result
 
     async def _prompt(self, spec, pack, structured, *, preview_sid=None):
@@ -6406,18 +6450,26 @@ class MCPHost:
         if brief:
             self.redactor.add(*self.h.ports.known_secrets())
             # Brief status repeats this list in the report. Reserve room for the journal on each run.
-            limit = max(28, 600 // max(1, len(pending))) if self.chat_approval else 600
-            return [dict(name=row["name"], description=one_line(self.redactor.clean_text(row["description"]), limit),
-                         state=row.get("state", "stored")) for row in pending]
-        listed = [new_tools.review_summary(row, review=review) for row in pending]
-        for row, summary in zip(pending, listed):
-            if row.get("prepared") and await asyncio.to_thread(preparing.unused, self.h.ports.revit, row["name"], [row]):
-                summary["usage"] = "prepared, never run"
-        if self.chat_review(ctx):
+            limit = 600
+            if self.chat_approval:
+                labels = sum(len(r["build"]) for r in pending if isinstance(r.get("build"), str))
+                limit = max(28, (600 - labels) // max(1, len(pending)))
+            listed = [dict(name=row["name"], description=one_line(self.redactor.clean_text(row["description"]), limit),
+                           state=row.get("state", "stored")) for row in pending]
+        else:
+            listed = [new_tools.review_summary(row, review=review) for row in pending]
+            for row, summary in zip(pending, listed):
+                if row.get("prepared") and await asyncio.to_thread(preparing.unused, self.h.ports.revit, row["name"], [row]):
+                    summary["usage"] = "prepared, never run"
+        if not brief and self.chat_review(ctx):
             self.redactor.add(*self.h.ports.known_secrets())
             for row, summary in zip(pending, listed):
                 summary.update(description=one_line(self.redactor.clean_text(row["description"]), 600),
                                task=one_line(self.redactor.clean_text(row.get("task") or ""), 600))
+        if self.chat_approval:
+            for row, summary in zip(pending, listed):
+                if isinstance(row.get("build"), str):
+                    summary["build"] = row["build"]
         return listed
 
     def review_answered(self, rows):

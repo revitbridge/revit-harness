@@ -22,7 +22,7 @@ from revit_bridge.capabilities import (
 from revit_bridge.capabilities.template import CODE, PLACEHOLDER_RE, STRING, Lexer
 from revit_bridge.revit import sandbox
 
-from revit_harness import code_literals, evolution, helpers, monitor, scene_inputs
+from revit_harness import api_hints, code_literals, evolution, helpers, monitor, scene_inputs
 from revit_harness.approval import check_prompt_size
 from revit_harness.cards import (
     CODE_CARD_CHARS, CODE_CARD_LINES, CODE_LINE_CHARS, CODE_PROBE_CHARS, CODE_UNATTENDED_CHARS, DESCRIPTION_LIMIT,
@@ -142,7 +142,8 @@ def arguments(args, *, client=False, infer=False, probe=False, run_once=False, c
     problems = []
     replaces = args.get("replaces") if client else None
     extending = replaces is not None or infer or run_once
-    unknown = [key for key in args if key not in FIELDS and not (client and key in ("replaces", "single_use"))]
+    unknown = [key for key in args if key not in FIELDS and not (client and key in ("replaces", "single_use"))
+               and not (chat and key == "single_body")]
     required = ("task", "code") if probe else REQUIRED
     if chat:
         required = ("task", "code") if run_once or probe else ("task", "code", "name", "description")
@@ -1128,6 +1129,7 @@ class RenderedCode:
     parameters: list[dict]
     values: list
     uses_added: tuple[str, ...] = ()
+    auto_fixed: tuple[str, ...] = ()
 
     @property
     def code(self):
@@ -1324,7 +1326,7 @@ async def _review(request, *, probe=False) -> RenderedCode | ToolOutcome:
     return RenderedCode(source, parameters, values, tuple(request.get("uses_added", ())))
 
 
-async def _compile(rendered: RenderedCode, *, client=False) -> ToolOutcome | None:
+async def _compile(rendered: RenderedCode, *, client=False, repair=None, regions=None) -> ToolOutcome | None:
     checker = code_checker(current().revit)
     if checker is None:
         return refused("unsupported_addin", CANNOT_COMPILE)
@@ -1355,7 +1357,19 @@ async def _compile(rendered: RenderedCode, *, client=False) -> ToolOutcome | Non
         write = "harness_code" if client else "write_code"
         message = (f"Base helper {defect} failed to compile. This is a harness defect." if defect else
                    f"The code does not compile. Fix it and call {write} again.")
-        return refused("compile_failed", message, diagnostics=[_diagnostic(d) for d in rows[:MAX_DIAGNOSTICS]],
+        diagnostics = []
+        work = generalization.get()
+        apply_hints = client and not (work and work.host.chat_opt_out)
+        for row in rows[:MAX_DIAGNOSTICS]:
+            hint = api_hints.action(row) if apply_hints else None
+            if isinstance(hint, str):
+                diagnostics.append(dict(id=row["id"], line=row.get("line"), column=row.get("column"),
+                                        message=_diagnostic(row), hint=hint))
+            else:
+                diagnostics.append(_diagnostic(row))
+        if repair and apply_hints:
+            await asyncio.to_thread(repair.locate, source.body, rows, regions)
+        return refused("compile_failed", message, diagnostics=diagnostics,
                        hints=hints, **({"in_helper": defect} if defect else {}),
                        **({"missing_helpers": missing} if missing else {}))
 
@@ -1366,12 +1380,16 @@ async def prepare_probe(args) -> RenderedCode | ToolOutcome:
                                       client=True, probe=True)
     if problem := _check_request(args, probe=True):
         return problem
+    repair = api_hints.Repair(args)
     for attempt in range(2):
         rendered = await _review(request, probe=True)
-        failure = rendered if isinstance(rendered, ToolOutcome) else await _compile(rendered, client=True)
-        if attempt or not retry_helpers(request, args.get("uses", []), failure):
+        failure = rendered if isinstance(rendered, ToolOutcome) else await _compile(rendered, client=True, repair=repair)
+        retry = repair.retry(request, failure)
+        if attempt or not (retry_helpers(request, args.get("uses", []), failure) or retry):
             if failure and request.get("uses_added"):
                 failure.result["uses_added"] = request["uses_added"]
+            if not failure:
+                rendered.auto_fixed = tuple(repair.changes)
             return failure or rendered
 
 
@@ -1403,18 +1421,20 @@ async def propose(args, session, *, fingerprint=None, document_id=None, stamp=No
                                       chat=bool(client and work and work.host.chat_approval))
     if problem := _check_request(args):
         return problem
+    repair = api_hints.Repair(args) if client else None
     for attempt in range(2):
         result = await _proposal(args, session, request.copy(), client_options=client_options, infer=infer,
                                  fingerprint=fingerprint, document_id=document_id, stamp=stamp,
-                                 context=context, profile=profile, label=label)
-        if attempt or not client or not retry_helpers(request, args.get("uses", []), result):
+                                 context=context, profile=profile, label=label, repair=repair)
+        retry = repair and not result.spec_event and repair.retry(request, result)
+        if attempt or not client or not (retry_helpers(request, args.get("uses", []), result) or retry):
             if not result.spec_event and request.get("uses_added"):
                 result.result["uses_added"] = request["uses_added"]
             return result
 
 
 async def _proposal(args, session, request, *, client_options, infer, fingerprint, document_id, stamp,
-                    context, profile, label):
+                    context, profile, label, repair=None):
     client = client_options is not None
     declared = {item.get("name") for item in request["parameters"] if isinstance(item.get("name"), str)}
     original = request["code"]
@@ -1495,6 +1515,8 @@ async def _proposal(args, session, request, *, client_options, infer, fingerprin
         return duplicate
     spec = CodeSpec(task=request["task"], parameters=[], card_hint=session.entry.card_hint, replacement=replacement,
                     uses_added=list(rendered.uses_added), run_once=run_once, label=request.get("label"),
+                    single_body=args.get("single_body") is True,
+                    auto_fixed=repair.changes if repair else [],
                     builtin_alternatives=request.get("builtin_alternatives", []),
                     generalizing=lineage, active_replacement=active_replacement,
                     lineage_token=work.lineage_token if lineage else None,
@@ -1510,7 +1532,7 @@ async def _proposal(args, session, request, *, client_options, infer, fingerprin
                                    "run": "confirm", "run_reason": "lean_needs_person"})
     except ApiError as exc:
         return refused(exc.payload["error"], str(exc))
-    if failure := await _compile(rendered, client=client):
+    if failure := await _compile(rendered, client=client, repair=repair):
         return failure
     if fingerprint is None:
         entry = await project_snapshot(fresh=True)

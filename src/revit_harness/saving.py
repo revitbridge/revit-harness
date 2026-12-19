@@ -8,6 +8,7 @@ from threading import Lock
 from revit_bridge.capabilities.store import SolidifiedTool
 
 from revit_harness import template_review, written_code
+from revit_harness.build import build_identity
 from revit_harness.call_timing import Activity
 from revit_harness.cards import unattended_code
 from revit_harness.code_checks import change_counts
@@ -28,7 +29,8 @@ class SaveJob:
                                       saved.parameters, source_query=spec.task)
         self.preview.uses = saved.uses
         self.preview.saving = True
-        self.pending = dict(name=self.name, description=saved.description, task=spec.task, state="saving")
+        self.pending = dict(name=self.name, description=saved.description, task=spec.task, state="saving",
+                            build=build_identity()["label"])
         box = work.host.asking.get() or {}
         if not self.prepare_check and (doc := box.get("document_id")):
             self.pending["document_id"] = self.options["document_id"] = doc

@@ -8,6 +8,7 @@ from itertools import count, islice
 from statistics import median
 
 from revit_harness import loop_results
+from revit_harness.build import build_identity
 from revit_harness.code_checks import change_counts
 from revit_harness.errors import ApiError
 from revit_harness.write_batch import execution_ok
@@ -62,11 +63,13 @@ class Repairs:
                     item["reason"] = reason
 
     def record(self, call, task, receipt, clean):
+        label = build_identity()["label"]
         if summary := receipt.get("element_result"):
             for check in ("count_ok", "nothing_removed", "nothing_moved"):
                 if not summary[check]:
                     key = secrets.token_hex(10)
-                    item = clean(dict(id=key, call=call, task=task, index=None, row=None, check=check, error=f"{check} failed",
+                    item = clean(dict(id=key, build=label, call=call, task=task, index=None, row=None,
+                                      check=check, error=f"{check} failed",
                                       notices=summary.get("notices", []), moved=receipt.get("moved", []),
                                       removed=receipt.get("removed", [])))
                     self.open[key] = item
@@ -79,7 +82,7 @@ class Repairs:
                         continue
                     row = dict(index=row["index"], row="", error=row["text"], check="warning", element_id=row["id"])
                 key = secrets.token_hex(10)
-                item = clean(dict(id=key, call=call, task=task, **{k: row[k] for k in
+                item = clean(dict(id=key, build=label, call=call, task=task, **{k: row[k] for k in
                                   ("index", "row", "error", "check", "element_id") if k in row}))
                 self.open[key] = item
                 self.history.append(item)
