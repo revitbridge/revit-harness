@@ -10,7 +10,7 @@ from revit_harness.call_timing import entry_timing
 from revit_harness.cards import TASK_LIMIT, CardSpec, checked_lines, one_line
 from revit_harness.errors import ApiError
 from revit_harness.lean_context import Reads, choice_source
-from revit_harness.snapshots import project_snapshot
+from revit_harness.snapshots import readable_snapshot
 
 
 LEGACY_MAX_WRITES = 20
@@ -69,7 +69,7 @@ class BatchSpec(BaseModel):
 
 def check_writer(tool, params, derived, eligibility):
     pack = lean_spec.load_pack(tool)
-    builtin, reason = eligibility(tool)
+    builtin, reason = eligibility(tool, params)
     if reason:
         raise ValueError(reason)
     if builtin and pack.read_only:
@@ -94,7 +94,7 @@ async def prepare(calls, task, session, eligibility, unattended):
             problems.append(f"{index} ({call.tool}): {exc}")
     if problems:
         raise ApiError(422, "invalid_args", "Invalid batch entries: " + "; ".join(problems))
-    reads = Reads(await project_snapshot(level_names=levels))
+    reads = Reads(await readable_snapshot(level_names=levels))
     entries = []
     for index, (call, digest) in enumerate(zip(calls, hashes), 1):
         try:

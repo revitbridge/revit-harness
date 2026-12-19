@@ -212,16 +212,11 @@ def creates(tool):
 
 
 def table_parameters(tool):
-    """A creating tool's parameters as rows take them. Door and window rows can give x and y instead
-    of a wall."""
+    """A creating tool's parameters as rows take them: the row check's own field table. Door and window
+    rows choose one placement (cs.placements)."""
     if isinstance(tool, HarnessTool):
         return tool.parameters
-    params = cs.row_parameters(tool)
-    if tool.name in cs.HOSTED:
-        params = [dict(p, required=False) if p["name"] in ("wall_id", "offset_along_wall") else p for p in params]
-        if tool.name.endswith("_on_wall"):
-            params += [dict(name=k, type="double", unit="mm", required=False) for k in ("x", "y")]
-    return params
+    return cs.accepted_fields(tool)
 
 
 def row_fields(tool):
@@ -230,9 +225,14 @@ def row_fields(tool):
     return [*names, "set?"]
 
 
+def placed(tool):
+    """The placement choices of a hosted tool's rows, as the row check applies them."""
+    return f"; place by {cs.placement_text(tool.name)}" if cs.placements(tool.name) else ""
+
+
 def one_line(tool):
     common = COMMON_LEAD + COMMON_SET[tool.name] if tool.name in COMMON_SET else ""
-    return f"{tool.name}: creates {creates(tool)}; fields {', '.join(row_fields(tool))}; {TAKES}.{common}"
+    return f"{tool.name}: creates {creates(tool)}; fields {', '.join(row_fields(tool))}{placed(tool)}; {TAKES}.{common}"
 
 
 # -- Which kind does a row function create -------------------------------------------------------

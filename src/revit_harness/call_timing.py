@@ -23,6 +23,7 @@ class Activity:
     session_id: str | None = None
     stage: str = "queued"
     progress: object = None
+    wrote: bool = False  # reached the write stage (task book 31 M5)
 
     def row(self, now):
         row = dict(tool=self.tool, stage=self.stage, elapsed_ms=max(0, int((now - self.started) * 1000)))
@@ -34,6 +35,7 @@ class Activity:
 def set_stage(stage):
     if call := activity.get():
         call.stage = stage
+        call.wrote = call.wrote or stage == "write"
         if call.progress:
             call.progress.move(stage)
 

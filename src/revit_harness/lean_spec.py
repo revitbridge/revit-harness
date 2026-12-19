@@ -21,7 +21,7 @@ from revit_harness.driver import binding_label, selection_preview
 from revit_harness.errors import ApiError
 from revit_harness.lean_context import Reads, choice_source, compact, current_selection, remember_execution
 from revit_harness.ports import current
-from revit_harness.snapshots import SnapshotEntry, project_snapshot
+from revit_harness.snapshots import SnapshotEntry, readable_snapshot
 from revit_harness.read_client import element_guard, inline_reader
 
 
@@ -124,12 +124,26 @@ def check_params(pack, params):
         raise ValueError(", ".join(problems) + ". Declared parameters: " + ", ".join(declared))
 
 
+def not_a_tool(name):
+    """What an unknown tool name is instead, when it names a helper, a row source or a guide."""
+    from revit_harness import guides, helpers, row_sources
+    key = name.casefold().replace("_", "")
+    helper = next((h for h in helpers.catalogue.latest if h.casefold() == key), None)
+    if helper:
+        return f" {helper} is a helper for code: list it in uses of harness_code."
+    if name in row_sources.SOURCES:
+        return f" {name} is a row source: use it in rows_from."
+    if name in guides.catalogue:
+        return f" {name} is a guide: read it with harness_tools kind guides."
+    return ""
+
+
 def load_pack(tool):
     revit = current().revit
     name = revit.require_tool_name(tool)
     pack = revit.store.load(name)
     if pack is None or pack.name != name:
-        raise ValueError(f"unknown tool {name}. Declared parameters: none")
+        raise ValueError(f"unknown tool {name}.{not_a_tool(name)} Declared parameters: none")
     if issue := getattr(pack, "helper_error", None):
         raise ValueError(f"Unhealthy tool {name}: {issue}")
     return pack
@@ -181,8 +195,24 @@ def _sketch_matches(pack, params, points):
     return matches
 
 
+def supplies(params, name):
+    """Whether a call or row supplies a derived name. Task book 31 M2: set names all its values and set.<name> one."""
+    if name in params:
+        return True
+    head, dot, key = name.partition(".")
+    values = params.get("set")
+    return head == "set" and bool(dot) and isinstance(values, dict) and key in values
+
+
 def check_derived(params, derived):
-    unknown = sorted(set(derived) - params.keys())
+    unknown = sorted(name for name in set(derived) if not supplies(params, name))
+    if unknown:
+        raise ValueError("derived must name supplied parameters: " + ", ".join(unknown))
+
+
+def check_derived_rows(rows, derived):
+    """A row table: each derived name is supplied by at least one row (fields and set names are often optional)."""
+    unknown = sorted(name for name in set(derived) if not any(supplies(row, name) for row in rows))
     if unknown:
         raise ValueError("derived must name supplied parameters: " + ", ".join(unknown))
 
@@ -252,7 +282,7 @@ async def prepare_pack(tool, params, task, session, *, reads=None, direct=False,
     if reads is None and (not direct or live_params):
         # Check a card's exact spelling live before resolving a cache miss as a fuzzy match.
         levels = [params[p["name"]] for p in live_params if not reader and choice_source(p) == "levels"]
-        reads = Reads(await project_snapshot(level_names=levels))
+        reads = Reads(await readable_snapshot(level_names=levels))
     texts = [session.request_text]
     if not direct:
         for entry in session.request_answers:
@@ -322,7 +352,7 @@ async def prepare_pack(tool, params, task, session, *, reads=None, direct=False,
         check_prompt_size(spec, pack, current().known_secrets(), structured=direct)
     if reads is None:
         # Static structured parameters can be bound and measured before reading the project.
-        reads = Reads(await project_snapshot())
+        reads = Reads(await readable_snapshot())
     spec.snapshot_fingerprint = reads.snapshot.fingerprint
     spec.snapshot_document_id = reads.snapshot.document.get("document_id")
     spec.snapshot_document_state = reads.stamp

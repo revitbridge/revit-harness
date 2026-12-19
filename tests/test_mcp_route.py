@@ -493,7 +493,7 @@ async def test_delegate_changed_batch_is_cleared_before_replanning(server, revit
     async with connect(host, accepting(prompts)) as client:
         card = await call(client, "call", calls=[{"tool": "create_grid", "params": GRID}])
         sid = card["session_id"]
-        monkeypatch.setattr(host, "batch_eligibility", lambda tool: (False, "newly ineligible"))
+        monkeypatch.setattr(host, "batch_eligibility", lambda tool, params=None: (False, "newly ineligible"))
         failed = await call(client, "confirm", session_id=sid)
         assert failed["code"] == "card_changed" and failed["stop_code"] == "needs_person"
         assert "plan again" in failed["next"] and "harness_confirm" not in failed["next"]

@@ -15,19 +15,22 @@ static class Runner {
 }
 record ElementId(long Value);
 enum BuiltInCategory { INVALID = -1, OST_Materials = 1, OST_Doors = 2, OST_Walls = 3, OST_Floors = 4 }
-enum BuiltInParameter { ALL_MODEL_DESCRIPTION }
+enum BuiltInParameter { INVALID = -1, ALL_MODEL_DESCRIPTION, FAMILY_ROUGH_WIDTH_PARAM }
 enum StorageType { String, Integer, Double, ElementId }
 enum SpecTypeId { Length, Number }
 enum UnitTypeId { Millimeters }
 class UnitUtils { public static double ConvertToInternalUnits(double n, UnitTypeId u) => n / 304.8; }
-record Definition(SpecTypeId Spec) { public SpecTypeId GetDataType() => Spec; }
+record Definition(SpecTypeId Spec, string Name = "") { public SpecTypeId GetDataType() => Spec; }
+record InternalDefinition(SpecTypeId Spec, string Name, BuiltInParameter BuiltInParameter) : Definition(Spec, Name);
 class Parameter {
     public object Value;
     public string Key;
     public bool IsReadOnly => false;
     public bool HasValue => Value != null;
-    public Definition Definition => new(Key == "Width" ? SpecTypeId.Length : SpecTypeId.Number);
-    public StorageType StorageType => Key == "Width" ? StorageType.Double : StorageType.String;
+    public Definition Definition => Key == "FAMILY_ROUGH_WIDTH_PARAM"
+        ? new InternalDefinition(SpecTypeId.Length, "Rough Width", BuiltInParameter.FAMILY_ROUGH_WIDTH_PARAM)
+        : new Definition(Key == "Width" ? SpecTypeId.Length : SpecTypeId.Number, Key);
+    public StorageType StorageType => Key is "Width" or "FAMILY_ROUGH_WIDTH_PARAM" ? StorageType.Double : StorageType.String;
     public bool Set(string x) { Value = x; return true; }
     public bool Set(int x) { Value = x; return true; }
     public bool Set(double x) { Value = x; return true; }
@@ -45,8 +48,11 @@ class Element {
     public string Name;
     public bool IsValidObject => true;
     public Dictionary<string, Parameter> P = new();
+    public IEnumerable<Parameter> Parameters => new[] { LookupParameter("Width"), get_Parameter(BuiltInParameter.FAMILY_ROUGH_WIDTH_PARAM) };
     public Parameter LookupParameter(string k) => k == "Width" || k == "Description" ? (P.TryGetValue(k, out var p) ? p : P[k] = new() { Key = k }) : null;
-    public Parameter get_Parameter(BuiltInParameter b) => null;
+    // A door type's rough width is a built-in parameter whose shown name is localized.
+    public Parameter get_Parameter(BuiltInParameter b) => b == BuiltInParameter.FAMILY_ROUGH_WIDTH_PARAM && this is FamilySymbol
+        ? (P.TryGetValue(b.ToString(), out var p) ? p : P[b.ToString()] = new() { Key = b.ToString() }) : null;
 }
 class ElementType : Element { public virtual ElementType Duplicate(string name) => throw new InvalidOperationException("not here"); }
 class Level : Element {}

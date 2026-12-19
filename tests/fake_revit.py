@@ -43,6 +43,12 @@ class FakeRevit:
         self._thread: threading.Thread | None = None
         self._ready = threading.Event()
         self._writers: set[asyncio.StreamWriter] = set()
+        # delay(request) -> seconds before the reply, like Revit busy on its main thread.
+        # while_busy(request) -> reply for a request that arrives during a delayed one, or None to answer it.
+        self.delay = None
+        self.while_busy = None
+        self.busy = 0
+        self.connections = 0
 
     # -- lifecycle ---------------------------------------------------------------
 
@@ -213,6 +219,7 @@ class FakeRevit:
 
     async def _serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         self._writers.add(writer)
+        self.connections += 1
         try:
             buf = b""
             while True:
@@ -226,7 +233,18 @@ class FakeRevit:
                     continue                      # incomplete: keep reading
                 buf = b""
                 self.requests.append(request)
-                writer.write(json.dumps(self._answer(request)).encode("utf-8"))
+                answer = self.while_busy(request) if self.busy and self.while_busy else None
+                seconds = 0 if answer is not None or not self.delay else self.delay(request)
+                if seconds:
+                    self.busy += 1
+                    try:
+                        await asyncio.sleep(seconds)
+                        answer = self._answer(request)
+                    finally:
+                        self.busy -= 1
+                elif answer is None:
+                    answer = self._answer(request)
+                writer.write(json.dumps(answer).encode("utf-8"))
                 await writer.drain()
         except (ConnectionError, asyncio.IncompleteReadError):
             pass

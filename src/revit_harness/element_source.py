@@ -138,6 +138,44 @@ def row_parameters(pack):
     return [dict(p, default="", required=False) if p["name"] in optional else p for p in pack.parameters]
 
 
+# Task book 31 M2: the start pack line and the row check both read these, so they cannot differ.
+def placements(name):
+    """The field sets that can place a hosted built-in's row, or ()."""
+    if name not in HOSTED:
+        return ()
+    if name.endswith("_on_wall"):
+        return (("wall_id", "offset_along_wall"), ("wall_id", "x", "y"), ("x", "y", "level_name"))
+    return (("wall_id", "x", "y"), ("x", "y", "level_name"))
+
+
+def placement_text(name):
+    return " | ".join(" ".join(choice) for choice in placements(name))
+
+
+def accepted_fields(pack):
+    """Every field a built-in's row takes. A field that some placements leave out is optional."""
+    params = row_parameters(pack)
+    choices = [set(choice) for choice in placements(pack.name)]
+    if choices:
+        optional = set.union(*choices) - set.intersection(*choices)
+        params = [dict(p, required=False) if p["name"] in optional else p for p in params]
+        names = {p["name"] for p in params}
+        params += [dict(name=k, type="double", unit="mm", required=False) for k in ("x", "y") if k not in names]
+    return params
+
+
+def placement(name, row):
+    """The placement a hosted row uses: the one whose fields other than level_name are exactly the
+    placement fields the row gives. A level_name in the placement must not be empty."""
+    choices = placements(name)
+    named = set().union(*choices) - {"level_name"}
+    given = {k for k in named if k in row}
+    for choice in choices:
+        if set(choice) - {"level_name"} == given and ("level_name" not in choice or row.get("level_name")):
+            return choice
+    raise ValueError(f"Place each row with one of: {placement_text(name)}.")
+
+
 def _typed_builtin(body, params, name=""):
     # Bridge 0.15.1 templates accept text even for typed dimensions. Fold conversions
     # at generation time and retain the pack's own constraints and failure messages.
@@ -382,17 +420,85 @@ HOST = """if (row.WallId == 0) {
 DISTANCE = """var curve = ((LocationCurve)host.Location).Curve;
     var hit = curve.Project(new XYZ(point.X, point.Y, curve.GetEndPoint(0).Z));
     row.OffsetAlongWall = curve.ComputeNormalizedParameter(hit.Parameter) * curve.Length * 304.8;"""
+# Task book 31 M2: a named wall and a point. The same projection, without the search; the point must lie
+# within half the wall's width plus 1 mm of its location curve, as HostWallAt requires.
+ON_WALL = """ else if (double.IsNaN(row.OffsetAlongWall)) {
+    var wall = document.GetElement(new ElementId(row.WallId)) as Wall;
+    var line = (wall?.Location as LocationCurve)?.Curve;
+    if (line == null || !line.IsBound)
+        throw new InvalidOperationException("no_host: Element " + row.WallId + " is not a wall with a location line.");
+    var at = new XYZ(row.X / 304.8, row.Y / 304.8, line.GetEndPoint(0).Z);
+    double away = line.Distance(at);
+    if (away > wall.Width / 2 + 1.0 / 304.8 + 1e-9)
+        throw new InvalidOperationException("no_host: The point is " + Math.Round(away * 304.8, 1) + " mm from wall "
+            + row.WallId + ", more than half its width plus 1 mm.");
+    var projected = line.Project(at);
+    row.OffsetAlongWall = line.ComputeNormalizedParameter(projected.Parameter) * line.Length * 304.8;
+}"""
+
+
+# Task book 31 M4: the common English names an agent uses for set, by category, and the BuiltInParameter
+# members tried in order when neither the exact name nor a member name finds a parameter.
+OPENING_NAMES = {"Rough Width": ("FAMILY_ROUGH_WIDTH_PARAM",), "Rough Height": ("FAMILY_ROUGH_HEIGHT_PARAM",),
+                 "Thickness": ("FAMILY_THICKNESS_PARAM",), "Sill Height": ("INSTANCE_SILL_HEIGHT_PARAM",),
+                 "Head Height": ("INSTANCE_HEAD_HEIGHT_PARAM",)}
+SECTION_NAMES = {"b": ("STRUCTURAL_SECTION_COMMON_WIDTH",), "h": ("STRUCTURAL_SECTION_COMMON_HEIGHT",)}
+MARKS = {"Mark": ("ALL_MODEL_MARK", "ALL_MODEL_TYPE_MARK"),
+         "Comments": ("ALL_MODEL_INSTANCE_COMMENTS", "ALL_MODEL_TYPE_COMMENTS")}
+COMMON_NAMES = {
+    "OST_Doors": {"Width": ("DOOR_WIDTH", "FAMILY_WIDTH_PARAM"), "Height": ("DOOR_HEIGHT", "FAMILY_HEIGHT_PARAM"),
+                  **OPENING_NAMES, **MARKS},
+    "OST_Windows": {"Width": ("WINDOW_WIDTH", "FAMILY_WIDTH_PARAM"), "Height": ("WINDOW_HEIGHT", "FAMILY_HEIGHT_PARAM"),
+                    **OPENING_NAMES, **MARKS},
+    "OST_StructuralColumns": {**SECTION_NAMES, **MARKS},
+    "OST_Columns": {**SECTION_NAMES, **MARKS},
+    "OST_StructuralFraming": {**SECTION_NAMES, **MARKS},
+}
+
+
+def common_names():
+    """The table as a C# dictionary keyed by category and the lowercase name."""
+    items = [f'{{"{category}|{name.lower()}", new[] {{ {", ".join(chr(34) + m + chr(34) for m in members)} }}}}'
+             for category, names in COMMON_NAMES.items() for name, members in names.items()]
+    return "readonly Dictionary<string, string[]> CommonNames = new Dictionary<string, string[]> {\n    " + \
+        ",\n    ".join(items) + "\n};"
+
+
+FIND_PARAMETER = """Parameter FindParameter(Element target, string key) {
+    // The exact name, then a BuiltInParameter member name, then the common name for the target's category.
+    var p = target?.LookupParameter(key);
+    if (p == null && Enum.TryParse(key, false, out BuiltInParameter member) &&
+        Enum.IsDefined(typeof(BuiltInParameter), key))
+        p = target?.get_Parameter(member);
+    var category = target?.Category == null ? "" : ((BuiltInCategory)target.Category.Id.Value).ToString();
+    if (p == null && CommonNames.TryGetValue(category + "|" + key.Trim().ToLowerInvariant(), out var members))
+        foreach (var name in members)
+            if (Enum.TryParse(name, false, out BuiltInParameter common) && Enum.IsDefined(typeof(BuiltInParameter), name)
+                && (p = target.get_Parameter(common)) != null) break;
+    return p;
+}
+string WritableNames(Element target) {
+    var names = new List<string>();
+    if (target != null)
+        foreach (Parameter item in target.Parameters) {
+            if (item == null || item.IsReadOnly || item.Definition == null) continue;
+            var builtIn = (item.Definition as InternalDefinition)?.BuiltInParameter ?? BuiltInParameter.INVALID;
+            names.Add(item.Definition.Name + (builtIn != BuiltInParameter.INVALID ? " (" + builtIn + ")" : ""));
+        }
+    names.Sort(StringComparer.Ordinal);
+    if (names.Count == 0) return "none";
+    return string.Join(", ", names.Take(30)) + (names.Count > 30 ? ", and " + (names.Count - 30) + " more" : "");
+}
+"""
 
 
 SET_VALUES = """void ApplyValues(Element target, Dictionary<string, object> values, bool verify) {
     foreach (var pair in values) {
         var key = pair.Key;
         try {
-            var p = target?.LookupParameter(key);
-            if (p == null && Enum.TryParse(key, false, out BuiltInParameter member) &&
-                Enum.IsDefined(typeof(BuiltInParameter), key))
-                p = target?.get_Parameter(member);
-            if (p == null || p.IsReadOnly) throw new InvalidOperationException("Missing or read-only.");
+            var p = FindParameter(target, key);
+            if (p == null) throw new InvalidOperationException("No such parameter. Writable: " + WritableNames(target) + ".");
+            if (p.IsReadOnly) throw new InvalidOperationException("Read-only.");
             bool accepted;
             if (p.StorageType == StorageType.String && pair.Value is string text)
                 accepted = verify ? p.AsString() == text : p.Set(text);
@@ -476,8 +582,13 @@ return new { created, failed, category };"""
 
 def initializer(method, row):
     values = []
+    # A wall and a point: the callback projects the point onto that wall (NaN marks the offset as not given).
+    at_point = method.hosted and method.name.endswith("_on_wall") and "wall_id" in row and "offset_along_wall" not in row
     for p in method.fields:
         key = p["name"]
+        if at_point and key == "offset_along_wall":
+            values.append("OffsetAlongWall = double.NaN")
+            continue
         value = row.get(key, p.get("default", 0))
         values.append(pascal(key) + " = " + literal(p, value))
     if row.get("set"):
@@ -544,6 +655,8 @@ if (rows.Any(item => item.WallId == 0))
     walls = new FilteredElementCollector(document).OfClass(typeof(Wall)).Cast<Wall>()
         .GroupBy(w => w.LevelId.Value).ToDictionary(g => g.Key, g => g.ToList());"""
         host = HOST.replace("// distance", DISTANCE if method.name.endswith("_on_wall") else "")
+        if method.name.endswith("_on_wall"):
+            host += ON_WALL
     if method.verify:
         methods += f"\nbool Verify({row} row, Element element) {{\n{method.verify}\n}}"
         verify = """check = "verify";
@@ -561,7 +674,7 @@ if (rows.Any(item => item.WallId == 0))
                         else "created.Add(element.Id.Value);")
     apply = ""
     if settings:
-        functions.append(SET_VALUES)
+        functions += [common_names(), FIND_PARAMETER, SET_VALUES]
         setter = ("foreach (var item in group) ApplyValues(item, row.Set, false);" if multiple
                   else "ApplyValues(element, row.Set, false);")
         apply = """if (row.Set != null) {

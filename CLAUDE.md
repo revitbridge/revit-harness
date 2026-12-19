@@ -323,6 +323,11 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Validate every entry before releasing the card.
   Refuse mixed reads and writes, selection targets, unkept user tools, code
   and dry runs. Refuse `CAREFUL` built-ins in every batch.
+  `set_parameter` is not careful when its `element_ids` names 1 to 50 distinct positive whole numbers,
+  as comma-separated ASCII digits or one integer (`explicit_ids` in `mcp_server.py`). An empty value
+  means the Revit selection and stays careful. Such entries share one card and one review.
+  Classify batch entries by the installed pack. Refuse an unknown name as unknown, naming a matching
+  helper, row source or guide, never as a mixed batch.
   Allow otherwise eligible pending user tools in
   monitored batches under a wide grant or autonomy, applying the approval
   rule to the whole card. Keep complete supplied params and derived marks
@@ -535,6 +540,7 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   On a stale ticket recount, return `rows_changed` and require a fresh preview. Recheck before dispatch.
   Limit guarded row writes to 128 rows per callback.
   Above 20 typed rows, try sources without a model unless typed_rows_reason has 20 trimmed characters or more.
+  Count typed rows per tool, connection and document across calls, so tables of 12, 16 and 16 rows add up.
   Keep that reason on the report row. Cache each bounded primitive read per connection, watcher, document and
   change sequence for eight documents, sharing grids and line kinds and keying regions by level.
   Ignore case, underscores and trailing mm. Try start/end XY, XY numbered 1/2 or 0/1, XY, mid XY, then elevation.
@@ -542,6 +548,7 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   first base level regions then room edge midpoints, and elevations against levels.
   Then, on one level, match a room point to the region whose interior point is nearest when no other row picks it
   and it lies within the side of a square of the region's area. Take x and y from the region and other values by lookup.
+  For door and window rows read only room edges, at the table's level when it does not vary.
   Match a door or window point on a room edge's wall within the edge's extent. Map wall_x and wall_y at the midpoint,
   else wall_id and offset_along_wall (an add for one shared shift, else a lookup by wall) for built-ins with those fields.
   Add one where on neighbour_name, room_number or exterior that keeps exactly the matched edges.
@@ -554,6 +561,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Return 422 use_source before execution with the count and rows_from in source order, mapping fields, constants and
   lookups, excluding holes by where or skip and appending unmatched rows or payload exceptions via plus.
   On no match, read failure or a check over 500 ms, keep the normal path with rows_typed.
+  Never cancel a Revit request for an optional check or readback. Past its time it finishes in the background
+  into the cache and the write goes on (`read_client.leave_running`).
   Combine repeated creators in `calls` at the first occurrence and keep the surrounding entries in order.
   Bind every row, the program chunks and the installed file hashes before approval.
   In `harness_code`, supply a snake_case name, camelCase parameters and one element body.
@@ -578,7 +587,9 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Skip readback for a set ElementId reference. Beam rows without elevation use the level's ProjectElevation.
   Generate a method and a sealed row class beside Execute in the add-in wrapper. Use a typed List and
   one SubTransaction per row. Roll back exceptions and failed IsCreated or Verify checks inside the loop.
-  Apply optional row `set` values to the returned element or ID before Verify, using LookupParameter then BuiltInParameter.
+  Apply optional row `set` values to the returned element or ID before Verify. Resolve a name exactly, then as a
+  BuiltInParameter member, then from `COMMON_NAMES` in `element_source.py` for the target's category.
+  An unresolved name lists up to 30 writable parameters with their built-in names.
   Use millimetres for lengths, Revit internal units for other quantities, and named type, level or material references for IDs.
   Fail the row on a set error and, with a verifier, require exact readback except for a tolerance of 1e-6 internal units on doubles.
   A verifier must not depend on derived data that stays null until the document regenerates. The row loop does not
@@ -605,7 +616,10 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Collect the level's walls once per callback. HostWallAt v2 accepts points within half the wall's width
   plus 1 mm of its location curve. Project onto the nearest curve. Report no_host for no match or
   ambiguous_host when the two nearest distances differ by at most 1 mm. Honor explicit wall IDs.
-  For door and window rows, x, y and level_name can replace wall_id and offset_along_wall.
+  Door and window rows take one placement from `cs.placements`: wall_id with offset_along_wall, wall_id with x and y,
+  or x, y and level_name. With wall_id, x and y, project the point onto that wall and report no_host beyond half
+  its width plus 1 mm. The start pack's creating lines come from the same field table as the row check.
+  Bool fields take table cells true, false, 1, 0, yes or no in any case. `derived` may name `set` or `set.<name>`.
   For face hosting, require projection of the point onto the bounded host face. The pinned bridge has no
   face-based creating tool. The HostWallAt probe and 500-wall timing await the planner's real-machine run.
   Reserve `TryEach` for run-once code that must loop. Explain in context why one function per kind cannot work.
@@ -945,6 +959,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   identity in their execution callback. At pack and code confirmation compare
   the card fingerprint and document ID with fresh observations. Local writes
   reuse the bridge's own precondition and ledger probes for the comparison.
+  When a project read has no title because its code failed, or an unsent write's fingerprint is empty,
+  read again once after 250 ms, then return `revit_unreachable` with nothing sent.
   A matching view card stamp can save the extra snapshot before opening the view.
   Stamp client-written code cards like planner code cards. Check the approved
   document ID inside each local pack or code write before running its body.
@@ -1010,6 +1026,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   or `all_superseded` for open repairs of a category that a later successful write created. Send it alone or with
   a write. A malformed abandon returns the expected shape and an example. `repairs_open` counts what stays open.
   Both status views show `repairs_open` and every outcome in the unattended report.
+  Each reply of a call that reached the write stage also carries `repairs_open`, `grant_left`,
+  `builtin_left` and `pending_tools` (a count).
   Limit progress to 3,000 JSON characters, prioritizing the first 20 open
   calls, recently changed tools and the latest 20 of 50 completion summaries.
   Limit progress rows to names, progress, counts, verdicts and identifiers.
@@ -1146,7 +1164,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   The first settled answer on a connection carries `start`, at most 6,000 characters: one line per creating
   tool with its row fields, one line per source with arguments and fields, healthy visible saved user tools
   with description, parameter names and `approved: true` under a recorded approval, the planning and
-  defaults rules in short form, the other guide names and three filled calls. Cut saved tools, then sources,
+  defaults rules in short form, the other guide names and three filled calls. It says unattended synchronous
+  writes need no `harness_state` polling. Cut saved tools, then sources,
   then creating tools, with `<list>_more` and `<list>_page`. Count both guides in `guides_read`.
   The mode question says so in `next`.
   Record `mode_by: "client"`. Store optional `designer_reply` and `policy`
@@ -1330,6 +1349,9 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Mark shortened entries with `cut` and count omitted notes in `notes_more`. Above 20,000 wire characters,
   reduce these lists to five then two, preserving `older` and `<field>_older` counts.
   Set `brief_overflow` if still oversized. Preserve the 0.2.0 status protocol.
+  Unattended, `report: full` also carries `tool_review`, the rows `harness_review_tools` lists there,
+  and `review_tools_included: true`, after that call's waits for run-first reviews and saves when the
+  connection is idle. It is false when those rows do not fit.
   With chat approval, fit `report: full` in 12,000 wire characters with status, totals and a count
   and five newest one-line summaries per section. Page `tools` (visible user packs), `pending_reviews`,
   `repairs`, `journal`, `history` and `built` newest first with zero-based `offset` and `limit` (default 20, maximum 100).

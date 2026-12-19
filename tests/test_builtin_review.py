@@ -371,9 +371,10 @@ async def test_careful_builtin_refused_in_unattended_batch(monitored, model, wal
         await unattended(client)
         first = unattended_card(await call(client, "call", **GRID_CALL))
         await call(client, "confirm", **first, **AUTO)
-        entry = dict(tool="set_parameter", params=dict(parameter_name="Comments", value="Checked", element_ids="42"))
+        # Task book 31 M7: set_parameter on named ids is no longer careful; change_type still is.
+        entry = dict(tool="change_type", params=dict(category="OST_Walls", type_id=42))
         result = await call(client, "call", calls=[DERIVED, entry])
-        assert result.get("code") == "invalid_args" and "2 (set_parameter)" in result["text"]
+        assert result.get("code") == "invalid_args" and "2 (change_type)" in result["text"]
         assert "card" not in result and len(model.requests) == 1 and len(Ledger().recent()) == 1
 
 

@@ -23,6 +23,10 @@ before_background_dry_run = ContextVar("before_background_dry_run", default=None
 review_dry_run = ContextVar("review_dry_run", default=False)
 current_wait = ContextVar("bridge_wait", default=None)
 CHECK_AFTER = 5.
+# Optional reads left running past their time (task book 31 M1). A Revit request once sent is never
+# cancelled for an optional check: cancelling drops the bridge connection while Revit still runs the
+# request, and the next request (a write's own document probe) can then be refused.
+OPTIONAL_READS = set()
 DIALOG_CACHE_SECONDS = 10.
 DIALOG_OPEN = "revit_dialog_open"
 DIALOG_TEXT = "A Revit dialog is blocking the bridge."
@@ -407,3 +411,25 @@ class DirectReadClient(ClientAdapter):
 def register_inline_validator():
     if BUILTIN_VALIDATORS.setdefault(INLINE_COUNT.kind, INLINE_COUNT) is not INLINE_COUNT:
         raise RuntimeError("The direct-read validator name is already registered.")
+
+
+def leave_running(awaitable, tasks=OPTIONAL_READS):
+    """Start an optional read that is never cancelled once sent, keeping it referenced until it ends."""
+    task = asyncio.ensure_future(awaitable)
+    tasks.add(task)
+
+    def ended(task):
+        tasks.discard(task)
+        if not task.cancelled():
+            task.exception()  # retrieved: an optional read's failure is nobody's error
+
+    task.add_done_callback(ended)
+    return task
+
+
+async def within(task, seconds):
+    """The task's result if it ends within seconds, else TimeoutError. The task keeps running either way."""
+    done, _ = await asyncio.wait({task}, timeout=max(0., seconds))
+    if not done:
+        raise TimeoutError
+    return task.result()

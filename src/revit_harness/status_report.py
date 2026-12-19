@@ -137,7 +137,14 @@ def fit_full(result, budget):
         if len(text := wire(result)) <= budget:
             return text
         recent(result, limit)
-    return bounded(result, budget)
+    text = bounded(result, budget)
+    if result.get("review_tools_included") and "tool_review" not in result:
+        # The rows did not fit: harness_review_tools still lists them.
+        result["review_tools_included"] = False
+        if len(text := wire(result)) > budget:
+            result.pop("review_tools_included")
+            text = wire(result)
+    return text
 
 
 def fit_built(result, budget):

@@ -758,6 +758,22 @@
         },
         "autonomous": {
           "type": "boolean"
+        },
+        "grant_left": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "builtin_left": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "repairs_open": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "pending_tools": {
+          "type": "integer",
+          "minimum": 0
         }
       }
     },
@@ -1289,6 +1305,12 @@
               "type": "string"
             }
           }
+        },
+        "review_tools_included": {
+          "type": "boolean"
+        },
+        "tool_review": {
+          "type": "object"
         }
       }
     },
@@ -1864,6 +1886,22 @@
         },
         "autonomous": {
           "type": "boolean"
+        },
+        "grant_left": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "builtin_left": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "repairs_open": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "pending_tools": {
+          "type": "integer",
+          "minimum": 0
         }
       }
     },
@@ -2317,6 +2355,22 @@
         },
         "autonomous": {
           "type": "boolean"
+        },
+        "grant_left": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "builtin_left": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "repairs_open": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "pending_tools": {
+          "type": "integer",
+          "minimum": 0
         }
       }
     }

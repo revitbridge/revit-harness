@@ -24,6 +24,6 @@ short:
   - 'Add defaults or overload. Repeat storeys: LevelElements, CopyToLevel, TopsNotAtALevel.'
   - 'Send dependent work in order with after.'
   - 'Use wait: false only for two or more independent reviews.'
-  - 'Built-in rows spare builtin_left. Poll harness_state for grant_left and repairs.'
-  - 'After the last write, call harness_status once and report from built and summary. Do not recount.'
+  - 'Built-in rows spare builtin_left. Every write reply carries it, grant_left and repairs_open.'
+  - 'After the last write call harness_status once with report full; nothing else.'
 helpers: []

@@ -1,4 +1,5 @@
 """Use the executor's own fresh precondition/ledger probes to verify the pending card."""
+import asyncio
 from collections import deque
 
 from revit_bridge.execution import document_info, preconditions
@@ -7,6 +8,10 @@ from revit_harness.document_changes import DocumentHeader, document_state
 from revit_harness.errors import ApiError, ProjectCheckError
 from revit_harness.ports import current
 from revit_harness.read_client import StampedClient
+
+# One unverified document on a write not yet sent is read again once after this pause (task book 31 M1):
+# an add-in still finishing an earlier request can refuse a single probe.
+REREAD_PAUSE = .25
 
 
 def check_rows_guard(state, guard):
@@ -85,19 +90,30 @@ class ConfirmReads(StampedClient):
     async def send_command(self, *args, **kwargs):
         return await self._read("send_command", args, kwargs)
 
-    async def _verify(self):
+    async def _document(self):
         warnings = []
         if self.pack is None:
             document = await document_info(self, warnings)
         else:
             _, document = await preconditions(self, self.pack, warnings)
+        unverified = (not document.get("fingerprint") or None in self.documents or not self.documents
+                      or any(w.startswith("preconditions skipped:") for w in warnings))
+        return document, unverified
+
+    async def _verify(self):
+        document, unverified = await self._document()
+        if unverified:
+            # The executor replays only the probes of the reading that verified the document.
+            self.replies.clear()
+            self.documents.clear()
+            await asyncio.sleep(REREAD_PAUSE)
+            document, unverified = await self._document()
         # The bridge's own probes yield between the earlier gate check and
         # dispatch. Only the first chunk runs _verify, before consuming the token.
         if self.row_guard:
             state = await document_state(self.client, current().writes)
             check_rows_guard(state, self.row_guard)
-        if (not document.get("fingerprint") or None in self.documents or not self.documents
-                or any(w.startswith("preconditions skipped:") for w in warnings)):
+        if unverified:
             raise ProjectCheckError(503, "revit_unreachable", ProjectCheckError.FINGERPRINT)
         if (document["fingerprint"] != self.spec.snapshot_fingerprint or len(self.documents) != 1
                 or self.spec.snapshot_document_id and self.spec.snapshot_document_id not in self.documents):

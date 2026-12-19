@@ -2,7 +2,7 @@ var doc = new Document();
 var result = JsonSerializer.SerializeToElement(Runner.Execute(doc, null)).GetProperty("Value");
 var errors = result.GetProperty("failed");
 if (errors.GetArrayLength() != 3 || errors[0].GetProperty("check").GetString() != "set"
-    || !errors[0].GetProperty("error").GetString().Contains("wrong")
+    || errors[0].GetProperty("error").GetString() != "wrong: No such parameter. Writable: 名称."
     || !errors[1].GetProperty("error").GetString().Contains("locked")
     || errors[2].GetProperty("check").GetString() != "verify" || doc.Rooms.Count != 2)
     throw new Exception(result.ToString());
@@ -24,19 +24,22 @@ static class Runner {
     }
 }
 record ElementId(long Value);
-enum BuiltInParameter { ROOM_NAME, ROOM_NUMBER, STRUCTURAL_MATERIAL_PARAM, INSTANCE_SILL_HEIGHT_PARAM, ROOM_FINISH_FLOOR }
+enum BuiltInParameter { INVALID = -1, ROOM_NAME, ROOM_NUMBER, STRUCTURAL_MATERIAL_PARAM, INSTANCE_SILL_HEIGHT_PARAM, ROOM_FINISH_FLOOR }
 enum BuiltInCategory { OST_Rooms }
 enum StorageType { String, Integer, Double, ElementId }
 enum SpecTypeId { Length, Number }
 enum UnitTypeId { Millimeters }
 class UnitUtils { public static double ConvertToInternalUnits(double n, UnitTypeId u) => n / 304.8; }
-record Definition(SpecTypeId Spec) { public SpecTypeId GetDataType() => Spec; }
+record Definition(SpecTypeId Spec, string Name = "") { public SpecTypeId GetDataType() => Spec; }
+record InternalDefinition(SpecTypeId Spec, string Name, BuiltInParameter BuiltInParameter) : Definition(Spec, Name);
 class Parameter {
     public object Value;
     public string Key;
     public bool IsReadOnly => Key == "locked";
     public bool HasValue => Value != null;
-    public Definition Definition => new(Key is "Height" or "INSTANCE_SILL_HEIGHT_PARAM" ? SpecTypeId.Length : SpecTypeId.Number);
+    public Definition Definition => Enum.TryParse(Key, out BuiltInParameter b)
+        ? new InternalDefinition(Key == "INSTANCE_SILL_HEIGHT_PARAM" ? SpecTypeId.Length : SpecTypeId.Number, Key, b)
+        : new Definition(Key is "Height" ? SpecTypeId.Length : SpecTypeId.Number, Key);
     public StorageType StorageType => Key switch {
         "Type" or "Finish" or "Level" or "STRUCTURAL_MATERIAL_PARAM" => StorageType.ElementId,
         "Height" or "Ratio" or "drift" or "INSTANCE_SILL_HEIGHT_PARAM" => StorageType.Double,
@@ -76,6 +79,7 @@ class Element {
     public object Location;
     public bool IsValidObject => true;
     public Dictionary<string, Parameter> P = new();
+    public IEnumerable<Parameter> Parameters => P.Values.ToList();
     public Parameter LookupParameter(string k) => k == "wrong" || Enum.IsDefined(typeof(BuiltInParameter), k) ? null : Get(k);
     public Parameter get_Parameter(BuiltInParameter b) => Get(b.ToString());
     Parameter Get(string k) => P.TryGetValue(k,out var p) ? p : P[k] = new() { Key=k };

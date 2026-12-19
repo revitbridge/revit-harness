@@ -19,6 +19,7 @@ from revit_harness.cards import bounded_result, compact, one_line
 from revit_harness.errors import ApiError
 from revit_harness.ports import VIEW_ID_HINT, VIEW_SWITCH_HINT, current, view_lister
 from revit_harness.questions import MAX_OPTION_INTEGER
+from revit_harness.read_client import leave_running, within
 from revit_harness.session import RememberedSelection
 from revit_harness.snapshots import SnapshotEntry, project_snapshot
 from revit_harness.trace import Redactor
@@ -296,8 +297,8 @@ def _selection_result(session, doc, count, raw, allow_empty):
 async def remember_selection(session, tool):
     session.assistant_selection = None
     try:
-        async with asyncio.timeout(SELECTION_READBACK_SECONDS):
-            observed = await current_selection(session, allow_empty=True)
+        # Never cancel the read once sent (task book 31 M1): past the deadline it finishes in the background.
+        observed = await within(leave_running(current_selection(session, allow_empty=True)), SELECTION_READBACK_SECONDS)
     except (ApiError, TimeoutError):
         return  # Readback is optional evidence for an already successful write.
     session.assistant_selection = RememberedSelection(tool, len(observed["element_ids"]), _selection_digest(observed))

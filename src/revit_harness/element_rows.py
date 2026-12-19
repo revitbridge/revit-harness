@@ -262,19 +262,14 @@ def match(pack, row, hosted=False):
         row = {k: v for k, v in row.items() if k != "set"}
     fields = {p["name"]: p for p in pack.parameters}
     if hosted:
-        fields.update(x=dict(type="double"), y=dict(type="double"))
-        if "wall_id" not in row:
-            if not all(k in row for k in ("x", "y", "level_name")) or not row["level_name"]:
-                raise ValueError("Without wall_id give x, y and level_name.")
-            if "offset_along_wall" in row:
-                raise ValueError("offset_along_wall requires wall_id.")
-            fields.pop("wall_id")
-            fields.pop("offset_along_wall", None)
-        elif row["wall_id"] == 0:
+        # Task book 31 M2: the placements are the same data the start pack line shows.
+        chosen = cs.placement(pack.name, row)
+        if "wall_id" in chosen and row["wall_id"] == 0:
             raise ValueError("wall_id must be positive.")
-        elif pack.name.endswith("_on_wall"):
-            fields.pop("x")
-            fields.pop("y")
+        for choice in cs.placements(pack.name):
+            for key in set(choice) - set(chosen) - {"level_name"}:
+                fields.pop(key, None)
+        fields.update({key: dict(fields[key], required=True) for key in chosen})
     params = [dict(p, name=k) for k, p in fields.items()]
     target = SimpleNamespace(parameters=params)
     lean_spec.check_params(target, row)
@@ -288,17 +283,25 @@ def match(pack, row, hosted=False):
     return len(params) - len(row)
 
 
+TABLE_BOOLEANS = {"true": True, "1": True, "yes": True, "false": False, "0": False, "no": False}
+
+
 def typed_cells(pack, row, hosted, source):
     """Test each overload independently. Only numeric destinations parse table text."""
     if not source and not any(isinstance(v, row_table.Cell) for v in row.values()):
         return row
     numeric = {p["name"]: p["type"] for p in pack.parameters if p["type"] in lean_spec.NUMERIC_TYPES}
+    booleans = {p["name"] for p in pack.parameters if p["type"] in lean_spec.BOOLEAN_TYPES}
     if hosted:
         numeric.update(x="double", y="double")
     typed = row.copy()
     for key, raw in row.items():
         if isinstance(raw, row_table.Cell):
-            value = row_table.numeric(raw) if key in numeric else str(raw)
+            if key in booleans:
+                # Task book 31 M2: table cells are text. Other text stays text and is refused by type.
+                value = TABLE_BOOLEANS.get(str(raw).strip().casefold(), str(raw))
+            else:
+                value = row_table.numeric(raw) if key in numeric else str(raw)
         elif source and isinstance(raw, float):
             value = raw
         else:
@@ -316,7 +319,7 @@ def resolve(packs, rows, builtin, source=False):
         for pack in packs:
             try:
                 hosted = builtin and pack.name in cs.HOSTED
-                fields = SimpleNamespace(name=pack.name, parameters=cs.row_parameters(pack)) if builtin else pack
+                fields = SimpleNamespace(name=pack.name, parameters=cs.accepted_fields(pack)) if builtin else pack
                 candidate = typed_cells(fields, row, hosted, source)
                 score = match(fields, candidate, hosted)
                 valid.append((score, pack, candidate))
@@ -325,7 +328,8 @@ def resolve(packs, rows, builtin, source=False):
         best = min((score for score, _, _ in valid), default=None)
         found = [(pack, candidate) for score, pack, candidate in valid if score == best]
         if len(found) != 1 or chosen and chosen != found[0][0]:
-            shapes = [[(p["name"], p["type"]) for p in pack.parameters] for pack in packs]
+            shapes = [[(p["name"], p["type"]) for p in (cs.accepted_fields(pack) if builtin else pack.parameters)]
+                      for pack in packs]
             why = errors[0] if not found else "ambiguous or mixed overloads"
             raise ValueError(f"Row {index}: {why}. Fields {list(row)}. Overloads: {shapes}")
         chosen, rows[index] = found[0]
@@ -453,8 +457,7 @@ def bind(args, revit, parsed=None):
                                category=(selected.validator or {}).get("category", ""),
                                pins=getattr(selected, "uses", {}))
     if not (args.get("batch_entries") or args.get("sibling")):
-        for row in rows:
-            lean_spec.check_derived(row, args.get("derived", []))
+        lean_spec.check_derived_rows(rows, args.get("derived", []))
     dependencies = references(method, groups, revit, physical) if looped and not harness else {}
     fingerprints = {}
     for key in [*dependencies, *([] if publish else [physical])]:
@@ -632,7 +635,9 @@ async def prepare_rows(args, tickets, queries, directories, cache=None):
         await resolve_choices(method, parsed.rows, reads)
         await source_reads.check_stamp(stamp)
         summary = parsed.summary()
-        if not generated and len(parsed.rows) > 20:
+        document = reads.snapshot.document.get("document_id")
+        if not generated and (len(parsed.rows) > 20
+                              or cache and cache.typed_total(document, method.name, parsed.rows) > 20):
             if not args.get("typed_rows_reason"):
                 await check_source(cache, method, parsed.rows, stamp)
             summary["rows_typed"] = row_sources.typed_notice(parsed.rows)
@@ -676,11 +681,15 @@ async def propose(args, session, reads=None, *, repair=None):
         if parsed.guard:
             await source_reads.check_stamp(reads.stamp)
             plan["rows_guard"] = parsed.guard
-    if not plan["generated"] and len(rows) > 20 and not (args.get("batch_entries") or args.get("sibling")):
+    typed = not plan["generated"] and not (args.get("batch_entries") or args.get("sibling"))
+    work = written_code.generalization.get()
+    cache = work.state.source_cache if work else None
+    # Task book 31 M5: tables of 12, 16 and 16 rows add up for the same tool on this connection and document.
+    if typed and (len(rows) > 20 or cache and cache.typed_total(document, method.name, rows) > 20):
         if reason := args.get("typed_rows_reason"):
             plan["typed_rows_reason"] = reason
-        elif work := written_code.generalization.get():
-            await check_source(work.state.source_cache, method, rows, reads.stamp)
+        elif work:
+            await check_source(cache, method, rows, reads.stamp)
         plan.setdefault("summary", {})["rows_typed"] = row_sources.typed_notice(rows)
     if plan["looped"]:
         programs = await asyncio.to_thread(lambda: list(chunks(method, rows, dependencies, document,
@@ -751,6 +760,8 @@ async def propose(args, session, reads=None, *, repair=None):
                     elements=plan, action=dict(kind="execute_code", code=shown), uses_added=args.get("uses_added", []),
                     snapshot_fingerprint=reads.snapshot.fingerprint, snapshot_document_id=document,
                     snapshot_document_state=reads.stamp, language=session.language or "en")
+    if typed and cache is not None:
+        cache.add_typed(document, method.name, rows)
     return lean_spec.ToolOutcome({"accepted": True}, spec_event=single_card(spec, {
         "errors": [], "reconcile": {"ready": True}, "run": "confirm", "run_reason": "lean_needs_person"}))
 

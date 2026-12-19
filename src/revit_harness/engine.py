@@ -27,7 +27,7 @@ from revit_harness.document_changes import (
     report_identity, state_evidence,
 )
 from revit_harness.call_timing import set_stage, timed
-from revit_harness.confirm_reads import check_rows_guard
+from revit_harness.confirm_reads import REREAD_PAUSE, check_rows_guard
 from revit_harness.errors import ApiError, ProjectCheckError, revit_unreachable, turn_in_progress
 from revit_harness.events import Event
 from revit_harness.lean_context import current_selection, remember_execution, remember_selection
@@ -183,7 +183,7 @@ async def _open_confirmed_view(revit, session, approval, projection, scope, on_w
     else:
         client = await revit.client()
         if watched_spec and not unchanged:
-            snapshot = await revit.snapshot_now(client, [])
+            snapshot = await _verified_snapshot(revit, client)
             try:
                 _compare_project(watched_spec, snapshot)
                 if view_id is not None and snapshot.document.get("document_id") != projection["document_id"]:
@@ -262,7 +262,7 @@ async def _run_verified(revit, client, session, spec, pack, on_write_start, exec
                     # Keep the checked client's document guard around each remaining body.
                     checked.pending = False
             else:
-                snapshot = await revit.snapshot_now(client, [])
+                snapshot = await _verified_snapshot(revit, client)
                 if batch_continuation:
                     if spec.snapshot_document_id != snapshot.document.get("document_id"):
                         raise ProjectCheckError(409, "card_changed", ProjectCheckError.DOCUMENT_CHANGED)
@@ -301,6 +301,15 @@ async def _run_verified(revit, client, session, spec, pack, on_write_start, exec
             session.ready_card = session.spec = None
             session.model_card = False
         raise
+
+
+async def _verified_snapshot(revit, client):
+    """A fresh snapshot, read once more when it could not verify the document (task book 31 M1)."""
+    snapshot = await revit.snapshot_now(client, [])
+    if not snapshot_document(snapshot)["fingerprint"]:
+        await asyncio.sleep(REREAD_PAUSE)
+        snapshot = await revit.snapshot_now(client, [])
+    return snapshot
 
 
 def _compare_project(spec, snapshot):
@@ -698,6 +707,9 @@ class Harness:
         checked = StampedClient(await self.ports.revit.client(), expected=spec.snapshot_document_id)
         try:
             document = await document_info(checked, [])
+            if not checked.changed and not document.get("fingerprint"):
+                await asyncio.sleep(REREAD_PAUSE)
+                document = await document_info(checked, [])
         except OSError as exc:
             raise revit_unreachable(exc) from None
         if checked.changed:

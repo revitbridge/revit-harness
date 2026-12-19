@@ -1,12 +1,14 @@
 """Suggest a replayable source, never infer permission to execute a replacement."""
 import asyncio
 from collections import Counter, OrderedDict, defaultdict
+from contextvars import ContextVar
 import json
 import math
 
 from revit_harness import row_mapping, row_sources, source_reads
 from revit_harness.lean_spec import same_json
 from revit_harness.ports import current
+from revit_harness.read_client import leave_running, within
 
 
 POINT = ("x", "y")
@@ -286,11 +288,32 @@ def whole_spans(rows, crossings, coords):
     return walls, ends
 
 
+MATCH_SECONDS = .5
+_attempt = ContextVar("source_match_attempt", default=None)
+
+
+class Abandoned(Exception):
+    """The write went on without this check; start no further read for it."""
+
+
 class SourceCache:
     """One connection. Cache copied primitives, including empty reads, for the current revision."""
     def __init__(self):
         self.lock = asyncio.Lock()
         self.documents = OrderedDict()
+        self.background = set()
+        self.typed = OrderedDict()  # (document_id, tool) -> typed rows this connection already sent
+
+    def typed_total(self, document, tool, rows):
+        """Task book 31 M5: typed rows of this tool's earlier calls on this connection and document, plus these.
+        Every write changes the document state, so the family is the document, not its change number."""
+        return self.typed.get((document, tool), 0) + len(rows)
+
+    def add_typed(self, document, tool, rows):
+        key = document, tool
+        self.typed[key] = self.typed.pop(key, 0) + len(rows)
+        while len(self.typed) > 64:
+            self.typed.popitem(last=False)
 
     def revision(self, stamp):
         key = stamp.watch_id, stamp.document_id
@@ -314,6 +337,8 @@ class SourceCache:
         key = "grids" if name.startswith("grid_") else name
         identity = key, spec.get("level")
         data = self.revision(stamp)
+        if identity not in data and (attempt := _attempt.get()) is not None and attempt["left"]:
+            raise Abandoned
         if identity not in data:
             data[identity] = None
             omissions = Counter()
@@ -329,19 +354,33 @@ class SourceCache:
             return
         clock = current().clock.monotonic
         start = clock()
-        try:
-            async with asyncio.timeout(.5), self.lock:
+        attempt = {"left": False}
+
+        async def check():
+            _attempt.set(attempt)
+            async with self.lock:
+                if attempt["left"]:
+                    return None
                 result = await self.find(rows, stamp, *fields, integers, kind, set(params))
                 if result and shorter(result, rows):
                     await source_reads.check_stamp(stamp)
-                    if clock() - start <= .5:
-                        return result
+                    return result
+
+        # Never cancel a read in flight: past its time the check finishes in the background, its reads go to
+        # this cache, and the write goes on without it.
+        task = leave_running(check(), self.background)
+        try:
+            result = await within(task, MATCH_SECONDS)
         except Exception:
             # This optional check must never make a valid typed table depend on a reader.
             return
+        finally:
+            attempt["left"] = True
+        if result and clock() - start <= MATCH_SECONDS:
+            return result
 
     async def find(self, rows, stamp, coords, levels, integers, kind="", params=frozenset()):
-        result = await self.find_equal(rows, stamp, coords, levels, integers)
+        result = await self.find_equal(rows, stamp, coords, levels, integers, kind)
         if result or levels and any(r[k] != rows[0][k] for k in levels for r in rows):
             return result
         base = next((rows[0][k] for k, field in levels.items() if field == "level"), None)
@@ -403,7 +442,7 @@ class SourceCache:
         left = [item for item in left if item["grid"] in walls]
         return await asyncio.to_thread(proposal, rows, spec, left, [{}], coords, {}, set())
 
-    async def find_equal(self, rows, stamp, coords, levels, integers):
+    async def find_equal(self, rows, stamp, coords, levels, integers, kind=""):
         varying = {k: f for k, f in levels.items() if any(r[k] != rows[0][k] for r in rows)}
         cross, right = {}, [{}]
         if varying and len(coords) != 1:
@@ -419,6 +458,11 @@ class SourceCache:
         elif len(coords) == 4:
             candidates = [dict(source="grid_segments"), *(dict(source="lines", kind=k)
                           for k in ("model", "detail", "room_separation"))]
+        elif kind in ("OST_Doors", "OST_Windows"):
+            # Task book 31 M6: an opening is never at a grid crossing or a room's interior point, and its edges
+            # are its own level's. One read, the same one the edge path in find reuses, keeps the 500 ms budget.
+            base = next((rows[0][k] for k, field in levels.items() if field == "level"), None)
+            candidates = [dict(source="room_edges", **({"level": base} if base and not varying else {}))]
         else:
             candidates = [dict(source="grid_intersections")]
             base = next((k for k, field in levels.items() if field == "level"), None)

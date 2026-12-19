@@ -150,16 +150,20 @@ Expect(((Material)created[1]).Color.Green == 20, "rgb");
 Expect(doc.Elements.OfType<Material>().Count() == 4, "rolled back");
 """),
     ("ensure_family_type",
-     [dict(category="OST_Doors", name="D1000", family="Door", seed_type="900", set={"Width": 1000}),
+     [dict(category="OST_Doors", name="D1000", family="Door", seed_type="900", set={"Width": 1000, "Rough Width": 1100}),
       dict(category="Doors", name="900", family="Door"),
       dict(category="OST_Walls", name="X"),
       dict(category="OST_Doors", name="D2", seed_type="900"),
-      dict(category="Doors", name="D3", family="Sliding")],
+      dict(category="Doors", name="D3", family="Sliding"),
+      dict(category="Doors", name="D4", family="Sliding", set={"Height": 2100})],
      """
-Expect(failed.Count == 3 && failed[0].StartsWith("1:exists:") && failed[1].StartsWith("2:exception:No seed type")
+Expect(failed.Count == 4 && failed[0].StartsWith("1:exists:") && failed[1].StartsWith("2:exception:No seed type")
     && failed[2].StartsWith("3:exception:Several families"), "failed");
+// Task book 31 M4: a common name resolves by category; an unknown one lists the writable names with built-in names.
+Expect(failed[3].StartsWith("5:set:Height: No such parameter. Writable: Rough Width (FAMILY_ROUGH_WIDTH_PARAM), Width."), "names");
 var d = (FamilySymbol)created[0];
 Expect(created.Count == 2 && d.Name == "D1000" && d.FamilyName == "Door" && (double)d.P["Width"].Value == 1000 / 304.8, "type and set");
+Expect((double)d.P["FAMILY_ROUGH_WIDTH_PARAM"].Value == 1100 / 304.8, "common name");
 Expect(((FamilySymbol)created[1]).FamilyName == "Sliding", "family seed");
 """),
     ("ensure_layered_type",

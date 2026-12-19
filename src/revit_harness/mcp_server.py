@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import json
+import re
 import secrets
 import warnings
 from collections import Counter, OrderedDict, deque
@@ -183,7 +184,7 @@ INSTRUCTIONS = (
     "if tool, values and targets match, else harness_decline.\n"
     "4. " + GUIDE_ADVICE + " C# method body in transaction (document, parameters). End with return. considered is optional.\n"
     "5. Before you report the task as done, read harness_state.repairs and repair or abandon each item. "
-    "For new_tools call harness_review_tools once. "
+    "Ask mode: for new_tools call harness_review_tools once. "
     "Leave tools pending unattended or without designer reply. "
     "List approvals and reasons. "
     + CLOSING + " Use report: 'full'; show the designer unattended_report. "
@@ -1085,6 +1086,32 @@ CAREFUL = {
                     "changes many elements' parameters or types"),
     **dict.fromkeys(("load_family", "link_cad", "link_revit_model"), "loads or links a file"),
 }
+# Task book 31 M7: set_parameter on element ids the call itself names is not careful.
+EXPLICIT_IDS = 50
+_ELEMENT_ID = re.compile(r"[1-9][0-9]{0,18}")
+
+
+def explicit_ids(params):
+    """The element ids a call names in element_ids: 1 to 50 distinct positive whole numbers given as
+    comma-separated ASCII digits (or one whole number), else None. An empty value means the Revit
+    selection and is never explicit."""
+    value = (params or {}).get("element_ids")
+    if type(value) is int:
+        value = str(value)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    parts = [part.strip() for part in value.split(",")]
+    if (not 1 <= len(parts) <= EXPLICIT_IDS or not all(_ELEMENT_ID.fullmatch(part) for part in parts)
+            or len(set(parts)) != len(parts)):
+        return None
+    return parts
+
+
+def careful_builtin(name, params=None):
+    """Why a built-in's call is careful by name, or None. Only set_parameter has a narrower case."""
+    if name == "set_parameter" and explicit_ids(params) is not None:
+        return None
+    return CAREFUL.get(name)
 
 def form_schema(form, redactor):
     """A flat schema the client can show as a form: one single choice per question.
@@ -2534,21 +2561,35 @@ class MCPHost:
         if self.service.grant_budget:
             self.service.grant_budget.used = value
 
-    def batch_eligibility(self, tool):
+    def batch_eligibility(self, tool, params=None):
         status = self.user_review(tool)
-        why = self.careful(None, tool, status) if self.exclusions() is not None else "unreadable exclusion list"
+        why = (self.careful(None, tool, status, params) if self.exclusions() is not None
+               else "unreadable exclusion list")
         if (why == PENDING_WHY and (self.asking.get() or {}).get("pending_batch")
                 and template_review.safe_template(self.h.ports.revit.store.load(tool))):
             return False, None
         return status == (None, False), why
 
+    def installed(self, tool):
+        """An installed tool or harness row tool; an unknown name is neither a read nor a write."""
+        revit = self.h.ports.revit
+        try:
+            revit.require_tool_name(tool)
+            pack = revit.store.load(tool)
+        except (ApiError, OSError, ValueError):
+            return False
+        return bool(pack and pack.name == tool) or tool in builtin_rows.HARNESS
+
     @timed("prepare")
     def batch_kind(self, calls):
-        reads = [self.service.read_only_pack(tool) for tool in dict.fromkeys(e.tool for e in calls)]
+        # Task book 31 M5: classify by the installed pack's effect. An unknown name (dsh sent level_elements, the
+        # LevelElements helper) is refused by the entry check as unknown, not as a write in a mixed batch.
+        known = [tool for tool in dict.fromkeys(e.tool for e in calls) if self.installed(tool)]
+        reads = [self.service.read_only_pack(tool) for tool in known]
         if any(reads) and not all(reads):
-            names = ", ".join(f"{i} ({e.tool})" for i, e in enumerate(calls, 1))
+            names = ", ".join(f"{i} ({e.tool})" for i, e in enumerate(calls, 1) if e.tool in known)
             raise ApiError(422, "invalid_args", f"Mixed batch: {names}. Send the reads first.")
-        return "read" if all(reads) else "write"
+        return "read" if reads and all(reads) else "write"
 
     def row_batch(self, calls):
         if not self.chat_approval:
@@ -2798,6 +2839,7 @@ class MCPHost:
                                                                    "tools_to_review": brief_tools}}
                 props.update(REMAINING)
                 props["repairs_open"] = {"type": "integer", "minimum": 0}
+                props.update(review_tools_included={"type": "boolean"}, tool_review={"type": "object"})
                 props.update(tools_to_review=PENDING_TOOLS, tool_reviews={"type": "array", "items": {"type": "object"}},
                              unattended_report={**report, "properties": {**report["properties"],
                                  "report_next": {"const": status_report.NEXT},
@@ -2890,6 +2932,9 @@ class MCPHost:
             if model is Result:
                 output = {"type": "object", "properties": {"id": {"type": "string"}, "finished": {"type": "boolean"},
                           "state_seq": {"type": "integer"}, **MODE_OFFER}}
+            if self.chat_approval and model in (Call, Code, Confirm, ChatConfirm):
+                props.update(REMAINING, repairs_open={"type": "integer", "minimum": 0},
+                             pending_tools={"type": "integer", "minimum": 0})
             if self.chat_approval and model in (Call, Code, ChatConfirm):
                 props["state"] = {"enum": [*props["state"]["enum"], "done", "check"]}
                 props.update(rows={"type": "integer"}, ok={"type": "integer"}, ids={"type": "array"},
@@ -3101,6 +3146,8 @@ class MCPHost:
                                               state="saving" if row.get("state") == "saving" else "ready")
                 self.sync_boards()
                 result["state_seq"] = state.board.seq
+                if self.chat_approval and call is not None and call.wrote:
+                    result.update(await self.after_write(state))
             if result is not None and (state.board or params.name == "harness_status"):
                 if params.name == "harness_status":
                     if "section" in result:
@@ -3687,6 +3734,8 @@ class MCPHost:
                         if "summary" in result:
                             result["summary"] = model_summary.cut(result["summary"])
                     else:
+                        if args.section is None and state.mode.name == "unattended":
+                            result.update(await self.unattended_review(ctx))
                         tools = (await asyncio.to_thread(status_report.user_tools, revit.store)
                                  if args.section in (None, "tools") else [])
                         result = status_report.select(result, args, tools)
@@ -6131,7 +6180,7 @@ class MCPHost:
         count = len(spec.entries) if batch else 1
         if batch:
             tool = "batch"
-            eligibility = [self.batch_eligibility(e.spec.action.tool) for e in spec.entries]
+            eligibility = [self.batch_eligibility(e.spec.action.tool, e.params) for e in spec.entries]
             if any(reason for _, reason in eligibility):
                 return "card_changed"
             builtin = all(installed for installed, _ in eligibility)
@@ -7000,7 +7049,7 @@ class MCPHost:
         except Exception:
             return "tool not built in", False
 
-    def careful(self, spec, tool, status=None):
+    def careful(self, spec, tool, status=None, params=None):
         """Why the calling agent must review this card under the grant for every change, or None."""
         if isinstance(spec, CodeSpec):
             return careful_code(spec.source().code)
@@ -7009,8 +7058,10 @@ class MCPHost:
         name = tool.casefold()
         if name in (self.exclusions() or ()):
             return "deletes"
-        if name in CAREFUL:
-            return CAREFUL[name]
+        if params is None and spec is not None:
+            params = {b.name: b.value for b in getattr(spec, "parameters", ())}
+        if why := careful_builtin(name, params):
+            return why
         why, _ = status if status is not None else self.user_review(tool)
         return why
 
@@ -7045,6 +7096,11 @@ class MCPHost:
         if ids is not None:
             facts["elements"] = len(ids)
         return facts
+
+    async def after_write(self, state):
+        """Task book 31 M5: what an agent polled harness_state for, on every write reply (well under 400 characters)."""
+        return {**state.remaining(), "repairs_open": len(state.board.repairs.open),
+                "pending_tools": len(await self.pending_tools())}
 
     async def pending_tools(self):
         registry = getattr(self.h.ports.revit, "new_tools", None)
@@ -7099,6 +7155,62 @@ class MCPHost:
                            "Send harness_review_tools again to review the pending tools.")
         return responses[REVIEW_KEY]
 
+    async def unattended_review(self, ctx):
+        """Task book 31 M5: the rows harness_review_tools would list unattended, where nothing is decided, so the
+        closing full status replaces that call. Wait for run-first reviews and saves the same way unless busy."""
+        state = ctx.lifespan_context
+        if not state.busy:
+            await state.after.wait(monitor.deadline_seconds("review", 0, self.h.options.monitor_budget))
+            if self.saves.active:
+                deadline = monitor.deadline_seconds("parameterize", 0, self.h.options.monitor_budget)
+                await asyncio.wait([job.task for job in self.saves.active.values()], timeout=deadline)
+        pending = await self.pending_tools()
+        listed = await self.review_rows(ctx, pending, review=True)
+        for row, raw in zip(listed, pending):
+            if detail := self.review_detail(state, raw):
+                row["review_detail"] = detail
+        text = "Tools remain pending while unattended." if listed else "No tools await review."
+        return dict(review_tools_included=True, tool_review=dict(text=text, tools_to_review=listed,
+                    still_pending=[row["name"] for row in pending], next=LEAVE_TOOLS if listed else ""))
+
+    def review_detail(self, state, row):
+        """The one-line review notes harness_review_tools adds to its text for a pending row."""
+        parts = []
+        if row.get("oversize"):
+            size = row["size"]
+            parts.append(f"Oversize: {size['characters']} characters, {size['lines']} lines, "
+                         f"longest line {size['longest_line']}. Cannot run in ask mode.")
+        if row.get("scene_default"):
+            parts.append("Check scene defaults " + ", ".join(
+                f"{d['name']} on line {d['line']}" for d in row["scene_default"]) + ".")
+        if rewrite := row.get("rewrite"):
+            if rewrite["state"] == "pending":
+                parts.append("A condensed version is pending.")
+            elif rewrite["state"] == "needs_designer":
+                parts.append("A condensed version awaits designer acceptance.")
+            elif rewrite["state"] == "failed":
+                why = rewrite.get("reason")
+                detail = {
+                    "output_cut": "The writer ran out of output tokens.",
+                    "provider_error": "The model provider failed or timed out.",
+                    "invalid_reply": "The model returned an invalid reply.",
+                    "io": "Could not read or write the rewrite files. Check storage and permissions.",
+                    "brief_too_large": "The review exceeds the size limit. Shorten the tool.",
+                    "cancelled": "The rewrite was interrupted.",
+                    "document_changed": "The original document is no longer active. Reopen it first.",
+                    "writer_not_configured": "The background writer is not configured.",
+                    "disabled": "Background rewriting is disabled.",
+                    "missing_expect": "The original run had no expectation checks.",
+                    "dry_run_not_rolled_back": "Rollback was not confirmed. Check the model before continuing.",
+                }.get(why, f"The rewrite failed the {str(why).replace('_', ' ')} check.")
+                if row.get("retry_inputs"):
+                    detail += (" Leave pending for designer review." if state.mode.name == "unattended" else
+                               " The designer can choose retry in harness_review_tools.")
+                else:
+                    detail += " Submit a revised tool with expect if needed."
+                parts.append(detail)
+        return " ".join(parts)
+
     async def review_tools(self, ctx, args, *, changed=False):
         """The designer keeps or discards newly written tools. Revit is never contacted."""
         state = ctx.lifespan_context
@@ -7110,41 +7222,7 @@ class MCPHost:
         names = [row["name"] for row in pending]
         listed = await self.review_rows(ctx, pending, review=True)
         def summary(row):
-            parts = []
-            if row.get("oversize"):
-                size = row["size"]
-                parts.append(f"Oversize: {size['characters']} characters, {size['lines']} lines, "
-                             f"longest line {size['longest_line']}. Cannot run in ask mode.")
-            if row.get("scene_default"):
-                parts.append("Check scene defaults " + ", ".join(
-                    f"{d['name']} on line {d['line']}" for d in row["scene_default"]) + ".")
-            if rewrite := row.get("rewrite"):
-                if rewrite["state"] == "pending":
-                    parts.append("A condensed version is pending.")
-                elif rewrite["state"] == "needs_designer":
-                    parts.append("A condensed version awaits designer acceptance.")
-                elif rewrite["state"] == "failed":
-                    why = rewrite.get("reason")
-                    detail = {
-                        "output_cut": "The writer ran out of output tokens.",
-                        "provider_error": "The model provider failed or timed out.",
-                        "invalid_reply": "The model returned an invalid reply.",
-                        "io": "Could not read or write the rewrite files. Check storage and permissions.",
-                        "brief_too_large": "The review exceeds the size limit. Shorten the tool.",
-                        "cancelled": "The rewrite was interrupted.",
-                        "document_changed": "The original document is no longer active. Reopen it first.",
-                        "writer_not_configured": "The background writer is not configured.",
-                        "disabled": "Background rewriting is disabled.",
-                        "missing_expect": "The original run had no expectation checks.",
-                        "dry_run_not_rolled_back": "Rollback was not confirmed. Check the model before continuing.",
-                    }.get(why, f"The rewrite failed the {str(why).replace('_', ' ')} check.")
-                    if row.get("retry_inputs"):
-                        detail += (" Leave pending for designer review." if state.mode.name == "unattended" else
-                                   " The designer can choose retry in harness_review_tools.")
-                    else:
-                        detail += " Submit a revised tool with expect if needed."
-                    parts.append(detail)
-            return " ".join(parts)
+            return self.review_detail(state, row)
 
         def result(text, kept=(), discarded=(), not_deleted=None, restored=(), **extra):
             if "tools_to_review" in extra:

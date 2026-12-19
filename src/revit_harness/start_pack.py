@@ -31,12 +31,16 @@ EXAMPLES = [
                                 {"tool": "list_types", "params": {"category": "OST_StructuralColumns"}}]}},
 ]
 TEXT = ("creating: tool: row fields (? optional); each also takes set. sources: name(arguments): fields. "
-        "approved: true runs without review. Cross levels for anything per storey.")
+        "approved: true runs without review. Cross levels for anything per storey. "
+        # Task book 31 M5: each step a slow model service waits for costs seconds.
+        "Unattended synchronous writes need no harness_state polling: each write reply carries repairs_open, "
+        "grant_left, builtin_left and pending_tools.")
 
 
 def creating_line(tool):
     """One creating tool and the fields its rows take."""
-    return f"{tool.name}: " + " ".join(field for field in builtin_rows.row_fields(tool) if field != "set?")
+    fields = " ".join(field for field in builtin_rows.row_fields(tool) if field != "set?")
+    return f"{tool.name}: {fields}{builtin_rows.placed(tool)}"
 
 
 def source_lines():
