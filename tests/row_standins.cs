@@ -45,7 +45,16 @@ class Runner {
             throw new Exception("filter before copying CAD");
         if (Run(Elements,"elements","","Door")[0].GetProperty("values").GetProperty("Mark").GetString()!="001")
             throw new Exception("parameter");
-        if (Run(Rooms,"room_edges")[0].GetProperty("wall_id").GetInt32()!=10) throw new Exception("room");
+        var rooms = JsonSerializer.SerializeToElement(Rooms(doc,
+            new object[]{"room_edges", 0, "", "", doc.GetHashCode().ToString()})).GetProperty("Value");
+        var edge = rooms.GetProperty("items")[0];
+        if (edge.GetProperty("wall_id").GetInt32()!=10 ||
+            Math.Abs(edge.GetProperty("point")[1].GetDouble()*304.8-5950)>1e-6 ||
+            Math.Abs(edge.GetProperty("wall_point")[0].GetDouble()*304.8-1500)>1e-6 ||
+            Math.Abs(edge.GetProperty("wall_point")[1].GetDouble()*304.8-6000)>1e-6 ||
+            Math.Abs(edge.GetProperty("offset_along_wall").GetDouble()*304.8-4500)>1e-6 ||
+            rooms.GetProperty("skipped").GetProperty("no_location").GetInt32()!=1)
+            throw new Exception("room boundary on a reversed wall");
         JsonElement Circuits(string level, string phase, int offset = 0) {
             var args = new object[]{"regions", offset, "", level, phase, doc.GetHashCode().ToString()};
             return JsonSerializer.SerializeToElement(Regions(doc, args)).GetProperty("Value");
@@ -110,7 +119,7 @@ class Document {
     public List<Category> Categories = new();
     public List<Element> All = new();
     public Element GetElement(ElementId id) => id.Value switch { 1 or 7 => new Level(), 4 => new GraphicsStyle(),
-        5 => new Wall(), _ => new Element() };
+        5 => new Wall(), 6 => new Wall { Location = null }, _ => new Element() };
 }
 class FilteredElementCollector : List<Element> {
     public FilteredElementCollector(Document d) : base(d.All) {}
@@ -120,14 +129,16 @@ class FilteredElementCollector : List<Element> {
     public void OfCategoryId(ElementId id) => RemoveAll(e => e.Category.Id.Value!=id.Value);
 }
 record XYZ(double X, double Y, double Z);
+record Hit(XYZ XYZPoint, double Parameter);
 class GeometryObject { public ElementId GraphicsStyleId => new(4); }
 class Curve : GeometryObject {
     public bool IsBound => true;
-    public double Length => 3;
-    public XYZ GetEndPoint(int i) => new(i*3,0,0);
-    public XYZ Evaluate(double t,bool norm) => new(t*3,0,0);
-    public Curve Project(XYZ p) => this;
-    public double Parameter => 1;
+    public double Start, End = 3, Y;
+    public double Length => Math.Abs(End-Start);
+    public XYZ GetEndPoint(int i) => Evaluate(i,true);
+    public XYZ Evaluate(double t,bool norm) => new(Start+t*(End-Start),Y,0);
+    public Hit Project(XYZ p) => new(new XYZ(p.X,Y,0), 10+(Start-p.X));
+    public double ComputeNormalizedParameter(double raw) => (raw-10)/Length;
 }
 class Line : Curve {}
 class Grid : Element { public Curve Curve => new Line(); }
@@ -138,7 +149,7 @@ class CurveElement : Element {
 class ModelCurve : CurveElement {}
 class DetailCurve : CurveElement {}
 class LocationPoint { public XYZ Point => new(1,2,0); }
-class LocationCurve { public Curve Curve => new Line(); }
+class LocationCurve { public Curve Curve => new Line { Start=6000/304.8, End=0, Y=6000/304.8 }; }
 class Transform {
     public static Transform Identity => new();
     public XYZ BasisX => new(1,0,0);
@@ -161,12 +172,15 @@ class ImportInstance : Element {
         new GeometryInstance { Children = { new GeometryInstance { Children = {new Line(),new PolyLine()} } } } };
 }
 class SpatialElementBoundaryOptions : IDisposable { public void Dispose() {} }
-class BoundarySegment { public ElementId ElementId => new(5); public Curve GetCurve() => new Line(); }
+record BoundarySegment(long Id) {
+    public ElementId ElementId => new(Id);
+    public Curve GetCurve() => new Line { Start=500/304.8, End=2500/304.8, Y=5950/304.8 };
+}
 namespace Autodesk.Revit.DB.Architecture {
     class Room : Element {
         public string Number => "A";
         public List<List<BoundarySegment>> GetBoundarySegments(SpatialElementBoundaryOptions opts)
-            => new() { new() { new() } };
+            => new() { new() { new(5), new(6) } };
     }
 }
 namespace Autodesk.Revit.Exceptions { class RegenerationFailedException : Exception {} }

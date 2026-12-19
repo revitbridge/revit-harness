@@ -125,7 +125,8 @@ async def test_non_grid_sources_and_mm_names(server, revit, kind):
     host = server()
     common = dict(level="L1", has_room=False, area=1, side_count=4, phase=1, span=[0, 1], length=1,
                   room_name="Office", room_number="1", layer="A")
-    doc.items[kind] = [dict(common, id=i, wall_id=i, point=[i, 1], a=[i, 1], b=[i, 2]) for i in range(1, 22)]
+    doc.items[kind] = [dict(common, id=i, wall_id=i, point=[i, 1], wall_point=[i, 1.1], offset_along_wall=i,
+                            a=[i, 1], b=[i, 2]) for i in range(1, 22)]
     rows = [dict(xMm=round(i*304.8, 1), yMm=304.8, levelName="L1") for i in range(1, 22)]
     if kind == "lines":
         rows = [dict(levelName="L1", x1Mm=r["xMm"], y1Mm=r["yMm"], x2Mm=r["xMm"], y2Mm=609.6) for r in rows]

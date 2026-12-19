@@ -32,7 +32,8 @@ STOREY = {"LevelElements", "CopyToLevel", "TopsNotAtALevel"}
 ORIGINAL = set("ArcOf AreaM2 ById CurveInfo DuplicateType Ft IdOf LevelByName LocationCurve LoopFrom LoopOf "
                "MaterialByName Mm OffsetLoop Pt SetSingleLayer TypeByName WallLines".split())
 VERSIONS = {"SetSingleLayer": 2, "OffsetLoopEach": 5, "OffsetLoopEachOn": 4, "UnionStatus": 8, "OuterBoundary": 7, "LinkedElements": 2,
-            "CircuitLoops": 2, "PlanFootprint": 2, "RoomLoops": 2, "BoundaryOffsetsMm": 3, "TryEach": 2}
+            "CircuitLoops": 2, "PlanFootprint": 2, "RoomLoops": 2, "BoundaryOffsetsMm": 3, "TryEach": 2,
+            "HostWallAt": 2}
 ROOM_REFERENCE = dict(referenceM2=100.0, levelId=23, exteriorIds=list(range(101, 115)), width=200 / 304.8,
                       verticesMm=[[0, 0], [10000, 0], [10000, 10000], [0, 10000]])
 

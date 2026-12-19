@@ -35,10 +35,12 @@ SOURCES = {
                 "(true by default, false includes occupied circuits). Interior points in mm.",
                 XY + " area_m2 has_room side_count", "create_room", dict(level="L1"),
                 dict(x="x", y="y", level_name={"value": "L1"})),
-    "room_edges": ("level on", "Optional level and on (wall)",
-                   "room_number room_name wall_id mid_x mid_y length exterior neighbour_number neighbour_name",
-                   "create_door_on_wall", dict(level="L1"), dict(type_name={"value": "D900"},
-                   level_name={"value": "L1"}, x="mid_x", y="mid_y")),
+    "room_edges": ("level on", "Optional level and on (wall). mid_x/y lie on the boundary. "
+                   "wall_x/y lie on the location curve. offset_along_wall is in mm from its start.",
+                   "room_number room_name wall_id mid_x mid_y wall_x wall_y offset_along_wall "
+                   "length exterior neighbour_number neighbour_name",
+                   "create_door_on_wall", dict(level="L1", where={"neighbour_name": {"eq": "走廊"}}),
+                   dict(type_name={"value": "D900"}, level_name={"value": "L1"}, x="wall_x", y="wall_y")),
     "elements": ("category parameters level", "category, parameters (names become fields), optional level",
                  "id type_name level " + XY + " " + ENDS, "create_column",
                  dict(category="OST_Columns", parameters=["Mark"]), dict(COLUMN, type_name="type_name",
@@ -193,6 +195,8 @@ def edges(items, skipped):
             neighbour = next(iter(other.values()), {})
             yield dict(room_number=item["room_number"], room_name=item["room_name"], wall_id=wall,
                        mid_x=mm(item["point"][0]), mid_y=mm(item["point"][1]), length=mm(item["length"]),
+                       wall_x=mm(item["wall_point"][0]), wall_y=mm(item["wall_point"][1]),
+                       offset_along_wall=mm(item["offset_along_wall"]),
                        exterior=not other, neighbour_number=neighbour.get("room_number"),
                        neighbour_name=neighbour.get("room_name"))
 

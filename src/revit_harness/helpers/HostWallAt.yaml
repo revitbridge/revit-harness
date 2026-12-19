@@ -1,8 +1,8 @@
 name: HostWallAt
-version: 1
+version: 2
 signature: "Wall HostWallAt(Dictionary<long, List<Wall>> walls, long levelId, XYZ point, string levelName)"
-summary: "Find a wall at a plan point on one base level within one millimetre."
-returns: "The most interior match. Throws for missing or tied hosts."
+summary: "Find the nearest wall on one base level within half its width plus 1 mm."
+returns: "The nearest wall. Throws for missing hosts or distances tied within 1 mm."
 units: "Model feet."
 tags: [wall, host, point, window, door]
 applies_when: ["Find a host in walls grouped by base level once before a loop"]
@@ -12,8 +12,8 @@ body: |-
   Wall HostWallAt(Dictionary<long, List<Wall>> walls, long levelId, XYZ point, string levelName)
   {
       Wall best = null;
-      double clearance = -1;
-      bool tied = false;
+      const double tolerance = 1.0 / 304.8 + 1e-9;
+      double nearest = double.PositiveInfinity, second = double.PositiveInfinity;
       if (walls.TryGetValue(levelId, out var candidates))
       {
           foreach (var wall in candidates)
@@ -22,19 +22,19 @@ body: |-
               if (curve == null || !curve.IsBound) continue;
               var start = curve.GetEndPoint(0);
               var at = new XYZ(point.X, point.Y, start.Z);
-              if (curve.Distance(at) > 1.0 / 304.8) continue;
-              double distance = Math.Min(at.DistanceTo(start), at.DistanceTo(curve.GetEndPoint(1)));
-              if (distance > clearance + 1e-9)
+              double distance = curve.Distance(at);
+              if (distance > wall.Width / 2 + tolerance) continue;
+              if (distance < nearest)
               {
+                  second = nearest;
+                  nearest = distance;
                   best = wall;
-                  clearance = distance;
-                  tied = false;
               }
-              else if (Math.Abs(distance - clearance) <= 1e-9) tied = true;
+              else if (distance < second) second = distance;
           }
       }
       if (best == null) throw new InvalidOperationException("no_host: No wall at this point on " + levelName + ".");
-      if (tied) throw new InvalidOperationException("ambiguous_host: Several walls at this point on " + levelName + ".");
+      if (second - nearest <= tolerance) throw new InvalidOperationException("ambiguous_host: Several walls at this point on " + levelName + ".");
       return best;
   }
 example: |-

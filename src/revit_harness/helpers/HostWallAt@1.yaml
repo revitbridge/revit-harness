@@ -1,0 +1,43 @@
+name: HostWallAt
+version: 1
+signature: "Wall HostWallAt(Dictionary<long, List<Wall>> walls, long levelId, XYZ point, string levelName)"
+summary: "Find a wall at a plan point on one base level within one millimetre."
+returns: "The most interior match. Throws for missing or tied hosts."
+units: "Model feet."
+tags: [wall, host, point, window, door]
+applies_when: ["Find a host in walls grouped by base level once before a loop"]
+not_for: ["Face hosts"]
+needs: []
+body: |-
+  Wall HostWallAt(Dictionary<long, List<Wall>> walls, long levelId, XYZ point, string levelName)
+  {
+      Wall best = null;
+      double clearance = -1;
+      bool tied = false;
+      if (walls.TryGetValue(levelId, out var candidates))
+      {
+          foreach (var wall in candidates)
+          {
+              var curve = (wall.Location as LocationCurve)?.Curve;
+              if (curve == null || !curve.IsBound) continue;
+              var start = curve.GetEndPoint(0);
+              var at = new XYZ(point.X, point.Y, start.Z);
+              if (curve.Distance(at) > 1.0 / 304.8) continue;
+              double distance = Math.Min(at.DistanceTo(start), at.DistanceTo(curve.GetEndPoint(1)));
+              if (distance > clearance + 1e-9)
+              {
+                  best = wall;
+                  clearance = distance;
+                  tied = false;
+              }
+              else if (Math.Abs(distance - clearance) <= 1e-9) tied = true;
+          }
+      }
+      if (best == null) throw new InvalidOperationException("no_host: No wall at this point on " + levelName + ".");
+      if (tied) throw new InvalidOperationException("ambiguous_host: Several walls at this point on " + levelName + ".");
+      return best;
+  }
+example: |-
+  var walls = new FilteredElementCollector(document).OfClass(typeof(Wall)).Cast<Wall>()
+      .GroupBy(w => w.LevelId.Value).ToDictionary(g => g.Key, g => g.ToList());
+  return HostWallAt(walls, level.Id.Value, point, level.Name).Id.Value;

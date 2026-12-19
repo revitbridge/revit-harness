@@ -521,10 +521,11 @@ class ParsedRows:
     skipped: dict
     count_by: list
     reads: Reads
+    source: row_mapping.CountSource
     guard: str = ""
 
     def summary(self):
-        return row_mapping.summary(self.rows, self.count_by, self.skipped)
+        return row_mapping.summary(self.rows, self.count_by, self.skipped, self.source)
 
 
 async def recount(query, directories, payload):
@@ -591,17 +592,20 @@ async def prepare_rows(args, tickets, queries, directories, cache=None):
         raise ApiError(503, "unsupported_addin", "Row sources and previews require the document change sequence.")
     changed = bool(cached and not stamp.same_project(cached[1]))
     if cached and not changed:
-        _, _, rows, skipped, previous = cached
-        parsed = ParsedRows(deepcopy(rows), skipped, args.get("count_by", previous), reads)
+        _, _, rows, skipped, previous, counts = cached
+        rows = deepcopy(rows)
+        keys = args.get("count_by", previous)
     else:
+        counts = row_mapping.CountSource()
         try:
-            rows, skipped = (await row_mapping.generate(args["rows_from"], stamp, directories, cache)
+            rows, skipped = (await row_mapping.generate(args["rows_from"], stamp, directories, cache,
+                                                       counts if preview or keys else None)
                              if generated else (args["rows"], {}))
         except ApiError as exc:
             if changed:
                 exc.payload["rows_changed"] = True
             raise
-        parsed = ParsedRows(rows, skipped, keys, reads)
+    parsed = ParsedRows(rows, skipped, keys, reads, counts)
     if changed:
         tickets.pop(ticket, None)
         await source_reads.check_stamp(stamp)
@@ -617,7 +621,7 @@ async def prepare_rows(args, tickets, queries, directories, cache=None):
                 await check_source(cache, method, parsed.rows, stamp)
             summary["rows_typed"] = row_sources.typed_notice(parsed.rows)
         key = secrets.token_urlsafe(24)
-        tickets[key] = (identity, stamp, deepcopy(parsed.rows), skipped, keys)
+        tickets[key] = (identity, stamp, deepcopy(parsed.rows), skipped, keys, counts)
         while len(tickets) > 16:
             tickets.pop(next(iter(tickets)))
         return dict(summary, rows_ticket=key, text=f"Previewed {len(parsed.rows)} rows. Nothing written.")

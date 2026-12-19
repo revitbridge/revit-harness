@@ -118,12 +118,13 @@ async def test_blocks_elements_and_room_edges(server, revit):
                     dict(id=9, type_name="B", level="L1", start_x=0, start_y=0, end_x=304.8, end_y=304.8, Code="002")]
     assert skipped == {"no_location": 1}
     edge = dict(id=1, level="L1", phase=1, room_name="West", room_number="01", wall_id=7,
-                point=[1, 0], length=2, span=[0, 0.5, 1])
+                point=[1, 0], wall_point=[1, 50/304.8], offset_along_wall=3, length=2, span=[0, 0.5, 1])
     doc.items["room_edges"] = [edge, dict(edge, id=2, room_number="02", room_name="East"),
                                dict(edge, id=3, room_number="03", span=[2, 2.5, 3]),
                                dict(id=4, level="L1", reason="no_boundary")]
     rows, skipped = await source(host, source="room_edges", level="L1")
     assert rows[0] == dict(room_number="01", room_name="West", wall_id=7, mid_x=304.8, mid_y=0,
+                           wall_x=304.8, wall_y=50, offset_along_wall=914.4,
                            length=609.6, exterior=False, neighbour_number="02", neighbour_name="East")
     assert rows[1]["neighbour_number"] == "01" and rows[2]["exterior"] and rows[2]["neighbour_number"] is None
     assert skipped == {"no_boundary": 1}
@@ -131,6 +132,35 @@ async def test_blocks_elements_and_room_edges(server, revit):
         assert "Transaction" not in body and "west.dwg" not in body and "parameters[" in body
         assert document == "doc-1"
     assert "west.dwg" in doc.queries[0][1]
+
+
+def corridor(revit):
+    doc = Drawing(revit)
+    doc.current[42] = [42, "OST_Walls", "wall", None]
+    edge = dict(id=1, level="L1", phase=1, room_name="Office", room_number="01", wall_id=42,
+                point=[1500/304.8, 5950/304.8], wall_point=[1500/304.8, 6000/304.8],
+                offset_along_wall=4500/304.8, length=2000/304.8, span=[1, 2, 3])
+    doc.items["room_edges"] = [edge, dict(edge, id=2, room_name="走廊", room_number="02"),
+                               dict(edge, id=3, wall_id=43)]
+    return doc
+
+
+async def test_room_edge_door_example_resolves_host(server, revit):
+    doc = corridor(revit)
+    async with connect(server(), accepting([])) as client:
+        item, = (await call(client, "tools", kind="sources", names=["room_edges"]))["tools"]
+        assert {"wall_x", "wall_y", "offset_along_wall"} <= set(item["fields"])
+        example = item["example"]
+        spec = example["rows_from"]
+        assert example["tool"] == "create_door_on_wall" and "neighbour_name" in spec["where"]
+        spec["map"]["type_name"] = {"value": "OST_Doors-TypeA"}
+        preview = await call(client, "call", **example, count_by=["neighbour_name", "type_name"])
+        assert preview.get("first") == [dict(x=1500, y=6000, type_name="OST_Doors-TypeA", level_name="L1")], preview
+        assert preview["by"] == {"neighbour_name": {"走廊": 1}, "type_name": {"OST_Doors-TypeA": 1}}
+        assert preview["skipped"] == {"where": 2} and not doc.writes
+        done = await call(client, "call", tool=example["tool"], rows_from=spec, rows_ticket=preview["rows_ticket"])
+        assert done.get("ok") == 1 and done["rows_ok"] and done["by"] == preview["by"], done
+        assert "Y = 6000" in doc.writes[0] and "curve.ComputeNormalizedParameter(hit.Parameter)" in doc.writes[0]
 
 
 async def test_regions_interior_points_and_room_preview(server, revit, model):
@@ -277,6 +307,63 @@ async def test_join_filters_and_mapping(server, revit):
         assert result["last"] == [dict(height=10, label="One"), dict(height=7, label="added")]
         filtered = dict(COLUMNS, where=dict(grid_a={"in": ["1", "2", "3"]}, grid_b={"contains": "A"}))
         assert (await call(client, "code", preview=True, rows_from=filtered, **COLUMN_CODE))["rows"] == 9
+
+
+@pytest.mark.parametrize("op,target", [
+    ("eq", None), ("in", ["走廊", None]), ("not_in", [None]), ("contains", "走廊"), ("gte", 1), ("lte", 1),
+])
+def test_where_null_field(op, target):
+    from revit_harness.row_mapping import matches
+    assert matches({"name": None}, {"name": {op: target}}) is (op == "not_in")
+
+
+@pytest.mark.parametrize("op,target", [
+    ("like", "x"), ("contains", 0), ("gte", True), ("lte", "1"), ("in", "x"), ("not_in", None),
+])
+def test_where_null_still_validates_conditions(op, target):
+    from revit_harness.row_mapping import matches
+    with pytest.raises(ValueError, match=op):
+        matches({"name": None}, {"name": {"eq": "x", op: target}})
+
+
+async def test_count_by_source_and_tool_after_filters(server, revit):
+    doc = Drawing(revit)
+    doc.category = "OST_Levels"
+    spec = dict(source="levels", cross={"each": {"lane": [1, 2]}},
+                join=dict(source=dict(source="table", text="id,zone,height\nL1,A,1\nL2,B,2\nL3,A,3"), on={"level": "id"}),
+                where={"lane": {"eq": 1}}, skip=[{"level": "L2"}], map={"height": "elevation"},
+                plus=[{"height": 7}])
+    args = dict(LEVEL_CODE, rows_from=spec)
+    async with connect(server(), accepting([])) as client:
+        preview = await call(client, "code", **args, preview=True, count_by=["zone", "height", "lane"])
+        assert preview.get("by") == {"zone": {"A": 2, "null": 1}, "height": {"0.0": 1, "6096.0": 1, "7": 1},
+                                     "lane": {"1": 2, "null": 1}}, preview
+        assert preview["skipped"] == {"join_none": 2, "where": 3, "skip": 1}
+        assert preview["first"] == [{"height": 0}, {"height": 6096}]
+        doc.queries.clear()
+        done = await call(client, "code", **args, rows_ticket=preview["rows_ticket"], count_by=["level", "height"])
+        assert done.get("ok") == 3 and not doc.queries, done
+        assert done["by"] == {"level": {"L1": 1, "L3": 1, "null": 1}, "height": preview["by"]["height"]}
+
+
+async def test_count_by_unknown_lists_both_sets(server, revit):
+    doc = Drawing(revit)
+    spec = dict(source="levels", map={"height": "elevation"})
+    async with connect(server(), accepting([])) as client:
+        result = await call(client, "code", **LEVEL_CODE, rows_from=spec, count_by=["missing"])
+        assert result.get("code") == "invalid_args" and not doc.writes
+        assert all(k in result["text"] for k in ("missing", "level", "elevation", "height")), result
+
+
+async def test_room_neighbour_counts_without_preview(server, revit):
+    doc = corridor(revit)
+    doc.category = "OST_Levels"
+    spec = dict(source="room_edges", where={"neighbour_name": {"contains": "走廊"}},
+                map={"height": "length"})
+    async with connect(server(), accepting([])) as client:
+        done = await call(client, "code", **LEVEL_CODE, rows_from=spec, count_by=["neighbour_name"])
+        assert done.get("by") == {"neighbour_name": {"走廊": 1}} and done["skipped"] == {"where": 2}, done
+        assert done["ok"] == 1 and done["first"] == [{"height": 2000}]
 
 
 @pytest.mark.parametrize("delta,term", [
@@ -461,7 +548,7 @@ async def test_filtered_mapping_syntax_and_int_cells(server, revit):
 async def test_level_filter_and_ambiguous_wall(server, revit):
     doc = Drawing(revit)
     base = dict(id=1, level="L1", phase=1, room_name="West", room_number="01", wall_id=7,
-                point=[1, 0], length=2, span=[0, 0.5, 1])
+                point=[1, 0], wall_point=[1, 0], offset_along_wall=1, length=2, span=[0, 0.5, 1])
     doc.items["room_edges"] = [base, dict(base, id=2, room_number="02", span=[0, 0.1, 0.2]),
                                dict(base, id=3, room_number="03", span=[0.2, 0.6, 1]),
                                dict(base, id=4, room_number="04", level="L2")]

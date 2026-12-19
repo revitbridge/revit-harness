@@ -156,13 +156,30 @@ void Fails(long id, XYZ p, string expected) {
 Fails(1, new XYZ(0, 1, 0), "No wall at this point on L1.");
 Fails(1, new XYZ(10, 0, 0), "ambiguous_host");
 Fails(2, new XYZ(5, 0, 0), "no_host");
+XYZ Point(double mm) => new XYZ(5,mm/304.8,0);
+if (HostWallAt(walls, 1, Point(50), "L1") != a) return 1;
+if (HostWallAt(walls, 1, Point(51), "L1") != a) return 1;
+Fails(1, Point(60), "no_host");
+var parallel = new Wall(new Curve(2,100/304.8,8,100/304.8));
+walls[1].Add(parallel);
+Fails(1, Point(50), "ambiguous_host");
+Fails(1, Point(49.5), "ambiguous_host");
+if (HostWallAt(walls, 1, Point(49), "L1") != a ||
+    HostWallAt(walls, 1, Point(51), "L1") != parallel) return 1;
+walls[1].Reverse();
+if (HostWallAt(walls, 1, Point(51), "L1") != parallel) return 1;
 walls[1].Add(new Wall(new Curve(5,0,5,10)));
-if (HostWallAt(walls, 1, new XYZ(5,0,0), "L1") != a) return 1;
+Fails(1, Point(0), "ambiguous_host");
+""" + helpers.catalogue.versions["HostWallAt", 1].body.replace("HostWallAt", "PinnedHost") + """
+if (PinnedHost(walls, 1, Point(0), "L1") != a) return 1;
 return 0;
 record XYZ(double X, double Y, double Z) {
     public double DistanceTo(XYZ p) => Math.Sqrt(Math.Pow(X-p.X,2)+Math.Pow(Y-p.Y,2)+Math.Pow(Z-p.Z,2));
 }
-record Wall(Curve C) { public object Location => new LocationCurve(C); }
+record Wall(Curve C) {
+    public double Width => 100 / 304.8;
+    public object Location => new LocationCurve(C);
+}
 record LocationCurve(Curve Curve);
 record Curve(double X,double Y,double U,double V) {
     public bool IsBound => true;

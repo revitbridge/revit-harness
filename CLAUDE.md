@@ -479,6 +479,9 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Use bounded straight grid intersections, adjacent spans and the counter-clockwise box of crossings.
   Map outline points as semicolon-separated x,y pairs in millimetres. Report CAD rotations in degrees.
   Skip wall spans with multiple neighbours. Count unreadable geometry and other omissions by reason.
+  For room_edges keep mid_x and mid_y on the boundary and project that midpoint onto the wall's location
+  curve for wall_x and wall_y. Measure offset_along_wall from the curve start as the normalized parameter
+  times the curve length. Round all three values to 0.1 mm. Count edges without a wall location curve under no_location.
   Pass arguments as data to guarded reads and project copied facts outside Revit.
   Readers open no transaction and make no edits. The add-in behind bridge 0.15.1 compiles each
   send_code request and wraps even reads in a transaction.
@@ -493,8 +496,11 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Keep cells as strings until numeric binding. Expose `_from` and `_to` for a whole cell matching
   `\s*(N)\s*(?:到|-)\s*(N)\s*` where N is `[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)`.
   Apply cross, exact one-match join, where, map and set, skip, then plus. Refuse empty sources with `no_rows`.
+  Validate where operators and operands even on null fields. Only not_in matches a null field.
   Map a field or use value, mid, add, concat or lookup. In concat use field names and literal separators.
   Preview counts, up to three count_by fields, end samples and skipped counts without review or writes.
+  Count the final rows by source or mapped tool fields, preferring tool fields for shared names.
+  Count missing source values on plus rows as null and list both field sets for unknown names.
   Cache 16 tickets per connection. Bind the exact rows to the input, watcher, document and change sequence.
   On a stale ticket recount, return `rows_changed` and require a fresh preview. Recheck before dispatch.
   Limit guarded row writes to 128 rows per callback.
@@ -539,8 +545,9 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   keeping room points when Rotation is unsupported and type categories when known.
   Ignore dependants. Return done for five passes, partial for rows_ok alone failing, and check otherwise.
   Report failed rows, count_ok, nothing_removed, nothing_moved and verified through the reply and repairs.
-  HostWallAt searches the level's walls collected once per callback within 1 mm of the point.
-  Use the greatest distance from the nearer end. Report no_host or ambiguous_host and honor explicit wall IDs.
+  Collect the level's walls once per callback. HostWallAt v2 accepts points within half the wall's width
+  plus 1 mm of its location curve. Project onto the nearest curve. Report no_host for no match or
+  ambiguous_host when the two nearest distances differ by at most 1 mm. Honor explicit wall IDs.
   For door and window rows, x, y and level_name can replace wall_id and offset_along_wall.
   For face hosting, require projection of the point onto the bounded host face. The pinned bridge has no
   face-based creating tool. The HostWallAt probe and 500-wall timing await the planner's real-machine run.

@@ -2757,7 +2757,7 @@ class MCPHost:
                                    "Or expand each, consecutive pairs (fields and along), with constants, skip matches "
                                    "and plus whole rows. Up to 5000, omit expect."},
                         preview={"type": "boolean", "description": "Count and sample rows without review or execution."},
-                        count_by={**NAMES, "maxItems": 3, "description": "Group counts by mapped field names."},
+                        count_by={**NAMES, "maxItems": 3, "description": "Group rows by source or mapped tool fields."},
                         rows_ticket={"type": "string", "description": "Use the previewed rows with the same rows_from."},
                         typed_rows_reason={"type": "string", "minLength": 20, "description":
                             "Explain why to run typed rows instead of the suggested source."})

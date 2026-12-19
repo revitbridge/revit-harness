@@ -194,12 +194,18 @@ ROOMS = HEAD + "collector.OfCategory(BuiltInCategory.OST_Rooms);" + LOOP + LEVEL
                 Budget();
                 if (!(document.GetElement(part.ElementId) is Wall wall)) continue;
                 var axis = (wall.Location as LocationCurve)?.Curve;
+                if (axis == null || !axis.IsBound) { Skip("no_location"); continue; }
                 var curve = part.GetCurve();
-                if (axis == null || curve == null || !curve.IsBound) { Skip("unreadable_edge"); continue; }
+                if (curve == null || !curve.IsBound) { Skip("unreadable_edge"); continue; }
                 var mid = curve.Evaluate(0.5, true);
-                var span = new [] { curve.GetEndPoint(0), mid, curve.GetEndPoint(1) }
-                    .Select(p => axis.Project(p).Parameter).ToArray();
+                var start = axis.Project(curve.GetEndPoint(0));
+                var hit = axis.Project(mid);
+                var end = axis.Project(curve.GetEndPoint(1));
+                if (start == null || hit == null || end == null) { Skip("unreadable_edge"); continue; }
+                var span = new [] { start.Parameter, hit.Parameter, end.Parameter };
                 items.Add(new { id, level, phase, room_number, room_name, wall_id = wall.Id.Value,
+                    wall_point = Point(hit.XYZPoint),
+                    offset_along_wall = axis.ComputeNormalizedParameter(hit.Parameter) * axis.Length,
                     point = Point(mid), length = curve.Length, span });
             }
         }

@@ -1,6 +1,6 @@
 """The closed rows_from grammar. Never interpolate a source value into a query."""
 import asyncio
-from collections import Counter, defaultdict
+from collections import ChainMap, Counter, defaultdict
 import json
 import math
 
@@ -100,13 +100,15 @@ def matches(row, where):
             raise ValueError(f"Give where operators for {key}.")
         for op, target in tests.items():
             if op == "eq":
-                holds &= lean_spec.same_json(item, target)
+                holds &= item is not None and lean_spec.same_json(item, target)
             elif op in ("in", "not_in") and isinstance(target, list):
-                holds &= (op == "in") == any(lean_spec.same_json(item, v) for v in target)
+                found = item is not None and any(lean_spec.same_json(item, v) for v in target)
+                holds &= (op == "in") == found
             elif op in ("gte", "lte") and type(target) in (int, float):
-                holds &= number(row, key) >= target if op == "gte" else number(row, key) <= target
-            elif op == "contains" and isinstance(item, str) and isinstance(target, str):
-                holds &= target in item
+                value = number(row, key) if item is not None else None
+                holds &= value is not None and (value >= target if op == "gte" else value <= target)
+            elif op == "contains" and isinstance(target, str) and (item is None or isinstance(item, str)):
+                holds &= item is not None and target in item
             else:
                 raise ValueError(f"Invalid where condition {op} on {key}.")
     return holds
@@ -122,7 +124,14 @@ def join_key(row, keys):
     return tuple(parts)
 
 
-def combine(data, left, right, lookup, skipped):
+class CountSource:
+    """Keep source values for the surviving rows separate from the bound tool arguments."""
+    def __init__(self):
+        self.names = set()
+        self.rows = []
+
+
+def combine(data, left, right, lookup, skipped, counts=None):
     source = {k: v for k, v in data.items() if k not in OPERATIONS}
     mapping, settings, where = (data.get(k, {}) for k in ("map", "set", "where"))
     if "map" not in data or not all(isinstance(v, dict) for v in (mapping, settings, where)):
@@ -177,14 +186,20 @@ def combine(data, left, right, lookup, skipped):
                     skipped["skip"] += 1
                     continue
             result.append(tool)
+            if counts is not None:
+                # Share the original columns across the cross product and the preview ticket.
+                counts.rows.append(ChainMap(hits[0], a, b) if on else ChainMap(a, b))
     if len(result) + len(plus) > 5000:
         raise ValueError("rows_from exceeds 5000 rows.")
     if not result and not plus:
         raise row_sources.empty(source, skipped)
+    if counts is not None:
+        counts.names = names
+        counts.rows.extend({} for _ in plus)
     return result + plus
 
 
-async def generate(data, stamp, roots, cache=None):
+async def generate(data, stamp, roots, cache=None, counts=None):
     from revit_harness.element_rows import expand
     if not isinstance(data, dict):
         raise ValueError("rows_from must be an object.")
@@ -211,16 +226,21 @@ async def generate(data, stamp, roots, cache=None):
                 or not join["on"] or not all(isinstance(v, str) for v in join["on"].values())):
             raise ValueError("join requires a source and on: {left_field: right_field}.")
         lookup = await row_sources.read(join["source"], stamp, roots, skipped, cache)
-    rows = await asyncio.to_thread(combine, data, left, right, lookup, skipped)
+    rows = await asyncio.to_thread(combine, data, left, right, lookup, skipped, counts)
     return rows, dict(skipped)
 
 
-def summary(rows, keys, skipped):
+def summary(rows, keys, skipped, source):
     by = {}
+    tools = fields(rows) if keys else set()
     for key in keys:
+        if key not in tools and key not in source.names:
+            raise ValueError(f"Unknown count_by field {key}. Source fields: {sorted(source.names)}. "
+                             f"Tool fields: {sorted(tools)}.")
         counts = Counter()
-        for row in rows:
-            item = field(row, key)
+        group_rows = rows if key in tools else source.rows
+        for row in group_rows:
+            item = row.get(key)
             label = item if isinstance(item, str) else json.dumps(item, ensure_ascii=False, sort_keys=True)
             counts[label] += 1
         by[key] = dict(counts)
