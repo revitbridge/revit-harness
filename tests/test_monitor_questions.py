@@ -11,7 +11,7 @@ from tests.test_autonomy import AUTO, IDENTITY, POLICY, unattended
 from tests.test_clients import CONVERSATION, GRID_CALL
 from tests.test_grants_and_review import accepting, identities
 from tests.test_late_forms import conversations
-from tests.test_mcp_server import anyio_backend, connect, server
+from tests.test_mcp_server import anyio_backend, connect, server, status_histories
 from tests.test_monitor import APPROVE, DERIVED, REJECT, REVIEW, brief, monitored, reply
 from tests.test_probe import TITLE
 from tests.test_write_batch import card_ids, entries, floors
@@ -84,8 +84,9 @@ async def test_long_review_fields_survive_execution_and_trace(monitored, model):
             assert row["monitor_question"] == question[:160] + "..."
             assert row["monitor_ask"]["notes_more"] == 4 and row["monitor_ask"]["reason"] == row["monitor_reason"]
         status = await call(client, "status", report="full")
-        for row in (done, Ledger().recent()[0], status["monitor_reviewed"][0], status["autonomy_runs"][0],
-                    status["unattended_report"]["runs"][0]):
+        histories = await status_histories(client)
+        for row in (done, Ledger().recent()[0], histories["monitor_reviewed"][0], histories["autonomy_runs"][0],
+                    histories["runs"][0]):
             assert row["monitor_reason"] == reason and row["monitor_notes"] == notes
             assert row["monitor_question"] == question
             assert row["monitor_ask"]["notes"] == notes and row["monitor_ask"]["reason"] == reason
@@ -476,10 +477,11 @@ async def test_report_bounds_per_connection_and_per_executed_entry(monitored, re
             card = await call(client, "call", calls=entries(18), task=f"Floor group {index}")
             assert (await call(client, "confirm", **card_ids(card)))["granted"]
         report = (await call(client, "status", report="full"))["unattended_report"]
-        assert report["older"] == 4 and len(report["runs"]) == 50
-        assert report["runs"][0]["batch"]["index"] == 5 and report["runs"][-1]["task"] == "Floor group 2"
+        runs = (await status_histories(client))["runs"]
+        assert report["older"] + len(report["runs"]) == 54 and len(runs) == 50
+        assert runs[0]["batch"]["index"] == 5 and runs[-1]["task"] == "Floor group 2"
         assert all(row["monitor_reason"] is None and row["monitor_notes"] == [] and row["changes"]["added"] == 1
-                   for row in report["runs"])
+                   for row in runs)
         assert not (await call(other, "status"))["unattended_report"]["runs"]
 
 

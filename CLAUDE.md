@@ -480,7 +480,10 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Pass arguments as data to guarded reads and project copied facts outside Revit.
   Readers open no transaction and make no edits. The add-in behind bridge 0.15.1 compiles each
   send_code request and wraps even reads in a transaction.
-  Omit `regions` because an empty PlanCircuit exposes no bounds without creating a temporary room.
+  For `regions`, read PlanCircuit interior points on the named level and phase (default last) in that callback.
+  Skip occupied circuits unless `without_room: false` and count missing points under `no_point`.
+  Sort by Y then X rounded to 1 mm and return X and Y to 0.1 mm, area in square metres to two decimals,
+  room occupancy and side count. Never create a room to read a circuit.
   Read linked and imported CAD through `lines` and `cad_blocks`. Never send raster images or PDFs to a model for rows.
   A future recogniser must store primitives (grid positions, line segments, block positions) as a `table`
   for one designer review before deriving everything else through these sources and mappings.
@@ -1196,12 +1199,15 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   In brief histories and runs, show 160 characters plus `...` for longer text and at most two notes.
   Mark shortened entries with `cut` and count omitted notes in `notes_more`. Above 20,000 wire characters,
   reduce these lists to five then two, preserving `older` and `<field>_older` counts.
-  Set `brief_overflow` if still oversized. Full status shows every retained entry for the same scope.
-  Include the descriptive notice without the question for unattended work. In full mode include a summary of
-  older unattended actions in `earlier_actions`, retaining the latest 50
-  summaries within 16,000 JSON characters. List pending tools in status and, only with chat approval,
-  in the report. Include their names, one-line descriptions and tasks in full status.
-  Its `runs` contain this connection's last 50 executions under autonomy,
+  Set `brief_overflow` if still oversized. Preserve the 0.2.0 status protocol.
+  With chat approval, fit `report: full` in 12,000 wire characters with status, totals and a count
+  and five newest one-line summaries per section. Page `tools` (visible user packs), `pending_reviews`,
+  `repairs`, `journal` and `history` newest first with zero-based `offset` and `limit` (default 20, maximum 100).
+  Return `total` and `next_offset` (null at the end), dropping whole trailing entries to fit 16,000 characters.
+  If the first entry cannot fit, report `entry_too_large` at its offset.
+  Include the descriptive notice without the question for unattended work. List pending tools in status
+  and, only with chat approval, in the report. Retain up to 50 `earlier_actions` summaries within 16,000
+  JSON characters. Retain this connection's last 50 `runs` under autonomy,
   monitor review or grants, including agent review under a grant. Count
   omitted runs in `older`. Each spent batch entry has its own row. Include
   time, identity, tool or saved code name, one-line task, reason, notes,

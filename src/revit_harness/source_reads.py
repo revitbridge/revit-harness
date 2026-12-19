@@ -161,6 +161,28 @@ object Value(Parameter p) {
             items.Add(new { id, level, type_name, values, a = Point(c.GetEndPoint(0)), b = Point(c.GetEndPoint(1)) });
         else Skip("no_location");
 """ + END
+REGIONS = HEAD + """
+string wantedPhase = (string)parameters[4];
+collector.OfClass(typeof(Level));
+var level = collector.Cast<Level>().FirstOrDefault(l => l.Name == wantedLevel);
+var phases = document.Phases.Cast<Phase>();
+var phase = wantedPhase == "" ? phases.LastOrDefault() : phases.FirstOrDefault(p => p.Name == wantedPhase);
+if (level == null || phase == null) return new { items, skipped, next = (int?)null };
+// Revit can calculate the topology here in the add-in's existing callback.
+var topology = document.get_PlanTopology(level, phase);
+int seen = 0;
+foreach (PlanCircuit circuit in topology.Circuits) {
+    if (seen >= offset && (seen-offset >= 128 || (seen > offset && DateTime.UtcNow >= deadline)))
+        return new { items, skipped, next = seen };
+    if (seen++ < offset) { Budget(); continue; }
+    UV uv;
+    try { uv = circuit.GetPointInside(); }
+    catch (Autodesk.Revit.Exceptions.InvalidOperationException) { uv = null; }
+    items.Add(new { level = wantedLevel, point = uv == null ? null : new [] { uv.U, uv.V },
+        area = circuit.Area, has_room = circuit.IsRoomLocated, side_count = circuit.SideNum });
+}
+return new { items, skipped, next = (int?)null };
+"""
 ROOMS = HEAD + "collector.OfCategory(BuiltInCategory.OST_Rooms);" + LOOP + LEVEL + """
         if (!(e is Autodesk.Revit.DB.Architecture.Room room)) continue;
         string room_number = room.Number, room_name = room.get_Parameter(BuiltInParameter.ROOM_NAME)?.AsString();
@@ -183,7 +205,8 @@ ROOMS = HEAD + "collector.OfCategory(BuiltInCategory.OST_Rooms);" + LOOP + LEVEL
         }
 """ + END
 
-BODIES = dict(grids=GRIDS, levels=LEVELS, elements=ELEMENTS, lines=LINES, cad_blocks=CAD, room_edges=ROOMS)
+BODIES = dict(grids=GRIDS, levels=LEVELS, elements=ELEMENTS, lines=LINES, cad_blocks=CAD, regions=REGIONS,
+              room_edges=ROOMS)
 
 
 async def check_stamp(stamp):
@@ -197,9 +220,12 @@ async def primitives(key, args, stamp, skipped):
     client = StampedClient(await current().revit.client(), expected=stamp.document_id)
     kind = args.get("kind", "")
     code = CAD if kind == "cad" else BODIES[key]
-    values = [kind, args.get("level", ""), args.get("import_id", 0), args.get("import_name", ""),
-              args.get("category", ""), args.get("layer", args.get("style", "")), args.get("block", ""),
-              *args.get("parameters", [])]
+    values = [kind, args.get("level", "")]
+    if key == "regions":
+        values.append(args.get("phase", ""))
+    else:
+        values.extend([args.get("import_id", 0), args.get("import_name", ""), args.get("category", ""),
+                       args.get("layer", args.get("style", "")), args.get("block", ""), *args.get("parameters", [])])
     offset = 0
     items = []
     while True:

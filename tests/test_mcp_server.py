@@ -93,6 +93,29 @@ async def start_ask(client):
     assert answer["mode"] == "ask" and answer["mode_by"] == "client"
 
 
+async def status_entries(client, section, **options):
+    """Follow the advertised offsets and compare both MCP representations on each page."""
+    rows = []
+    while True:
+        reply = await client.call_tool("harness_status", dict(section=section, offset=len(rows), **options))
+        text, page = reply.content[0].text, reply.structured_content
+        assert not reply.is_error and len(text) <= 16000 and FAKE_KEY not in text, text[:500]
+        assert json.loads(text) == page and page["section"] == section
+        rows.extend(page["entries"])
+        if page["next_offset"] is None:
+            assert len(rows) == page["total"]
+            return rows
+        assert page["entries"] and page["next_offset"] == len(rows) < page["total"]
+
+
+async def status_histories(client):
+    """Reassemble each retained history in the original chronological order."""
+    histories = {}
+    for row in reversed(await status_entries(client, "history", limit=100)):
+        histories.setdefault(row.pop("history_kind"), []).append(row)
+    return histories
+
+
 @asynccontextmanager
 async def connect(host, elicit=None, *, settle=True):
     async with create_client_server_memory_streams() as (client_streams, server_streams):
@@ -183,7 +206,8 @@ async def test_list_and_status(server, monkeypatch):
                   "request": ["message", "context", "session_id", "profile", "language"], "answer": ["answers", "session_id", "designer_reply"],
                   "confirm": ["session_id", "card_id", "monitor_answer", *review,
                               "designer_reply", "designer_decision", "reason", "on_generalizing"],
-                  "decline": ["session_id", "card_id", "designer_reply", "reason"], "status": ["session_id", "report"]}
+                  "decline": ["session_id", "card_id", "designer_reply", "reason"],
+                  "status": ["session_id", "report", "section", "offset", "limit"]}
         assert tools["harness_confirm"].input_schema["required"] == ["session_id"]
         rule = ("Only the designer approves a write outside unattended mode. Call harness_call or harness_confirm only for a change the "
                 "designer asked for. In harness_call, say which values you derived; never present a derived value "

@@ -11,6 +11,7 @@ class Runner {
     static object Cad(Document document, object[] parameters) { /*cad_blocks*/ }
     static object Elements(Document document, object[] parameters) { /*elements*/ }
     static object Rooms(Document document, object[] parameters) { /*room_edges*/ }
+    static object Regions(Document document, object[] parameters) { /*regions*/ }
 
     static void Main() {
         var doc = new Document();
@@ -45,6 +46,20 @@ class Runner {
         if (Run(Elements,"elements","","Door")[0].GetProperty("values").GetProperty("Mark").GetString()!="001")
             throw new Exception("parameter");
         if (Run(Rooms,"room_edges")[0].GetProperty("wall_id").GetInt32()!=10) throw new Exception("room");
+        JsonElement Circuits(string level, string phase, int offset = 0) {
+            var args = new object[]{"regions", offset, "", level, phase, doc.GetHashCode().ToString()};
+            return JsonSerializer.SerializeToElement(Regions(doc, args)).GetProperty("Value");
+        }
+        var last = Circuits("Door", "").GetProperty("items");
+        if (last.GetArrayLength()!=3 || last[0].GetProperty("point")[0].GetDouble()!=2 ||
+            !last[0].GetProperty("has_room").GetBoolean() || last[0].GetProperty("side_count").GetInt32()!=4 ||
+            last[0].GetProperty("area").GetDouble()!=100 || last[1].GetProperty("point").ValueKind!=JsonValueKind.Null ||
+            last[2].GetProperty("point")[1].GetDouble()!=9) throw new Exception("last phase");
+        var first = Circuits("Door", "Existing");
+        if (first.GetProperty("items").GetArrayLength()!=128 || first.GetProperty("next").GetInt32()!=128 ||
+            Circuits("Door", "Existing", 128).GetProperty("items").GetArrayLength()!=1 ||
+            Circuits("Missing", "").GetProperty("items").GetArrayLength()!=0 ||
+            Circuits("Door", "Missing").GetProperty("items").GetArrayLength()!=0) throw new Exception("phase pages");
     }
 }
 
@@ -80,7 +95,17 @@ class Level : Element { public double Elevation => 10; }
 class View : Element { public Level GenLevel => new(); }
 class Wall : Element { public Wall() { Location = new LocationCurve(); } }
 class GraphicsStyle : Element { public Category GraphicsStyleCategory => new(); }
+record Phase(string Name);
+record UV(double U, double V);
+record PlanCircuit(UV Point, bool IsRoomLocated = false, int SideNum = 4, double Area = 100) {
+    public UV GetPointInside() => Point ?? throw new Autodesk.Revit.Exceptions.InvalidOperationException();
+}
+record PlanTopology(IEnumerable<PlanCircuit> Circuits);
 class Document {
+    public Phase[] Phases = { new("Existing"), new("New") };
+    public PlanTopology get_PlanTopology(Level level, Phase phase) => phase == Phases[0]
+        ? new(Enumerable.Repeat(new PlanCircuit(new UV(1,2)), 129))
+        : new(new PlanCircuit[]{new(new UV(2,3), true), new(null), new(new UV(1,9))});
     public Document Settings => this;
     public List<Category> Categories = new();
     public List<Element> All = new();
@@ -145,3 +170,4 @@ namespace Autodesk.Revit.DB.Architecture {
     }
 }
 namespace Autodesk.Revit.Exceptions { class RegenerationFailedException : Exception {} }
+namespace Autodesk.Revit.Exceptions { class InvalidOperationException : Exception {} }

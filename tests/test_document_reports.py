@@ -10,7 +10,7 @@ from tests.test_autonomy import AUTO, IDENTITY, unattended, unattended_card
 from tests.test_chat_approval import asked
 from tests.test_document_changes import FLOOR, floors
 from tests.test_late_forms import conversations
-from tests.test_mcp_server import anyio_backend, connect, server
+from tests.test_mcp_server import anyio_backend, connect, server, status_entries, status_histories
 from tests.test_monitor import APPROVE, monitored, reply
 from tests.test_placement_offsets import placements
 from tests.test_write_batch import REVIEW, card_ids
@@ -18,7 +18,113 @@ from tests.test_write_code import ARGS, LEVELS_UNCHANGED, call, compiling, level
 
 
 pytestmark = pytest.mark.anyio
-NEXT = "Call harness_status with report: 'full' for every row of unattended_report and of the review histories."
+NEXT = "Call harness_status with report: 'full' for totals and recent entries. Use section and next_offset for complete entries."
+SECTIONS = ["tools", "pending_reviews", "repairs", "journal", "history"]
+
+
+async def test_full_status_and_complete_section_pages(server, revit, conversations):
+    revit.document_changes = True
+    host = server()
+    async with connect(host) as client:
+        state = conversations[-1]
+        port = host.h.ports.revit
+        await call(client, "status")
+        for i in range(40):
+            name = f"stage_{i:02}"
+            description = "Build\n" + str(i)
+            port.store.solidify(name=name, code="return 1;", description=description)
+            port.new_tools.add(name=name, description=description, task=f"Stage {i}", code="return 1;")
+        for i in range(300):
+            host.monitor_reviewed.append(dict(session_id=str(i), tool=f"work_{i}", reason="verified " * 16))
+        for i in range(6):
+            revit.outside_edit(added=[i + 1])
+            state.board.repairs.record(str(i), f"Fix {i}", {"failed": [dict(index=i, error="bad input")]}, dict)
+        reply = await client.call_tool("harness_status", {"report": "full"})
+        text, full = reply.content[0].text, reply.structured_content
+        assert not reply.is_error and len(text) <= 12000 and json.loads(text) == full
+        assert full["build"] and full["monitor"] and full["mode"] == "ask" and full["revit_reachable"]
+        assert full["totals"]["monitor_reviewed"] == 300 and full["repairs_open"] == 6
+        assert set(full["sections"]) == set(SECTIONS)
+        for name, total in zip(SECTIONS, [40, 40, 6, 6, 300]):
+            section = full["sections"][name]
+            assert section["count"] == total and len(section["newest"]) == 5, name
+            assert all(len(line.splitlines()) == 1 for line in section["newest"])
+        assert all(f"work_{299-i}" in line for i, line in enumerate(full["sections"]["history"]["newest"]))
+        first = await call(client, "status", section="history")
+        assert len(first["entries"]) == first["next_offset"] == 20 and first["total"] == 300
+        history = await status_entries(client, "history", limit=37)
+        assert [r["session_id"] for r in history] == list(map(str, reversed(range(300))))
+        assert all(r["reason"] == "verified " * 16 for r in history)
+        for name in ("tools", "pending_reviews"):
+            rows = await status_entries(client, name, report="full")
+            assert [r["name"] for r in rows] == [f"stage_{i:02}" for i in reversed(range(40))]
+            assert "stage_39" in full["sections"][name]["newest"][0]
+        assert [r["index"] for r in await status_entries(client, "repairs")] == list(reversed(range(6)))
+        assert [r["seq"] for r in await status_entries(client, "journal")] == list(range(6, 0, -1))
+
+
+async def test_status_page_cap_uses_actual_wire_text(server):
+    host = server()
+    reason = 'a"\\\n' * 600
+    host.agent_reviewed.extend(dict(tool=f"item_{i}", reason=reason, task=FAKE_KEY) for i in range(11))
+    async with connect(host) as client:
+        page = await call(client, "status", section="history", limit=100)
+        assert 0 < len(page["entries"]) == page["next_offset"] < page["total"] == 11
+        rows = await status_entries(client, "history", limit=100)
+        assert [r["tool"] for r in rows] == [f"item_{i}" for i in reversed(range(11))]
+        assert all(r["reason"] == reason and r["task"] == "[redacted]" for r in rows)
+        host.agent_reviewed.append(dict(reason="x" * 20000))
+        large = await call(client, "status", section="history")
+        assert large["code"] == "entry_too_large" and large["next_offset"] == 0 and large["total"] == 12
+        assert (await call(client, "status", section="history", offset=1))["entries"][0] == rows[0]
+
+
+async def test_status_pending_page_preserves_text_and_omits_unrelated_details(server):
+    host = server()
+    task = "Choose the walls\n" * 60
+    host.h.ports.revit.new_tools.add(name="long_task", description="Wall\ntool", task=task, code="return 1;")
+    async with connect(host) as client:
+        row, = await status_entries(client, "pending_reviews")
+        assert row["task"] == task and row["description"] == "Wall\ntool" and row["state"] == "stored"
+        host.monitor_reviewed.append(dict(reason="r" * 15700))
+        entry, = await status_entries(client, "history")
+        assert entry["reason"] == "r" * 15700
+
+
+async def test_full_status_keeps_counters_when_configuration_is_large(server):
+    host = server()
+    host.model_error = "Configuration failed. " * 2000
+    host.agent_reviewed.extend(dict(session_id=str(i), reason="x" * 20000) for i in range(10))
+    async with connect(host) as client:
+        reply = await client.call_tool("harness_status", {"report": "full"})
+        full = reply.structured_content
+        assert len(reply.content[0].text) <= 12000 and full["cut"] and full["mode"] == "ask"
+        assert full["totals"]["agent_reviewed"] == full["agent_reviewed_older"] == 10
+        assert len(full["sections"]["history"]["newest"]) == 5
+        assert "monitor" in full and "build" in full and "grant_left" in full
+
+
+async def test_status_section_arguments_and_legacy(server):
+    async with connect(server()) as client:
+        bad = await call(client, "status", section="other")
+        assert bad["state"] == "error" and all(name in bad["text"] for name in SECTIONS)
+        for args in (dict(limit=0), dict(limit=101), dict(offset=-1), dict(limit=True)):
+            assert (await call(client, "status", section="journal", **args))["state"] == "error"
+        empty = await call(client, "status", section="history", offset=10)
+        assert empty["total"] == 0 and empty["entries"] == [] and empty["next_offset"] is None
+    async with connect(server(no_chat_approval=True)) as client:
+        assert (await call(client, "status", section="history"))["state"] == "error"
+        assert "sections" not in await call(client, "status", report="full")
+        assert "every row" in (await call(client, "status"))["unattended_report"]["report_next"]
+
+
+@pytest.mark.parametrize("options,cap", [({"report": "full"}, 12000), ({"section": "history"}, 16000)])
+async def test_status_caps_include_unknown_session_errors(server, options, cap):
+    async with connect(server()) as client:
+        reply = await client.call_tool("harness_status", dict(options, session_id="x" * 20000))
+        assert reply.is_error and reply.structured_content["code"] == "unknown_session"
+        assert len(reply.content[0].text) <= cap
+        assert json.loads(reply.content[0].text) == reply.structured_content
 
 
 async def test_brief_and_full_chat_and_agent_histories(server, revit):
@@ -45,18 +151,20 @@ async def test_brief_and_full_chat_and_agent_histories(server, revit):
             revit.switch_document(path_hash=path)
             brief = await call(client, "status")
             full = await call(client, "status", report="full")
+            histories = await status_histories(client)
             for key in ("agent_reviewed", "chat_approved"):
-                assert len(full[key]) == count and brief[key] == full[key][-10:]
-                assert {r["document_id"] for r in full[key]} == {path}
+                assert len(histories[key]) == full["totals"][key] == count and brief[key] == histories[key][-10:]
+                assert {r["document_id"] for r in histories[key]} == {path}
                 assert brief.get(key + "_older") == (20 if count > 10 else None)
-                assert key + "_older" not in full
+                assert full.get(key + "_older", 0) == count - len(full[key])
             assert brief["unattended_report"]["report_next"] == NEXT
             for status in (brief, full):
                 assert status["unattended_report"]["other_documents"] == {"documents": 1, "actions": other}
     async with connect(host) as same:
         status = await call(same, "status", report="full")
+        retained = await status_histories(same)
         for key in ("chat_approved", "agent_reviewed"):
-            assert status[key] == full[key]
+            assert retained[key] == histories[key]
         assert not status["unattended_report"]["runs"]
         assert status["unattended_report"]["other_documents"] == {"documents": 1, "actions": 10}
     revit.switch_document()
@@ -319,7 +427,8 @@ async def test_reading_a_report_refreshes_its_document_in_the_eight_file_window(
         assert "chat_approved" not in await call(client, "status", report="full")
         revit.document_changes = False
         retained = await call(client, "status", report="full")
-        assert [r["document_id"] for r in retained["chat_approved"]] == list("ACDEFGHI")
+        assert retained["totals"]["chat_approved"] == 8
+        assert [r["document_id"] for r in (await status_histories(client))["chat_approved"]] == list("ACDEFGHI")
         assert retained["unattended_report"]["other_documents"] == {"documents": 1, "actions": 1}
 
 
@@ -517,11 +626,13 @@ async def test_brief_report_size_and_full_history(monitored, conversations, leve
         state.record_action(dict(row, task="Last"))
         full = await call(client, "status", report="full")
         report = full["unattended_report"]
-        assert report["older"] == len(report["earlier_actions"]) == 1
-        assert len(report["runs"]) == len(full["autonomy_runs"]) == 50 and "report_next" not in report
+        histories = await status_histories(client)
+        assert len(histories["earlier_actions"]) == 1
+        assert report["older"] + len(report["runs"]) == full["totals"]["runs"] == 51
+        assert len(histories["runs"]) == len(histories["autonomy_runs"]) == 50 and "report_next" not in report
         for key in ("autonomy_runs", "monitor_reviewed"):
-            assert len(full[key]) == 50 and full[key][-limit:] == status[key] and key + "_older" not in full
-        assert report["tools_to_review"][0]["task"] == ARGS["task"]
+            assert len(histories[key]) == 50 and histories[key][-limit:] == status[key]
+        assert (await status_entries(client, "pending_reviews"))[-1]["task"] == ARGS["task"]
         session = await call(client, "status", session_id=ids["session_id"])
         assert session["unattended_report"] == (await call(client, "status"))["unattended_report"]
 
@@ -540,14 +651,15 @@ async def test_brief_report_size_and_full_history(monitored, conversations, leve
         for entry in status["monitor_reviewed"]:
             assert entry["reason"] == "a" * 160 + "..." and entry["cut"]
             assert entry["monitor_notes"] == ["b" * 160 + "...", notes[1]] and entry["notes_more"] == 1
-        full = await call(client, "status", report="full")
-        assert full["monitor_reviewed"][-1]["reason"] == reason
-        assert full["monitor_reviewed"][-1]["monitor_notes"] == notes and "cut" not in full["monitor_reviewed"][-1]
-        assert len(full["document"]["recent_changes"]) == 40
+        histories = await status_histories(client)
+        assert histories["monitor_reviewed"][-1]["reason"] == reason
+        assert histories["monitor_reviewed"][-1]["monitor_notes"] == notes and "cut" not in histories["monitor_reviewed"][-1]
+        journal = await status_entries(client, "journal")
+        assert len(journal) == 40
         for key in ("monitor_reviewed", "autonomy_runs", "tool_changes"):
-            assert len(status[key]) == limit and status[key + "_older"] == len(full[key]) - limit
-        assert status["tool_changes"] == full["tool_changes"][-limit:]
-        assert status["document"]["recent_changes"] == full["document"]["recent_changes"][-limit:]
+            assert len(status[key]) == limit and status[key + "_older"] == len(histories[key]) - limit
+        assert status["tool_changes"] == histories["tool_changes"][-limit:]
+        assert status["document"]["recent_changes"] == journal[:limit][::-1]
         assert status["document"]["recent_changes_older"] == 40 - limit
         assert status["unattended_report"]["older"] == 51 - limit
 
@@ -584,8 +696,10 @@ async def test_brief_text_limits_and_overflow(server, conversations, revit):
         assert brief["brief_overflow"] and len(brief["tool_changes"]) == 2
         assert brief["tool_changes_older"] == 11 and brief["unattended_report"]["older"] == 10
         assert brief["agent_reviewed_older"] == brief["chat_approved_older"] == brief["autonomy_runs_older"] == 10
-        full = await call(client, "status", report="full")
-        assert "brief_overflow" not in full and full["unattended_report"]["runs"][0]["text"] == text
+        response = await client.call_tool("harness_status", {"report": "full"})
+        full = response.structured_content
+        assert "brief_overflow" not in full and len(response.content[0].text) <= 12000
+        assert (await call(client, "status", section="history", limit=1))["entries"][0]["text"] == text
 
 
 @pytest.mark.parametrize("enabled", [True, False])

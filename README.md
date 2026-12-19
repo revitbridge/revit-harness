@@ -776,6 +776,16 @@ Supply IDs by name with `{"level":"L1"}`, `{"material":"Oak"}` or `{"type":"A"}`
 {"tool":"create_room","rows":[{"level_name":"L1","x":2000,"y":2000,"set":{"编号":"101","名称":"办公室","楼板面层":"地毯"}}]}
 ```
 
+To preview rooms in vacant plan circuits, use the `regions` source.
+Specify a level and optionally a phase by name. The default is the last phase.
+Set `without_room` to false to inspect occupied circuits too. Each row gives
+the interior point in millimetres, `area_m2`, `has_room` and `side_count`.
+Check `skipped.no_point` for circuits without a usable point.
+
+```json
+{"tool":"create_room","preview":true,"rows_from":{"source":"regions","level":"L1","map":{"x":"x","y":"y","level_name":{"value":"L1"}}}}
+```
+
 Door and window rows can give x, y and level_name. HostWallAt finds a wall
 within 1 mm and reports a missing or ambiguous host on that row.
 
@@ -1664,8 +1674,23 @@ The brief includes up to five document changes and ten tool changes.
 Above 20,000 characters the harness reduces these lists, histories and runs
 to five then two entries and flags any remaining excess with `brief_overflow`.
 Counts such as `chat_approved_older` show how many entries were omitted.
-Use `report: 'full'` for the complete retained
-histories, earlier summaries and pending tool details.
+With chat approval, `report: 'full'` returns an overview within 12,000
+characters. It includes totals and up to five recent lines per section.
+Use `section` to read complete entries, newest first. Choose `tools` for
+installed user tools, `pending_reviews` for tools awaiting review, `repairs`
+for repair outcomes, `journal` for document changes or `history` for retained
+runs, summaries, reviews, tool changes and declines. The `history_kind`
+field identifies each history. One execution may have several review records.
+
+```json
+{"section":"history","offset":0,"limit":20}
+```
+
+The default page size is 20 and the maximum is 100. A page holds at most
+16,000 characters. Check `total` and use the returned `next_offset` as the
+next `offset` until it is null. If one entry cannot fit, `entry_too_large`
+identifies the offset and explains how to skip it.
+
 The host shares agent reviews, monitor reviews and chat approvals across
 connections. Each connection keeps its own runs and autonomy history.
 Runs, summaries, derived counts, pre-review problems and review histories
@@ -1840,8 +1865,9 @@ the available mode. The ticket stays valid.
   final report. New tools stay pending. At task end, call
   `harness_status` with `report: 'full'` and show
   `harness_status.unattended_report`, including the notice, any
-  `earlier_actions`, recent runs and pending tools. The report keeps the
-  last 50 runs. It counts all displaced runs in `older` and retains up to
+  `earlier_actions`, recent runs and pending tools. Use section pages for
+  details omitted from the overview. The harness keeps the last 50 runs.
+  The report counts all omitted runs in `older` and the harness retains up to
   50 earlier unattended summaries within 16,000 JSON characters.
 
 Under active autonomy, structured calls to built-in creating tools skip

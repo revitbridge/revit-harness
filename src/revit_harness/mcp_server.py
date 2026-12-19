@@ -23,7 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, Validation
 from revit_bridge.spec.models import projection_hash
 from revit_bridge.validators.base import extract_ids
 
-from revit_harness import element_rows, row_sources
+from revit_harness import element_rows, row_sources, status_report
 from revit_harness.element_rows import CREATING_BUILTINS
 from revit_harness import (
     __version__, cli, code_literals, generalize, generalize_store, guides, helpers, monitor, new_tools, window, written_code,
@@ -63,6 +63,7 @@ from revit_harness.service import (
     PROBE_RESULT_CHARS, Connection, DIALOG_IDENTITY, MonitorQuestion, Service, refused_read,
 )
 from revit_harness.session import MAX_MESSAGE_CHARS
+from revit_harness.status_report import HOST_HISTORIES, REVIEW_HISTORIES
 from revit_harness.trace import Redactor
 from revit_harness.write_batch import LEGACY_MAX_WRITES, MAX_WRITES, BatchSpec, execution_ok
 from revit_harness.written_code import MIN_REASON_CHARS, PROBE_IGNORED, integer_value
@@ -329,8 +330,6 @@ UNATTENDED_STEPS = {
 REPORT_LIMIT = 50
 BRIEF_RUNS = 10
 REPORT_DOCUMENTS = 8
-HOST_HISTORIES = ("agent_reviewed", "chat_approved", "monitor_reviewed")
-REVIEW_HISTORIES = (*HOST_HISTORIES, "autonomy_runs")
 EARLIER_ACTIONS_LIMIT = 50
 EARLIER_ACTIONS_CHARS = 16_000
 UNATTENDED = {AUTONOMY_IDENTITY, MONITOR_REVIEW_IDENTITY, AGENT_REVIEW_IDENTITY, GRANT_IDENTITY,
@@ -1379,6 +1378,13 @@ class Status(Arguments):
 
     session_id: str | None = Field(None, description=SESSION_ID + " Omit to inspect the server configuration.")
     report: Literal["brief", "full"] = Field("brief", description="Show ten recent runs or full history for the open document.")
+
+
+class ChatStatus(Status):
+    report: Literal["brief", "full"] = Field("brief", description="Full adds totals and five recent lines per section.")
+    section: str | None = None
+    offset: int = Field(0, ge=0, description="Start at this offset in the newest-first section.")
+    limit: int = Field(20, ge=1, le=100, description="Maximum entries. Continue at next_offset until null.")
 
 
 ESCAPE_HELP = ("Unattended only, use status first and choice escape with a reason why no answer or save is needed. "
@@ -2589,6 +2595,22 @@ class MCPHost:
                                  **rows["properties"], "rewrite": {"type": "object"}}}})
             if self.chat_approval and model is Status:
                 report = props["unattended_report"]
+                fields = ChatStatus.model_json_schema()["properties"]
+                fields["section"] = {"type": "string", "enum": list(status_report.SECTIONS),
+                                     "description": "Page complete entries instead of the overview. Tools are user packs."}
+                schema["properties"].update(fields)
+                output["oneOf"] = [*output["oneOf"], {
+                    "required": ["section", "offset", "entries", "total", "next_offset"],
+                    "properties": {"section": fields["section"], "offset": fields["offset"],
+                                   "entries": {"type": "array", "maxItems": 100, "items": {"type": "object"}},
+                                   "total": {"type": "integer", "minimum": 0},
+                                   "next_offset": {"type": ["integer", "null"], "minimum": 0}}}]
+                props["totals"] = {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}}
+                props["sections"] = {"type": "object", "required": list(status_report.SECTIONS),
+                                     "additionalProperties": {"type": "object", "required": ["count", "newest"],
+                                         "properties": {"count": {"type": "integer", "minimum": 0},
+                                                        "newest": {"type": "array", "maxItems": 5,
+                                                                   "items": {"type": "string"}}}}}
                 props["build"] = BUILD
                 brief_tools = {**BRIEF_TOOLS, "items": {**BRIEF_TOOLS["items"],
                                "properties": {**BRIEF_TOOL_FIELDS, "build": {"type": "string"}}}}
@@ -2598,6 +2620,7 @@ class MCPHost:
                 props["repairs_open"] = {"type": "integer", "minimum": 0}
                 props.update(tools_to_review=PENDING_TOOLS, tool_reviews={"type": "array", "items": {"type": "object"}},
                              unattended_report={**report, "properties": {**report["properties"],
+                                 "report_next": {"const": status_report.NEXT},
                                  "repairs": {"type": "array", "items": {"type": "object"}},
                                  "mode_notice": MODE_OFFER["mode_notice"], "tools_to_review": PENDING_TOOLS,
                                  "earlier_actions": {"type": "array", "maxItems": EARLIER_ACTIONS_LIMIT,
@@ -2868,8 +2891,18 @@ class MCPHost:
                 self.sync_boards()
                 result["state_seq"] = state.board.seq
             if result is not None and (state.board or params.name == "harness_status"):
-                if params.name == "harness_status" and "report_next" in result.get("unattended_report", {}):
-                    return self.response(result, text=brief_status(result))
+                if params.name == "harness_status":
+                    if "section" in result:
+                        return self.response(result, text=status_report.page(result))
+                    if "sections" in result:
+                        return self.response(result, text=status_report.full(result))
+                    if "report_next" in result.get("unattended_report", {}):
+                        return self.response(result, text=brief_status(result))
+                    if self.chat_approval and result.get("state") == "error":
+                        request = params.arguments or {}
+                        if "section" in request or request.get("report") == "full":
+                            cap = status_report.PAGE_CHARS if "section" in request else status_report.FULL_CHARS
+                            return self.response(result, text=status_report.bounded(result, cap))
                 return self.response(result)
             return reply
 
@@ -3119,6 +3152,11 @@ class MCPHost:
                 raise ApiError(422, "invalid_args", "Use rows or rows_from on a write without expect, prepare or probe.")
             supplied_args = normalize_arguments(model, supplied_args, self.h.ports.revit, ignored)
             validator = model
+            if self.chat_approval and model is Status:
+                validator = ChatStatus
+                if "section" in supplied_args and supplied_args["section"] not in status_report.SECTIONS:
+                    raise ApiError(422, "invalid_args", "Choose a section from " + ", ".join(status_report.SECTIONS) + ".",
+                                   sections=list(status_report.SECTIONS))
             if self.chat_approval and model is Tools and supplied_args.get("kind") == "sources":
                 validator = SourceTools
             if model is Code and self.chat_approval:
@@ -3323,7 +3361,8 @@ class MCPHost:
                                          after_rejected=self.after_rejected)
                 result.update(route=self.route, planner_code=self.h.options.entry.planner_code, client_adapter=adapter.key)
                 result.update(chat_approval=self.chat_approval, chat_grant=self.chat_grant, autonomy_access=self.autonomy())
-                brief = args.report == "brief"
+                section = getattr(args, "section", None)
+                brief = args.report == "brief" and not section
                 document_id = None
                 keys = configured_keys(getattr(self.h.ports.models, "models", None))
                 self.redactor.add(*keys.values())
@@ -3360,9 +3399,12 @@ class MCPHost:
                     result["unverified_writes"] = {"count": len(writes), "recent": writes[-5:]}
                 project = ctx.lifespan_context.project
                 result["project_label"] = project.label if project else None
-                if pending := await self.pending_tools():
+                if section in (None, "pending_reviews") and (pending := await self.pending_tools()):
                     listed = await self.review_rows(ctx, pending, brief=brief)
                     for row, raw in zip(listed, pending):
+                        if section:
+                            row.update(description=raw["description"], task=raw.get("task", ""),
+                                       state=raw.get("state", "stored"))
                         saved = raw.get("document_id")
                         if document_id and isinstance(saved, str) and saved:
                             row["saved_in_this_document"] = (
@@ -3385,6 +3427,18 @@ class MCPHost:
                                               if not r.get("event", "").startswith(("extract", "compare", "repeat_seen"))]
                     for row in result.get("tools_to_review", []):
                         row.pop("extracted_from", None)
+                if isinstance(args, ChatStatus):
+                    if brief:
+                        result["unattended_report"]["report_next"] = status_report.NEXT
+                    else:
+                        tools = (await asyncio.to_thread(status_report.user_tools, revit.store)
+                                 if args.section in (None, "tools") else [])
+                        result = status_report.select(result, args, tools)
+                        if section:
+                            # A page needs room for complete rows. Leave connection notices for the next overview.
+                            result["build"] = build_identity()
+                            return types.CallToolResult(structured_content=positive_zeros(self.redactor.clean(result)),
+                                                        content=[])
         except Exception as exc:
             result = error_result(session_id, exc, self.output)
             if result["code"] in ("invalid_approval_reply", "approval_mode_pending", "approval_mode_unanswered", "form_limit"):
@@ -3465,6 +3519,9 @@ class MCPHost:
                 result["notice"] = self.redactor.clean_text(notice)
                 state.background_notice = None
             result = positive_zeros(result)
+            if isinstance(args, ChatStatus) and "sections" in result:
+                # run_call adds state_seq before measuring and serializing the final report.
+                return types.CallToolResult(structured_content=result, content=[])
             return self.response(result)
 
     def refusal_step(self, model, result, state):

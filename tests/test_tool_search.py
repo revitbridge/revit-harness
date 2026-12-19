@@ -34,6 +34,25 @@ def before_t72(tools):
     call = by_name["harness_call"].output_schema["properties"]
     assert "template" not in call
     if "harness_mode" in by_name:
+        status = by_name["harness_status"]
+        fields = status.input_schema["properties"]
+        names = ["tools", "pending_reviews", "repairs", "journal", "history"]
+        assert fields.pop("section")["enum"] == names
+        assert fields.pop("offset")["minimum"] == 0
+        limit = fields.pop("limit")
+        assert limit["default"] == 20 and limit["maximum"] == 100
+        assert "section" in fields["report"]["description"]
+        fields["report"] = old["harness_status"]["properties"]["report"]
+        props = status.output_schema["properties"]
+        assert props.pop("sections")["additionalProperties"]["properties"]["newest"]["maxItems"] == 5
+        assert props.pop("totals")["type"] == "object"
+        page = status.output_schema["oneOf"].pop()
+        assert page["required"] == ["section", "offset", "entries", "total", "next_offset"]
+        assert page["properties"]["section"]["enum"] == names
+        assert page["properties"]["entries"]["maxItems"] == 100
+        hint = props["unattended_report"]["properties"]["report_next"]
+        assert "next_offset" in hint["const"]
+        hint["const"] = "Call harness_status with report: 'full' for every row of unattended_report and of the review histories."
         catalogue = by_name["harness_tools"]
         assert catalogue.input_schema["properties"]["kind"]["enum"].pop() == "sources"
         source = catalogue.output_schema["properties"]["tools"]["items"]["oneOf"].pop()

@@ -133,6 +133,47 @@ async def test_blocks_elements_and_room_edges(server, revit):
     assert "west.dwg" in doc.queries[0][1]
 
 
+async def test_regions_interior_points_and_room_preview(server, revit, model):
+    doc = Drawing(revit)
+    host = server()
+    # Both vacant points round to the same millimetre in Y. Sort that pair by X.
+    vacant = dict(level="L1", has_room=False, point=[2, 1.001], area=100, side_count=4)
+    circuits = doc.items["regions"] = [vacant, dict(vacant, point=[3, 1], side_count=5),
+                                       dict(vacant, point=[4, -1], has_room=True, area=30)]
+    expected = [dict(x=609.6, y=305.1, area_m2=9.29, has_room=False, side_count=4),
+                dict(x=914.4, y=304.8, area_m2=9.29, has_room=False, side_count=5)]
+    assert await source(host, source="regions", level="L1") == (expected, {})
+    occupied = dict(x=1219.2, y=-304.8, area_m2=2.79, has_room=True, side_count=4)
+    assert await source(host, source="regions", level="L1", phase="Phase A",
+                        without_room=False) == ([occupied, *expected], {})
+    assert "Phase A" in doc.queries[-1][1]
+    circuits.append(dict(vacant, point=None))
+    assert await source(host, source="regions", level="L1", without_room=True) == (expected, {"no_point": 1})
+    for _, args, document, body in doc.queries:
+        assert document == "doc-1" and "L1" in args and "Phase A" not in body
+        assert not any(token in body for token in ("Transaction", "NewRoom", ".Delete(", ".Create."))
+    async with connect(host) as client:
+        listing = await call(client, "tools", kind="sources", names=["regions"])
+        assert "unavailable" not in listing["text"]
+        item, = listing["tools"]
+        assert item["fields"] == ["x", "y", "area_m2", "has_room", "side_count"]
+        assert item["example"]["tool"] == "create_room"
+        preview = await call(client, "call", **item["example"])
+        assert preview.get("first") == [dict(x=r["x"], y=r["y"], level_name="L1") for r in expected], preview
+        assert preview["skipped"] == {"no_point": 1}
+    assert not doc.writes and not model.requests
+
+
+async def test_regions_require_level_and_typed_filters(server, revit):
+    doc = Drawing(revit)
+    host = server()
+    for spec, field in [({}, "level"), (dict(level=" "), "level"), (dict(level="L1", phase=1), "phase"),
+                        (dict(level="L1", without_room=1), "without_room")]:
+        with pytest.raises(ValueError, match=field):
+            await source(host, source="regions", **spec)
+    assert not doc.queries and not doc.writes
+
+
 async def test_preview_cross_and_ticket(server, revit, model):
     doc = Drawing(revit)
     doc.category = "OST_Levels"
@@ -481,7 +522,7 @@ async def test_source_discovery_and_drawing_rule(server, model):
         assert GUIDE in " ".join(guide["rules"])
         sources = (await call(client, "tools", kind="sources"))["tools"]
         assert {s["name"] for s in sources} == {"grid_intersections", "grid_segments", "grid_outline", "levels",
-                                               "lines", "cad_blocks", "room_edges", "elements", "table"}
+                                               "lines", "cad_blocks", "regions", "room_edges", "elements", "table"}
         for s in sources:
             assert s["arguments"] and s["fields"]
             item, = (await call(client, "tools", kind="sources", names=[s["name"]]))["tools"]

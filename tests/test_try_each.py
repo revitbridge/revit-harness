@@ -10,7 +10,7 @@ from revit_harness import after_review, board, guides, loop_results, mcp_server,
 from tests.fake_revit import WALL
 from tests.test_async_calls import collect
 from tests.test_grants_and_review import accepting
-from tests.test_mcp_server import anyio_backend, connect, server
+from tests.test_mcp_server import anyio_backend, connect, server, status_entries
 from tests.test_monitor import APPROVE, monitored, reply
 from tests.test_write_batch import card_ids
 from tests.test_write_code import ARGS, call, compiling
@@ -303,7 +303,9 @@ async def test_repairs_before_async_collection_and_overflow(monitored, compiling
         assert (await call(client, "status"))["repairs_open"] == 53
         assert (await collect(client, ticket))["partial"]
         report = (await call(client, "status", report="full"))["unattended_report"]
-        assert len(report["repairs"]) == 53 and {r["outcome"] for r in report["repairs"]} == {"open"}
+        repairs = await status_entries(client, "repairs")
+        assert len(repairs) == 53 and {r["outcome"] for r in repairs} == {"open"}
+        assert report["repairs"] == repairs[:5][::-1]
         assert report["runs"][-1]["partial"] and report["runs"][-1]["success"]
 
 

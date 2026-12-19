@@ -31,6 +31,10 @@ SOURCES = {
     "cad_blocks": ("import_id import_name block", IMPORT + ", optional block. Rotation in degrees.",
                    XY + " rotation block layer", "create_column", dict(import_id=51, block="KZ"),
                    dict(COLUMN, rotation="rotation")),
+    "regions": ("level phase without_room", "level (name), optional phase (last by default) and without_room "
+                "(true by default, false includes occupied circuits). Interior points in mm.",
+                XY + " area_m2 has_room side_count", "create_room", dict(level="L1"),
+                dict(x="x", y="y", level_name={"value": "L1"})),
     "room_edges": ("level on", "Optional level and on (wall)",
                    "room_number room_name wall_id mid_x mid_y length exterior neighbour_number neighbour_name",
                    "create_door_on_wall", dict(level="L1"), dict(type_name={"value": "D900"},
@@ -58,8 +62,7 @@ def catalogue(names, query, limit):
             item["example"] = dict(tool=tool, preview=True, rows_from=dict(source=name, **args, map=mapping))
         rows.append(item)
     return dict(tools=rows[:limit], matched=len(rows), total=len(SOURCES), unknown=unknown, picked_by="lexical",
-                text="Use rows_from with source, its arguments and map. Preview before writing. "
-                     "Regions need a temporary room and are unavailable in a guarded read.")
+                text="Use rows_from with source, its arguments and map. Preview before writing.")
 
 
 def typed_notice(rows):
@@ -83,9 +86,9 @@ def validate(spec):
                 raise ValueError(f"Give a list of names for {key}.")
             if len(set(value)) != len(value):
                 raise ValueError(f"Duplicate name in {key}.")
-        elif key == "pairs":
+        elif key in ("pairs", "without_room"):
             if type(value) is not bool:
-                raise ValueError("levels.pairs must be a boolean.")
+                raise ValueError(f"{name}.{key} must be a boolean.")
         elif key == "import_id":
             if type(value) is not int or not 0 < value < 2**63:
                 raise ValueError("Give a positive import_id.")
@@ -96,6 +99,8 @@ def validate(spec):
             raise ValueError("elements requires category and parameters.")
         if duplicate := set(spec["parameters"]).intersection(SOURCES[name][2].split()):
             raise ValueError(f"Duplicate elements field {sorted(duplicate)[0]}.")
+    if name == "regions" and "level" not in spec:
+        raise ValueError("regions requires level.")
     if name == "room_edges" and spec.get("on", "wall") != "wall":
         raise ValueError("room_edges supports on: wall.")
     if name == "lines":
@@ -212,9 +217,21 @@ def project(spec, raw, skipped):
             continue
         if "block" in spec and item["block"] != spec["block"]:
             continue
+        if name == "regions":
+            if spec.get("without_room", True) and item["has_room"]:
+                continue
+            if item["point"] is None:
+                skipped["no_point"] += 1
+                continue
         items.append(item)
     if name.startswith("grid_"):
         yield from grid_rows(name, items)
+    elif name == "regions":
+        # Sort from native coordinates to avoid a second rounding at half millimetres.
+        items.sort(key=lambda r: (round(r["point"][1] * 304.8), round(r["point"][0] * 304.8)))
+        for r in items:
+            yield dict(x=mm(r["point"][0]), y=mm(r["point"][1]), area_m2=round(r["area"] * 0.3048**2, 2),
+                       has_room=r["has_room"], side_count=r["side_count"])
     elif name == "levels":
         items.sort(key=lambda r: (r["z"], r["name"]))
         if spec.get("pairs"):
