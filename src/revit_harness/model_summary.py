@@ -43,6 +43,12 @@ string TypeOf(Element e) {
         typeNames[id.Value] = name = TypeName(document.GetElement(id) as ElementType);
     return name;
 }
+string OpeningLevel(Opening opening) {
+    // An opening has the level of its host; a shaft opening has its base level.
+    string name = opening.Host != null ? LevelOf(opening.Host) : "";
+    if (name == "") name = LevelName(opening.get_Parameter(BuiltInParameter.WALL_BASE_CONSTRAINT)?.AsElementId()) ?? "";
+    return name == "" ? LevelOf(opening) : name;
+}
 string Key(params string[] parts) => string.Join("\n", parts);
 void Count(Dictionary<string, int> counts, string key) { counts[key] = counts.TryGetValue(key, out int n) ? n + 1 : 1; }
 void Total(Dictionary<string, double> totals, string key, double value) {
@@ -92,16 +98,22 @@ foreach (Element e in new FilteredElementCollector(document).WhereElementIsNotEl
     if (++index < offset) continue;
     if (index > offset && DateTime.UtcNow >= deadline) { next = index; break; }
     string category, level, type;
+    bool building;
     try {
         var cat = e.Category;
-        if (cat == null || cat.CategoryType != CategoryType.Model || e.ViewSpecific) continue;
+        if (cat == null || cat.CategoryType != CategoryType.Model || e.ViewSpecific
+            || e is ElementType || e is Material || e is View) continue;
         category = Enum.IsDefined(typeof(BuiltInCategory), (BuiltInCategory)cat.Id.Value)
             ? ((BuiltInCategory)cat.Id.Value).ToString() : cat.Name;
-        level = LevelOf(e);
+        level = e is Opening hole ? OpeningLevel(hole) : LevelOf(e);
         type = TypeOf(e);
+        // A building element: a room or area, or a located instance that is not a model or sketch line.
+        building = e is Autodesk.Revit.DB.Architecture.Room || e is Area || e.Location != null && !(e is CurveElement);
     } catch (Exception) { Skip("categories"); continue; }
-    Count(byLevel, Key(category, level));
-    Count(byType, Key(category, type));
+    if (building) {
+        Count(byLevel, Key(category, level));
+        Count(byType, Key(category, type));
+    }
     string part = null;
     try {
         if (e is Autodesk.Revit.DB.Architecture.Room room) {
@@ -123,7 +135,7 @@ foreach (Element e in new FilteredElementCollector(document).WhereElementIsNotEl
             Total(floors, Key(level, type), e.get_Parameter(BuiltInParameter.HOST_AREA_COMPUTED)?.AsDouble() ?? 0);
         } else if (e is Opening) {
             part = "openings";
-            Count(openings, level);
+            Count(openings, level);  // the host's level, or a shaft's base level
         } else if (e is FamilyInstance instance) {
             if (category == "OST_StructuralColumns" || category == "OST_StructuralFraming") {
                 part = "structure";
@@ -254,10 +266,13 @@ class Pages:
         grids = fixed.get("grids")
         warnings = fixed.get("warnings")
         created = fixed.get("created")
+        # Drop a category whose every element has neither a level nor a type.
+        anchored = {c for c, levels in self.by_level.items() if any(levels) or any(self.by_type[c])}
         result = dict(
             levels=fixed.get("levels"), grid_count=len(grids) if isinstance(grids, list) else None, grids=grids,
             categories=[dict(category=c, count=sum(levels.values()), by_level=ordered(levels),
-                             by_type=ordered(self.by_type[c])) for c, levels in sorted(self.by_level.items())],
+                             by_type=ordered(self.by_type[c])) for c, levels in sorted(self.by_level.items())
+                        if c in anchored],
             rooms=sorted(self.rooms, key=lambda r: (r["level"], r["number"], r["name"])),
             rooms_by_level=ordered(Counter(r["level"] for r in self.rooms)),
             walls=[dict(level=level, type=name, length_mm=round(total * 304.8))

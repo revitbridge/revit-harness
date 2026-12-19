@@ -163,7 +163,8 @@ async def test_only_mode_and_this_connections_ticket_are_needed(monitored, model
         assert settled["mode_ticket"] != first["mode_ticket"]
         assert (await call(client, "mode", **args))["code"] == "invalid_approval_reply"
         same = await call(client, "mode", mode=choice, mode_ticket=settled["mode_ticket"], shown=True, policy="other")
-        assert same == settled
+        # Task book 30 L1: only the first settled answer on a connection carries start.
+        assert "start" in settled and same == {k: v for k, v in settled.items() if k != "start"}
         status = await call(client, "status")
         assert status["mode"] == choice and status["mode_by"] == "client" and not status["mode_shown"]
         assert datetime.fromisoformat(status["mode_at"]).tzinfo and "mode_notice" not in status

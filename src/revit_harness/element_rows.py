@@ -14,7 +14,7 @@ from revit_bridge.capabilities.store import ToolStore, normalize_pack
 from revit_bridge.revit import sandbox
 from revit_bridge.spec.models import projection_hash
 
-from revit_harness import api_hints, code_literals, element_source as cs, evolution, helpers, lean_spec, written_code
+from revit_harness import api_hints, builtin_rows, code_literals, element_source as cs, evolution, helpers, lean_spec, written_code
 from revit_harness import row_mapping, row_sources, row_table, source_reads
 from revit_harness.cards import CodeSpec, SavedTool, code_too_long, single_card, unattended_code
 from revit_harness.errors import ApiError
@@ -316,8 +316,9 @@ def resolve(packs, rows, builtin, source=False):
         for pack in packs:
             try:
                 hosted = builtin and pack.name in cs.HOSTED
-                candidate = typed_cells(pack, row, hosted, source)
-                score = match(pack, candidate, hosted)
+                fields = SimpleNamespace(name=pack.name, parameters=cs.row_parameters(pack)) if builtin else pack
+                candidate = typed_cells(fields, row, hosted, source)
+                score = match(fields, candidate, hosted)
                 valid.append((score, pack, candidate))
             except ValueError as exc:
                 errors.append(str(exc))
@@ -419,7 +420,12 @@ def bind(args, revit, parsed=None):
     stamp = None
     builtin = publish = False
     looped = True
-    if "code" in args:
+    harness = "code" not in args and name in builtin_rows.HARNESS
+    if harness:
+        tool = builtin_rows.HARNESS[name]
+        resolve([tool], rows, False, source)
+        method, physical, builtin = tool.method, name, True
+    elif "code" in args:
         method, physical, stamp, publish = new_method(args, revit, installed)
         resolve([method], rows, False, source)
         errors = written_code.pack_problems(pack_template(method, ""), method.parameters)
@@ -449,9 +455,12 @@ def bind(args, revit, parsed=None):
     if not (args.get("batch_entries") or args.get("sibling")):
         for row in rows:
             lean_spec.check_derived(row, args.get("derived", []))
-    dependencies = references(method, groups, revit, physical) if looped else {}
+    dependencies = references(method, groups, revit, physical) if looped and not harness else {}
     fingerprints = {}
     for key in [*dependencies, *([] if publish else [physical])]:
+        if harness and key == physical:
+            fingerprints[key] = ["harness", builtin_rows.HARNESS[key].fingerprint]
+            continue
         origin, path = revit.pack_origin(key)
         if not path:
             raise ValueError(f"Missing installed tool {key}.")
@@ -462,12 +471,17 @@ def bind(args, revit, parsed=None):
     return method, methods, rows, stamp, dict(
         name=name, physical=physical, publish=publish, builtin=builtin, identity=identity, files=fingerprints,
         generated=generated, looped=looped, verifier=bool(method.verify), category=method.category, derived=args.get("derived", []),
+        harness=harness, existing=method.existing,
         notice="code" in args and (not method.parameters or len(rows) == 1 and len(method.body) > 1500))
 
 
 def recheck(revit, spec):
     plan = spec.elements
     for name, expected in plan["files"].items():
+        if expected[0] == "harness":
+            if name not in builtin_rows.HARNESS or builtin_rows.HARNESS[name].fingerprint != expected[1]:
+                raise ApiError(409, "tool_changed", f"The approved tool {name} changed.")
+            continue
         origin, path = revit.pack_origin(name)
         if not path or [origin, hashlib.sha256(path.read_bytes()).hexdigest()] != expected:
             raise ApiError(409, "tool_changed", f"The approved tool {name} changed.")
@@ -549,7 +563,9 @@ async def recount(query, directories, payload):
 
 async def check_source(cache, method, rows, stamp):
     integers = {p["name"] for p in method.parameters if p["type"] in ("int", "integer")}
-    if cache and (suggestion := await cache.match(rows, stamp, integers)):
+    kind = method.category or builtin_rows.created_category(method.body, method.name) or ""
+    params = [p["name"] for p in method.parameters]
+    if cache and (suggestion := await cache.match(rows, stamp, integers, kind, params)):
         raise ApiError(422, "use_source", "A document source matches these rows. Nothing was written.",
                        rows=len(rows), rows_from=suggestion)
 
@@ -641,6 +657,11 @@ async def propose(args, session, reads=None, *, repair=None):
     parsed = args.pop("_parsed", None)
     bound = await asyncio.to_thread(bind, args, revit, parsed)
     method, dependencies, rows, stamp, plan = bound
+    if "code" in args and not (args.get("batch_entries") or args.get("sibling")):
+        if reason := args.get("own_function_reason"):
+            plan["own_function_reason"] = reason
+        elif refusal := await asyncio.to_thread(builtin_rows.suggest, method, args, rows, revit):
+            raise refusal
     reads = reads or (parsed.reads if parsed else Reads(await project_snapshot(fresh=True)))
     if not reads.snapshot.fingerprint or not reads.snapshot.document.get("document_id"):
         raise ApiError(503, "revit_unreachable", "Could not identify the active document.")
@@ -689,7 +710,9 @@ async def propose(args, session, reads=None, *, repair=None):
                 return failure
     plan.update(rows=rows, programs=programs, calls=args.get("batch_entries", []))
     shown = "Use installed " + method.name if method.builtin else method.declaration()
-    if method.verify and not method.builtin:
+    if plan.get("harness"):
+        shown = "Use harness row tool " + method.name
+    elif method.verify and not method.builtin:
         shown += "\n" + f"bool Verify({method.title}Row row, Element element) {{\n{method.verify}\n}}"
     for other in dependencies:
         shown += "\n" + ("Use installed " + other.name if other.builtin else other.declaration())
@@ -734,7 +757,7 @@ async def propose(args, session, reads=None, *, repair=None):
 
 def finish(revit, spec, summary, document):
     plan, name = spec.elements, spec.save.name
-    if not plan["publish"] and revit.pack_origin(name)[0] == "builtin":
+    if plan.get("harness") or not plan["publish"] and revit.pack_origin(name)[0] == "builtin":
         return
     if plan["publish"]:
         if not summary["ok"] or summary["state"] == "check":
@@ -761,13 +784,14 @@ def finish(revit, spec, summary, document):
 def row_records(plan, outcome):
     """Private row outcomes for closing repairs. An array row makes several elements and has no identity."""
     failed = {item["index"] for item in outcome["failed"]}
+    existing = {item["index"] for item in outcome.get("existing", ())}
     single = plan["name"] not in cs.MULTIPLE
     ids = iter(outcome["ids"])
     items = []
     for position, row in enumerate(plan["rows"]):
         ok = position not in failed
         category = outcome["category"]
-        if ok and single:
+        if ok and single and position not in existing:
             category = outcome["categories"].get(next(ids, None)) or category
         items.append(dict(index=position, ok=ok, category=category or None, row=row if single else None))
     return items
@@ -790,6 +814,8 @@ def combine(summaries, calls):
         if "looped" in item:
             merged["looped"] = False
     merged["counts"] = dict(counts)
+    if summaries[0].get("rows_sample") and summaries[-1].get("rows_sample"):
+        merged["rows_sample"] = [summaries[0]["rows_sample"][0], summaries[-1]["rows_sample"][-1]]
     for key in ("rows_ok", "count_ok", "nothing_removed", "nothing_moved", "verified", "verifier"):
         merged[key] = all(item[key] for item in summaries)
     merged["state"] = max((item["state"] for item in summaries), key=("done", "partial", "check").index)
@@ -859,8 +885,14 @@ def judge(rows, parts, plan, elapsed):
         moved |= bool(part.get("moved"))
         notices.extend(part.get("notices", []))
         cursor += size
-    ok = len(rows) - len(failed)
-    expected = len(ids) if plan["name"] in cs.MULTIPLE and plan["looped"] else ok
+    existing = []
+    if plan.get("existing"):
+        existing = [item for item in failed if item["check"] == "exists"]
+        failed = [item for item in failed if item["check"] != "exists"]
+    ok = len(rows) - len(failed) - len(existing)
+    # An array row returns several ids, looped or run as its own pack. Each returned id must be a
+    # live journal addition, and each successful row must have returned at least one.
+    expected = max(len(ids), ok) if plan.get("builtin") and plan["name"] in cs.MULTIPLE else ok
     categories = {}
     for key in set(ids) & observed.keys():
         kind = observed[key]
@@ -875,8 +907,13 @@ def judge(rows, parts, plan, elapsed):
                    verifier=plan["verifier"], state=state, **checks)
     if not plan["looped"]:
         summary["looped"] = False
+    if existing:
+        summary["existing"] = existing
     if plan["generated"]:
         summary.update(first=rows[0], last=rows[-1])
+    if rows:
+        # Task book 30 L4: the first and last row as written, so no preview is needed to check them.
+        summary["rows_sample"] = [rows[0], rows[-1]] if len(rows) > 1 else [rows[0]]
     summary.update(plan.get("summary", {}))
     if unknown:
         notices.append("The document journal could not confirm this change.")

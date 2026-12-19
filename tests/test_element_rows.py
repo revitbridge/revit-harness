@@ -16,6 +16,8 @@ pytestmark = pytest.mark.anyio
 LEVEL = dict(name="make_storey", task="Add levels", parameters=[dict(name="height", type="double")],
              code="return Level.Create(document, height / 304.8);", rows=[dict(height=1000)])
 ROWS = [dict(WALL, start_y=i, end_y=i) for i in range(48)]
+# These tests exercise the generic row function path with bodies a built-in also creates.
+OWN = dict(own_function_reason="This test exercises the generic row function path itself.")
 
 
 async def test_repeated_run_once_does_not_compare(monitored, model, revit):
@@ -116,6 +118,10 @@ async def test_wall_rows_one_write(monitored, model, revit, bad):
 async def test_rows_fixed_checks_and_reuse(monitored, model, revit):
     doc = Rows(revit)
     doc.category = "OST_Levels"
+    # Task book 30 L3: only a deletion the harness knows of is a removal, so delete a baseline wall.
+    gone = [77, "OST_Walls", "East wall", "C:0,5000,0/3200,5000,0@7"]
+    doc.baseline = [EXISTING, gone]
+    doc.current[77] = gone
     model.turns.append(reply(**APPROVE))
     host = monitored()
     host.grants.add("*")
@@ -126,7 +132,7 @@ async def test_rows_fixed_checks_and_reuse(monitored, model, revit):
         assert tool["pending_review"]
         for action in ("clean", "delete", "move", "missing"):
             doc.missing = int(action == "missing")
-            doc.edit(deleted=[900] if action == "delete" else [],
+            doc.edit(deleted=[77] if action == "delete" else [],
                      modified=[[*EXISTING[:3], END]] if action == "move" else [])
             result = await call(client, "call", tool=LEVEL["name"], rows=[dict(height=2000)])
             assert result["state"] == ("done" if action == "clean" else "check"), result
@@ -226,7 +232,6 @@ async def test_rows_generated_order(server, revit):
     (dict(LEVEL, rows_from={"each": {"height": [1]}}), "rows_from"),
     (dict(LEVEL, rows=[dict(height=1), dict(height="a")]), "height"),
     (dict(LEVEL, code="return MakeStorey(height);"), "recurs"),
-    (dict(LEVEL, expect=[]), "expect"),
     (dict(LEVEL, probe=True), "probe"),
     (dict(LEVEL, verify=None), "verify"),
     (dict(LEVEL, code="double bad_local = height; return bad_local;"), "bad_local"),
@@ -287,7 +292,7 @@ async def test_returned_ids_count_without_dependants(server, revit, category, ob
             "OST_Walls": "return Wall.Create(document, curve, level.Id, false);"
             }.get(observed, "return document.Create.NewRoom(level, new UV(height, 0));")
     async with connect(server(), accepting([])) as client:
-        result = await call(client, "code", **dict(LEVEL, code=body, rows=[dict(height=i) for i in range(n)]))
+        result = await call(client, "code", **dict(LEVEL, code=body, rows=[dict(height=i) for i in range(n)], **OWN))
         assert result.get("state") == "done" and result["count_ok"], result
         assert result["counts"] == {category: n} and len(result["ids"]) == n
         assert result["classes"]["added"] == n + len(doc.new)
@@ -405,6 +410,33 @@ async def test_no_verifier_and_method_reference(server, revit):
         assert result["code"] == "invalid_args" and "Recursive" in result["text"]
 
 
+@pytest.mark.parametrize("returned", [[300, 301, 302], [300, 301, 299]])
+async def test_array_row_counts_its_returned_ids(server, revit, returned):
+    """Mutation: compare the ids of an array row with the number of rows instead of the journal."""
+    doc = Rows(revit)
+    handle = doc.handle
+
+    def respond(request):
+        code = request.get("params", {}).get("code", "")
+        if (request["method"] == "send_code_to_revit" and "Grid.Create(document" in code
+                and "var rows = new List<" not in code and "GetElementCount" not in code):
+            new = [[key, "OST_Grids", "grid", None] for key in (300, 301, 302)]
+            doc.current.update({x[0]: x for x in new})
+            revit.outside_edit(added=[x[0] for x in new])
+            return revit.code_result(request["id"], dict(Status="Created", ElementIds=returned, Count=3))
+        return handle(request)
+
+    revit.handler = respond
+    good = returned[-1] == 302
+    async with connect(server(), accepting([])) as client:
+        result = await call(client, "call", tool="create_grids_array",
+                            rows=[dict(direction="X", count=3, spacing=6000, start_name="A")])
+        assert result.get("ids") == returned and result["ok"] == 1, result
+        assert result["count_ok"] == good and result["state"] == ("done" if good else "check"), result
+        if good:
+            assert result["counts"] == {"OST_Grids": 3}
+
+
 async def test_per_entry_fallback(server, revit, individual_entries):
     from tests.test_write_batch import floors
     floors(revit)
@@ -493,7 +525,7 @@ async def test_placed_rows_close_by_coordinates_and_abandon_shapes(server, revit
         rows = [dict(ends, levelName="L1", startY=1000.4, endY=999.6),
                 dict(ends, levelName="L2", startY=2000, endY=2000),
                 dict(ends, levelName="L1", startY=2001.5, endY=2001.5)]
-        made = await call(client, "code", **MAKE_WALL, rows=rows)
+        made = await call(client, "code", **MAKE_WALL, rows=rows, **OWN)
         assert made["state"] == "done", made
         board = await call(client, "state")
         assert board["repairs"] == [other]

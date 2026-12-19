@@ -68,7 +68,8 @@ async def test_client_answer_alone_decides(monitored, model, name, fields):
         assert mode["mode_by"] == "client" and "every assumption" in mode["next"]
         assert mode["mode_shown"] == fields.get("shown", False)
         same = await call(client, "mode", mode_ticket=mode["mode_ticket"], mode="unattended")
-        assert same == mode
+        # Task book 30 L1: only the first settled answer on a connection carries start.
+        assert "start" in mode and same == {k: v for k, v in mode.items() if k != "start"}
         ids = unattended_card(await call(client, "call", **GRID_CALL))
         done = await call(client, "confirm", **ids, **AUTO)
         assert done["mode_by"] == "client"

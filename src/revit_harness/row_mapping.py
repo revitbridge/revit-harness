@@ -8,6 +8,29 @@ from revit_harness import lean_spec, row_sources, row_table
 
 
 OPERATIONS = {"map", "cross", "join", "where", "set", "skip", "plus"}
+FIELDS_SHOWN = 40
+
+
+class FieldError(ValueError):
+    """Task book 30 L2: a refusal about one rows_from field (map, set, where, cross, join or rows_from)."""
+    def __init__(self, message, field, **details):
+        super().__init__(message)
+        self.field = field
+        self.details = details
+
+
+class UnknownField(ValueError):
+    pass
+
+
+def tagged(field, function, *args, **details):
+    """Run one step and name the field its refusal concerns."""
+    try:
+        return function(*args)
+    except FieldError:
+        raise
+    except ValueError as exc:
+        raise FieldError(str(exc), field, **details) from None
 
 
 def fields(rows):
@@ -31,7 +54,7 @@ def operation(form, names):
     """Validate even if every row is later filtered out. Only fixed functions can be selected."""
     def reference(key):
         if not isinstance(key, str) or key not in names:
-            raise ValueError(f"Unknown source field {key}.")
+            raise UnknownField(f"Unknown source field {key}.")
         return key
 
     if isinstance(form, str):
@@ -71,13 +94,19 @@ def operation(form, names):
     raise ValueError(f"Invalid mapping operation {op}.")
 
 
-def operations(forms, names):
+def operations(forms, names, section="map"):
     result = {}
     for key, form in forms.items():
         try:
             result[key] = operation(form, names)
         except ValueError as exc:
-            raise ValueError(f"{key}: {exc}") from None
+            details = {}
+            if isinstance(exc, UnknownField):
+                details["fields"] = sorted(names)[:FIELDS_SHOWN]
+                if isinstance(form, str):
+                    # A bare word that is no source field was most likely meant as a constant.
+                    details["did_you_mean"] = {key: {"value": form}}
+            raise FieldError(f"{section}.{key}: {exc}", section, **details) from None
     return result
 
 
@@ -134,50 +163,51 @@ class CountSource:
 def combine(data, left, right, lookup, skipped, counts=None):
     source = {k: v for k, v in data.items() if k not in OPERATIONS}
     mapping, settings, where = (data.get(k, {}) for k in ("map", "set", "where"))
-    if "map" not in data or not all(isinstance(v, dict) for v in (mapping, settings, where)):
-        raise ValueError("Specify map and use objects for set and where.")
+    for key, value in (("map", mapping), ("set", settings), ("where", where)):
+        if "map" not in data or not isinstance(value, dict):
+            raise FieldError("Specify map and use objects for set and where.", "map" if "map" not in data else key)
     if "set" in mapping:
-        raise ValueError("Give set next to map.")
+        raise FieldError("Give set next to map.", "set")
     skip, plus = data.get("skip", []), data.get("plus", [])
     for key, items in (("skip", skip), ("plus", plus)):
         if not isinstance(items, list) or len(items) > 5000 or not all(isinstance(r, dict) for r in items):
-            raise ValueError(f"{key} needs at most 5000 objects.")
+            raise FieldError(f"{key} needs at most 5000 objects.", "rows_from")
     if len(left)*len(right) > 5000:
-        raise ValueError("rows_from exceeds 5000 rows.")
+        raise FieldError("rows_from exceeds 5000 rows.", "cross" if len(right) > 1 else "rows_from")
     names, extra = fields(left), fields(right)
     if conflict := names & extra:
-        raise ValueError(f"Duplicate cross field {sorted(conflict)[0]}.")
+        raise FieldError(f"Duplicate cross field {sorted(conflict)[0]}.", "cross")
     names.update(extra)
     on = data.get("join", {}).get("on", {})
     index = defaultdict(list)
     if on:
         if conflict := (fields(lookup) & names) - {k for k, v in on.items() if k == v}:
-            raise ValueError(f"Duplicate join field {sorted(conflict)[0]}.")
+            raise FieldError(f"Duplicate join field {sorted(conflict)[0]}.", "join")
         names.update(fields(lookup))
         for item in lookup:
-            index[join_key(item, on.values())].append(item)
+            index[tagged("join", join_key, item, on.values())].append(item)
     for match in skip:
         if unknown := match.keys() - names - mapping.keys():
-            raise ValueError(f"Unknown skip field {sorted(unknown)[0]}.")
-    mapping, settings = operations(mapping, names), operations(settings, names)
+            raise FieldError(f"Unknown skip field {sorted(unknown)[0]}.", "rows_from", fields=sorted(names)[:FIELDS_SHOWN])
+    mapping, settings = operations(mapping, names), operations(settings, names, "set")
     if unknown := where.keys() - names:
-        raise ValueError(f"Unknown where field {sorted(unknown)[0]}.")
+        raise FieldError(f"Unknown where field {sorted(unknown)[0]}.", "where", fields=sorted(names)[:FIELDS_SHOWN])
     result = []
     for a in left:
         for b in right:
             row = a | b
             if on:
-                hits = index.get(join_key(row, on), ())
+                hits = index.get(tagged("join", join_key, row, on), ())
                 if len(hits) != 1:
                     skipped["join_many" if hits else "join_none"] += 1
                     continue
                 row.update(hits[0])
-            if not matches(row, where):
+            if not tagged("where", matches, row, where):
                 skipped["where"] += 1
                 continue
-            tool = mapped(row, mapping)
+            tool = tagged("map", mapped, row, mapping)
             if settings:
-                tool["set"] = mapped(row, settings)
+                tool["set"] = tagged("set", mapped, row, settings)
             if skip:
                 candidate = row | tool
                 if any(all(lean_spec.same_json(field(candidate, k), v) or
@@ -190,7 +220,7 @@ def combine(data, left, right, lookup, skipped, counts=None):
                 # Share the original columns across the cross product and the preview ticket.
                 counts.rows.append(ChainMap(hits[0], a, b) if on else ChainMap(a, b))
     if len(result) + len(plus) > 5000:
-        raise ValueError("rows_from exceeds 5000 rows.")
+        raise FieldError("rows_from exceeds 5000 rows.", "rows_from")
     if not result and not plus:
         raise row_sources.empty(source, skipped)
     if counts is not None:
@@ -202,7 +232,7 @@ def combine(data, left, right, lookup, skipped, counts=None):
 async def generate(data, stamp, roots, cache=None, counts=None):
     from revit_harness.element_rows import expand
     if not isinstance(data, dict):
-        raise ValueError("rows_from must be an object.")
+        raise FieldError("rows_from must be an object.", "rows_from")
     skipped = Counter()
     if "source" not in data:
         rows = await asyncio.to_thread(expand, data)
@@ -212,22 +242,31 @@ async def generate(data, stamp, roots, cache=None, counts=None):
             skipped["skip"] = size - n
         return rows, dict(skipped)
     source = {k: v for k, v in data.items() if k not in OPERATIONS}
-    left = await row_sources.read(source, stamp, roots, skipped, cache)
+    left = await read(source, stamp, roots, skipped, cache, "rows_from")
     right, lookup = [{}], []
     if "cross" in data:
         cross = data["cross"]
         if isinstance(cross, dict) and "source" not in cross and cross.keys() & {"each", "pairs"}:
-            right = await asyncio.to_thread(expand, cross)
+            right = await asyncio.to_thread(tagged, "cross", expand, cross)
         else:
-            right = await row_sources.read(cross, stamp, roots, skipped, cache)
+            right = await read(cross, stamp, roots, skipped, cache, "cross")
     if "join" in data:
         join = data["join"]
         if (not isinstance(join, dict) or set(join) != {"source", "on"} or not isinstance(join["on"], dict)
                 or not join["on"] or not all(isinstance(v, str) for v in join["on"].values())):
-            raise ValueError("join requires a source and on: {left_field: right_field}.")
-        lookup = await row_sources.read(join["source"], stamp, roots, skipped, cache)
+            raise FieldError("join requires a source and on: {left_field: right_field}.", "join")
+        lookup = await read(join["source"], stamp, roots, skipped, cache, "join")
     rows = await asyncio.to_thread(combine, data, left, right, lookup, skipped, counts)
     return rows, dict(skipped)
+
+
+async def read(spec, stamp, roots, skipped, cache, field):
+    try:
+        return await row_sources.read(spec, stamp, roots, skipped, cache)
+    except FieldError:
+        raise
+    except ValueError as exc:
+        raise FieldError(str(exc), field) from None
 
 
 def summary(rows, keys, skipped, source):

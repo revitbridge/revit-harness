@@ -448,6 +448,9 @@ def _card_facts(spec, tool, why, *, template=None, batch_entry=False):
         result["view"] = spec.execution_projection()
     elif isinstance(spec, CodeSpec):
         result.update(written_facts(spec.save, spec.source(), template, spec.generalizing, run_once=spec.run_once))
+        if reason := (spec.elements or {}).get("own_function_reason"):
+            # The caller's reason for not using the built-in that creates this kind. Unverified.
+            result["own_function_reason"] = reason
     elif spec.published:
         from revit_harness.evolution import file_stamp
         from revit_harness.packs import ApprovedPackStore

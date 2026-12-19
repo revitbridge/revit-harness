@@ -87,6 +87,9 @@ def _english(text):
     return 10 * sum(ch.isascii() and ch.isalpha() for ch in text) >= 9 * letters
 
 
+english_text = _english
+
+
 def _parameters(parameters, problems, *, client, extending):
     """Apply aliases before pure pack validation, even when another field failed on the wire."""
     parameters = [] if parameters is None else parameters
@@ -1802,7 +1805,8 @@ async def save(revit, spec: CodeSpec, *, execution=None, probes=(), author_templ
     if units:
         result.update(fixed_units=units, note=unit_note(units))
     if job and stamp and job.evidence_id and outcome in ("applied", "nothing_to_add"):
-        await job.remember(spec, stamp)
+        if await job.remember(spec, stamp):
+            result["approval_carried"] = True
     elif job and stamp and job.after:
         job.after.published(stamp, False)
     if registry is not None:
@@ -1811,7 +1815,7 @@ async def save(revit, spec: CodeSpec, *, execution=None, probes=(), author_templ
                                  "parameterization": outcome,
                                  **({"parameterization_dropped": dropped} if dropped else {}),
                                  **{k: result[k] for k in ("version", "changed_from", "keep_ended", "single_use",
-                                                          "fixed_units", "note")
+                                                          "fixed_units", "note", "approval_carried")
                                     if k in result}})
         if mapped:
             registry.changes.append({"event": "parameterized", "name": saved.name, "state": "stored", **details})

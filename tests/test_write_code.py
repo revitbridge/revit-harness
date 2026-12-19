@@ -850,10 +850,14 @@ async def test_the_code_and_review_tools_have_flat_schemas_and_name_wrong_argume
                                                          "parameters", "session_id", "expect", "replaces", "single_use", "probe",
                                                          "on_generalizing", "uses", "derived", "rows", "rows_from",
                                                          "preview", "count_by", "rows_ticket", "typed_rows_reason", "verify_anyway",
-                                                         "single_body", "verify", "wait", "after", "prepare",
+                                                         "single_body", "verify", "own_function_reason", "wait",
+                                                         "after", "prepare",
                                                          "repairs", "abandon", "reason", "read_anyway"]
         assert code.input_schema["if"] == {"required": ["abandon"]}
-        assert code.input_schema["else"]["required"] == ["task", "code"]
+        # Task book 30 L2: a probe needs only code; its task defaults to the context or "probe".
+        assert code.input_schema["else"]["else"]["required"] == ["task", "code"]
+        assert code.input_schema["else"]["then"]["required"] == ["code"]
+        assert code.input_schema["else"]["if"]["properties"]["probe"] == {"const": True}
         assert list(review.input_schema["properties"]) == ["keep", "discard", "retry", "accept_generalized",
                                                           "review_ticket", "designer_reply"]
         wrong = await call(client, "code", task="secret words", snippet="x")

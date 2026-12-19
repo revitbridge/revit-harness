@@ -23,10 +23,11 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, Validation
 from revit_bridge.spec.models import projection_hash
 from revit_bridge.validators.base import extract_ids
 
-from revit_harness import built as closing, element_rows, model_summary, row_sources, status_report
+from revit_harness import built as closing, builtin_rows, element_rows, model_summary, row_sources, status_report
+from revit_harness import row_forms, start_pack
 from revit_harness.element_rows import CREATING_BUILTINS
 from revit_harness import (
-    __version__, cli, code_literals, generalize, generalize_store, guides, helpers, monitor, new_tools, window, written_code,
+    __version__, api_hints, cli, code_literals, generalize, generalize_store, guides, helpers, monitor, new_tools, window, written_code,
 )
 from revit_harness.approval import _prompt_field, _prompt_redact, approval_prompt
 from revit_harness.batch_results import BATCH_ENTRY_CHARS, BATCH_RESULT_CHARS
@@ -51,8 +52,8 @@ from revit_harness.errors import ApiError
 from revit_harness.events import TOOL_ERROR_TEXT
 from revit_harness.llm import LLMError
 from revit_harness.models import configured_keys, short_key_notes
-from revit_harness.packs import ranked_tools, tool_name_problem, tool_row
-from revit_harness.ports import writes_code
+from revit_harness.packs import healthy as healthy_pack, ranked_tools, tool_name_problem, tool_row
+from revit_harness.ports import current, writes_code
 from revit_harness.project_grants import GrantChanged, Project, ProjectGrants, project_from_roots
 from revit_harness.read_client import BridgeWait, DIALOG_OPEN, DialogObservations, current_wait
 from revit_harness.revit_dialogs import known_dialog, save_prompt
@@ -98,7 +99,8 @@ MODE_NOTICE = (
     + DEFAULTS
 )
 MODE_NEXT = ('Answer once with harness_mode({{"mode":"unattended","mode_ticket":"{ticket}"}}) '
-             'or harness_mode({{"mode":"ask","mode_ticket":"{ticket}"}}). Then retry the task call.')
+             'or harness_mode({{"mode":"ask","mode_ticket":"{ticket}"}}). Its reply carries start: creating tools, '
+             'sources, saved tools, guide rules and filled calls. Then retry the task call.')
 LEAVE_TOOLS = "Leave these for the designer. List them in your final report."
 ASK_TOOLS = ("Ask the designer which tools to keep, discard or accept for fresh review. "
              "Relay their choices with review_ticket and designer_reply in harness_review_tools. "
@@ -150,14 +152,21 @@ INSTRUCTIONS_020 = DIRECT_ROUTING + DIRECT_APPROVAL + DIRECT_REVIEW_AND_CODE + (
 GUIDE_ADVICE = 'Before geometry edits or creation, call harness_tools with names: ["reference-geometry"].'
 LOOP_ADVICE = ("Split the task by kind of element. Send one kind per call: the tool and a rows table with "
                "what varies (type, position, levels).")
-TABLE_ADVICE = ("Five or more of one kind go as an element table: a tool with rows (1 to 500) or rows_from "
-                "(up to 5,000). Each row may carry set: {parameter: value}. Code that creates them in its own loop is refused.")
+# Built-in tables first: a calling agent that believes built-ins take one element per call writes its own functions.
+TABLE_ADVICE = ("Five or more of one kind go as one table: a built-in creating tool takes rows (1 to 500) or rows_from "
+                "(up to 5,000) with per-row set: {parameter: value} in one harness_call, no review. Only if none "
+                "creates the kind, use harness_code for a row function. Code creating them in its own loop is refused.")
+CALL_TABLES = (
+    "Use tool with rows or rows_from to create one kind. Built-in creating tools take tables too, for example "
+    '{"tool": "create_structural_column", "rows_from": {"source": "grid_intersections", "cross": {"source": "levels", '
+    '"pairs": true}, "map": {"x": "x", "y": "y", "level_name": "level", "top_level_name": "next_level", '
+    '"type_name": {"value": "C 600x600"}}, "set": {"STRUCTURAL_MATERIAL_PARAM": {"value": {"material": "C30"}}}}}. ')
 COORDINATE_HINT = ("These values look like coordinates typed from the model, so derive them from the elements "
                    'as shown by harness_tools with names: ["reference-geometry"].')
 DROPPED_HINT = "This card drops a check that failed earlier for the same tool, so explain why in the code and description."
-CLOSING = ("When the last write has returned, call harness_status once and write the final report from built and "
-           "summary. Do not read the model again, do not write probes to count or list what was built, and do not "
-           "look up documentation for the report.")
+CLOSING = ("After the last write returns, call harness_status once and write the final report from built and "
+           "summary. Do not read the model again, probe to count or list what was built, or look up documentation "
+           "for it.")
 PREVIOUS_FAILURE_NEXT = ("An earlier run of this tool failed its check and its changes are still in the model "
                          "unless they were removed. Probe for what it left before running again.")
 INSTRUCTIONS = (
@@ -166,7 +175,7 @@ INSTRUCTIONS = (
     "Batch 1-50 built-in reads in calls. "
     "Do not type element data. Name the source: grids, levels, lines, CAD layers and blocks, regions, room edges, "
     "existing elements, or a table copied as text or given as a file. "
-    + LOOP_ADVICE + " " + TABLE_ADVICE + " " + element_rows.LIMITS + " Or use harness_code. "
+    + LOOP_ADVICE + " " + TABLE_ADVICE + " "
     "Use harness_request only for unmapped sentences. See planning guide. "
     "Never send a request again if told not to. "
 ) + ROUTING_END + CHAT_APPROVAL + (
@@ -288,6 +297,13 @@ NO_TOOL_HOW = (" Write the C# for this yourself and submit it with harness_code.
 REVIEW_KEY = "review"
 DIALOG_KEY = "dialog"
 DERIVED_REASON = "values worked out by the agent"
+# Care reasons a durable approval of the exact tool bytes covers (task book 29 K6). Code that may delete,
+# calls by name or keeps running, excluded and hard-to-undo tools and unreadable records stay careful.
+APPROVABLE = {PENDING_WHY, DERIVED_REASON, "tool not built in", "tool template changed since keep"}
+
+
+def approvable(careful):
+    return careful is None or all(part in APPROVABLE for part in careful.split("; "))
 MAX_REVIEW_TOOLS = 20  # new tools in one review form
 REVIEW_REASON_CHARS = (20, 500)
 AGENT_REVIEW = "agent_review_required"
@@ -641,6 +657,8 @@ class ActionHistory:
     derived: int = 0
     builtin: int = 0
     builtin_derived: int = 0
+    approved: int = 0  # calls to user tools with a durable approval (task book 29 K6)
+    approved_derived: int = 0
     # IDs added by this connection's writes outside element tables, oldest first. The summary
     # read names the materials and element types among them.
     made: dict = field(default_factory=dict)
@@ -670,6 +688,9 @@ class ActionHistory:
         if row.get("monitor") == "builtin":
             self.builtin += 1
             self.builtin_derived += bool(row.get("derived_unreviewed"))
+        elif row.get("monitor") == "tool_approved":
+            self.approved += 1
+            self.approved_derived += bool(row.get("derived_unreviewed"))
         elif row.get("derived_unreviewed"):
             self.derived += 1
 
@@ -688,6 +709,8 @@ class ActionHistory:
             self.derived += previous.derived
             self.builtin += previous.builtin
             self.builtin_derived += previous.builtin_derived
+            self.approved += previous.approved
+            self.approved_derived += previous.approved_derived
         for _, row, _ in recent:
             row["document_id"] = path
         self.recent = deque(recent, maxlen=REPORT_LIMIT)
@@ -749,6 +772,10 @@ class ApprovalConversation:
     chat_tickets: dict[str, ChatTicket] = field(default_factory=dict)  # one per live session on this connection
     row_tickets: dict = field(default_factory=dict)
     row_queries: dict = field(default_factory=dict)
+    token_hints: set = field(default_factory=set)  # api_hints.token_hints rules already given here
+    per_level: dict = field(default_factory=dict)  # task book 30 L4: one table repeated storey by storey
+    per_level_advised: set = field(default_factory=set)
+    start_given: bool = False  # task book 30 L1: the first settled mode answer carried start
     source_cache: SourceCache = field(default_factory=SourceCache)
     dialog_ticket: DialogTicket | None = None
     dialog_times: deque = field(default_factory=deque)
@@ -929,6 +956,12 @@ class ApprovalConversation:
             derived = "with derived values" if used == count else f"({used} with derived values)"
             report["builtin_derived_unreviewed"] = (
                 f"{count} built-in {writes} {derived}; checked by the harness's own checks only")
+        if count := sum(log.approved for log in groups):
+            used = sum(log.approved_derived for log in groups)
+            calls = "call" if count == 1 else "calls"
+            derived = f" ({used} with derived values)" if used else ""
+            report["tool_approved"] = (f"{count} {calls} to user tools ran on an earlier monitor approval of the same "
+                                       f"bytes{derived}; checked by the harness's own checks and expect only")
         if problems := [r for r in self.after.problems if same_document(r, document_id)]:
             report["ran_before_review"] = problems
         return report
@@ -1271,6 +1304,8 @@ class RowCall(Call, RowInput):
 
 class RowCode(ChatRun, RowInput):
     verify: str | None = None
+    own_function_reason: Annotated[str, StringConstraints(strip_whitespace=True,
+                                                          min_length=builtin_rows.REASON_MIN)] | None = None
 
 
 class Tools(Arguments):
@@ -1496,7 +1531,7 @@ NOTICES = {**NAMES, "maxItems": 5}
 CLASS_COUNTS = ["added", "touched", "moved", "removed"]
 JOURNAL_FIELDS = {
     "classes": {"type": "object", "required": CLASS_COUNTS, "properties": {
-        k: {"type": "integer", "minimum": 0} for k in CLASS_COUNTS}},
+        k: {"type": "integer", "minimum": 0} for k in [*CLASS_COUNTS, "internal"]}},
     **{k: {"type": "array", "maxItems": 20, "items": {"type": "object"}} for k in ("moved", "removed")},
 }
 MEASURED_FIELDS = {"expect_missing": {"const": True},
@@ -1562,6 +1597,12 @@ MODE_FIELDS = {"mode": {"enum": ["unsettled", "ask", "unattended"]},
                "mode_by": {"enum": [None, "client", "owner:policy"]},
                "mode_at": {"type": ["string", "null"]}, "mode_shown": {"type": "boolean"}}
 REMAINING = {key: {"type": "integer", "minimum": 0} for key in ("grant_left", "builtin_left")}
+START = {"type": "object", "description": "First settled answer only: creating tools, sources, saved tools, short "
+         "guide rules and filled calls, at most 6,000 characters. A cut list has <list>_more and <list>_page.",
+         "required": ["creating", "sources", "tools", "guides", "examples"],
+         "properties": {"text": {"type": "string"}, "creating": NAMES, "sources": NAMES,
+                        "tools": {"type": "array", "items": {"type": "object", "required": ["name", "params"]}},
+                        "guides": {"type": "object"}, "examples": {"type": "array", "minItems": 3, "maxItems": 3}}}
 MODE_OFFER = {"mode_notice": {"type": "string", "maxLength": 600}, "mode_ticket": {"type": "string"},
               "mode_pending": {"type": "boolean"}}
 BUILD = {"type": "object", "required": ["package", "commit", "tag", "label"],
@@ -1665,7 +1706,7 @@ def status_branch(turn):
 
 
 MONITOR_FIELDS = ["calls", "approvals", "rejections", "questions", "timeouts", "reasks", "median_ms", "max_ms",
-                  "skipped", "after", "after_rejected", "builtin"]
+                  "skipped", "after", "after_rejected", "builtin", "tool_approved"]
 MONITOR_NOTES = {"type": "array", "items": {"type": "string"}}
 BRIEF_FIELDS = {"cut": {"const": True}, "notes_more": {"type": "integer", "minimum": 1}}
 STATUS_RESULT = {
@@ -1690,6 +1731,7 @@ STATUS_RESULT = {
                                 "properties": {k: {"type": "integer", "minimum": 1} for k in ("documents", "actions")}},
             "derived_unreviewed": {"type": "string"},
             "builtin_derived_unreviewed": {"type": "string"},
+            "tool_approved": {"type": "string"},
             "runs": {"type": "array", "maxItems": REPORT_LIMIT, "items": {"type": "object",
                 "properties": {"notices": NOTICES, "document_id": {"type": "string"}, "label": {"type": "string"},
                                **BRIEF_FIELDS},
@@ -1848,6 +1890,30 @@ def can_ask(ctx):
     elicitation = caps.elicitation if caps else None
     # An empty elicitation capability is the original form-only declaration.
     return elicitation is not None and (elicitation.form is not None or elicitation.url is None)
+
+
+def chat_conveniences(model, args, normalized, descriptions):
+    """Task book 30 L2: accept the spellings agents send and say what was rewritten. Chat approval only."""
+    args = row_forms.normalize(args, normalized)
+    if model is Probe and "task" not in args:
+        context = args.get("context")
+        text = one_line(context, 300) if isinstance(context, str) and context.strip() else "probe"
+        args = {**args, "task": text}
+        normalized.append("task <- " + ("context" if text != "probe" else '"probe"'))
+    parameters = args.get("parameters")
+    if isinstance(parameters, list):
+        rows = []
+        for item in parameters:
+            name, text = (item.get("name"), item.get("description")) if isinstance(item, dict) else (None, None)
+            if (isinstance(name, str) and isinstance(text, str) and text.strip()
+                    and not written_code.english_text(text)):
+                # A parameter description falls back to its name. The tool description keeps the rule.
+                descriptions[name] = text
+                normalized.append(f"parameters.{name}.description -> name")
+                item = {**item, "description": name}
+            rows.append(item)
+        args = {**args, "parameters": rows}
+    return args
 
 
 def normalize_arguments(model, supplied, revit, ignored):
@@ -2014,6 +2080,7 @@ class MCPHost:
         self.run_differs = False
         self.after_count = self.after_rejected = 0
         self.skipped_reviews = self.builtin_cards = 0
+        self.tool_approved_cards = 0  # task book 29 K6
         self.generalize = not getattr(options, "no_generalize", False)
         self.chat_opt_out = self.route == "direct" and self.mode == "ask" and not self.chat_approval
         self.inputs = INPUTS
@@ -2123,12 +2190,22 @@ class MCPHost:
         elements = getattr(spec, "elements", None)
         if elements:
             box = self.asking.get()
-            if reason := elements.get("typed_rows_reason"):
-                box["typed_rows_reason"] = reason
+            for key in ("typed_rows_reason", "own_function_reason"):
+                if reason := elements.get(key):
+                    box[key] = reason
             if elements["notice"] and not state.element_notice:
                 box["element_notice"] = state.element_notice = True
             if box.get("monitor_approved") and not audit.review_skip and receipt.get("evidence_id"):
                 state.element_approvals[elements["identity"]] = receipt["evidence_id"]
+                if audit.tables and audit.tables[-1].get("ok"):
+                    known = elements["files"].get(elements["physical"])
+                    self.approve_tool(elements["physical"], receipt["evidence_id"],
+                                      known[1] if known and known[0] == "user" else None)
+            if not elements["builtin"] and not elements.get("publish") and audit.tables:
+                table = audit.tables[-1]
+                if table.get("rows") and not table.get("ok"):
+                    # Every row failed: the tool's own fault. The next call is reviewed.
+                    self.revoke_approval(elements["physical"])
         doc = report_identity(before, state)
         if (call := activity.get()) and call.progress:
             call.progress.written()
@@ -2196,7 +2273,11 @@ class MCPHost:
             if who == CHAT_IDENTITY:
                 self.report_documents.record(doc, created)
             return
-        if isinstance(audit.review_skip, template_review.Builtin):
+        if isinstance(audit.review_skip, template_review.ToolApproved):
+            state.builtin_since_review += 1
+            if not batch or batch["index"] == 1:
+                self.tool_approved_cards += 1
+        elif isinstance(audit.review_skip, template_review.Builtin):
             if not getattr(spec, "elements", None):
                 state.builtin_since_review += 1
             if not batch or batch["index"] == 1:
@@ -2210,6 +2291,8 @@ class MCPHost:
               and box["template_revocations"][tool] == state.template_revocations[tool]
               and execution_ok(receipt) and receipt.get("evidence_id")):
             state.templates[tool] = template_review.Approval(spec.published, receipt["evidence_id"])
+            if not isinstance(spec, CodeSpec):
+                self.approve_tool(tool, receipt["evidence_id"], spec.published.file_sha256)
         row = {"time": when, "tool": tool,
                **audit.review_fields(batch),
                "task": one_line(audit.task or spec.task, 600), "confirmed_by": who,
@@ -2218,8 +2301,9 @@ class MCPHost:
                "changes": change_counts(receipt.get("changes")), "success": receipt.get("success") is True}
         if batch:
             row["batch"] = batch
-        if elements and elements.get("typed_rows_reason"):
-            row["typed_rows_reason"] = elements["typed_rows_reason"]
+        for key in ("typed_rows_reason", "own_function_reason"):
+            if elements and elements.get(key):
+                row[key] = elements[key]
         if receipt.get("partial"):
             row["partial"] = True
         if isinstance(spec, CodeSpec) and spec.label:
@@ -2408,6 +2492,28 @@ class MCPHost:
         return dict(session_id=None, state="answered", text=f"Mode set to {mode.name}.", usage=[],
                     next=step, **mode.status())
 
+    def start_pack(self):
+        """Creating tools, sources, healthy saved tools, short guide rules and filled calls. Local data only."""
+        revit = self.h.ports.revit
+        installed = revit.store.list_tools()
+        groups = element_rows.families(installed)
+        if groups:
+            installed = [items[0] for items in groups.values()]
+        installed = sorted(installed, key=lambda tool: tool.name)
+        creating = [start_pack.creating_line(tool) for tool in installed
+                    if tool.name in CREATING_BUILTINS and revit.pack_origin(tool.name)[0] == "builtin"]
+        creating += [start_pack.creating_line(tool) for tool in builtin_rows.HARNESS.values()]
+        sources = start_pack.source_lines()
+        single = new_tools.single_use_names(getattr(revit, "new_tools", None), revit.store, installed)
+        durable = self.chat_approval and bool(self.monitored_prompts) and not self.review_every_call
+        tools = [start_pack.tool_line(tool, durable and self.approved_tool(tool.name) is not None)
+                 for tool in installed
+                 if revit.pack_origin(tool.name)[0] == "user" and tool.name not in single
+                 and healthy_pack(tool) and not getattr(tool, "helper_error", None)]
+        pack = start_pack.build(creating, sources, tools, guides.catalogue)
+        self.guides_read.update(start_pack.read_guides(pack))
+        return pack
+
     def drop_chat_tickets(self, sid):
         if not self.chat_approval:
             return
@@ -2508,9 +2614,9 @@ class MCPHost:
                 schema["properties"]["kind"]["description"] += " List sources for rows_from. Use names for examples."
             description = " ".join(schema.pop("description").split())
             if self.chat_approval and model is Call:
-                description = "Use tool with rows or rows_from to create one kind. " + description
+                description = CALL_TABLES + description
             if self.chat_approval and model is Code:
-                description = TABLE_ADVICE + " " + element_rows.LIMITS + " " + description
+                description = TABLE_ADVICE + " " + description
                 description = description.replace("Every parameter needs a default.", "Only run-once parameters need defaults.")
             if model is Call and not self.chat_approval:
                 description = description.replace("(up to 50)", "(up to 20)")
@@ -2567,7 +2673,7 @@ class MCPHost:
                           "monitor_notes": MONITOR_NOTES, "grounds": {"enum": list(monitor.GROUNDS)},
                           "question": {"type": "string"}, "monitor_question": {"type": "string"},
                           "monitor_ask": {"type": "object"},
-                          "monitor": {"enum": ["unavailable", "template_approved", "after", "builtin"]},
+                          "monitor": {"enum": ["unavailable", "template_approved", "after", "builtin", "tool_approved"]},
                           "review_waited_s": {"type": "number", "minimum": 0},
                           "review_state": {"type": "string"}, "review_first_because": {"type": "string"},
                           "monitor_cause": {"type": "string"},
@@ -2654,6 +2760,8 @@ class MCPHost:
                                        "params": NAMES, "missing": {"const": True}, "judged": {"const": False}}}}
             if self.chat_approval and model in (Mode, Status):
                 props.update(MODE_FIELDS)
+            if self.chat_approval and model is Mode:
+                props["start"] = START
             if not frozen and model is Code:
                 props.update(oversize={"const": True}, size={"type": "object"}, next_tools=NEXT_TOOLS)
             if not frozen and issubclass(model, ReviewTools):
@@ -2798,13 +2906,16 @@ class MCPHost:
                                  or_write={"type": "string"}, auto_fixed={"type": "array", "items": {"type": "string"}})
                 if model in (Code, Call):
                     props["rows_from"] = {"type": "object"}
+                    props.update(normalized=NAMES, rows_sample={"type": "array", "maxItems": 2},
+                                 source_description={"type": "object", "additionalProperties": {"type": "string"}})
                     schema["properties"].update(rows={"type": "array", "minItems": 1, "maxItems": 500,
                         "items": {"type": "object"}, "description": "One object per element of the same kind. With rows omit expect."},
                         rows_from={"type": "object", "description": "Use source and map (field, value, mid, add, concat, "
                                    "lookup), optional cross, join, where, set, skip and plus. See harness_tools kind sources. "
                                    "Or expand each, consecutive pairs (fields and along), with constants, skip matches "
                                    "and plus whole rows. Up to 5000, omit expect."},
-                        preview={"type": "boolean", "description": "Count and sample rows without review or execution."},
+                        preview={"type": "boolean", "description": "Count and sample rows without review or execution. "
+                                 "Not needed to learn the count: the write reply gives it with rows_sample."},
                         count_by={**NAMES, "maxItems": 3, "description": "Group rows by source or mapped tool fields."},
                         rows_ticket={"type": "string", "description": "Use the previewed rows with the same rows_from."},
                         typed_rows_reason={"type": "string", "minLength": 20, "description":
@@ -2817,6 +2928,9 @@ class MCPHost:
                             "Only for levels, grid arrays, views, materials or element types."}
                         schema["properties"]["verify"] = {"type": "string", "description":
                             "Optional bool method body with row (PascalCase properties) and Element element."}
+                        schema["properties"]["own_function_reason"] = {
+                            "type": "string", "minLength": builtin_rows.REASON_MIN,
+                            "description": "Why a built-in creating tool cannot take these rows (after use_builtin)."}
                 scheduling = CodeSchedule if model is Code else Schedule
                 schema["properties"].update(scheduling.model_json_schema()["properties"])
                 if model in (Code, Call):
@@ -2830,14 +2944,19 @@ class MCPHost:
                                            "additionalProperties": False,
                                            "properties": {"id": {"type": "string"},
                                                           "reason": {"type": "string", "minLength": 20}}}},
-                        reason={"type": "string", "minLength": 20, "description": "The reason for abandon ids given as strings."},
+                        reason={"type": "string", "minLength": 20, "description": "The reason for abandon ids given as "
+                                "strings. On a write without abandon it is read as context."},
                         read_anyway={"type": "boolean", "description":
                                      "Run this probe or read batch even when summary already answers it."})
                     props["summary"] = {"type": "object"}
                     if model is Code:
                         # Keep the schema flat. A standalone abandonment has no task or code.
+                        required = schema.pop("required")
                         schema["if"] = {"required": ["abandon"]}
-                        schema["else"] = {"required": schema.pop("required")}
+                        # Task book 30 L2: a probe without task takes its context or "probe".
+                        schema["else"] = {"if": {"required": ["probe"], "properties": {"probe": {"const": True}}},
+                                          "then": {"required": [k for k in required if k != "task"]},
+                                          "else": {"required": required}}
                 props.update(partial={"const": True}, hosted={"type": "object", "additionalProperties": {"type": "integer"}})
                 for key in board.repair_groups():
                     props[key] = {"type": "array", "items": {"type": "object"}}
@@ -3150,6 +3269,8 @@ class MCPHost:
         session_id = None
         scan = None
         ignored = []
+        normalized = []  # task book 30 L2: accepted spellings the harness rewrote, reported back
+        source_descriptions = {}
         cut = False
         delegate = None
         state = ctx.lifespan_context
@@ -3180,6 +3301,12 @@ class MCPHost:
                         raise ApiError(422, "invalid_args", f"{where}{name} is a base helper, not a tool. "
                                        f"Use it inside harness_code by listing {name} in uses. For a read, set probe: true.")
             supplied_args = params.arguments or {}
+            if (self.chat_approval and model in (Call, Code, Probe) and "reason" in supplied_args
+                    and "context" not in supplied_args and not {"abandon", "repairs"} & supplied_args.keys()
+                    and supplied_args.keys() & board.WRITE_KEYS):
+                # Task book 30 L2: without abandon, reason on a call or code is the caller's context.
+                supplied_args = {("context" if k == "reason" else k): v for k, v in supplied_args.items()}
+                normalized.append("reason -> context")
             if state.board and model in (Call, Code, Probe) and {"repairs", "abandon", "reason"} & supplied_args.keys():
                 supplied_args = supplied_args.copy()
                 progress = activity.get().progress
@@ -3247,9 +3374,15 @@ class MCPHost:
                          if isinstance(v, str)}
                 await self.saves.wait(written_code.generalization.get(), names)
             element_form = self.chat_approval and bool({"rows", "rows_from"} & supplied_args.keys())
-            if element_form and (model not in (Call, Code) or prepare or "expect" in supplied_args):
+            if element_form and model in (Call, Code) and not prepare and "expect" in supplied_args:
+                # Task book 30 L2: fixed row checks decide a table, so its expect is dropped, not refused.
+                supplied_args = {k: v for k, v in supplied_args.items() if k != "expect"}
+                ignored.append("expect")
+            if element_form and (model not in (Call, Code) or prepare):
                 raise ApiError(422, "invalid_args", "Use rows or rows_from on a write without expect, prepare or probe.")
             supplied_args = normalize_arguments(model, supplied_args, self.h.ports.revit, ignored)
+            if self.chat_approval and model in (Call, Code, Probe):
+                supplied_args = chat_conveniences(model, supplied_args, normalized, source_descriptions)
             validator = model
             if self.chat_approval and model is Probe:
                 validator = ChatProbe
@@ -3419,8 +3552,13 @@ class MCPHost:
                     ctx.lifespan_context.observations.refresh(scan, self.h.ports.clock.monotonic())
                     self.asking.get()["dialog_open"] = scan.opened
                 if model is Mode:
+                    first = state.mode.name == "unsettled" and not state.start_given
                     async with state.dialog_lock:
                         result = self.settle_mode(ctx, args)
+                    if first and state.mode.name != "unsettled":
+                        # Task book 30 L1: the first settled answer carries what to start from.
+                        state.start_given = True
+                        result["start"] = await asyncio.to_thread(self.start_pack)
                 elif not prepare and (choice := await self.generalizing_choice(args, params)):
                     result = choice
                 elif pending := await self.prepare_approval(ctx, args, call_kind):
@@ -3461,7 +3599,7 @@ class MCPHost:
                 result["helpers_used"] = dict(self.h.ports.helpers_used)
                 result["monitor"] = await asyncio.to_thread(self.trace.monitor_status)
                 result["monitor"].update(skipped=self.skipped_reviews, builtin=self.builtin_cards, after=self.after_count,
-                                         after_rejected=self.after_rejected)
+                                         after_rejected=self.after_rejected, tool_approved=self.tool_approved_cards)
                 result.update(route=self.route, planner_code=self.h.options.entry.planner_code, client_adapter=adapter.key)
                 result.update(chat_approval=self.chat_approval, chat_grant=self.chat_grant, autonomy_access=self.autonomy())
                 section = getattr(args, "section", None)
@@ -3578,6 +3716,12 @@ class MCPHost:
                 result["considered"] = self.redactor.clean(args.considered)
             if ignored:
                 result["ignored"] = ignored
+            if normalized:
+                result["normalized"] = normalized
+            if source_descriptions:
+                result["source_description"] = source_descriptions
+            if self.chat_approval and model in (Call, Code, Probe) and result.get("code") == "invalid_args":
+                row_forms.attach(result, params.arguments or {})
             if cut:
                 result["cut"] = True
             if delegate is not None:
@@ -4448,7 +4592,7 @@ class MCPHost:
                             preview = await element_rows.prepare_rows(request, conn.row_tickets, conn.row_queries,
                                                                       self.data_dirs, conn.source_cache)
                     except (ValueError, OverflowError, RecursionError) as exc:
-                        raise ApiError(422, "invalid_args", str(exc)) from None
+                        raise ApiError(422, "invalid_args", str(exc), **row_forms.payload(exc)) from None
                     if preview:
                         return dict(session_id=sid, state="answered", usage=[], **preview)
                 if sid:
@@ -4634,8 +4778,9 @@ class MCPHost:
                 success = (result["execution"].get("success") is True if "execution" in result
                            else result["state"] == "answered")
                 action = {"session_id": sid, "success": success}
-                if reason := box.get("typed_rows_reason"):
-                    action["typed_rows_reason"] = self.redactor.clean_text(reason)
+                for key in ("typed_rows_reason", "own_function_reason"):
+                    if reason := box.get(key):
+                        action[key] = self.redactor.clean_text(reason)
                 if self.chat_approval:
                     action["build"] = build_identity()["label"]
                 if not box.get("reported"):
@@ -4701,8 +4846,13 @@ class MCPHost:
             if result["code"] == "use_source":
                 result.update({k: exc.payload.pop(k) for k in ("rows", "rows_from") if k in exc.payload})
                 result["next"] = "Replace rows with rows_from, or explain the exception in typed_rows_reason (20+ characters)."
+                if not isinstance(result.get("rows_from"), dict) or "cross" not in result["rows_from"]:
+                    result["next"] += " " + row_forms.PER_STOREY
             if result["code"] == "use_rows":
                 result.update({k: v for k, v in exc.payload.items() if k in ("tool", "call", "or_write", "next")})
+            if result["code"] == "use_builtin":
+                result.update({k: v for k, v in exc.payload.items()
+                               if k in ("tool", "call", "set", "unmapped", "missing", "notes", "next")})
             if isinstance(args, Code) and (added := result["errors"][0].pop("uses_added", None)):
                 result["uses_added"] = added
             if result["code"] in ("invalid_approval_reply", "form_limit"):
@@ -4728,6 +4878,12 @@ class MCPHost:
             hints.append(COORDINATE_HINT)
         if self.result_hints and self.asking.get().get("dropped_checks"):
             hints.append(DROPPED_HINT)
+        if self.result_hints and isinstance(args, Code):
+            given = ctx.lifespan_context.token_hints
+            for rule, text in api_hints.token_hints("\n".join(filter(None, (args.code, getattr(args, "verify", None))))):
+                if rule not in given:
+                    given.add(rule)
+                    hints.append(text)
         if previous := self.asking.get().get("previous_failure"):
             result["previous_failure"] = previous[0] if len(previous) == 1 else previous
             if any(not record.get("stale") for record in previous):
@@ -4754,10 +4910,17 @@ class MCPHost:
             result.update(checks, state="done" if all(checks.values()) else "check")
         if summary := receipt.get("element_result"):
             execution = result.pop("execution")
-            result.update(summary, evidence_id=execution.get("evidence_id"),
-                          text=f"{summary['ok']} of {summary['rows']} rows succeeded.")
+            text = f"{summary['ok']} of {summary['rows']} rows succeeded."
+            if summary.get("existing"):
+                text += f" {len(summary['existing'])} already existed and were left as they are."
+            result.update(summary, evidence_id=execution.get("evidence_id"), text=text)
             if self.asking.get().get("element_notice"):
                 result["element_level"] = element_rows.NOTICE
+        if (self.chat_approval and isinstance(args, RowInput) and not args.preview and result.get("state") != "error"
+                and (advice := row_forms.per_level_advice(ctx.lifespan_context.per_level,
+                                                          ctx.lifespan_context.per_level_advised,
+                                                          args.model_dump(include={"tool", "rows", "rows_from"})))):
+            result["next"] = " ".join(filter(None, (result.get("next"), advice)))
         result["usage"] = self.trace.totals(sid, after_turn=before if not isinstance(args, Status) else 0) if sid else []
         return result
 
@@ -4942,6 +5105,14 @@ class MCPHost:
         groups = element_rows.families(installed) if self.chat_approval else {}
         if groups:
             installed = [items[0] for items in groups.values()]
+        if self.chat_approval and args.kind in ("tools", "all"):
+            installed = [*installed, *builtin_rows.HARNESS.values()]
+
+        def creating(tool):
+            # Built-in creating tools and the harness's row tools take rows, rows_from and set.
+            return isinstance(tool, builtin_rows.HarnessTool) or (
+                tool.name in CREATING_BUILTINS and revit.pack_origin(tool.name)[0] == "builtin")
+
         single = new_tools.single_use_names(getattr(revit, "new_tools", None), revit.store, installed)
         if args.kind in ("helpers", "all"):
             installed = [*installed, *helpers.catalogue.latest.values()]
@@ -4995,7 +5166,9 @@ class MCPHost:
                     row["usage"] = "list in uses of harness_code"
                 return row
             saving_now = getattr(tool, "saving", False)
-            status = (PENDING_WHY, False) if saving_now else self.user_review(tool.name, records)
+            harness = isinstance(tool, builtin_rows.HarnessTool)
+            status = ((None, False) if harness else (PENDING_WHY, False) if saving_now
+                      else self.user_review(tool.name, records))
             why = self.careful(None, tool.name, status)
             builtin = status == (None, False)  # Only built-ins need neither a keep nor additional review.
             row = {**tool_row(tool), "origin": "builtin" if builtin else "user",
@@ -5003,11 +5176,16 @@ class MCPHost:
             if not builtin and tool.name in groups and (len(groups[tool.name]) > 1 or
                                                         tool.code_template.startswith(element_rows.cs.HEADER)):
                 row["overloads"] = [tool_row(p)["parameters"] for p in groups[tool.name]]
-            if self.chat_approval and (tool.name in CREATING_BUILTINS or not builtin and (
+            if self.chat_approval and (tool.name in CREATING_BUILTINS or harness or not builtin and (
                     (tool.code_template or "").startswith(element_rows.cs.HEADER)
                     or (getattr(tool, "validator", None) or {}).get("category"))):
                 for params in [row["parameters"], *row.get("overloads", [])]:
                     params.append(element_rows.SET_FIELD.copy())
+                row["rows"] = True
+                if builtin and creating(tool):
+                    row.update(creates=builtin_rows.creates(tool), row_fields=builtin_rows.row_fields(tool))
+                    if not brief and (common := builtin_rows.COMMON_SET.get(tool.name)):
+                        row["description"] += builtin_rows.COMMON_LEAD + common
             if mixed:
                 row["kind"] = "tool"
             if issue := getattr(tool, "helper_error", None):
@@ -5027,6 +5205,9 @@ class MCPHost:
             if brief:
                 params = sorted(row.pop("parameters"), key=lambda p: not p["required"])
                 row["params"] = [p["name"] + ("" if p["required"] else "?") for p in params]
+                if "row_fields" in row:
+                    # A creating built-in keeps its marker: what it creates and the fields a row takes.
+                    row["params"] = row.pop("row_fields")
                 if not builtin:
                     row.update(runs=tool.execution_count, failures=tool.failure_count)
                 return row
@@ -5079,6 +5260,11 @@ class MCPHost:
         if clamped and args.kind == "guides":
             text = clamped + ". " + text
         result = {"tools": rows, "total": len(installed), "matched": len(matched), "text": text, **extra}
+        if (self.chat_approval and args.kind == "tools" and not query and not args.names and picks is None
+                and "needs" not in args.model_fields_set):
+            # Creating tools first, one line each, wherever the caller first lists tools.
+            lines = [builtin_rows.one_line(tool) for tool in matched if not isinstance(tool, guides.Guide) and creating(tool)]
+            result = {"creating": lines, **result} if lines else result
         if search and not matched:
             result.update(none_fit=True, nearest=[listing(tool, True) for tool in search.nearest],
                           next="No installed tool matches these words. Check nearest. If none fits, write the code "
@@ -5647,6 +5833,16 @@ class MCPHost:
             elif getattr(item, "published", None):
                 state.revoke_template(item.action.tool)
                 state.after.blocked.add(item.action.tool)
+        if isinstance(answer, monitor.Review) and answer.verdict == "reject":
+            for item in ([e.spec for e in spec.entries] if isinstance(spec, BatchSpec) else [spec]):
+                elements = getattr(item, "elements", None)
+                name = (elements["physical"] if elements else item.save.name if isinstance(item, CodeSpec)
+                        else item.action.tool if getattr(item, "published", None) else None)
+                if name:
+                    try:
+                        MCPHost.revoke_durable(current().revit, name)
+                    except LookupError:
+                        pass
         if isinstance(answer, monitor.Review):
             for k in keys:
                 state.code_rejections[k] = state.code_rejections.get(k, 0) + 1
@@ -5692,6 +5888,10 @@ class MCPHost:
             derived = (tuple(elements["derived"]),)
             if elements["builtin"]:
                 answer = template_review.Builtin(derived)
+            elif (approved := box.get("tool_approved")) and not self.review_every_call:
+                # The card that would pass the write limit between reviews is reviewed.
+                if state.builtin_since_review + 1 <= MAX_BUILTIN_WRITES:
+                    answer = template_review.ToolApproved(derived, evidence=(approved,))
             else:
                 if turn.needs_wait:
                     async with turn.outside_lock(proposal):
@@ -5701,7 +5901,15 @@ class MCPHost:
                 if evidence := state.element_approvals.get(elements["identity"]):
                     answer = template_review.Reuse(derived, (evidence,))
         elif may_skip and scope == "autonomy" and box["builtin_skip"]:
-            answer = template_review.Builtin.for_entries([e.spec for e in spec.entries] if batch else [spec])
+            items = [e.spec for e in spec.entries] if batch else [spec]
+            if approved := box.get("tool_approved"):
+                answer = template_review.ToolApproved.for_entries(items, evidence=(approved,))
+            else:
+                answer = template_review.Builtin.for_entries(items)
+        elif may_skip and (approved := box.get("tool_approved")):
+            if state.builtin_since_review + (len(spec.entries) if batch else 1) <= MAX_BUILTIN_WRITES:
+                answer = template_review.ToolApproved.for_entries([e.spec for e in spec.entries] if batch else [spec],
+                                                                 evidence=(approved,))
         elif may_skip and why in (PENDING_WHY, derived_reason) and state.templates:
             # Earlier writes may consume the nineteenth skip or fail an expectation.
             answer = await self.reuse_template(state, spec)
@@ -5777,7 +5985,7 @@ class MCPHost:
             return (HostBlock(NAME_LIMIT) if limited else rejected[key]), None
         if isinstance(answer, HostBlock) and key not in rejected:
             proposal.host_block_mode = unattended_code.get()
-        if isinstance(answer, template_review.Reuse):
+        if isinstance(answer, (template_review.Reuse, template_review.ToolApproved)):
             box["reuse"] = answer
             box["monitor_notes"] = []
         if isinstance(answer, after_review.Deferred):
@@ -5845,7 +6053,8 @@ class MCPHost:
             return AUTONOMY_UNAVAILABLE
         if isinstance(answer, template_review.Builtin):
             box["monitor_fields"] = answer.fields()
-        else:
+        if not isinstance(answer, template_review.Builtin) or isinstance(answer, template_review.ToolApproved):
+            # An approved tool's run joins the monitor history with the approving evidence, as reuse does.
             facts = self.batch_review(spec.card()) if batch else self.review_facts(spec, tool, why)
             box["monitor_approved"] = answer.verdict == "approve"
             box["reviewed"] = {**facts, "card_id": spec.spec_hash(), "why": why, "reason": answer.reason,
@@ -6009,12 +6218,16 @@ class MCPHost:
         if isinstance(details, str):
             return details
         prompt, tool, builtin, careful, grantable, grantable_all = details
-        creating = (structured and builtin and not self.review_every_call
-                    and state.conversation_grant == "autonomy" and careful in (None, DERIVED_REASON)
+        rows = getattr(spec, "elements", None)
+        approved = box["tool_approved"] = (self.tool_approval(spec) if not builtin and (
+            rows or structured and approvable(careful)) else None)
+        tables = CREATING_BUILTINS | set(builtin_rows.HARNESS)
+        creating = ((structured and builtin or approved) and not self.review_every_call
+                    and state.conversation_grant == "autonomy" and (approved or careful in (None, DERIVED_REASON))
                     and not (proposal.monitor_question or proposal.autonomy_retry)
                     and not isinstance(spec, OpenViewSpec) and not getattr(spec, "selection", None)
-                    and (all(e.spec.action.tool in CREATING_BUILTINS for e in spec.entries) if batch
-                         else tool in CREATING_BUILTINS))
+                    and (approved or (all(e.spec.action.tool in tables for e in spec.entries) if batch
+                                      else tool in tables)))
         turn = state.order.current.get(None)
         current = activity.get()
         progress = current.progress if current else None
@@ -6667,6 +6880,90 @@ class MCPHost:
         except (OSError, ValueError, RecursionError):
             kept = None
         return pending, kept
+
+    def tool_approval(self, spec):
+        """Task book 29 K6: the evidence of a durable approval that covers this structured call or row table
+        to a user tool, or None. New code, replacements and batches are reviewed as before."""
+        if (self.review_every_call or not self.chat_approval or not self.monitored_prompts
+                or isinstance(spec, (BatchSpec, OpenViewSpec))):
+            return None  # without a monitor nothing resets the write limit, so cards keep their reviews
+        state = self.context.get().lifespan_context
+        if self.disputed(state, spec):
+            return None
+        elements = getattr(spec, "elements", None)
+        if elements:
+            if elements["builtin"] or elements.get("publish") or elements.get("harness") or elements.get("calls"):
+                return None  # built-ins, new functions and combined batches keep their own paths
+            names = [k for k, (origin, _) in elements["files"].items() if origin == "user"]
+            if elements["physical"] not in names:
+                return None
+        elif isinstance(spec, CodeSpec) or not getattr(spec, "published", None):
+            return None
+        else:
+            name = spec.action.tool
+            if ((name, spec.snapshot_document_id) in self.previous_failures
+                    or (name, spec.published.file_sha256) in state.after.disputed
+                    or not template_review.safe_call(self.h.ports.revit, spec)):
+                return None  # a failed check on this document or a careful rendering is reviewed
+            names = [name]
+        found = [self.approved_tool(name) for name in names]
+        return found[names.index(elements["physical"]) if elements else 0] if all(found) else None
+
+    def approved_tool(self, name):
+        revit = self.h.ports.revit
+        try:
+            origin, path = revit.pack_origin(name)
+            if origin != "user" or path is None:
+                return None
+            pack = revit.store.load(name)
+            if not pack or pack.validation_errors or getattr(pack, "helper_error", None):
+                return None
+            registry = revit.new_tools
+            if name.casefold() in registry.single_use():
+                return None
+            if name.casefold() in CAREFUL or name.casefold() in (self.exclusions() or {name.casefold()}):
+                return None  # excluded, hard to undo or an unreadable exclusion list
+            if not healthy_pack(pack):
+                return None
+            uses = getattr(pack, "uses", {}) or {}
+            if careful_code(helpers.Source(pack.code_template, helpers.pinned(uses)).code):
+                return None
+            digest = new_tools.code_digest(pack.code_template, uses)
+            if evidence := registry.approved.find(name, digest, pack.version, uses,
+                                                  hashlib.sha256(path.read_bytes()).hexdigest()):
+                return evidence
+            # A designer's keep or the owner's trust in these bytes counts as an approval.
+            return "designer:kept" if registry.kept().get(name.casefold()) == digest else None
+        except (ValueError, OSError, KeyError, TypeError, AttributeError, RecursionError):
+            return None
+
+    def approve_tool(self, name, evidence, file_sha256=None):
+        """Record a monitor approval of a user tool's installed bytes beside new_tools.json. With a file digest,
+        record only while the installed file still has it."""
+        if not self.chat_approval or not evidence:
+            return
+        revit = self.h.ports.revit
+        try:
+            origin, path = revit.pack_origin(name)
+            if file_sha256 and path and hashlib.sha256(path.read_bytes()).hexdigest() != file_sha256:
+                return
+            pack = revit.store.load(name) if origin == "user" and path else None
+            if pack and not pack.validation_errors and not getattr(pack, "helper_error", None):
+                uses = getattr(pack, "uses", {}) or {}
+                revit.new_tools.approved.record(name, new_tools.code_digest(pack.code_template, uses), pack.version,
+                                                uses, hashlib.sha256(path.read_bytes()).hexdigest(), evidence)
+        except (ValueError, OSError, TypeError, AttributeError) as exc:
+            self.output.diagnostic(f"Could not record the approval of {escape_controls(name)}: {exc}")
+
+    def revoke_approval(self, name):
+        self.revoke_durable(self.h.ports.revit, name)
+
+    @staticmethod
+    def revoke_durable(revit, name):
+        try:
+            revit.new_tools.approved.revoke(name)
+        except (ValueError, OSError, AttributeError):
+            pass
 
     def user_review(self, tool, records=None):
         """The additional review reason for a user pack and whether its template matches a keep."""

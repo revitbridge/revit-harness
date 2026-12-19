@@ -128,7 +128,9 @@ async def test_only_review_describes_unattended_rewrite(monitored, model, level_
             if every:
                 assert again["monitor_reviewed"] and len(model.requests) == 2
             else:
-                assert again["monitor"] == "template_approved" and len(model.requests) == 1
+                # Task book 29 K6: a recorded approval covers the saved tool, never a single-use one.
+                assert again["monitor"] == ("template_approved" if single else "tool_approved")
+                assert len(model.requests) == 1
                 assert again["monitor_evidence_id"] == done["execution"]["evidence_id"]
             assert brief(model.requests[-1])["code"] == cards.numbered_code(args["code"])
             model.turns.extend([rewrite(), reply(**APPROVE)])

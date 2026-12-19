@@ -24,6 +24,8 @@ from revit_harness.read_client import StampedClient
 
 # The name becomes a filename in ToolStore.
 TOOL_NAME_MAX = 100
+# Row tools the harness owns (builtin_rows.py). They have no pack file.
+HARNESS_TABLE_NAMES = frozenset({"ensure_material", "ensure_family_type", "ensure_layered_type"})
 INVALID_TOOL_NAME = "invalid_tool_name"
 _TOOL_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # CON, PRN, AUX, NUL, COM0-9 and LPT0-9, in any case (no extension can occur: no dot).
@@ -198,8 +200,10 @@ def pack_origin(store: ToolStore, name: str) -> tuple[str, Path | None]:
 
 
 def name_taken(store: ToolStore, name: str) -> bool:
-    """A hidden name stays reserved even if its pack disappears during the run."""
-    return name.casefold() in getattr(store, "hidden_names", ()) or store.path_of(name) is not None
+    """A hidden name stays reserved even if its pack disappears during the run. The harness's own
+    row tools reserve their names too."""
+    folded = name.casefold()
+    return folded in HARNESS_TABLE_NAMES or folded in getattr(store, "hidden_names", ()) or store.path_of(name) is not None
 
 
 def pack_for(spec: TaskSpec, store: ToolStore):

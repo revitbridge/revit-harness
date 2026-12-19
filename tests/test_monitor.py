@@ -326,7 +326,7 @@ async def test_reask_has_own_usage_and_one_execution(monitored, model, tmp_path,
     async with connect(host, accepting([])) as client, connect(host) as other:
         assert (await call(client, "status"))["monitor"] == dict.fromkeys(
             ["calls", "approvals", "rejections", "questions", "timeouts", "reasks", "trimmed", "median_ms", "max_ms",
-             "skipped", "after", "after_rejected", "builtin"], 0)
+             "skipped", "after", "after_rejected", "builtin", "tool_approved"], 0)
         done = await call(client, "call", **DERIVED)
         assert done["monitor_reviewed"] and done["execution"]["success"]
         assert done["usage"][0]["calls"] == 2 and done["usage"][0]["output"] is None
@@ -341,7 +341,8 @@ async def test_reask_has_own_usage_and_one_execution(monitored, model, tmp_path,
         assert len(model.requests) == 3 and identities() == [IDENTITY]
         times = [r["ms"] for r in host.trace.rows]
         expected = dict(calls=3, approvals=1, rejections=1, questions=0, timeouts=int(failure == "timeout"), reasks=1,
-                        trimmed=0, median_ms=median(times), max_ms=max(times), skipped=0, after=0, after_rejected=0, builtin=0)
+                        trimmed=0, median_ms=median(times), max_ms=max(times), skipped=0, after=0, after_rejected=0, builtin=0,
+                        tool_approved=0)
         assert (await call(other, "status"))["monitor"] == expected
         assert (await call(client, "status", session_id=done["session_id"]))["monitor"] == expected
 

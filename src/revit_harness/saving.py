@@ -48,6 +48,7 @@ class SaveJob:
         self.committing = self.cancelled = False
 
     async def remember(self, spec, stamp):
+        """True when the approval was carried to the published bytes."""
         try:
             store = self.work.host.h.ports.revit.store
             proven = await asyncio.to_thread(template_review.same_defaults, store, spec, stamp)
@@ -55,9 +56,14 @@ class SaveJob:
             proven = False
         if self.after:
             self.after.published(stamp, proven)
-        elif (proven and self.mode is self.work.state.mode
-              and self.revocations == self.work.state.template_revocations[self.name]):
-            self.work.state.templates[self.name] = template_review.Approval(stamp, self.evidence_id)
+        elif proven and self.revocations == self.work.state.template_revocations[self.name]:
+            if self.mode is self.work.state.mode:
+                self.work.state.templates[self.name] = template_review.Approval(stamp, self.evidence_id)
+            if self.evidence_id:
+                # Token-equal defaults carry the approval to the published bytes (task book 29 K6).
+                await asyncio.to_thread(self.work.host.approve_tool, self.name, self.evidence_id, stamp.file_sha256)
+                return True
+        return False
 
     def commit(self):
         # The file worker cannot be cancelled by cancelling asyncio.to_thread.

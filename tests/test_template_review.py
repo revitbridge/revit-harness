@@ -1,4 +1,8 @@
-"""Evidence for repeated calls is connection-local and bound to the exact published file."""
+"""Evidence for repeated calls is bound to the exact published file.
+
+Task book 29 K6: a monitor approval of a user tool is recorded durably and later calls run as
+`tool_approved` across connections and modes. Connection-local template reuse remains for calls the
+durable record does not cover; `no_durable_approvals` keeps that path under test."""
 import asyncio
 
 import pytest
@@ -32,8 +36,12 @@ async def approve_code(client, model, *, autonomy=False, args=ARGS, expect=LEVEL
     return done
 
 
-def check_evidence(row, evidence):
-    assert row.get("monitor") == "template_approved" and row["monitor_evidence_id"] == evidence, row
+def check_evidence(row, evidence, kind="template_approved"):
+    assert row.get("monitor") == kind and row["monitor_evidence_id"] == evidence, row
+
+
+def check_approved(row, evidence):
+    check_evidence(row, evidence, "tool_approved")
 
 
 @pytest.mark.parametrize("autonomy", [True, False])
@@ -46,20 +54,23 @@ async def test_verified_template_skips_review_and_records_evidence(monitored, mo
         done = await approve_code(client, model, autonomy=autonomy)
         evidence = done["execution"]["evidence_id"]
         result = await call(client, "call", **CALL)
-        check_evidence(result, evidence)
-        check_evidence(result["execution"], evidence)
+        check_approved(result, evidence)
+        check_approved(result["execution"], evidence)
         assert "monitor_reviewed" not in result and len(model.requests) == 1
-        assert host.granted_runs == (1 if autonomy else 2)
+        # Under autonomy an approved tool, like a built-in creating tool, spends no grant run.
+        assert host.granted_runs == (0 if autonomy else 2)
         assert len(ran(revit)) == 2 and 'prefix = "B"' in ran(revit)[-1]["params"]["code"]
         latest = Ledger().recent()[0]
         assert latest["confirmed_by"] == (AUTONOMY if autonomy else IDENTITY)
-        check_evidence(latest, evidence)
+        check_approved(latest, evidence)
         status = await call(client, "status")
-        check_evidence(status["unattended_report"]["runs"][-1], evidence)
-        check_evidence(status["monitor_reviewed"][-1], evidence)
+        check_approved(status["unattended_report"]["runs"][-1], evidence)
         if autonomy:
-            check_evidence(status["autonomy_runs"][-1], evidence)
-        assert status["monitor"]["skipped"] == 1 and status["monitor"]["calls"] == 1
+            check_approved(status["autonomy_runs"][-1], evidence)
+        else:
+            check_approved(status["monitor_reviewed"][-1], evidence)
+        assert status["monitor"]["tool_approved"] == 1 and status["monitor"]["calls"] == 1
+        assert status["monitor"]["skipped"] == 0
         assert "derived_unreviewed" not in result and "derived_unreviewed" not in status["unattended_report"]
 
 
@@ -85,11 +96,13 @@ async def test_derived_template_reuse_requires_expect_and_records_names(monitore
         status = await call(client, "status")
         assert "derived_values" not in status["run_first"]["review_first_because"]
         report = status["unattended_report"]
-        assert report["derived_unreviewed"] == (
-            "1 call reused an approved template with derived values; checked by expect only")
+        assert report["tool_approved"] == (
+            "1 call to user tools ran on an earlier monitor approval of the same bytes (1 with derived values); "
+            "checked by the harness's own checks and expect only")
         latest = Ledger().recent()[0]
-        for row in (result, result["execution"], latest, report["runs"][-1], status["monitor_reviewed"][-1]):
-            check_evidence(row, done["execution"]["evidence_id"])
+        rows = [result, result["execution"], latest, report["runs"][-1]]
+        for row in rows + ([] if autonomy else [status["monitor_reviewed"][-1]]):
+            check_approved(row, done["execution"]["evidence_id"])
             assert row["derived_unreviewed"] == ["story"]
         assert latest["parameter_evidence"] == {"story": "agent:derived"}
         if autonomy:
@@ -117,12 +130,12 @@ async def test_proof_controls_reuse_of_written_approval(monitored, model, level_
             model.turns.append(reply(**APPROVE))
         result = await call(client, "call", tool=NAME, params={}, expect=LEVELS_UNCHANGED)
         if kind == "applied":
-            assert saved["parameterized"]["added"]
-            check_evidence(result, done["execution"]["evidence_id"])
+            assert saved["parameterized"]["added"] and saved["approval_carried"]
+            check_approved(result, done["execution"]["evidence_id"])
         else:
-            assert result["monitor_reviewed"]
+            assert result["monitor_reviewed"] and "approval_carried" not in saved
             again = await call(client, "call", tool=NAME, params={}, expect=LEVELS_UNCHANGED)
-            check_evidence(again, result["execution"]["evidence_id"])
+            check_approved(again, result["execution"]["evidence_id"])
 
 
 @pytest.mark.parametrize("kind", ["delete", "opaque", "lingers", "derived", "owner", "owner_derived",
@@ -153,6 +166,14 @@ async def test_careful_or_owner_forced_calls_always_reviewed(monitored, model, l
         if kind == "excluded":
             host.excluded = {NAME}
         model.turns.extend([reply(**APPROVE)] * 2)
+        if kind == "derived":
+            # Task book 29 K6: the calling agent owns derived values on an approved tool, as on a built-in.
+            for _ in range(2):
+                result = await call(client, "call", **entry)
+                check_approved(result, done["execution"]["evidence_id"])
+                assert result["derived_unreviewed"] == ["prefix"]
+            assert len(model.requests) == 1 and (await call(client, "status"))["monitor"]["skipped"] == 0
+            return
         for _ in range(2):
             result = await call(client, "call", **entry)
             assert result.get("monitor_reviewed"), result
@@ -168,14 +189,14 @@ async def test_expect_and_prior_mismatch_require_fresh_review(monitored, model, 
         await approve_code(client, model)
         assert (await call(client, "call", tool=NAME, params={}))["code"] == "expect_required"
         failed = await call(client, "call", **dict(CALL, expect=LEVEL_DELETED))
-        assert failed["code"] == "expect_mismatch" and failed["monitor"] == "template_approved"
+        assert failed["code"] == "expect_mismatch" and failed["monitor"] == "tool_approved"
         model.turns.append(reply(**APPROVE))
         reviewed = await call(client, "call", **CALL)
         assert reviewed["monitor_reviewed"] and brief(model.requests[-1])["previous_failure"]
-        check_evidence(await call(client, "call", **CALL), reviewed["execution"]["evidence_id"])
+        check_approved(await call(client, "call", **CALL), reviewed["execution"]["evidence_id"])
 
 
-@pytest.mark.usefixtures("saving_cards")
+@pytest.mark.usefixtures("saving_cards", "no_durable_approvals")
 async def test_twentieth_call_refreshes_under_concurrent_arrival(monitored, model, level_counts):
     host = monitored()
     async with connect(host) as client:
@@ -191,9 +212,13 @@ async def test_twentieth_call_refreshes_under_concurrent_arrival(monitored, mode
         assert host.granted_runs == 20
 
 
+@pytest.mark.parametrize("durable", [True, False])
 @pytest.mark.parametrize("change", ["digest", "version", "mode", "connection"])
 @pytest.mark.usefixtures("saving_cards")
-async def test_template_evidence_does_not_cross_change(monitored, model, level_counts, change):
+async def test_template_evidence_does_not_cross_change(monitored, model, level_counts, change, durable, monkeypatch):
+    if not durable:
+        monkeypatch.setattr(mcp_server.MCPHost, "approve_tool", lambda self, name, evidence, file_sha256=None: None)
+    check = check_approved if durable else check_evidence
     host = monitored()
     host.grants.add("*")
     async with connect(host, accepting([])) as client:
@@ -205,7 +230,11 @@ async def test_template_evidence_does_not_cross_change(monitored, model, level_c
             await call(client, "mode", mode="ask", mode_ticket=mode["mode_ticket"], designer_reply="Ask again")
         elif change == "connection":
             async with connect(host, accepting([])) as other:
-                assert (await call(other, "call", **CALL))["monitor_reviewed"]
+                result = await call(other, "call", **CALL)
+                if durable:  # K6: the approval of these bytes holds on another connection
+                    check_approved(result, done["execution"]["evidence_id"])
+                else:
+                    assert result["monitor_reviewed"]
             return
         else:
             path = host.h.ports.revit.store.path_of(NAME)
@@ -214,8 +243,11 @@ async def test_template_evidence_does_not_cross_change(monitored, model, level_c
             assert changed != data
             path.write_bytes(changed)
         result = await call(client, "call", **CALL)
+        if durable and change == "mode":  # K6: and after a mode change
+            check_approved(result, done["execution"]["evidence_id"])
+            return
         assert result.get("monitor_reviewed") and len(model.requests) == 2, result
-        check_evidence(await call(client, "call", **CALL), result["execution"]["evidence_id"])
+        check(await call(client, "call", **CALL), result["execution"]["evidence_id"])
 
 
 @pytest.mark.parametrize("mixed_entry", [dict(CALL, derived=["prefix"]), CALL])

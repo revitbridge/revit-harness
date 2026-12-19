@@ -71,10 +71,14 @@ def before_t72(tools):
                 fields = item.input_schema["properties"]
                 assert fields.pop("typed_rows_reason")["minLength"] == 20
                 assert output.pop("rows_from")["type"] == "object"
+                # Task book 30 L2 and L4: rewritten spellings, the authors' parameter texts and the row sample.
+                assert output.pop("normalized") == {"type": "array", "items": {"type": "string"}}
+                assert output.pop("source_description")["additionalProperties"] == {"type": "string"}
+                assert output.pop("rows_sample")["maxItems"] == 2
                 if name == "harness_code":
                     assert fields.pop("verify_anyway")["type"] == "boolean"
                     assert output.pop("built")["type"] == "object"
-                assert fields.pop("preview")["type"] == "boolean"
+                assert "Not needed to learn the count" in fields.pop("preview")["description"]
                 assert fields.pop("rows_ticket")["type"] == "string"
                 assert fields.pop("count_by")["maxItems"] == 3
             if name != "harness_call":
@@ -90,14 +94,17 @@ def before_t72(tools):
                 if name == "harness_code":
                     assert fields.pop("single_body")["type"] == "boolean"
                     from revit_harness import element_rows, mcp_server
-                    advice = mcp_server.TABLE_ADVICE + " " + element_rows.LIMITS + " "
+                    advice = mcp_server.TABLE_ADVICE + " "
                     assert advice in item.description
+                    assert fields.pop("own_function_reason")["minLength"] == 30
                     item.description = item.description.replace(advice, "")
                     assert "bool" in fields.pop("verify")["description"]
                     item.description = item.description.replace("Only run-once parameters need defaults.", "Every parameter needs a default.")
                     output.pop("counts")
                 else:
-                    item.description = item.description.replace("Use tool with rows or rows_from to create one kind. ", "")
+                    from revit_harness import mcp_server
+                    assert mcp_server.CALL_TABLES in item.description
+                    item.description = item.description.replace(mcp_server.CALL_TABLES, "")
             else:
                 output.pop("tool")
             for key in ("rows", "ok", "ids", "seconds", "element_level", "first", "last", "save_error"):
@@ -150,6 +157,8 @@ def before_t72(tools):
         props = state.output_schema["properties"]
         assert props["repairs"]["maxItems"] == 50 and props["repairs_more"]["minimum"] == 1
         assert props.pop("summary")["type"] == "object"
+        start = by_name["harness_mode"].output_schema["properties"].pop("start")
+        assert start["required"] == ["creating", "sources", "tools", "guides", "examples"]  # task book 30 L1
         status = by_name["harness_status"].output_schema["properties"]
         build = status.pop("build")
         assert build["required"] == ["package", "commit", "tag", "label"]
@@ -189,12 +198,17 @@ def before_t72(tools):
             if name in ("harness_call", "harness_code"):
                 assert fields.pop("repairs")["items"] == {"type": "string"}
                 assert fields.pop("abandon")["items"]["properties"]["reason"]["minLength"] == 20
-                assert fields.pop("reason")["minLength"] == 20
+                reason = fields.pop("reason")
+                assert reason["minLength"] == 20 and "read as context" in reason["description"]
                 assert fields.pop("read_anyway")["type"] == "boolean"
                 assert tool.output_schema["properties"].pop("summary")["type"] == "object"
                 if name == "harness_code":
                     assert tool.input_schema.pop("if") == {"required": ["abandon"]}
-                    tool.input_schema.update(tool.input_schema.pop("else"))
+                    nested = tool.input_schema.pop("else")
+                    # Task book 30 L2: a probe needs only code.
+                    assert nested["if"]["properties"]["probe"] == {"const": True}
+                    assert nested["then"]["required"] == [k for k in nested["else"]["required"] if k != "task"]
+                    tool.input_schema.update(nested["else"])
             else:
                 assert "repairs" not in fields and "abandon" not in fields
             props = tool.output_schema["properties"]
@@ -504,7 +518,8 @@ def before_t45(tools):
             assert props.pop("ran_before_review") == {"type": "array", "items": {"type": "object"}}
         if tool.name in ("harness_call", "harness_code", "harness_confirm"):
             assert props.pop("notices") == {"type": "array", "maxItems": 5, "items": {"type": "string"}}
-            assert props.pop("monitor") == {"enum": ["unavailable", "template_approved", "after", "builtin"]}
+            assert props.pop("monitor") == {"enum": ["unavailable", "template_approved", "after", "builtin",
+                                                     "tool_approved"]}
             assert props.pop("review_state") == props.pop("review_first_because") == {"type": "string"}
             assert props.pop("monitor_evidence_id") == {
                 "oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]}
@@ -544,8 +559,9 @@ def before_t45(tools):
             assert report["properties"]["ran_before_review"]["type"] == "array"
             assert report["properties"]["derived_unreviewed"] == {"type": "string"}
             assert report["properties"]["builtin_derived_unreviewed"] == {"type": "string"}
+            assert report["properties"]["tool_approved"] == {"type": "string"}
             keys = ["calls", "approvals", "rejections", "questions", "timeouts", "reasks", "median_ms", "max_ms",
-                    "skipped", "after", "after_rejected", "builtin"]
+                    "skipped", "after", "after_rejected", "builtin", "tool_approved"]
             assert monitor == {"type": "object", "required": keys, "properties": {
                 key: {"type": "number" if key == "median_ms" else "integer"} for key in keys}}
         if tool.name == "harness_tools":
@@ -682,12 +698,30 @@ async def test_catalogue_inspection_and_original_listing(server, revit, model):
         assert SIZE_ADVICE in listed["text"]
         listed["text"] = listed["text"].replace(SIZE_ADVICE + " ", "")
         first_three = deepcopy(listed["tools"][:3])
+        from revit_harness import builtin_rows
         from revit_harness.element_rows import CREATING_BUILTINS
+        # Task book 29: creating tools come first, one line each, and carry a rows marker. Without those
+        # additions and the harness row tools, the wire text is unchanged.
+        assert next(iter(listed)) == "creating"
+        creating = listed.pop("creating")
+        assert len(creating) == len(CREATING_BUILTINS) + len(builtin_rows.HARNESS)
+        assert all(builtin_rows.TAKES in line for line in creating)
+        listed["tools"] = [row for row in listed["tools"] if row["name"] not in builtin_rows.HARNESS]
+        extra = len(builtin_rows.HARNESS)
+        listed["text"] = listed["text"].replace(f"of {listed['total']} ", f"of {listed['total'] - extra} ")
+        listed["total"] -= extra
+        listed["matched"] -= extra
         for row in listed["tools"]:
             assert row.pop("origin") == "builtin"
             if row["name"] in CREATING_BUILTINS:
+                assert row.pop("rows") is True and row.pop("creates") and row.pop("row_fields")[-1] == "set?"
+                if row["name"] in builtin_rows.COMMON_SET:
+                    common = builtin_rows.COMMON_LEAD + builtin_rows.COMMON_SET[row["name"]]
+                    assert row["description"].endswith(common)
+                    row["description"] = row["description"][:-len(common)]
                 assert row["parameters"].pop() == dict(name="set", type="object", required=False,
                                                         description="Any instance parameter of the created element.")
+
         # Complete wire text for the bridge 0.15 built-ins on feat/chat-approval before T41.
         assert hashlib.sha256(line_json(listed).encode()).hexdigest() == (
             "3aa777c151a6a10eeac6d638f81fd18ceb7c5dc88989f5492c8a7c3bcf222a42")
@@ -765,7 +799,11 @@ async def test_size_hint_only_for_large_catalogue(server):
         assert "next" not in await call(client, "tools", limit=50)
         brief = await call(client, "tools", query="create", limit=50, detail="brief")
         assert "next" not in brief and len(line_json(brief)) < 20_000
-        assert all(set(row) == {"name", "origin", "description", "params", "writes", "careful"} for row in brief["tools"])
+        plain = {"name", "origin", "description", "params", "writes", "careful"}
+        # Task book 29: a creating built-in's brief row carries rows: true, what it creates and its row fields.
+        assert all(set(row) == plain | ({"rows", "creates"} if row.get("rows") else set()) for row in brief["tools"])
+        marked = [row for row in brief["tools"] if row.get("rows")]
+        assert marked and all(row["params"][-1] == "set?" and row["creates"] for row in marked)
         assert [r["name"] for r in brief["tools"]] == [r["name"] for r in full["tools"]]
 
 

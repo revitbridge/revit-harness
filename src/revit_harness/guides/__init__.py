@@ -18,6 +18,8 @@ class Guide(BaseModel):
     summary: Line = Field(max_length=160)
     when: list[Line]
     rules: list[Annotated[Line, Field(max_length=240)]] = Field(min_length=1, max_length=12)
+    # Task book 30 L1: one short form per rule for the start pack. Never sent with the full rules.
+    short: list[Annotated[Line, Field(max_length=110)]] = Field(default_factory=list, max_length=12)
     helpers: list[Line]
     example: str | None = Field(None, min_length=1, max_length=1500)
     version: int = Field(ge=1)
@@ -29,6 +31,8 @@ class Guide(BaseModel):
                 raise ValueError(f"The {self.name} guide is only read on request")
         elif not self.when:
             raise ValueError("Missing guide trigger phrases")
+        if self.short and len(self.short) != len(self.rules):
+            raise ValueError("Give one short form per rule")
         if len(set(self.helpers)) != len(self.helpers):
             raise ValueError("Repeated helper name")
         for name in self.helpers:
@@ -39,7 +43,7 @@ class Guide(BaseModel):
     def row(self, full=False):
         row = dict(kind="guide", name=self.name, summary=self.summary)
         if full:
-            row.update(self.model_dump(exclude_none=True))
+            row.update(self.model_dump(exclude_none=True, exclude={"short"}))
             row["signatures"] = {n: helpers.catalogue.latest[n].signature for n in self.helpers}
         return row
 

@@ -46,6 +46,20 @@ class Builtin(Skipped):
 
 
 @dataclass(frozen=True)
+class ToolApproved(Builtin):
+    """Task book 29 K6: a user tool whose installed bytes, version and pins equal a durable approval runs
+    like a built-in creating tool."""
+    evidence: tuple[str, ...] = ()
+    reason = "The monitor approved these exact tool bytes in an earlier run."
+
+    def fields(self, index=None):
+        evidence = self.evidence[0] if len(set(self.evidence)) == 1 else list(self.evidence)
+        if index is not None and len(self.evidence) > index:
+            evidence = self.evidence[index]
+        return {**super().fields(index), "monitor": "tool_approved", "monitor_evidence_id": evidence}
+
+
+@dataclass(frozen=True)
 class Reuse(Skipped):
     evidence: tuple[str, ...]
     reason = "The monitor approved this template in an earlier run on this connection."
@@ -73,6 +87,23 @@ def same_defaults(store, spec, stamp):
         return False
     body, errors = ApprovedPackStore(store, pack).render_body(name, {})
     return bool(body and not errors and code_literals.same_tokens(spec.action.code, body))
+
+
+def safe_call(revit, item):
+    """The bound file, a template without careful code and a rendered body without careful code
+    (task book 29 K6). The approval itself is checked separately."""
+    try:
+        name = item.action.tool
+        origin, path = revit.pack_origin(name)
+        if origin != "user" or not path:
+            return False
+        pack = revit.pack_for(item)
+        if not safe_template(pack) or file_stamp(path, pack.version) != item.published:
+            return False
+        body, errors = ApprovedPackStore(revit.store, pack).render_body(name, item.execution_projection()["params"])
+        return not (errors or not body or code_too_long(body, unattended=unattended_code.get()) or careful_code(body))
+    except (ValueError, KeyError, OSError, TypeError, AttributeError, RecursionError):
+        return False
 
 
 def safe_entries(revit, items):

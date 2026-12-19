@@ -8,4 +8,10 @@ rules:
   - When the request leaves the type or material open, reuse an existing type or material in the model that matches by name or meaning before creating one.
   - For anything else left open, choose the simplest reading, do it and say so.
   - In unattended mode apply these without asking and list each one used in the final report, while in ask mode the designer may be asked.
+short:
+  - 'Floors bounded by walls: exterior edges at the walls'' outer face, shared walls split at the centre line.'
+  - 'No height given: slab top at the walls'' base level.'
+  - 'Type or material left open: reuse a matching one in the model before creating one.'
+  - 'Anything else open: choose the simplest reading, do it and say so.'
+  - 'Unattended: apply these without asking and list each in the final report.'
 helpers: []

@@ -6,6 +6,7 @@ import pytest
 import yaml
 
 from revit_harness import cards, guides, helpers, mcp_server
+from revit_harness.start_pack import SHORT_GUIDES
 from revit_harness.generalize_checks import messages
 from tests.fake_model import tool_turn
 from tests.test_coder import handoff, models_file
@@ -13,6 +14,8 @@ from tests.test_mcp_server import anyio_backend, connect, server
 from tests.test_monitor import brief, monitored, reply
 from tests.test_probe import TITLE, dry_runs
 from tests.test_write_code import ARGS, LEVELS_UNCHANGED, call, checked, compiling
+
+START_GUIDES = set(SHORT_GUIDES)
 
 
 GUIDE = guides.catalogue["reference-geometry"]
@@ -46,7 +49,8 @@ async def test_defaults_available_through_the_catalogue(server):
         assert defaults.row() in (await call(client, "tools", kind="guides"))["tools"]
         result = await call(client, "tools", kind="guides", names=["defaults"])
         assert result["tools"] == [defaults.row(full=True)]
-        assert (await call(client, "status"))["guides_read"] == ["defaults"]
+        # The mode answer's start already carries the short planning and defaults rules (task book 30 L1).
+        assert (await call(client, "status"))["guides_read"] == sorted(START_GUIDES)
 
 
 def test_outer_boundary_is_an_optional_separate_guide():
@@ -165,7 +169,7 @@ async def test_guides_are_local_and_status_tracks_full_reads(monitored, model, r
         for kind in ("tools", "helpers"):
             assert not (await call(client, "tools", kind=kind, names=[GUIDE.name]))["tools"]
         assert not model.requests and not revit.requests
-        assert not (await call(client, "status"))["guides_read"]
+        assert (await call(client, "status"))["guides_read"] == sorted(START_GUIDES)
         match = await call(client, "tools", kind="guides", task="offset wall line")
         assert match["picked_by"] == "lexical" and match["tools"] == [GUIDE.row()]
         full = await call(client, "tools", kind="guides", names=[GUIDE.name], detail="full")
@@ -175,7 +179,7 @@ async def test_guides_are_local_and_status_tracks_full_reads(monitored, model, r
         assert (await call(client, "tools", kind="all", names=[GUIDE.name]))["tools"] == [row]
         assert not model.requests
     async with connect(host) as client:
-        assert (await call(client, "status"))["guides_read"] == [GUIDE.name]
+        assert (await call(client, "status"))["guides_read"] == sorted(START_GUIDES | {GUIDE.name})
         model.turns.append(reply(picks=[], none_fit=True))
         assert GUIDE.row() in (await call(client, "tools", kind="all", task="offset wall line"))["tools"]
         assert GUIDE.name not in json.dumps(brief(model.requests[-1]))

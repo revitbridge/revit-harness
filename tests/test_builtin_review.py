@@ -414,19 +414,28 @@ async def test_noncreating_writes_require_review(monitored, model, wall_by_id, r
         assert (await call(client, "status"))["monitor"]["builtin"] == 0
 
 
-async def test_kept_user_pack_with_creating_name_requires_review(monitored, model, level_counts):
+@pytest.mark.parametrize("kept", [True, False])
+async def test_kept_user_pack_with_creating_name_requires_review(monitored, model, level_counts, kept):
     host = monitored()
     port = host.h.ports.revit
     port.store.solidify(name="create_wall", code="return 1;", description="A user pack.")
-    port.new_tools.trust(port.store, "create_wall")
+    if kept:
+        port.new_tools.trust(port.store, "create_wall")
     model.turns.extend([reply(**APPROVE)] * 2)
     async with connect(host) as client:
         await unattended(client)
         first = unattended_card(await call(client, "call", **GRID_CALL))
         assert (await call(client, "confirm", **first, **AUTO))["monitor_reviewed"]
         done = await call(client, "call", tool="create_wall", params={}, expect=LEVELS_UNCHANGED)
-        assert done.get("monitor_reviewed") and len(model.requests) == 2, done
-        assert (await call(client, "status"))["monitor"]["builtin"] == 0
+        status = await call(client, "status")
+        assert status["monitor"]["builtin"] == 0
+        if kept:
+            # Task book 29 K6: the designer's keep is an approval of these bytes, never a built-in.
+            assert done["monitor"] == "tool_approved" and done["monitor_evidence_id"] == "designer:kept", done
+            assert len(model.requests) == 1 and status["monitor"]["tool_approved"] == 1
+        else:
+            assert done.get("monitor_reviewed") and len(model.requests) == 2, done
+            assert status["monitor"]["tool_approved"] == 0
 
 
 async def test_current_selection_still_requires_review(monitored, selection, model):

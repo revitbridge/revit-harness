@@ -13,6 +13,7 @@ from revit_harness.read_client import StampedClient
 
 LIMIT = 2000
 MARK_LIMIT = 50000
+CREATED_LIMIT = 200000  # IDs created on one connection and document; beyond it nothing more is learned
 REPORT_FIELDS = ("classes", "moved", "removed", "counts_measured", "expect_missing")
 CATEGORIES = {"OST_StructuralColumns": "structural column", "OST_Columns": "architectural column",
               "OST_Walls": "wall"}
@@ -110,6 +111,7 @@ class Marks:
         self.seq = seq
         self.held = {}
         self.baseline = self.full = False
+        self.created = set()  # journal additions of this connection's writes, kept across mark resets
 
     async def start(self, reader):
         try:
@@ -125,10 +127,20 @@ class Marks:
         except Exception:
             pass  # A failed baseline must not prevent the first write.
 
+    def internal(self, key):
+        """Task book 30 L3: Revit deletes and re-creates internal elements, for example when a family
+        symbol is duplicated. An ID the harness has no record of is internal only while a complete
+        baseline of located model instances is held; it never came from a write of this connection."""
+        return self.baseline and not self.full and key not in self.held and key not in self.created
+
     def classify(self, receipt, added, modified, deleted, current):
         moved, removed = [], []
         counts = Counter()
+        internal = 0
         for key in sorted(deleted - added):
+            if self.internal(key):
+                internal += 1
+                continue
             category, name, _ = self.held.pop(key, (None, None, None))
             counts[category or "(unknown)"] -= 1
             if len(removed) < 20:
@@ -152,8 +164,15 @@ class Marks:
                 self.held[key] = row
             else:
                 self.full = True
+        if len(self.created) < CREATED_LIMIT:
+            self.created.update(added)
         receipt.update(classes=dict(added=len(added), touched=len(existing) - moved_count,
-                                    moved=moved_count, removed=len(deleted - added)), moved=moved, removed=removed)
+                                    moved=moved_count, removed=len(deleted - added) - internal), moved=moved, removed=removed)
+        if internal:
+            receipt["classes"]["internal"] = internal
+            line = (f"Revit replaced {internal} internal element{'s' if internal > 1 else ''}"
+                    + ("; no model element was removed." if internal == len(deleted - added) else "."))
+            receipt["notices"] = [line, *receipt.get("notices", [])][:5]
         if receipt.get("expect_missing"):
             receipt["counts_measured"] = dict(counts)
 

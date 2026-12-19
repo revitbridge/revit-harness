@@ -875,6 +875,8 @@ class Harness:
         if len(parts) > 1:
             receipt["classes"] = {key: sum(p.get("classes", {}).get(key, 0) for p, _ in parts)
                                   for key in ("added", "removed", "touched", "moved")}
+            if internal := sum(p.get("classes", {}).get("internal", 0) for p, _ in parts):
+                receipt["classes"]["internal"] = internal
             for key in ("moved", "removed"):
                 receipt[key] = [item for p, _ in parts for item in p.get(key, ())][:20]
         if spent and audit.on_run:

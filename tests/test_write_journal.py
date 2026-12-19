@@ -400,12 +400,15 @@ async def test_table_limits_and_set_in_guidance(server):
         tools = {t.name: t for t in (await client.list_tools()).tools}
         rules = (await call(client, "tools", kind="guides", names=["planning", "code"]))["tools"]
         guide = {t["name"]: t for t in rules}
-        text = ("Five or more of one kind go as an element table: a tool with rows (1 to 500) or rows_from "
-                "(up to 5,000). Each row may carry set: {parameter: value}. Code that creates them in its own loop is refused.")
+        # Task book 29: the built-in route comes first, then the row function.
+        text = ("Five or more of one kind go as one table: a built-in creating tool takes rows (1 to 500) or rows_from "
+                "(up to 5,000) with per-row set: {parameter: value} in one harness_call, no review. Only if none "
+                "creates the kind, use harness_code for a row function. Code creating them in its own loop is refused.")
         assert text in instructions and len(instructions) < 2500
-        assert text in guide["planning"]["rules"] and "set:" in guide["code"]["example"]
+        rule = text.replace(" Only if none creates the kind, use harness_code for a row function.", "")
+        assert rule in guide["planning"]["rules"] and "set:" in guide["code"]["example"]
         for where in (instructions, tools["harness_code"].description):
-            assert "rows: 1 to 500; rows_from: up to 5,000 generated rows." in where
+            assert "rows (1 to 500) or rows_from (up to 5,000)" in where
         assert "single_body" in tools["harness_code"].input_schema["properties"]
 
 
@@ -677,3 +680,27 @@ class Test {
 """
     compile_standins(tmp_path, code.replace("// BASELINE", callback(BASELINE, expected="d", guard_parameter=True))
                      .replace("// FOLLOW", callback(READ, expected="d", guard_parameter=True)))
+
+
+@pytest.mark.parametrize("deleted,internal", [([339844], True), ([41], False), ([60], False)])
+async def test_unknown_uncategorised_deletion_is_internal(monitored, model, revit, deleted, internal):
+    """Task book 30 L3: Revit replaces internal elements when a family symbol is duplicated."""
+    doc = Model(revit)
+    host = monitored()
+    host.grants.add("*")
+    model.turns.extend([reply(**APPROVE)] * 3)
+    async with connect(host, accepting([])) as client:
+        if deleted == [60]:  # created by this connection, without a position mark
+            doc.edit(added=[[60, "(types)", "OST_Doors", None]])
+            first = await call(client, "code", task="Add a door type", code=EDIT["code"])
+            assert first["classes"]["added"] == 1, first
+        doc.edit(deleted=deleted)
+        done = await call(client, "code", task="Duplicate the door types", code=EDIT["code"])
+        if internal:
+            assert done["classes"] == dict(added=0, touched=0, moved=0, removed=0, internal=1), done
+            assert done["nothing_removed"] and done["removed"] == [] and done["state"] == "done"
+            assert done["notices"][0] == "Revit replaced 1 internal element; no model element was removed."
+            assert done["counts_measured"] == {}
+        else:
+            assert done["classes"]["removed"] == 1 and "internal" not in done["classes"], done
+            assert not done["nothing_removed"] and done["removed"][0]["id"] == deleted[0]

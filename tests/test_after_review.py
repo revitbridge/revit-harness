@@ -148,8 +148,9 @@ async def test_add_only_returns_before_review_then_reuses(monitored, walls, monk
         assert final["action"] == "after_review" and final["evidence_id"] == write["id"]
         assert final["build"] == write["build"] == status["build"]["label"]
         result = await call(client, "call", **CALL)
-        assert result["monitor"] == "template_approved" and result["monitor_evidence_id"] == write["id"]
-        assert host.granted_runs == 2
+        # Task book 29 K6: the after-review approval is recorded for these exact bytes.
+        assert result["monitor"] == "tool_approved" and result["monitor_evidence_id"] == write["id"]
+        assert host.granted_runs == (1 if autonomy else 2)  # no grant run under autonomy, as for built-ins
 
 
 @pytest.mark.parametrize("verdict, state", [(dict(REJECT, reason="r" * 2000), "rejected"),
@@ -431,7 +432,7 @@ async def test_add_only_does_not_bypass_previous_failure(monitored, walls, model
         await publication(client, await call(client, "code", **CODE))
         await conversations[-1].after.wait(2)
         mismatch = await call(client, "call", **dict(CALL, expect=[dict(EXPECT[0], added=2)]))
-        assert mismatch["code"] == "expect_mismatch" and mismatch["monitor"] == "template_approved"
+        assert mismatch["code"] == "expect_mismatch" and mismatch["monitor"] == "tool_approved"
         checked = await call(client, "call", **CALL)
         assert checked["review_first_because"] == "previous_failure" and checked["monitor_reviewed"]
         assert brief(model.requests[-1])["previous_failure"] and len(dry_runs(walls)) == 1
@@ -512,7 +513,7 @@ async def test_dry_run_rejects_unexpected_additions(monitored, walls, model, mon
         assert denied["code"] == "monitor_rejected" and not ran(walls)
 
 
-@pytest.mark.usefixtures("saving_cards")
+@pytest.mark.usefixtures("saving_cards", "no_durable_approvals")
 async def test_dry_run_exception_preserves_rewrites_and_future_measurements(monitored, walls, model, monkeypatch):
     host = monitored()
     host.grants.add("*")
@@ -534,7 +535,7 @@ async def test_dry_run_exception_preserves_rewrites_and_future_measurements(moni
 
 
 @pytest.mark.parametrize("watcher", ["absent", "false", "invalid_header", "lost_header"])
-@pytest.mark.usefixtures("saving_cards")
+@pytest.mark.usefixtures("saving_cards", "no_durable_approvals")
 async def test_run_first_requires_live_journal(monitored, walls, model, monkeypatch, watcher):
     host = monitored()
     host.grants.add("*")
@@ -652,7 +653,7 @@ async def test_real_write_mismatch_reported_before_verdict(monitored, walls, mon
 
 @pytest.mark.parametrize("background,verdict", [(False, REJECT), (True, REJECT), (False, None), (True, None),
                                                (False, "fail"), (True, "fail"), (True, "expire")])
-@pytest.mark.usefixtures("saving_cards")
+@pytest.mark.usefixtures("saving_cards", "no_durable_approvals")
 async def test_negative_review_allows_unrelated_run_first(monitored, walls, monkeypatch, background, verdict):
     host = monitored(monitor_budget=.1 if verdict == "expire" else 20)
     host.grants.add("*")
@@ -681,7 +682,7 @@ async def test_negative_review_allows_unrelated_run_first(monitored, walls, monk
 
 @pytest.mark.parametrize("verdict,earlier", [(REJECT, "floor"), (REJECT, "wall"), (REJECT, "replacement"),
                                              (None, "floor"), ("fail", "floor")])
-@pytest.mark.usefixtures("saving_cards")
+@pytest.mark.usefixtures("saving_cards", "no_durable_approvals")
 async def test_cancel_after_verdict_preserves_review(monitored, walls, model, monkeypatch, conversations,
                                                     verdict, earlier):
     host = monitored()

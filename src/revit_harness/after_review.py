@@ -341,11 +341,13 @@ class Deferred:
             if self.stamp:
                 history.disputed.add((self.tool, self.stamp.file_sha256))
             self.state.revoke_template(self.tool)
+            self.host.revoke_approval(self.tool)  # a rejection or run_differs_from_dry_run (task book 29 K6)
         elif (self.proven and self.success and self.evidence and self.mode is self.state.mode
               and self.revocations == self.state.template_revocations[self.tool]
               and self.keys.isdisjoint(history.blocked)):
             approval = template_review.Approval(self.stamp, self.evidence)
             self.state.templates.setdefault(self.tool, approval)
+            self.host.approve_tool(self.tool, self.evidence, self.stamp.file_sha256 if self.stamp else None)
 
     def start(self, row, receipt):
         self.row = row

@@ -80,9 +80,13 @@ async def test_negative_batch_review_revokes_template(monitored, model, level_co
         await publication(client, await approve_code(client, model))
         model.turns.extend([reply(bad=True)] * 2 if unavailable else [reply(**REJECT)])
         result = await call(client, "call", calls=[CALL, dict(CALL, derived=["prefix"]), DERIVED])
-        assert result["code"] == ("agent_review_required" if unavailable else "monitor_rejected")
+        assert result["code"] == ("agent_review_required" if unavailable else "monitor_rejected"), result
         model.turns.append(reply(**APPROVE))
-        assert (await call(client, "call", **CALL)).get("monitor_reviewed")
+        single = await call(client, "call", **CALL)
+        if unavailable:  # Task book 29 K6: only a rejection removes the recorded approval of these bytes
+            assert single["monitor"] == "tool_approved", single
+        else:
+            assert single.get("monitor_reviewed"), single
 
 
 @pytest.mark.parametrize("unavailable", [False, True])
@@ -112,7 +116,9 @@ async def test_declined_during_review_revokes_template(monitored, model, level_c
                 release.set()
             assert (await running)["code"] == "declined_while_queued"
         model.turns.append(reply(**APPROVE))
-        assert (await call(client, "call", **dict(CALL, params={"prefix": "C"}))).get("monitor_reviewed")
+        later = await call(client, "call", **dict(CALL, params={"prefix": "C"}))
+        # Task book 29 K6: a rejection removes the recorded approval; unavailability does not.
+        assert later.get("monitor") == "tool_approved" if unavailable else later.get("monitor_reviewed"), later
 
 
 async def test_declined_code_rejection_still_counts(monitored, level_counts, monkeypatch, conversations):
@@ -189,8 +195,8 @@ async def test_cancelled_batch_review_revokes_and_blocks_without_rejection(
                     await asyncio.sleep(.01)
         assert NAME not in state.templates and NAME in state.after.blocked
         assert not state.after.stop_reason(host) and not state.rejections and not state.code_rejections
-        model.turns.append(reply(**APPROVE))
-        assert (await call(client, "call", **CALL))["monitor_reviewed"]
+        # Task book 29 K6: a cancelled review says nothing about the recorded approval of these bytes.
+        assert (await call(client, "call", **CALL))["monitor"] == "tool_approved"
 
 
 @pytest.mark.usefixtures("saving_cards")

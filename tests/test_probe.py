@@ -104,10 +104,13 @@ async def test_only_probe_ignores_card_fields_and_preserves_argument_binding(mon
         assert (await call(client, "code", **(TITLE | {"probe": False})))["code"] == "ask_in_chat"
         for bad in ({"probe": 1}, {"probe": "true"}, {"review": "approve"}):
             assert (await call(client, "code", **(TITLE | bad)))["code"] == "invalid_arguments"
-        for key in ("task", "code"):
-            missing = await call(client, "code", **{k: v for k, v in TITLE.items() if k != key})
-            assert missing["code"] == "invalid_arguments" and key in missing["text"]
+        missing = await call(client, "code", **{k: v for k, v in TITLE.items() if k != "code"})
+        assert missing["code"] == "invalid_arguments" and "code" in missing["text"]
         assert len(dry_runs(revit)) == 1
+        # Task book 30 L2: with chat approval a probe without task takes "probe" as its task.
+        untitled = await call(client, "code", **{k: v for k, v in TITLE.items() if k != "task"})
+        assert untitled["state"] == "answered" and untitled["normalized"] == ['task <- "probe"'], untitled
+        assert len(dry_runs(revit)) == 2
 
 
 async def test_probe_cannot_consume_or_replace_an_approval(server, compiling, revit):

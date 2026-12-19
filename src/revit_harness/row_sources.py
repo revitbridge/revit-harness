@@ -33,7 +33,7 @@ SOURCES = {
                    dict(COLUMN, rotation="rotation")),
     "regions": ("level phase without_room", "level (name), optional phase (last by default) and without_room "
                 "(true by default, false includes occupied circuits). Interior points in mm.",
-                XY + " area_m2 has_room side_count", "create_room", dict(level="L1"),
+                XY + " area_m2 has_room side_count region", "create_room", dict(level="L1"),
                 dict(x="x", y="y", level_name={"value": "L1"})),
     "room_edges": ("level on", "Optional level and on (wall). mid_x/y lie on the boundary. "
                    "wall_x/y lie on the location curve. offset_along_wall is in mm from its start.",
@@ -236,8 +236,10 @@ def project(spec, raw, skipped):
         # Sort from native coordinates to avoid a second rounding at half millimetres.
         items.sort(key=lambda r: (round(r["point"][1] * 304.8), round(r["point"][0] * 304.8)))
         for r in items:
-            yield dict(x=mm(r["point"][0]), y=mm(r["point"][1]), area_m2=round(r["area"] * 0.3048**2, 2),
-                       has_room=r["has_room"], side_count=r["side_count"])
+            x, y = mm(r["point"][0]), mm(r["point"][1])
+            # region names the circuit by its interior point, a key for lookups of room numbers and names.
+            yield dict(x=x, y=y, area_m2=round(r["area"] * 0.3048**2, 2),
+                       has_room=r["has_room"], side_count=r["side_count"], region=f"{x:g},{y:g}")
     elif name == "levels":
         items.sort(key=lambda r: (r["z"], r["name"]))
         if spec.get("pairs"):

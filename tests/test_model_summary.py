@@ -30,7 +30,8 @@ def merged(pages):
 
 
 def test_summary_program_reads_a_model_in_pages(tmp_path):
-    """Mutations: count annotation or view-specific elements, drop a part, lose a page, or read a type as an instance."""
+    """Mutations: count annotation or view-specific elements, drop a part, lose a page, or read a type as an instance.
+    Count a view, a line, an unlocated zone or a category without level or type; count an opening by its own level."""
     standins = (Path(__file__).parent / "summary_standins.cs").read_text(encoding="utf-8")
     compile_standins(tmp_path, PRELUDE + standins.replace("// BODY", model_summary.CODE))
     pages = json.loads((tmp_path / "pages.json").read_text(encoding="utf-8"))
@@ -40,16 +41,18 @@ def test_summary_program_reads_a_model_in_pages(tmp_path):
     assert summary["grids"] == ["A", "B"] and summary["grid_count"] == 2
     categories = {row["category"]: row for row in summary["categories"]}
     assert set(categories) == {"OST_Walls", "OST_Floors", "OST_Rooms", "OST_StructuralColumns", "OST_Doors",
-                               "OST_SWallRectOpening"}
+                               "OST_SWallRectOpening", "OST_Areas"}
     assert categories["OST_Walls"] == dict(category="OST_Walls", count=3, by_level={"L1": 2, "L2": 1},
                                            by_type={"Generic 200": 3})
     assert categories["OST_StructuralColumns"]["by_level"] == {"L2": 1}
+    assert categories["OST_SWallRectOpening"]["by_level"] == {"L1": 1, "L2": 1}
+    assert categories["OST_Areas"]["by_level"] == {"L2": 1}
     assert summary["rooms"] == [dict(number="101", name="Office", level="L1", area_m2=12.5, finish={"floor": "Tile"})]
     assert summary["rooms_by_level"] == {"L1": 1}
     assert summary["walls"] == [dict(level="L1", type="Generic 200", length_mm=8000),
                                 dict(level="L2", type="Generic 200", length_mm=4000)]
     assert summary["floors"] == [dict(level="L1", type="Slab 150", area_m2=20.0)]
-    assert summary["openings"] == {"L2": 1}
+    assert summary["openings"] == {"L1": 1, "L2": 1}
     assert summary["structure"] == [dict(category="OST_StructuralColumns", level="L2", type="Concrete Column: 300x300",
                                          material="Concrete C30", count=1)]
     assert summary["doors_windows"] == [dict(category="OST_Doors", level="L1", type="Single Door: 900x2100", count=2)]

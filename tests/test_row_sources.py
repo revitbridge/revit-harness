@@ -15,7 +15,7 @@ from tests.test_write_code import call, compiling
 pytestmark = pytest.mark.anyio
 ADVICE = ("Do not type element data. Name the source: grids, levels, lines, CAD layers and blocks, regions, room edges, "
           "existing elements, or a table copied as text or given as a file.")
-GUIDE = (ADVICE + " Map its fields to the tool's fields with rows_from. Preview to see the count. "
+GUIDE = (ADVICE + " Map its fields to the tool's fields with rows_from. The write returns the count. "
          "Type rows by hand only for the few elements no source describes.")
 COLUMNS = dict(source="grid_intersections", cross=dict(source="levels", pairs=True),
                map=dict(x="x", y="y", baseLevel="level", top="next_level", label={"value": "KZ"}),
@@ -170,10 +170,11 @@ async def test_regions_interior_points_and_room_preview(server, revit, model):
     vacant = dict(level="L1", has_room=False, point=[2, 1.001], area=100, side_count=4)
     circuits = doc.items["regions"] = [vacant, dict(vacant, point=[3, 1], side_count=5),
                                        dict(vacant, point=[4, -1], has_room=True, area=30)]
-    expected = [dict(x=609.6, y=305.1, area_m2=9.29, has_room=False, side_count=4),
-                dict(x=914.4, y=304.8, area_m2=9.29, has_room=False, side_count=5)]
+    # Task book 29 K2 added region, the interior point as a lookup key.
+    expected = [dict(x=609.6, y=305.1, area_m2=9.29, has_room=False, side_count=4, region="609.6,305.1"),
+                dict(x=914.4, y=304.8, area_m2=9.29, has_room=False, side_count=5, region="914.4,304.8")]
     assert await source(host, source="regions", level="L1") == (expected, {})
-    occupied = dict(x=1219.2, y=-304.8, area_m2=2.79, has_room=True, side_count=4)
+    occupied = dict(x=1219.2, y=-304.8, area_m2=2.79, has_room=True, side_count=4, region="1219.2,-304.8")
     assert await source(host, source="regions", level="L1", phase="Phase A",
                         without_room=False) == ([occupied, *expected], {})
     assert "Phase A" in doc.queries[-1][1]
@@ -186,7 +187,7 @@ async def test_regions_interior_points_and_room_preview(server, revit, model):
         listing = await call(client, "tools", kind="sources", names=["regions"])
         assert "unavailable" not in listing["text"]
         item, = listing["tools"]
-        assert item["fields"] == ["x", "y", "area_m2", "has_room", "side_count"]
+        assert item["fields"] == ["x", "y", "area_m2", "has_room", "side_count", "region"]
         assert item["example"]["tool"] == "create_room"
         preview = await call(client, "call", **item["example"])
         assert preview.get("first") == [dict(x=r["x"], y=r["y"], level_name="L1") for r in expected], preview

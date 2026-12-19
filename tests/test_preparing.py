@@ -196,7 +196,8 @@ async def test_prepare_publishes_without_write_and_reuses_only_with_proof(monito
         result = await call(client, "call", **CALL)
         assert result["execution"]["success"] and len(ran(walls)) == 1
         if proven:
-            assert result["monitor"] == "template_approved" and result["monitor_evidence_id"] == saved["evidence_id"]
+            # Task book 29 K6: the preparation's approval is recorded for the published bytes.
+            assert result["monitor"] == "tool_approved" and result["monitor_evidence_id"] == saved["evidence_id"]
         else:
             assert result["monitor_reviewed"] and len(model.requests) == 2 and len(dry_runs(walls)) == 1
         assert "prepared, never run" not in str(await call(client, "review_tools"))

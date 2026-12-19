@@ -13,6 +13,8 @@ POINT = ("x", "y")
 ENDS = ("start_x", "start_y", "end_x", "end_y")
 LEVELS = {"level", "base", "baselevel", "bottomlevel", "fromlevel", "startlevel", "level1"}
 TOP = {"top", "toplevel", "nextlevel", "tolevel", "endlevel", "level2"}
+# Task book 29: a proposal longer than this share of the typed rows' characters saves the caller nothing.
+SHORTER = 0.6
 
 
 def shape(rows):
@@ -65,6 +67,12 @@ def assign(rows, source, coords, levels):
     return taken
 
 
+def shorter(result, rows):
+    """Proceed with the typed rows unless the proposed call has at most 60% of their characters."""
+    size = len(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
+    return size <= SHORTER * len(json.dumps(rows, ensure_ascii=False, separators=(",", ":")))
+
+
 def label(value):
     return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
 
@@ -102,22 +110,27 @@ def exclusions(source, taken, fields):
             result.setdefault("where", {})[field] = {"in": list(keep)}
             omitted -= outside
     if omitted:
+        if not fields:
+            return None
         result["skip"] = [{k: source[j][k] for k in fields} for j in sorted(omitted)]
     return result
 
 
-def proposal(rows, spec, left, right, coords, levels, integers):
-    if not left or not right or not len(rows)*.9 <= len(left)*len(right) <= 5000:
+def proposal(rows, spec, left, right, coords, levels, integers, taken=None, place=None, prefer=()):
+    """With taken, the caller matched rows to source rows another way, and place gives the mapping that
+    replaces the typed coordinates (which then come from the source, not the typed rows)."""
+    fixed = taken is not None
+    if not left or not right or not (fixed or len(rows)*.9 <= len(left)*len(right)) or len(left)*len(right) > 5000:
         return
     source = [a | b for a in left for b in right]
-    taken = assign(rows, source, coords, levels)
+    taken = dict(taken) if fixed else assign(rows, source, coords, levels)
     if len(taken)*10 < len(rows)*9:
         return
-    mapping = coords | levels
+    mapping = (dict(place) if fixed else dict(coords)) | levels
     # Map nearby millimetres to the caller's integer coordinates explicitly.
     # Leave normal rows_from numeric validation strict.
     for key, field in coords.items():
-        if key in integers and any(source[j][field] != rows[i][key] for j, i in taken.items()):
+        if not fixed and key in integers and any(source[j][field] != rows[i][key] for j, i in taken.items()):
             table = {label(item[field]): round(item[field]) for item in source}
             table.update((label(source[j][field]), rows[i][key]) for j, i in taken.items())
             mapping[key] = {"lookup": {"key": field, "table": table}}
@@ -132,7 +145,7 @@ def proposal(rows, spec, left, right, coords, levels, integers):
             residual.append((target, name, values))
 
     for k in template:
-        if k in mapping:
+        if k in mapping or fixed and k in coords:
             continue
         if k == "set":
             for name, default in template[k].items():
@@ -147,12 +160,19 @@ def proposal(rows, spec, left, right, coords, levels, integers):
         for target, name, values in residual:
             target[name] = {"value": values[sample]}
     generated = row_mapping.combine(query, left, right, [], Counter())
+    if len(generated) != len(source):
+        return
     for j, i in list(taken.items()):
-        if not same_json(generated[j] | {k: rows[i][k] for k in coords if k not in integers}, rows[i]):
+        given = {k: v for k, v in generated[j].items() if not fixed or k not in mapping or k in rows[i]}
+        if not same_json(given | {k: rows[i][k] for k in coords if fixed or k not in integers}, rows[i]):
             del taken[j]
     if not taken:
         return
-    query.update(exclusions(source, taken, [*coords.values(), *levels.values()]))
+    fields = [*coords.values(), *levels.values()] if not fixed else []
+    excluded = exclusions(source, taken, [*prefer, *(f for f in fields if f not in prefer)])
+    if excluded is None:
+        return
+    query.update(excluded)
     matched = set(taken.values())
     plus = [row for i, row in enumerate(rows) if i not in matched]
     if plus:
@@ -161,6 +181,109 @@ def proposal(rows, spec, left, right, coords, levels, integers):
     replay = row_mapping.combine(query, left, right, [], Counter())
     if same_json(replay, [generated[j] for j in sorted(taken)] + plus):
         return query
+
+
+def nearest_regions(rows, regions, coords):
+    """Regions carry an interior point and no outline. A typed room point matches the region whose interior
+    point is nearest, when no other typed point has that region as its nearest and the distance is within
+    the side of a square of the region's area."""
+    kx, ky = (k for k, f in coords.items() if f == "x"), (k for k, f in coords.items() if f == "y")
+    kx, ky = next(kx, None), next(ky, None)
+    if not regions or kx is None or ky is None:
+        return {}
+    best = [min((math.dist((row[kx], row[ky]), (r["x"], r["y"])), j) for j, r in enumerate(regions)) for row in rows]
+    hits = Counter(j for _, j in best)
+    return {j: i for i, (d, j) in enumerate(best)
+            if hits[j] == 1 and d <= math.sqrt(max(regions[j].get("area_m2") or 0, 0)) * 1000}
+
+
+def wall_axes(edges):
+    """Per wall, the unit direction along it and whether that direction is the one in which
+    offset_along_wall grows (known from two edges at different offsets)."""
+    groups = defaultdict(list)
+    for edge in edges:
+        groups[edge["wall_id"]].append(edge)
+    axes = {}
+    for wall, group in groups.items():
+        points = {}
+        for edge in group:
+            points.setdefault(edge["offset_along_wall"], (edge["wall_x"], edge["wall_y"]))
+        if len(points) > 1:
+            (o1, p1), (o2, p2) = min(points.items()), max(points.items())
+            dx, dy = (p2[0] - p1[0]) / (o2 - o1), (p2[1] - p1[1]) / (o2 - o1)
+            if abs(math.hypot(dx, dy) - 1) < .01:  # a straight wall
+                axes[wall] = (dx, dy), True
+            continue
+        edge = group[0]
+        nx, ny = edge["mid_x"] - edge["wall_x"], edge["mid_y"] - edge["wall_y"]
+        size = math.hypot(nx, ny)
+        if size > .5:
+            axes[wall] = (-ny / size, nx / size), False
+    return axes
+
+
+def on_edges(rows, edges, coords):
+    """For each typed point, the edges whose wall it lies on within the edge's extent, with the signed
+    distance from the edge's midpoint along the wall and whether that sign is known."""
+    kx, ky = next((k for k, f in coords.items() if f == "x"), None), next((k for k, f in coords.items() if f == "y"), None)
+    axes = wall_axes(edges)
+    found = []
+    for row in rows:
+        hits = []
+        for k, edge in enumerate(edges):
+            if edge["wall_id"] not in axes or kx is None:
+                continue
+            (dx, dy), signed = axes[edge["wall_id"]]
+            px, py = row[kx] - edge["wall_x"], row[ky] - edge["wall_y"]
+            along, across = px * dx + py * dy, abs(px * dy - py * dx)
+            half = math.hypot(edge["mid_x"] - edge["wall_x"], edge["mid_y"] - edge["wall_y"])
+            if across <= half + 1 and abs(along) <= edge["length"] / 2 + 1:
+                hits.append((k, along, signed))
+        found.append(hits)
+    return found
+
+
+def edge_choice(rows, edges, found):
+    """One where condition on neighbour_name, room_number or exterior (or none) that keeps exactly one
+    edge per matched row and no other edge."""
+    conditions = [None]
+    for field in ("neighbour_name", "room_number"):
+        values = dict.fromkeys(edges[k][field] for hits in found for k, _, _ in hits if edges[k][field] is not None)
+        conditions += [(field, value) for value in values]
+    conditions += [("exterior", True), ("exterior", False)]
+    for condition in conditions:
+        keep = {k for k, edge in enumerate(edges) if condition is None or edge[condition[0]] == condition[1]}
+        chosen = {}
+        for i, hits in enumerate(found):
+            inside = [hit for hit in hits if hit[0] in keep]
+            if len(inside) > 1 or inside and inside[0][0] in chosen:
+                break
+            if inside:
+                chosen[inside[0][0]] = (i, inside[0][1], inside[0][2])
+        else:
+            if chosen and set(chosen) == keep:
+                return condition, chosen
+
+
+def whole_spans(rows, crossings, coords):
+    """Walls whose two ends are crossings on one grid: that grid and the two end grids. None otherwise."""
+    names = {f: k for k, f in coords.items()}
+    walls, ends = set(), set()
+    for row in rows:
+        pairs = []
+        for end in ("start", "end"):
+            x, y = row[names[end + "_x"]], row[names[end + "_y"]]
+            hit = [c for c in crossings if abs(c["x"] - x) <= 1 and abs(c["y"] - y) <= 1]
+            if len(hit) != 1:
+                return None
+            pairs.append({hit[0]["grid_a"], hit[0]["grid_b"]})
+        common = pairs[0] & pairs[1]
+        if len(common) != 1:
+            return None
+        wall, = common
+        walls.add(wall)
+        ends |= (pairs[0] | pairs[1]) - {wall}
+    return walls, ends
 
 
 class SourceCache:
@@ -201,15 +324,15 @@ class SourceCache:
             return await asyncio.to_thread(row_sources.collect, spec, cached[0], Counter())
         return []
 
-    async def match(self, rows, stamp, integers):
+    async def match(self, rows, stamp, integers, kind="", params=()):
         if not stamp or not (fields := shape(rows)):
             return
         clock = current().clock.monotonic
         start = clock()
         try:
             async with asyncio.timeout(.5), self.lock:
-                result = await self.find(rows, stamp, *fields, integers)
-                if result:
+                result = await self.find(rows, stamp, *fields, integers, kind, set(params))
+                if result and shorter(result, rows):
                     await source_reads.check_stamp(stamp)
                     if clock() - start <= .5:
                         return result
@@ -217,7 +340,70 @@ class SourceCache:
             # This optional check must never make a valid typed table depend on a reader.
             return
 
-    async def find(self, rows, stamp, coords, levels, integers):
+    async def find(self, rows, stamp, coords, levels, integers, kind="", params=frozenset()):
+        result = await self.find_equal(rows, stamp, coords, levels, integers)
+        if result or levels and any(r[k] != rows[0][k] for k in levels for r in rows):
+            return result
+        base = next((rows[0][k] for k, field in levels.items() if field == "level"), None)
+        if len(coords) == 4:
+            return await self.find_span(rows, stamp, coords)
+        if kind == "OST_Rooms" and base:
+            regions = await self.read(dict(source="regions", level=base), stamp)
+            taken = await asyncio.to_thread(nearest_regions, rows, regions, coords)
+            place = {k: f for k, f in coords.items()}
+            return await asyncio.to_thread(proposal, rows, dict(source="regions", level=base), regions, [{}],
+                                           coords, {}, integers, taken, place, ("x", "y"))
+        if kind in ("OST_Doors", "OST_Windows"):
+            spec = dict(source="room_edges", **({"level": base} if base else {}))
+            edges = await self.read(spec, stamp)
+            found = await asyncio.to_thread(on_edges, rows, edges, coords)
+            if not (picked := edge_choice(rows, edges, found)):
+                return None
+            condition, chosen = picked
+            if condition:
+                spec["where"] = {condition[0]: {"eq": condition[1]}}
+                kept = [k for k, edge in enumerate(edges) if edge[condition[0]] == condition[1]]
+            else:
+                kept = list(range(len(edges)))
+            index = {k: n for n, k in enumerate(kept)}
+            taken = {index[k]: i for k, (i, _, _) in chosen.items()}
+            kx = next(k for k, f in coords.items() if f == "x")
+            ky = next(k for k, f in coords.items() if f == "y")
+            if all(abs(along) <= 1 for _, along, _ in chosen.values()):
+                place = {kx: "wall_x", ky: "wall_y"}
+            elif {"wall_id", "offset_along_wall"} <= params and all(signed for _, _, signed in chosen.values()):
+                shifts = [round(along, 1) for _, along, _ in chosen.values()]
+                if len(set(shifts)) == 1:
+                    # The same distance from each edge's midpoint along its wall.
+                    offset = {"add": ["offset_along_wall", shifts[0]]}
+                else:
+                    table = {}
+                    for k, (_, along, _) in chosen.items():
+                        value = round(edges[k]["offset_along_wall"] + along, 1)
+                        if table.setdefault(label(edges[k]["wall_id"]), value) != value:
+                            return None  # two openings on one wall at different distances stay typed
+                    offset = {"lookup": {"key": "wall_id", "table": table}}
+                place = {"wall_id": "wall_id", "offset_along_wall": offset}
+            else:
+                return None
+            return await asyncio.to_thread(proposal, rows, spec, [edges[k] for k in kept], [{}], coords, {},
+                                           integers, taken, place)
+
+    async def find_span(self, rows, stamp, coords):
+        """A wall from crossing to crossing along one grid is a whole span of grid_segments read over that
+        grid and the grids at its two ends."""
+        crossings = await self.read(dict(source="grid_intersections"), stamp)
+        spans = await asyncio.to_thread(whole_spans, rows, crossings, coords)
+        if not spans:
+            return None
+        walls, ends = spans
+        spec = dict(source="grid_segments", grids=sorted(walls | ends))
+        left = [dict(item) for item in await self.read(spec, stamp)]
+        spec["where"] = {"grid": {"in": sorted(walls)}}
+        left = [item for item in left if item["grid"] in walls]
+        return await asyncio.to_thread(proposal, rows, spec, left, [{}], coords, {}, set())
+
+    async def find_equal(self, rows, stamp, coords, levels, integers):
         varying = {k: f for k, f in levels.items() if any(r[k] != rows[0][k] for r in rows)}
         cross, right = {}, [{}]
         if varying and len(coords) != 1:

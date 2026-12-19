@@ -10,7 +10,9 @@ var first = doc.Rooms[0];
 var expected = new Dictionary<string, object> {
     {"编号","101"}, {"名称","办公室"}, {"楼板面层","地毯"}, {"ROOM_NUMBER","101"},
     {"Height",10.0}, {"Ratio",3.14}, {"Seats",5}, {"Enabled",1},
-    {"Type",new ElementId(1)}, {"Level",new ElementId(2)}, {"Finish",new ElementId(3)}
+    {"Type",new ElementId(1)}, {"Level",new ElementId(2)}, {"Finish",new ElementId(3)},
+    {"STRUCTURAL_MATERIAL_PARAM",new ElementId(3)}, {"INSTANCE_SILL_HEIGHT_PARAM",900 / 304.8},
+    {"ROOM_FINISH_FLOOR","Tile"}
 };
 foreach (var pair in expected)
     if (!Equals(first.P[pair.Key].Value, pair.Value)) throw new Exception(pair.Key);
@@ -22,7 +24,7 @@ static class Runner {
     }
 }
 record ElementId(long Value);
-enum BuiltInParameter { ROOM_NAME, ROOM_NUMBER }
+enum BuiltInParameter { ROOM_NAME, ROOM_NUMBER, STRUCTURAL_MATERIAL_PARAM, INSTANCE_SILL_HEIGHT_PARAM, ROOM_FINISH_FLOOR }
 enum BuiltInCategory { OST_Rooms }
 enum StorageType { String, Integer, Double, ElementId }
 enum SpecTypeId { Length, Number }
@@ -34,10 +36,10 @@ class Parameter {
     public string Key;
     public bool IsReadOnly => Key == "locked";
     public bool HasValue => Value != null;
-    public Definition Definition => new(Key == "Height" ? SpecTypeId.Length : SpecTypeId.Number);
+    public Definition Definition => new(Key is "Height" or "INSTANCE_SILL_HEIGHT_PARAM" ? SpecTypeId.Length : SpecTypeId.Number);
     public StorageType StorageType => Key switch {
-        "Type" or "Finish" or "Level" => StorageType.ElementId,
-        "Height" or "Ratio" or "drift" => StorageType.Double,
+        "Type" or "Finish" or "Level" or "STRUCTURAL_MATERIAL_PARAM" => StorageType.ElementId,
+        "Height" or "Ratio" or "drift" or "INSTANCE_SILL_HEIGHT_PARAM" => StorageType.Double,
         "Seats" or "Enabled" => StorageType.Integer, _ => StorageType.String };
     public bool Set(string x) { Value = x; return true; }
     public bool Set(int x) { Value = x; return true; }
@@ -46,7 +48,8 @@ class Parameter {
     public string AsString() => (string)Value;
     public double AsDouble() => (double)Value + (Key == "drift" ? 0.000002 : 0.0000005);
     public int AsInteger() => (int)Value;
-    public ElementId AsElementId() => (ElementId)Value;
+    // Like Revit before regeneration: a material set in this transaction reads back the old ID.
+    public ElementId AsElementId() => Key == "STRUCTURAL_MATERIAL_PARAM" ? new ElementId(-1) : (ElementId)Value;
 }
 class Document {
     public List<Autodesk.Revit.DB.Architecture.Room> Rooms = new();
@@ -73,7 +76,7 @@ class Element {
     public object Location;
     public bool IsValidObject => true;
     public Dictionary<string, Parameter> P = new();
-    public Parameter LookupParameter(string k) => k == "wrong" || k == "ROOM_NUMBER" ? null : Get(k);
+    public Parameter LookupParameter(string k) => k == "wrong" || Enum.IsDefined(typeof(BuiltInParameter), k) ? null : Get(k);
     public Parameter get_Parameter(BuiltInParameter b) => Get(b.ToString());
     Parameter Get(string k) => P.TryGetValue(k,out var p) ? p : P[k] = new() { Key=k };
 }

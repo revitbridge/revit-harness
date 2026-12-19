@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from revit_harness import helpers, mcp_server as m, written_code
+from revit_harness import helpers, mcp_server as m, start_pack, written_code
 from tests.fake_model import FAKE_KEY, text_turn, tool_turn
 from tests.test_evolution import install
 from tests.test_mcp_server import LEVEL_FORM, anyio_backend, connect, server
@@ -84,7 +84,8 @@ async def test_advisory_cuts_exact_mixed_lookups_and_limits(server, model, revit
             cut = await call(client, "tools", **{name: prefix + "more"})
             assert cut.pop("cut") is True and cut == good
         assert not model.requests and not revit.requests
-        assert (await call(client, "status"))["guides_read"] == ["reference-geometry"]
+        # The mode answer's start carries the short planning and defaults rules (task book 30 L1).
+        assert (await call(client, "status"))["guides_read"] == sorted(start_pack.SHORT_GUIDES + ("reference-geometry",))
 
 
 @pytest.mark.anyio

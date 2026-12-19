@@ -93,6 +93,7 @@ The suite runs in parallel worker processes. Add `-n 0` to run one test in a sin
 - Load the packaged `guides/<name>.yaml` records at startup. Validate every
   helper reference. Use `harness_tools` with `kind: guides` and `names` to get
   rules and helper signatures. Track full reads in `harness_status.guides_read`.
+  A guide may give one `short` form per rule for `start`. Full reads never include it.
   Use the usual BM25 threshold on trigger phrases to add at most one guide
   to a writer's prompt. The short `defaults` guide has no triggers and is
   available only on request. Keep defaults there and point to them from
@@ -171,22 +172,43 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   body is a rejection (`monitor_rejected`). Never fall back to agent
   review for an oversized card. The monitor has no actions and cannot
   change code or values.
-  Under a wide grant or autonomy, reuse a monitor approval only for a
+  With chat approval, record each monitor approval of a user tool (saved or row function: first run,
+  preparation, replacement, run-first approval) in `approved_tools.json` beside `new_tools.json`, atomically
+  under the registry lock: case-folded name, template and pack file SHA-256, version, exact helper pins,
+  saving build, approving `monitor_evidence_id` and time. A designer's keep or `tools --trust` also counts.
+  With a configured monitor, under a wide grant or autonomy, a single structured call or row table (not a
+  combined `calls` batch) to a user tool whose installed
+  bytes, version and pins equal a record runs like an unattended built-in creating tool, on any connection
+  and in any process: no review, confirmation or grant charge beyond a built-in's. Count it in
+  `builtin_since_review` against the 500-write limit and review the card that would pass it.
+  Record `monitor: "tool_approved"` and the approving evidence ID in the result, ledger, histories and
+  unattended report, and count it in `harness_status.monitor.tool_approved`. Keep `agent:derived` and
+  list `derived_unreviewed`. Row tables need no `expect`. Other structured calls still require it
+  and are reviewed after a failure of this tool on this document or a careful rendering.
+  Review careful code, excluded, hard-to-undo, single-use, unhealthy and hidden tools, personal
+  approvals, batches and every card under `--review-every-call` as before.
+  Review a new function, `replaces`, a background rewrite and changed bytes, pins or version. A token-equal
+  parameterization carries the approval to the published bytes and reports `approval_carried`.
+  Never approve by name alone. A monitor rejection, a table whose rows all fail, `run_differs_from_dry_run`
+  or the designer's discard removes the record. Some failed rows do not. An unreadable or corrupt file
+  approves nothing and is set aside as `.bad` on the next write. The record is not the designer's trust
+  and writes nothing to `kept_tools.json`.
+  For calls no record covers, reuse a monitor approval only for a
   structured call to a user tool. Apart from values marked `derived`,
   pending designer review must be the only reason for care.
   The monitor approved the code, the calling agent owns the values, and
   `expect` checks the outcome.
-  Require the same connection, mode ticket, file digest, version and helper
+  On that path require the same connection, mode ticket, file digest, version and helper
   pins as a monitor-approved run. A verified written run also qualifies
   when the published defaults are token-equal to the approved body and
   parameterization was `applied` or `nothing_to_add`. Require `expect` and no
-  previous failure for this tool on this document. 19 calls in a row may
+  previous failure for this tool on this document. There 19 calls in a row may
   skip; the twentieth is reviewed and resets the count. Rejection,
-  unavailability or cancellation of a started review revokes approval
+  unavailability or cancellation of a started review revokes connection approval
   for every user tool on the card and blocks its code from run-first.
   Apply the same revocation and rejection counts when a question with
   blocking grounds becomes a rejection.
-  Review derived writes before execution except on approved templates and
+  Review derived writes before execution except on approved templates, approved tools and
   unattended built-in creating tools. Review excluded or hard-to-undo tools and
   code that may delete, call indirectly or keep running before execution.
   Skip a batch review only if every entry qualifies. Keep the approval identity and charge
@@ -407,6 +429,10 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Give a hint or repair only the reported caller tokens, repeat checks once and review and store the corrected source.
   Repair room finish names to ROOM_FINISH_{FLOOR,WALL,CEILING,BASE}, wrapper document.NewOpening to document.Create.NewOpening
   and FailureMessage.DescriptionText to GetDescriptionText(). Give hints for other opening receivers, Family.FamilyManager and Warning.
+  Hint get_BoundingBox(view) for BoundingBox[view] (CS1546) and getBoundingBox (CS0122).
+  With chat approval, `api_hints.token_hints` adds a reply `hint`, never a refusal, at most once per rule per connection.
+  Code that creates an element and reads its bounding box, or reads a value after Regenerate, hears that fixed row
+  checks decide creation and that a set reads its old value until regeneration. Code reading a room's Name hears to use ROOM_NAME.
   Report `auto_fixed` on success or the original code and both diagnostic lists on recompile failure.
   Personal approval and per-tool grants still allow omitted expectations.
   Show 1-12 expected category changes for chat `harness_code`, otherwise 1-5 (`added`, `deleted` or `unchanged: true`)
@@ -488,7 +514,7 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   For `regions`, read PlanCircuit interior points on the named level and phase (default last) in that callback.
   Skip occupied circuits unless `without_room: false` and count missing points under `no_point`.
   Sort by Y then X rounded to 1 mm and return X and Y to 0.1 mm, area in square metres to two decimals,
-  room occupancy and side count. Never create a room to read a circuit.
+  room occupancy, side count and `region` (the point as x,y text). Never create a room to read a circuit.
   Read linked and imported CAD through `lines` and `cad_blocks`. Never send raster images or PDFs to a model for rows.
   A future recogniser must store primitives (grid positions, line segments, block positions) as a `table`
   for one designer review before deriving everything else through these sources and mappings.
@@ -499,6 +525,10 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Validate where operators and operands even on null fields. Only not_in matches a null field.
   Map a field or use value, mid, add, concat or lookup. In concat use field names and literal separators.
   Preview counts, up to three count_by fields, end samples and skipped counts without review or writes.
+  A row write reply carries `rows_sample` with the first and last row, so no preview is needed for the count.
+  When a second named storey repeats the same table over the same source, add `next` advice once per tool
+  and source to cross the levels source in adjacent pairs. `use_source` without cross says the same.
+  This advice never refuses.
   Count the final rows by source or mapped tool fields, preferring tool fields for shared names.
   Count missing source values on plus rows as null and list both field sets for unknown names.
   Cache 16 tickets per connection. Bind the exact rows to the input, watcher, document and change sequence.
@@ -510,6 +540,13 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Ignore case, underscores and trailing mm. Try start/end XY, XY numbered 1/2 or 0/1, XY, mid XY, then elevation.
   Match segments against grid spans then model, detail and room separation lines, points against grid crossings,
   first base level regions then room edge midpoints, and elevations against levels.
+  Then, on one level, match a room point to the region whose interior point is nearest when no other row picks it
+  and it lies within the side of a square of the region's area. Take x and y from the region and other values by lookup.
+  Match a door or window point on a room edge's wall within the edge's extent. Map wall_x and wall_y at the midpoint,
+  else wall_id and offset_along_wall (an add for one shared shift, else a lookup by wall) for built-ins with those fields.
+  Add one where on neighbour_name, room_number or exterior that keeps exactly the matched edges.
+  A wall from crossing to crossing along one grid reads grid_segments over that grid and its end grids with a where on grid.
+  Otherwise keep typed rows. Keep them too when the proposal has more than 60% of their characters.
   Strip trailing name for string levels (level/base/baseLevel/bottomLevel/fromLevel/startLevel/level1
   and top/topLevel/nextLevel/toLevel/endLevel/level2). Cross geometry with levels when these vary,
   using adjacent pairs when both roles vary. Require exact varying level names and at most 1 mm per coordinate.
@@ -529,6 +566,16 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Save a checked function as pending after at least one success. Use `replaces` for changed code of the same shape.
   The monitor reviews a new user function once per identity on the connection for the five grounds.
   Built-in tables bypass review and the built-in skip limit. Fixed checks alone decide the result.
+  Before compiling or reviewing a `harness_code` row function, return 422 `use_builtin` when `builtin_rows`
+  finds from the creation call one kind in `BUILTIN_FOR` and nothing in `cannot` that the built-in cannot take.
+  Reply with the built-in's typed fields and units, a filled call mapping parameters to fields by name, the
+  per-row `set` and the words "this built-in takes the same rows". Run nothing.
+  `own_function_reason` (30 characters or more) proceeds and stays on the report row and in the monitor brief.
+  `ensure_material`, `ensure_family_type` and `ensure_layered_type` are harness row tools with fixed code
+  and verifiers, listed and reserved with the built-ins. A row naming an existing element is listed under `existing`.
+  With chat approval, a plain `harness_tools` list starts with one `creating` line per creating tool.
+  Creating built-in rows carry `rows: true`, `creates` and the row fields, and full descriptions name common `set` parameters.
+  Skip readback for a set ElementId reference. Beam rows without elevation use the level's ProjectElevation.
   Generate a method and a sealed row class beside Execute in the add-in wrapper. Use a typed List and
   one SubTransaction per row. Roll back exceptions and failed IsCreated or Verify checks inside the loop.
   Apply optional row `set` values to the returned element or ID before Verify, using LookupParameter then BuiltInParameter.
@@ -537,13 +584,20 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   A verifier must not depend on derived data that stays null until the document regenerates. The row loop does not
   regenerate, and never regenerate only to verify. The built-in grid verifier checks the name and checks the ends
   only when Revit reports a curve.
+  After a user function's verifier, check by kind from stored instance parameters. For a column or wall with a
+  top level field in the row and on the element, top and base offsets equal the row's fields (typed matcher
+  names, `unit` honoured) or 0. For a door
+  or window, the sill height equals the row's when given. Skip without a recognisable field, for a value the
+  row's `set` gives and for a missing parameter. A mismatch fails the row as `verify` and names the parameter,
+  the actual and the expected millimetres. Beams are not checked: their end elevations need regeneration.
   Memoize TypeByName, LevelByName, MaterialByName and TypeOfCategory within each callback.
   Bridge 0.15.1 has no separate send_code size cap in revit/client.py. The 400,000-byte dry-run limit
   applies to source includes. SocketService.MaxRequestBytes limits a UTF-8 request to 16 MiB.
   Split at row boundaries within the harness budget of 176,000 guarded characters and recheck the document
   between transactions. Merge journals, IDs, notices and zero-based failure indices in order.
   For count_ok require one distinct returned ID per successful row among live journal additions classified by the guarded offsets read.
-  Use categories for reporting, retaining the same-category fallback for opaque returns and all returned IDs for array creators.
+  Use categories for reporting, retaining the same-category fallback for opaque returns.
+  For built-in array creators, looped or run per entry, require every returned ID among live additions and at least one per successful row.
   Bridge 0.15.1 journals IDs only. Mirror dry-run by_category keys (types), (none), (other) and BuiltInCategory names,
   keeping room points when Rotation is unsupported and type categories when known.
   Ignore dependants. Return done for five passes, partial for rows_ok alone failing, and check otherwise.
@@ -579,6 +633,9 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   For each complete slice report unique `added`, `touched`, `moved` and `removed` counts in
   `classes` and up to 20 moved and 20 removed items in the reply and report row.
   Count unchanged or unknown positions as touched and exclude new IDs from removals.
+  With a complete baseline held, count a deleted ID without a mark that no write of this connection added
+  as `classes.internal`, not as removed, and add one notice that Revit replaced internal elements.
+  Keep a marked or created ID a removal. Without a complete baseline every deletion is a removal.
   After successful code or user tool writes, check the newest 2,000 additions in one guarded offset read.
   For a batch, read once after the last entry, check against all user code and parameter values together
   and put notices on the batch result and the last spent entry's report row.
@@ -907,6 +964,14 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   context IDs, counts, lookup limits and dialog choices. Preserve string
   names. For review require `review_reason` of 20 to 500 characters.
   Accept `reason` as an alias only when both agree if supplied together.
+  With chat approval accept `reason` as `context` on a `harness_call` or `harness_code` write without
+  `abandon` or `repairs`. Drop `expect` from a row write into `ignored`. Default a probe's `task` to its
+  context, else "probe". Accept `const`, `literal`, `constant` and `fixed` for `value` in `rows_from` map
+  and set. Replace a parameter description that fails the English rule with its name and return the text
+  in `source_description`. The tool description keeps the rule. Report each rewrite in `normalized`.
+  A bare map or set word that is no source field gets `did_you_mean` with `{value: word}` and the source
+  `fields`. An `invalid_args` error about one rows, rows_from, map, where, set, cross, join or calls field
+  carries `field`, `expected` and one filled `example`.
 - On each MCP connection let local lookups run concurrently. Queue Revit
   reads and probes in arrival order. Number calls, code and confirmations
   on arrival before creating their worker tasks.
@@ -1078,6 +1143,12 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Omit run-first wording from notices and grant choices with `--review-first`
   or `--review-every-call`.
   The client answers via `harness_mode` with just `mode` and `mode_ticket`.
+  The first settled answer on a connection carries `start`, at most 6,000 characters: one line per creating
+  tool with its row fields, one line per source with arguments and fields, healthy visible saved user tools
+  with description, parameter names and `approved: true` under a recorded approval, the planning and
+  defaults rules in short form, the other guide names and three filled calls. Cut saved tools, then sources,
+  then creating tools, with `<list>_more` and `<list>_page`. Count both guides in `guides_read`.
+  The mode question says so in `next`.
   Record `mode_by: "client"`. Store optional `designer_reply` and `policy`
   redacted, with the reported `shown` flag. Never infer the source of the
   answer or use these fields to decide it. Pending reads, probes, lookups
@@ -1101,7 +1172,7 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   The monitor receives a fixed instruction to judge the change and never
   receives the mode notes. Review the first card and each renewal before execution
   unless run-once code qualifies for measured execution before review.
-  Later cards also allow qualifying built-in creating tools and template reuse.
+  Later cards also allow qualifying built-in creating tools, approved user tools and template reuse.
   The harness owns and checks the built-in code, and the calling agent owns the values.
   Require every entry to use the built-in pack for a name in `CREATING_BUILTINS`
   in `src/revit_harness/mcp_server.py`. Ignore missing packs. User packs with
@@ -1203,7 +1274,7 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   (`allowed`, `why`), `helpers` (`count`, `set`) and `tool_changes`.
   Both include process-wide `monitor` statistics for all attempts
   (`calls`, `approvals`, `rejections`, `questions`, `timeouts`, automatic `reasks`,
-  `trimmed`, `median_ms`, `max_ms`, `skipped`, `builtin`, `after` and `after_rejected`).
+  `trimmed`, `median_ms`, `max_ms`, `skipped`, `builtin`, `tool_approved`, `after` and `after_rejected`).
   Report `enabled`, `disabled_because` when off, the number of runs before
   review (`after`) and counts by `review_first_because` for this connection
   in `harness_status.run_first`.
@@ -1225,6 +1296,9 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   category, level and type, rooms with set finishes, wall lengths, floor areas, openings, structural columns and
   framing by material, door and window sill heights, warnings, and the materials and element types among the
   journal additions of this connection's writes outside tables. An unreadable part is null with a reason.
+  Count in `categories` only Model-category rooms, areas and located elements, never views, materials, element types,
+  view-specific elements or model and sketch lines. Drop a category whose elements have neither a level nor a type.
+  Count openings by the host's level and shaft openings by their base level.
   Cache it by (`watch_id`, `document_id`, `change_seq`) and reread only when the number moved. Cut it to 8,000
   characters beside the brief and full budgets, with 60 room rows and `<list>_more` counts, and page the lists
   with the `summary_*` sections in their own order. `harness_state` shows it from memory while no write has

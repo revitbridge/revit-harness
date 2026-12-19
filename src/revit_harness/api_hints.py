@@ -15,7 +15,11 @@ class Replace:
 
 STRUCTURAL = Replace("StructuralType", "Autodesk.Revit.DB.Structure.StructuralType")
 CAST = "FloorType and WallType are not FamilySymbol. Use TypeByName<FloorType>(document, name)."
+BOX = "In C# read the box with element.get_BoundingBox(view), or get_BoundingBox(null) for the model's box."
 RULES = [
+    # Real compile failures in run 20261218-s1r8: BoundingBox[view] (CS1546) and getBoundingBox (CS0122).
+    ("CS1546", r"\bBoundingBox\b", BOX),
+    ("CS0122", r"\bgetBoundingBox\b", BOX),
     ("CS0122", r"\bStructuralType\b", STRUCTURAL),
     ("CS0246", r"\bStructuralType\b", STRUCTURAL),
     ("CS0246", r"\bRoom\b", Replace("Room", "Autodesk.Revit.DB.Architecture.Room")),
@@ -45,6 +49,62 @@ RULES = [
     ("CS0117", r"\bBuiltInParameter\b.*?\bWALL_BASE_LEVEL_PARAM\b", "Use WALL_BASE_CONSTRAINT."),
     ("CS1061", r"\bPlanarFace\b.*?\bNormal\b", "Use FaceNormal."),
 ]
+
+
+# Known facts for code the calling agent wrote, matched on its code tokens before any check. Each is a
+# hint on the reply, never a refusal, and the host gives each at most once per connection.
+MEASURE = ("Whether a row was created is decided by the fixed checks after each row (IsCreated, Verify, count_ok). "
+           "Geometry need not be measured. A parameter set in this transaction reads back its old value until "
+           "regeneration; the set itself succeeded if Set returned true.")
+ROOM_NAME = "Room.Name includes the number; use the ROOM_NAME parameter for the name alone."
+_CREATES = re.compile(r"\. Create \(|\. Create \. New\w* \(|\bNew(?:FamilyInstance|Room|Opening) \(|\. Duplicate \(")
+_READS = re.compile(r"\b(?:AsDouble|AsString|AsInteger|AsElementId|AsValueString|get_BoundingBox|BoundingBox|Location)\b")
+
+
+def _code_words(code):
+    try:
+        return [code[t.start:t.end] if t.context == CODE else '""'
+                for t in code_literals.tokens(code) if t.context not in code_literals._COMMENTS]
+    except (ValueError, RecursionError):
+        return []
+
+
+def _room_names(words):
+    """A name read of a variable that holds a room: declared Room, cast or made as a room, or a lambda
+    parameter over OfType<Room> or Cast<Room>."""
+    rooms = set()
+    for i, word in enumerate(words[:-2]):
+        if word == "Room" and words[i + 1].isidentifier() and words[i + 2] in ("=", "in", ")", ",", ";"):
+            rooms.add(words[i + 1])
+        if word == "var" and words[i + 1].isidentifier() and words[i + 2] == "=":
+            end = words.index(";", i) if ";" in words[i:] else len(words)
+            text = " ".join(words[i + 3:end])
+            if re.search(r"\bNewRoom \(|\bas Room\b|\( Room \)", text):
+                rooms.add(words[i + 1])
+        if word in ("OfType", "Cast") and words[i + 1:i + 4] == ["<", "Room", ">"]:
+            for j in range(i + 4, min(len(words) - 1, i + 12)):
+                if words[j + 1:j + 2] == ["=>"] and words[j].isidentifier():
+                    rooms.add(words[j])
+                    break
+    return any(word in rooms and words[i + 1:i + 3] == [".", "Name"] and words[i + 3:i + 4] != ["="]
+               for i, word in enumerate(words[:-2]))
+
+
+def token_hints(code):
+    """(rule, text) pairs for the known facts this code runs into. No model."""
+    words = _code_words(code or "")
+    text = " " + " ".join(words) + " "
+    found = []
+    measures = re.search(r"\bget_BoundingBox \(|\bBoundingBox \[", text) and _CREATES.search(text)
+    if regenerate := re.search(r"\bRegenerate \( \)", text):
+        measures = measures or _READS.search(text, regenerate.end())
+    if measures:
+        found.append(("measure", MEASURE))
+    if _room_names(words):
+        found.append(("room_name", ROOM_NAME))
+    if re.search(r"\bBoundingBox \[|\bgetBoundingBox \(", text):
+        found.append(("bounding_box", BOX))
+    return found
 
 
 def action(row):

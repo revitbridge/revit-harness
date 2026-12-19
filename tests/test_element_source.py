@@ -120,7 +120,10 @@ def test_room_set_rollback_and_readback(tmp_path, local):
     method = source.from_pack(local.store.load("create_room"), True)
     values = {"编号": "101", "名称": "办公室", "楼板面层": "地毯", "ROOM_NUMBER": "101",
               "Height": 3048, "Ratio": 3.14, "Seats": 5, "Enabled": True,
-              "Type": {"type": "A"}, "Level": {"level": "L1"}, "Finish": {"material": "Oak"}}
+              "Type": {"type": "A"}, "Level": {"level": "L1"}, "Finish": {"material": "Oak"},
+              # BuiltInParameter names; the material reads back stale until regeneration (task book 29).
+              "STRUCTURAL_MATERIAL_PARAM": {"material": "Oak"}, "INSTANCE_SILL_HEIGHT_PARAM": 900,
+              "ROOM_FINISH_FLOOR": "Tile"}
     rows = [dict(x=i * 100, y=10, level_name="L1", set=setting) for i, setting in
             enumerate([values, {"名称": "bad", "wrong": "x"}, {"locked": 0}, {"drift": 2.5},
                        {"名称": "102", "Height": 3048}])]

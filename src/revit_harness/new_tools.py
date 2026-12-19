@@ -121,7 +121,10 @@ def discard(store, row: dict, *, registry=None, relayed=False) -> str | None:
     if tool_name_problem(name):
         return NOT_DELETED
     with pack_lock(store, name):
-        return _discard_locked(store, row, registry, relayed)
+        refused = _discard_locked(store, row, registry, relayed)
+    if refused is None and registry is not None:
+        registry.approved.revoke(name)  # the designer's discard ends a monitor approval too
+    return refused
 
 
 def _discard_locked(store, row, registry, relayed):
@@ -179,6 +182,8 @@ class NewTools:
         self.file = LockedJsonFile(path if path is not None else default_path())
         self.kept_file = LockedJsonFile(self.file.path.with_name("kept_tools.json"))
         self.single_use_file = LockedJsonFile(self.file.path.with_name("single_use_tools.json"))
+        from revit_harness.approved_tools import FILE_NAME, ApprovedTools
+        self.approved = ApprovedTools(self.file.path.with_name(FILE_NAME))
 
     @staticmethod
     def _rows(document: dict) -> list[dict]:

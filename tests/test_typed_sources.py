@@ -218,7 +218,11 @@ async def test_return_to_unchanged_drawing_reuses_sources(server, revit):
         assert Counter(d for key, _, d, _ in doc.queries if key == "grids") == {"doc-1": 2, "doc-2": 2}
 
 
-async def test_distinct_payloads_with_no_shared_default(server, revit):
+async def test_distinct_payloads_with_no_shared_default(server, revit, monkeypatch):
+    from revit_harness import typed_sources
+    # This proposal is longer than 60% of the typed rows, so task book 29 runs them typed. Lift that
+    # rule here to keep checking how residual values are chosen.
+    monkeypatch.setattr(typed_sources, "SHORTER", 10)
     Drawing(revit)
     host = server()
     # The most frequent values of different fields need not occur together.

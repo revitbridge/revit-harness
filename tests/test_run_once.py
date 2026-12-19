@@ -51,7 +51,7 @@ async def test_run_once_keeps_installed_failure_and_review(monitored, model, lev
         model.turns.append(reply(**APPROVE))
         assert (await call(client, "call", **entry))["monitor_reviewed"]
         failed = await call(client, "call", **dict(entry, expect=LEVEL_DELETED))
-        assert failed["code"] == "expect_mismatch" and failed["monitor"] == "template_approved"
+        assert failed["code"] == "expect_mismatch" and failed["monitor"] == "tool_approved"  # task book 29 K6
         original = host.previous_failures[name, revit.document_id]
         model.turns.extend([reply(**APPROVE), reply(match=None, why="Different action."), reply(**APPROVE)])
         once = await call(client, "code", **dict(ONCE, single_use=True, name="stage_one",

@@ -10,6 +10,8 @@ from revit_harness import code_literals, helpers
 HOSTED = {"create_door", "create_window", "create_door_on_wall", "create_window_on_wall"}
 MULTIPLE = {"create_walls_by_points", "create_pipes_by_points", "create_grids_array"}
 HEADER = "// revit-harness element "
+# Fields a row may omit because the generated code derives them. Single calls keep the pack's rule.
+ROW_OPTIONAL = {"create_beam": {"elevation": "level.ProjectElevation * 304.8"}}
 BOUNDARY = "\n}\nsealed class "
 ENTRY = "return new ElementRun().Run(document, parameters);"
 
@@ -56,6 +58,8 @@ class Method:
     category: str = ""
     pins: dict = field(default_factory=dict)
     returns: str = "object"
+    # A harness row tool reports a row whose target already exists as existing, not failed.
+    existing: bool = False
 
     @property
     def title(self):
@@ -128,7 +132,13 @@ def substitute(body, parameters):
     return "".join(parts) + body[end:]
 
 
-def _typed_builtin(body, params):
+def row_parameters(pack):
+    """A built-in's fields as rows take them."""
+    optional = ROW_OPTIONAL.get(pack.name, {})
+    return [dict(p, default="", required=False) if p["name"] in optional else p for p in pack.parameters]
+
+
+def _typed_builtin(body, params, name=""):
     # Bridge 0.15.1 templates accept text even for typed dimensions. Fold conversions
     # at generation time and retain the pack's own constraints and failure messages.
     body = _rename(body, {camel(p["name"]) for p in params})
@@ -157,6 +167,9 @@ def _typed_builtin(body, params):
         if not re.search(rf"\b{label}\(", rest):
             body = rest
     # The shipped collectors use exact matches (including family-qualified names).
+    for key, fallback in ROW_OPTIONAL.get(name, {}).items():
+        # An omitted beam elevation places the beam at its level, as the level's own elevation.
+        body = body.replace("({%s} / 304.8)" % key, "(({%s} ?? %s) / 304.8)" % (key, fallback))
     body = re.sub(r"new FilteredElementCollector\(document\)\s*\.OfClass\(typeof\((\w+)\)\)"
                   r"(?:\s*\.OfCategory\(BuiltInCategory\.(\w+)\))?\s*\.Cast<\1>\(\)",
                   lambda m: (f"TypesIn<{m[1]}>(BuiltInCategory.{m[2]})" if m[2] else
@@ -184,7 +197,7 @@ def array_method(pack):
 
 def from_pack(pack, builtin):
     body = pack.code_template
-    params = pack.parameters
+    params = row_parameters(pack) if builtin else pack.parameters
     if not body:
         return None
     if not builtin and body.startswith(HEADER):
@@ -202,7 +215,7 @@ def from_pack(pack, builtin):
             return None
         body = body[:receipt.start()] + f"return {target[1]};" + body[receipt.end():]
         returns = "Element"
-    body = _typed_builtin(body, params) if builtin else substitute(body, params)
+    body = _typed_builtin(body, params, pack.name) if builtin else substitute(body, params)
     if body is None:
         return None
     category = (pack.validator or {}).get("category", "") if builtin else ""
@@ -272,6 +285,73 @@ return curve.Distance(new XYZ(p.X, p.Y, curve.GetEndPoint(0).Z)) <= 1.0 / 304.8;
     return ""
 
 
+# Task book 30 L5: fixed checks by kind after a user function's verifier. They read stored instance
+# parameters only, never a bounding box, and never regenerate. Beam end elevations are derived from the
+# curve and stay stale until regeneration, so beams are left out.
+KINDS = {"OST_StructuralColumns": "column", "OST_Columns": "column", "OST_Walls": "wall",
+         "OST_Doors": "opening", "OST_Windows": "opening"}
+TOP_OF = {"column": ("FAMILY_TOP_LEVEL_PARAM", "FAMILY_TOP_LEVEL_OFFSET_PARAM", "FAMILY_BASE_LEVEL_OFFSET_PARAM"),
+          "wall": ("WALL_HEIGHT_TYPE", "WALL_TOP_OFFSET", "WALL_BASE_OFFSET")}
+TOP_LEVEL = {"top", "toplevel", "nextlevel", "tolevel", "endlevel", "level2"}  # typed_sources.TOP
+TOP_OFFSET, BASE_OFFSET, SILL = {"topoffset"}, {"baseoffset", "bottomoffset"}, {"sillheight", "sill"}
+TO_MM = {None: 1.0, "mm": 1.0, "m": 1000.0, "feet": 304.8}
+NUMBERS = ("double", "number", "float", "int", "integer")
+KIND_CHECK = """void KindCheck(Element element, Dictionary<string, object> set, BuiltInParameter key, double expectedMm) {
+    if (set != null && set.ContainsKey(key.ToString())) return;  // the row's set gives it and reads it back
+    var p = element.get_Parameter(key);
+    if (p == null || !p.HasValue || p.StorageType != StorageType.Double) return;
+    double actual = p.AsDouble() * 304.8;
+    if (Math.Abs(actual - expectedMm) > 0.01)
+        throw new InvalidOperationException(key + " is " + Math.Round(actual, 2).ToString(System.Globalization.CultureInfo.InvariantCulture)
+            + " mm, expected " + Math.Round(expectedMm, 2).ToString(System.Globalization.CultureInfo.InvariantCulture) + " mm.");
+}
+bool HasTop(Element element, BuiltInParameter key) {
+    var p = element.get_Parameter(key);
+    var id = p != null && p.HasValue && p.StorageType == StorageType.ElementId ? p.AsElementId() : null;
+    return id != null && id.Value > 0;
+}"""
+
+
+def normal(name):
+    """The typed matcher's field normalisation: no underscores, lower case, no trailing mm."""
+    return name.replace("_", "").lower().removesuffix("mm")
+
+
+def _field(method, names):
+    return next((p for p in method.parameters if normal(p["name"]) in names and p["type"] in NUMBERS), None)
+
+
+def _expected(param):
+    if param is None:
+        return "0"
+    value = "row." + pascal(param["name"])
+    if kind(param).endswith("?"):
+        value = f"({value} ?? 0)"
+    factor = TO_MM.get(param.get("unit"), 1.0)
+    return value if factor == 1.0 else f"{value} * {factor!r}"
+
+
+def kind_checks(method):
+    """C# that fails a row whose created element disagrees with the row's offsets or sill, or ""."""
+    if method.builtin:
+        return ""
+    from revit_harness.builtin_rows import created_category
+    kind = KINDS.get(method.category or created_category(method.body, method.name) or "")
+    if kind == "opening":
+        sill = _field(method, SILL)
+        return f"KindCheck(element, row.Set, BuiltInParameter.INSTANCE_SILL_HEIGHT_PARAM, {_expected(sill)});" if sill else ""
+    if kind not in TOP_OF:
+        return ""
+    if not any(normal(p["name"]).removesuffix("name") in TOP_LEVEL for p in method.parameters):
+        return ""  # offsets are checked only with a top level in the row
+    top, base = _field(method, TOP_OFFSET), _field(method, BASE_OFFSET)
+    has, top_key, base_key = TOP_OF[kind]
+    return (f"if (HasTop(element, BuiltInParameter.{has})) {{\n"
+            f"                KindCheck(element, row.Set, BuiltInParameter.{top_key}, {_expected(top)});\n"
+            f"                KindCheck(element, row.Set, BuiltInParameter.{base_key}, {_expected(base)});\n"
+            "            }")
+
+
 # Each invocation makes one instance. Nothing here escapes the callback.
 CACHE = """readonly Dictionary<object, object> lookups = new Dictionary<object, object>();
 T Memo<T>(object key, Func<T> read) {
@@ -326,12 +406,14 @@ SET_VALUES = """void ApplyValues(Element target, Dictionary<string, object> valu
                     ? UnitUtils.ConvertToInternalUnits(number, UnitTypeId.Millimeters) : number;
                 accepted = verify ? Math.Abs(p.AsDouble() - value) <= 1e-6 : p.Set(value);
             } else if (p.StorageType == StorageType.ElementId && pair.Value is KeyValuePair<string,string> reference) {
+                // Revit can report the previous ID until the document regenerates. Set returning true proves it.
+                if (verify) continue;
                 Element found;
                 if (reference.Key == "type") found = TypeByName<ElementType>(document, reference.Value);
                 else if (reference.Key == "level") found = LevelByName(document, reference.Value);
                 else found = MaterialByName(document, reference.Value);
                 if (found == null) throw new InvalidOperationException("No such " + reference.Key + ": " + reference.Value);
-                accepted = verify ? found.Id.Equals(p.AsElementId()) : p.Set(found.Id);
+                accepted = p.Set(found.Id);
             } else throw new InvalidOperationException("Wrong value type.");
             if (!accepted) throw new InvalidOperationException(verify ? "Readback mismatch." : "Value refused.");
         } catch (Exception ex) {
@@ -466,7 +548,14 @@ if (rows.Any(item => item.WallId == 0))
         methods += f"\nbool Verify({row} row, Element element) {{\n{method.verify}\n}}"
         verify = """check = "verify";
             if (element == null || !Verify(row, element)) throw new InvalidOperationException("Verification failed.");"""
+    if checks := kind_checks(method):
+        functions.append(KIND_CHECK)
+        verify += """
+            check = "verify";
+            if (element != null) %s""" % checks
     loop = LOOP.replace("// host", host).replace("// create", CREATE_GROUP if multiple else CREATE_ONE)
+    if method.existing:
+        loop = loop.replace('{ "no_host", "ambiguous_host" }', '{ "no_host", "ambiguous_host", "exists" }')
     loop = loop.replace("// group", "List<Element> group = null;" if multiple else "")
     loop = loop.replace("// record", "created.AddRange(group.Select(item => item.Id.Value));" if multiple
                         else "created.Add(element.Id.Value);")

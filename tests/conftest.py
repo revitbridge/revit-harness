@@ -27,6 +27,17 @@ def saving_cards(monkeypatch):
     monkeypatch.setattr(MCPHost, "runs_once", lambda self, replaces, prepare=False: False)
 
 
+@pytest.fixture
+def no_durable_approvals(monkeypatch):
+    """Keep the connection-local template reuse and run-first paths under test (task book 29 K6).
+
+    A durable approval of the same bytes now runs a user tool like a built-in. These scenarios test
+    the paths kept for calls the durable record does not cover, so they record no durable approval.
+    """
+    from revit_harness.mcp_server import MCPHost
+    monkeypatch.setattr(MCPHost, "approve_tool", lambda self, name, evidence, file_sha256=None: None)
+
+
 def _saved_user_path():
     """The user's PATH as Windows keeps it for new processes; None where there is no such store."""
     if sys.platform != "win32":
