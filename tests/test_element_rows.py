@@ -263,6 +263,74 @@ async def test_placeholder_table_and_card_size(monitored, revit, model):
         assert repeat["state"] == "done" and len(model.requests) == 1
 
 
+@pytest.mark.parametrize("category,observed,n", [
+    ("OST_Walls", "(types)", 4), ("OST_Rooms", "(none)", 44), ("OST_Rooms", "(other)", 44),
+    ("OST_Rooms", "OST_Rooms", 44),
+    ("OST_Walls", "OST_Walls", 4),
+])
+async def test_returned_ids_count_without_dependants(server, revit, category, observed, n):
+    doc = Rows(revit)
+    doc.category = category
+    dependants = ["(none)", "(other)"] if n == 44 else [observed]*n
+    doc.edit(added=[[900+i, key, "dependant", None] for i, key in enumerate(dependants)])
+    handle = revit.handler
+
+    def respond(request):
+        if "harnessPositions" in request.get("params", {}).get("code", ""):
+            for row in doc.current.values():
+                if 41 < row[0] < 900:
+                    row[1] = observed
+        return handle(request)
+
+    revit.handler = respond
+    body = {"(types)": "return ((WallType)document.GetElement(new ElementId(42L))).Duplicate(height.ToString());",
+            "OST_Walls": "return Wall.Create(document, curve, level.Id, false);"
+            }.get(observed, "return document.Create.NewRoom(level, new UV(height, 0));")
+    async with connect(server(), accepting([])) as client:
+        result = await call(client, "code", **dict(LEVEL, code=body, rows=[dict(height=i) for i in range(n)]))
+        assert result.get("state") == "done" and result["count_ok"], result
+        assert result["counts"] == {category: n} and len(result["ids"]) == n
+        assert result["classes"]["added"] == n + len(doc.new)
+        read = next(r[1] for r in doc.reads if r[0] == "positions")
+        assert '"(types)"' in read and "e == null || e is ElementType" not in read
+        assert "catch (Autodesk.Revit.Exceptions.InvalidOperationException)" in read
+
+
+@pytest.mark.parametrize("created", [[42, 42], [42, 44], [41, 42]])
+async def test_equal_category_count_cannot_hide_wrong_ids(server, revit, created):
+    doc = Rows(revit)
+    handle = revit.handler
+
+    def respond(request):
+        reply = handle(request)
+        if "new List<CreateWallRow>" in request.get("params", {}).get("code", ""):
+            return revit.code_result(request["id"], dict(created=created, category=doc.category, failed=[]))
+        return reply
+
+    revit.handler = respond
+    async with connect(server(), accepting([])) as client:
+        result = await call(client, "call", tool="create_wall", rows=ROWS[:2])
+        assert result["state"] == "check" and not result["count_ok"]
+
+
+async def test_mixed_type_category_totals(server, revit):
+    doc = Rows(revit)
+    handle = revit.handler
+
+    def respond(request):
+        if "harnessPositions" in request.get("params", {}).get("code", ""):
+            for i, category in enumerate(("OST_Walls", "OST_Floors")):
+                doc.current[42+i] = [42+i, "(types)", category, None]
+        return handle(request)
+
+    revit.handler = respond
+    async with connect(server(), accepting([])) as client:
+        result = await call(client, "code", **dict(LEVEL, rows=[dict(height=1), dict(height=2)]))
+        assert result["count_ok"] and result["counts"] == {"OST_Walls": 1, "OST_Floors": 1}
+        totals = (await call(client, "status"))["built"]["totals"]
+        assert totals["OST_Floors"]["created"] == totals["OST_Walls"]["created"] == 1
+
+
 async def test_object_result_uses_journal_ids_and_pinned_category(server, revit):
     doc = Rows(revit)
     doc.category = "OST_Levels"

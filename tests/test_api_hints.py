@@ -45,6 +45,39 @@ def diagnostic(body, name, code, message=None):
     return dict(id=code, severity="error", message=message, line=before.count("\n") + 1, column=column)
 
 
+@pytest.mark.parametrize("owner,token,expression,replacement", [
+    *[("BuiltInParameter", f"ROOM_{part}_FINISH", f"BuiltInParameter.ROOM_{part}_FINISH",
+       f"ROOM_FINISH_{part}") for part in ("FLOOR", "WALL", "CEILING", "BASE")],
+    ("Document", "NewOpening", "document.NewOpening(w, a, b)", "Create.NewOpening"),
+    ("FailureMessage", "DescriptionText", "warning.DescriptionText", "GetDescriptionText()"),
+])
+async def test_room_opening_warning_repairs(server, revit, owner, token, expression, replacement):
+    code = "CS0117" if owner == "BuiltInParameter" else "CS1061"
+    body = f'// {token}\nvar literal = "{token}"; return {expression};'
+    fixed = body.replace(expression, expression.replace(token, replacement))
+    message = f"'{owner}' does not contain a definition for '{token}'"
+    calls = compiler(revit, lambda src: [] if src == fixed else [diagnostic(src, token, code, message)])
+    async with connect(server()) as client:
+        result = await call(client, "code", probe=True, task="Inspect", code=body)
+        assert calls == [body, fixed] and replacement in str(result["auto_fixed"])
+
+
+@pytest.mark.parametrize("code,token,body,message,hint", [
+    ("CS1061", "FamilyManager", "return family.FamilyManager;",
+     "'Family' does not contain a definition for 'FamilyManager'", "Document.FamilyManager"),
+    ("CS0246", "Warning", "return typeof(Warning);",
+     "The type or namespace name 'Warning' could not be found (are you missing a using directive or an assembly reference?)",
+     "document.GetWarnings()"),
+    ("CS1061", "NewOpening", "return other.document.NewOpening(w, a, b);",
+     "'Document' does not contain a definition for 'NewOpening'", "document.Create.NewOpening"),
+])
+async def test_family_warning_and_nonwrapper_hints(server, revit, code, token, body, message, hint):
+    calls = compiler(revit, lambda src: [diagnostic(src, token, code, message)])
+    async with connect(server()) as client:
+        result = await call(client, "code", probe=True, task="Inspect", code=body)
+        assert calls == [body] and hint in result["errors"][0]["diagnostics"][0]["hint"]
+
+
 @pytest.mark.parametrize("probe", [False, True])
 @pytest.mark.parametrize("code,token,new", REPAIRS)
 async def test_repair_reported_token(server, revit, code, token, new, probe):

@@ -36,7 +36,7 @@ def before_t72(tools):
     if "harness_mode" in by_name:
         status = by_name["harness_status"]
         fields = status.input_schema["properties"]
-        names = ["tools", "pending_reviews", "repairs", "journal", "history"]
+        names = ["tools", "pending_reviews", "repairs", "journal", "history", "built"]
         assert fields.pop("section")["enum"] == names
         assert fields.pop("offset")["minimum"] == 0
         limit = fields.pop("limit")
@@ -44,6 +44,7 @@ def before_t72(tools):
         assert "section" in fields["report"]["description"]
         fields["report"] = old["harness_status"]["properties"]["report"]
         props = status.output_schema["properties"]
+        assert props.pop("built")["type"] == "object"
         assert props.pop("sections")["additionalProperties"]["properties"]["newest"]["maxItems"] == 5
         assert props.pop("totals")["type"] == "object"
         page = status.output_schema["oneOf"].pop()
@@ -66,6 +67,11 @@ def before_t72(tools):
                 assert output[key]["type"] == ["object", "array"]
             if name != "harness_confirm":
                 fields = item.input_schema["properties"]
+                assert fields.pop("typed_rows_reason")["minLength"] == 20
+                assert output.pop("rows_from")["type"] == "object"
+                if name == "harness_code":
+                    assert fields.pop("verify_anyway")["type"] == "boolean"
+                    assert output.pop("built")["type"] == "object"
                 assert fields.pop("preview")["type"] == "boolean"
                 assert fields.pop("rows_ticket")["type"] == "string"
                 assert fields.pop("count_by")["maxItems"] == 3

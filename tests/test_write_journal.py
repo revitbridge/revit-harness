@@ -595,12 +595,15 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 enum CategoryType { Model, Annotation }
-enum BuiltInCategory { OST_Walls, OST_StructuralColumns, OST_Columns }
+namespace Autodesk.Revit.Exceptions { class InvalidOperationException : Exception {} }
+enum BuiltInCategory { OST_Walls, OST_StructuralColumns, OST_Columns, OST_Rooms }
 enum BuiltInParameter { WALL_BASE_OFFSET, FAMILY_BASE_LEVEL_OFFSET_PARAM, WALL_HEIGHT_TYPE,
                         FAMILY_TOP_LEVEL_PARAM, WALL_TOP_OFFSET, FAMILY_TOP_LEVEL_OFFSET_PARAM }
 record ElementId(long Value);
 record XYZ(double X, double Y, double Z);
-record LocationPoint(XYZ Point, double Rotation);
+record LocationPoint(XYZ Point, double Angle) {
+    public double Rotation => double.IsNaN(Angle) ? throw new Autodesk.Revit.Exceptions.InvalidOperationException() : Angle;
+}
 record LocationCurve(Curve Curve);
 class Curve {
     public bool IsBound => true;
@@ -648,18 +651,24 @@ class Test {
             new ElementType { Id = new ElementId(4), Location = point },
             new Element { Id = new ElementId(5), Location = point, ViewSpecific = true },
             new Element { Id = new ElementId(6), Location = point, Category = new Category {
-                CategoryType = CategoryType.Annotation } }
+                CategoryType = CategoryType.Annotation } },
+            new Element { Id = new ElementId(7), Location = new LocationPoint(point.Point, double.NaN),
+                Category = new Category { Id = new ElementId(3) } },
+            new Element { Id = new ElementId(8), Category = null },
+            new Element { Id = new ElementId(9), Category = new Category { Id = new ElementId(999) } }
         };
         var guard = doc.GetHashCode().ToString();
         dynamic baseline = Baseline(doc, new object[] { guard });
         List<object[]> rows = baseline.Value;
-        if (rows.Count != 2 || (string)rows[0][3] != "C:0,0,305/3048,0,305@7"
+        if (rows.Count != 3 || (string)rows[0][3] != "C:0,0,305/3048,0,305@7"
                 || (string)rows[1][3] != "P:-305,457,0/0@7") throw new Exception((string)rows[1][3]);
         doc[1].LevelId = new ElementId(8);
         doc[1].Location = new LocationPoint(point.Point, Math.PI);
-        dynamic follow = Follow(doc, new object[] { 1, 2, 3, guard });
+        dynamic follow = Follow(doc, new object[] { 1, 2, 3, 4, 7, 8, 9, guard });
         rows = follow.Value.positions;
-        if (rows.Count != 2 || (string)rows[0][3] != "P:-305,457,0/3.141593@8" || rows[1][3] != null
+        if (rows.Count != 6 || (string)rows[0][3] != "P:-305,457,0/3.141593@8" || rows[1][3] != null
+                || (string)rows[3][1] != "OST_Rooms" || (string)rows[4][1] != "(none)" || (string)rows[5][1] != "(other)"
+                || (string)rows[2][1] != "(types)" || (string)rows[3][3] != "P:-305,457,0/?@7"
                 || follow.Value.offsets.Count != 1) throw new Exception();
         dynamic wrong = Follow(doc, new object[] { 1, 999, "other" });
         if (!wrong.Changed) throw new Exception();

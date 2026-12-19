@@ -1,18 +1,18 @@
 name: planning
 version: 1
-summary: Plan repeated work and prepare tools early.
+summary: Plan repeated work.
 when: []
 rules:
-  - 'Send up to twelve needs together in harness_tools. Prepare early with harness_code, prepare: true and expect for defaults. Wait for publication.'
+  - 'Send up to 12 needs together in harness_tools. Use harness_code with prepare: true and expect for defaults. Await publication.'
   - 'Do not type element data. Name the source: grids, levels, lines, CAD layers and blocks, regions, room edges, existing elements, or a table copied as text or given as a file.'
   - "Map its fields to the tool's fields with rows_from. Preview to see the count. Type rows by hand only for the few elements no source describes."
   - 'Split the task by kind of element. Send one kind per call: the tool and a rows table with what varies (type, position, levels).'
   - 'No tool for a kind: write harness_code for ONE element with parameters and pass rows. It becomes a tool. Write a larger body only when one element cannot express the work, and say why in context.'
   - 'Five or more of one kind go as an element table: a tool with rows (1 to 500) or rows_from (up to 5,000). Each row may carry set: {parameter: value}. Code that creates them in its own loop is refused.'
-  - Give additions defaults or overload the same name. Repeat storeys with LevelElements and CopyToLevel. Check TopsNotAtALevel.
-  - Send dependent work synchronously in order. Use after. Independent calls first since waiting holds write order.
-  - 'Compare harness_state.gates.review_s and write_s_per_entry. Use wait: false only for two or more independent reviews.'
-  - Async saves no time on built-ins or reuse at a second per entry.
-  - Built-in rows spare builtin_left. Check grant_left and repairs.
-  - Read harness_state with since and wait_s. Keep IDs. Check harness_result before use.
+  - Add defaults or overload. Repeat storeys via LevelElements and CopyToLevel. Check TopsNotAtALevel.
+  - Send dependent work synchronously in order. Use after. Waiting holds write order.
+  - 'Compare review_s and write_s_per_entry. Use wait: false only for two or more independent reviews.'
+  - Async saves little at a second per entry. Built-in rows spare builtin_left. Check grant_left and repairs.
+  - Use harness_state with since and wait_s. Keep IDs. Check harness_result.
+  - 'At the end read built from harness_status. Do not write code to count or re-verify what the harness created; probe only what built marks as failed, moved or removed.'
 helpers: []

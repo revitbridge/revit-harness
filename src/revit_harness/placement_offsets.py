@@ -23,22 +23,29 @@ MARK = """string HarnessPoint(XYZ p) {
     return (long)Math.Round(p.X * 304.8) + "," + (long)Math.Round(p.Y * 304.8) + "," + (long)Math.Round(p.Z * 304.8);
 }
 object[] HarnessPosition(Element e, bool baseline) {
-    if (e == null || e is ElementType) return null;
+    if (e == null) return null;
     var cat = e.Category;
+    string category = cat == null ? "(none)" : Enum.IsDefined(typeof(BuiltInCategory), (BuiltInCategory)cat.Id.Value)
+        ? ((BuiltInCategory)cat.Id.Value).ToString() : "(other)";
+    if (e is ElementType)
+        return baseline ? null : new object[] { e.Id.Value, "(types)", category, null };
     string mark = null;
     if (!e.ViewSpecific && cat != null && cat.CategoryType == CategoryType.Model) {
         var location = e.Location;
         if (location is LocationCurve lc && lc.Curve is Curve c && c.IsBound)
             mark = "C:" + HarnessPoint(c.GetEndPoint(0)) + "/" + HarnessPoint(c.GetEndPoint(1));
         else if (location is LocationPoint lp && lp.Point != null) {
-            var angle = Math.Round(lp.Rotation, 6);
-            mark = "P:" + HarnessPoint(lp.Point) + "/" +
-                (angle == 0 ? "0" : angle.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            // Some points, including rooms, do not support Rotation. Retain the ID and point.
+            string rotation;
+            try {
+                var angle = Math.Round(lp.Rotation, 6);
+                rotation = angle == 0 ? "0" : angle.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            } catch (Autodesk.Revit.Exceptions.InvalidOperationException) { rotation = "?"; }
+            mark = "P:" + HarnessPoint(lp.Point) + "/" + rotation;
         }
         if (mark != null && e.LevelId != null && e.LevelId.Value > 0) mark += "@" + e.LevelId.Value;
     }
     if (baseline && mark == null) return null;
-    string category = cat == null ? "(none)" : ((BuiltInCategory)cat.Id.Value).ToString();
     return new object[] { e.Id.Value, category, e.Name, mark };
 }
 """
@@ -65,7 +72,7 @@ RESULT = """
 }
 return new { positions = harnessPositions, offsets };"""
 READ = POSITIONS + """
-    if (i > count || e.Category == null) continue;
+    if (i > count || e is ElementType || e.Category == null) continue;
     var category = (BuiltInCategory)e.Category.Id.Value;
     bool wall = category == BuiltInCategory.OST_Walls;
     if (!wall && category != BuiltInCategory.OST_StructuralColumns && category != BuiltInCategory.OST_Columns) {
@@ -310,9 +317,15 @@ class Placements:
         ids = newest_ids + sorted((added | modified) - set(newest_ids))
         current, lines = await self.read(revit, ids, len(newest_ids), marks_only=bool(batch))
         if receipt.get("element_write") and journal.complete and not any(e.truncated for e in journal.changes):
-            by_id = {i: current[i][0] for event in journal.changes for i in event.added
-                     if i in current and i not in deleted}
+            by_id = {}
+            for event in journal.changes:
+                for i in event.added:
+                    if i in current and i not in deleted:
+                        category, name, _ = current[i]
+                        # Types have no position mark. Its name slot carries the reporting category.
+                        by_id[i] = name if category == "(types)" and CATEGORY_RE.fullmatch(name) else category
             receipt["addition_ids"] = by_id
+            receipt["deleted_ids"] = deleted
             receipt["additions"] = dict(Counter(by_id.values()))
             if by_id:
                 receipt["first_category"] = next(iter(by_id.values()))

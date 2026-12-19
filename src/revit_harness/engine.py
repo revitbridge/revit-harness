@@ -15,7 +15,7 @@ from revit_bridge.revit.capabilities import MethodUnavailable
 from revit_bridge.execution import document_info, snapshot_document
 from revit_bridge.spec.gate import GateError, confirmation_invalid
 
-from revit_harness import element_rows, evolution, lean, lean_spec, placement_offsets, ports, profiles, run_history, template_review, write_batch, written_code
+from revit_harness import built, element_rows, evolution, lean, lean_spec, placement_offsets, ports, profiles, run_history, template_review, write_batch, written_code
 from revit_harness.approval import check_prompt_size
 from revit_harness.batch_results import batch_data
 from revit_harness.cards import CodeSpec, OpenViewSpec, positive_zeros, single_card, validate_pack_spec
@@ -57,6 +57,8 @@ class RunAudit:
     review_skip: template_review.Skipped | None = None
     monitor_fields: dict | None = None
     created_ids: tuple[int, ...] = ()
+    tables: tuple[dict, ...] = ()
+    pack_category: str | None = None
     loops: bool = False
 
     def review_fields(self, batch):
@@ -819,6 +821,10 @@ class Harness:
                 previous = after
                 if not execution_ok(part):
                     if spent and audit.on_run:
+                        remaining = len(group["rows"]) - sum(n for _, n in slices)
+                        slices.append(({}, remaining))
+                        incomplete = element_rows.judge(group["rows"], slices, group, clock() - started)
+                        audit = replace(audit, tables=(*audit.tables, built.table(incomplete)))
                         audit.on_run(spec, who, part, audit, first, after, None)
                     return part, version
                 if not group["looped"]:
@@ -826,6 +832,7 @@ class Harness:
                 parts.append((part, size))
                 slices.append((part, size))
             outcome = element_rows.judge(group["rows"], slices, group, clock() - started)
+            audit = replace(audit, tables=(*audit.tables, built.table(outcome)))
             work = written_code.generalization.get()
             try:
                 document = report_identity(first, work.state if work else None)
@@ -849,7 +856,7 @@ class Harness:
         summary.pop("category", None)
         receipt = {**part, "element_result": summary, "failed": summary["failed"], "rows": summary["rows"],
                    "result": dict(created=summary["ids"], failed=summary["failed"])}
-        for key in ("addition_ids", "additions", "first_category", "element_write"):
+        for key in ("addition_ids", "additions", "first_category", "element_write", "deleted_ids"):
             receipt.pop(key, None)
         if summary["failed"]:
             receipt["partial"] = True
@@ -859,7 +866,8 @@ class Harness:
             for key in ("moved", "removed"):
                 receipt[key] = [item for p, _ in parts for item in p.get(key, ())][:20]
         if spent and audit.on_run:
-            audit.on_run(spec, who, receipt, audit, first, after, None)
+            audit.on_run(spec, who, receipt, replace(audit, created_ids=tuple(summary["ids"][-20:][::-1])),
+                         first, after, None)
         return receipt, version
 
     async def _execute(self, session, spec, pack, scope, confirmed_by, on_write_start, *,
@@ -881,7 +889,12 @@ class Harness:
 
         def report():
             if spent and audit.on_run:
-                audit.on_run(spec, confirmed_by, execution, audit, state, after, batch)
+                category = None
+                if pack and pack.name in element_rows.CREATING_BUILTINS:
+                    category = (pack.validator or {}).get("category")
+                elif pack and (pack.code_template or "").startswith(element_rows.cs.HEADER):
+                    category = element_rows.cs.from_pack(pack, False).category
+                audit.on_run(spec, confirmed_by, execution, replace(audit, pack_category=category), state, after, batch)
 
         approval = _confirmation_token(revit, session, spec, projection, scope, confirmed_by, consumed)
         async with AsyncExitStack() as stack:

@@ -10,6 +10,7 @@ from revit_harness import code_literals
 class Replace:
     token: str
     replacement: str
+    hint: str = ""
 
 
 STRUCTURAL = Replace("StructuralType", "Autodesk.Revit.DB.Structure.StructuralType")
@@ -21,6 +22,15 @@ RULES = [
     ("CS0246", r"\bRoomTag\b", Replace("RoomTag", "Autodesk.Revit.DB.Architecture.RoomTag")),
     ("CS0246", r"\bApplication\b", Replace("Application", "Autodesk.Revit.ApplicationServices.Application")),
     ("CS1061", r"\bElementId\b.*?\bIntegerValue\b", Replace("IntegerValue", "Value")),
+    *[("CS0117", rf"\bBuiltInParameter\b.*?\bROOM_{part}_FINISH\b",
+       Replace(f"ROOM_{part}_FINISH", f"ROOM_FINISH_{part}"))
+      for part in ("FLOOR", "WALL", "CEILING", "BASE")],
+    ("CS1061", r"\bFamily\b.*?\bFamilyManager\b",
+     "Use Document.FamilyManager in a family document. In a project use FamilySymbol parameters or duplicate a type."),
+    ("CS1061", r"\bDocument\b.*?\bNewOpening\b",
+     Replace("NewOpening", "Create.NewOpening", "Use document.Create.NewOpening(...).")),
+    ("CS0246", r"\bWarning\b", "Document warnings are FailureMessage objects from document.GetWarnings()."),
+    ("CS1061", r"\bFailureMessage\b.*?\bDescriptionText\b", Replace("DescriptionText", "GetDescriptionText()")),
     ("CS1503", r"\bstring\b.*?\bBuiltInParameter\b",
      'get_Parameter takes a BuiltInParameter. For a name use LookupParameter("name").'),
     ("CS1061", r"\bParameter\b.*?\bAsValueId\b", "Use AsElementId()."),
@@ -59,14 +69,19 @@ def position(source, starts, row):
 
 def sites(body, word):
     """Rendering defaults and wrapping lines preserve the order of named code tokens."""
-    previous = None
+    previous = [None] * 3
     for token in code_literals.tokens(body):
         if token.context != CODE:
             continue
         text = body[token.start:token.end]
-        if text == word and (previous in (".", "?.")) == (word == "IntegerValue"):
-            yield token.start
-        previous = text
+        if text == word:
+            member = previous[-1] in (".", "?.")
+            if word == "NewOpening":
+                if previous[0] not in (".", "?.", "::") and previous[1:] == ["document", "."]:
+                    yield token.start
+            elif word.startswith("ROOM_") or member == (word in ("IntegerValue", "DescriptionText")):
+                yield token.start
+        previous = [*previous[1:], text]
 
 
 @dataclass

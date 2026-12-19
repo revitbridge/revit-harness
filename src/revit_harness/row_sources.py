@@ -203,6 +203,8 @@ def project(spec, raw, skipped):
     layer = spec.get("layer", spec.get("style"))
     items = []
     for item in raw:
+        if name == "lines" and "line_kind" in item and item["line_kind"] != spec["kind"]:
+            continue
         if item.get("reason") == "unreadable_geometry":
             skipped["unreadable_geometry"] += 1
             continue
@@ -276,13 +278,18 @@ def empty(spec, skipped):
                     skipped=dict(skipped), rows=0)
 
 
-async def read(spec, stamp, directories, skipped):
+async def read(spec, stamp, directories, skipped, cache=None):
     name = validate(spec)
     if name == "table":
         rows = await asyncio.to_thread(row_table.parse, spec, directories)
     else:
         key = "grids" if name.startswith("grid_") else name
-        items = await source_reads.primitives(key, spec, stamp, skipped)
+        saved = cache.reuse(key, spec, stamp) if cache else None
+        if saved is None:
+            items = await source_reads.primitives(key, spec, stamp, skipped)
+        else:
+            items, omissions = saved
+            skipped.update(omissions)
         rows = await asyncio.to_thread(collect, spec, items, skipped)
     if not rows:
         raise empty(spec, skipped)

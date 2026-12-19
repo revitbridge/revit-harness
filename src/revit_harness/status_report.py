@@ -3,7 +3,7 @@ from revit_harness.cards import line_json, one_line
 from revit_harness.packs import pack_origin
 
 
-SECTIONS = ("tools", "pending_reviews", "repairs", "journal", "history")
+SECTIONS = ("tools", "pending_reviews", "repairs", "journal", "history", "built")
 HOST_HISTORIES = ("agent_reviewed", "chat_approved", "monitor_reviewed")
 REVIEW_HISTORIES = (*HOST_HISTORIES, "autonomy_runs")
 HISTORY = (*REVIEW_HISTORIES, "tool_changes", "tool_reviews", "declines", "ran_before_review")
@@ -34,7 +34,8 @@ def select(result, args, tools):
         history = [dict(row, history_kind=kind) for kind, rows in histories.items() for row in rows]
         history.sort(key=lambda row: row.get("time") or "")
     groups = dict(tools=tools, pending_reviews=result.get("tools_to_review", []),
-                  repairs=report.get("repairs", []), journal=document.get("recent_changes", []), history=history)
+                  repairs=report.get("repairs", []), journal=document.get("recent_changes", []), history=history,
+                  built=result.get("built", {}).get("rows", []))
     if args.section:
         rows = groups[args.section]
         end = max(0, len(rows) - args.offset)
@@ -92,6 +93,8 @@ def page(result):
 
 
 def summary(name, row):
+    if name == "built":
+        return one_line(f'{row["name"]} {row["ok"]}/{row["rows"]} present {row["present"]}', 120)
     if name == "journal":
         counts = row["counts"]
         return one_line(f'#{row["seq"]} +{counts["added"]} ~{counts["modified"]} -{counts["deleted"]} '
@@ -115,6 +118,27 @@ def full(result):
     return bounded(result, FULL_CHARS)
 
 
+def fit_built(result, budget):
+    """Keep the newest whole tool rows and a pointer to the unabridged section."""
+    built = result.get("built")
+    text = wire(result)
+    if not built or len(text) <= budget:
+        return text
+    rows, built["rows"] = built["rows"], []
+    built["next"] = "Page section built for all tools."
+    available = budget - len(wire(result))
+    if available < 0:
+        built.pop("totals", None)
+        available = budget - len(wire(result))
+    for row in reversed(rows):
+        available -= len(wire(row)) + bool(built["rows"])
+        if available < 0:
+            break
+        built["rows"].append(row)
+    built["rows"].reverse()
+    return wire(result)
+
+
 def bounded(result, budget):
     """A card, role configuration or invalid session ID can exceed the budget by itself."""
     if len(text := wire(result)) <= budget:
@@ -125,7 +149,7 @@ def bounded(result, budget):
         if len(text := wire(result)) <= budget:
             return text
     # Drop whole optional fields, never a fragment of a proposal.
-    required = {"sections", "totals", "unattended_report", "build", "state_seq", "mode", "mode_ticket", "code",
+    required = {"sections", "totals", "unattended_report", "build", "built", "state_seq", "mode", "mode_ticket", "code",
                 "profile", "roles", "revit_reachable", "confirm_mode", "session_id", "state", "text", "usage"}
     if len(wire(result.get("roles"))) > budget // 2:
         result["roles"] = {}
@@ -141,4 +165,4 @@ def bounded(result, budget):
         result.update(roles={}, profile=one_line(result["profile"], 100))
     else:
         result.update(text="Use brief status for this session's pending details.", usage=[])
-    return wire(result)
+    return fit_built(result, budget)

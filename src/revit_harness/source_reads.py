@@ -68,12 +68,12 @@ LEVELS = HEAD + "collector.OfClass(typeof(Level));" + LOOP + """
 LINES = HEAD + "collector.OfClass(typeof(CurveElement));" + LOOP + LEVEL + """
         var ce = (CurveElement)e;
         bool separation = ce.Category?.Id.Value == (long)BuiltInCategory.OST_RoomSeparationLines;
-        if (kind == "room_separation" ? !separation :
-            kind == "detail" ? !(e is DetailCurve) : separation || !(e is ModelCurve)) continue;
+        string line_kind = separation ? "room_separation" : e is DetailCurve ? "detail" : e is ModelCurve ? "model" : "";
+        if (line_kind == "" || kind != "" && kind != line_kind) continue;
         string layer = ce.LineStyle?.Name;
         if (ce.GeometryCurve is Line line && line.IsBound)
-            items.Add(new { id, level, layer, a = Point(line.GetEndPoint(0)), b = Point(line.GetEndPoint(1)) });
-        else items.Add(new { id, level, layer, reason = "curved_line" });
+            items.Add(new { id, level, layer, line_kind, a = Point(line.GetEndPoint(0)), b = Point(line.GetEndPoint(1)) });
+        else items.Add(new { id, level, layer, line_kind, reason = "curved_line" });
 """ + END
 CAD = HEAD + """
 collector.OfClass(typeof(ImportInstance));

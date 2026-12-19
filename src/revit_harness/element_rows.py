@@ -288,9 +288,9 @@ def match(pack, row, hosted=False):
     return len(params) - len(row)
 
 
-def typed_cells(pack, row, hosted):
+def typed_cells(pack, row, hosted, source):
     """Test each overload independently. Only numeric destinations parse table text."""
-    if not any(isinstance(v, row_table.Cell) for v in row.values()):
+    if not source and not any(isinstance(v, row_table.Cell) for v in row.values()):
         return row
     numeric = {p["name"]: p["type"] for p in pack.parameters if p["type"] in lean_spec.NUMERIC_TYPES}
     if hosted:
@@ -299,20 +299,24 @@ def typed_cells(pack, row, hosted):
     for key, raw in row.items():
         if isinstance(raw, row_table.Cell):
             value = row_table.numeric(raw) if key in numeric else str(raw)
-            if numeric.get(key) in ("int", "integer") and isinstance(value, float) and value.is_integer():
-                value = int(value)
-            typed[key] = value
+        elif source and isinstance(raw, float):
+            value = raw
+        else:
+            continue
+        if numeric.get(key) in ("int", "integer") and isinstance(value, float) and value.is_integer():
+            value = int(value)
+        typed[key] = value
     return typed
 
 
-def resolve(packs, rows, builtin):
+def resolve(packs, rows, builtin, source=False):
     chosen = None
     for index, row in enumerate(rows):
         valid, errors = [], []
         for pack in packs:
             try:
                 hosted = builtin and pack.name in cs.HOSTED
-                candidate = typed_cells(pack, row, hosted)
+                candidate = typed_cells(pack, row, hosted, source)
                 score = match(pack, candidate, hosted)
                 valid.append((score, pack, candidate))
             except ValueError as exc:
@@ -401,6 +405,7 @@ def chunks(method, rows, dependencies, document, *, paged=False):
 
 def bind(args, revit, parsed=None):
     generated = "rows_from" in args
+    source = generated and "source" in args["rows_from"]
     if generated == ("rows" in args):
         raise ValueError("Give exactly one of rows and rows_from.")
     rows = parsed.rows if parsed else expand(args["rows_from"]) if generated else args["rows"]
@@ -416,7 +421,7 @@ def bind(args, revit, parsed=None):
     looped = True
     if "code" in args:
         method, physical, stamp, publish = new_method(args, revit, installed)
-        resolve([method], rows, False)
+        resolve([method], rows, False, source)
         errors = written_code.pack_problems(pack_template(method, ""), method.parameters)
         if errors:
             raise ValueError("; ".join(errors))
@@ -427,7 +432,7 @@ def bind(args, revit, parsed=None):
         builtin = revit.pack_origin(installed[0].name)[0] == "builtin"
         if builtin and name not in CREATING_BUILTINS and not args.get("sibling"):
             raise ValueError(f"{name} is not a creating tool.")
-        selected = resolve(installed, rows, builtin)
+        selected = resolve(installed, rows, builtin, source)
         physical = selected.name
         if selected.validation_errors:
             raise ValueError(", ".join(selected.validation_errors))
@@ -541,11 +546,20 @@ async def recount(query, directories, payload):
         return
 
 
-async def prepare_rows(args, tickets, queries, directories):
+async def check_source(cache, method, rows, stamp):
+    integers = {p["name"] for p in method.parameters if p["type"] in ("int", "integer")}
+    if cache and (suggestion := await cache.match(rows, stamp, integers)):
+        raise ApiError(422, "use_source", "A document source matches these rows. Nothing was written.",
+                       rows=len(rows), rows_from=suggestion)
+
+
+async def prepare_rows(args, tickets, queries, directories, cache=None):
     """Return a read-only response or hand a frozen input to the normal approval path."""
     generated = "rows_from" in args
     if generated == ("rows" in args):
         raise ValueError("Give exactly one of rows and rows_from.")
+    if generated and "typed_rows_reason" in args:
+        raise ValueError("Use typed_rows_reason only with rows.")
     preview, ticket = args.get("preview"), args.get("rows_ticket")
     if preview and ticket or not generated and "code" in args and (preview or ticket):
         raise ValueError("Preview without rows_ticket. For harness_code use rows_from.")
@@ -581,7 +595,7 @@ async def prepare_rows(args, tickets, queries, directories):
         parsed = ParsedRows(deepcopy(rows), skipped, args.get("count_by", previous), reads)
     else:
         try:
-            rows, skipped = (await row_mapping.generate(args["rows_from"], stamp, directories)
+            rows, skipped = (await row_mapping.generate(args["rows_from"], stamp, directories, cache)
                              if generated else (args["rows"], {}))
         except ApiError as exc:
             if changed:
@@ -599,6 +613,8 @@ async def prepare_rows(args, tickets, queries, directories):
         await source_reads.check_stamp(stamp)
         summary = parsed.summary()
         if not generated and len(parsed.rows) > 20:
+            if not args.get("typed_rows_reason"):
+                await check_source(cache, method, parsed.rows, stamp)
             summary["rows_typed"] = row_sources.typed_notice(parsed.rows)
         key = secrets.token_urlsafe(24)
         tickets[key] = (identity, stamp, deepcopy(parsed.rows), skipped, keys)
@@ -636,6 +652,10 @@ async def propose(args, session, reads=None, *, repair=None):
             await source_reads.check_stamp(reads.stamp)
             plan["rows_guard"] = parsed.guard
     if not plan["generated"] and len(rows) > 20 and not (args.get("batch_entries") or args.get("sibling")):
+        if reason := args.get("typed_rows_reason"):
+            plan["typed_rows_reason"] = reason
+        elif work := written_code.generalization.get():
+            await check_source(work.state.source_cache, method, rows, reads.stamp)
         plan.setdefault("summary", {})["rows_typed"] = row_sources.typed_notice(rows)
     if plan["looped"]:
         programs = await asyncio.to_thread(lambda: list(chunks(method, rows, dependencies, document,
@@ -761,8 +781,10 @@ def rows_ok(failed):
     return not failed
 
 
-def count_ok(known, additions, successes):
-    return known and additions == successes
+def count_ok(known, ids, observed, successes):
+    # Only journal additions resolved in the guarded read qualify. Membership
+    # proves the class lower bound even for mixed types and unnamed categories.
+    return known and len(ids) == len(set(ids)) == successes and set(ids) <= observed.keys()
 
 
 def nothing_removed(known, removed):
@@ -793,7 +815,7 @@ def valid_receipt(data, size):
 
 
 def judge(rows, parts, plan, elapsed):
-    failed, ids, notices, counts = [], [], [], Counter()
+    failed, ids, notices, observed = [], [], [], {}
     category = plan["category"]
     removed = moved = unknown = False
     cursor = 0
@@ -807,8 +829,12 @@ def judge(rows, parts, plan, elapsed):
         category = category or data.get("category") or part.get("first_category")
         failed.extend(dict(item, index=cursor + item["index"], row=rows[cursor + item["index"]])
                       for item in data["failed"])
-        ids.extend(data["created"] or [key for key, value in part.get("addition_ids", {}).items() if value == category])
-        counts.update(part.get("additions", {}))
+        additions = part.get("addition_ids", {})
+        # Historical functions returning an opaque success object have no explicit ID.
+        ids.extend(data["created"] or [key for key, value in additions.items() if value == category])
+        observed.update(additions)
+        for removed_id in part.get("deleted_ids", ()):
+            observed.pop(removed_id, None)
         unknown |= "additions" not in part
         removed |= bool(part.get("classes", {}).get("removed"))
         moved |= bool(part.get("moved"))
@@ -816,14 +842,17 @@ def judge(rows, parts, plan, elapsed):
         cursor += size
     ok = len(rows) - len(failed)
     expected = len(ids) if plan["name"] in cs.MULTIPLE and plan["looped"] else ok
-    if plan["generated"]:
-        expected = len(rows)
-    checks = dict(rows_ok=rows_ok(failed), count_ok=count_ok(not unknown, counts[category], expected),
+    categories = {}
+    for key in set(ids) & observed.keys():
+        kind = observed[key]
+        categories[key] = kind if kind.startswith("OST_") else category or kind
+    counts = Counter(categories.values())
+    checks = dict(rows_ok=rows_ok(failed), count_ok=count_ok(not unknown, ids, observed, expected),
                   nothing_removed=nothing_removed(not unknown, removed), nothing_moved=nothing_moved(moved),
                   verified=verified(failed))
     state = "done" if all(checks.values()) else "partial" if sum(checks.values()) == 4 and failed else "check"
-    summary = dict(name=plan["name"], rows=len(rows), ok=ok, failed=failed, ids=ids, category=category,
-                   counts={category: counts[category]} if category else {}, seconds=round(elapsed, 3),
+    summary = dict(name=plan["name"], rows=len(rows), ok=ok, failed=failed, ids=ids, category=category, categories=categories,
+                   counts=dict(counts) or ({category: 0} if category else {}), seconds=round(elapsed, 3),
                    verifier=plan["verifier"], state=state, **checks)
     if not plan["looped"]:
         summary["looped"] = False

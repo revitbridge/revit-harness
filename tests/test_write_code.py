@@ -849,7 +849,8 @@ async def test_the_code_and_review_tools_have_flat_schemas_and_name_wrong_argume
         assert list(code.input_schema["properties"]) == ["task", "context", "code", "name", "description", "considered",
                                                          "parameters", "session_id", "expect", "replaces", "single_use", "probe",
                                                          "on_generalizing", "uses", "derived", "rows", "rows_from",
-                                                         "preview", "count_by", "rows_ticket", "single_body", "verify", "wait", "after", "prepare",
+                                                         "preview", "count_by", "rows_ticket", "typed_rows_reason", "verify_anyway",
+                                                         "single_body", "verify", "wait", "after", "prepare",
                                                          "repairs", "abandon"]
         assert code.input_schema["if"] == {"required": ["abandon"]}
         assert code.input_schema["else"]["required"] == ["task", "code"]

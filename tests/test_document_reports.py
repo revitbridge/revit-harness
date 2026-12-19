@@ -19,7 +19,7 @@ from tests.test_write_code import ARGS, LEVELS_UNCHANGED, call, compiling, level
 
 pytestmark = pytest.mark.anyio
 NEXT = "Call harness_status with report: 'full' for totals and recent entries. Use section and next_offset for complete entries."
-SECTIONS = ["tools", "pending_reviews", "repairs", "journal", "history"]
+SECTIONS = ["tools", "pending_reviews", "repairs", "journal", "history", "built"]
 
 
 async def test_full_status_and_complete_section_pages(server, revit, conversations):

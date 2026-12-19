@@ -405,6 +405,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Return `done` only when journal classes confirm both `nothing_removed` and `nothing_moved`, otherwise `check`.
   For `harness_code` writes and probes add a (code, message regex, action) row to `api_hints.RULES` only for a real diagnostic seen in a run.
   Give a hint or repair only the reported caller tokens, repeat checks once and review and store the corrected source.
+  Repair room finish names to ROOM_FINISH_{FLOOR,WALL,CEILING,BASE}, wrapper document.NewOpening to document.Create.NewOpening
+  and FailureMessage.DescriptionText to GetDescriptionText(). Give hints for other opening receivers, Family.FamilyManager and Warning.
   Report `auto_fixed` on success or the original code and both diagnostic lists on recompile failure.
   Personal approval and per-tool grants still allow omitted expectations.
   Show 1-12 expected category changes for chat `harness_code`, otherwise 1-5 (`added`, `deleted` or `unchanged: true`)
@@ -495,7 +497,20 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Preview counts, up to three count_by fields, end samples and skipped counts without review or writes.
   Cache 16 tickets per connection. Bind the exact rows to the input, watcher, document and change sequence.
   On a stale ticket recount, return `rows_changed` and require a fresh preview. Recheck before dispatch.
-  Limit guarded row writes to 128 rows per callback. Suggest the closest source above 20 typed rows.
+  Limit guarded row writes to 128 rows per callback.
+  Above 20 typed rows, try sources without a model unless typed_rows_reason has 20 trimmed characters or more.
+  Keep that reason on the report row. Cache each bounded primitive read per connection, watcher, document and
+  change sequence for eight documents, sharing grids and line kinds and keying regions by level.
+  Ignore case, underscores and trailing mm. Try start/end XY, XY numbered 1/2 or 0/1, XY, mid XY, then elevation.
+  Match segments against grid spans then model, detail and room separation lines, points against grid crossings,
+  first base level regions then room edge midpoints, and elevations against levels.
+  Strip trailing name for string levels (level/base/baseLevel/bottomLevel/fromLevel/startLevel/level1
+  and top/topLevel/nextLevel/toLevel/endLevel/level2). Cross geometry with levels when these vary,
+  using adjacent pairs when both roles vary. Require exact varying level names and at most 1 mm per coordinate.
+  Accept the first replayable maximum bipartite match covering at least 90% of typed rows, using each source row once per level.
+  Return 422 use_source before execution with the count and rows_from in source order, mapping fields, constants and
+  lookups, excluding holes by where or skip and appending unmatched rows or payload exceptions via plus.
+  On no match, read failure or a check over 500 ms, keep the normal path with rows_typed.
   Combine repeated creators in `calls` at the first occurrence and keep the surrounding entries in order.
   Bind every row, the program chunks and the installed file hashes before approval.
   In `harness_code`, supply a snake_case name, camelCase parameters and one element body.
@@ -518,7 +533,10 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   applies to source includes. SocketService.MaxRequestBytes limits a UTF-8 request to 16 MiB.
   Split at row boundaries within the harness budget of 176,000 guarded characters and recheck the document
   between transactions. Merge journals, IDs, notices and zero-based failure indices in order.
-  Compare creator-category journal additions with the parser count for generated rows and successes for typed rows.
+  For count_ok require one distinct returned ID per successful row among live journal additions classified by the guarded offsets read.
+  Use categories for reporting, retaining the same-category fallback for opaque returns and all returned IDs for array creators.
+  Bridge 0.15.1 journals IDs only. Mirror dry-run by_category keys (types), (none), (other) and BuiltInCategory names,
+  keeping room points when Rotation is unsupported and type categories when known.
   Ignore dependants. Return done for five passes, partial for rows_ok alone failing, and check otherwise.
   Report failed rows, count_ok, nothing_removed, nothing_moved and verified through the reply and repairs.
   HostWallAt searches the level's walls collected once per callback within 1 mm of the point.
@@ -1178,6 +1196,14 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   decisions (`once` or `conversation`). Autonomy rows record initial,
   renewed and subsequent runs with `autonomy_policy`, `monitor_reason`
   and `monitor_notes`. At task end call `harness_status` with `report: 'full'` and show the designer `unattended_report`.
+  Brief and full chat status include built for this connection and document, grouped by function or tool with requested and
+  successful rows, zero-based failed indices, five checks, created and present counts and category totals.
+  Check up to 5,000 distinct IDs in one guarded read (180 ms callback, one second overall), returning null for unknown presence.
+  Return built with already_verified instead of running a covered counting or listing probe unless verify_anyway is true.
+  Require return and document collectors filtered by literal built-in category, a braced foreach over a literal category
+  array or a class in built.CLASSES, all covered by built. Check interpolation expressions too.
+  Allow only the calls and members in built.METHODS and built.MEMBERS for collection, loops, lists and strings,
+  with local assignments and counters. Send probes with helpers, parameters, writes or unrecognized operations through normally.
   Scope runs, summaries, derived counts, review problems and all four histories to the open document
   plus unidentified actions. Identify an open document by the pair (`watch_id`, `document_id`).
   Once a read supplies a nonempty `path_hash`, use it for the pair, including earlier actions and pending tools.
@@ -1202,7 +1228,7 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Set `brief_overflow` if still oversized. Preserve the 0.2.0 status protocol.
   With chat approval, fit `report: full` in 12,000 wire characters with status, totals and a count
   and five newest one-line summaries per section. Page `tools` (visible user packs), `pending_reviews`,
-  `repairs`, `journal` and `history` newest first with zero-based `offset` and `limit` (default 20, maximum 100).
+  `repairs`, `journal`, `history` and `built` newest first with zero-based `offset` and `limit` (default 20, maximum 100).
   Return `total` and `next_offset` (null at the end), dropping whole trailing entries to fit 16,000 characters.
   If the first entry cannot fit, report `entry_too_large` at its offset.
   Include the descriptive notice without the question for unattended work. List pending tools in status

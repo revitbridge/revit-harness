@@ -23,7 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, Validation
 from revit_bridge.spec.models import projection_hash
 from revit_bridge.validators.base import extract_ids
 
-from revit_harness import element_rows, row_sources, status_report
+from revit_harness import built as closing, element_rows, row_sources, status_report
 from revit_harness.element_rows import CREATING_BUILTINS
 from revit_harness import (
     __version__, cli, code_literals, generalize, generalize_store, guides, helpers, monitor, new_tools, window, written_code,
@@ -38,6 +38,7 @@ from revit_harness.console import Output
 from revit_harness.context import RawContext, context_error
 from revit_harness.document_changes import DocumentStamp, missing_creations, read_status, report_identity
 from revit_harness.placement_offsets import MarkStore, REPORT_FIELDS, prevents_reuse
+from revit_harness.typed_sources import SourceCache
 from revit_harness.code_checks import change_counts, expected_counts, failure_stale
 from revit_harness.driver import raise_for_status, repeat_advice
 from revit_harness.cards import (
@@ -103,11 +104,11 @@ ASK_TOOLS = ("Ask the designer which tools to keep, discard or accept for fresh 
              "Relay their choices with review_ticket and designer_reply in harness_review_tools. "
              "Without an answer, leave them pending.")
 CHAT_APPROVAL = (
-    "2. harness_confirm ready cards. For autonomy_ready use designer_decision autonomy. "
+    "2. Confirm autonomy_ready with designer_decision autonomy. "
     "Unattended built-in creating tools may skip review and grant charges for 500 writes. "
-    "Unattended, ask nothing. Use defaults or choose and report every assumption. "
-    "Ask mode: show ask_in_chat and ask_options, wait and never answer for the designer. "
-    "Pass session_id, card_id, verbatim designer_reply and designer_decision to harness_confirm. "
+    "Ask nothing unattended. Use defaults and report every assumption. "
+    "In ask, show ask_in_chat and ask_options. Wait, never answer for the designer. "
+    "Send harness_confirm session_id, card_id, verbatim designer_reply and designer_decision. "
     "Decline via harness_decline. Forms use harness_answer. " + REPORT_NEXT + "\n"
 )
 DIRECT_INTRO_020 = (
@@ -157,25 +158,27 @@ DROPPED_HINT = "This card drops a check that failed earlier for the same tool, s
 PREVIOUS_FAILURE_NEXT = ("An earlier run of this tool failed its check and its changes are still in the model "
                          "unless they were removed. Probe for what it left before running again.")
 INSTRUCTIONS = (
-    "On first tool call mode_notice, retry after answering. Answer once via harness_mode with mode (unattended or ask) and mode_ticket.\n"
-    "1. harness_tools lists parameters. Use harness_call. List inferences in derived, never as stated. "
-    "Batch 1-50 targeted built-in reads in calls. "
+    "Read mode_notice on first tool call. Answer once via harness_mode (mode, mode_ticket), then retry.\n"
+    "1. harness_tools lists inputs. Use harness_call. Mark inferences derived. "
+    "Batch 1-50 built-in reads in calls. "
     "Do not type element data. Name the source: grids, levels, lines, CAD layers and blocks, regions, room edges, "
     "existing elements, or a table copied as text or given as a file. "
     + LOOP_ADVICE + " " + TABLE_ADVICE + " " + element_rows.LIMITS + " Or use harness_code. "
     "Use harness_request only for unmapped sentences. See planning guide. "
     "Never send a request again if told not to. "
 ) + ROUTING_END + CHAT_APPROVAL + (
-    "3. agent_review_required. If tool, values and elements match, use harness_confirm with "
+    "3. agent_review_required. If tool, values and targets match, send harness_confirm "
     "session_id, card_id, review \"approve\" and a review_reason. Else harness_decline and explain.\n"
-    "4. " + GUIDE_ADVICE + " C# method body in transaction with document and parameters. End with return. considered is optional.\n"
+    "4. " + GUIDE_ADVICE + " C# method body in transaction (document, parameters). End with return. considered is optional.\n"
     "5. Before you report the task as done, read harness_state.repairs and repair or abandon each item. "
     "For new_tools call harness_review_tools once. "
     "Leave tools pending unattended or without a designer reply. "
-    "List reviewed approvals and reasons. "
+    "List approvals and reasons. "
+    "At the end read built from harness_status. Do not write code to count or re-verify what the harness "
+    "created; probe only what built marks as failed, moved or removed. "
     "Report the harness's results and checks in text and do not write scripts or render images, "
     "plots or files to illustrate or re-check them unless the designer asks.\n"
-    "6. Report element ids, use declared units and do not invent values. Follow next."
+    "6. Report element ids, use declared units, do not invent. Follow next."
 )
 DELEGATE_STOPS = ("planner_budget", "no_tool_fits", "planner_output_cut", "model_calls", "coder_not_configured",
                   "invalid_args", "model_not_configured", "provider_error", "empty_reply", "lean_unsupported",
@@ -554,6 +557,8 @@ def brief_status(result):
         text = line_json(result, separators=separators)
         if len(text) <= 20_000:
             return text
+    if result.get("built") and len(text := status_report.fit_built(result, 20_000)) <= 20_000:
+        return text
     result["brief_overflow"] = True
     return line_json(result, separators=separators)
 
@@ -622,6 +627,7 @@ class ReportDocuments:
 class ActionHistory:
     """Bound each document independently. Sequence numbers also order unscoped actions."""
     recent: deque = field(default_factory=lambda: deque(maxlen=REPORT_LIMIT))
+    built: closing.Built = field(default_factory=closing.Built)
     earlier: deque = field(default_factory=deque)
     earlier_chars: int = 0
     count: int = 0
@@ -655,6 +661,8 @@ class ActionHistory:
         """A newly saved file may already have history from a previous opening."""
         recent, summaries = list(self.recent), list(self.earlier)
         if previous:
+            previous.built.extend(self.built)
+            self.built = previous.built
             recent = sorted(recent + list(previous.recent))
             summaries.extend(previous.earlier)
             self.count += previous.count
@@ -721,6 +729,7 @@ class ApprovalConversation:
     chat_tickets: dict[str, ChatTicket] = field(default_factory=dict)  # one per live session on this connection
     row_tickets: dict = field(default_factory=dict)
     row_queries: dict = field(default_factory=dict)
+    source_cache: SourceCache = field(default_factory=SourceCache)
     dialog_ticket: DialogTicket | None = None
     dialog_times: deque = field(default_factory=deque)
     observations: DialogObservations = field(default_factory=DialogObservations)
@@ -1215,7 +1224,12 @@ class Probe(Code):
     single_use: object = None
 
 
+class ChatProbe(Probe):
+    verify_anyway: bool = Field(False, exclude=True)
+
+
 class RowInput(Arguments):
+    typed_rows_reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=20)] | None = None
     rows: list[dict] | None = None
     rows_from: dict | None = None
     preview: bool = False
@@ -2084,6 +2098,8 @@ class MCPHost:
         elements = getattr(spec, "elements", None)
         if elements:
             box = self.asking.get()
+            if reason := elements.get("typed_rows_reason"):
+                box["typed_rows_reason"] = reason
             if elements["notice"] and not state.element_notice:
                 box["element_notice"] = state.element_notice = True
             if box.get("monitor_approved") and not audit.review_skip and receipt.get("evidence_id"):
@@ -2129,6 +2145,12 @@ class MCPHost:
             del self.previous_failures[tool]
         box = self.asking.get()
         doc = box["document_id"] = report_identity(before, state)
+        if self.chat_approval and doc and (elements or not isinstance(spec, (CodeSpec, OpenViewSpec))):
+            history = state.action_log(doc).built
+            for table in audit.tables:
+                history.add(table)
+            if not elements:
+                history.add(closing.entry(tool, audit.pack_category, receipt, execution_ok(receipt)))
         if isinstance(spec, CodeSpec) and spec.run_once and spec.builtin_alternatives and execution_ok(receipt):
             box["builtin_alternatives"] = spec.builtin_alternatives
         created = audit.created_ids or (receipt.get("created_ids") or [])[-20:][::-1]
@@ -2162,6 +2184,8 @@ class MCPHost:
                "changes": change_counts(receipt.get("changes")), "success": receipt.get("success") is True}
         if batch:
             row["batch"] = batch
+        if elements and elements.get("typed_rows_reason"):
+            row["typed_rows_reason"] = elements["typed_rows_reason"]
         if receipt.get("partial"):
             row["partial"] = True
         if isinstance(spec, CodeSpec) and spec.label:
@@ -2595,6 +2619,7 @@ class MCPHost:
                                  **rows["properties"], "rewrite": {"type": "object"}}}})
             if self.chat_approval and model is Status:
                 report = props["unattended_report"]
+                props["built"] = {"type": "object"}
                 fields = ChatStatus.model_json_schema()["properties"]
                 fields["section"] = {"type": "string", "enum": list(status_report.SECTIONS),
                                      "description": "Page complete entries instead of the overview. Tools are user packs."}
@@ -2724,6 +2749,7 @@ class MCPHost:
                     props.update(tool={"type": ["string", "object"]}, call={"type": "object"},
                                  or_write={"type": "string"}, auto_fixed={"type": "array", "items": {"type": "string"}})
                 if model in (Code, Call):
+                    props["rows_from"] = {"type": "object"}
                     schema["properties"].update(rows={"type": "array", "minItems": 1, "maxItems": 500,
                         "items": {"type": "object"}, "description": "One object per element of the same kind. With rows omit expect."},
                         rows_from={"type": "object", "description": "Use source and map (field, value, mid, add, concat, "
@@ -2732,8 +2758,13 @@ class MCPHost:
                                    "and plus whole rows. Up to 5000, omit expect."},
                         preview={"type": "boolean", "description": "Count and sample rows without review or execution."},
                         count_by={**NAMES, "maxItems": 3, "description": "Group counts by mapped field names."},
-                        rows_ticket={"type": "string", "description": "Use the previewed rows with the same rows_from."})
+                        rows_ticket={"type": "string", "description": "Use the previewed rows with the same rows_from."},
+                        typed_rows_reason={"type": "string", "minLength": 20, "description":
+                            "Explain why to run typed rows instead of the suggested source."})
                     if model is Code:
+                        schema["properties"]["verify_anyway"] = {"type": "boolean", "description":
+                            "Run a counting probe even when built already covers its categories."}
+                        props["built"] = {"type": "object"}
                         schema["properties"]["single_body"] = {"type": "boolean", "description":
                             "Only for levels, grid arrays, views, materials or element types."}
                         schema["properties"]["verify"] = {"type": "string", "description":
@@ -3152,6 +3183,8 @@ class MCPHost:
                 raise ApiError(422, "invalid_args", "Use rows or rows_from on a write without expect, prepare or probe.")
             supplied_args = normalize_arguments(model, supplied_args, self.h.ports.revit, ignored)
             validator = model
+            if self.chat_approval and model is Probe:
+                validator = ChatProbe
             if self.chat_approval and model is Status:
                 validator = ChatStatus
                 if "section" in supplied_args and supplied_args["section"] not in status_report.SECTIONS:
@@ -3364,6 +3397,7 @@ class MCPHost:
                 section = getattr(args, "section", None)
                 brief = args.report == "brief" and not section
                 document_id = None
+                status_client = None
                 keys = configured_keys(getattr(self.h.ports.models, "models", None))
                 self.redactor.add(*keys.values())
                 notes = short_key_notes(keys)
@@ -3377,9 +3411,17 @@ class MCPHost:
                             client = await self.h.ports.revit.client()
                             if observation := await read_status(client, self.h.ports.writes, state):
                                 result["document"], document_id = observation
+                                status_client = client
                         except ApiError:
                             pass
                         state.after.journal = "document" in result
+                if self.chat_approval and section in (None, "built"):
+                    latest = self.h.ports.writes.history.latest
+                    key = document_id or report_identity(latest, state)
+                    history = state.unattended.get(key)
+                    async with self.h.bound():
+                        result["built"] = await (history.built if history else closing.Built()).report(
+                            status_client, latest.document_id if latest and status_client else None)
                 result["run_first"] = state.after.status(self)
                 if self.run_once_default:
                     result.update(state.marks.status(self.h.ports.writes.history.latest))
@@ -4328,7 +4370,7 @@ class MCPHost:
                         async with self.h.bound():
                             conn = ctx.lifespan_context
                             preview = await element_rows.prepare_rows(request, conn.row_tickets, conn.row_queries,
-                                                                      self.data_dirs)
+                                                                      self.data_dirs, conn.source_cache)
                     except (ValueError, OverflowError, RecursionError) as exc:
                         raise ApiError(422, "invalid_args", str(exc)) from None
                     if preview:
@@ -4387,6 +4429,11 @@ class MCPHost:
                             self.asking.get()["review"] = self.batch_review(card)
                             result.update(confirm={"allowed": False}, refusal=AGENT_REVIEW)
             elif isinstance(args, Code):
+                if (isinstance(args, ChatProbe) and not args.verify_anyway and not args.uses and not args.parameters
+                        and not written_code.secret_in(args.model_dump(), self.h.ports.known_secrets())):
+                    if answer := await self.closing_probe(ctx.lifespan_context, args.code):
+                        return dict(session_id=sid, state="answered", usage=[], built=answer, notice="already_verified",
+                                    text="These categories are in built. Set verify_anyway to run this probe.")
                 if not args.probe and not args.expect and not isinstance(args, ChatRun) and await self.wide_scope(ctx, 1):
                     raise ApiError(422, "expect_required", "The grant requires an expected count change.")
                 if self.chat_approval and sid and not args.probe:
@@ -4504,6 +4551,8 @@ class MCPHost:
                 success = (result["execution"].get("success") is True if "execution" in result
                            else result["state"] == "answered")
                 action = {"session_id": sid, "success": success}
+                if reason := box.get("typed_rows_reason"):
+                    action["typed_rows_reason"] = self.redactor.clean_text(reason)
                 if self.chat_approval:
                     action["build"] = build_identity()["label"]
                 if not box.get("reported"):
@@ -4566,6 +4615,9 @@ class MCPHost:
             result = error_result(sid, exc, self.output)
             if result["code"] in ("rows_changed", "no_rows"):
                 result.update({k: v for k, v in exc.payload.items() if k in ("rows", "rows_changed", "skipped")})
+            if result["code"] == "use_source":
+                result.update({k: exc.payload.pop(k) for k in ("rows", "rows_from") if k in exc.payload})
+                result["next"] = "Replace rows with rows_from, or explain the exception in typed_rows_reason (20+ characters)."
             if result["code"] == "use_rows":
                 result.update({k: v for k, v in exc.payload.items() if k in ("tool", "call", "or_write", "next")})
             if isinstance(args, Code) and (added := result["errors"][0].pop("uses_added", None)):
@@ -4625,6 +4677,20 @@ class MCPHost:
                 result["element_level"] = element_rows.NOTICE
         result["usage"] = self.trace.totals(sid, after_turn=before if not isinstance(args, Status) else 0) if sid else []
         return result
+
+    async def closing_probe(self, state, code):
+        if not state.unattended or not (wanted := await asyncio.to_thread(closing.categories, code)):
+            return
+        async with self.h.bound():
+            try:
+                client = await self.h.ports.revit.client()
+                writes = self.h.ports.writes
+                if observation := await read_status(client, writes, state):
+                    history = state.unattended.get(observation[1])
+                    if history and wanted <= history.built.categories():
+                        return await history.built.report(client, writes.history.latest.document_id)
+            except (ApiError, OSError):
+                pass
 
     def need_candidates(self, needs):
         revit = self.h.ports.revit

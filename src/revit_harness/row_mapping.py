@@ -184,7 +184,7 @@ def combine(data, left, right, lookup, skipped):
     return result + plus
 
 
-async def generate(data, stamp, roots):
+async def generate(data, stamp, roots, cache=None):
     from revit_harness.element_rows import expand
     if not isinstance(data, dict):
         raise ValueError("rows_from must be an object.")
@@ -197,20 +197,20 @@ async def generate(data, stamp, roots):
             skipped["skip"] = size - n
         return rows, dict(skipped)
     source = {k: v for k, v in data.items() if k not in OPERATIONS}
-    left = await row_sources.read(source, stamp, roots, skipped)
+    left = await row_sources.read(source, stamp, roots, skipped, cache)
     right, lookup = [{}], []
     if "cross" in data:
         cross = data["cross"]
         if isinstance(cross, dict) and "source" not in cross and cross.keys() & {"each", "pairs"}:
             right = await asyncio.to_thread(expand, cross)
         else:
-            right = await row_sources.read(cross, stamp, roots, skipped)
+            right = await row_sources.read(cross, stamp, roots, skipped, cache)
     if "join" in data:
         join = data["join"]
         if (not isinstance(join, dict) or set(join) != {"source", "on"} or not isinstance(join["on"], dict)
                 or not join["on"] or not all(isinstance(v, str) for v in join["on"].values())):
             raise ValueError("join requires a source and on: {left_field: right_field}.")
-        lookup = await row_sources.read(join["source"], stamp, roots, skipped)
+        lookup = await row_sources.read(join["source"], stamp, roots, skipped, cache)
     rows = await asyncio.to_thread(combine, data, left, right, lookup, skipped)
     return rows, dict(skipped)
 

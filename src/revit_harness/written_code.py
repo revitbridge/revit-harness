@@ -1362,6 +1362,8 @@ async def _compile(rendered: RenderedCode, *, client=False, repair=None, regions
         apply_hints = client and not (work and work.host.chat_opt_out)
         for row in rows[:MAX_DIAGNOSTICS]:
             hint = api_hints.action(row) if apply_hints else None
+            if isinstance(hint, api_hints.Replace):
+                hint = hint.hint or None
             if isinstance(hint, str):
                 diagnostics.append(dict(id=row["id"], line=row.get("line"), column=row.get("column"),
                                         message=_diagnostic(row), hint=hint))

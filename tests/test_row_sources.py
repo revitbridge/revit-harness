@@ -356,7 +356,8 @@ async def test_source_count_and_pending_change(server, revit):
     async with connect(server(), accepting([])) as client:
         doc.fail[1] = "exception"
         result = await call(client, "call", **args, count_by=["level_name"])
-        assert result.get("by") == {"level_name": {"L1": 2}} and not result["count_ok"], result
+        assert result.get("by") == {"level_name": {"L1": 2}} and result["count_ok"], result
+        assert result["state"] == "partial" and not result["rows_ok"]
         assert result["rows"] == 2 and result["ok"] == 1
     async with connect(server()) as client:
         preview = await call(client, "call", **args, preview=True)
