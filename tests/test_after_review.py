@@ -456,6 +456,17 @@ async def test_rejected_written_tokens_cannot_be_renamed_to_run_first(monitored,
         assert len(dry_runs(walls)) == 1
 
 
+async def test_unattended_review_first_executes_once_without_a_size_probe(monitored, walls, model):
+    model.turns.append(reply(**APPROVE))
+    async with connect(monitored(review_first=True)) as client:
+        await unattended(client)
+        card = await call(client, "code", **CODE)
+        done = await call(client, "confirm", **unattended_card(card), **AUTO)
+        assert done.get("monitor_reviewed") and done["execution"]["success"], done
+        assert len(ran(walls)) == 1 and not dry_runs(walls)
+        assert "HarnessRowLimit" in ran(walls)[0]["params"]["code"]
+
+
 async def test_personal_approval_checks_size_without_review(monitored, walls, model):
     async with connect(monitored(), accepting([])) as client:
         done = await call(client, "code", **CODE)

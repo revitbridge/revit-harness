@@ -1,4 +1,5 @@
 """Task book 32 N1: set_parameter by a common English name on a Revit in another language."""
+from dataclasses import replace
 import re
 
 import pytest
@@ -59,6 +60,26 @@ async def test_level_name_resolves_and_reports_normalized(server, revit):
         await call(client, "call", tool="set_parameter",
                    params={"element_ids": "7,8", "parameter_name": "name", "value": "F3"})
         assert len(doc.reads) == 1 and sent(doc.runs[-1]) == "DATUM_TEXT"
+
+
+async def test_pack_supporting_english_names_needs_no_category_read(server, revit, monkeypatch):
+    doc = Categories(revit, {7: "OST_Levels"})
+    host = server()
+    store = host.h.ports.revit.store
+    load = store.load
+
+    def upgraded(name):
+        pack = load(name)
+        if name == "set_parameter":
+            return replace(pack, description=pack.description + " Accepts English parameter names.")
+        return pack
+
+    monkeypatch.setattr(store, "load", upgraded)
+    async with connect(host, accepting([])) as client:
+        result = await call(client, "call", tool="set_parameter",
+                            params={"element_ids": "7", "parameter_name": "Name", "value": "F2"})
+        assert not doc.reads and [sent(code) for code in doc.runs] == ["Name"], result
+        assert "normalized" not in result
 
 
 async def test_two_categories_send_the_call_unchanged(server, revit):

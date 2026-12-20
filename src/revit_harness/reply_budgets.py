@@ -77,7 +77,7 @@ def shape(tool, result, memory, arguments):
     if result.get("state") == "error":
         result = error_reply(result)
     elif tool in WRITE_TOOLS and result.get("state") in WRITTEN and result.get("evidence_id"):
-        result, written = write_reply(result, memory, seen=seen, reason=bool(arguments.get("typed_rows_reason"))), True
+        result, written = write_reply(result, memory, seen=seen), True
     if tool in WRITE_TOOLS:
         current = result.get("next")
         if written and current is not None and current == memory.last_next:
@@ -86,7 +86,7 @@ def shape(tool, result, memory, arguments):
     return result
 
 
-def write_reply(result, memory, *, seen, reason=False):
+def write_reply(result, memory, *, seen):
     reply = {k: v for k, v in result.items() if k not in MOVED}
     if "usage" in reply:
         reply["usage"] = []  # the schema requires the key; the trace and harness_status keep the totals
@@ -124,7 +124,7 @@ def write_reply(result, memory, *, seen, reason=False):
     if seen:
         reply.pop("rows_sample", None)  # the caller typed or previewed these rows
     if (typed := reply.get("rows_typed")) is not None:
-        if reason or typed in memory.shown:
+        if typed in memory.shown:
             reply.pop("rows_typed")
         else:
             memory.shown.append(typed)

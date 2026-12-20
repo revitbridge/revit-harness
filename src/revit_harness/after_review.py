@@ -251,8 +251,9 @@ async def measure(host, state, spec, tool, candidate):
 
 
 async def require_table(host, state, spec):
-    """Other approval routes still need the category check. Never probe unsafe code."""
-    if not host.chat_approval or not isinstance(spec, CodeSpec) or spec.elements or "row_measurement" in host.asking.get():
+    """Keep the separate size check for ask mode. Unattended writes use the in-transaction limit."""
+    if (not host.chat_approval or state.mode.name != "ask" or not isinstance(spec, CodeSpec)
+            or spec.elements or "row_measurement" in host.asking.get()):
         return
     if not (spec.run_once or spec.replacement):
         return

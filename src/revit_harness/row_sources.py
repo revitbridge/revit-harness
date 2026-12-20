@@ -69,11 +69,13 @@ def catalogue(names, query, limit):
                 text="Use rows_from with source, its arguments and map. Preview before writing.")
 
 
-def typed_notice(rows):
+def typed_notice(rows, *, brief=False):
     fields = set().union(*(row.keys() for row in rows))
     scores = {name: len(fields.intersection(info[2].split())) for name, info in SOURCES.items() if name != "table"}
     best = max(scores, key=scores.get)
     choice = best if scores[best] else "'table' with text"
+    if brief:
+        return f"20+ typed rows. Try rows_from: {choice}."
     return f"20+ rows were typed. A source and a mapping give the same rows without counting errors: {choice}."
 
 

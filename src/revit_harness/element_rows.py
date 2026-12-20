@@ -564,7 +564,8 @@ async def recount(query, directories, payload):
         return
 
 
-async def check_source(cache, method, rows, stamp):
+async def check_ask_source(cache, method, rows, stamp):
+    """Only ask mode can substitute a source proposal for the caller's table."""
     integers = {p["name"] for p in method.parameters if p["type"] in ("int", "integer")}
     kind = method.category or builtin_rows.created_category(method.body, method.name) or ""
     params = [p["name"] for p in method.parameters]
@@ -645,9 +646,9 @@ async def prepare_rows(args, tickets, queries, directories, cache=None):
         document = reads.snapshot.document.get("document_id")
         if not generated and (len(parsed.rows) > 20
                               or cache and cache.typed_total(document, method.name, parsed.rows) > 20):
-            if not args.get("typed_rows_reason"):
-                await check_source(cache, method, parsed.rows, stamp)
-            summary["rows_typed"] = row_sources.typed_notice(parsed.rows)
+            if not unattended_code.get() and not args.get("typed_rows_reason"):
+                await check_ask_source(cache, method, parsed.rows, stamp)
+            summary["rows_typed"] = row_sources.typed_notice(parsed.rows, brief=unattended_code.get())
         key = secrets.token_urlsafe(24)
         tickets[key] = (identity, stamp, deepcopy(parsed.rows), skipped, keys, counts)
         while len(tickets) > 16:
@@ -695,9 +696,9 @@ async def propose(args, session, reads=None, *, repair=None):
     if typed and (len(rows) > 20 or cache and cache.typed_total(document, method.name, rows) > 20):
         if reason := args.get("typed_rows_reason"):
             plan["typed_rows_reason"] = reason
-        elif work:
-            await check_source(cache, method, rows, reads.stamp)
-        plan.setdefault("summary", {})["rows_typed"] = row_sources.typed_notice(rows)
+        elif work and not unattended_code.get():
+            await check_ask_source(cache, method, rows, reads.stamp)
+        plan.setdefault("summary", {})["rows_typed"] = row_sources.typed_notice(rows, brief=unattended_code.get())
     if plan["looped"]:
         programs = await asyncio.to_thread(lambda: list(chunks(method, rows, dependencies, document,
                                                               paged=bool(plan.get("rows_guard")))))

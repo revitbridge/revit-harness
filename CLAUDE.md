@@ -123,6 +123,18 @@ The suite runs in parallel worker processes. Add `-n 0` to run one test in a sin
 
 ## Hard constraints
 
+For every step before a Revit row or write action (task book 35):
+
+1. If Revit refuses or fails the action, run it without a pre-check. Catch the failure in
+   that row's SubTransaction, roll back and report Revit's own message.
+2. If Revit silently accepts a wrong result, check the element's parameters once after
+   the action in the same callback. Do not predict the result before the action.
+3. Keep a step in front only for an action that cannot be undone (delete, save, export
+   or link) or when the designer's personal decision depends on it.
+
+Keep model-written code safety review, the in-callback document identity guard, per-row
+transactions and fixed checks, secret redaction and `use_builtin`. Preserve ask mode and 0.2.0.
+
 Embedding hosts import their in-process API from `revit_harness.embed`. A host may
 raise `ApiError` subclasses from its ports to return a status and machine-readable code.
 
@@ -501,7 +513,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   `harness_state` and `harness_code` via `next_tools`.
   Chat execution paths are reads, one kind of element per table, and run-once code without rows.
   Refuse five or more additions in one model category with `use_rows`, ignoring dependants.
-  Before monitor review reuse the safe dry run or measure once with ledger action `rows_dry_run`.
+  Row tables run once. For code without rows, reuse the run-first measurement (`review_dry_run`).
+  Only ask mode makes a separate size measurement (`rows_dry_run`) when needed.
   If a safe measurement is unavailable or incomplete, retain required approvals and compare IDs inside a bounded sub-transaction before commit.
   Only a dry run and `single_body: true` exempt levels, grid arrays, views, materials and element types.
   Split creation by kind. Prefer `rows_from` (up to 5,000 rows) to 1-500 typed `rows`.
@@ -544,8 +557,11 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Cache 16 tickets per connection. Bind the exact rows to the input, watcher, document and change sequence.
   On a stale ticket recount, return `rows_changed` and require a fresh preview. Recheck before dispatch.
   Limit guarded row writes to 128 rows per callback.
-  Above 20 typed rows, try sources without a model unless typed_rows_reason has 20 trimmed characters or more.
   Count typed rows per tool, connection and document across calls, so tables of 12, 16 and 16 rows add up.
+  In unattended mode, run typed rows as supplied. Never read primitives or levels to find a replacement
+  for a typed table or preview. Report `typed_rows_reason` in `ignored`. Above 20 rows, build `rows_typed`
+  from the supplied fields. Use the existing cross-level advice when a table repeats on another storey.
+  Only in ask mode, above 20 typed rows, try sources unless typed_rows_reason has 20 trimmed characters or more.
   Keep that reason on the report row. Cache each bounded primitive read per connection, watcher, document and
   change sequence for eight documents, sharing grids and line kinds and keying regions by level.
   Ignore case, underscores and trailing mm. Try start/end XY, XY numbered 1/2 or 0/1, XY, mid XY, then elevation.
@@ -611,7 +627,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   `Name` maps to DATUM_TEXT for levels and grids, VIEW_NAME for views and ROOM_NAME for rooms.
   For materials and element types, leave `set_parameter` names unchanged because the name members are read-only
   on Revit 2026. Row `set` writes and verifies `Element.Name`, including in the ensure tools. Duplicate names fail the row.
-  With chat approval, before binding a `set_parameter` call or batch entry whose `parameter_name` is a name in
+  If the installed `set_parameter` description advertises English names, pass them through without a category read.
+  Otherwise (including bridge 0.15.1), with chat approval, before binding a call or batch entry whose `parameter_name` is a name in
   `element_source.COMMON_NAMES` (never a member name or GUID) and whose `element_ids` are explicit, read the categories of those
   ids in one guarded read (`parameter_names.py`, `(types)` for an element type), cached per connection,
   watcher, document and change sequence. When every element maps the name to the same member, send its first
@@ -1213,8 +1230,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   counts. Skip omitted stages. Without a plan use all of `guides/stages.yaml`. Keep the plan, progress and guarded
   repeat keys in the host's document report memory across connections. Use existing summary, built and repair
   evidence only. Show `harness_state.stages` within 600 characters and `stage_next` on change.
-  Only a current complete observation of zero walls blocks a built-in wall-hosted door or window table with
-  `no_host`. Give other missing prerequisite advice in `stage_note`.
+  Report missing prerequisites, including a current complete observation of zero walls, in `stage_note`.
+  Let the wall lookup at placement time report `no_host` per row.
 - In unattended chat, keep the newest 5,000 creating observations in `harness/experience.jsonl` without caller
   names, IDs or values. Count each clean shape once per connection at close. After two clean connections prefer
   the lowest median characters per row, then median time. Mark two refusals with the same code as avoid.
@@ -1358,7 +1375,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Brief and full chat status include built for this connection and document, grouped by function or tool with requested and
   successful rows, zero-based failed indices, five checks, created and present counts and category totals.
   Check up to 5,000 distinct IDs in one guarded read (180 ms callback, one second overall), returning null for unknown presence.
-  Return built with already_verified instead of running a covered counting or listing probe unless verify_anyway is true.
+  In unattended mode run requested read batches and probes, even with a current summary or covered categories.
+  In ask mode return built with already_verified instead of running a covered counting or listing probe unless verify_anyway is true.
   Require return and document collectors filtered by literal built-in category, a braced foreach over a literal category
   array or a class in built.CLASSES, all covered by built. Check interpolation expressions too.
   Allow only the calls and members in built.METHODS and built.MEMBERS for collection, loops, lists and strings,
@@ -1375,7 +1393,7 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   characters beside the brief and full budgets, with 60 room rows and `<list>_more` counts, and page the lists
   with the `summary_*` sections in their own order. `harness_state` shows it from memory while no write has
   happened since it was read.
-  While no write has happened since the summary was read and the change number is unchanged, answer a read
+  In ask mode, while no write has happened since the summary was read and the change number is unchanged, answer a read
   batch, or a probe without helpers or parameters whose code `built.reads_only` accepts, with `summary` and
   notice `in_summary` instead of running it. That rule widens the counting rule: collectors, parameter reads,
   geometry reads and string building pass; creation, deletion, parameter or member writes, transactions, files,
@@ -1437,8 +1455,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   failed, notices, `rows_sample` (not for typed rows or a previewed ticket), the five checks as `row_checks`,
   monitor, evidence_id, state_seq, the four gates, every safety field (`derived_unreviewed`, `previous_failure`,
   `review_state`, `already_ran`, `normalized`, `retried`, `repeat`, hints and warnings) and `next` only when it
-  differs from the previous write tool reply's. `rows_typed` shows once per connection and not with
-  `typed_rows_reason`. `usage` stays as an empty list because the schema requires it. Moved to the ledger,
+  differs from the previous write tool reply's. Each `rows_typed` note shows once per connection.
+  `usage` stays as an empty list because the schema requires it. Moved to the ledger,
   histories, trace and report: `autonomy_policy`, `mode_by`, `autonomous`, `monitor_reason`, `seconds`,
   `review_waited_s`, `monitor_notes` (a count and the first note's first 160 characters stay), usage, `classes`
   with nothing moved or removed and a validation that passed.

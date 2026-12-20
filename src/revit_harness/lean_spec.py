@@ -45,13 +45,14 @@ def asked_names(spec):
     return {b.name: value for b in getattr(spec, "parameters", ()) if (value := asked_value(b)) is not None}
 
 
-async def common_parameter_name(name, params, reads, derived):
+async def common_parameter_name(pack, params, reads):
     """Task book 32 N1: set_parameter by a common English name sends the member every named element uses."""
     from revit_harness import parameter_names
     from revit_harness.written_code import generalization
     work = generalization.get()
     asked = params.get("parameter_name")
-    if (name != "set_parameter" or work is None or not work.host.chat_approval
+    if (pack.name != "set_parameter" or work is None or not work.host.chat_approval
+            or re.search(r"\benglish\s+(?:parameter\s+)?names?\b", pack.description, re.I)
             or not parameter_names.candidates(asked) or not parameter_names.explicit_ids(params)):
         return params, reads, None
     if reads is None:
@@ -326,7 +327,7 @@ async def prepare_pack(tool, params, task, session, *, reads=None, direct=False,
         raise ApiError(422, "selection_target", "This call targets the current selection. Supply explicit element IDs.")
     asked = None
     if direct and builtin:
-        params, reads, asked = await common_parameter_name(name, params, reads, derived)
+        params, reads, asked = await common_parameter_name(pack, params, reads)
     live_params = [p for p in pack.parameters if p["name"] in params and choice_source(p)]
     if reads is None and (not direct or live_params):
         # Check a card's exact spelling live before resolving a cache miss as a fuzzy match.

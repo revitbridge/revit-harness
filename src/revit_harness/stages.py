@@ -8,7 +8,6 @@ from pydantic import BaseModel, Field, model_validator
 
 from revit_harness import built, builtin_rows, element_source, guides, repeat_builds, row_sources, start_pack
 from revit_harness.cards import compact
-from revit_harness.errors import ApiError
 
 MAP = {s.id: s for s in guides.stage_map.stages}
 KINDS = {c: s.id for s in MAP.values() for c in s.categories}
@@ -205,8 +204,6 @@ def check(state, rows, stamp, writes, source):
         if (summary.get("skipped", {}).get("categories") or summary.get("categories") is None
                 or any(r["category"] == "OST_Walls" and r["count"] for r in summary["categories"])):
             missing.remove("walls")
-        elif rows["name"] in element_source.HOSTED:
-            raise ApiError(422, "no_host", "No walls in the current model. Create the hosting walls first.")
     if missing:
         return "Missing " + ", ".join(missing) + "."
 

@@ -174,7 +174,7 @@ def storey(args):
     return (tool, source, digest), source, level
 
 
-def per_level_advice(seen, advised, args):
+def per_level_advice(seen, advised, args, *, brief=False):
     """Advice once per tool and source when a second storey repeats the same table. Never a refusal."""
     found = storey(args)
     if not found:
@@ -187,5 +187,7 @@ def per_level_advice(seen, advised, args):
     if len(levels) < 2 or key[:2] in advised:
         return None
     advised.add(key[:2])
+    if brief:
+        return PER_STOREY
     return (f"This is a second storey of the same {key[0]} table over {source}. One call with cross over "
             "levels covers every storey. " + PER_STOREY)

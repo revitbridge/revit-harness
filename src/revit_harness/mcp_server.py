@@ -411,7 +411,6 @@ OPT_OUT_RETRY = ("Nothing was written and the card is still pending. The owner c
                  "in the harness window. Then call harness_confirm again with this session_id.")
 OPT_OUT_NOT_SHOWN = "The client answered the approval form itself without showing it to the designer. " + OPT_OUT_RETRY
 CONFIRM_RETRY = {
-    "no_host": "Create the hosting walls before retrying this table.",
     "rows_changed": "Preview again and use the new rows_ticket for a fresh card.",
     "invalid_choice": "Read the current choices and request a new card.",
     "selection_target": "Supply explicit element IDs in a new call.",
@@ -3538,6 +3537,9 @@ class MCPHost:
             if element_form and (model not in (Call, Code) or prepare):
                 raise ApiError(422, "invalid_args", "Use rows or rows_from on a write without expect, prepare or probe.")
             supplied_args = normalize_arguments(model, supplied_args, self.h.ports.revit, ignored)
+            if element_form and state.mode.name == "unattended" and "typed_rows_reason" in supplied_args:
+                del supplied_args["typed_rows_reason"]
+                ignored.append("typed_rows_reason")
             if self.chat_approval and model in (Call, Code, Probe):
                 supplied_args = chat_conveniences(model, supplied_args, normalized, source_descriptions)
             validator = model
@@ -4782,7 +4784,7 @@ class MCPHost:
                                    derived=list(dict.fromkeys(k for e in args.calls if e.tool == name for k in e.derived)))
                 result = await self.consume(ctx, self.service.elements(request, sid))
             elif isinstance(args, Call):
-                if (args.calls and call_kind == "read" and not getattr(args, "read_anyway", True)
+                if (args.calls and call_kind == "read" and not unattended_code.get() and not getattr(args, "read_anyway", True)
                         and (summary := await self.current_summary(ctx.lifespan_context))):
                     return self.summary_answer(sid, summary)
                 if args.calls:
@@ -4831,7 +4833,8 @@ class MCPHost:
                             self.asking.get()["review"] = self.batch_review(card)
                             result.update(confirm={"allowed": False}, refusal=AGENT_REVIEW)
             elif isinstance(args, Code):
-                if (isinstance(args, ChatProbe) and not args.verify_anyway and not args.read_anyway and not args.uses
+                if (isinstance(args, ChatProbe) and not unattended_code.get()
+                        and not args.verify_anyway and not args.read_anyway and not args.uses
                         and not args.parameters
                         and not written_code.secret_in(args.model_dump(), self.h.ports.known_secrets())):
                     if (await asyncio.to_thread(closing.reads_only, args.code)
@@ -5108,7 +5111,8 @@ class MCPHost:
         if (self.chat_approval and isinstance(args, RowInput) and not args.preview and result.get("state") != "error"
                 and (advice := row_forms.per_level_advice(ctx.lifespan_context.per_level,
                                                           ctx.lifespan_context.per_level_advised,
-                                                          args.model_dump(include={"tool", "rows", "rows_from"})))):
+                                                          args.model_dump(include={"tool", "rows", "rows_from"}),
+                                                          brief=unattended_code.get()))):
             result["next"] = " ".join(filter(None, (result.get("next"), advice)))
         result["usage"] = self.trace.totals(sid, after_turn=before if not isinstance(args, Status) else 0) if sid else []
         return result
@@ -5506,8 +5510,6 @@ class MCPHost:
     def next_step(self, result):
         """What the calling agent does next, in one line, for a result that needs a next step. The
         same rules are in the server instructions; a client may not show those."""
-        if result.get("code") == "no_host":
-            return CONFIRM_RETRY["no_host"]
         if result.get("rows_changed"):
             return CONFIRM_RETRY["rows_changed"]
         if result.get("code") == "no_rows":

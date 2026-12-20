@@ -5,11 +5,13 @@ from pathlib import Path
 import pytest
 
 from revit_harness import model_summary
+from tests.test_autonomy import AUTO, unattended, unattended_card
 from tests.test_built import Project, WALLS
 from tests.test_element_rows import GRIDS, ROWS
 from tests.test_grants_and_review import accepting
 from tests.test_helpers import compile_standins
 from tests.test_mcp_server import anyio_backend, connect, server, status_entries
+from tests.test_monitor import monitored
 from tests.test_probe import dry_runs
 from tests.test_write_code import call, compiling
 
@@ -177,6 +179,27 @@ def test_cut_keeps_whole_rows_and_counts():
     for key in ("rooms", "walls", "grids"):
         assert len(twice[key]) + twice[key + "_more"] == len(big[key])
     assert set(twice["sections"]) == {"summary_rooms", "summary_walls", "summary_grids", "summary_categories"}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("kind", ["built", "summary", "batch"])
+async def test_unattended_probes_and_reads_run_even_when_the_report_covers_them(monitored, revit, kind):
+    doc = Summarized(revit, {0: page()})
+    async with connect(monitored()) as client:
+        await unattended(client)
+        card = await call(client, "call", tool="create_wall", rows=ROWS[:2])
+        assert (await call(client, "confirm", **unattended_card(card), **AUTO))["ok"] == 2
+        if kind != "built":
+            status = await call(client, "status")
+            assert status["summary"] and status["built"]["rows"]
+        if kind == "batch":
+            result = await call(client, "call", calls=[dict(tool="query_levels", params={})] * 2)
+            assert len(result.get("results", [])) == 2, result
+        else:
+            result = await call(client, "code", probe=True, task="Count walls", code=f"return {WALLS}.GetElementCount();")
+            assert result.get("rolled_back") and len(dry_runs(revit)) == 1, result
+        assert "notice" not in result
+        assert len(doc.summaries) == len(doc.checks) == int(kind != "built")
 
 
 @pytest.mark.anyio

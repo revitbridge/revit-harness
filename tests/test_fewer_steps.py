@@ -5,15 +5,19 @@ import json
 
 import pytest
 
-from revit_harness import guides, start_pack
+from revit_harness import guides, row_forms, start_pack
+from revit_harness.cards import compact
 from tests.fake_revit import WALL
 from tests.test_autonomy import AUTO, unattended, unattended_card
 from tests.test_clients import GRID_CALL
 from tests.test_grants_and_review import accepting, seed
 from tests.test_mcp_server import anyio_backend, connect, server
 from tests.test_monitor import APPROVE, monitored, reply
-from tests.test_row_sources import Drawing
-from tests.test_write_code import call
+from tests.test_probe import dry_runs
+from tests.test_repeated_storeys import walls
+from tests.test_row_sources import COLUMN_CODE, Drawing
+from tests.test_typed_sources import COLUMNS
+from tests.test_write_code import call, compiling
 
 pytestmark = pytest.mark.anyio
 GATES = ("repairs_open", "grant_left", "builtin_left", "pending_tools")
@@ -87,6 +91,48 @@ async def test_typed_tables_of_one_tool_add_up_for_the_source_check(server, revi
     async with connect(server(), accepting([])) as client:
         alone = await call(client, "call", tool="create_wall", rows=VERTICAL)
         assert alone.get("ok") == len(VERTICAL) and "rows_typed" not in alone, alone
+
+
+async def test_unattended_typed_tables_run_without_source_or_level_reads(monitored, revit):
+    doc = Drawing(revit)
+    async with connect(monitored()) as client:
+        await unattended(client)
+        card = await call(client, "call", tool="create_wall", rows=HORIZONTAL)
+        assert (await call(client, "confirm", **unattended_card(card), **AUTO))["ok"] == 4
+        segments = await call(client, "call", tool="create_wall", rows=VERTICAL)
+        assert segments.get("ok") == len(VERTICAL) and segments["rows_typed"], segments
+        repeated = await call(client, "call", tool="create_wall", rows=walls())
+        assert repeated.get("ok") == 24 and len(doc.writes) == 3, repeated
+        assert not doc.queries and not dry_runs(revit)
+
+
+@pytest.mark.parametrize("size", [12, 22])
+async def test_unattended_typed_preview_and_ignored_reason(monitored, revit, size):
+    doc = Drawing(revit)
+    async with connect(monitored()) as client:
+        await unattended(client)
+        args = dict(tool="create_wall", rows=(HORIZONTAL + VERTICAL)[:size])
+        preview = await call(client, "call", **args, preview=True)
+        assert preview.get("rows_ticket") and not doc.writes, preview
+        card = await call(client, "call", **args, rows_ticket=preview["rows_ticket"], typed_rows_reason="legacy")
+        assert card.get("ignored") == ["typed_rows_reason"], card
+        done = await call(client, "confirm", **unattended_card(card), **AUTO)
+        assert done["ok"] == size and ("rows_typed" in done) == (size > 20) and len(doc.writes) == 1
+        again = await call(client, "call", tool="create_wall", rows=[dict(row, level_name="L2") for row in args["rows"]])
+        assert again["ok"] == size and row_forms.PER_STOREY in again["next"], again
+        assert ("rows_typed" in again) == (size <= 20) and len(compact(again)) <= 900
+        assert not doc.queries and not dry_runs(revit)
+
+
+async def test_unattended_code_keeps_typed_rows_and_monitor_review(monitored, model, revit, compiling):
+    doc = Drawing(revit)
+    model.turns.append(reply(**APPROVE))
+    async with connect(monitored()) as client:
+        await unattended(client)
+        card = await call(client, "code", **COLUMN_CODE, rows=COLUMNS)
+        done = await call(client, "confirm", **unattended_card(card), **AUTO)
+        assert done["ok"] == len(COLUMNS) and done["monitor_reviewed"] and done["rows_typed"], done
+        assert len(doc.writes) == 1 and not doc.queries and not dry_runs(revit)
 
 
 def test_start_pack_says_no_polling_and_one_closing_status():

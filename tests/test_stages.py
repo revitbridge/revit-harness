@@ -62,7 +62,7 @@ async def test_plan_counts_and_resume(monitored, revit):
         assert (await call(client, "state", plan=[]))["stages"]["next"] is None
 
 
-async def test_certain_missing_wall_only_with_current_complete_facts(monitored, revit):
+async def test_missing_walls_advise_but_the_host_lookup_decides_each_row(monitored, revit):
     empty = dict(page(), by_level={}, by_type={}, walls={})
     doc = Summarized(revit, {0: empty})
     async with connect(monitored()) as client:
@@ -71,14 +71,16 @@ async def test_certain_missing_wall_only_with_current_complete_facts(monitored, 
         await call(client, "confirm", **unattended_card(card), **AUTO)
         assert (await call(client, "status"))["summary"]["walls"] == []
         request = dict(tool="create_door_on_wall", rows=[DOOR])
-        denied = await call(client, "call", **request)
-        assert denied.get("code") == "no_host" and len(doc.writes) == 1, denied
-        assert "walls" in denied.get("next", ""), denied
+        result = await call(client, "call", **request)
+        assert "code" not in result and len(doc.writes) == 2, result
+        assert result["failed"][0]["check"] == "no_host" and result["ok"] == 0
+        assert "walls" in result["stage_note"] and len(doc.summaries) == 1
+        await call(client, "status")
         note = await call(client, "call", tool="create_room", rows=[dict(level_name="L1", x=500, y=500)])
-        assert "walls" in note.get("stage_note", "") and len(doc.writes) == 2, note
+        assert "walls" in note.get("stage_note", "") and len(doc.writes) == 3, note
         revit.outside_edit(modified=[41])
-        await call(client, "call", **request)
-        assert len(doc.writes) == 3 and len(doc.summaries) == 1
+        again = await call(client, "call", **request)
+        assert "stage_note" not in again and len(doc.writes) == 4 and len(doc.summaries) == 2
 
 
 async def test_failed_checks_keep_stage_open_and_next_does_not_repeat(monitored, revit):

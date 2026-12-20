@@ -11,6 +11,7 @@ from tests.test_element_rows import LEVEL, Rows
 from tests.test_grants_and_review import accepting
 from tests.test_mcp_server import anyio_backend, connect, server
 from tests.test_monitor import APPROVE, REJECT, monitored, reply
+from tests.test_probe import dry_runs
 from tests.test_template_review import CALL, NAME, approve_code
 from tests.test_write_code import (
     ARGS, DELETING, LEVEL_DELETED, LEVELS_UNCHANGED, call, compiling, level_counts, publication,
@@ -91,6 +92,7 @@ async def test_approval_recorded_then_used_by_a_new_host(monitored, model, revit
         assert result["monitor_evidence_id"] == first["evidence_id"]
         again = await call(client, "call", tool=LEVEL["name"], rows=[dict(height=4000)])
         assert again["state"] == "done" and again["monitor"] == "tool_approved", again
+        assert len(doc.writes) == 3 and not dry_runs(revit)
         assert len(model.requests) == 1 and other.granted_runs == 0
         status = await call(client, "status", report="full")
         assert status["monitor"]["tool_approved"] == 2 and status["monitor"]["calls"] == 0
