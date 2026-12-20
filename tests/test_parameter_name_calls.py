@@ -103,3 +103,16 @@ def test_start_pack_lists_editing_tools():
     line = start_pack.editing_line("set_parameter", ["parameter_name", "value", "element_ids"])
     assert line.startswith("set_parameter: parameter_name value element_ids")
     assert "member names always work" in line and "common English names" in line
+
+
+async def test_type_and_material_names_are_sent_unchanged(server, revit):
+    """Task book 33 Q3: type and material name members are read-only on Revit 2026, so no Name row for them."""
+    from revit_harness import parameter_names
+    assert set(parameter_names.candidates("Name")) == {"OST_Levels", "OST_Grids", "OST_Views", "OST_Rooms"}
+    doc = Categories(revit, {7: "(types)", 8: "OST_Materials"})
+    async with connect(server(), accepting([])) as client:
+        for ids in ("7", "8"):
+            result = await call(client, "call", tool="set_parameter",
+                                params={"element_ids": ids, "parameter_name": "Name", "value": "New"})
+            assert "normalized" not in result, result
+    assert [sent(code) for code in doc.runs] == ["Name", "Name"]

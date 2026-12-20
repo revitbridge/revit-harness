@@ -138,6 +138,10 @@ def test_created_kind_and_refusals():
 
 
 @pytest.mark.parametrize("name,rows,checks", [
+    ("ensure_material", [dict(name="M", set={"Name": "Final"})],
+     'Expect(failed.Count == 0 && created.Single().Name == "Final", "material rename");'),
+    ("ensure_family_type", [dict(category="Doors", name="D", family="Sliding", set={"Name": "Final"})],
+     'Expect(failed.Count == 0 && created.Single().Name == "Final", "type rename");'),
     ("ensure_material",
      [dict(name="C30", copy_from="Concrete", color="#808080"), dict(name="concrete"),
       dict(name="Steel", color="10,20,30"), dict(name="Brick", copy_from="Missing")],

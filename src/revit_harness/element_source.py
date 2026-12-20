@@ -453,30 +453,51 @@ COMMON_NAMES = {
     "OST_StructuralColumns": {**SECTION_NAMES, **MARKS},
     "OST_Columns": {**SECTION_NAMES, **MARKS},
     "OST_StructuralFraming": {**SECTION_NAMES, **MARKS},
-    # Task book 32 N1: the name of a datum, view, room, material or element type.
+    # Task book 32 N1: the name of a datum, view or room. Task book 33 Q3: a type's or material's name members
+    # (SYMBOL_NAME_PARAM, ALL_MODEL_TYPE_NAME, MATERIAL_NAME) are read-only on Revit 2026; a row set of Name on
+    # an element type or a material sets Element.Name instead (SET_VALUES).
     "OST_Levels": {"Name": ("DATUM_TEXT",)},
     "OST_Grids": {"Name": ("DATUM_TEXT",)},
     "OST_Views": {"Name": ("VIEW_NAME",)},
     "OST_Rooms": {"Name": ("ROOM_NAME",), **MARKS},
-    "OST_Materials": {"Name": ("MATERIAL_NAME",)},
-    "(types)": {"Name": ("SYMBOL_NAME_PARAM", "ALL_MODEL_TYPE_NAME")},
 }
 
 
 def common_names():
-    """The table as a C# dictionary keyed by category and the lowercase name."""
+    """Row fallback for aliases and shared labels. The pack still needs the full normalization table."""
     items = [f'{{"{category}|{name.lower()}", new[] {{ {", ".join(chr(34) + m + chr(34) for m in members)} }}}}'
-             for category, names in COMMON_NAMES.items() for name, members in names.items()]
+             for category, names in COMMON_NAMES.items() for name, members in names.items()
+             if name not in OPENING_NAMES]
     return "readonly Dictionary<string, string[]> CommonNames = new Dictionary<string, string[]> {\n    " + \
         ",\n    ".join(items) + "\n};"
 
 
-FIND_PARAMETER = """Parameter FindParameter(Element target, string key) {
-    // The exact name, then a BuiltInParameter member name, then the common name for the target's category.
+FIND_PARAMETER = """readonly Dictionary<BuiltInParameter, string> englishLabels = new Dictionary<BuiltInParameter, string>();
+Parameter ByEnglishLabel(Element target, string key) {
+    // Task book 33 Q3: exactly one built-in parameter whose English label is the key, in any case.
+    Parameter found = null;
+    if (target == null) return null;
+    foreach (Parameter item in target.Parameters) {
+        try {
+            var builtIn = (item?.Definition as InternalDefinition)?.BuiltInParameter ?? BuiltInParameter.INVALID;
+            if (builtIn == BuiltInParameter.INVALID) continue;
+            if (!englishLabels.TryGetValue(builtIn, out var label))
+                englishLabels[builtIn] = label = LabelUtils.GetLabelFor(builtIn, Autodesk.Revit.ApplicationServices.LanguageType.English_USA);
+            if (!string.Equals(label, key, StringComparison.OrdinalIgnoreCase)) continue;
+        } catch (Exception) { continue; }
+        if (found != null) return null;
+        found = item;
+    }
+    return found;
+}
+Parameter FindParameter(Element target, string key) {
+    // The exact name, then a BuiltInParameter member name, then the English label of one built-in parameter,
+    // then the common name for the target's category.
     var p = target?.LookupParameter(key);
     if (p == null && Enum.TryParse(key, false, out BuiltInParameter member) &&
         Enum.IsDefined(typeof(BuiltInParameter), key))
         p = target?.get_Parameter(member);
+    if (p == null) p = ByEnglishLabel(target, key.Trim());
     var category = target?.Category == null ? "" : ((BuiltInCategory)target.Category.Id.Value).ToString();
     if (p == null && CommonNames.TryGetValue(category + "|" + key.Trim().ToLowerInvariant(), out var members))
         foreach (var name in members)
@@ -488,9 +509,13 @@ string WritableNames(Element target) {
     var names = new List<string>();
     if (target != null)
         foreach (Parameter item in target.Parameters) {
-            if (item == null || item.IsReadOnly || item.Definition == null) continue;
-            var builtIn = (item.Definition as InternalDefinition)?.BuiltInParameter ?? BuiltInParameter.INVALID;
-            names.Add(item.Definition.Name + (builtIn != BuiltInParameter.INVALID ? " (" + builtIn + ")" : ""));
+            try {
+                if (item == null || item.IsReadOnly) continue;
+                var definition = item.Definition;
+                if (definition == null) continue;
+                var builtIn = (definition as InternalDefinition)?.BuiltInParameter ?? BuiltInParameter.INVALID;
+                names.Add(definition.Name + (builtIn != BuiltInParameter.INVALID ? " (" + builtIn + ")" : ""));
+            } catch (Exception) { continue; }
         }
     names.Sort(StringComparer.Ordinal);
     if (names.Count == 0) return "none";
@@ -503,6 +528,15 @@ SET_VALUES = """void ApplyValues(Element target, Dictionary<string, object> valu
     foreach (var pair in values) {
         var key = pair.Key;
         try {
+            if ((target is ElementType || target is Material)
+                && string.Equals(key.Trim(), "Name", StringComparison.OrdinalIgnoreCase)) {
+                // Task book 33 Q3: a type's or material's name parameter is read-only; Element.Name is not.
+                // Revit refuses a name in use, and that fails the row.
+                if (!(pair.Value is string name)) throw new InvalidOperationException("Wrong value type.");
+                if (!verify && target.Name != name) target.Name = name;
+                if (target.Name != name) throw new InvalidOperationException(verify ? "Readback mismatch." : "Value refused.");
+                continue;
+            }
             var p = FindParameter(target, key);
             if (p == null) throw new InvalidOperationException("No such parameter. Writable: " + WritableNames(target) + ".");
             if (p.IsReadOnly) throw new InvalidOperationException("Read-only.");

@@ -9,7 +9,7 @@ from collections import Counter, OrderedDict, deque
 from datetime import datetime, timezone
 from contextlib import aclosing, asynccontextmanager, contextmanager, nullcontext
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import zip_longest
 from pathlib import Path
 from typing import Annotated, Literal
@@ -26,6 +26,7 @@ from revit_bridge.validators.base import extract_ids
 
 from revit_harness import built as closing, builtin_rows, element_rows, model_summary, row_sources, status_report
 from revit_harness import call_retries, parameter_names, repeat_builds, reply_budgets, row_forms, start_pack
+from revit_harness import experience, stages
 from revit_harness.parameter_names import EXPLICIT_IDS, explicit_ids
 from revit_harness.element_rows import CREATING_BUILTINS
 from revit_harness import (
@@ -39,7 +40,7 @@ from revit_harness.clients import MONITOR_REVIEW, RUN_FIRST_NOTICE, ClientAdapte
 from revit_harness.config_file import ConfigError
 from revit_harness.console import Output
 from revit_harness.context import RawContext, context_error
-from revit_harness.document_changes import DocumentStamp, missing_creations, read_status, report_identity
+from revit_harness.document_changes import DocumentStamp, missing_creations, read_status, report_identity, report_pair
 from revit_harness.placement_offsets import MarkStore, REPORT_FIELDS, prevents_reuse
 from revit_harness.typed_sources import SourceCache
 from revit_harness.code_checks import change_counts, expected_counts, failure_stale
@@ -410,6 +411,7 @@ OPT_OUT_RETRY = ("Nothing was written and the card is still pending. The owner c
                  "in the harness window. Then call harness_confirm again with this session_id.")
 OPT_OUT_NOT_SHOWN = "The client answered the approval form itself without showing it to the designer. " + OPT_OUT_RETRY
 CONFIRM_RETRY = {
+    "no_host": "Create the hosting walls before retrying this table.",
     "rows_changed": "Preview again and use the new rows_ticket for a fresh card.",
     "invalid_choice": "Read the current choices and request a new card.",
     "selection_target": "Supply explicit element IDs in a new call.",
@@ -527,6 +529,7 @@ class OperatingMode:
 @dataclass(eq=False)
 class Invocation(Activity):
     """Capture the queue and approval state before scheduling an MCP worker."""
+    samples: list = field(default_factory=list)
     lock: object = None
     turn: WriteTurn | None = None
     mode: OperatingMode | None = None
@@ -612,6 +615,7 @@ class ReportDocuments:
         self.checked = OrderedDict()
         self.samples = OrderedDict()
         self.closed_tools = set()
+        self.stages = stages.Documents()
 
     def record(self, doc, ids):
         if doc and ids:
@@ -631,6 +635,7 @@ class ReportDocuments:
                 pending = await host.pending_tools()
                 closed = "closed:" + secrets.token_hex(16)
                 self.samples.pop(path, None)
+                self.stages.pop(path, None)
                 # Old pending files still carry the path. Identify the particular save, not its reusable name.
                 self.closed_tools.intersection_update(map(pending_identity, pending))
                 self.closed_tools.update(pending_identity(r) for r in pending if r.get("document_id") == path)
@@ -644,6 +649,7 @@ class ReportDocuments:
                         if row.get("document_id") == path:
                             row["document_id"] = closed
             self.record(path, self.samples.pop(pair, ()))
+            self.stages.move(pair, path)
             self.checked[pair] = path
             self.checked.move_to_end(pair)
             if len(self.checked) > REPORT_DOCUMENTS:
@@ -729,6 +735,8 @@ class ActionHistory:
 
 @dataclass(eq=False)
 class ApprovalConversation:
+    learning: experience.Connection = field(default_factory=experience.Connection)
+    unbound_stages: stages.Record = field(default_factory=stages.Record)
     board: "board.Board | None" = None
     suggestions: "board.Suggestions | None" = None
     no_writer_reported: bool = False
@@ -1029,6 +1037,10 @@ async def approval_conversation(server):
             state.after.expire_all()
             if state.board:
                 await state.board.shutdown()
+                try:
+                    await state.learning.close(state.board.repairs)
+                except (OSError, RuntimeError, ValueError):
+                    pass  # Optional local statistics never affect shutdown.
             if state.host:
                 await state.host.discovery.shutdown(state)
             await saving.shutdown(state)
@@ -1391,6 +1403,7 @@ class Mode(Arguments):
     harness_mode using mode and mode_ticket, then retry the task call."""
 
     mode: Literal["ask", "unattended"] = Field(description="The client's choice for this connection.")
+    plan: list[stages.Target] | None = Field(None, description="Replace unattended stages and optional counts.")
     mode_ticket: str = Field(min_length=1, max_length=128, description="Current ticket from this connection.")
     designer_reply: str = Field(default_factory=str, exclude=True, description="Optional note for the mode record.")
     policy: str = Field(default_factory=str, exclude=True, description="Optional policy text for the mode record.")
@@ -1463,6 +1476,7 @@ class Result(Arguments):
 class State(Arguments):
     """Read this connection's short board from memory. Use since with wait_s to wait for the next change."""
     since: int | None = Field(None, ge=0, description="Only rows changed after this seq.")
+    plan: list[stages.Target] | None = Field(None, description="Replace unattended stages and optional counts.")
     wait_s: float = Field(0, ge=0, le=60, description="Wait at most this many seconds for a newer seq.")
 
 
@@ -2115,6 +2129,7 @@ class MCPHost:
         self.agent_reviewed = []
         self.monitor_reviewed = []
         self.report_documents = ReportDocuments()
+        self.stage_tools = {}
         self.guides_read = set()
         self.previous_failures = {}
         self.chat_approved = []
@@ -2272,12 +2287,21 @@ class MCPHost:
             del self.previous_failures[tool]
         box = self.asking.get()
         box["document_id"] = doc
-        if self.chat_approval and doc and (elements or not isinstance(spec, (CodeSpec, OpenViewSpec))):
-            history = state.action_log(doc).built
-            for table in audit.tables:
-                history.add(table)
-            if not elements:
-                history.add(closing.entry(tool, audit.pack_category, receipt, execution_ok(receipt)))
+        if self.chat_approval and (elements or not isinstance(spec, (CodeSpec, OpenViewSpec))):
+            items = audit.tables if elements else [closing.entry(tool, audit.pack_category, receipt, execution_ok(receipt))]
+            for item in items:
+                if doc:
+                    state.action_log(doc).built.add(item)
+                if state.mode.name == "unattended":
+                    category = (self.stage_tools.get(item["name"], (None,))[0]
+                                or audit.pack_category or (elements or {}).get("category"))
+                    if doc:
+                        self.stage_record(state, doc).record(item, category)
+                    if call and experience.enabled() and (sample := experience.sample(item, category, elements)):
+                        call.samples.append(sample)
+        elif (self.chat_approval and state.mode.name == "unattended" and call and isinstance(spec, CodeSpec)
+              and experience.enabled() and (sample := experience.one_off(spec, receipt, execution_ok(receipt)))):
+            call.samples.append(sample)
         if self.chat_approval and doc and execution_ok(receipt) and not elements and not audit.tables:
             # Materials and element types come from run-once code and single calls, not from tables.
             made = audit.added or extract_ids(receipt.get("result"))
@@ -2508,11 +2532,37 @@ class MCPHost:
             self.change_mode(state, args.mode, "client", designer_reply=args.designer_reply,
                              policy=args.policy, shown=args.shown)
         mode = state.mode
+        if mode.name == "unattended" and args.plan is not None:
+            self.stage_record(state).plan = args.plan
+            state.board.changed()
         step = UNATTENDED_RULE if mode.name == "unattended" else "Continue with the task."
         return dict(session_id=None, state="answered", text=f"Mode set to {mode.name}.", usage=[],
                     next=step, **mode.status())
 
-    def start_pack(self):
+    def stage_record(self, state, doc=None):
+        reports = self.report_documents
+        latest = self.h.ports.writes.history.latest
+        if not doc and latest:
+            pair = report_pair(latest)
+            doc = reports.checked.get(pair) or state.resolve_document(pair)
+        if not doc:
+            return state.unbound_stages
+        record = reports.stages.get_record(doc, REPORT_DOCUMENTS)
+        if state.unbound_stages.plan is not None:
+            record.plan, state.unbound_stages.plan = state.unbound_stages.plan, None
+        return record
+
+    def stage_view(self, state, plan=None):
+        record = self.stage_record(state)
+        if plan is not None:
+            record.plan = plan
+            state.board.changed()
+        repairs = state.board.repairs
+        unresolved = [cat for key, (doc, cat, _, _) in repairs.keys.items()
+                      if key in repairs.open and self.report_documents.stages.get(doc) is record]
+        return record.view(self.stage_tools, unresolved, state.learning.winners if experience.enabled() else {})
+
+    def start_pack(self, unattended=False, winners=None):
         """Creating tools, sources, healthy saved tools, short guide rules and filled calls. Local data only."""
         revit = self.h.ports.revit
         installed = revit.store.list_tools()
@@ -2520,9 +2570,11 @@ class MCPHost:
         if groups:
             installed = [items[0] for items in groups.values()]
         installed = sorted(installed, key=lambda tool: tool.name)
-        creating = [start_pack.creating_line(tool) for tool in installed
+        creators = [tool for tool in installed
                     if tool.name in CREATING_BUILTINS and revit.pack_origin(tool.name)[0] == "builtin"]
-        creating += [start_pack.creating_line(tool) for tool in builtin_rows.HARNESS.values()]
+        creators.extend(builtin_rows.HARNESS.values())
+        self.stage_tools = stages.creators(creators)
+        creating = [start_pack.creating_line(tool) for tool in creators]
         sources = start_pack.source_lines()
         single = new_tools.single_use_names(getattr(revit, "new_tools", None), revit.store, installed)
         durable = self.chat_approval and bool(self.monitored_prompts) and not self.review_every_call
@@ -2534,7 +2586,16 @@ class MCPHost:
         by_name = {tool.name: tool for tool in installed}
         editing = [start_pack.editing_line(name, [p["name"] for p in by_name[name].parameters or ()])
                    for name in start_pack.EDITING if name in by_name and revit.pack_origin(name)[0] == "builtin"]
-        pack = start_pack.build(creating, sources, tools, guides.catalogue, editing=editing)
+        examples = list(start_pack.EXAMPLES)
+        if unattended:
+            for i, entry in enumerate(examples):
+                name = entry["harness_call"].get("tool")
+                if name in self.stage_tools:
+                    example, _ = stages.example(self.stage_tools, name, winners or {})
+                    if example:
+                        examples[i] = dict(use=f"Example for {name}.", harness_call=example)
+        pack = start_pack.build(creating, sources, tools, guides.catalogue, editing=editing,
+                                unattended=unattended, examples=examples)
         self.guides_read.update(start_pack.read_guides(pack))
         return pack
 
@@ -2920,7 +2981,7 @@ class MCPHost:
                     "tool_changes": {"type": "array", "maxItems": 20, "items": {"type": "object"}},
                     "next_tools": NEXT_TOOLS, "next": {"type": "string"},
                     "seq": {"type": "integer"}, "mode": {"type": "string"}, "more": {"type": "boolean"},
-                    "summary": {"type": "object"},
+                    "summary": {"type": "object"}, "stages": {"type": "object"},
                     "calls": {"type": "array", "maxItems": 20}, "done": {"type": "array", "maxItems": 20},
                     "tools": {"type": "array"}, "gates": {"type": "object", "properties": {
                         **REMAINING, "review_s": {"type": "number", "minimum": 0},
@@ -2932,7 +2993,8 @@ class MCPHost:
                 output = {"type": "object", "properties": {"id": {"type": "string"}, "finished": {"type": "boolean"},
                           "state_seq": {"type": "integer"}, **MODE_OFFER}}
             if self.chat_approval and model in (Call, Code, Confirm, ChatConfirm):
-                props.update(REMAINING, repairs_open={"type": "integer", "minimum": 0},
+                props.update(REMAINING, stage_next={"type": "string"}, stage_note={"type": "string"},
+                             repairs_open={"type": "integer", "minimum": 0},
                              pending_tools={"type": "integer", "minimum": 0})
                 # Task book 32 P1: the shorter unattended write reply.
                 props.update(row_checks={"type": "object", "additionalProperties": {"type": "boolean"}},
@@ -3035,6 +3097,9 @@ class MCPHost:
             name = init.client_info.name.strip().casefold() if init else ""
             if name in self.unattended_clients:
                 self.change_mode(state, "unattended", "owner:policy", policy="--unattended-client " + name)
+                state.learning.winners = await asyncio.to_thread(experience.winners, self.h.ports.revit)
+                if not self.stage_tools:
+                    await asyncio.to_thread(self.start_pack, True)
             elif state.mode.name == "unsettled":
                 notice = self.mode_notice
                 if window.available():
@@ -3049,7 +3114,10 @@ class MCPHost:
             if params.name == "harness_state":
                 try:
                     args = State.model_validate(params.arguments or {})
+                    view = self.stage_view(state, args.plan) if state.mode.name == "unattended" else None
                     board_state = await state.board.read(args.since, args.wait_s)
+                    if view is not None:
+                        board_state["stages"] = self.stage_view(state) if args.wait_s else view
                     cached = state.summary
                     # From memory only: the summary as last read, while no write has happened since.
                     if cached and cached[2] is not None and self.h.ports.writes.read_version() == cached[1]:
@@ -3064,6 +3132,8 @@ class MCPHost:
                     result = {**await state.board.result(args.id, args.wait_s), "state_seq": state.board.seq}
                     if self.chat_approval and state.mode.name == "unattended":
                         result = reply_budgets.shape(params.name, result, state.replies, params.arguments or {})
+                        if result.get("finished") is not False and experience.enabled():
+                            state.learning.collected.setdefault(args.id, len(line_json(result)))
                     return self.response(result)
                 if params.name in ("harness_code", "harness_call", "harness_confirm"):
                     raw = dict(params.arguments or {})
@@ -3127,6 +3197,14 @@ class MCPHost:
             return self.response(accepted)
         return task.result()
 
+    async def measure_creation(self, state, params, call, result):
+        try:
+            await state.learning.finish(self.h.ports.revit, self.stage_tools, state.board.repairs,
+                                        call, params.arguments or {}, result,
+                                        self.h.ports.clock.monotonic() - call.started)
+        except (OSError, ValueError, RuntimeError, TypeError, KeyError):
+            pass  # Optional statistics must not turn a completed write into an error.
+
     async def run_call(self, ctx, params, call):
         state = ctx.lifespan_context
         observations = state.observations if self.chat_approval else None
@@ -3153,7 +3231,17 @@ class MCPHost:
                 if progress and result is not None:
                     if call.review_waited_s is not None:
                         result["review_waited_s"] = round(call.review_waited_s, 3)
-                    state.board.finish(progress, result)
+                    if call.wrote and state.mode.name == "unattended":
+                        result["stage_next"] = self.stage_view(state)["next"]
+                        if progress.stage_note:
+                            result["stage_note"] = progress.stage_note
+                    try:
+                        # A client can disconnect immediately on collection. Record an async write before
+                        # waking its waiter. The first collection supplies its final wire size at close.
+                        if progress.accepted and state.mode.name == "unattended":
+                            await self.measure_creation(state, params, call, result)
+                    finally:
+                        state.board.finish(progress, result)
             if state.board and result is not None:
                 if params.name == "harness_tools" and (params.arguments or {}).get("names"):
                     for row in result.get("tools", ()):
@@ -3168,6 +3256,8 @@ class MCPHost:
                     and not (progress and progress.accepted)):
                 # Task book 32 P1: the stored result keeps every field for harness_result and the ledger.
                 result = reply_budgets.shape(params.name, result, state.replies, params.arguments or {})
+            if result is not None and progress and not progress.accepted and state.mode.name == "unattended":
+                await self.measure_creation(state, params, call, result)
             if result is not None and (state.board or params.name == "harness_status"):
                 if params.name == "harness_status":
                     if "section" in result:
@@ -3622,10 +3712,13 @@ class MCPHost:
                     first = state.mode.name == "unsettled" and not state.start_given
                     async with state.dialog_lock:
                         result = self.settle_mode(ctx, args)
+                    if state.mode.name == "unattended":
+                        state.learning.winners = await asyncio.to_thread(experience.winners, self.h.ports.revit)
                     if first and state.mode.name != "unsettled":
                         # Task book 30 L1: the first settled answer carries what to start from.
                         state.start_given = True
-                        result["start"] = await asyncio.to_thread(self.start_pack)
+                        result["start"] = await asyncio.to_thread(self.start_pack, state.mode.name == "unattended",
+                                                                  state.learning.winners)
                 elif not prepare and (choice := await self.generalizing_choice(args, params)):
                     result = choice
                 elif pending := await self.prepare_approval(ctx, args, call_kind):
@@ -3701,6 +3794,8 @@ class MCPHost:
                     # The full summary stays in this reply until select, brief or the page cuts it.
                     if (summary := await self.closing_summary(state, status_client, document_id)) is not None:
                         result["summary"] = summary
+                        if state.mode.name == "unattended" and document_id:
+                            self.stage_record(state, document_id).observe(summary)
                 result["run_first"] = state.after.status(self)
                 if self.run_once_default:
                     result.update(state.marks.status(self.h.ports.writes.history.latest))
@@ -4584,6 +4679,14 @@ class MCPHost:
                 await generalize.wait_for_tools(store, names, deadline - loop.time())
                 return await self.select_tools(args.model_copy(update={"task": None}))
             result = await self.select_tools(args)
+            if (self.chat_approval and ctx.lifespan_context.mode.name == "unattended"
+                    and "detail" in args.model_fields_set and args.detail == "full"):
+                winners = ctx.lifespan_context.learning.winners if experience.enabled() else {}
+                for row in result["tools"]:
+                    if row.get("creates") in stages.KINDS and row["name"] in self.stage_tools:
+                        example, origin = stages.example(self.stage_tools, row["name"], winners)
+                        if example:
+                            row["example"], row["from"] = example, origin
             if args.names and self.chat_approval and ctx.lifespan_context.mode.name == "unattended":
                 result = reply_budgets.names_reply(result)  # task book 32 P1
             work = written_code.generalization.get()
@@ -5227,6 +5330,9 @@ class MCPHost:
         include_guides = args.kind == "guides" or args.kind == "all" and (self.guide_catalogue or bool(implicit))
         if include_guides and not catalogue:
             installed = [*installed, *guides.catalogue.values()]
+            ctx = self.context.get(None)
+            if self.chat_approval and ctx and ctx.lifespan_context.mode.name == "unattended":
+                installed.append(guides.stage_map)
         query = " ".join((args.query or (args.task if not args.names else "") or "").split())
         by_name = {tool.name.casefold(): tool for tool in installed}
         exact = by_name.get(query.casefold().replace(" ", "_"))
@@ -5400,6 +5506,8 @@ class MCPHost:
     def next_step(self, result):
         """What the calling agent does next, in one line, for a result that needs a next step. The
         same rules are in the server instructions; a client may not show those."""
+        if result.get("code") == "no_host":
+            return CONFIRM_RETRY["no_host"]
         if result.get("rows_changed"):
             return CONFIRM_RETRY["rows_changed"]
         if result.get("code") == "no_rows":
@@ -5537,6 +5645,12 @@ class MCPHost:
         expected, example = call_retries.form(result, found, tool if isinstance(args, Call) else None,
                                               parameters, rows=isinstance(args, RowCall))
         result.update(repeat=count, expected=expected, example=example)
+        if count == 2 and state.mode.name == "unattended" and tool in self.stage_tools and experience.enabled():
+            kind = self.stage_tools[tool][0]
+            if kind in stages.KINDS and kind in state.learning.winners:
+                preferred, origin = stages.example(self.stage_tools, tool, state.learning.winners)
+                if origin == "experience":
+                    result["example"] = preferred
         if count >= 3:
             result["next"] = call_retries.REPEAT_NEXT
 
@@ -5551,14 +5665,18 @@ class MCPHost:
         if key is None:
             return None
         self.asking.get()["repeat_key"] = key
-        if getattr(args, "run_again", False) or key not in ctx.lifespan_context.repeats.entries:
+        state = ctx.lifespan_context
+        memory = state.repeats
+        if state.mode.name == "unattended" and key not in memory.entries:
+            memory = self.stage_record(state).repeats
+        if getattr(args, "run_again", False) or key not in memory.entries:
             return None
         async with self.h.bound():
             try:
                 client = await revit.client()
             except (ApiError, OSError):
                 client = None
-            return await ctx.lifespan_context.repeats.answer(key, client)
+            return await memory.answer(key, client)
 
     def remember_build(self, repeats, args, result, resumed):
         """Remember a finished creating call, or the key of its card until that card is confirmed."""
@@ -5582,6 +5700,13 @@ class MCPHost:
         repeats.pending.pop(sid, None)
         if key and (item := repeat_builds.record(result, self.h.ports.writes.history.latest)):
             repeats.remember(key, item)
+            state = self.context.get().lifespan_context
+            if state.mode.name == "unattended" and (doc := self.asking.get().get("document_id")):
+                # Never transfer a live session, card, task or decision to another connection.
+                shared = {k: v for k, v in item.reply.items()
+                          if k in ("state", "rows", "ok", "ids", "counts", "failed", *closing.CHECKS)}
+                shared["session_id"] = None
+                self.stage_record(state, doc).repeats.remember(key, replace(item, reply=shared))
 
     def refund(self):
         """A run reserved under a grant that was never sent to Revit does not count against it."""
@@ -6439,6 +6564,12 @@ class MCPHost:
             return details
         prompt, tool, builtin, careful, grantable, grantable_all = details
         rows = getattr(spec, "elements", None)
+        if rows and state.mode.name == "unattended" and not rows.get("siblings"):
+            query = state.row_queries.get(rows.get("rows_guard"), {})
+            source = (getattr(origin, "rows_from", None) or query.get("rows_from") or {}).get("source")
+            note = stages.check(state, rows, spec.snapshot_document_state, self.h.ports.writes, source)
+            if note and (current := activity.get()) and current.progress:
+                current.progress.stage_note = note
         approved = box["tool_approved"] = (self.tool_approval(spec) if not builtin and (
             rows or structured and approvable(careful)) else None)
         tables = CREATING_BUILTINS | set(builtin_rows.HARNESS)

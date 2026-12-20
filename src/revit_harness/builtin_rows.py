@@ -66,7 +66,12 @@ if (color != "") {
     made.Color = new Color(rgb[0], rgb[1], rgb[2]);
 }
 return made;"""
-MATERIAL_CHECK = "return element is Material made && made.Name == row.Name;"
+EXPECTED_NAME = """var expectedName = row.Name;
+if (row.Set != null)
+    foreach (var pair in row.Set)
+        if (string.Equals(pair.Key.Trim(), "Name", StringComparison.OrdinalIgnoreCase)) expectedName = (string)pair.Value;
+"""
+MATERIAL_CHECK = EXPECTED_NAME + "return element is Material made && made.Name == expectedName;"
 
 FAMILY_TYPE = """var key = category.StartsWith("OST_") ? category : "OST_" + category;
 BuiltInCategory bic;
@@ -82,7 +87,7 @@ if (seeds.Select(s => s.FamilyName).Distinct().Count() > 1)
 var seed = seeds.OrderBy(s => s.Name, StringComparer.Ordinal).FirstOrDefault();
 if (seed == null) throw new InvalidOperationException("No seed type in " + (family == "" ? key : family) + ".");
 return seed.Duplicate(name);"""
-FAMILY_TYPE_CHECK = ("return element is FamilySymbol made && made.Name == row.Name\n"
+FAMILY_TYPE_CHECK = EXPECTED_NAME + ("return element is FamilySymbol made && made.Name == expectedName\n"
                      "    && (row.Family == \"\" || made.FamilyName == row.Family);")
 
 LAYERED_TYPE = """var wall = kind.Trim().ToLowerInvariant() == "wall";
@@ -123,9 +128,9 @@ int core = list.FindIndex(layer => layer.Function == MaterialFunctionAssignment.
 if (core >= 0) structure.StructuralMaterialIndex = core;
 made.SetCompoundStructure(structure);
 return made;"""
-LAYERED_TYPE_CHECK = """var count = row.Layers.Split(';').Count(part => part.Trim() != "");
+LAYERED_TYPE_CHECK = EXPECTED_NAME + """var count = row.Layers.Split(';').Count(part => part.Trim() != "");
 var wall = row.Kind.Trim().ToLowerInvariant() == "wall";
-return element is HostObjAttributes made && made.Name == row.Name && (wall ? element is WallType : element is FloorType)
+return element is HostObjAttributes made && made.Name == expectedName && (wall ? element is WallType : element is FloorType)
     && made.GetCompoundStructure()?.LayerCount == count;"""
 
 

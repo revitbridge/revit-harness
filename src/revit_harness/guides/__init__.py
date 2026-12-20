@@ -26,7 +26,7 @@ class Guide(BaseModel):
 
     @model_validator(mode="after")
     def check_helpers(self):
-        if self.name in ("defaults", "planning"):
+        if self.name in ("defaults", "planning", "stages"):
             if self.when:
                 raise ValueError(f"The {self.name} guide is only read on request")
         elif not self.when:
@@ -48,11 +48,37 @@ class Guide(BaseModel):
         return row
 
 
+class Stage(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+    id: Line
+    categories: list[Line]
+    needs: list[Line]
+    source: Line | None = None
+    done: Line = "checked"
+
+
+class StageGuide(Guide):
+    stages: list[Stage]
+    source_needs: dict[Line, list[Line]]
+
+    @model_validator(mode="after")
+    def ordered(self):
+        seen = set()
+        for stage in self.stages:
+            if stage.id in seen or not seen.issuperset(stage.needs) or stage.done not in ("checked", "summary"):
+                raise ValueError(f"Invalid stage {stage.id}")
+            seen.add(stage.id)
+        if any(not seen.issuperset(needs) for needs in self.source_needs.values()):
+            raise ValueError("Unknown source prerequisite")
+        return self
+
+
 def load(directory: Path):
     items = {}
     for path in sorted(directory.glob("*.yaml")):
         try:
-            guide = Guide.model_validate(yaml.load(path.read_text(encoding="utf-8"), Loader=helpers._Loader))
+            model = StageGuide if path.stem == "stages" else Guide
+            guide = model.model_validate(yaml.load(path.read_text(encoding="utf-8"), Loader=helpers._Loader))
             if guide.name in items:
                 raise ValueError(f"Duplicate guide {guide.name}")
             if path.stem != guide.name:
@@ -66,6 +92,8 @@ def load(directory: Path):
 
 
 catalogue = load(Path(__file__).parent)
+# Only unattended chat uses the map. Keep the ordinary guide catalogue stable.
+stage_map = catalogue.pop("stages")
 
 
 def advice(task):

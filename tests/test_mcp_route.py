@@ -847,6 +847,7 @@ def test_every_emitted_error_code_is_classified():
         "probe_refused", "probe_unavailable", "dry_run_not_rolled_back", "use_rows",
         "no_rows", "rows_changed", "source_read_failed", "use_source",  # Chat-only row source reads.
         "use_levels",  # Chat-only typed storeys that repeat (task book 32 N3).
+        "no_host",  # Unattended chat only, a wall-hosted table with no walls (task book 33 Q1).
         "use_builtin",  # Chat-only row function refusal (task book 29 K1).
         "entry_too_large",  # A single complete entry exceeds the chat status page budget.
         "ambiguous_process", "dialog_state_unknown", "dialog_not_closed", "dialog_needs_person",

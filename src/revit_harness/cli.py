@@ -361,6 +361,7 @@ def main(argv: list[str] | None = None, *, reader=None) -> int:
     parser = parser_type(prog="revit-harness", description=__doc__)
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("experience", help="show measured creating calls, winners and repeated refusals")
     grants = commands.add_parser("grants", help="list or revoke the designer's stored project grants")
     grants.add_argument("--revoke", metavar="PREFIX|all", help="remove one matching grant, or all project grants")
     tools = commands.add_parser("tools", help="list or change trust in installed user tool templates")
@@ -407,6 +408,12 @@ def main(argv: list[str] | None = None, *, reader=None) -> int:
                 from revit_harness.events import Event, to_json
                 print(to_json(Event("cli", {"state": "final", "outcome": "error", "exit_code": 2})), flush=True)
         return 2
+    if args.command == "experience":
+        from revit_harness import experience
+        from revit_harness.local import LocalRevit
+
+        print("\n".join(experience.display(LocalRevit())))
+        return 0
     if args.command == "tools":
         from revit_harness.packs import LocalToolStore
         from revit_harness.new_tools import NewTools

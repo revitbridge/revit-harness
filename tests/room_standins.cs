@@ -102,3 +102,8 @@ class SubTransaction : IDisposable {
     public void Dispose() {}
 }
 namespace Autodesk.Revit.DB.Architecture { class Room : Element { public int Area => 1; } }
+// Task book 33 Q3: FindParameter tries a built-in parameter's English label.
+static class LabelUtils {
+    public static string GetLabelFor(BuiltInParameter b, Autodesk.Revit.ApplicationServices.LanguageType l) => "Label " + b;
+}
+namespace Autodesk.Revit.ApplicationServices { enum LanguageType { English_USA } }

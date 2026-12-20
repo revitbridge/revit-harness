@@ -605,12 +605,14 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Generate a method and a sealed row class beside Execute in the add-in wrapper. Use a typed List and
   one SubTransaction per row. Roll back exceptions and failed IsCreated or Verify checks inside the loop.
   Apply optional row `set` values to the returned element or ID before Verify. Resolve a name exactly, then as a
-  BuiltInParameter member, then from `COMMON_NAMES` in `element_source.py` for the target's category.
+  BuiltInParameter member, then as the English label (`LabelUtils.GetLabelFor` with `English_USA`, any case) of
+  exactly one built-in parameter, skipping unreadable parameters, then by category for aliases and shared labels.
   An unresolved name lists up to 30 writable parameters with their built-in names.
-  `Name` maps to DATUM_TEXT for levels and grids, VIEW_NAME for views, ROOM_NAME for rooms, MATERIAL_NAME for
-  materials and, under `(types)`, SYMBOL_NAME_PARAM then ALL_MODEL_TYPE_NAME for element types.
+  `Name` maps to DATUM_TEXT for levels and grids, VIEW_NAME for views and ROOM_NAME for rooms.
+  For materials and element types, leave `set_parameter` names unchanged because the name members are read-only
+  on Revit 2026. Row `set` writes and verifies `Element.Name`, including in the ensure tools. Duplicate names fail the row.
   With chat approval, before binding a `set_parameter` call or batch entry whose `parameter_name` is a name in
-  that table (never a member name or GUID) and whose `element_ids` are explicit, read the categories of those
+  `element_source.COMMON_NAMES` (never a member name or GUID) and whose `element_ids` are explicit, read the categories of those
   ids in one guarded read (`parameter_names.py`, `(types)` for an element type), cached per connection,
   watcher, document and change sequence. When every element maps the name to the same member, send its first
   member and report `normalized` (`parameter_name: Name -> DATUM_TEXT`). The card and prompt show
@@ -1203,11 +1205,22 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   `delete_elements` that is an installed built-in (set_parameter's line says member names always work and
   common English names are resolved), one line per source with arguments and fields, healthy visible saved user tools
   with description, parameter names and `approved: true` under a recorded approval, the planning and
-  defaults rules in short form, the other guide names and three filled calls (the second types one storey as a
+  defaults rules in short form, the other guide names and three filled calls (in ask mode the second types one storey as a
   `table` crossed with levels). It says unattended synchronous writes need no `harness_state` polling. Cut saved tools, then sources,
   then creating tools, with `<list>_more` and `<list>_page`. Count both guides in `guides_read`.
   The mode question says so in `next`.
-  Record `mode_by: "client"`. Store optional `designer_reply` and `policy`
+- In unattended chat, `harness_mode` and `harness_state` accept a replacement `plan` of stages or kinds with optional
+  counts. Skip omitted stages. Without a plan use all of `guides/stages.yaml`. Keep the plan, progress and guarded
+  repeat keys in the host's document report memory across connections. Use existing summary, built and repair
+  evidence only. Show `harness_state.stages` within 600 characters and `stage_next` on change.
+  Only a current complete observation of zero walls blocks a built-in wall-hosted door or window table with
+  `no_host`. Give other missing prerequisite advice in `stage_note`.
+- In unattended chat, keep the newest 5,000 creating observations in `harness/experience.jsonl` without caller
+  names, IDs or values. Count each clean shape once per connection at close. After two clean connections prefer
+  the lowest median characters per row, then median time. Mark two refusals with the same code as avoid.
+  Use compatible tool digests from the last 30 days for examples only. Show provenance only with explicit
+  `harness_tools` detail full. Inspect with `revit-harness experience` or disable with `REVIT_HARNESS_EXPERIENCE=off`.
+- Record `mode_by: "client"`. Store optional `designer_reply` and `policy`
   redacted, with the reported `shown` flag. Never infer the source of the
   answer or use these fields to decide it. Pending reads, probes, lookups
   and status still work with `mode_pending` and the ticket. Refuse unattended
@@ -1215,7 +1228,7 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Never suggest a mode change. A client-initiated change invalidates this
   connection's grant, chat, proposal, review and dialog tickets and open
   monitor exchanges. Bind tickets to their issuing mode. Repeating the
-  current mode with its current ticket leaves it unchanged.
+  current mode with its current ticket leaves the mode unchanged and can replace the unattended plan.
   When unattended, apply guide `defaults` without asking and report every
   default used and assumption. Pass the mode to the planner and omit its ask
   tool. Skip client forms when unattended or previously unshown. Leave tool

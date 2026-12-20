@@ -39,6 +39,7 @@ ENABLED = True  # tests measure the same run without shaping
 class Memory:
     """Per connection: the previous write tool reply's next and the advice already shown."""
     last_next: str | None = None
+    last_stage: str | None = None
     shown: deque = field(default_factory=lambda: deque(maxlen=32))
     typed: deque = field(default_factory=lambda: deque(maxlen=64))  # sessions and call IDs of typed tables
 
@@ -58,6 +59,12 @@ def budget(kind, result):
 
 def shape(tool, result, memory, arguments):
     """The reply an unattended chat connection sends. Never mutates the stored result."""
+    if isinstance(result, dict) and "stage_next" in result:
+        result = dict(result)
+        stage = result.pop("stage_next")
+        if stage and stage != memory.last_stage:
+            result["stage_next"] = stage
+        memory.last_stage = stage
     if not ENABLED or not isinstance(result, dict):
         return result
     written = False
@@ -161,7 +168,7 @@ def names_reply(result):
     for row in reply.get("tools") or []:
         if isinstance(row, dict) and "example" in row:
             if seen:
-                row = {k: v for k, v in row.items() if k != "example"}
+                row = {k: v for k, v in row.items() if k not in ("example", "from")}
             seen = True
         rows.append(row)
     if "tools" in reply:

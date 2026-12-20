@@ -157,6 +157,14 @@ def before_t72(tools):
         code.input_schema["properties"]["expect"]["maxItems"] = 5
         state = by_name["harness_state"]
         props = state.output_schema["properties"]
+        # Task book 33 Q1. Check the additions only on the chat contract.
+        for tool in (state, by_name["harness_mode"]):
+            plan = tool.input_schema["properties"].pop("plan")
+            assert plan["anyOf"][0]["type"] == "array" and "plan" not in tool.input_schema.get("required", [])
+        assert props.pop("stages") == {"type": "object"}
+        for name in ("harness_call", "harness_code", "harness_confirm"):
+            for key in ("stage_next", "stage_note"):
+                assert by_name[name].output_schema["properties"].pop(key) == {"type": "string"}
         assert props["repairs"]["maxItems"] == 50 and props["repairs_more"]["minimum"] == 1
         assert props.pop("summary")["type"] == "object"
         start = by_name["harness_mode"].output_schema["properties"].pop("start")

@@ -89,11 +89,15 @@ def tool_line(tool, approved):
     return row
 
 
-def build(creating, sources, tools, catalogue, limit=None, editing=()):
+def build(creating, sources, tools, catalogue, limit=None, editing=(), unattended=False, examples=None):
     """Fit the pack within the limit. A cut list says how many were left out and where to page them."""
     limit = limit or LIMIT
     pack = dict(text=TEXT, creating=list(creating), editing=list(editing), sources=list(sources), tools=list(tools),
-                guides=guide_rules(catalogue), examples=EXAMPLES)
+                guides=guide_rules(catalogue), examples=examples or EXAMPLES)
+    if unattended:
+        pack["text"] = ("Creating and editing fields (? optional). Creating takes set. approved: true skips review. "
+                        "Unattended synchronous writes need no harness_state polling. "
+                        "harness_state.stages gives the next call. Optional plan [{stage or kind, count?}] replaces it.")
     for key in CUT_ORDER:
         while len(compact(pack)) > limit and pack[key]:
             pack[key].pop()

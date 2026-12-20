@@ -129,3 +129,9 @@ class SubTransaction : IDisposable {
     public TransactionStatus RollBack() { doc.Elements.RemoveRange(count, doc.Elements.Count - count); return TransactionStatus.RolledBack; }
     public void Dispose() {}
 }
+// Task book 33 Q3: FindParameter tries a built-in parameter's English label.
+static class LabelUtils {
+    public static string GetLabelFor(BuiltInParameter b, Autodesk.Revit.ApplicationServices.LanguageType l) =>
+        b == BuiltInParameter.FAMILY_ROUGH_WIDTH_PARAM ? "Rough Width" : "Label " + b;
+}
+namespace Autodesk.Revit.ApplicationServices { enum LanguageType { English_USA } }

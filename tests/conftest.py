@@ -14,6 +14,12 @@ from tests.fake_revit import FakeRevit, model_handler
 import httpx
 from tests.fake_model import FakeModel
 
+if sys.platform == "win32":
+    # A compiled stand-in (Test.exe) ends a failed check with an unhandled exception. Without this, Windows
+    # shows an application-error dialog on the desktop and the test waits for it. Child processes inherit the mode.
+    import ctypes
+    ctypes.windll.kernel32.SetErrorMode(0x0001 | 0x0002 | 0x8000)  # no critical-error, fault or open-file boxes
+
 
 @pytest.fixture
 def saving_cards(monkeypatch):
