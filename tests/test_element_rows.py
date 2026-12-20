@@ -4,8 +4,9 @@ import re
 
 import pytest
 
+from revit_harness.mcp_server import CAREFUL
 from tests.fake_revit import WALL
-from tests.test_autonomy import unattended, unattended_card, AUTO
+from tests.test_autonomy import unattended, unattended_card, AUTO, wall_by_id
 from tests.test_grants_and_review import accepting
 from tests.test_mcp_server import anyio_backend, connect, server
 from tests.test_monitor import monitored, reply, APPROVE
@@ -345,6 +346,24 @@ async def test_object_result_uses_journal_ids_and_pinned_category(server, revit)
         doc.category = "OST_Grids"
         other = await call(client, "call", tool=LEVEL["name"], rows=LEVEL["rows"])
         assert other["state"] == "check" and other["counts"] == {"OST_Levels": 0}
+
+
+@pytest.mark.parametrize("tool,params,reason", [
+    ("change_type", dict(category="OST_Walls", type_id=43, element_ids="42"), CAREFUL["change_type"]),
+    ("delete_elements", dict(element_ids="42"), "deletes"),
+])
+async def test_row_batch_refuses_careful_sibling(monitored, model, revit, wall_by_id, tool, params, reason):
+    host = monitored()
+    async with connect(host, accepting([])) as client:
+        if tool == "change_type":
+            await unattended(client)
+        else:
+            host.grants.add("*")
+        calls = [dict(tool="create_wall", params=p) for p in ROWS[:2]]
+        revit.requests.clear()
+        result = await call(client, "call", calls=[*calls, dict(tool=tool, params=params)])
+        assert result.get("code") == "invalid_args" and f"3 ({tool}): {reason}" in result["text"], result
+        assert "card" not in result and not model.requests and not revit.requests
 
 
 async def test_rows_batch_and_reads(server, revit):

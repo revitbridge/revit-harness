@@ -367,6 +367,11 @@
 
 ### Fixed
 
+- Row functions that may delete, call indirectly or keep running require review for every table.
+  A skipped or failed replacement no longer grants approval to the old file.
+- Batches that group repeated creators reject careful or excluded sibling writes before preparing a card.
+- The in-transaction row limit honors `single_body` for levels, grids, views, materials and element types.
+- Repeat replies above 2,000 created IDs report how many elements the harness checked out of the total.
 - Each writing user tool in a `harness_call` batch accepts its own `expect`.
   Missing required checks reject the entire batch before execution.
   The card and monitor show each entry's checks and the harness verifies

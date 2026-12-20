@@ -58,6 +58,7 @@ class RunAudit:
     monitor_fields: dict | None = None
     created_ids: tuple[int, ...] = ()
     tables: tuple[dict, ...] = ()
+    published_sha256: str | None = None
     pack_category: str | None = None
     loops: bool = False
     # Host-only row outcomes of an element table: index, ok, category and the row's values.
@@ -854,7 +855,9 @@ class Harness:
             work = written_code.generalization.get()
             try:
                 document = report_identity(first, work.state if work else None)
-                await asyncio.to_thread(element_rows.finish, self.ports.revit, item, outcome, document)
+                published = await asyncio.to_thread(element_rows.finish, self.ports.revit, item, outcome, document)
+                if published:
+                    audit = replace(audit, published_sha256=published)
             except (ValueError, OSError) as exc:
                 outcome["save_error"] = str(exc)
             failed = {row["index"]: row for row in outcome["failed"]}

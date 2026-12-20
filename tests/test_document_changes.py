@@ -74,6 +74,31 @@ def test_matching_clock_cannot_hide_changed_fingerprint(harness, runner, revit, 
     assert not any("Floor.Create(" in r["params"].get("code", "") for r in revit.requests)
 
 
+def test_document_switch_in_the_write_request_skips_body(harness, runner, revit):
+    revit.document_changes = True
+    h = harness()
+    session = h.session()
+    runner.run(h.collect(h.prepare_call, session, "create_wall", WALL))
+    original_answer, original_handler = revit._answer, revit.handler
+    bodies = []
+
+    def switched_on_arrival(request):
+        if "Wall.Create(" in request["params"].get("code", ""):
+            revit.switch_document()
+        return original_answer(request)
+
+    def model(request):
+        if "Wall.Create(" in request["params"].get("code", ""):
+            bodies.append(request)
+        return original_handler(request)
+
+    revit._answer, revit.handler = switched_on_arrival, model
+    with pytest.raises(ApiError) as caught:
+        runner.run(h.collect(h.confirm, session))
+    assert caught.value.payload["error"] == "card_changed"
+    assert revit.document_id != "doc-1" and not bodies and not h.pending(session)
+
+
 def test_named_view_card_refuses_same_title_document_switch(harness, runner, model, revit):
     """Mutation: dispatch a native command against a different document after approving a view name."""
     revit.document_changes = True

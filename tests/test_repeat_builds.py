@@ -1,6 +1,7 @@
 """Task book 32 P3: a repeated creating call does not build twice."""
 import pytest
 
+from revit_harness.repeat_builds import Record
 from tests.test_built import Project
 from tests.test_element_rows import ROWS
 from tests.test_grants_and_review import accepting
@@ -9,6 +10,11 @@ from tests.test_write_code import call
 
 pytestmark = pytest.mark.anyio
 TABLE = dict(tool="create_wall", rows=ROWS[:3])
+
+
+def test_large_repeat_reports_sample_size():
+    item = Record({}, "ev_1", list(range(1, 2002)), [], 2001, "doc-1", 1)
+    assert "checked 2000 of 2001" in item.answer()["text"]
 
 
 async def test_same_table_twice_runs_once(server, revit):

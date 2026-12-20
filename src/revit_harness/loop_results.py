@@ -7,13 +7,16 @@ from revit_harness.read_client import StampedClient
 CONFIRM_AFTER_COMMIT = False
 
 
-def guarded_additions(code):
+def guarded_additions(code, *, single_body=False):
     """The committed journal arrives too late to refuse. Diff IDs inside the transaction
     only when a rollback-only category measurement was unavailable or incomplete."""
     from revit_harness import after_review, element_rows
 
     ignored = after_review.DEPENDANTS - element_rows.NOT_ROWABLE
     explicit = element_rows.NOT_ROWABLE
+    if single_body:
+        ignored |= explicit
+
     def names(keys):
         return ", ".join(f'"{k}"' for k in sorted(keys))
 

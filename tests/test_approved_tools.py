@@ -102,6 +102,42 @@ async def test_approval_recorded_then_used_by_a_new_host(monitored, model, revit
         assert [row["name"] for row in pending] == [LEVEL["name"]]
 
 
+async def test_deleting_row_function_is_reviewed_for_each_table(monitored, model, revit):
+    doc = Rows(revit)
+    doc.category = "OST_Levels"
+    host = granted(monitored)
+    deleting = dict(LEVEL, code="document.Delete(new ElementId((long)height));\n" + LEVEL["code"])
+    async with connect(host, accepting([])) as client:
+        model.turns.extend([reply(**APPROVE), reply(**APPROVE)])
+        first = await call(client, "code", **deleting)
+        assert first["state"] == "done" and first["monitor_reviewed"], first
+        again = await call(client, "call", tool=LEVEL["name"], rows=[dict(height=2000)])
+        assert again["state"] == "done" and len(model.requests) == 2, again
+        assert again["monitor_reviewed"] and again.get("monitor") not in ("template_approved", "tool_approved")
+        assert LEVEL["name"] not in rows(host)
+
+
+async def test_unpublished_row_replacement_does_not_approve_old_bytes(monitored, model, revit):
+    doc = Rows(revit)
+    doc.category = "OST_Levels"
+    host = monitored()
+    name = LEVEL["name"]
+    async with connect(host, accepting([])) as client:
+        assert (await call(client, "code", **LEVEL))["state"] == "done"
+        path = host.h.ports.revit.store.path_of(name)
+        original = path.read_bytes()
+        host.grants.add("*")
+        model.turns.extend([reply(**APPROVE), reply(**APPROVE)])
+        doc.missing = 1
+        update = dict(LEVEL, replaces=name, code=LEVEL["code"].replace("height", "(height + 1)"))
+        checked = await call(client, "code", **update)
+        assert checked["state"] == "check" and checked["ok"] == 1 and checked["monitor_reviewed"], checked
+        assert path.read_bytes() == original and name not in rows(host)
+        doc.missing = 0
+        old = await call(client, "call", tool=name, rows=[dict(height=2000)])
+        assert old["state"] == "done" and old["monitor_reviewed"] and len(model.requests) == 2, old
+
+
 @pytest.mark.parametrize("change", ["bytes", "pins"])
 async def test_changed_bytes_or_pins_are_reviewed(monitored, model, revit, change):
     doc = Rows(revit)

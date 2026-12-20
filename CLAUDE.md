@@ -525,7 +525,7 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Row tables run once. For code without rows, reuse the run-first measurement (`review_dry_run`).
   Only ask mode makes a separate size measurement (`rows_dry_run`) when needed.
   If a safe measurement is unavailable or incomplete, retain required approvals and compare IDs inside a bounded sub-transaction before commit.
-  Only a dry run and `single_body: true` exempt levels, grid arrays, views, materials and element types.
+  In both checks, `single_body: true` exempts only levels, grid arrays, views, materials and element types.
   Split creation by kind. Prefer `rows_from` (up to 5,000 rows) to 1-500 typed `rows`.
   Keep `each` products in key order, consecutive pairs, constants, skip and plus.
   List fixed readers with `harness_tools` kind `sources` and request names for examples.
@@ -616,6 +616,9 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Resolve rows to the same signature, include referenced overloads and built-ins, and reject recursion.
   Save a checked function as pending after at least one success. Use `replaces` for changed code of the same shape.
   The monitor reviews a new user function once per identity on the connection for the five grounds.
+  Review every table whose code may delete, call indirectly or keep running. Store no approval for it.
+  For new or replaced row functions, record approval only after a done result and successful publication,
+  using the published file's digest.
   Built-in tables bypass review and the built-in skip limit. Fixed checks alone decide the result.
   Before compiling or reviewing a `harness_code` row function, return 422 `use_builtin` when `builtin_rows`
   finds from the creation call one kind in `BUILTIN_FOR` and nothing in `cannot` that the built-in cannot take.
@@ -995,8 +998,9 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   installed file digest and final rows in order after mapping (`repeat_builds.py`). Keep the last 50 keys per
   connection with the reply, evidence ID, created IDs, document and change sequence after the write.
   Answer the same key with the earlier reply, `already_ran: true` and the first `evidence_id`, sending nothing,
-  when one guarded presence read of up to 2,000 created IDs finds all of them on that document. Run normally
-  when some were deleted, presence is unknown or another document is open. `run_again: true` forces a run.
+  when one guarded presence read finds every sampled ID on that document. Above 2,000 distinct created IDs,
+  check the first and last 1,000 and report how many were checked out of the total. Run normally
+  when a sampled element was deleted, presence is unknown or another document is open. `run_again: true` forces a run.
   A first run with failed rows answers `partial` with those rows and says to send only them. A card's key
   waits for its confirmation, and a second confirmation stays refused. A run that created nothing, such as
   `ensure_*` rows that all existed, is not remembered and gives its own `existing` answer again.

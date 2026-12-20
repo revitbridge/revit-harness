@@ -254,6 +254,7 @@ APPROVAL_KEY = "approve"
 STALE_ANSWER = object()
 UNSHOWN_ANSWER = object()  # a ticket reply the client gave without showing the card
 PENDING_WHY = "pending review"
+ELEMENT_WHY = "element function"
 NEXT_CONFIRM = "Call harness_confirm now with this session_id; the designer approves in the client's prompt."
 CONFIRM_CONTEXT = "Omit context from harness_confirm and supply it only when proposing a change with harness_call or harness_code."
 FRESH_CHAT_CONFIRM = ("Call harness_confirm on this connection with only session_id and the current card_id, "
@@ -2229,12 +2230,16 @@ class MCPHost:
                     box[key] = reason
             if elements["notice"] and not state.element_notice:
                 box["element_notice"] = state.element_notice = True
-            if box.get("monitor_approved") and not audit.review_skip and receipt.get("evidence_id"):
+            if (box.get("monitor_approved") and not audit.review_skip and receipt.get("evidence_id")
+                    and box["reviewed"]["why"] == ELEMENT_WHY
+                    and (not elements["publish"] or audit.published_sha256)):
                 state.element_approvals[elements["identity"]] = receipt["evidence_id"]
                 if audit.tables and audit.tables[-1].get("ok"):
-                    known = elements["files"].get(elements["physical"])
-                    self.approve_tool(elements["physical"], receipt["evidence_id"],
-                                      known[1] if known and known[0] == "user" else None)
+                    name = elements["physical"]
+                    if elements["publish"]:
+                        self.approve_tool(name, receipt["evidence_id"], audit.published_sha256)
+                    elif (known := elements["files"].get(name)) and known[0] == "user":
+                        self.approve_tool(name, receipt["evidence_id"], known[1])
             if not elements["builtin"] and not elements.get("publish") and audit.tables:
                 table = audit.tables[-1]
                 if table.get("rows") and not table.get("ok"):
@@ -4783,8 +4788,21 @@ class MCPHost:
                     self.check_replacement(sid)
                 if isinstance(args, Call) and args.calls:
                     name = self.row_batch(args.calls)
-                    request.update(tool=name, batch_entries=request.pop("calls"),
-                                   readers=[e.tool for e in args.calls if self.service.read_only_pack(e.tool)],
+                    readers = [e.tool for e in args.calls if self.service.read_only_pack(e.tool)]
+                    siblings = [(i, e) for i, e in enumerate(args.calls, 1) if e.tool != name and e.tool not in readers]
+                    if siblings:
+                        self.asking.get()["pending_batch"] = self.monitored_prompts and (
+                            unattended_code.get() or bool(await self.wide_scope(ctx, 1)))
+                        problems = []
+                        for i, entry in siblings:
+                            if entry.tool in builtin_rows.HARNESS or not self.installed(entry.tool):
+                                continue  # Row binding handles harness tools and unknown names.
+                            _, reason = self.batch_eligibility(entry.tool, entry.params)
+                            if reason:
+                                problems.append(f"{i} ({entry.tool}): {reason}")
+                        if problems:
+                            raise ApiError(422, "invalid_args", "Invalid batch entries: " + "; ".join(problems))
+                    request.update(tool=name, batch_entries=request.pop("calls"), readers=readers,
                                    rows=[e.params for e in args.calls if e.tool == name],
                                    derived=list(dict.fromkeys(k for e in args.calls if e.tool == name for k in e.derived)))
                 result = await self.consume(ctx, self.service.elements(request, sid))
@@ -6244,7 +6262,7 @@ class MCPHost:
                 # The card that would pass the write limit between reviews is reviewed.
                 if state.builtin_since_review + 1 <= MAX_BUILTIN_WRITES:
                     answer = template_review.ToolApproved(derived, evidence=(approved,))
-            else:
+            elif why == ELEMENT_WHY and not self.review_every_call:
                 if turn.needs_wait:
                     async with turn.outside_lock(proposal):
                         pass
@@ -6516,12 +6534,12 @@ class MCPHost:
                 careful = DERIVED_REASON if not careful else f"{DERIVED_REASON}; {careful}"
             grantable = user_reason is None and self.grantable(spec, tool, structured)
             grantable_all = self.grantable(None, tool)
-            if self.route == "direct" and proposal.caller_code:
-                careful = careful or "written code"
             if code and spec.elements:
                 tool = spec.elements["name"]
                 builtin = spec.elements["builtin"]
-                careful = None if builtin else careful or "element function"
+                careful = None if builtin else careful or ELEMENT_WHY
+            elif self.route == "direct" and proposal.caller_code:
+                careful = careful or "written code"
         if not careful and self.disputed(self.context.get().lifespan_context, spec):
             careful, grantable = "previous after-review did not approve", False
         return prompt, tool, builtin, careful, grantable, grantable_all
@@ -6577,8 +6595,8 @@ class MCPHost:
             note = stages.check(state, rows, spec.snapshot_document_state, self.h.ports.writes, source)
             if note and (current := activity.get()) and current.progress:
                 current.progress.stage_note = note
-        approved = box["tool_approved"] = (self.tool_approval(spec) if not builtin and (
-            rows or structured and approvable(careful)) else None)
+        eligible = careful == ELEMENT_WHY if rows else structured and approvable(careful)
+        approved = box["tool_approved"] = self.tool_approval(spec) if not builtin and eligible else None
         tables = CREATING_BUILTINS | set(builtin_rows.HARNESS)
         creating = ((structured and builtin or approved) and not self.review_every_call
                     and state.conversation_grant == "autonomy" and (approved or careful in (None, DERIVED_REASON))
@@ -7295,21 +7313,20 @@ class MCPHost:
         except (ValueError, OSError, KeyError, TypeError, AttributeError, RecursionError):
             return None
 
-    def approve_tool(self, name, evidence, file_sha256=None):
-        """Record a monitor approval of a user tool's installed bytes beside new_tools.json. With a file digest,
-        record only while the installed file still has it."""
-        if not self.chat_approval or not evidence:
+    def approve_tool(self, name, evidence, file_sha256):
+        """Record approval only while the installed bytes match the reviewed or published file."""
+        if not self.chat_approval or not evidence or not file_sha256:
             return
         revit = self.h.ports.revit
         try:
             origin, path = revit.pack_origin(name)
-            if file_sha256 and path and hashlib.sha256(path.read_bytes()).hexdigest() != file_sha256:
-                return
             pack = revit.store.load(name) if origin == "user" and path else None
             if pack and not pack.validation_errors and not getattr(pack, "helper_error", None):
+                if hashlib.sha256(path.read_bytes()).hexdigest() != file_sha256:
+                    return
                 uses = getattr(pack, "uses", {}) or {}
                 revit.new_tools.approved.record(name, new_tools.code_digest(pack.code_template, uses), pack.version,
-                                                uses, hashlib.sha256(path.read_bytes()).hexdigest(), evidence)
+                                                uses, file_sha256, evidence)
         except (ValueError, OSError, TypeError, AttributeError) as exc:
             self.output.diagnostic(f"Could not record the approval of {escape_controls(name)}: {exc}")
 

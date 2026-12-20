@@ -3,7 +3,7 @@
 A row table or a single call to a built-in creating tool gets a key: the tool, its installed file digest and
 the final rows in order (after mapping). The connection keeps the last 50 keys with the reply, the evidence id,
 the created ids and the document stamp right after the write. A call with a remembered key is answered from
-memory, with nothing sent, while one guarded presence read finds every created element of that document."""
+memory, with nothing sent, while one guarded presence read finds every sampled ID on that document."""
 from collections import OrderedDict
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -16,8 +16,8 @@ from revit_harness.element_rows import CREATING_BUILTINS
 
 KEPT = 50
 PRESENT_IDS = 2000
-ALREADY = ("Already built by {evidence}: the same call ran on this document and the {count} elements it created "
-           "still exist. Nothing was sent. Set run_again: true only if the designer asked to build them again.")
+ALREADY = ("Already built by {evidence}: the same call ran on this document and {presence}. "
+           "Nothing was sent. Set run_again: true only if the designer asked to build them again.")
 PARTIAL = ("The same call ran on this document ({evidence}) and {failed} of its {rows} rows failed. Nothing was sent. "
            "Send only the failed rows; the others were built.")
 
@@ -80,8 +80,11 @@ class Record:
                         text=PARTIAL.format(evidence=evidence, failed=len(self.failed), rows=self.rows),
                         next="Send only the failed rows, corrected if needed.")
         reply = deepcopy(self.reply)
+        count = len(set(self.ids))
+        presence = (f"we checked {PRESENT_IDS} of {count} created elements and found all {PRESENT_IDS}"
+                    if count > PRESENT_IDS else f"the {count} elements it created still exist")
         reply.update(already_ran=True, evidence_id=self.evidence_id, usage=[],
-                     text=ALREADY.format(evidence=evidence, count=len(set(self.ids))))
+                     text=ALREADY.format(evidence=evidence, presence=presence))
         reply.pop("next", None)
         return reply
 

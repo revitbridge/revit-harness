@@ -778,6 +778,7 @@ def finish(revit, spec, summary, document):
     plan, name = spec.elements, spec.save.name
     if plan.get("harness") or not plan["publish"] and revit.pack_origin(name)[0] == "builtin":
         return
+    published = None
     if plan["publish"]:
         if not summary["ok"] or summary["state"] == "check":
             return
@@ -788,16 +789,20 @@ def finish(revit, spec, summary, document):
         saved = saved.model_copy(update={"code_template": cs.HEADER + json.dumps(facts, ensure_ascii=True) + "\n" + rest})
         result = {}
         if spec.replacement:
-            evolution.replace_tool(revit, spec.model_copy(update={"save": saved}), result,
-                                   single_use=False, document_id=document)
+            stamp = evolution.replace_tool(revit, spec.model_copy(update={"save": saved}), result,
+                                           single_use=False, document_id=document)
+            published = stamp.file_sha256
         else:
             registry = revit.new_tools
             with registry.file.locked(required=True), pack_lock(revit.store, name):
                 written_code.install(revit.store, registry, saved, spec.task, result, fixed=False, offsets=None,
                                      size=None, defaults=[], units=[], document_id=document)
+                if result.get("saved"):
+                    published = hashlib.sha256(revit.store.path_of(name).read_bytes()).hexdigest()
     summary["tool"] = plan["name"]
     if plan["looped"]:
         revit.store.record_usage(name, success=bool(summary["ok"]))
+    return published if summary["state"] == "done" else None
 
 
 def row_records(plan, outcome):

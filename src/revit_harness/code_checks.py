@@ -136,7 +136,7 @@ class CountedCode(ClientAdapter):
         if gate:
             gate.dispatching = True
         if self.limit:
-            code = guarded_additions(code)
+            code = guarded_additions(code, single_body=self.spec.single_body)
         reply = await self.client.send_code(code, *args, **kwargs)
         if not reply.success:
             return reply

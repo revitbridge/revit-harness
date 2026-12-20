@@ -1,6 +1,7 @@
 """Exercise the guarded reads and journal decisions through the fake bridge."""
 import pytest
 
+from tests.test_autonomy import AUTO, unattended, unattended_card
 from tests.test_run_first import BODY, CODE, walls
 from tests.test_grants_and_review import accepting
 from tests.test_late_forms import conversations
@@ -66,14 +67,15 @@ class Model:
         return self.original(request)
 
 
-async def test_use_rows_without_dry_run_rolls_back_inside_write(server, revit, monkeypatch):
-    measurement = "switched"
-    host = server()
+@pytest.mark.parametrize("autonomy", [False, True])
+async def test_use_rows_without_dry_run_rolls_back_inside_write(monitored, model, revit, monkeypatch, autonomy):
+    host = monitored(review_first=True)
+
     async def switched(*args):
         return dict(success=True, rolled_back=True, result=dict(Changed=True, HarnessDocument="other"),
                     changes=dict(added=0, modified=0, deleted=0))
 
-    monkeypatch.setattr(host.h.ports.revit, "dry_run_code", None if measurement == "unavailable" else switched)
+    monkeypatch.setattr(host.h.ports.revit, "dry_run_code", switched)
     original = revit.handler
     writes = []
 
@@ -87,11 +89,29 @@ async def test_use_rows_without_dry_run_rolls_back_inside_write(server, revit, m
 
     revit.handler = handle
     async with connect(host, accepting([])) as client:
+        if autonomy:
+            await unattended(client)
+            model.turns.append(reply(**APPROVE))
         result = await call(client, "code", task="Place walls", code=PLACE["code"])
+        if autonomy:
+            result = await call(client, "confirm", **unattended_card(result), **AUTO)
         assert result.get("code") == "use_rows" and result["tool"]["name"] == "create_wall", result
         example, = result["call"]["rows"]
         assert example["level_name"] and example["start_x"] != example["end_x"]
         assert result["status"] == 422 and len(writes) == 1 and "SubTransaction" in writes[0]
+
+
+async def test_single_body_exempts_levels_in_write_guard(monitored, model, revit):
+    doc = Model(revit)
+    doc.edit(added=[[i, "OST_Levels", "Level", None] for i in range(50, 56)])
+    async with connect(monitored(review_first=True)) as client:
+        await unattended(client)
+        model.turns.append(reply(**APPROVE))
+        code = "// LabelMarker\nfor (int i = 1; i <= 6; i++) Level.Create(document, i * 10.0); return 6;"
+        card = await call(client, "code", task="Add six levels", code=code, single_body=True)
+        await call(client, "confirm", **unattended_card(card), **AUTO)
+        body, = [r[1] for r in doc.reads if r[0] == "write"]
+        assert '"OST_Levels"' in next(line for line in body.splitlines() if "var harnessIgnored" in line)
 
 
 def test_subtransaction_counts_new_ids_before_commit(tmp_path):
