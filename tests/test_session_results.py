@@ -117,7 +117,9 @@ async def test_a_kept_tool_that_deletes_and_a_tool_pending_review_stay_careful(s
         host.h.ports.revit.new_tools.trust(store, name)
     assert host.careful(None, "kept_deleter") == "code that deletes"
     assert host.careful(None, "kept_caller") == "code the harness cannot read through"
-    assert host.careful(None, "fresh_tool") == host.careful(None, "FRESH_TOOL") == "pending review"
+    assert host.careful(None, "fresh_tool") == "pending review"
+    # A file system that keeps case finds no pack under the other spelling: still careful, never clean.
+    assert host.careful(None, "FRESH_TOOL") in ("pending review", "tool not built in")
     assert host.careful(None, "no_such_tool") == "tool not built in" and host.careful(None, "create_wall") is None
     host.grants = {STAR}
     async with connect(host, accepting(prompts)) as client:

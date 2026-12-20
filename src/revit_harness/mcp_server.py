@@ -3213,6 +3213,7 @@ class MCPHost:
                          observations=observations, clock=self.h.ports.clock).bound()):
             progress = call.progress if call else None
             result = None
+            pending_count = None
             try:
                 reply = await self._timed_call(ctx, params)
                 if isinstance(reply, types.CallToolResult):
@@ -3239,6 +3240,10 @@ class MCPHost:
                         # waking its waiter. The first collection supplies its final wire size at close.
                         if progress.accepted and state.mode.name == "unattended":
                             await self.measure_creation(state, params, call, result)
+                        if self.chat_approval and call is not None and call.wrote:
+                            # A collector may copy the result as soon as finish() wakes it: do the
+                            # only awaited part of after_write first.
+                            pending_count = len(await self.pending_tools())
                     finally:
                         state.board.finish(progress, result)
             if state.board and result is not None:
@@ -3250,7 +3255,7 @@ class MCPHost:
                 self.sync_boards()
                 result["state_seq"] = state.board.seq
                 if self.chat_approval and call is not None and call.wrote:
-                    result.update(await self.after_write(state))
+                    result.update(await self.after_write(state, pending_count))
             if (result is not None and self.chat_approval and state.mode.name == "unattended"
                     and not (progress and progress.accepted)):
                 # Task book 32 P1: the stored result keeps every field for harness_result and the ledger.
@@ -7401,10 +7406,12 @@ class MCPHost:
             facts["elements"] = len(ids)
         return facts
 
-    async def after_write(self, state):
-        """Task book 31 M5: what an agent polled harness_state for, on every write reply (well under 400 characters)."""
-        return {**state.remaining(), "repairs_open": len(state.board.repairs.open),
-                "pending_tools": len(await self.pending_tools())}
+    async def after_write(self, state, pending_count=None):
+        """Task book 31 M5: what an agent polled harness_state for, on every write reply (well under 400 characters).
+        With a count read before the result was published, nothing here awaits."""
+        if pending_count is None:
+            pending_count = len(await self.pending_tools())
+        return {**state.remaining(), "repairs_open": len(state.board.repairs.open), "pending_tools": pending_count}
 
     async def pending_tools(self):
         registry = getattr(self.h.ports.revit, "new_tools", None)
