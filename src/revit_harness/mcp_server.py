@@ -25,7 +25,8 @@ from revit_bridge.spec.models import projection_hash
 from revit_bridge.validators.base import extract_ids
 
 from revit_harness import built as closing, builtin_rows, element_rows, model_summary, row_sources, status_report
-from revit_harness import row_forms, start_pack
+from revit_harness import call_retries, parameter_names, repeat_builds, reply_budgets, row_forms, start_pack
+from revit_harness.parameter_names import EXPLICIT_IDS, explicit_ids
 from revit_harness.element_rows import CREATING_BUILTINS
 from revit_harness import (
     __version__, api_hints, cli, code_literals, generalize, generalize_store, guides, helpers, monitor, new_tools, window, written_code,
@@ -111,7 +112,7 @@ CHAT_APPROVAL = (
     "Unattended built-in creating tools may skip review and grant charges for 500 writes. "
     "Unattended: ask nothing, use defaults, report every assumption. "
     "In ask, show ask_in_chat and ask_options. Wait, never answer for the designer. "
-    "Send harness_confirm session_id, card_id, verbatim designer_reply and designer_decision. "
+    "Send harness_confirm: session_id, card_id, verbatim designer_reply, designer_decision. "
     "Decline via harness_decline. Forms use harness_answer.\n"
 )
 DIRECT_INTRO_020 = (
@@ -165,13 +166,16 @@ CALL_TABLES = (
 COORDINATE_HINT = ("These values look like coordinates typed from the model, so derive them from the elements "
                    'as shown by harness_tools with names: ["reference-geometry"].')
 DROPPED_HINT = "This card drops a check that failed earlier for the same tool, so explain why in the code and description."
+# Task book 32 N4: once per connection, on a read-only probe of categories built by fixed-check tables.
+BUILT_HINT = ("These elements passed the fixed row checks (level, top level, offsets, host). harness_status built "
+              "and summary list them.")
 CLOSING = ("After the last write returns, call harness_status once and write the final report from built and "
            "summary. Do not read the model again, probe to count or list what was built, or look up documentation "
            "for it.")
 PREVIOUS_FAILURE_NEXT = ("An earlier run of this tool failed its check and its changes are still in the model "
                          "unless they were removed. Probe for what it left before running again.")
 INSTRUCTIONS = (
-    "Read mode_notice on first tool call. Answer once via harness_mode (mode, mode_ticket) and retry.\n"
+    "Read mode_notice on first tool call. Answer once via harness_mode (mode, mode_ticket), retry.\n"
     "1. harness_tools lists inputs. Use harness_call. Mark inferences derived. "
     "Batch 1-50 built-in reads in calls. "
     "Do not type element data. Name the source: grids, levels, lines, CAD layers and blocks, regions, room edges, "
@@ -183,8 +187,8 @@ INSTRUCTIONS = (
     "3. agent_review_required: harness_confirm review \"approve\" and a review_reason "
     "if tool, values and targets match, else harness_decline.\n"
     "4. " + GUIDE_ADVICE + " C# method body in transaction (document, parameters). End with return. considered is optional.\n"
-    "5. Before you report the task as done, read harness_state.repairs and repair or abandon each item. "
-    "Ask mode: for new_tools call harness_review_tools once. "
+    "5. Read harness_state.repairs only when a reply shows repairs_open above 0; repair or abandon each item. "
+    "In ask, for new_tools call harness_review_tools once. "
     "Leave tools pending unattended or without designer reply. "
     "List approvals and reasons. "
     + CLOSING + " Use report: 'full'; show the designer unattended_report. "
@@ -778,6 +782,10 @@ class ApprovalConversation:
     per_level_advised: set = field(default_factory=set)
     start_given: bool = False  # task book 30 L1: the first settled mode answer carried start
     source_cache: SourceCache = field(default_factory=SourceCache)
+    repeats: repeat_builds.Memory = field(default_factory=repeat_builds.Memory)  # task book 32 P3
+    failures: call_retries.Failures = field(default_factory=call_retries.Failures)  # task book 32 P2
+    parameter_categories: parameter_names.Cache = field(default_factory=parameter_names.Cache)  # task book 32 N1
+    replies: reply_budgets.Memory = field(default_factory=reply_budgets.Memory)  # task book 32 P1
     dialog_ticket: DialogTicket | None = None
     dialog_times: deque = field(default_factory=deque)
     observations: DialogObservations = field(default_factory=DialogObservations)
@@ -1086,25 +1094,8 @@ CAREFUL = {
                     "changes many elements' parameters or types"),
     **dict.fromkeys(("load_family", "link_cad", "link_revit_model"), "loads or links a file"),
 }
-# Task book 31 M7: set_parameter on element ids the call itself names is not careful.
-EXPLICIT_IDS = 50
-_ELEMENT_ID = re.compile(r"[1-9][0-9]{0,18}")
-
-
-def explicit_ids(params):
-    """The element ids a call names in element_ids: 1 to 50 distinct positive whole numbers given as
-    comma-separated ASCII digits (or one whole number), else None. An empty value means the Revit
-    selection and is never explicit."""
-    value = (params or {}).get("element_ids")
-    if type(value) is int:
-        value = str(value)
-    if not isinstance(value, str) or not value.strip():
-        return None
-    parts = [part.strip() for part in value.split(",")]
-    if (not 1 <= len(parts) <= EXPLICIT_IDS or not all(_ELEMENT_ID.fullmatch(part) for part in parts)
-            or len(set(parts)) != len(parts)):
-        return None
-    return parts
+# Task book 31 M7: set_parameter on element ids the call itself names is not careful
+# (parameter_names.explicit_ids).
 
 
 def careful_builtin(name, params=None):
@@ -1311,6 +1302,7 @@ class ChatProbe(Probe):
 
 class ChatCall(Call):
     read_anyway: bool = Field(False, exclude=True)
+    run_again: bool = Field(False, exclude=True)
 
 
 class RowInput(Arguments):
@@ -1323,6 +1315,7 @@ class RowInput(Arguments):
 
 
 class RowCall(Call, RowInput):
+    run_again: bool = Field(False, exclude=True)
 
     def check_shape(self):
         if not self.tool or self.model_fields_set & {"params", "calls", "expect"}:
@@ -1627,7 +1620,7 @@ REMAINING = {key: {"type": "integer", "minimum": 0} for key in ("grant_left", "b
 START = {"type": "object", "description": "First settled answer only: creating tools, sources, saved tools, short "
          "guide rules and filled calls, at most 6,000 characters. A cut list has <list>_more and <list>_page.",
          "required": ["creating", "sources", "tools", "guides", "examples"],
-         "properties": {"text": {"type": "string"}, "creating": NAMES, "sources": NAMES,
+         "properties": {"text": {"type": "string"}, "creating": NAMES, "editing": NAMES, "sources": NAMES,
                         "tools": {"type": "array", "items": {"type": "object", "required": ["name", "params"]}},
                         "guides": {"type": "object"}, "examples": {"type": "array", "minItems": 3, "maxItems": 3}}}
 MODE_OFFER = {"mode_notice": {"type": "string", "maxLength": 600}, "mode_ticket": {"type": "string"},
@@ -2537,7 +2530,11 @@ class MCPHost:
                  for tool in installed
                  if revit.pack_origin(tool.name)[0] == "user" and tool.name not in single
                  and healthy_pack(tool) and not getattr(tool, "helper_error", None)]
-        pack = start_pack.build(creating, sources, tools, guides.catalogue)
+        # Task book 32 N1: at most three installed built-ins that change existing elements.
+        by_name = {tool.name: tool for tool in installed}
+        editing = [start_pack.editing_line(name, [p["name"] for p in by_name[name].parameters or ()])
+                   for name in start_pack.EDITING if name in by_name and revit.pack_origin(name)[0] == "builtin"]
+        pack = start_pack.build(creating, sources, tools, guides.catalogue, editing=editing)
         self.guides_read.update(start_pack.read_guides(pack))
         return pack
 
@@ -2885,6 +2882,8 @@ class MCPHost:
                     if self.guide_catalogue:
                         kinds.append(GUIDE_ROW)
                     if self.chat_approval and key == "tools":
+                        props["names"] = {**NAMES, "description": "Unattended, after the start pack: a plain list "
+                                          "gives names only. detail brief or full gives rows."}
                         kinds.append({"type": "object", "required": ["kind", "name", "arguments", "fields"],
                                       "properties": {"kind": {"const": "source"}, "name": {"type": "string"},
                                                      "arguments": {"type": "string"}, "fields": NAMES,
@@ -2935,6 +2934,12 @@ class MCPHost:
             if self.chat_approval and model in (Call, Code, Confirm, ChatConfirm):
                 props.update(REMAINING, repairs_open={"type": "integer", "minimum": 0},
                              pending_tools={"type": "integer", "minimum": 0})
+                # Task book 32 P1: the shorter unattended write reply.
+                props.update(row_checks={"type": "object", "additionalProperties": {"type": "boolean"}},
+                             ids_total={"type": "integer", "minimum": 9}, failed_more={"type": "integer", "minimum": 1},
+                             monitor_notes_count={"type": "integer", "minimum": 1},
+                             monitor_note={"type": "string", "maxLength": reply_budgets.NOTE_CHARS},
+                             errors_more={"type": "integer", "minimum": 1})
             if self.chat_approval and model in (Call, Code, ChatConfirm):
                 props["state"] = {"enum": [*props["state"]["enum"], "done", "check"]}
                 props.update(rows={"type": "integer"}, ok={"type": "integer"}, ids={"type": "array"},
@@ -2994,6 +2999,12 @@ class MCPHost:
                         read_anyway={"type": "boolean", "description":
                                      "Run this probe or read batch even when summary already answers it."})
                     props["summary"] = {"type": "object"}
+                    if model is Call:
+                        schema["properties"]["run_again"] = {"type": "boolean", "description": (
+                            "Build again a creating call that already ran with the same rows on this document.")}
+                        props.update(already_ran={"const": True})
+                    props.update(retried={"type": "integer", "minimum": 1}, repeat={"type": "integer", "minimum": 2},
+                                 expected={"type": "string"}, example={"type": "object"})
                     if model is Code:
                         # Keep the schema flat. A standalone abandonment has no task or code.
                         required = schema.pop("required")
@@ -3050,8 +3061,10 @@ class MCPHost:
             try:
                 if params.name == "harness_result":
                     args = Result.model_validate(params.arguments or {})
-                    result = await state.board.result(args.id, args.wait_s)
-                    return self.response({**result, "state_seq": state.board.seq})
+                    result = {**await state.board.result(args.id, args.wait_s), "state_seq": state.board.seq}
+                    if self.chat_approval and state.mode.name == "unattended":
+                        result = reply_budgets.shape(params.name, result, state.replies, params.arguments or {})
+                    return self.response(result)
                 if params.name in ("harness_code", "harness_call", "harness_confirm"):
                     raw = dict(params.arguments or {})
                     scheduling = CodeSchedule if params.name == "harness_code" else Schedule
@@ -3108,7 +3121,10 @@ class MCPHost:
                 await asyncio.gather(task, return_exceptions=True)
             raise
         if handoff.done():
-            return self.response({**handoff.result(), "state_seq": b.seq})
+            accepted = {**handoff.result(), "state_seq": b.seq}
+            if self.chat_approval and state.mode.name == "unattended":
+                accepted = reply_budgets.shape(params.name, accepted, state.replies, params.arguments or {})
+            return self.response(accepted)
         return task.result()
 
     async def run_call(self, ctx, params, call):
@@ -3148,6 +3164,10 @@ class MCPHost:
                 result["state_seq"] = state.board.seq
                 if self.chat_approval and call is not None and call.wrote:
                     result.update(await self.after_write(state))
+            if (result is not None and self.chat_approval and state.mode.name == "unattended"
+                    and not (progress and progress.accepted)):
+                # Task book 32 P1: the stored result keeps every field for harness_result and the ledger.
+                result = reply_budgets.shape(params.name, result, state.replies, params.arguments or {})
             if result is not None and (state.board or params.name == "harness_status"):
                 if params.name == "harness_status":
                     if "section" in result:
@@ -3564,7 +3584,7 @@ class MCPHost:
                 raise ApiError(409, "mode_required", "The connection has a pending mode choice.")
             session_id = getattr(args, "session_id", None)
             retry, asking = self.retry.set(params), self.asking.set({
-                "delegate_request": delegate, "chat_ticket": ticket, "answering": exchange})
+                "delegate_request": delegate, "chat_ticket": ticket, "answering": exchange, "normalized": normalized})
             origin = self.origin.set(args)
             token = None
             acquired = False
@@ -3624,7 +3644,7 @@ class MCPHost:
                         finally:
                             written_code.planner_expect.reset(expect_token)
                     else:
-                        result = await self.dispatch(ctx, args, call_kind)
+                        result = await self.dispatch_retrying(ctx, args, call_kind)
                 if (ask := self.asking.get().get("result")) is not None:
                     if isinstance(args, (Call, Code)) and APPROVAL_KEY in ask.input_requests:
                         self.issued[ask.request_state].binding.update(
@@ -4564,6 +4584,8 @@ class MCPHost:
                 await generalize.wait_for_tools(store, names, deadline - loop.time())
                 return await self.select_tools(args.model_copy(update={"task": None}))
             result = await self.select_tools(args)
+            if args.names and self.chat_approval and ctx.lifespan_context.mode.name == "unattended":
+                result = reply_budgets.names_reply(result)  # task book 32 P1
             work = written_code.generalization.get()
             for row in result["tools"]:
                 if row.get("state") == "generalizing" and (data := await asyncio.to_thread(work.active, row["name"])):
@@ -4644,6 +4666,9 @@ class MCPHost:
                         raise ApiError(422, "invalid_args", str(exc), **row_forms.payload(exc)) from None
                     if preview:
                         return dict(session_id=sid, state="answered", usage=[], **preview)
+                    if isinstance(args, RowCall) and (earlier := await self.repeated_build(
+                            ctx, args, "rows", request["_parsed"].rows if "_parsed" in request else request.get("rows"))):
+                        return earlier
                 if sid:
                     self.check_replacement(sid)
                 if isinstance(args, Call) and args.calls:
@@ -4670,6 +4695,8 @@ class MCPHost:
                               self.service.write_batch(args.calls, args.task, validate_prompt=self.batch_prompt,
                                                        context=args.context or None))
                 else:
+                    if call_kind != "read" and (earlier := await self.repeated_build(ctx, args, "call", [args.params])):
+                        return earlier
                     require_expect = not args.expect and call_kind != "read" and bool(await self.wide_scope(ctx, 1))
                     stream = self.service.call(args.tool, args.params, args.task, derived=args.derived,
                                                read_only=call_kind == "read", expect=args.expect or None,
@@ -4892,6 +4919,10 @@ class MCPHost:
             result = error_result(sid, exc, self.output)
             if result["code"] in ("rows_changed", "no_rows"):
                 result.update({k: v for k, v in exc.payload.items() if k in ("rows", "rows_changed", "skipped")})
+            if result["code"] == "use_levels":
+                result.update({k: exc.payload.pop(k) for k in ("rows", "rows_from") if k in exc.payload})
+                result["next"] = ("Replace rows with rows_from: one storey's rows as a table crossed with levels. "
+                                  "Or explain in typed_rows_reason (20+ characters) why each storey is typed.")
             if result["code"] == "use_source":
                 result.update({k: exc.payload.pop(k) for k in ("rows", "rows_from") if k in exc.payload})
                 result["next"] = "Replace rows with rows_from, or explain the exception in typed_rows_reason (20+ characters)."
@@ -4933,6 +4964,9 @@ class MCPHost:
                 if rule not in given:
                     given.add(rule)
                     hints.append(text)
+            if args.probe and "built_checks" not in given and await self.built_by_tables(ctx.lifespan_context, args.code):
+                given.add("built_checks")
+                hints.append(BUILT_HINT)
         if previous := self.asking.get().get("previous_failure"):
             result["previous_failure"] = previous[0] if len(previous) == 1 else previous
             if any(not record.get("stale") for record in previous):
@@ -4965,6 +4999,9 @@ class MCPHost:
             result.update(summary, evidence_id=execution.get("evidence_id"), text=text)
             if self.asking.get().get("element_notice"):
                 result["element_level"] = element_rows.NOTICE
+        if self.chat_approval:
+            self.remember_build(ctx.lifespan_context.repeats, args, result,
+                                resume_card["card_id"] if resume_card else None)
         if (self.chat_approval and isinstance(args, RowInput) and not args.preview and result.get("state") != "error"
                 and (advice := row_forms.per_level_advice(ctx.lifespan_context.per_level,
                                                           ctx.lifespan_context.per_level_advised,
@@ -5015,6 +5052,27 @@ class MCPHost:
     def summary_answer(sid, summary):
         return dict(session_id=sid, state="answered", usage=[], summary=model_summary.cut(summary), notice="in_summary",
                     text=IN_SUMMARY)
+
+    async def built_by_tables(self, state, code):
+        """Task book 32 N4: a read-only probe of categories that fixed-check tables created on this connection and
+        the open document. It adds a hint and never refuses; an unreadable document gives no hint."""
+        if not self.chat_approval or not state.unattended:
+            return False
+        if not (wanted := await asyncio.to_thread(closing.read_categories, code)):
+            return False
+        if not any(wanted <= log.built.table_categories() for log in state.unattended.values()):
+            return False  # no document read unless some table built them
+        if not await asyncio.to_thread(closing.reads_only, code):
+            return False
+        async with self.h.bound():
+            try:
+                client = await self.h.ports.revit.client()
+                if observation := await read_status(client, self.h.ports.writes, state):
+                    history = state.unattended.get(observation[1])
+                    return bool(history) and wanted <= history.built.table_categories()
+            except (ApiError, OSError):
+                pass
+        return False
 
     async def closing_probe(self, state, code):
         if not state.unattended or not (wanted := await asyncio.to_thread(closing.categories, code)):
@@ -5282,6 +5340,19 @@ class MCPHost:
         if catalogue:
             rows = [listing(tool, True) for tool in matched]
             return rows[:80] if len(compact(rows)) > 40_000 else rows
+        try:
+            state = self.context.get().lifespan_context
+        except LookupError:  # a direct call outside an MCP request
+            state = None
+        if (reply_budgets.ENABLED and self.chat_approval and state and state.mode.name == "unattended"
+                and state.start_given and args.kind == "tools"
+                and not query and not args.names and picks is None and "detail" not in args.model_fields_set
+                and "needs" not in args.model_fields_set):
+            # Task book 32 P1: after the start pack a plain list is names only; detail restores the rows.
+            names = [tool.name for tool in matched if not isinstance(tool, guides.Guide)]
+            return {"tools": [], "names": names, "total": len(installed), "matched": len(matched),
+                    "text": f"{len(names)} installed tool names. The start pack lists creating and editing tools "
+                            "and sources. Use names for full rows or detail brief to scan."}
         scan = not self.chat_opt_out and args.brief_helpers
         brief = (scan or args.detail == "brief") and not (args.names or exact) and picks is None
         unlimited = args.names or picks is not None or scan and "limit" not in args.model_fields_set
@@ -5411,6 +5482,106 @@ class MCPHost:
         if result.get("new_tools"):
             steps.append(NEXT_NEW_TOOLS if self.chat_approval else NEXT_NEW_TOOLS_020)
         return " ".join(steps) or None
+
+    async def dispatch_retrying(self, ctx, args, call_kind):
+        """Task book 32 P2: run a call again after an infrastructure failure (call_retries), then mark a
+        failure that repeats the previous failure of the same tool with the same arguments."""
+        if not self.chat_approval or not isinstance(args, (Call, Code)):
+            return await self.dispatch(ctx, args, call_kind)
+        box = self.asking.get()
+        initial = dict(box)
+        read = call_kind == "read" or isinstance(args, Probe)
+        retried = 0
+        while True:
+            result = await self.dispatch(ctx, args, call_kind)
+            call = activity.get()
+            if (retried >= (len(call_retries.PAUSES) if read else 1) or not call_retries.infrastructure(result, read)
+                    or not read and (call is None or call.sent) or self.asking.get().get("result") is not None):
+                break
+            own = result.get("session_id")
+            if not read and own:
+                if own == getattr(args, "session_id", None):
+                    break  # the caller's session keeps its card for the caller to confirm or decline
+                try:
+                    # This call's own new session and card, never sent: the next attempt prepares it again.
+                    await self.service.dismiss(own)
+                except (ApiError, LookupError):
+                    pass
+            self.refund()
+            box.clear()
+            box.update(initial)
+            await asyncio.sleep(call_retries.PAUSES[retried])
+            retried += 1
+        if retried:
+            result["retried"] = retried
+        self.note_failure(ctx.lifespan_context, args, result)
+        return result
+
+    def note_failure(self, state, args, result):
+        if isinstance(args, Call):
+            tool = args.tool or "calls"
+        else:
+            tool = "probe" if isinstance(args, Probe) else (args.name or args.replaces or "harness_code")
+        found = call_retries.failure(result)
+        count = state.failures.note(tool, call_retries.digest(args.model_dump(mode="json")), found)
+        if count < 2:
+            return
+        parameters = None
+        if isinstance(args, Call) and args.tool and args.tool.casefold() not in self.hidden_names:
+            try:
+                pack = self.h.ports.revit.store.load(args.tool)
+                parameters = (builtin_rows.table_parameters(pack) if isinstance(args, RowCall)
+                              and args.tool in CREATING_BUILTINS else list(pack.parameters or ()))
+            except Exception:
+                parameters = None
+        expected, example = call_retries.form(result, found, tool if isinstance(args, Call) else None,
+                                              parameters, rows=isinstance(args, RowCall))
+        result.update(repeat=count, expected=expected, example=example)
+        if count >= 3:
+            result["next"] = call_retries.REPEAT_NEXT
+
+    async def repeated_build(self, ctx, args, kind, rows):
+        """Task book 32 P3: the earlier reply of the same creating call on this document, with nothing sent."""
+        if not self.chat_approval:
+            return None
+        revit = self.h.ports.revit
+        if kind == "call" and not repeat_builds.creating_single(revit, args.tool):
+            return None
+        key = await asyncio.to_thread(repeat_builds.key, revit, kind, args.tool, rows)
+        if key is None:
+            return None
+        self.asking.get()["repeat_key"] = key
+        if getattr(args, "run_again", False) or key not in ctx.lifespan_context.repeats.entries:
+            return None
+        async with self.h.bound():
+            try:
+                client = await revit.client()
+            except (ApiError, OSError):
+                client = None
+            return await ctx.lifespan_context.repeats.answer(key, client)
+
+    def remember_build(self, repeats, args, result, resumed):
+        """Remember a finished creating call, or the key of its card until that card is confirmed."""
+        sid = result.get("session_id")
+        if not sid or result.get("already_ran"):
+            return
+        key = self.asking.get().get("repeat_key")
+        card_id = (result.get("card") or {}).get("card_id")
+        executed = "execution" in result or "rows" in result and "ids" in result
+        if not executed:
+            if isinstance(args, Call) and card_id:
+                if key:
+                    repeats.pending[sid] = (card_id, key)
+                else:
+                    repeats.pending.pop(sid, None)
+            return
+        if key is None and (waiting := repeats.pending.get(sid)):
+            wanted = getattr(args, "card_id", None) if isinstance(args, Confirm) else resumed
+            if wanted is None or wanted == waiting[0]:
+                key = waiting[1]
+        repeats.pending.pop(sid, None)
+        if key and (item := repeat_builds.record(result, self.h.ports.writes.history.latest)):
+            repeats.remember(key, item)
 
     def refund(self):
         """A run reserved under a grant that was never sent to Revit does not count against it."""

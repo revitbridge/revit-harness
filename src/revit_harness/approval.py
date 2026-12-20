@@ -87,6 +87,8 @@ def approval_prompt(spec, pack, redactor, *, structured=False):
                 shown += " (default; the request sent null)"
             elif unset or (binding and binding.source == "default"):
                 shown += " (default, not set by the request)"
+        if binding and binding.display and (at := binding.display.find(" (asked: ")) >= 0:
+            shown += escape_controls(_prompt_redact(binding.display[at:], redactor))  # task book 32 N1
         if binding and binding.source == "agent":
             shown += " (source: agent, agent:derived)"
         elif not structured and binding and (label := binding_label(binding, spec.language == "zh")):

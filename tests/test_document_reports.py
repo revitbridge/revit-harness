@@ -338,16 +338,19 @@ async def test_first_save_unites_rows_and_pending_tool(monitored, revit, model, 
             revit.path_hash = path
             status = await call(client, "status", report="full")
             report = status["unattended_report"]
-            assert "other_documents" not in report and report["older"] == 0
-            for rows in (report["runs"], status["autonomy_runs"], status["monitor_reviewed"]):
+            assert "other_documents" not in report
+            # Task book 32 P1: a full report section over 2,000 characters is paged; the pages keep every row.
+            histories = await status_histories(client)
+            for rows in (histories["runs"], histories["autonomy_runs"], histories["monitor_reviewed"]):
                 assert [r["document_id"] for r in rows] == ["first-save"] * (3 + (first_seen == "write"))
+            assert report["older"] + len(report["runs"]) == 3 + (first_seen == "write")
             assert status["tools_to_review"][0]["saved_in_this_document"] is True
         revit.switch_document(path_hash="first-save")
         again = await call(client, "status")
         assert again["tools_to_review"][0]["saved_in_this_document"] is True
-        assert again["unattended_report"]["runs"] == report["runs"]
+        assert again["unattended_report"]["runs"] == histories["runs"]
     async with connect(host) as second:
-        assert (await call(second, "status"))["monitor_reviewed"] == status["monitor_reviewed"]
+        assert (await call(second, "status"))["monitor_reviewed"] == histories["monitor_reviewed"]
 
 
 @pytest.mark.parametrize("failure", ["unsupported", "command", "observe"])

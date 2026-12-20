@@ -259,8 +259,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   five questions per connection in a sliding window of 20 executed cards.
   A second or over-limit ask without a blocking ground becomes approval
   with the whole question as one additional note. Keep remaining doubts
-  in `monitor_notes` in the result, ledger,
-  review and autonomy histories and unattended report. Notes allow execution.
+  in `monitor_notes` in the result (unattended chat replies keep a count and the first note's first
+  160 characters), ledger, review and autonomy histories and unattended report. Notes allow execution.
   An approve permits the exact card under the existing grant after
   rechecking scope and capacity. A reject returns `monitor_rejected`.
   That proposal then requires the designer's own once decision in the form,
@@ -444,7 +444,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   after the summary and before the code on both surfaces. Run the bridge's
   `count_delta` reads around the guarded write. Report signed expected and actual
   changes. Preserve the installed pack validator alongside these checks
-  in the receipt and ledger. Post-commit check failures leave the write in place.
+  in the receipt and ledger (an unattended chat reply omits a validation that passed).
+  Post-commit check failures leave the write in place.
   Never retry, save or queue it
   for review. Report up to five changed categories on a mismatch using
   verified counts and the write's journal interval. With chat approval
@@ -507,12 +508,15 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Keep `each` products in key order, consecutive pairs, constants, skip and plus.
   List fixed readers with `harness_tools` kind `sources` and request names for examples.
   Read grids in name order, levels by elevation then name and other elements by ID.
+  Levels rows carry `level_number`, the last whole number in the name (F2 -> 2, Level 10 -> 10), else null.
   Use bounded straight grid intersections, adjacent spans and the counter-clockwise box of crossings.
   Map outline points as semicolon-separated x,y pairs in millimetres. Report CAD rotations in degrees.
   Skip wall spans with multiple neighbours. Count unreadable geometry and other omissions by reason.
   For room_edges keep mid_x and mid_y on the boundary and project that midpoint onto the wall's location
   curve for wall_x and wall_y. Measure offset_along_wall from the curve start as the normalized parameter
   times the curve length. Round all three values to 0.1 mm. Count edges without a wall location curve under no_location.
+  room_edges rows carry the room's `level`. Without a level argument they list every level by elevation, then name
+  (unknown elevation last), then the existing order.
   Pass arguments as data to guarded reads and project copied facts outside Revit.
   Readers open no transaction and make no edits. The add-in behind bridge 0.15.1 compiles each
   send_code request and wraps even reads in a transaction.
@@ -531,6 +535,7 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Map a field or use value, mid, add, concat or lookup. In concat use field names and literal separators.
   Preview counts, up to three count_by fields, end samples and skipped counts without review or writes.
   A row write reply carries `rows_sample` with the first and last row, so no preview is needed for the count.
+  Unattended chat replies omit it for typed rows and previewed tickets, and omit the preview samples.
   When a second named storey repeats the same table over the same source, add `next` advice once per tool
   and source to cross the levels source in adjacent pairs. `use_source` without cross says the same.
   This advice never refuses.
@@ -549,6 +554,7 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Then, on one level, match a room point to the region whose interior point is nearest when no other row picks it
   and it lies within the side of a square of the region's area. Take x and y from the region and other values by lookup.
   For door and window rows read only room edges, at the table's level when it does not vary.
+  Pair a typed row only with a room edge of its own level and never cross room edges with levels (task book 32 N3).
   Match a door or window point on a room edge's wall within the edge's extent. Map wall_x and wall_y at the midpoint,
   else wall_id and offset_along_wall (an add for one shared shift, else a lookup by wall) for built-ins with those fields.
   Add one where on neighbour_name, room_number or exterior that keeps exactly the matched edges.
@@ -561,6 +567,17 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Return 422 use_source before execution with the count and rows_from in source order, mapping fields, constants and
   lookups, excluding holes by where or skip and appending unmatched rows or payload exceptions via plus.
   On no match, read failure or a check over 500 ms, keep the normal path with rows_typed.
+  Then, in what is left of the same 500 ms and under the same rules, `repeated_storeys.py` groups the typed rows
+  by their level fields. When two or more groups are equal without them (same count, values in any order, numbers
+  within 1 mm), return 422 `use_levels` before execution with the count and rows_from: one group as a `table` in
+  CSV text, cross with the `levels` source naming those levels (adjacent pairs when each top level is the next named
+  level, else the top as a value or a lookup on level), the map, set values every row shares as constants and the
+  other groups through plus. The largest family of equal groups wins. A field equal only up to its level takes
+  exactly one of two patterns and no other: concat of text with the level's name or `level_number` in front or
+  behind (marks F2-01 / F3-01, room numbers "201" / "301"), or add of one constant to `level_number`.
+  A whole-number field never takes concat. A header that names a levels field gets `row_`; a set value becomes a
+  `set.<name>` column. Replay the proposal through the table parser and mapping, where only table cells stand
+  for numbers. The 60% rule applies, typed_rows_reason overrides and rows_from rows are never checked.
   Never cancel a Revit request for an optional check or readback. Past its time it finishes in the background
   into the cache and the write goes on (`read_client.leave_running`).
   Combine repeated creators in `calls` at the first occurrence and keep the surrounding entries in order.
@@ -590,6 +607,14 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Apply optional row `set` values to the returned element or ID before Verify. Resolve a name exactly, then as a
   BuiltInParameter member, then from `COMMON_NAMES` in `element_source.py` for the target's category.
   An unresolved name lists up to 30 writable parameters with their built-in names.
+  `Name` maps to DATUM_TEXT for levels and grids, VIEW_NAME for views, ROOM_NAME for rooms, MATERIAL_NAME for
+  materials and, under `(types)`, SYMBOL_NAME_PARAM then ALL_MODEL_TYPE_NAME for element types.
+  With chat approval, before binding a `set_parameter` call or batch entry whose `parameter_name` is a name in
+  that table (never a member name or GUID) and whose `element_ids` are explicit, read the categories of those
+  ids in one guarded read (`parameter_names.py`, `(types)` for an element type), cached per connection,
+  watcher, document and change sequence. When every element maps the name to the same member, send its first
+  member and report `normalized` (`parameter_name: Name -> DATUM_TEXT`). The card and prompt show
+  `(asked: "Name")` beside it and the ledger row keeps `asked`. Otherwise send the call unchanged.
   Use millimetres for lengths, Revit internal units for other quantities, and named type, level or material references for IDs.
   Fail the row on a set error and, with a verifier, require exact readback except for a tolerance of 1e-6 internal units on doubles.
   A verifier must not depend on derived data that stays null until the document regenerates. The row loop does not
@@ -612,7 +637,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Bridge 0.15.1 journals IDs only. Mirror dry-run by_category keys (types), (none), (other) and BuiltInCategory names,
   keeping room points when Rotation is unsupported and type categories when known.
   Ignore dependants. Return done for five passes, partial for rows_ok alone failing, and check otherwise.
-  Report failed rows, count_ok, nothing_removed, nothing_moved and verified through the reply and repairs.
+  Report failed rows, count_ok, nothing_removed, nothing_moved and verified through the reply and repairs
+  (unattended chat replies put the five checks in `row_checks`).
   Collect the level's walls once per callback. HostWallAt v2 accepts points within half the wall's width
   plus 1 mm of its location curve. Project onto the nearest curve. Report no_host for no match or
   ambiguous_host when the two nearest distances differ by at most 1 mm. Honor explicit wall IDs.
@@ -645,7 +671,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Read added and modified IDs as data in the offsets callback. Compare curve endpoints or
   point and rotation, rounding coordinates to millimetres and including the level ID.
   For each complete slice report unique `added`, `touched`, `moved` and `removed` counts in
-  `classes` and up to 20 moved and 20 removed items in the reply and report row.
+  `classes` and up to 20 moved and 20 removed items in the reply and report row. Unattended chat replies omit
+  `classes` and the empty lists when nothing moved or was removed.
   Count unchanged or unknown positions as touched and exclude new IDs from removals.
   With a complete baseline held, count a deleted ID without a mark that no write of this connection added
   as `classes.internal`, not as removed, and add one notice that Revit replaced internal elements.
@@ -933,9 +960,18 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   marked as host data) and shows them to the planner on every later turn. For the same tool,
   values, selection and project fingerprint as a successful execution, remind the planner
   once per turn with `already_ran` and the earlier result. Only the internal
-  planner can override this reminder on its next proposal. On MCP, call the tool
-  with `harness_call` to run it again. Direct readers run
+  planner can override this reminder on its next proposal. On MCP, call a read
+  with `harness_call` to run it again. A creating call needs `run_again: true`. Direct readers run
   again and supply the next reminder's result. Calls requiring a card produce one.
+  With chat approval, a row table or a single call to a built-in creating tool has a key: the kind, tool,
+  installed file digest and final rows in order after mapping (`repeat_builds.py`). Keep the last 50 keys per
+  connection with the reply, evidence ID, created IDs, document and change sequence after the write.
+  Answer the same key with the earlier reply, `already_ran: true` and the first `evidence_id`, sending nothing,
+  when one guarded presence read of up to 2,000 created IDs finds all of them on that document. Run normally
+  when some were deleted, presence is unknown or another document is open. `run_again: true` forces a run.
+  A first run with failed rows answers `partial` with those rows and says to send only them. A card's key
+  waits for its confirmation, and a second confirmation stays refused. A run that created nothing, such as
+  `ensure_*` rows that all existed, is not remembered and gives its own `existing` answer again.
   Every non-direct-read attempt in any session
   advances the shared write counter before execution, including attempts that fail.
   A reminder requires an unchanged count, no overlapping write and an age of at most
@@ -1026,6 +1062,7 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   or `all_superseded` for open repairs of a category that a later successful write created. Send it alone or with
   a write. A malformed abandon returns the expected shape and an example. `repairs_open` counts what stays open.
   Both status views show `repairs_open` and every outcome in the unattended report.
+  The chat instructions say to read `harness_state.repairs` only when a reply shows `repairs_open` above 0.
   Each reply of a call that reached the write stage also carries `repairs_open`, `grant_left`,
   `builtin_left` and `pending_tools` (a count).
   Limit progress to 3,000 JSON characters, prioritizing the first 20 open
@@ -1035,7 +1072,7 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Keep the latest 200 samples per stage and the 100 most recently changed tools.
   Show connection medians in `gates.write_s_per_entry` after a spent write
   and `gates.review_s` after three card reviews. Include `review_waited_s`
-  on results that waited for review, including slot time.
+  on results that waited for review, including slot time, except unattended chat replies.
   Advance `seq` on changes except slot availability, filter rows with `since`,
   wait up to 60 seconds with `wait_s` and return `state_seq` on other tool results.
   End board and result waits when the connection closes.
@@ -1162,10 +1199,12 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   or `--review-every-call`.
   The client answers via `harness_mode` with just `mode` and `mode_ticket`.
   The first settled answer on a connection carries `start`, at most 6,000 characters: one line per creating
-  tool with its row fields, one line per source with arguments and fields, healthy visible saved user tools
+  tool with its row fields, an `editing` line with fields for each of `set_parameter`, `change_type` and
+  `delete_elements` that is an installed built-in (set_parameter's line says member names always work and
+  common English names are resolved), one line per source with arguments and fields, healthy visible saved user tools
   with description, parameter names and `approved: true` under a recorded approval, the planning and
-  defaults rules in short form, the other guide names and three filled calls. It says unattended synchronous
-  writes need no `harness_state` polling. Cut saved tools, then sources,
+  defaults rules in short form, the other guide names and three filled calls (the second types one storey as a
+  `table` crossed with levels). It says unattended synchronous writes need no `harness_state` polling. Cut saved tools, then sources,
   then creating tools, with `<list>_more` and `<list>_page`. Count both guides in `guides_read`.
   The mode question says so in `next`.
   Record `mode_by: "client"`. Store optional `designer_reply` and `policy`
@@ -1186,7 +1225,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Only settled unattended mode permits `designer_decision: "autonomy"` after
   `autonomy_ready`. Ignore `designer_reply` on autonomy confirmations.
   Require chat grants, a configured monitor and no `--no-autonomy`. Record
-  `mode_by` and retain `autonomy_policy` for receipt compatibility, using
+  `mode_by` and retain `autonomy_policy` in the ledger, histories and report, and on results outside
+  unattended chat replies for receipt compatibility, using
   redacted policy text, redacted mode reply or the mode name in that order.
   The monitor receives a fixed instruction to judge the change and never
   receives the mode notes. Review the first card and each renewal before execution
@@ -1327,6 +1367,12 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   notice `in_summary` instead of running it. That rule widens the counting rule: collectors, parameter reads,
   geometry reads and string building pass; creation, deletion, parameter or member writes, transactions, files,
   processes and calls by name run normally. `read_anyway` or `verify_anyway` runs it.
+  A `harness_code` probe that `built.reads_only` accepts, whose collectors all select a literal category or a
+  class in `built.CLASSES` and that reads by id only `GetElement(x.LevelId)` or `GetElement(x.GetTypeId())`,
+  gets a `hint` once per connection when fixed-check tables (not single calls) of this connection created every
+  category it reads on the open document: "These elements passed the fixed row checks (level, top level,
+  offsets, host). harness_status built and summary list them." Read the document header only after that local
+  check passes. Never refuse for it (task book 32 N4).
   Scope runs, summaries, derived counts, review problems and all four histories to the open document
   plus unidentified actions. Identify an open document by the pair (`watch_id`, `document_id`).
   Once a read supplies a nonempty `path_hash`, use it for the pair, including earlier actions and pending tools.
@@ -1366,10 +1412,44 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   expectation checks and added, modified and deleted counts. Keep unknown
   counts null when complete document history is unavailable. Reserve the
   `autonomy` access object for call, code and confirm results. On those
-  results `autonomous` marks execution in unattended mode, and
+  results `autonomous` marks execution in unattended mode (unattended chat replies omit it), and
   `agent_reviewed`, `monitor_reviewed` and `chat_approved` are booleans.
+- Reply budgets (task book 32 P1, `reply_budgets.py`) apply with chat approval in unattended mode only. Ask mode
+  and the 0.2.0 protocol are unchanged, and the stored result keeps every field for `harness_result` and the ledger.
+  Budgets in wire characters: a table write reply (`harness_call`, `harness_code`, `harness_confirm`,
+  `harness_result`) 900 without failures plus 300 per failed row for up to five (then `failed_more`); an error 900;
+  a plain `harness_tools` list 4,000; a `names` call 4,000 per name; `report: 'full'` 12,000 with each section
+  at most 2,000. `tests/test_reply_budgets.py` measures each kind on one fake run.
+  A write reply keeps state, text, rows, ok, counts, ids (first four, last four and `ids_total` above eight),
+  failed, notices, `rows_sample` (not for typed rows or a previewed ticket), the five checks as `row_checks`,
+  monitor, evidence_id, state_seq, the four gates, every safety field (`derived_unreviewed`, `previous_failure`,
+  `review_state`, `already_ran`, `normalized`, `retried`, `repeat`, hints and warnings) and `next` only when it
+  differs from the previous write tool reply's. `rows_typed` shows once per connection and not with
+  `typed_rows_reason`. `usage` stays as an empty list because the schema requires it. Moved to the ledger,
+  histories, trace and report: `autonomy_policy`, `mode_by`, `autonomous`, `monitor_reason`, `seconds`,
+  `review_waited_s`, `monitor_notes` (a count and the first note's first 160 characters stay), usage, `classes`
+  with nothing moved or removed and a validation that passed.
+  After the start pack a plain `harness_tools` list without query, names, needs, task or detail returns `names`
+  only; `detail: brief` or `full` restores the rows. A `names` call keeps one `example` and drops `tool_changes`.
+  In `report: 'full'` each list over 2,000 characters becomes `<list>_section` with its count, five newest
+  one-line rows and the section to page. An error keeps one `text` and `errors[0]` with field, expected and
+  example (from `row_forms.FORMS` by field), drops a message the text repeats, counts others in `errors_more` and
+  removes the text from `next` unless nothing would remain.
 - Once a write starts, let it finish. Retry cancellation of interruptible work
   until the producer exits, including when a stream closes.
+- With chat approval, `call_retries.py` classes as infrastructure `revit_unreachable` (a refused or dropped
+  connection, the harness's own read timeout, an unverified document read) and `source_read_failed`,
+  `execution_failed` or a read's failed receipt whose message says the add-in timed out or is busy or the
+  connection closed. `MCPHost.dispatch_retrying` runs a `harness_call` or `harness_code` again: a read or probe
+  after 250 ms and again after 1 s, a write once after 250 ms only while its confirmation token was never
+  consumed (`Activity.sent`), after dismissing the failed attempt's own new session. Never retry a write in the
+  caller's session, a confirmation, an answer or a dialog. The final reply carries `retried: n`.
+  Keep the last 20 failed calls per connection as (tool, digest of the arguments without task and context,
+  error code, first error field). A failure with the same four as the previous failure of that tool adds
+  `repeat` with `expected` and one filled `example`: the reply's row form, else `row_forms.FORMS` by field,
+  `row_forms.CODES` by code or the tool's declared parameters. `repeat: 3` sets `next` to change the approach
+  or skip and report. A success of the tool or other arguments reset the count. Never refuse for it.
+  Monitor rejection counting is separate and unchanged.
 - With `--trace`, append one content-free phase timing row per MCP `harness_call`
   invocation. Label MCP model usage and timing rows with the server route. Keep timing rows out of model usage accounting.
 - App-server approval mode comes only from the owner's command line and defaults

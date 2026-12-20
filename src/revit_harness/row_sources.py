@@ -4,6 +4,7 @@ from collections import defaultdict
 from itertools import combinations, pairwise
 import json
 import math
+import re
 
 from revit_harness import row_table, source_reads
 from revit_harness.errors import ApiError
@@ -22,8 +23,9 @@ SOURCES = {
                       "create_wall", {}, WALL),
     "grid_outline": ("", "None", "points min_x min_y max_x max_y", "create_floor_by_points", {},
                      dict(level_name={"value": "L1"}, type_name={"value": "150mm"}, points="points")),
-    "levels": ("names pairs", "Optional names and pairs (true for level, next_level, height)",
-               "level elevation next_level height", "create_level", dict(names=["L1"]),
+    "levels": ("names pairs", "Optional names and pairs (true for level, next_level, height). level_number is "
+               "the last number in the name", "level elevation next_level height level_number", "create_level",
+               dict(names=["L1"]),
                dict(name={"concat": ["level", "-copy"]}, elevation={"add": ["elevation", 1000]})),
     "lines": ("kind level style layer import_id import_name",
               f"kind (model, detail, room_separation or cad), optional layer or style and level. For cad, {IMPORT}",
@@ -35,9 +37,9 @@ SOURCES = {
                 "(true by default, false includes occupied circuits). Interior points in mm.",
                 XY + " area_m2 has_room side_count region", "create_room", dict(level="L1"),
                 dict(x="x", y="y", level_name={"value": "L1"})),
-    "room_edges": ("level on", "Optional level and on (wall). mid_x/y lie on the boundary. "
-                   "wall_x/y lie on the location curve. offset_along_wall is in mm from its start.",
-                   "room_number room_name wall_id mid_x mid_y wall_x wall_y offset_along_wall "
+    "room_edges": ("level on", "Optional level (else all, in level order) and on (wall). mid_x/y lie on the "
+                   "boundary. wall_x/y lie on the location curve. offset_along_wall is in mm from its start.",
+                   "level room_number room_name wall_id mid_x mid_y wall_x wall_y offset_along_wall "
                    "length exterior neighbour_number neighbour_name",
                    "create_door_on_wall", dict(level="L1", where={"neighbour_name": {"eq": "走廊"}}),
                    dict(type_name={"value": "D900"}, level_name={"value": "L1"}, x="wall_x", y="wall_y")),
@@ -120,6 +122,12 @@ def mm(feet):
     return round(feet * 304.8, 1)
 
 
+def level_number(name):
+    """Task book 32 N3: the last whole number in a level's name (F2 -> 2, Level 10 -> 10), else None."""
+    digits = re.findall(r"[0-9]+", name or "")
+    return int(digits[-1]) if digits else None
+
+
 class Outline(list):
     def as_text(self):
         """The pinned polygon tools take x,y pairs separated by semicolons."""
@@ -193,7 +201,7 @@ def edges(items, skipped):
                 skipped["ambiguous_neighbour"] += 1
                 continue
             neighbour = next(iter(other.values()), {})
-            yield dict(room_number=item["room_number"], room_name=item["room_name"], wall_id=wall,
+            yield dict(level=item["level"], room_number=item["room_number"], room_name=item["room_name"], wall_id=wall,
                        mid_x=mm(item["point"][0]), mid_y=mm(item["point"][1]), length=mm(item["length"]),
                        wall_x=mm(item["wall_point"][0]), wall_y=mm(item["wall_point"][1]),
                        offset_along_wall=mm(item["offset_along_wall"]),
@@ -244,13 +252,16 @@ def project(spec, raw, skipped):
         items.sort(key=lambda r: (r["z"], r["name"]))
         if spec.get("pairs"):
             for a, b in pairwise(items):
-                yield dict(level=a["name"], next_level=b["name"], height=mm(b["z"]-a["z"]))
+                yield dict(level=a["name"], next_level=b["name"], height=mm(b["z"]-a["z"]),
+                           level_number=level_number(a["name"]))
         else:
             for r in items:
-                yield dict(level=r["name"], elevation=mm(r["z"]))
+                yield dict(level=r["name"], elevation=mm(r["z"]), level_number=level_number(r["name"]))
     else:
         items.sort(key=lambda r: r["id"])
         if name == "room_edges":
+            # Task book 32 N3: every level in level order (elevation, then name), then the existing order.
+            items.sort(key=lambda r: (r.get("level_z") is None, r.get("level_z") or 0, r.get("level") or ""))
             yield from edges(items, skipped)
             return
         for r in items:

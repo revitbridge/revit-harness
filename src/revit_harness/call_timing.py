@@ -24,12 +24,18 @@ class Activity:
     stage: str = "queued"
     progress: object = None
     wrote: bool = False  # reached the write stage (task book 31 M5)
+    sent: bool = False  # a write's confirmation token was consumed: it may have reached Revit (task book 32 P2)
 
     def row(self, now):
         row = dict(tool=self.tool, stage=self.stage, elapsed_ms=max(0, int((now - self.started) * 1000)))
         if self.session_id:
             row["session_id"] = self.session_id
         return row
+
+
+def mark_sent():
+    if call := activity.get():
+        call.sent = True
 
 
 def set_stage(stage):

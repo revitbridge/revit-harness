@@ -15,26 +15,37 @@ PAGES = {"tools": "harness_tools with kind tools and detail brief",
          "creating": "harness_tools with kind tools"}
 LEVEL_PAIRS = {"source": "levels", "pairs": True}
 EXAMPLES = [
-    {"use": "Columns at every grid crossing on every storey, in one call.",
+    {"use": "Columns at every grid crossing on every storey.",
      "harness_call": {"tool": "create_structural_column", "rows_from": {
          "source": "grid_intersections", "cross": LEVEL_PAIRS,
          "map": {"x": "x", "y": "y", "level_name": "level", "top_level_name": "next_level",
                  "type_name": {"value": "C 600x600"}}}}},
-    {"use": "A few elements no source describes.",
-     "harness_call": {"tool": "create_wall", "rows": [
-         {"level_name": "L1", "start_x": 0, "start_y": 0, "end_x": 6000, "end_y": 0, "height": 3000},
-         {"level_name": "L1", "start_x": 6000, "start_y": 0, "end_x": 6000, "end_y": 4500, "height": 3000,
-          "set": {"Comments": "Core"}}]}},
+    # Task book 32 N3: rows no source describes, typed once for a storey that repeats.
+    {"use": "Typed rows that repeat per storey: one storey as a table, crossed with levels.",
+     "harness_call": {"tool": "create_wall", "rows_from": {
+         "source": "table", "text": "x1,y1,x2,y2\n0,0,6000,0\n6000,0,6000,4500",
+         "cross": {"source": "levels", "names": ["F2", "F3", "F4"], "pairs": True},
+         "map": {"start_x": "x1", "start_y": "y1", "end_x": "x2", "end_y": "y2", "level_name": "level",
+                 "top_level_name": "next_level"}}}},
     {"use": "Reads first, in one call.",
      "harness_call": {"calls": [{"tool": "query_levels", "params": {}},
-                                {"tool": "list_types", "params": {"category": "OST_Walls"}},
-                                {"tool": "list_types", "params": {"category": "OST_StructuralColumns"}}]}},
+                                {"tool": "list_types", "params": {"category": "OST_Walls"}}]}},
 ]
-TEXT = ("creating: tool: row fields (? optional); each also takes set. sources: name(arguments): fields. "
+TEXT = ("creating, editing: tool: fields (? optional); creating also takes set. "
+        "sources: name(arguments): fields. "
         "approved: true runs without review. Cross levels for anything per storey. "
         # Task book 31 M5: each step a slow model service waits for costs seconds.
         "Unattended synchronous writes need no harness_state polling: each write reply carries repairs_open, "
         "grant_left, builtin_left and pending_tools.")
+
+
+EDITING = ("set_parameter", "change_type", "delete_elements")
+NAMES_NOTE = "; built-in member names always work, common English names resolve"
+
+
+def editing_line(name, fields):
+    """Task book 32 N1: one built-in that changes existing elements and its fields."""
+    return f"{name}: {' '.join(fields)}" + (NAMES_NOTE if name == "set_parameter" else "")
 
 
 def creating_line(tool):
@@ -78,10 +89,10 @@ def tool_line(tool, approved):
     return row
 
 
-def build(creating, sources, tools, catalogue, limit=None):
+def build(creating, sources, tools, catalogue, limit=None, editing=()):
     """Fit the pack within the limit. A cut list says how many were left out and where to page them."""
     limit = limit or LIMIT
-    pack = dict(text=TEXT, creating=list(creating), sources=list(sources), tools=list(tools),
+    pack = dict(text=TEXT, creating=list(creating), editing=list(editing), sources=list(sources), tools=list(tools),
                 guides=guide_rules(catalogue), examples=EXAMPLES)
     for key in CUT_ORDER:
         while len(compact(pack)) > limit and pack[key]:

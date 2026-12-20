@@ -1,5 +1,6 @@
 """Bind plain planner arguments to bridge specs and host-owned evidence."""
 import hashlib
+import json
 import re
 from dataclasses import dataclass
 from decimal import Decimal
@@ -23,6 +24,51 @@ from revit_harness.lean_context import Reads, choice_source, compact, current_se
 from revit_harness.ports import current
 from revit_harness.snapshots import SnapshotEntry, readable_snapshot
 from revit_harness.read_client import element_guard, inline_reader
+
+
+ASKED = " (asked: "
+
+
+def asked_value(binding):
+    """The value the caller asked for when the harness sent another (task book 32 N1), else None."""
+    display = getattr(binding, "display", None) or ""
+    at = display.find(ASKED)
+    if at < 0 or not display.endswith(")"):
+        return None
+    try:
+        return json.loads(display[at + len(ASKED):-1])
+    except ValueError:
+        return None
+
+
+def asked_names(spec):
+    return {b.name: value for b in getattr(spec, "parameters", ()) if (value := asked_value(b)) is not None}
+
+
+async def common_parameter_name(name, params, reads, derived):
+    """Task book 32 N1: set_parameter by a common English name sends the member every named element uses."""
+    from revit_harness import parameter_names
+    from revit_harness.written_code import generalization
+    work = generalization.get()
+    asked = params.get("parameter_name")
+    if (name != "set_parameter" or work is None or not work.host.chat_approval
+            or not parameter_names.candidates(asked) or not parameter_names.explicit_ids(params)):
+        return params, reads, None
+    if reads is None:
+        reads = Reads(await readable_snapshot())
+    try:
+        client = await current().revit.client()
+    except (ApiError, OSError):
+        return params, reads, None
+    member = await parameter_names.resolve(params, client, reads.snapshot.document.get("document_id"), reads.stamp,
+                                           work.state.parameter_categories)
+    if not member or member == asked:
+        return params, reads, None
+    normalized = work.host.asking.get().get("normalized")
+    note = f"parameter_name: {asked} -> {member}"
+    if normalized is not None and note not in normalized:
+        normalized.append(note)
+    return {**params, "parameter_name": member}, reads, asked
 
 
 @dataclass
@@ -278,6 +324,9 @@ async def prepare_pack(tool, params, task, session, *, reads=None, direct=False,
     if direct and selection_target and (unattended or not allow_selection or not selection_param
                                         or (selection_param["name"], selection_param["type"]) != ("element_ids", "string")):
         raise ApiError(422, "selection_target", "This call targets the current selection. Supply explicit element IDs.")
+    asked = None
+    if direct and builtin:
+        params, reads, asked = await common_parameter_name(name, params, reads, derived)
     live_params = [p for p in pack.parameters if p["name"] in params and choice_source(p)]
     if reads is None and (not direct or live_params):
         # Check a card's exact spelling live before resolving a cache miss as a fuzzy match.
@@ -344,6 +393,11 @@ async def prepare_pack(tool, params, task, session, *, reads=None, direct=False,
             inputs[key] = {"value": value, "source": binding.source, "evidence": binding.evidence}
         elif not direct and (label := binding_label(binding, session.chinese)):
             binding.display = f"{compact(binding.value)}{(' ' + binding.unit) if binding.unit else ''} ({label})"
+        if asked is not None and key == "parameter_name":
+            # The card, the prompt and the ledger show the name sent and the name asked.
+            binding.display = f"{compact(binding.value)}{ASKED}{compact(asked)})"
+            if binding.evidence.startswith("call:"):
+                binding.evidence = f"call:{key}={_literal(asked)}"
         bindings.append(binding)
     spec = CardSpec(task=task, action={"kind": "run_tool", "tool": name}, parameters=bindings, published=stamp, expect=expect,
                     omitted_defaults=omitted_defaults(pack, bindings), card_hint="" if direct else session.entry.card_hint,

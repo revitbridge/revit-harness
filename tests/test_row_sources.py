@@ -83,9 +83,10 @@ async def test_grid_and_level_sources(server, revit):
     assert skipped == {"curved_grid": 1}
     assert await source(host, source="grid_intersections", grids=["A", "1"]) == ([points[0]], {})
     levels, skipped = await source(host, source="levels", pairs=True)
-    assert levels == [dict(level=f"L{i}", next_level=f"L{i+1}", height=3048) for i in range(1, 4)]
+    # Task book 32 N3: level_number is the last number in the name.
+    assert levels == [dict(level=f"L{i}", next_level=f"L{i+1}", height=3048, level_number=i) for i in range(1, 4)]
     assert not skipped
-    assert await source(host, source="levels", names=["L3"]) == ([dict(level="L3", elevation=6096)], {})
+    assert await source(host, source="levels", names=["L3"]) == ([dict(level="L3", elevation=6096, level_number=3)], {})
     assert all(document == "doc-1" for _, _, document, _ in doc.queries)
     assert len({code for key, _, _, code in doc.queries if key == "grids"}) == 1
 
@@ -123,7 +124,7 @@ async def test_blocks_elements_and_room_edges(server, revit):
                                dict(edge, id=3, room_number="03", span=[2, 2.5, 3]),
                                dict(id=4, level="L1", reason="no_boundary")]
     rows, skipped = await source(host, source="room_edges", level="L1")
-    assert rows[0] == dict(room_number="01", room_name="West", wall_id=7, mid_x=304.8, mid_y=0,
+    assert rows[0] == dict(level="L1", room_number="01", room_name="West", wall_id=7, mid_x=304.8, mid_y=0,
                            wall_x=304.8, wall_y=50, offset_along_wall=914.4,
                            length=609.6, exterior=False, neighbour_number="02", neighbour_name="East")
     assert rows[1]["neighbour_number"] == "01" and rows[2]["exterior"] and rows[2]["neighbour_number"] is None

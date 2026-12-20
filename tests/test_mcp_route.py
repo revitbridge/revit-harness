@@ -846,6 +846,7 @@ def test_every_emitted_error_code_is_classified():
         "input_required",  # Direct chat board summary for a client form, outside delegate routing.
         "probe_refused", "probe_unavailable", "dry_run_not_rolled_back", "use_rows",
         "no_rows", "rows_changed", "source_read_failed", "use_source",  # Chat-only row source reads.
+        "use_levels",  # Chat-only typed storeys that repeat (task book 32 N3).
         "use_builtin",  # Chat-only row function refusal (task book 29 K1).
         "entry_too_large",  # A single complete entry exceeds the chat status page budget.
         "ambiguous_process", "dialog_state_unknown", "dialog_not_closed", "dialog_needs_person",

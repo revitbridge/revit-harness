@@ -68,6 +68,13 @@ def recent(result, limit):
         for key in keys:
             if key in container:
                 container[key] = container[key][-limit:] if limit else []
+    recount(result)
+
+
+def recount(result):
+    """The omitted counts of the structured lists as they are now."""
+    report = result["unattended_report"]
+    document = result.get("document", {})
     totals = result["totals"]
     report["older"] = totals["runs"] - len(report["runs"])
     for key in (*REVIEW_HISTORIES, "tool_changes"):
@@ -133,6 +140,20 @@ def fit_full(result, budget):
     """Keep the five summaries even when the corresponding structured rows do not fit."""
     for name, section in result["sections"].items():
         section["newest"] = [summary(name, row) for row in section["newest"]]
+    if result.get("mode") == "unattended":
+        # Task book 32 P1: a section over 2,000 characters becomes its count, five newest lines and its page.
+        from revit_harness.reply_budgets import cut_sections
+        report, document, built = (result.get(k) or {} for k in ("unattended_report", "document", "built"))
+        totals, counts = result["totals"], {k: v["count"] for k, v in result["sections"].items()}
+        cut_sections([*((result, key, "history", totals.get(key)) for key in HISTORY),
+                      *((report, key, "history", totals.get(key)) for key in ("runs", "earlier_actions")),
+                      (report, "ran_before_review", "history", totals.get("ran_before_review")),
+                      (report, "repairs", "repairs", counts["repairs"]),
+                      (report, "tools_to_review", "pending_reviews", counts["pending_reviews"]),
+                      (result, "tools_to_review", "pending_reviews", counts["pending_reviews"]),
+                      (document, "recent_changes", "journal", counts["journal"]),
+                      (built, "rows", "built", counts["built"])])
+        recount(result)
     for limit in (2, 1, 0):
         if len(text := wire(result)) <= budget:
             return text

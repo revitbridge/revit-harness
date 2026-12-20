@@ -105,9 +105,11 @@ async def test_wall_rows_one_write(monitored, model, revit, bad):
         card = await call(client, "call", tool="create_wall", rows=ROWS)
         result = await call(client, "confirm", **unattended_card(card), **AUTO)
         assert result["state"] == ("partial" if bad else "done"), result
-        assert result["rows"] == 48 and result["ok"] == len(result["ids"]) == 48 - bad
-        assert result["counts"] == {"OST_Walls": 48 - bad} and result["rows_ok"] != bad
-        assert result["verified"] and result["nothing_removed"] and result["count_ok"] and result["nothing_moved"]
+        # Task book 32 P1: unattended, the reply shows the first and last four ids and the five checks in one object.
+        assert result["rows"] == 48 and result["ok"] == result["ids_total"] == 48 - bad and len(result["ids"]) == 8
+        checks = result["row_checks"]
+        assert result["counts"] == {"OST_Walls": 48 - bad} and checks["rows_ok"] != bad
+        assert checks["verified"] and checks["nothing_removed"] and checks["count_ok"] and checks["nothing_moved"]
         assert len(json.dumps(result, ensure_ascii=False)) < 3000 and len(doc.writes) == 1
         assert not model.requests
         assert len((await call(client, "state"))["repairs"]) == int(bad)

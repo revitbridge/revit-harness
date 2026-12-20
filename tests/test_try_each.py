@@ -262,8 +262,10 @@ async def test_no_expect_switch_on_post_commit_read_preserves_receipt(server, co
 
 
 def test_chat_instructions_require_repairs():
-    text = "Before you report the task as done, read harness_state.repairs and repair or abandon each item."
-    assert text in mcp_server.INSTRUCTIONS and len(mcp_server.INSTRUCTIONS) < 2500
+    # Task book 32 N2: every write reply carries repairs_open, so the agent reads repairs only when it is above 0.
+    text = "Read harness_state.repairs only when a reply shows repairs_open above 0; repair or abandon each item."
+    assert text in mcp_server.INSTRUCTIONS and len(mcp_server.instructions_for("direct", True)) < 2500
+    assert "Before you report the task as done, read harness_state.repairs" not in mcp_server.INSTRUCTIONS
     assert text not in mcp_server.INSTRUCTIONS_020 and text not in mcp_server.DELEGATE_INSTRUCTIONS
 
 

@@ -203,7 +203,7 @@ async def test_list_and_status(server, monkeypatch):
         review = ["review", "review_reason"]
         fields = {"call": ["tool", "params", "task", "context", "derived", "expect", "calls", "on_generalizing",
                            "session_id", "rows", "rows_from", "preview", "count_by", "rows_ticket",
-                           "typed_rows_reason", "repairs", "abandon", "reason", "read_anyway"],
+                           "typed_rows_reason", "repairs", "abandon", "reason", "read_anyway", "run_again"],
                   "request": ["message", "context", "session_id", "profile", "language"], "answer": ["answers", "session_id", "designer_reply"],
                   "confirm": ["session_id", "card_id", "monitor_answer", *review,
                               "designer_reply", "designer_decision", "reason", "on_generalizing"],

@@ -203,7 +203,8 @@ ROOMS = HEAD + "collector.OfCategory(BuiltInCategory.OST_Rooms);" + LOOP + LEVEL
                 var end = axis.Project(curve.GetEndPoint(1));
                 if (start == null || hit == null || end == null) { Skip("unreadable_edge"); continue; }
                 var span = new [] { start.Parameter, hit.Parameter, end.Parameter };
-                items.Add(new { id, level, phase, room_number, room_name, wall_id = wall.Id.Value,
+                items.Add(new { id, level, level_z = (document.GetElement(e.LevelId) as Level)?.Elevation,
+                    phase, room_number, room_name, wall_id = wall.Id.Value,
                     wall_point = Point(hit.XYZPoint),
                     offset_along_wall = axis.ComputeNormalizedParameter(hit.Parameter) * axis.Length,
                     point = Point(mid), length = curve.Length, span });

@@ -453,6 +453,13 @@ COMMON_NAMES = {
     "OST_StructuralColumns": {**SECTION_NAMES, **MARKS},
     "OST_Columns": {**SECTION_NAMES, **MARKS},
     "OST_StructuralFraming": {**SECTION_NAMES, **MARKS},
+    # Task book 32 N1: the name of a datum, view, room, material or element type.
+    "OST_Levels": {"Name": ("DATUM_TEXT",)},
+    "OST_Grids": {"Name": ("DATUM_TEXT",)},
+    "OST_Views": {"Name": ("VIEW_NAME",)},
+    "OST_Rooms": {"Name": ("ROOM_NAME",), **MARKS},
+    "OST_Materials": {"Name": ("MATERIAL_NAME",)},
+    "(types)": {"Name": ("SYMBOL_NAME_PARAM", "ALL_MODEL_TYPE_NAME")},
 }
 
 

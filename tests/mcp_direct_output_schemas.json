@@ -12,13 +12,6 @@
   },
   "schemas": {
     "turn": {
-      "type": "object",
-      "required": [
-        "session_id",
-        "state",
-        "text",
-        "usage"
-      ],
       "properties": {
         "session_id": {
           "type": [
@@ -337,16 +330,16 @@
           },
           "description": "Calls, tokens and milliseconds grouped by role and model. Session totals on status."
         }
-      }
-    },
-    "confirm": {
-      "type": "object",
+      },
       "required": [
         "session_id",
         "state",
         "text",
         "usage"
       ],
+      "type": "object"
+    },
+    "confirm": {
       "properties": {
         "session_id": {
           "type": [
@@ -703,6 +696,15 @@
           },
           "description": "Signed category count changes. A missing final count is null."
         },
+        "monitor_reviewed": {
+          "type": "boolean"
+        },
+        "monitor_cause": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
         "ask_options": {
           "type": "array",
           "items": {
@@ -728,18 +730,6 @@
               }
             }
           }
-        },
-        "monitor_reviewed": {
-          "type": "boolean"
-        },
-        "monitor": {
-          "const": "unavailable"
-        },
-        "monitor_cause": {
-          "type": "string"
-        },
-        "reason": {
-          "type": "string"
         },
         "autonomy": {
           "type": "object",
@@ -774,10 +764,225 @@
         "pending_tools": {
           "type": "integer",
           "minimum": 0
+        },
+        "row_checks": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "boolean"
+          }
+        },
+        "ids_total": {
+          "type": "integer",
+          "minimum": 9
+        },
+        "failed_more": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "monitor_notes_count": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "monitor_note": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "errors_more": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "monitor": {
+          "const": "unavailable"
         }
-      }
+      },
+      "type": "object",
+      "required": [
+        "session_id",
+        "state",
+        "text",
+        "usage"
+      ]
     },
     "status": {
+      "properties": {
+        "notes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "route": {
+          "enum": [
+            "direct",
+            "delegate"
+          ]
+        },
+        "planner_code": {
+          "type": "boolean",
+          "description": "Whether the owner enables planner-written code."
+        },
+        "document": {
+          "type": "object",
+          "description": "Document clock and observed changes on a capable add-in.",
+          "required": [
+            "change_seq",
+            "selection_seq",
+            "changes_since_start",
+            "recent_changes"
+          ],
+          "properties": {
+            "change_seq": {
+              "type": "integer"
+            },
+            "selection_seq": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "changes_since_start": {
+              "type": "integer"
+            },
+            "recent_changes": {
+              "type": "array",
+              "maxItems": 100,
+              "items": {
+                "type": "object",
+                "required": [
+                  "seq",
+                  "counts",
+                  "transactions",
+                  "added",
+                  "modified",
+                  "deleted"
+                ]
+              }
+            }
+          }
+        },
+        "auto": {
+          "type": "object",
+          "required": [
+            "budget",
+            "used"
+          ],
+          "properties": {
+            "budget": {
+              "type": "integer"
+            },
+            "used": {
+              "type": "integer"
+            }
+          }
+        },
+        "tools_to_review": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "name",
+              "description"
+            ],
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "description": {
+                "type": "string"
+              },
+              "single_use": {
+                "type": "boolean"
+              },
+              "changed_from": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "monitor_reviewed": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "tool_changes": {
+          "type": "array",
+          "maxItems": 20,
+          "items": {
+            "type": "object"
+          }
+        },
+        "grant_scope": {
+          "enum": [
+            "none",
+            "conversation",
+            "project",
+            "autonomy"
+          ]
+        },
+        "project_label": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Client project folder name(s), when available."
+        },
+        "agent_reviewed": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          },
+          "description": "Changes this server ran on the calling agent's review."
+        },
+        "client_adapter": {
+          "type": "string"
+        },
+        "chat_approval": {
+          "type": "boolean"
+        },
+        "chat_grant": {
+          "type": "boolean"
+        },
+        "chat_approved": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "decision"
+            ],
+            "properties": {
+              "decision": {
+                "enum": [
+                  "once",
+                  "conversation",
+                  "autonomy"
+                ]
+              }
+            }
+          }
+        },
+        "review_tools_included": {
+          "type": "boolean"
+        },
+        "tool_review": {
+          "type": "object"
+        },
+        "autonomy": {
+          "type": "object",
+          "required": [
+            "allowed",
+            "why"
+          ],
+          "properties": {
+            "allowed": {
+              "type": "boolean"
+            },
+            "why": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "type": "object",
       "oneOf": [
         {
@@ -966,31 +1171,6 @@
               "type": "boolean",
               "description": "This change ran under the designer's standing grant."
             },
-            "tools_to_review": {
-              "type": "array",
-              "items": {
-                "type": "object",
-                "required": [
-                  "name",
-                  "description"
-                ],
-                "properties": {
-                  "name": {
-                    "type": "string"
-                  },
-                  "description": {
-                    "type": "string"
-                  },
-                  "single_use": {
-                    "type": "boolean"
-                  },
-                  "changed_from": {
-                    "type": "string"
-                  }
-                }
-              },
-              "description": "New tools awaiting the designer's keep-or-discard choice."
-            },
             "kept": {
               "type": "array",
               "items": {
@@ -1130,198 +1310,37 @@
                 "type": "object"
               },
               "description": "Calls, tokens and milliseconds grouped by role and model. Session totals on status."
-            }
-          }
-        }
-      ],
-      "properties": {
-        "notes": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        },
-        "route": {
-          "enum": [
-            "direct",
-            "delegate"
-          ]
-        },
-        "planner_code": {
-          "type": "boolean",
-          "description": "Whether the owner enables planner-written code."
-        },
-        "document": {
-          "type": "object",
-          "description": "Document clock and observed changes on a capable add-in.",
-          "required": [
-            "change_seq",
-            "selection_seq",
-            "changes_since_start",
-            "recent_changes"
-          ],
-          "properties": {
-            "change_seq": {
-              "type": "integer"
             },
-            "selection_seq": {
-              "type": [
-                "integer",
-                "null"
-              ]
-            },
-            "changes_since_start": {
-              "type": "integer"
-            },
-            "recent_changes": {
+            "tools_to_review": {
               "type": "array",
-              "maxItems": 100,
               "items": {
                 "type": "object",
                 "required": [
-                  "seq",
-                  "counts",
-                  "transactions",
-                  "added",
-                  "modified",
-                  "deleted"
-                ]
-              }
-            }
-          }
-        },
-        "auto": {
-          "type": "object",
-          "required": [
-            "budget",
-            "used"
-          ],
-          "properties": {
-            "budget": {
-              "type": "integer"
-            },
-            "used": {
-              "type": "integer"
-            }
-          }
-        },
-        "tools_to_review": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "required": [
-              "name",
-              "description"
-            ],
-            "properties": {
-              "name": {
-                "type": "string"
+                  "name",
+                  "description"
+                ],
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "description": {
+                    "type": "string"
+                  },
+                  "single_use": {
+                    "type": "boolean"
+                  },
+                  "changed_from": {
+                    "type": "string"
+                  }
+                }
               },
-              "description": {
-                "type": "string"
-              },
-              "single_use": {
-                "type": "boolean"
-              },
-              "changed_from": {
-                "type": "string"
-              }
+              "description": "New tools awaiting the designer's keep-or-discard choice."
             }
           }
-        },
-        "grant_scope": {
-          "enum": [
-            "none",
-            "conversation",
-            "project",
-            "autonomy"
-          ]
-        },
-        "project_label": {
-          "type": [
-            "string",
-            "null"
-          ],
-          "description": "Client project folder name(s), when available."
-        },
-        "agent_reviewed": {
-          "type": "array",
-          "items": {
-            "type": "object"
-          },
-          "description": "Changes this server ran on the calling agent's review."
-        },
-        "client_adapter": {
-          "type": "string"
-        },
-        "chat_approval": {
-          "type": "boolean"
-        },
-        "chat_grant": {
-          "type": "boolean"
-        },
-        "chat_approved": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "required": [
-              "decision"
-            ],
-            "properties": {
-              "decision": {
-                "enum": [
-                  "once",
-                  "conversation",
-                  "autonomy"
-                ]
-              }
-            }
-          }
-        },
-        "monitor_reviewed": {
-          "type": "array",
-          "items": {
-            "type": "object"
-          }
-        },
-        "tool_changes": {
-          "type": "array",
-          "maxItems": 20,
-          "items": {
-            "type": "object"
-          }
-        },
-        "autonomy": {
-          "type": "object",
-          "required": [
-            "allowed",
-            "why"
-          ],
-          "properties": {
-            "allowed": {
-              "type": "boolean"
-            },
-            "why": {
-              "type": "string"
-            }
-          }
-        },
-        "review_tools_included": {
-          "type": "boolean"
-        },
-        "tool_review": {
-          "type": "object"
         }
-      }
+      ]
     },
     "tools": {
-      "type": "object",
-      "required": [
-        "tools",
-        "total",
-        "matched",
-        "text"
-      ],
       "properties": {
         "tools": {
           "type": "array",
@@ -1332,6 +1351,18 @@
               "description",
               "writes",
               "careful"
+            ],
+            "oneOf": [
+              {
+                "required": [
+                  "parameters"
+                ]
+              },
+              {
+                "required": [
+                  "params"
+                ]
+              }
             ],
             "properties": {
               "name": {
@@ -1409,31 +1440,8 @@
               "single_use": {
                 "type": "boolean"
               }
-            },
-            "oneOf": [
-              {
-                "required": [
-                  "parameters"
-                ]
-              },
-              {
-                "required": [
-                  "params"
-                ]
-              }
-            ]
+            }
           }
-        },
-        "total": {
-          "type": "integer",
-          "description": "Installed tools."
-        },
-        "matched": {
-          "type": "integer",
-          "description": "Tools that matched the query; total without a query."
-        },
-        "text": {
-          "type": "string"
         },
         "unknown": {
           "type": "array",
@@ -1446,6 +1454,19 @@
         },
         "none_fit": {
           "type": "boolean"
+        },
+        "picked_by": {
+          "enum": [
+            "monitor",
+            "lexical"
+          ]
+        },
+        "picks": {
+          "type": "array",
+          "maxItems": 3,
+          "items": {
+            "type": "object"
+          }
         },
         "nearest": {
           "type": "array",
@@ -1490,29 +1511,27 @@
         "next": {
           "type": "string"
         },
-        "picked_by": {
-          "enum": [
-            "monitor",
-            "lexical"
-          ]
+        "total": {
+          "type": "integer",
+          "description": "Installed tools."
         },
-        "picks": {
-          "type": "array",
-          "maxItems": 3,
-          "items": {
-            "type": "object"
-          }
+        "matched": {
+          "type": "integer",
+          "description": "Tools that matched the query; total without a query."
+        },
+        "text": {
+          "type": "string"
         }
-      }
-    },
-    "chat": {
+      },
       "type": "object",
       "required": [
-        "session_id",
-        "state",
-        "text",
-        "usage"
-      ],
+        "tools",
+        "total",
+        "matched",
+        "text"
+      ]
+    },
+    "chat": {
       "properties": {
         "session_id": {
           "type": [
@@ -1831,6 +1850,15 @@
           },
           "description": "Calls, tokens and milliseconds grouped by role and model. Session totals on status."
         },
+        "monitor_reviewed": {
+          "type": "boolean"
+        },
+        "monitor_cause": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
         "ask_options": {
           "type": "array",
           "items": {
@@ -1856,18 +1884,6 @@
               }
             }
           }
-        },
-        "monitor_reviewed": {
-          "type": "boolean"
-        },
-        "monitor": {
-          "const": "unavailable"
-        },
-        "monitor_cause": {
-          "type": "string"
-        },
-        "reason": {
-          "type": "string"
         },
         "autonomy": {
           "type": "object",
@@ -1902,17 +1918,63 @@
         "pending_tools": {
           "type": "integer",
           "minimum": 0
+        },
+        "row_checks": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "boolean"
+          }
+        },
+        "ids_total": {
+          "type": "integer",
+          "minimum": 9
+        },
+        "failed_more": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "monitor_notes_count": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "monitor_note": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "errors_more": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "already_ran": {
+          "const": true
+        },
+        "retried": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "repeat": {
+          "type": "integer",
+          "minimum": 2
+        },
+        "expected": {
+          "type": "string"
+        },
+        "example": {
+          "type": "object"
+        },
+        "monitor": {
+          "const": "unavailable"
         }
-      }
-    },
-    "code": {
+      },
       "type": "object",
       "required": [
         "session_id",
         "state",
         "text",
         "usage"
-      ],
+      ]
+    },
+    "code": {
       "properties": {
         "session_id": {
           "type": [
@@ -2262,44 +2324,6 @@
           },
           "description": "Signed category count changes. A missing final count is null."
         },
-        "ask_options": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "required": [
-              "decision",
-              "label",
-              "description"
-            ],
-            "properties": {
-              "decision": {
-                "enum": [
-                  "once",
-                  "conversation",
-                  "decline"
-                ]
-              },
-              "label": {
-                "type": "string"
-              },
-              "description": {
-                "type": "string"
-              }
-            }
-          }
-        },
-        "monitor_reviewed": {
-          "type": "boolean"
-        },
-        "monitor": {
-          "const": "unavailable"
-        },
-        "monitor_cause": {
-          "type": "string"
-        },
-        "reason": {
-          "type": "string"
-        },
         "probe": {
           "type": "boolean"
         },
@@ -2338,6 +2362,41 @@
             }
           }
         },
+        "monitor_reviewed": {
+          "type": "boolean"
+        },
+        "monitor_cause": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "ask_options": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "decision",
+              "label",
+              "description"
+            ],
+            "properties": {
+              "decision": {
+                "enum": [
+                  "once",
+                  "conversation",
+                  "decline"
+                ]
+              },
+              "label": {
+                "type": "string"
+              },
+              "description": {
+                "type": "string"
+              }
+            }
+          }
+        },
         "autonomy": {
           "type": "object",
           "required": [
@@ -2371,8 +2430,58 @@
         "pending_tools": {
           "type": "integer",
           "minimum": 0
+        },
+        "row_checks": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "boolean"
+          }
+        },
+        "ids_total": {
+          "type": "integer",
+          "minimum": 9
+        },
+        "failed_more": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "monitor_notes_count": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "monitor_note": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "errors_more": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "retried": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "repeat": {
+          "type": "integer",
+          "minimum": 2
+        },
+        "expected": {
+          "type": "string"
+        },
+        "example": {
+          "type": "object"
+        },
+        "monitor": {
+          "const": "unavailable"
         }
-      }
+      },
+      "type": "object",
+      "required": [
+        "session_id",
+        "state",
+        "text",
+        "usage"
+      ]
     }
   }
 }

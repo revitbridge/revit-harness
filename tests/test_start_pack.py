@@ -49,8 +49,10 @@ async def test_first_answer_lists_creating_tools_sources_guides_and_an_approved_
         table, typed, reads = (example["harness_call"] for example in start["examples"])
         assert table["rows_from"]["cross"] == {"source": "levels", "pairs": True}
         assert table["rows_from"]["map"]["top_level_name"] == "next_level"
-        assert typed["rows"] and all("set" not in row or isinstance(row["set"], dict) for row in typed["rows"])
-        assert [entry["tool"] for entry in reads["calls"]] == ["query_levels", "list_types", "list_types"]
+        # Task book 32 N3: the second example types one storey as a table and crosses it with levels.
+        assert typed["rows_from"]["source"] == "table" and typed["rows_from"]["cross"]["pairs"] is True
+        assert typed["rows_from"]["cross"]["names"] and typed["rows_from"]["map"]["level_name"] == "level"
+        assert [entry["tool"] for entry in reads["calls"]] == ["query_levels", "list_types"]
         status = await call(client, "status")
         assert {"planning", "defaults"} <= set(status["guides_read"])
         # Only the first settled answer carries it; later answers on this connection do not.

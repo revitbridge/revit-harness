@@ -220,3 +220,32 @@ async def test_literal_category_loop_and_unknown_selector():
     assert categories(loop) == {"OST_Walls", "OST_Levels"}
     assert not categories(loop.replace("BuiltInCategory.OST_Levels", "unknown"))
     assert not categories(loop.replace("OfCategory(c)", "OfCategory(other)"))
+
+
+async def test_probe_of_table_built_categories_hears_the_fixed_checks_once(server, revit):
+    """Task book 32 N4: a hint, once per connection, never a refusal; not for other categories."""
+    from revit_harness.mcp_server import BUILT_HINT
+    doc = Project(revit)
+    probe = dict(probe=True, task="Read the marks")
+    marks = f'var w = {WALLS}.First(); return w.LookupParameter("Mark").AsString();'
+    levels = (f"var sb = new System.Text.StringBuilder(); foreach (var w in {WALLS}) "
+              "{ sb.Append(document.GetElement(w.LevelId).Name); } return sb.ToString();")
+    grids = 'return new FilteredElementCollector(document).OfClass(typeof(Grid)).Select(g => g.Name).ToList();'
+    async with connect(server(), accepting([])) as client:
+        before = await call(client, "code", code=marks, **probe)
+        assert before["rolled_back"] and BUILT_HINT not in before.get("hint", "")
+        assert (await call(client, "call", tool="create_wall", rows=ROWS[:2]))["ok"] == 2
+        assert (await call(client, "call", **GRID_CALL)).get("ok", 1)
+        doors = await call(client, "code", code=marks.replace("OST_Walls", "OST_Doors"), **probe)
+        # A grid from a single call is not a fixed-check table.
+        single = await call(client, "code", code=grids, **probe)
+        assert all(BUILT_HINT not in r.get("hint", "") for r in (doors, single)) and doors["rolled_back"]
+        revit.document_id = "doc-2"  # another document is open
+        other = await call(client, "code", code=levels, **probe)
+        assert other["rolled_back"] and BUILT_HINT not in other.get("hint", "")
+        revit.document_id = "doc-1"
+        first = await call(client, "code", code=levels, **probe)
+        assert first["rolled_back"] and BUILT_HINT in first["hint"], first
+        again = await call(client, "code", code=marks, **probe)
+        assert again["rolled_back"] and BUILT_HINT not in again.get("hint", "")
+    assert len(doc.writes) == 1

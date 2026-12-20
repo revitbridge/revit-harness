@@ -26,7 +26,7 @@ from revit_harness.document_changes import (
     UNSUPPORTED, DocumentHeader, append_batch_record, check_report_path, document_changes, document_state,
     report_identity, state_evidence,
 )
-from revit_harness.call_timing import set_stage, timed
+from revit_harness.call_timing import mark_sent, set_stage, timed
 from revit_harness.confirm_reads import REREAD_PAUSE, check_rows_guard
 from revit_harness.errors import ApiError, ProjectCheckError, revit_unreachable, turn_in_progress
 from revit_harness.events import Event
@@ -910,6 +910,7 @@ class Harness:
         def consumed():
             nonlocal spent
             spent = True
+            mark_sent()
             if on_spent:
                 on_spent()
 
@@ -971,7 +972,10 @@ class Harness:
                 if not native:
                     token = await stack.enter_async_context(approval)
             review = audit.review_fields(batch)
-            with state_evidence(state, basis, batch=batch, notes=audit.notes, review=review):
+            # Task book 32 N1: the ledger keeps the name asked beside the name sent in params.
+            asked = lean_spec.asked_names(spec)
+            with state_evidence(state, basis, batch=batch, notes=audit.notes,
+                                review={**review, "asked": asked} if asked else review):
                 if native:
                     watched_spec = spec if state is not UNSUPPORTED and spec.snapshot_document_state else None
                     execution = await _open_confirmed_view(revit, session, approval, projection, scope,

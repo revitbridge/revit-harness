@@ -5,7 +5,7 @@ from contextvars import ContextVar
 import json
 import math
 
-from revit_harness import row_mapping, row_sources, source_reads
+from revit_harness import repeated_storeys, row_mapping, row_sources, source_reads
 from revit_harness.lean_spec import same_json
 from revit_harness.ports import current
 from revit_harness.read_client import leave_running, within
@@ -379,6 +379,36 @@ class SourceCache:
         if result and clock() - start <= MATCH_SECONDS:
             return result
 
+    async def storeys(self, rows, stamp, seconds=MATCH_SECONDS):
+        """Task book 32 N3: (rows_from, count) when storeys repeat the same typed rows, within what is left of
+        the match's time limit and never failing the typed table."""
+        if not stamp or not rows or seconds <= 0 or not repeated_storeys.level_fields(rows):
+            return
+        clock = current().clock.monotonic
+        start = clock()
+        attempt = {"left": False}
+
+        async def check():
+            _attempt.set(attempt)
+            async with self.lock:
+                if attempt["left"]:
+                    return None
+                levels = await self.read(dict(source="levels"), stamp)
+                found = await asyncio.to_thread(repeated_storeys.propose, rows, levels)
+                if found and shorter(found[0], rows):
+                    await source_reads.check_stamp(stamp)
+                    return found
+
+        task = leave_running(check(), self.background)
+        try:
+            result = await within(task, seconds)
+        except Exception:
+            return
+        finally:
+            attempt["left"] = True
+        if result and clock() - start <= seconds:
+            return result
+
     async def find(self, rows, stamp, coords, levels, integers, kind="", params=frozenset()):
         result = await self.find_equal(rows, stamp, coords, levels, integers, kind)
         if result or levels and any(r[k] != rows[0][k] for k in levels for r in rows):
@@ -471,9 +501,13 @@ class SourceCache:
             candidates.append(dict(source="room_edges"))
         for spec in candidates:
             left = await self.read(spec, stamp)
-            fields = coords
+            fields, pairing, crossing, other = coords, varying, cross, right
             if spec["source"] == "room_edges":
                 fields = {k: "mid_"+f for k, f in coords.items()}
-            result = await asyncio.to_thread(proposal, rows, spec | cross, left, right, fields, varying, integers)
+                # Task book 32 N3: an edge carries its room's level, so a typed row pairs only with an edge
+                # of its own level, and the edges need no cross with levels.
+                pairing = {k: "level" for k, field in levels.items() if field == "level"}
+                crossing, other = {}, [{}]
+            result = await asyncio.to_thread(proposal, rows, spec | crossing, left, other, fields, pairing, integers)
             if result:
                 return result

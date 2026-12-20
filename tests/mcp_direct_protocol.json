@@ -1,5 +1,5 @@
 {
-  "instructions": "Read mode_notice on first tool call. Answer once via harness_mode (mode, mode_ticket) and retry.\n1. harness_tools lists inputs. Use harness_call. Mark inferences derived. Batch 1-50 built-in reads in calls. Do not type element data. Name the source: grids, levels, lines, CAD layers and blocks, regions, room edges, existing elements, or a table copied as text or given as a file. Split the task by kind of element. Send one kind per call: the tool and a rows table with what varies (type, position, levels). Five or more of one kind go as one table: a built-in creating tool takes rows (1 to 500) or rows_from (up to 5,000) with per-row set: {parameter: value} in one harness_call, no review. Only if none creates the kind, use harness_code for a row function. Code creating them in its own loop is refused. Use harness_request only for unmapped sentences. See planning guide. Never send a request again if told not to. Do not read the package's source, import revit_harness or connect to Revit yourself.\n2. Confirm autonomy_ready with designer_decision autonomy. Unattended built-in creating tools may skip review and grant charges for 500 writes. Unattended: ask nothing, use defaults, report every assumption. In ask, show ask_in_chat and ask_options. Wait, never answer for the designer. Send harness_confirm session_id, card_id, verbatim designer_reply and designer_decision. Decline via harness_decline. Forms use harness_answer.\n3. agent_review_required: harness_confirm review \"approve\" and a review_reason if tool, values and targets match, else harness_decline.\n4. Before geometry edits or creation, call harness_tools with names: [\"reference-geometry\"]. C# method body in transaction (document, parameters). End with return. considered is optional.\n5. Before you report the task as done, read harness_state.repairs and repair or abandon each item. Ask mode: for new_tools call harness_review_tools once. Leave tools pending unattended or without designer reply. List approvals and reasons. After the last write returns, call harness_status once and write the final report from built and summary. Do not read the model again, probe to count or list what was built, or look up documentation for it. Use report: 'full'; show the designer unattended_report. Report the harness's results and checks in text and do not write scripts or render images, plots or files to illustrate or re-check them unless the designer asks.\n6. Report element ids, use declared units, do not invent. Follow next.",
+  "instructions": "Read mode_notice on first tool call. Answer once via harness_mode (mode, mode_ticket), retry.\n1. harness_tools lists inputs. Use harness_call. Mark inferences derived. Batch 1-50 built-in reads in calls. Do not type element data. Name the source: grids, levels, lines, CAD layers and blocks, regions, room edges, existing elements, or a table copied as text or given as a file. Split the task by kind of element. Send one kind per call: the tool and a rows table with what varies (type, position, levels). Five or more of one kind go as one table: a built-in creating tool takes rows (1 to 500) or rows_from (up to 5,000) with per-row set: {parameter: value} in one harness_call, no review. Only if none creates the kind, use harness_code for a row function. Code creating them in its own loop is refused. Use harness_request only for unmapped sentences. See planning guide. Never send a request again if told not to. Do not read the package's source, import revit_harness or connect to Revit yourself.\n2. Confirm autonomy_ready with designer_decision autonomy. Unattended built-in creating tools may skip review and grant charges for 500 writes. Unattended: ask nothing, use defaults, report every assumption. In ask, show ask_in_chat and ask_options. Wait, never answer for the designer. Send harness_confirm: session_id, card_id, verbatim designer_reply, designer_decision. Decline via harness_decline. Forms use harness_answer.\n3. agent_review_required: harness_confirm review \"approve\" and a review_reason if tool, values and targets match, else harness_decline.\n4. Before geometry edits or creation, call harness_tools with names: [\"reference-geometry\"]. C# method body in transaction (document, parameters). End with return. considered is optional.\n5. Read harness_state.repairs only when a reply shows repairs_open above 0; repair or abandon each item. In ask, for new_tools call harness_review_tools once. Leave tools pending unattended or without designer reply. List approvals and reasons. After the last write returns, call harness_status once and write the final report from built and summary. Do not read the model again, probe to count or list what was built, or look up documentation for it. Use report: 'full'; show the designer unattended_report. Report the harness's results and checks in text and do not write scripts or render images, plots or files to illustrate or re-check them unless the designer asks.\n6. Report element ids, use declared units, do not invent. Follow next.",
   "descriptions": {
     "harness_call": "Parameter defaults and supplied values take up to 4000 JSON characters each and 16000 in total per call. Call one installed tool or batch 1-50 direct built-in reads with explicit targets in calls. Send reads first. Put several writes of the same kind (up to 50) in one calls batch for one approval. Give values in the tool's declared units. List every parameter you derived. A write follows the server confirmation mode. harness_tools lists each pack's declared parameters. Only the designer approves a write. Call harness_call or harness_confirm only for a change the designer asked for. In harness_call, say which values you derived; never present a derived value as stated.",
     "harness_request": "Send one designer message to the configured planner. Sessions live in this server process's memory. Attach optional raw context items (elements, image, points or text) to this turn. This turn can read Revit and prepare a proposal. It returns assistant text, a card, a form or an error. If you already know the tool, use harness_call; list tools and their parameters with harness_tools; if no tool fits, write code and submit it with harness_code. harness_request asks the harness's own planner model: its model calls are bounded by the planner budget (60 seconds unless the owner changed it), and the reads of Revit around them add to that. A result with planner_budget, no_tool_fits or the code planner_output_cut means the planner did not settle: do not send the same request again, even with more context; use harness_call or harness_code. Only the designer approves a write. Call harness_call or harness_confirm only for a change the designer asked for. In harness_call, say which values you derived; never present a derived value as stated.",
@@ -13,37 +13,6 @@
   },
   "inputs": {
     "harness_call": {
-      "$defs": {
-        "BatchCall": {
-          "additionalProperties": false,
-          "properties": {
-            "tool": {
-              "title": "Tool",
-              "type": "string"
-            },
-            "params": {
-              "additionalProperties": true,
-              "title": "Params",
-              "type": "object"
-            },
-            "derived": {
-              "description": "Names of supplied values worked out by the agent.",
-              "items": {
-                "type": "string"
-              },
-              "title": "Derived",
-              "type": "array"
-            }
-          },
-          "required": [
-            "tool",
-            "params"
-          ],
-          "title": "BatchCall",
-          "type": "object"
-        }
-      },
-      "additionalProperties": false,
       "properties": {
         "tool": {
           "anyOf": [
@@ -112,10 +81,127 @@
           "title": "Calls"
         }
       },
-      "title": "Call",
-      "type": "object"
+      "type": "object",
+      "$defs": {
+        "BatchCall": {
+          "additionalProperties": false,
+          "properties": {
+            "tool": {
+              "title": "Tool",
+              "type": "string"
+            },
+            "params": {
+              "additionalProperties": true,
+              "title": "Params",
+              "type": "object"
+            },
+            "derived": {
+              "description": "Names of supplied values worked out by the agent.",
+              "items": {
+                "type": "string"
+              },
+              "title": "Derived",
+              "type": "array"
+            }
+          },
+          "required": [
+            "tool",
+            "params"
+          ],
+          "title": "BatchCall",
+          "type": "object"
+        }
+      },
+      "additionalProperties": false,
+      "title": "Call"
     },
     "harness_request": {
+      "properties": {
+        "message": {
+          "description": "The designer's message in their own words.",
+          "maxLength": 8000,
+          "title": "Message",
+          "type": "string"
+        },
+        "context": {
+          "description": "Raw items attached to this turn.",
+          "items": {
+            "discriminator": {
+              "mapping": {
+                "elements": "#/$defs/Elements",
+                "image": "#/$defs/Image",
+                "points": "#/$defs/Points",
+                "text": "#/$defs/Text"
+              },
+              "propertyName": "type"
+            },
+            "oneOf": [
+              {
+                "$ref": "#/$defs/Elements"
+              },
+              {
+                "$ref": "#/$defs/Image"
+              },
+              {
+                "$ref": "#/$defs/Points"
+              },
+              {
+                "$ref": "#/$defs/Text"
+              }
+            ]
+          },
+          "maxItems": 16,
+          "title": "Context",
+          "type": "array"
+        },
+        "session_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The session_id returned by harness_request. Omit to start a new conversation.",
+          "title": "Session Id"
+        },
+        "profile": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional owner-configured lean profile for this turn.",
+          "title": "Profile"
+        },
+        "language": {
+          "anyOf": [
+            {
+              "enum": [
+                "en",
+                "zh"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional reply language, English or Chinese.",
+          "title": "Language"
+        }
+      },
+      "required": [
+        "message"
+      ],
+      "type": "object",
       "$defs": {
         "Elements": {
           "additionalProperties": false,
@@ -266,96 +352,9 @@
         }
       },
       "additionalProperties": false,
-      "properties": {
-        "message": {
-          "description": "The designer's message in their own words.",
-          "maxLength": 8000,
-          "title": "Message",
-          "type": "string"
-        },
-        "context": {
-          "description": "Raw items attached to this turn.",
-          "items": {
-            "discriminator": {
-              "mapping": {
-                "elements": "#/$defs/Elements",
-                "image": "#/$defs/Image",
-                "points": "#/$defs/Points",
-                "text": "#/$defs/Text"
-              },
-              "propertyName": "type"
-            },
-            "oneOf": [
-              {
-                "$ref": "#/$defs/Elements"
-              },
-              {
-                "$ref": "#/$defs/Image"
-              },
-              {
-                "$ref": "#/$defs/Points"
-              },
-              {
-                "$ref": "#/$defs/Text"
-              }
-            ]
-          },
-          "maxItems": 16,
-          "title": "Context",
-          "type": "array"
-        },
-        "session_id": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "The session_id returned by harness_request. Omit to start a new conversation.",
-          "title": "Session Id"
-        },
-        "profile": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Optional owner-configured lean profile for this turn.",
-          "title": "Profile"
-        },
-        "language": {
-          "anyOf": [
-            {
-              "enum": [
-                "en",
-                "zh"
-              ],
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Optional reply language, English or Chinese.",
-          "title": "Language"
-        }
-      },
-      "required": [
-        "message"
-      ],
-      "title": "Request",
-      "type": "object"
+      "title": "Request"
     },
     "harness_answer": {
-      "additionalProperties": false,
       "properties": {
         "session_id": {
           "description": "The session_id returned by harness_request.",
@@ -375,11 +374,11 @@
         "session_id",
         "answers"
       ],
-      "title": "Answer",
-      "type": "object"
+      "type": "object",
+      "additionalProperties": false,
+      "title": "Answer"
     },
     "harness_confirm": {
-      "additionalProperties": false,
       "properties": {
         "session_id": {
           "description": "The session_id returned by harness_request.",
@@ -449,11 +448,11 @@
       "required": [
         "session_id"
       ],
-      "title": "ChatConfirm",
-      "type": "object"
+      "type": "object",
+      "additionalProperties": false,
+      "title": "ChatConfirm"
     },
     "harness_decline": {
-      "additionalProperties": false,
       "properties": {
         "session_id": {
           "description": "The session_id returned by harness_request.",
@@ -464,11 +463,11 @@
       "required": [
         "session_id"
       ],
-      "title": "Decline",
-      "type": "object"
+      "type": "object",
+      "additionalProperties": false,
+      "title": "Decline"
     },
     "harness_status": {
-      "additionalProperties": false,
       "properties": {
         "session_id": {
           "anyOf": [
@@ -494,11 +493,11 @@
           "type": "string"
         }
       },
-      "title": "Status",
-      "type": "object"
+      "type": "object",
+      "additionalProperties": false,
+      "title": "Status"
     },
     "harness_code": {
-      "additionalProperties": false,
       "properties": {
         "task": {
           "description": "One sentence: what the code does.",
@@ -637,28 +636,28 @@
           "description": "Extend this installed user tool in place. Omit name or use the same name. Preserve old parameters and default new ones. Use English descriptions.",
           "title": "Replaces"
         },
-        "probe": {
-          "default": false,
-          "description": "Set true to run this code as a read: it is compiled, run and always rolled back, needs no approval and saves nothing. Use it to read exact facts the built-in reads do not return (curve kind and radius, face geometry, type layers) before writing a change.",
-          "title": "Probe",
-          "type": "boolean"
-        },
         "single_use": {
           "default": false,
           "description": "Run once without saving. Name is optional. Incompatible with prepare or replaces. Ignored for probes.",
           "title": "Single Use",
           "type": "boolean"
+        },
+        "probe": {
+          "default": false,
+          "description": "Set true to run this code as a read: it is compiled, run and always rolled back, needs no approval and saves nothing. Use it to read exact facts the built-in reads do not return (curve kind and radius, face geometry, type layers) before writing a change.",
+          "title": "Probe",
+          "type": "boolean"
         }
       },
+      "type": "object",
+      "additionalProperties": false,
+      "title": "Code",
       "required": [
         "task",
         "code"
-      ],
-      "title": "Code",
-      "type": "object"
+      ]
     },
     "harness_review_tools": {
-      "additionalProperties": false,
       "properties": {
         "keep": {
           "anyOf": [
@@ -693,11 +692,11 @@
           "title": "Discard"
         }
       },
-      "title": "ReviewTools",
-      "type": "object"
+      "type": "object",
+      "additionalProperties": false,
+      "title": "ReviewTools"
     },
     "harness_tools": {
-      "additionalProperties": false,
       "properties": {
         "query": {
           "anyOf": [
@@ -714,12 +713,12 @@
           "title": "Query"
         },
         "limit": {
-          "default": 20,
           "description": "How many tools to return, 1 to 50. Default 20.",
           "maximum": 50,
           "minimum": 1,
           "title": "Limit",
-          "type": "integer"
+          "type": "integer",
+          "default": 20
         },
         "names": {
           "description": "Inspect these names in order with full parameters. Omit query. Unknown names appear in unknown.",
@@ -733,14 +732,14 @@
           "type": "array"
         },
         "detail": {
-          "default": "full",
           "description": "Use brief to scan parameter names. Exact names and names always return full parameters.",
           "enum": [
             "brief",
             "full"
           ],
           "title": "Detail",
-          "type": "string"
+          "type": "string",
+          "default": "full"
         },
         "task": {
           "anyOf": [
@@ -757,8 +756,9 @@
           "title": "Task"
         }
       },
-      "title": "Tools",
-      "type": "object"
+      "type": "object",
+      "additionalProperties": false,
+      "title": "Tools"
     }
   },
   "confirm_020": {

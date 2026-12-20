@@ -42,7 +42,7 @@ async def present_ids(client, document, ids):
 def table(outcome):
     """Keep only private IDs, counts, checks and zero-based failure indices."""
     item = {key: outcome[key] for key in ("name", "rows", "ok", *CHECKS)}
-    return dict(item, categories=outcome.pop("categories"), failed=[r["index"] for r in outcome["failed"]])
+    return dict(item, categories=outcome.pop("categories"), failed=[r["index"] for r in outcome["failed"]], table=True)
 
 
 def entry(name, category, receipt, success):
@@ -71,6 +71,9 @@ class Built:
         row["rows"] += item["rows"]
         row["ok"] += item["ok"]
         row["categories"].update(item["categories"])
+        if item.get("table"):
+            # Task book 32 N4: categories a fixed-check table created, apart from single calls.
+            row.setdefault("table_categories", set()).update(item["categories"].values())
         for check in CHECKS:
             if item[check] is False or row[check] is True:
                 row[check] = item[check]
@@ -81,6 +84,9 @@ class Built:
 
     def categories(self):
         return {category for item in self.tools.values() for category in item["categories"].values()}
+
+    def table_categories(self):
+        return set().union(*(item.get("table_categories", ()) for item in self.tools.values()))
 
     async def report(self, client=None, document=None):
         rows, by_category = [], defaultdict(set)
@@ -190,6 +196,39 @@ def reads_only(code):
         if word in ("++", "--") and (i >= 2 and words[i-2] in (".", "?.") or words[i+2:i+3] in ([".",], ["?."])):
             return False
     return True
+
+
+def read_categories(code):
+    """Task book 32 N4: the categories a probe reads, when every collector selects a literal built-in category
+    or a class in CLASSES and nothing reads by id. Empty when unsure; only a hint depends on it."""
+    words = code_words(code)
+    if words is None or "FilteredElementCollector" not in words:
+        return set()
+    found = {word for word in words if word.startswith("OST_")}
+    for i, word in enumerate(words):
+        if word == "GetElement":
+            # Only the level or the type of an element the probe collected: GetElement(w.LevelId).
+            owner = words[i+1:i+2] == ["("] and words[i+2:i+3] and words[i+2].isidentifier()
+            if not (owner and (words[i+3:i+6] == [".", "LevelId", ")"]
+                               or words[i+3:i+8] == [".", "GetTypeId", "(", ")", ")"])):
+                return set()
+        if word == "typeof":
+            name = words[i+2] if words[i+1:i+2] == ["("] and i + 2 < len(words) else None
+            if name not in CLASSES:
+                return set()
+            found.add(CLASSES[name])
+        if word == "FilteredElementCollector" and words[i-1:i] == ["new"]:
+            depth, j, chosen = 0, i + 1, False
+            while j < len(words) and not (depth == 0 and words[j] in (";", ")", ",", "}", "{")):
+                depth += {"(": 1, ")": -1}.get(words[j], 0)
+                if depth == 0 and words[j:j+2] in ([".", "OfCategory"], [".", "OfClass"]):
+                    chosen = True
+                j += 1
+                if depth < 0:
+                    break
+            if not chosen:
+                return set()
+    return found
 
 
 def categories(code):

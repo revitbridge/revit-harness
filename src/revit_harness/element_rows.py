@@ -15,7 +15,7 @@ from revit_bridge.revit import sandbox
 from revit_bridge.spec.models import projection_hash
 
 from revit_harness import api_hints, builtin_rows, code_literals, element_source as cs, evolution, helpers, lean_spec, written_code
-from revit_harness import row_mapping, row_sources, row_table, source_reads
+from revit_harness import row_mapping, row_sources, row_table, source_reads, typed_sources
 from revit_harness.cards import CodeSpec, SavedTool, code_too_long, single_card, unattended_code
 from revit_harness.errors import ApiError
 from revit_harness.lean_context import Reads, choice_source
@@ -568,9 +568,16 @@ async def check_source(cache, method, rows, stamp):
     integers = {p["name"] for p in method.parameters if p["type"] in ("int", "integer")}
     kind = method.category or builtin_rows.created_category(method.body, method.name) or ""
     params = [p["name"] for p in method.parameters]
+    clock = current().clock.monotonic
+    start = clock()
     if cache and (suggestion := await cache.match(rows, stamp, integers, kind, params)):
         raise ApiError(422, "use_source", "A document source matches these rows. Nothing was written.",
                        rows=len(rows), rows_from=suggestion)
+    # Task book 32 N3: storeys that repeat, in what is left of the same 500 ms.
+    if cache and (storeys := await cache.storeys(rows, stamp, typed_sources.MATCH_SECONDS - (clock() - start))):
+        suggestion, count = storeys
+        raise ApiError(422, "use_levels", "These storeys repeat the same rows. Nothing was written.",
+                       rows=count, rows_from=suggestion)
 
 
 async def prepare_rows(args, tickets, queries, directories, cache=None):

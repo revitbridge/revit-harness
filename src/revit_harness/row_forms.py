@@ -38,6 +38,52 @@ FORMS = {
               {"calls": [{"tool": "create_level", "params": {"name": "L3", "elevation": 7200}}],
                "task": "Add level L3"}),
 }
+# Task book 32 P2: codes without a field, for a call that failed the same way twice.
+PROBE = {"task": "Read the level names", "probe": True}
+PROBE["code"] = "return new FilteredElementCollector(document).OfClass(typeof(Level)).Select(l => l.Name).ToList();"
+CODES = {
+    "expect_required": ("expect: one {category, added or deleted or unchanged: true} per changed category on each "
+                        "writing user tool call.",
+                        {"tool": "my_tool", "params": {"count": 2}, "expect": [{"category": "OST_Walls", "added": 2}]}),
+    "use_source": ("rows_from from the suggested source in place of the typed rows, or typed_rows_reason with "
+                   "20 characters or more.", FORMS["rows_from"][1]),
+    "use_levels": ("rows_from: the suggested table crossed with levels in place of the typed rows, or "
+                   "typed_rows_reason with 20 characters or more.",
+                   {"tool": "create_wall", "rows_from": {"source": "table", "text": "x1,y1,x2,y2\n0,0,6000,0",
+                    "cross": {"source": "levels", "names": ["F2", "F3", "F4"], "pairs": True},
+                    "map": {"start_x": "x1", "start_y": "y1", "end_x": "x2", "end_y": "y2",
+                            "level_name": "level", "top_level_name": "next_level"}}}),
+    "use_rows": ("one harness_call per kind of element with rows or rows_from.", FORMS["rows"][1]),
+    "use_builtin": ("harness_call with the suggested built-in and the same rows, or own_function_reason with 30 "
+                    "characters or more.", FORMS["rows"][1]),
+    "no_rows": ("a source, arguments and where that match at least one row; preview: true counts them.",
+                {"tool": "create_wall", "rows_from": {"source": "grid_segments", "cross": LEVELS, "map": WALLS},
+                 "preview": True}),
+    "unknown_tool": ("tool: an installed name. harness_tools with a query lists the nearest.",
+                     {"harness_tools": {"query": "wall"}}),
+    "compile_failed": ("code: a C# method body with only document and parameters in scope, ending with "
+                       "return <object>;. Fix every listed diagnostic.", PROBE),
+    "name_taken": ("name: a snake_case name no installed, pending or hidden tool uses, or omit it for run-once code.",
+                   {"name": "walls_on_axis_2"}),
+}
+CODES["invalid_tool_name"] = CODES["unknown_tool"]
+SAMPLES = {"string": "A", "double": 1000, "int": 1, "bool": False}
+
+
+def tool_form(tool, parameters, rows=False):
+    """The declared parameters of a tool and one call filled with their defaults or a sample by type."""
+    if not tool or not parameters:
+        return ("harness_call: tool and params, or rows; harness_tools with names gives the parameters.",
+                {"harness_tools": {"names": [tool] if tool else ["create_wall"]}})
+    shown, filled = [], {}
+    for item in parameters:
+        kind = item.get("type") or "string"
+        unit = f" {item['unit']}" if item.get("unit") else ""
+        shown.append(f"{item['name']} ({kind}{unit}{'' if item.get('required', 'default' not in item) else ', optional'})")
+        filled[item["name"]] = item["default"] if item.get("default") is not None else SAMPLES.get(kind, "A")
+    return f"{tool} takes " + ", ".join(shown) + ".", {"tool": tool, **({"rows": [filled]} if rows else {"params": filled})}
+
+
 # Untagged refusals that still concern one field, by their fixed openings.
 OPENINGS = [("rows", r"^(Row \d+\b|Give 1 to 500 rows|rows(\.\d+)?(\.\w+)?: )"),
             ("calls", r"^(Entry \d+\b|Entries take|calls(\.\d+)?(\.\w+)?: )"),

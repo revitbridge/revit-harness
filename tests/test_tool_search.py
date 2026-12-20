@@ -60,6 +60,8 @@ def before_t72(tools):
         assert catalogue.input_schema["properties"]["kind"]["enum"].pop() == "sources"
         source = catalogue.output_schema["properties"]["tools"]["items"]["oneOf"].pop()
         assert source["required"] == ["kind", "name", "arguments", "fields"]
+        # Task book 32 P1: unattended, after the start pack, a plain list gives names only.
+        assert catalogue.output_schema["properties"].pop("names")["items"] == {"type": "string"}
         for name in ("harness_call", "harness_code", "harness_confirm"):
             item = by_name[name]
             output = item.output_schema["properties"]
@@ -201,6 +203,9 @@ def before_t72(tools):
                 reason = fields.pop("reason")
                 assert reason["minLength"] == 20 and "read as context" in reason["description"]
                 assert fields.pop("read_anyway")["type"] == "boolean"
+                if name == "harness_call":
+                    # Task book 32 P3: a creating call that already ran on this document runs again only on request.
+                    assert fields.pop("run_again")["type"] == "boolean"
                 assert tool.output_schema["properties"].pop("summary")["type"] == "object"
                 if name == "harness_code":
                     assert tool.input_schema.pop("if") == {"required": ["abandon"]}
