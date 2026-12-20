@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-19
+
 ### Changed
 
 - After the first write, chat `harness_status` and `harness_state` carry a `summary` of the open

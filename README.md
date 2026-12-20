@@ -13,13 +13,13 @@ To find out whether an install works, run `revit-harness doctor` (see [Verify an
 |---|---|---|---|
 | Direct MCP route, ask mode, structured calls, written code with checks | released in 0.2.0 | - | - |
 | Delegate route | experimental | - | No runs with real calling agents |
-| Calling clients | in this branch, tested | Tuned and measured with two agents, a desktop agent that shows no forms and Codex | Antigravity ran through the 0.2.0 route. It has not been optimised or measured for this version. Expect slower or less reliable runs there. |
-| Chat approval, unattended mode with the monitor, mode choice at startup, designer review of tools | in this branch, tested | Unattended runs on one desktop client that shows no forms | The harness cannot prove a chat-relayed reply came from the designer. The client chooses the mode. The new startup exchange and form clients are covered by tests only. |
-| Base helpers (catalogue and pins) | in this branch, tested | Checks pass on Revit 2026 (2026.5) | Revit 2024 and 2025 not verified |
-| Base geometry helpers | in this branch, tested | 29 real-machine checks passed on Revit 2026.5. Revit 2024 and 2025 compile only. | `RayHits` depends on the 3D view's visibility. `RegionBoolean` uses Revit's solid booleans and advises `AlignCurves` on failure. `SegmentCrossings` handles lines only. `ScreenMap` needs the view open in a window. |
-| Room, face and plan circuit loops, offsets | in this branch, tested | The `SlabRegions` helper check and two runs producing seven non-overlapping slabs passed on Revit 2026.5 | `SlabRegions` and `BoundaryOffsetsMm` remain experimental by owner decision. Stepped offsets still need a fixture run. Merge verified only with a room separation line in the project. Plan topology misses elements created in the same uncommitted change. |
+| Calling clients | released in 0.3.0 | Tuned and measured with two agents, a desktop agent that shows no forms and Codex | Antigravity ran through the 0.2.0 route. It has not been optimised or measured for this version. Expect slower or less reliable runs there. |
+| Chat approval, unattended mode with the monitor, mode choice at startup, designer review of tools | released in 0.3.0 | Unattended runs on one desktop client that shows no forms | The harness cannot prove a chat-relayed reply came from the designer. The client chooses the mode. The new startup exchange and form clients are covered by tests only. |
+| Base helpers (catalogue and pins) | released in 0.3.0 | Checks pass on Revit 2026 (2026.5) | Revit 2024 and 2025 not verified |
+| Base geometry helpers | released in 0.3.0 | 29 real-machine checks passed on Revit 2026.5. Revit 2024 and 2025 compile only. | `RayHits` depends on the 3D view's visibility. `RegionBoolean` uses Revit's solid booleans and advises `AlignCurves` on failure. `SegmentCrossings` handles lines only. `ScreenMap` needs the view open in a window. |
+| Room, face and plan circuit loops, offsets | released in 0.3.0 | The `SlabRegions` helper check and two runs producing seven non-overlapping slabs passed on Revit 2026.5 | `SlabRegions` and `BoundaryOffsetsMm` remain experimental by owner decision. Stepped offsets still need a fixture run. Merge verified only with a room separation line in the project. Plan topology misses elements created in the same uncommitted change. |
 | Outer-boundary helpers (`UnionStatus`, `OuterBoundary`, `PlanFootprint`, `ElementSolids`, `LinkedElements`) | experimental, advice only | Reliable only for a plain ring of walls and columns | Unreliable with interior partitions, U or courtyard plans and wall-to-column gaps. Linked models not verified (no linked test model). |
-| Revit dialogs read from outside the process and answered under a grant | in this branch, tested | Fake windows only | No real dialog verified. The known dialog table covers the save reminder in English and Chinese. |
+| Revit dialogs read from outside the process and answered under a grant | released in 0.3.0 | Fake windows only | No real dialog verified. The known dialog table covers the save reminder in English and Chinese. |
 | Background rewrite of single-use and oversize tools (`generalize`) | tested with simulated replies | One real attempt ended at the writer output limit | No successful real rewrite yet |
 | Guides | advice only | - | Advisory text for the calling agent, including `outer-boundary` |
 
@@ -32,7 +32,7 @@ uvx revit-harness --version
 ```
 
 To install it in your Python environment, run `pip install revit-harness`.
-Harness 0.2.0 requires `revit-bridge==0.15.0`. Opening a view by ID requires
+Harness 0.3.0 requires `revit-bridge==0.15.1`. Opening a view by ID requires
 Revit Bridge add-in 0.7.0 or later.
 For the stdio MCP server, install the extra with `pip install "revit-harness[mcp]"`.
 Live model operations require Revit on Windows with the Revit Bridge add-in running
@@ -52,7 +52,7 @@ revit-harness doctor          # add --json for one JSON document
 ```
 
 ```text
-revit-harness 0.2.0  (C:\tools\venv\Scripts\revit-harness)
+revit-harness 0.3.0  (C:\tools\venv\Scripts\revit-harness)
 MCP server: available
 Model planner: environment / my-model, key set
 Revit: connected at 127.0.0.1:18080, add-in 0.7.0, open view by id: yes
