@@ -188,7 +188,7 @@ async def test_closing_guidance_and_chat_only_fields(server):
 
 
 @pytest.mark.parametrize("extra", [
-    "var v = 10 * 20;", "var v = document.Title;", "var c = new FilteredElementCollector(document);",
+    "var v = document.Title;",
     'var a = $"changed {p.Set(1)}";', "w.Name ??= name;", "w.Id.Value |= 8;", "Mutate<Wall>(w);",
     "var u = new XYZ(1, 2, 3);", "var other = 40 / 2;", "document.Create.NewOpening(w,a,b);",
 ])

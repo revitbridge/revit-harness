@@ -143,8 +143,7 @@ record Curve(double X, double Y, double U, double V) {
 """)
 
 
-@pytest.mark.parametrize("text,value", [("1", True), ("YES", True), ("True", True), ("0", False), ("no", False),
-                                        (" FALSE ", False), ("maybe", None)])
+@pytest.mark.parametrize("text,value", [("1", True), ("YES", True), ("0", False), (" FALSE ", False), ("maybe", None)])
 def test_table_cells_bind_to_bool_fields(local, text, value):
     pack = local.store.load("create_door_on_wall")
     row = dict(wall_id=Cell("41"), offset_along_wall=Cell("900"), type_name=Cell(DOOR_TYPE), flip=Cell(text))

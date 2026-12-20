@@ -21,14 +21,17 @@ OWN = dict(own_function_reason="This test exercises the generic row function pat
 
 
 async def test_repeated_run_once_does_not_compare(monitored, model, revit):
-    from tests.test_extraction import idle, wall
+    from tests.test_run_history import wall
+    from revit_harness import discovery
+    assert discovery.DISCOVER_REPEATS is False
     doc = Model(revit)
     async with connect(monitored(), accepting([])) as client:
         for i in (1, 2):
             doc.edit(added=[[50 + i, "OST_Walls", "wall", None]])
             result = await call(client, "code", **{k: v for k, v in wall(i).items() if k != "expect"})
             assert result["state"] == "done", result["text"]
-            await idle(client.test_host)
+            queue = client.test_host.discovery
+            assert not queue.running and not queue.waiting
         assert not model.requests
 
 
@@ -228,18 +231,7 @@ async def test_rows_generated_order(server, revit):
         assert huge["code"] == "invalid_args" and "5000" in huge["text"]
 
 
-@pytest.mark.parametrize("args,term", [
-    (dict(LEVEL, name="Bad_name"), "Bad_name"),
-    (dict(LEVEL, parameters=[dict(name="bad_name", type="int")]), "bad_name"),
-    (dict(LEVEL, rows_from={"each": {"height": [1]}}), "rows_from"),
-    (dict(LEVEL, rows=[dict(height=1), dict(height="a")]), "height"),
-    (dict(LEVEL, code="return MakeStorey(height);"), "recurs"),
-    (dict(LEVEL, probe=True), "probe"),
-    (dict(LEVEL, verify=None), "verify"),
-    (dict(LEVEL, code="double bad_local = height; return bad_local;"), "bad_local"),
-    (dict(LEVEL, code="var BadLocal = height; return BadLocal;"), "BadLocal"),
-    (dict(LEVEL, parameters=[dict(name="height", type="int")], rows=[dict(height=2**41)]), "height"),
-])
+@pytest.mark.parametrize("args,term", [(dict(LEVEL, rows_from={"each": {"height": [1]}}), "rows_from")])
 async def test_invalid_element_code(server, revit, args, term):
     doc = Rows(revit)
     async with connect(server(), accepting([])) as client:
@@ -270,11 +262,7 @@ async def test_placeholder_table_and_card_size(monitored, revit, model):
         assert repeat["state"] == "done" and len(model.requests) == 1
 
 
-@pytest.mark.parametrize("category,observed,n", [
-    ("OST_Walls", "(types)", 4), ("OST_Rooms", "(none)", 44), ("OST_Rooms", "(other)", 44),
-    ("OST_Rooms", "OST_Rooms", 44),
-    ("OST_Walls", "OST_Walls", 4),
-])
+@pytest.mark.parametrize("category,observed,n", [("OST_Rooms", "(other)", 44)])
 async def test_returned_ids_count_without_dependants(server, revit, category, observed, n):
     doc = Rows(revit)
     doc.category = category

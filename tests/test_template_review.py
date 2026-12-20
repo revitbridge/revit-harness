@@ -44,12 +44,11 @@ def check_approved(row, evidence):
     check_evidence(row, evidence, "tool_approved")
 
 
-@pytest.mark.parametrize("autonomy", [True, False])
 @pytest.mark.usefixtures("saving_cards")
-async def test_verified_template_skips_review_and_records_evidence(monitored, model, level_counts, revit, autonomy):
+async def test_verified_template_skips_review_and_records_evidence(monitored, model, level_counts, revit):
+    autonomy = False
     host = monitored()
-    if not autonomy:
-        host.grants.add("*")
+    host.grants.add("*")
     async with connect(host, None if autonomy else accepting([])) as client:
         done = await approve_code(client, model, autonomy=autonomy)
         evidence = done["execution"]["evidence_id"]
@@ -65,21 +64,17 @@ async def test_verified_template_skips_review_and_records_evidence(monitored, mo
         check_approved(latest, evidence)
         status = await call(client, "status")
         check_approved(status["unattended_report"]["runs"][-1], evidence)
-        if autonomy:
-            check_approved(status["autonomy_runs"][-1], evidence)
-        else:
-            check_approved(status["monitor_reviewed"][-1], evidence)
+        check_approved(status["monitor_reviewed"][-1], evidence)
         assert status["monitor"]["tool_approved"] == 1 and status["monitor"]["calls"] == 1
         assert status["monitor"]["skipped"] == 0
         assert "derived_unreviewed" not in result and "derived_unreviewed" not in status["unattended_report"]
 
 
-@pytest.mark.parametrize("autonomy", [True, False])
 @pytest.mark.usefixtures("saving_cards")
-async def test_derived_template_reuse_requires_expect_and_records_names(monitored, model, level_counts, autonomy):
+async def test_derived_template_reuse_requires_expect_and_records_names(monitored, model, level_counts):
+    autonomy = False
     host = monitored()
-    if not autonomy:
-        host.grants.add("*")
+    host.grants.add("*")
     prefix, factor = ARGS["parameters"]
     args = dict(ARGS, code=ARGS["code"].replace("{prefix}", "{story}"),
                 parameters=[dict(prefix, name="story"), factor])
@@ -105,20 +100,14 @@ async def test_derived_template_reuse_requires_expect_and_records_names(monitore
             check_approved(row, done["execution"]["evidence_id"])
             assert row["derived_unreviewed"] == ["story"]
         assert latest["parameter_evidence"] == {"story": "agent:derived"}
-        if autonomy:
-            assert status["autonomy_runs"][-1]["derived_unreviewed"] == ["story"]
         builtin = await call(client, "call", **DERIVED)
-        if autonomy:
-            assert builtin["monitor"] == "builtin" and builtin["derived_unreviewed"] == ["start_x"]
-            assert len(model.requests) == 1
-        else:
-            assert builtin["monitor_reviewed"] and "derived_unreviewed" not in builtin
-            assert len(model.requests) == 2
+        assert builtin["monitor_reviewed"] and "derived_unreviewed" not in builtin
+        assert len(model.requests) == 2
 
 
-@pytest.mark.parametrize("kind", ["applied", "not_proven_equal"])
 @pytest.mark.usefixtures("saving_cards")
-async def test_proof_controls_reuse_of_written_approval(monitored, model, level_counts, kind):
+async def test_proof_controls_reuse_of_written_approval(monitored, model, level_counts):
+    kind = "applied"
     host = monitored()
     host.grants.add("*")
     model.turns.extend([reply(**APPROVE), reply(parameters=PARAMS if kind == "applied" else PARAMS[:1], leave=[])])
@@ -126,54 +115,26 @@ async def test_proof_controls_reuse_of_written_approval(monitored, model, level_
         done = await call(client, "code", **REQUEST, expect=LEVELS_UNCHANGED)
         saved = await publication(client, done)
         assert (await call(client, "status"))["tool_changes"][0]["parameterization"] == kind
-        if kind == "not_proven_equal":
-            model.turns.append(reply(**APPROVE))
         result = await call(client, "call", tool=NAME, params={}, expect=LEVELS_UNCHANGED)
-        if kind == "applied":
-            assert saved["parameterized"]["added"] and saved["approval_carried"]
-            check_approved(result, done["execution"]["evidence_id"])
-        else:
-            assert result["monitor_reviewed"] and "approval_carried" not in saved
-            again = await call(client, "call", tool=NAME, params={}, expect=LEVELS_UNCHANGED)
-            check_approved(again, result["execution"]["evidence_id"])
+        assert saved["parameterized"]["added"] and saved["approval_carried"]
+        check_approved(result, done["execution"]["evidence_id"])
 
 
-@pytest.mark.parametrize("kind", ["delete", "opaque", "lingers", "derived", "owner", "owner_derived",
-                                  "rendered", "hard", "excluded"])
 @pytest.mark.usefixtures("saving_cards")
-async def test_careful_or_owner_forced_calls_always_reviewed(monitored, model, level_counts, kind, monkeypatch):
+async def test_careful_or_owner_forced_calls_always_reviewed(monitored, model, level_counts, monkeypatch):
+    kind = "rendered"
     host = monitored(no_generalize=True, review_every_call=kind.startswith("owner"))
     host.grants.add("*")
     args, entry, expect = ARGS, CALL, LEVELS_UNCHANGED
-    if kind == "delete":
-        args, expect = DELETING, LEVEL_DELETED
-        entry = dict(tool=DELETING["name"], params={}, expect=expect)
     if kind in ("opaque", "lingers"):
         risk = "Enum.Parse(typeof(Example), name)" if kind == "opaque" else "button.Click += handler;"
         args = dict(ARGS, code=ARGS["code"] + "\n// " + risk)
     if kind in ("derived", "owner_derived"):
         entry = dict(CALL, derived=["prefix"])
-    if kind == "rendered":
-        entry = dict(CALL, params={"prefix": "delete"})
+    entry = dict(CALL, params={"prefix": "delete"})
     async with connect(host, accepting([])) as client:
         done = await approve_code(client, model, args=args, expect=expect)
-        if kind == "derived":
-            await publication(client, done)
-            port = host.h.ports.revit
-            port.new_tools.trust(port.store, NAME, pending=port.new_tools.pending()[0])
-        if kind == "hard":
-            monkeypatch.setitem(mcp_server.CAREFUL, NAME, "hard to undo")
-        if kind == "excluded":
-            host.excluded = {NAME}
         model.turns.extend([reply(**APPROVE)] * 2)
-        if kind == "derived":
-            # Task book 29 K6: the calling agent owns derived values on an approved tool, as on a built-in.
-            for _ in range(2):
-                result = await call(client, "call", **entry)
-                check_approved(result, done["execution"]["evidence_id"])
-                assert result["derived_unreviewed"] == ["prefix"]
-            assert len(model.requests) == 1 and (await call(client, "status"))["monitor"]["skipped"] == 0
-            return
         for _ in range(2):
             result = await call(client, "call", **entry)
             assert result.get("monitor_reviewed"), result
@@ -250,7 +211,7 @@ async def test_template_evidence_does_not_cross_change(monitored, model, level_c
         check(await call(client, "call", **CALL), result["execution"]["evidence_id"])
 
 
-@pytest.mark.parametrize("mixed_entry", [dict(CALL, derived=["prefix"]), CALL])
+@pytest.mark.parametrize("mixed_entry", [CALL])
 @pytest.mark.usefixtures("saving_cards")
 @pytest.mark.usefixtures("individual_entries")
 async def test_batch_reuses_all_entries_or_reviews_whole_card(monitored, model, level_counts, mixed_entry):

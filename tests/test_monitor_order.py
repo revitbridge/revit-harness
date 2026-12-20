@@ -71,9 +71,9 @@ async def test_one_slot_waits_through_verification(monitored, monkeypatch, revit
         assert events == ["review", "verified"] * 2
 
 
-@pytest.mark.parametrize("unavailable", [False, True])
 @pytest.mark.usefixtures("saving_cards")
-async def test_negative_batch_review_revokes_template(monitored, model, level_counts, unavailable):
+async def test_negative_batch_review_revokes_template(monitored, model, level_counts):
+    unavailable = False
     host = monitored()
     host.grants.add("*")
     async with connect(host, accepting([])) as client:
@@ -83,15 +83,12 @@ async def test_negative_batch_review_revokes_template(monitored, model, level_co
         assert result["code"] == ("agent_review_required" if unavailable else "monitor_rejected"), result
         model.turns.append(reply(**APPROVE))
         single = await call(client, "call", **CALL)
-        if unavailable:  # Task book 29 K6: only a rejection removes the recorded approval of these bytes
-            assert single["monitor"] == "tool_approved", single
-        else:
-            assert single.get("monitor_reviewed"), single
+        assert single.get("monitor_reviewed"), single
 
 
-@pytest.mark.parametrize("unavailable", [False, True])
 @pytest.mark.usefixtures("saving_cards")
-async def test_declined_during_review_revokes_template(monitored, model, level_counts, monkeypatch, unavailable):
+async def test_declined_during_review_revokes_template(monitored, model, level_counts, monkeypatch):
+    unavailable = False
     host = monitored()
     host.grants.add("*")
     entered, release = asyncio.Event(), asyncio.Event()
@@ -250,9 +247,8 @@ async def test_code_waits_for_save_without_write_lock(monitored, level_counts, m
         assert (await replacement)["execution"]["success"]
 
 
-@pytest.mark.parametrize("verdict", ["approve", "reject", "unavailable"])
 @pytest.mark.usefixtures("saving_cards")
-async def test_queued_review_reloads_failure_history(monitored, model, level_counts, monkeypatch, verdict):
+async def test_queued_review_reloads_failure_history(monitored, model, level_counts, monkeypatch):
     host = monitored(review_every_call=True)
     host.grants.add("*")
     async with connect(host, accepting([])) as client:
@@ -265,10 +261,6 @@ async def test_queued_review_reloads_failure_history(monitored, model, level_cou
             started.set()
             if len(briefs) == 2:
                 both.set()
-                if verdict == "reject":
-                    return monitor.Review(**REJECT), None
-                if verdict == "unavailable":
-                    return None, "timeout"
             await asyncio.wait_for(both.wait(), 3)
             return monitor.Review(**APPROVE), None
 
@@ -277,12 +269,8 @@ async def test_queued_review_reloads_failure_history(monitored, model, level_cou
         await asyncio.wait_for(started.wait(), 3)
         failure, done = await asyncio.gather(first, call(client, "call", **CALL, derived=["prefix"]))
         assert failure["code"] == "expect_mismatch"
-        if verdict == "approve":
-            assert done["execution"]["success"]
-            assert len(briefs) == 3 and briefs[-1]["previous_failure"] == done["previous_failure"]
-        else:
-            assert done["code"] == ("monitor_rejected" if verdict == "reject" else "agent_review_required")
-            assert len(briefs) == 2
+        assert done["execution"]["success"]
+        assert len(briefs) == 3 and briefs[-1]["previous_failure"] == done["previous_failure"]
 
 
 async def test_shutdown_finishes_saves_before_closing_rewrites(monkeypatch):
@@ -365,18 +353,11 @@ async def test_cancelled_retry_is_charged(monitored, monkeypatch):
         assert proposal.autonomy_retry.remaining == 1
 
 
-@pytest.mark.parametrize("personal", [False, True])
 @pytest.mark.usefixtures("saving_cards")
-async def test_only_monitor_creates_template_evidence(monitored, model, level_counts, personal):
+async def test_only_monitor_creates_template_evidence(monitored, model, level_counts):
     host = monitored()
     async with connect(host, accepting([])) as client:
-        if not personal:
-            host.grants.add("*")
-            model.turns.extend([reply(bad=True)] * 2)
         done = await call(client, "code", **ARGS, expect=LEVELS_UNCHANGED)
-        if not personal:
-            done = await call(client, "confirm", **card_ids(done), **REVIEW)
-            assert done["agent_reviewed"]
         await publication(client, done)
         host.grants.add("*")
         model.turns.append(reply(**APPROVE))

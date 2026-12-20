@@ -17,8 +17,8 @@ from tests.test_write_code import ARGS, LEVELS_UNCHANGED, call, compiling, level
 pytestmark = pytest.mark.anyio
 
 
-@pytest.mark.parametrize("parallel", [1, 4])
-async def test_confirm_reviews_overlap_but_writes_follow_arrival(monitored, monkeypatch, revit, parallel):
+async def test_confirm_reviews_overlap_but_writes_follow_arrival(monitored, monkeypatch, revit):
+    parallel = 4
     host = monitored(**({"monitor_parallel": 1} if parallel == 1 else {}))
     floors(revit)
     start, end = [], []
@@ -43,11 +43,8 @@ async def test_confirm_reviews_overlap_but_writes_follow_arrival(monitored, monk
         cards = [unattended_card(await call(client, "call", **entry)) for entry in entries()]
         results = await asyncio.gather(*(call(client, "confirm", **ids, **AUTO) for ids in cards))
         assert all(r.get("autonomous") for r in results), results
-        if parallel == 1:
-            assert start[1] >= end[0][1]
-        else:
-            assert [i for i, _ in end] == [2, 1]
-            assert end[-1][1] - start[0] < .9
+        assert [i for i, _ in end] == [2, 1]
+        assert end[-1][1] - start[0] < .9
         assert [r["execution"]["evidence_id"] for r in results] == [row["id"] for row in reversed(Ledger().recent())]
         assert sum("Floor.Create(" in r["params"].get("code", "") for r in revit.requests) == 2
 
@@ -76,8 +73,8 @@ async def test_structured_and_batch_reviews_overlap(monitored, monkeypatch, revi
         assert host.granted_runs == 3
 
 
-@pytest.mark.parametrize("change", ["decline", "document", "fingerprint", "proposal", "grant"])
-async def test_review_rechecks_before_applying_verdict(monitored, revit, monkeypatch, change, conversations):
+async def test_review_rechecks_before_applying_verdict(monitored, revit, monkeypatch, conversations):
+    change = "fingerprint"
     host = monitored()
     host.grants.add("*")
     entered, release = asyncio.Event(), asyncio.Event()

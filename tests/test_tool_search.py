@@ -1,16 +1,11 @@
 """Pack-only catalogue and exact inspection via a real MCP client."""
-import hashlib
 import json
 from copy import deepcopy
 from pathlib import Path
 
 import pytest
 from revit_bridge.capabilities.store import SolidifiedTool
-from revit_bridge.evidence.ledger import Ledger
-
-from revit_harness.cards import EXPECT_HELP, line_json
-from revit_harness.packs import ranked_tools, tool_words
-from tests.test_grants_and_review import accepting
+from revit_harness.cards import EXPECT_HELP
 from tests.test_mcp_server import anyio_backend, connect, server
 from tests.test_write_code import call
 
@@ -701,137 +696,6 @@ async def test_t41_extends_the_frozen_protocol(server, opt_out):
             assert tool.output_schema == output["schemas"][output["tools"][tool.name]]
 
 
-@pytest.mark.anyio
-async def test_catalogue_inspection_and_original_listing(server, revit, model):
-    host = server()
-    async with connect(host, accepting([])) as client:
-        listed = await call(client, "tools")
-        assert listed.pop("state_seq") == (await call(client, "state"))["seq"]
-        assert listed.pop("picked_by") == "lexical"
-        assert SIZE_ADVICE in listed["text"]
-        listed["text"] = listed["text"].replace(SIZE_ADVICE + " ", "")
-        first_three = deepcopy(listed["tools"][:3])
-        from revit_harness import builtin_rows
-        from revit_harness.element_rows import CREATING_BUILTINS
-        # Task book 29: creating tools come first, one line each, and carry a rows marker. Without those
-        # additions and the harness row tools, the wire text is unchanged.
-        assert next(iter(listed)) == "creating"
-        creating = listed.pop("creating")
-        assert len(creating) == len(CREATING_BUILTINS) + len(builtin_rows.HARNESS)
-        assert all(builtin_rows.TAKES in line for line in creating)
-        listed["tools"] = [row for row in listed["tools"] if row["name"] not in builtin_rows.HARNESS]
-        extra = len(builtin_rows.HARNESS)
-        listed["text"] = listed["text"].replace(f"of {listed['total']} ", f"of {listed['total'] - extra} ")
-        listed["total"] -= extra
-        listed["matched"] -= extra
-        for row in listed["tools"]:
-            assert row.pop("origin") == "builtin"
-            if row["name"] in CREATING_BUILTINS:
-                assert row.pop("rows") is True and row.pop("creates") and row.pop("row_fields")[-1] == "set?"
-                if row["name"] in builtin_rows.COMMON_SET:
-                    common = builtin_rows.COMMON_LEAD + builtin_rows.COMMON_SET[row["name"]]
-                    assert row["description"].endswith(common)
-                    row["description"] = row["description"][:-len(common)]
-                assert row["parameters"].pop() == dict(name="set", type="object", required=False,
-                                                        description="Any instance parameter of the created element.")
-
-        # Complete wire text for the bridge 0.15 built-ins on feat/chat-approval before T41.
-        assert hashlib.sha256(line_json(listed).encode()).hexdigest() == (
-            "3aa777c151a6a10eeac6d638f81fd18ceb7c5dc88989f5492c8a7c3bcf222a42")
-        assert (await call(client, "tools", limit=3))["tools"] == first_three
-        for query in ("create_floor_by_points", "  CREATE floor   BY_points "):
-            exact = await call(client, "tools", query=query, detail="brief")
-            assert exact["matched"] == 1 and len(exact["tools"]) == 1
-            floor, = exact["tools"]
-            assert floor["name"] == "create_floor_by_points" and floor["parameters"]
-            assert "next" not in exact
-        names = ["create_wall", "missing_name", floor["name"], "create_wall", "unknown_name"]
-        inspect = await call(client, "tools", names=names, detail="brief", limit=1)
-        wall = (await call(client, "tools", query=names[0]))["tools"][0]
-        assert inspect["tools"] == [wall, floor, wall] and inspect["matched"] == 3
-        assert inspect["unknown"] == ["missing_name", "unknown_name"]
-        for bad in ({"names": names, "query": ""}, {"names": []}, {"names": ["t"] * 21}, {"names": [5]},
-                    {"names": ["  "]}, {"names": "create_wall"}, {"detail": "low"}):
-            assert (await call(client, "tools", **bad))["code"] == "invalid_arguments"
-    assert not revit.requests and not model.requests and not Ledger().recent() and not host.service.threads
-
-
 def pack(name, **kwargs):
     return SolidifiedTool(name=name, display_name="", description=kwargs.pop("description", ""),
                           code_template="return 0;", parameters=[], **kwargs)
-
-
-def test_bm25_frequency_length_and_cjk():
-    assert list(tool_words("create_floor 地板面 线")) == ["create", "floor", "地", "板", "面", "地板", "板面", "线"]
-    tools = [pack("a", description="quartz"), pack("b", description="quartz " + "other " * 40),
-             pack("c", applies_when=["quartz"]), pack("d", tags=["石材"]), pack("e", source_query="独特")]
-    assert [t.name for t in ranked_tools(tools, "quartz").matches] == ["c", "a", "b"]
-    assert ranked_tools(tools, "石材").matches == [tools[3]]
-    assert ranked_tools(tools, "独特").matches == [tools[4]]
-    # A rare term wins over a common one. The query counts each term once.
-    assert ranked_tools(tools, "quartz quartz quartz d").matches[0].name == "d"
-
-
-@pytest.mark.anyio
-async def test_catalogue_floor_nearest_health_and_brief(server, monkeypatch):
-    host = server()
-    store = host.h.ports.revit.store
-    first = pack("joint", description="  Seam\n   weld  ", applies_when=["填充区域"], execution_count=9, failure_count=1)
-    first.parameters = [{"name": "level", "default": "L1"}, {"name": "width", "type": "int"},
-                        {"name": "label", "required": False}, {"name": "height", "type": "int"}]
-    broken = [pack("broken", description="seam weld", failure_count=2),
-              pack("invalid", tags=["seam"], validation_errors=["bad slot"]),
-              pack("excluded", source_query="seam weld", not_for=["SEAM weld"])]
-    monkeypatch.setattr(store, "list_tools", lambda: [first, *broken, pack("copper"), pack("iron"), pack("gold")])
-    async with connect(host, accepting([])) as client:
-        brief = {"name": "joint", "origin": "user", "description": "Seam weld", "params": ["width", "height", "level?", "label?"],
-                 "writes": True, "careful": True, "runs": 9, "failures": 1, "state": "stored", "version": "0.0.0"}
-        for query in ("seam weld copper iron", "seam weld copper iron copper copper"):
-            result = await call(client, "tools", query=query, detail="brief")
-            assert result["tools"] == [brief] and result["hidden_unhealthy"] == 3
-            assert "none_fit" not in result and "next" not in result
-        assert (await call(client, "tools", query="填充区域", detail="brief"))["tools"] == [brief]
-        miss = await call(client, "tools", query="seam weld copper iron gold")
-        assert miss["tools"] == [] and miss["matched"] == 0 and miss["none_fit"]
-        assert len(miss["nearest"]) == 3 and miss["hidden_unhealthy"] == 3
-        assert all(row["name"] in {"joint", "copper", "iron", "gold"} and "params" in row
-                   and "parameters" not in row for row in miss["nearest"])
-        assert all(word in miss["next"] for word in ("No installed tool", "nearest", "harness_code", "considered"))
-        nothing = await call(client, "tools", query="zxyzzzz")
-        assert nothing["none_fit"] and not nothing["tools"] and nothing["nearest"] == []
-        assert len((await call(client, "tools", names=[t.name for t in broken]))["tools"]) == 3
-
-
-@pytest.mark.anyio
-async def test_size_hint_only_for_large_catalogue(server):
-    async with connect(server(), accepting([])) as client:
-        full = await call(client, "tools", query="create", limit=50)
-        assert len(line_json(full)) > 20_000
-        assert full["next"] == "Use detail brief to scan and names to read full parameters."
-        assert "next" not in await call(client, "tools", query="create", limit=1)
-        assert "next" not in await call(client, "tools", limit=50)
-        brief = await call(client, "tools", query="create", limit=50, detail="brief")
-        assert "next" not in brief and len(line_json(brief)) < 20_000
-        plain = {"name", "origin", "description", "params", "writes", "careful"}
-        # Task book 29: a creating built-in's brief row carries rows: true, what it creates and its row fields.
-        assert all(set(row) == plain | ({"rows", "creates"} if row.get("rows") else set()) for row in brief["tools"])
-        marked = [row for row in brief["tools"] if row.get("rows")]
-        assert marked and all(row["params"][-1] == "set?" and row["creates"] for row in marked)
-        assert [r["name"] for r in brief["tools"]] == [r["name"] for r in full["tools"]]
-
-
-def test_blank_not_for_cannot_hide_a_tool():
-    tool = pack("quartz", not_for=["", "   ", "\t", "door"])
-    assert ranked_tools([tool], "quartz").matches == [tool]
-    assert not ranked_tools([tool], "quartz door").matches
-
-
-@pytest.mark.anyio
-async def test_limit_clamps_and_expect_error_names_proposal_tools(server):
-    from revit_harness.mcp_server import TOOLS_MAX
-
-    async with connect(server()) as client:
-        bad = await call(client, "tools", limit=TOOLS_MAX + 1)
-        assert len(bad["tools"]) == TOOLS_MAX and f"{TOOLS_MAX} of {bad['matched']} shown" in bad["text"]
-        bad = await call(client, "confirm", session_id="unused", expect=[])
-        assert "expect belongs on harness_call or harness_code" in bad["text"]

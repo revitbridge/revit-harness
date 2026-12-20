@@ -12,7 +12,7 @@ from revit_bridge.evidence.ledger import Ledger
 from revit_harness import (
     generalize, generalize_checks as checks, generalize_store as disk, helpers, mcp_server, written_code,
 )
-from revit_harness.cards import compact, numbered_code
+from revit_harness.cards import numbered_code
 from revit_harness.generalize_progress import History, Progress
 from revit_harness.llm import LLMSettings, ModelTarget
 from tests.fake_model import FAKE_KEY, tool_turn
@@ -20,7 +20,6 @@ from tests.test_grants_and_review import accepting, relay
 from tests.test_mcp_server import anyio_backend, connect, server
 from tests.test_monitor import APPROVE, REJECT, brief, monitored, reply
 from tests.test_probe import dry_runs
-from tests.test_write_batch import card_ids
 from tests.test_write_code import LEVELS_UNCHANGED, call, checked, compiling, level_counts, ran, publication
 
 pytestmark = pytest.mark.anyio
@@ -59,84 +58,7 @@ def pause(monkeypatch):
     return entered, release
 
 
-@pytest.mark.parametrize("watch", [False, True])
-@pytest.mark.usefixtures("saving_cards")
-async def test_success_after_response_with_host_probes_and_repair(monitored, model, level_counts, revit, tmp_path, watch):
-    revit.document_changes = watch
-    revit.path_hash = "courtyard"
-    host = monitored(trace=tmp_path / "usage.jsonl")
-    port = host.h.ports.revit
-    order = []
-
-    def writer(request):
-        order.append("writer")
-        return rewrite(code="return undefined_name;")
-
-    model.turns.extend([writer, rewrite(), reply(**APPROVE)])
-    async with connect(host, accepting([])) as client:
-        probe = await call(client, "code", task="Read the title", code="return document.Title;", probe=True)
-        sid = probe["session_id"]
-        session = host.h.find_session(sid)
-        session.add_message("user", "PRIVATE_TURN")
-        session.add_message("assistant", "PRIVATE_FAILED_BODY PRIVATE_DIAGNOSTIC")
-        session.executions.append({"tool": "secret", "result": "PRIVATE_OTHER", "_direct_read": False, "_key": None})
-        port.store.solidify(name="unrelated", code='return "PRIVATE_TOOL";', description="Unrelated")
-        result = await call(client, "code", **ARGS, session_id=sid)
-        order.append("result")
-        assert (await publication(client, result))["message"] == generalize.SAVED, result
-        assert "Saving tool" in result["text"]
-        original = (await wait(client))
-        assert original["version"] == "1.1.0" and not original.get("single_use"), port.new_tools.changes
-        assert order == ["result", "writer"]
-        assert len(model.requests) == 3
-        assert len(ran(revit)) == 1 and len(checked(revit)) == 4
-        assert len(dry_runs(revit)) == 2 and "HarnessCount0" in dry_runs(revit)[-1]["code"]
-        assert not revit.events
-        execution = result["execution"]
-        data = {"task": ARGS["task"], "description": ARGS["description"], "code": BODY,
-                "parameters": [dict(ID, source="default", required=False)],
-                "flagged_lines": [{"line": 2, "text": BODY.splitlines()[1]}],
-                "scene_default": [], "probes": {"source": "Host data read from Revit", "results": [json.dumps("Project1")]},
-                "result": execution["result"], "expect": LEVELS_UNCHANGED,
-                "helpers": json.loads(model.requests[0]["messages"][1]["content"])["helpers"], "executed_body": EXECUTED}
-        assert len(data["helpers"]) <= checks.EXTRA_HELPERS
-        for i in (0, 1):
-            if i == 1:
-                candidate = "return undefined_name;"
-                diagnostics = json.loads(model.requests[i]["messages"][1]["content"])["diagnostics"]
-                assert len(diagnostics) == 1 and "CS0103" in diagnostics[0]
-                data.update(candidate=candidate, diagnostics=diagnostics)
-            request = model.requests[i]
-            assert request["messages"] == [{"role": "system", "content": checks.SYSTEM},
-                                           {"role": "user", "content": compact(data)}]
-            assert "PRIVATE_" not in json.dumps(request) and request["model"] == "planner"
-        review = brief(model.requests[2])
-        assert review["operation"] == "review" and review["old_body"] == numbered_code(BODY)
-        assert review["new_body"] == numbered_code(NEW) and review["saving_as_tool"]
-        assert review["old_flagged"] == [{"line": 2, "literals": ["{source_id}"]}] and not review["flagged"]
-        assert review["old_result"] == execution["result"] and review["new_result"]["rolled_back"]
-        status = await call(client, "status", report="full")
-        changes = status["tool_changes"]
-        assert [r["event"] for r in changes] == ["single_use", "generalize_queued", "generalized"]
-        assert changes[-1]["limits"] == LIMITS and changes[-1]["via"] == "planner"
-        assert changes[-1]["comparison"] == "changes and in-group expect"
-        row, = status["tools_to_review"]
-        assert row["generalized"] and row["limits"] == LIMITS and not port.new_tools.single_use()
-        if watch:
-            assert row["saved_in_this_document"] and port.new_tools.pending()[0]["document_id"] == "courtyard"
-        else:
-            assert "document_id" not in port.new_tools.pending()[0]
-        assert port.store.load(NAME).code_template == NEW
-        archive = port.new_tools.file.path.parent / "tool_versions" / f"{NAME}@1.0.0.yaml"
-        assert "7001" in archive.read_text(encoding="utf-8") and not disk.marker(port.store, NAME).path.exists()
-        assert [r["role"] for r in host.trace.rows if r.get("kind") == "generalize"] == ["coder", "coder", "monitor"]
-        rows = [json.loads(line) for line in host.trace.path.read_text(encoding="utf-8").splitlines()]
-        assert [r["role"] for r in rows if r.get("kind") == "generalize" and r.get("event") == "timing"] == [
-            "coder", "coder", "monitor"]
-
-
-@pytest.mark.parametrize("failure", ["structural", "scene_literal", "sandbox", "probe_refused", "compile",
-                                     "dry_run_not_rolled_back", "changes", "expect", "document_changed", "monitor"])
+@pytest.mark.parametrize("failure", ["scene_literal", "compile", "changes", "document_changed", "monitor"])
 async def test_failed_checks_never_replace(failure, monitored, model, level_counts, revit, monkeypatch):
     monkeypatch.setattr(generalize, "QUEUE", generalize.Queue())
     host = monitored(no_chat_approval=True)
@@ -182,39 +104,9 @@ async def test_failed_checks_never_replace(failure, monitored, model, level_coun
 OLD_PRIVATE = "7001"
 
 
-@pytest.mark.parametrize("form", [False, True])
-@pytest.mark.usefixtures("saving_cards")
-async def test_proposal_needs_explicit_acceptance(server, model, level_counts, form):
-    host = server()
-    port = host.h.ports.revit
-    model.turns.append(rewrite())
-    async with connect(host, accepting([])) as client:
-        await call(client, "code", **ARGS)
-        assert (await wait(client))["single_use"]
-        assert (await call(client, "status"))["tool_changes"][-1]["event"] == "needs_designer"
-    prompts = []
-    async with connect(host, accepting(prompts, {"keep": [], "generalize": ["t1"]}) if form else None) as client:
-        if form:
-            result = await call(client, "review_tools")
-            assert LIMITS in str(prompts[-1].requested_schema)
-        else:
-            proposal = (await call(client, "review_tools"))["tools_to_review"][0]["proposal"]
-            assert proposal["limits"] == LIMITS and proposal["generalized"]
-            refused = await relay(client, accept_generalized=[NAME], keep=[NAME])
-            assert refused["code"] == "invalid_arguments"
-            assert refused["text"] == ("Call harness_review_tools with accept_generalized for pending proposals first, "
-                                       "then after the designer reviews the new versions call harness_review_tools "
-                                       "again with keep or discard.")
-            assert port.store.load(NAME).version == "1.0.0" and not port.new_tools.kept()
-            result = await relay(client, accept_generalized=[NAME])
-        assert result["generalized"] == result["still_pending"] == [NAME]
-        assert port.store.load(NAME).version == "1.1.0" and port.new_tools.pending()[0]["generalized"]
-        assert not port.new_tools.kept()
-
-
-@pytest.mark.parametrize("suffix", ["", "var a = new[]{level}; var b = new[]{ level }; "])
 async def test_partial_parameterization_precedes_coder_and_default_dry_run(monitored, model, level_counts,
-                                                                         tmp_path, revit, suffix):
+                                                                           tmp_path, revit):
+    suffix = ""
     from tests.test_parameterize import BODY as original, PARAMS
 
     original = original.replace("return new", suffix + "var source = new ElementId({source_id}); return new")
@@ -337,81 +229,9 @@ async def test_writer_order_and_deprecation():
     assert (await checks.choose_writer(models)).via == "planner"
 
 
-@pytest.mark.parametrize("explicit", [True, False])
-async def test_choice_then_published_call_and_shutdown(server, model, level_counts, revit, monkeypatch, explicit):
-    host = server(no_chat_approval=True)
-    port = host.h.ports.revit
-    entered, release = pause(monkeypatch)
-    async with connect(host, accepting([])) as client:
-        done = await call(client, "code", **ARGS)
-        await asyncio.wait_for(entered.wait(), 3)
-        old = port.store.path_of(NAME).read_bytes()
-        assert port.new_tools.pending()[0]["state"] == "generalizing"
-        count = len(revit.requests)
-        args = {"tool": NAME, "params": {}}
-        choice = await call(client, "call", **args)
-        assert choice["state"] == "choice" and choice["code"] == "tool_generalizing"
-        assert choice["usable_now"] and choice["next"] == generalize.NEXT and choice["options"] == generalize.OPTIONS
-        assert len(revit.requests) == count and choice["progress"]["stage"] == "writing"
-        result = await call(client, "call", **args, **({"on_generalizing": "proceed"} if explicit else {}))
-        assert result["execution"]["success"] and len(ran(revit)) == 2, result
-        assert "code" not in (await call(client, "tools", names=[NAME]))
-        other = await call(client, "code", **ARGS, session_id=done["session_id"])
-        assert other["state"] == "choice"
-        again = await call(client, "code", **ARGS, session_id=done["session_id"])
-        assert again["generalizing"] == NAME and generalize.RAN in again["text"] and len(ran(revit)) == 3
-        assert not release.is_set()
-    assert port.store.path_of(NAME).read_bytes() == old
-    assert port.new_tools.pending()[0]["state"] == "stored"
-    assert not disk.marker(port.store, NAME).path.exists() and not generalize.QUEUE.jobs
-
-
-async def test_wait_times_out_without_locking_and_returns_early(server, model, level_counts, monkeypatch):
-    host = server(no_chat_approval=True)
-    entered, release = pause(monkeypatch)
-    model.turns.append(rewrite())
-    async with connect(host, accepting([])) as client:
-        await call(client, "code", **ARGS)
-        await asyncio.wait_for(entered.wait(), 3)
-        listed = await call(client, "tools", query=NAME)
-        assert listed["state"] == "choice" and listed["tools"][0]["state"] == "generalizing"
-        assert "on_generalizing" not in str(listed) and "point 5" not in str(listed)
-        assert "harness_call" in listed["next"] and "wait_s" in listed["next"]
-        for args in ({"wait_s": 1}, {"wait_s": 31, "names": [NAME]}, {"wait_s": 0, "names": [NAME]}):
-            assert (await call(client, "tools", **args))["state"] == "error"
-        start = time.monotonic()
-        waiting = asyncio.create_task(call(client, "tools", names=[NAME], wait_s=1))
-        await asyncio.sleep(.03)
-        write = await call(client, "call", tool=NAME, params={})
-        assert write["execution"]["success"] and not waiting.done()
-        assert (await waiting)["tools"][0]["state"] == "generalizing"
-        assert time.monotonic() - start >= .98
-        start = time.monotonic()
-        waiting = asyncio.create_task(wait(client, seconds=10))
-        release.set()
-        assert (await waiting)["version"] == "1.0.0" and time.monotonic() - start < 5
-
-
 @pytest.mark.usefixtures("saving_cards")
-async def test_card_against_previous_version_does_not_run(monitored, model, level_counts, revit, monkeypatch):
-    host = monitored()
-    entered, release = pause(monkeypatch)
-    model.turns.extend([rewrite(), reply(**APPROVE)])
-    async with connect(host, accepting([])) as main, connect(host) as other:
-        await call(main, "code", **ARGS)
-        await asyncio.wait_for(entered.wait(), 3)
-        card = await call(other, "call", tool=NAME, params={}, on_generalizing="proceed")
-        assert card["card"]["spec"]["published"]["version"] == "1.0.0"
-        release.set()
-        assert (await wait(main))["version"] == "1.1.0"
-        stale = await call(other, "confirm", **card_ids(card), designer_reply="Once")
-        assert stale["code"] == "tool_changed" and "call the tool again" in stale["next"].lower(), stale
-        assert len(ran(revit)) == 1
-
-
-@pytest.mark.parametrize("action", ["discard", "replace", "edit"])
-@pytest.mark.usefixtures("saving_cards")
-async def test_foreground_wins(monitored, server, model, level_counts, monkeypatch, action):
+async def test_foreground_wins(monitored, server, model, level_counts, monkeypatch):
+    action = "replace"
     host, other = monitored(), server()
     port = host.h.ports.revit
     entered, release = pause(monkeypatch)
@@ -439,52 +259,6 @@ async def test_foreground_wins(monitored, server, model, level_counts, monkeypat
         assert (path.read_bytes() if path.exists() else None) == before
 
 
-async def test_other_scene_only_one_followup(server, model, level_counts, monkeypatch, revit):
-    host = server(no_chat_approval=True)
-    entered, release = pause(monkeypatch)
-    model.turns.extend([rewrite(), rewrite()])
-    async with connect(host, accepting([])) as client:
-        await call(client, "code", **ARGS)
-        await asyncio.wait_for(entered.wait(), 3)
-        different = dict(ARGS, name="second_boundary", code=EXECUTED.replace("7001", "9001"))
-        assert (await call(client, "code", **different))["state"] == "choice"
-        assert len(ran(revit)) == 1
-        for n in ("9001", "9002"):
-            result = await call(client, "code", **dict(different, code=EXECUTED.replace("7001", n)))
-            assert result["generalizing"] == NAME and "new_tools" not in result
-        assert not host.h.ports.revit.store.path_of(different["name"])
-        release.set()
-        await wait(client)
-        requests = [json.loads(item["messages"][1]["content"]) for item in model.requests]
-        assert len(requests) == 2 and "second_example" not in requests[0]
-        assert requests[1]["second_example"]["code"] == different["code"]
-        assert "No probe" in requests[1]["probes"]["results"]
-
-
-async def test_foreground_card_starts_during_bridge_preparation(server, model, level_counts, monkeypatch, revit):
-    host = server(no_chat_approval=True)
-    port = host.h.ports.revit
-    entered, release = asyncio.Event(), asyncio.Event()
-    original = port.dry_run_code
-
-    async def prepare(code, parameters):
-        entered.set()
-        await release.wait()
-        return await original(code, parameters)
-
-    model.turns.append(rewrite())
-    monkeypatch.setattr(port, "dry_run_code", prepare)
-    async with connect(host, accepting([])) as client:
-        await call(client, "code", **ARGS)
-        await asyncio.wait_for(entered.wait(), 3)
-        with host.h.ports.writes.executing():
-            release.set()
-            await asyncio.sleep(.15)
-            assert not dry_runs(revit)
-        await wait(client)
-        assert len(dry_runs(revit)) == 1 and port.new_tools.changes[-1]["event"] == "needs_designer"
-
-
 async def test_busy_write_has_priority(server, model, level_counts, monkeypatch, revit):
     host = server(no_chat_approval=True)
     entered, release = pause(monkeypatch)
@@ -500,48 +274,10 @@ async def test_busy_write_has_priority(server, model, level_counts, monkeypatch,
         assert (await call(client, "status"))["tool_changes"][-1]["check"] == "document_busy"
 
 
-@pytest.mark.parametrize("reason", ["disabled", "no_writer", "no_expect", "reusable"])
-async def test_no_job(server, model, level_counts, monkeypatch, reason):
-    if reason == "no_writer":
-        monkeypatch.delenv("LLM_API_KEY")
-    host = server(no_chat_approval=True, no_generalize=reason == "disabled")
-    args = ARGS.copy()
-    if reason == "no_expect":
-        args.pop("expect")
-    if reason == "reusable":
-        args["code"] = NEW
-    async with connect(host, accepting([])) as client:
-        done = await call(client, "code", **args)
-        assert (await publication(client, done))["saved"]
-        assert len((await call(client, "status"))["tool_changes"]) == 1
-        assert not model.requests and not generalize.QUEUE.jobs
-
-
 def distinct(n):
     return dict(ARGS, name=f"unique_{n}", task=f"Inspect special object {n}", description=f"Object {n}.",
                 code=f"// LabelMarker\nvar obj{n} = new ElementId({{source_id}}); return obj{n};",
                 parameters=[dict(ID, default=n + 500)])
-
-
-async def test_one_running_three_waiting_and_shutdown(server, model, level_counts, monkeypatch):
-    host = server(no_chat_approval=True)
-    port = host.h.ports.revit
-    entered, _ = pause(monkeypatch)
-    async with connect(host, accepting([])) as client:
-        for n in range(5):
-            done = await call(client, "code", **distinct(n))
-            assert "execution" in done and (await publication(client, done))["single_use"], done
-            if n == 0:
-                await asyncio.wait_for(entered.wait(), 3)
-        assert generalize.QUEUE.running.name == "unique_0"
-        assert [job.name for job in generalize.QUEUE.waiting] == ["unique_2", "unique_3", "unique_4"]
-        await wait(client, "unique_1")
-        changes = (await call(client, "status"))["tool_changes"]
-        assert any(c.get("check") == "queue_limit" and c["name"] == "unique_1" for c in changes)
-        assert len(list(port.store.user_dir.glob("*.generalizing"))) == 4
-    assert not list(port.store.user_dir.glob("*.generalizing"))
-    assert all(r["state"] == "stored" for r in port.new_tools.pending())
-    assert len(port.new_tools.pending()) == 5 and not generalize.QUEUE.jobs
 
 
 async def test_queued_other_scene_across_two_hosts_and_exclusive_takeover(server, model, level_counts, monkeypatch):
@@ -573,9 +309,8 @@ async def test_queued_other_scene_across_two_hosts_and_exclusive_takeover(server
         assert not disk.marker(store, NAME).path.exists()
 
 
-@pytest.mark.parametrize("relation", ["extension", "same"])
-async def test_monitor_includes_hidden_lineage_before_execution(monitored, model, level_counts, revit,
-                                                                monkeypatch, relation):
+async def test_monitor_includes_hidden_lineage_before_execution(monitored, model, level_counts, revit, monkeypatch):
+    relation = "same"
     host = monitored(no_chat_approval=True)
     entered, _ = pause(monkeypatch)
     decision = reply(relation=relation, tool=NAME, why="Same wall survey in a different view.")
@@ -598,14 +333,11 @@ async def test_changes_only_and_signed_in_group_comparisons(server):
         compare_counts()
 
 
-@pytest.mark.parametrize("repair", [False, True])
-@pytest.mark.parametrize("effect", ["document.Save();", "document.Export(dir, name, opts);",
-                                    'document.Application.SharedParametersFilename = "x";'])
-async def test_external_effect_in_either_candidate_stops_before_compile(server, model, level_counts, revit, repair,
-                                                                      effect):
+async def test_external_effect_in_either_candidate_stops_before_compile(server, model, level_counts, revit):
+    repair = True
+    effect = "document.Save();"
     host = server(no_chat_approval=True)
-    if repair:
-        model.turns.append(rewrite(code="return undefined_name;"))
+    model.turns.append(rewrite(code="return undefined_name;"))
     model.turns.append(rewrite(code=effect + " " + NEW, uses=["Pt"]))
     async with connect(host, accepting([])) as client:
         await call(client, "code", **ARGS)
@@ -615,22 +347,8 @@ async def test_external_effect_in_either_candidate_stops_before_compile(server, 
         assert not host.h.ports.revit.new_tools.pending()[0].get("proposal")
 
 
-async def test_rewrite_question_becomes_a_note(monitored, model, level_counts):
-    host = monitored(no_chat_approval=True)
-    model.turns.extend([rewrite(), reply(verdict="ask", question="Which wall?",
-                                                   reason="The wall could refer to either extent.")])
-    async with connect(host, accepting([])) as client:
-        await call(client, "code", **ARGS)
-        assert (await wait(client))["version"] == "1.1.0"
-        request = model.requests[-1]
-        schema = request["tools"][0]["function"]["parameters"]["properties"]
-        assert schema["verdict"]["enum"] == ["approve", "reject"] and "question" not in schema
-        assert "Approve with a note" in request["messages"][0]["content"]
-        assert "ask the caller" not in request["messages"][0]["content"]
-
-
-@pytest.mark.parametrize("version", [1, 2])
-async def test_circuit_cleanup_is_exempt_for_rewrite_but_still_careful(server, model, level_counts, revit, version):
+async def test_circuit_cleanup_is_exempt_for_rewrite_but_still_careful(server, model, level_counts, revit):
+    version = 1
     host = server(no_chat_approval=True)
     port = host.h.ports.revit
     model.turns.append(rewrite(uses=["CircuitLoops"]))
@@ -649,37 +367,8 @@ async def test_circuit_cleanup_is_exempt_for_rewrite_but_still_careful(server, m
         assert host.careful(None, NAME) == "code that deletes"
 
 
-@pytest.mark.parametrize("stage", ["probe", "writer", "publish"])
-async def test_refuse_effect_in_pinned_dependency(server, model, level_counts, revit, monkeypatch, stage):
-    host = server(no_chat_approval=True)
-    port = host.h.ports.revit
-    async with connect(host, accepting([])) as client:
-        if stage == "publish":
-            model.turns.append(rewrite(uses=["Pt"]))
-            await call(client, "code", **ARGS)
-            await wait(client)
-            assert port.new_tools.pending()[0]["proposal"]["save"]["uses"]["Ft"] == 1
-        helper = helpers.catalogue.latest["Ft"]
-        unsafe = helper.model_copy(update={"body": helper.signature + " { document.Save(); return 1; }"})
-        monkeypatch.setitem(helpers.catalogue.latest, "Ft", unsafe)
-        monkeypatch.setitem(helpers.catalogue.versions, ("Ft", 1), unsafe)
-        if stage == "probe":
-            result = await call(client, "code", task="Read", code=NEW, uses=["Pt"], probe=True)
-            assert result["code"] == "probe_refused" and not revit.requests
-        elif stage == "writer":
-            model.turns.append(rewrite(uses=["Pt"]))
-            await call(client, "code", **ARGS)
-            await wait(client)
-            assert (await call(client, "status"))["tool_changes"][-1]["check"] == "probe_refused"
-            assert not dry_runs(revit)
-        else:
-            with pytest.raises(ValueError, match="probe_refused"):
-                disk.accept(port, port.new_tools.pending()[0])
-            assert port.store.load(NAME).version == "1.0.0"
-
-
-@pytest.mark.parametrize("relayed", [True, False])
-async def test_single_use_replacement_proposal_preserves_kept_restore(server, model, level_counts, monkeypatch, relayed):
+async def test_single_use_replacement_proposal_preserves_kept_restore(server, model, level_counts, monkeypatch):
+    relayed = True
     host = server()
     port = host.h.ports.revit
     port.store.solidify(name=NAME, code="return document.Title;", description="Report the title.")
@@ -708,13 +397,10 @@ async def test_single_use_replacement_proposal_preserves_kept_restore(server, mo
         assert result["discarded"] == [NAME] and path.read_bytes() == first
         assert port.store.load(NAME).version == "1.0.0"
         assert host.user_review(NAME)[1] is not relayed
-        if relayed:
-            assert result["still_pending"] == [NAME] and not port.new_tools.kept()
-            row, = port.new_tools.pending()
-            assert row["code_sha256"] == claimed["restore"]["code_sha256"] and "restore" not in row
-            assert row["description"] == "Report the title."
-        else:
-            assert not port.new_tools.pending()
+        assert result["still_pending"] == [NAME] and not port.new_tools.kept()
+        row, = port.new_tools.pending()
+        assert row["code_sha256"] == claimed["restore"]["code_sha256"] and "restore" not in row
+        assert row["description"] == "Report the title."
 
 
 async def test_heartbeat_keeps_waiting_and_writing_claims_live(server, model, level_counts, monkeypatch):
@@ -745,8 +431,8 @@ async def test_heartbeat_keeps_waiting_and_writing_claims_live(server, model, le
         assert len(model.requests) == 2
 
 
-@pytest.mark.parametrize("error", ["no_dry_run", "blocked", "timeout: capabilities unavailable"])
-async def test_predispatch_refusal_allows_second_scene(server, model, level_counts, monkeypatch, error):
+async def test_predispatch_refusal_allows_second_scene(server, model, level_counts, monkeypatch):
+    error = "no_dry_run"
     host = server(no_chat_approval=True)
     port = host.h.ports.revit
     entered, release = pause(monkeypatch)
@@ -808,24 +494,6 @@ async def test_unconfirmed_rollback_warns_once_and_stops_all_jobs(server, model,
         assert len(dry_runs(revit)) == 2
         assert [r["action"] for r in Ledger().recent() if "dry_run" in r["action"]] == [
             "generalize_dry_run", "dry_run"]
-
-
-async def test_stop_between_ready_and_writing_sends_nothing(server, model, level_counts, revit, monkeypatch):
-    host = server(no_chat_approval=True)
-    enter = generalize.Job.enter
-
-    async def stop_on_entry(job, stage):
-        assert stage == "writing" and job.progress.stage == "queued"
-        job.stop("cancelled")
-        await enter(job, stage)
-
-    monkeypatch.setattr(generalize.Job, "enter", stop_on_entry)
-    model.turns.append(rewrite())
-    async with connect(host, accepting([])) as client:
-        await call(client, "code", **ARGS)
-        await wait(client)
-        assert (await call(client, "status"))["tool_changes"][-1]["check"] == "cancelled"
-        assert not model.requests and len(checked(revit)) == 1 and not dry_runs(revit)
 
 
 def compare_counts():

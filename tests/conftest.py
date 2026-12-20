@@ -1,5 +1,6 @@
 import asyncio
 import copy
+import json
 import os
 import sys
 
@@ -182,3 +183,36 @@ def individual_entries(monkeypatch):
     """Exercise the per-entry gate when a template cannot become an element method."""
     from revit_harness import element_source
     monkeypatch.setattr(element_source, "from_pack", lambda pack, builtin: None)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _cache_schema_and_template_checks():
+    """Cache pure checks by complete input. Validate every reply and reread each pack on every load."""
+    from jsonschema import Draft202012Validator
+    from revit_bridge.capabilities import store
+
+    schemas, templates = set(), {}
+    check = Draft202012Validator.check_schema
+    slots = store.template_slots
+
+    def check_schema(cls, schema, *args, **kwargs):
+        if args or kwargs or cls is not Draft202012Validator:
+            return check(schema, *args, **kwargs)
+        key = json.dumps(schema)
+        if key not in schemas:
+            check(schema)
+            schemas.add(key)
+
+    def template_slots(code, declared):
+        try:
+            key = code, json.dumps(declared)
+        except TypeError:
+            return slots(code, declared)
+        if key not in templates:
+            templates[key] = slots(code, declared)
+        return copy.deepcopy(templates[key])
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(Draft202012Validator, "check_schema", classmethod(check_schema))
+        patch.setattr(store, "template_slots", template_slots)
+        yield

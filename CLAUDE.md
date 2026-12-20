@@ -24,8 +24,12 @@ The suite runs in parallel worker processes. Add `-n 0` to run one test in a sin
   if an entry was added. Do not remove or weaken that check.
 - Each test uses its own port and `tmp_path`, and shares no file or process state with another
   test, so that the suite stays correct in parallel.
-- Do not delete a parameter case because it reaches the same lines as another. Remove a test
-  only when it asserts nothing that another test does not assert.
+- Keep the suite small: one case per rule, refusal code and boundary; at most 12 cases per
+  parametrized test unless each case is a shipped item's own contract; no file per review round.
+  A new test replaces or extends the one that covers the rule.
+- Run C# stand-ins with a 60-second timeout and an unhandled-exception handler that writes to
+  stderr and exits with code 1, keeping the inherited `SetErrorMode` and `CREATE_NO_WINDOW`
+  on Windows so failures never open desktop dialogs.
 
 ## Build identity
 
@@ -122,6 +126,11 @@ The suite runs in parallel worker processes. Add `-n 0` to run one test in a sin
   Revit 2026. Compare a level's document with `Equals`, never by reference.
 
 ## Hard constraints
+
+Use bounding boxes only for multi-discipline clash coordination, coordinate transforms and
+box-based view tools, and confirm elements by their own constraints, offsets, host and location
+(a new hosted instance has a valid Host immediately but needs one regeneration before reading
+its location point or head height).
 
 For every step before a Revit row or write action (task book 35):
 

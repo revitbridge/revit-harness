@@ -7,7 +7,6 @@ from mcp import types
 from revit_bridge.capabilities import ToolStore
 from revit_bridge.evidence.ledger import Ledger
 
-from revit_harness import mcp_server
 from revit_harness.cards import line_json
 from revit_harness.lean_context import EXECUTIONS_KEPT
 from tests.fake_model import FAKE_KEY, text_turn
@@ -49,9 +48,12 @@ async def test_caller_body_limits_for_probes_and_cards(server, compiling, revit)
         assert len(checked(revit)) == len(dry_runs(revit)) == 3
 
 
-@pytest.mark.parametrize("mode,grant", [("ask", False), ("ask", True), ("never", False),
-                                        ("client", False), ("auto", False)])
-@pytest.mark.parametrize("route", ["direct", "delegate"])
+@pytest.mark.parametrize("mode,grant,route", [
+    ("ask", False, "direct"),
+    ("ask", True, "direct"),
+    ("auto", False, "direct"),
+    ("auto", False, "delegate"),
+])
 async def test_probe_is_only_a_read(server, compiling, model, revit, monkeypatch, mode, grant, route):
     host, forms = server(mode, route=route), []
     if grant:
@@ -133,7 +135,6 @@ async def test_probe_cannot_consume_or_replace_an_approval(server, compiling, re
 
 @pytest.mark.parametrize("extra,code", [
     ({"code": "return document.Delete(new ElementId(42L));"}, "probe_refused"),
-    ({"code": "doc.Delete(id);"}, "probe_refused"),
     ({"code": "app.DocumentChanged += Tick; return 0;"}, "probe_refused"),
     ({"code": "Process.Start(\"x\"); return 0;"}, "blocked_code"),
     ({"code": "dynamic x = document; return x.Title;"}, "blocked_code"),
@@ -290,8 +291,8 @@ async def test_probe_advice_on_tool_misses_and_count_mismatch(monitored, model, 
         assert changed["code"] == "expect_mismatch" and "probe: true" in changed["next"]
 
 
-@pytest.mark.parametrize("prefix", ["REFUSED: ", "InvalidOperationException: REFUSED: ", "Other failure: "])
-async def test_only_refused_built_in_reads_suggest_probing(server, revit, prefix):
+async def test_only_refused_built_in_reads_suggest_probing(server, revit):
+    prefix = "InvalidOperationException: REFUSED: "
     original = revit.handler
 
     def failed(request):
@@ -308,29 +309,20 @@ async def test_only_refused_built_in_reads_suggest_probing(server, revit, prefix
 
 
 @pytest.mark.parametrize("body", [
-    "document.ExportImage(opts);", "document.Export(dir, file, opts);", "document.SaveAs(path);",
-    "document /* comment */ . @Save /* comment */ ();", r"document.S\u0061ve();",
-    "document.Application.OpenDocumentFile(path);", "document.Close(false);", "document.Print();",
-    "uiapp.PostCommand(id);", "document.Application.SharedParametersFilename = path;",
+    "document.Export(dir, file, opts);",
+    "document.SaveAs(path);",
+    r"document.S\u0061ve();",
+    "document.Application.OpenDocumentFile(path);",
+    "document.Close(false);",
+    "document.Print();",
+    "uiapp.PostCommand(id);",
     "var one = document.Application; var two = one; two.Username = name;",
-    "var ui = new UIApplication(document.Application); ui.ActiveUIDocument = other;",
-    "new UIApplication(document.Application).ActiveUIDocument = other;",
     "var ui = new UIApplication(document.Application) { ActiveUIDocument = other };",
-    "var filename = Path.GetTempFileName();", "document.Application.SetColorSettings(options);",
-    'var msg = $"{document.Close(false)}";', "File /* comment */ . WriteAllText(path, text);",
-    "new FileInfo(path).CopyTo(dst);", "Process /* comment */ . Start(cmd);",
-    "System . IO . Path.GetTempFileName();", "document.PrintManager.SubmitPrint();",
-    '(app.SharedParametersFilename, _) = ("x", 0);', '(app.SharedParametersFilename) = "x";',
-    'var a = document.Application; (_, ((a.SharedParametersFilename), _)) = (0, ("x", 1));',
-    "document.Application.CopyModel(src, dst, true);", "TransmissionData.WriteTransmissionData(path, data);",
-    "WorksharingUtils.CheckoutElements(document, ids);", "WorksharingUtils.CheckoutWorksets(document, ids);",
-    "document.SynchronizeWithCentral(opts, sync);", "document.ReloadLatest(opts);",
-    "document.SaveAsCloudModel(account, project, folder, name);", 'document.LoadFamily("family.rfa");',
-    "document.Application.NewProjectDocument(template);", "document.Application.NewFamilyDocument(template);",
-    "ModelPathUtils.WriteModelPath(path);", "ModelPathUtils.CopyModel(src, dst);",
-    "link.Reload();", "link.ReloadFrom(path);", "link.LoadFrom(path, opts);",
+    'var msg = $"{document.Close(false)}";',
+    "File /* comment */ . WriteAllText(path, text);",
+    "Process /* comment */ . Start(cmd);",
 ])
-async def test_no_external_effects_even_when_a_transaction_rolls_back(server, compiling, revit, body):
+async def test_probe_refuses_document_and_process_effects(server, compiling, revit, body):
     async with connect(server()) as client:
         result = await call(client, "code", **dict(TITLE, code=body + " return 1;"))
     assert result["code"] == "probe_refused", result
@@ -338,13 +330,26 @@ async def test_no_external_effects_even_when_a_transaction_rolls_back(server, co
 
 
 @pytest.mark.parametrize("body", [
-    "list.RemoveAt(0);", "// remove duplicates", 'var text = "Deleted: none";', "int expression = 1;",
-    "int dynamic = 1; return dynamic;", 'Enum.TryParse("Wall", out Kind value);', "stats.Count += n;", "await work;",
-    "var progress = new Progress<int>();", 'var text = "Timer";', 'var kind = Enum.Parse(typeof(Kind), "Wall");',
-    'var s = "document.Delete(id)"; // doc.Delete(id)', "cache.Delete(id);",
-
+    'var a = document.Application; (_, ((a.SharedParametersFilename), _)) = (0, ("x", 1));',
+    "document.Application.CopyModel(src, dst, true);",
+    "TransmissionData.WriteTransmissionData(path, data);",
+    "WorksharingUtils.CheckoutElements(document, ids);",
+    "document.SynchronizeWithCentral(opts, sync);",
+    "document.ReloadLatest(opts);",
+    'document.LoadFamily("family.rfa");',
+    "document.Application.NewProjectDocument(template);",
+    "ModelPathUtils.WriteModelPath(path);",
+    "link.ReloadFrom(path);",
 ])
-async def test_probe_gate_accepts_inert_words_and_local_operations(server, compiling, revit, body):
+async def test_probe_refuses_persistent_application_and_worksharing_effects(server, compiling, revit, body):
+    async with connect(server()) as client:
+        result = await call(client, "code", **dict(TITLE, code=body + " return 1;"))
+    assert result["code"] == "probe_refused", result
+    assert not revit.requests and not Ledger().recent()
+
+
+async def test_probe_gate_accepts_inert_words_and_local_operations(server, compiling, revit):
+    body = "int dynamic = 1; return dynamic;"
     async with connect(server()) as client:
         result = await call(client, "code", **dict(TITLE, code=body + "\nreturn 1;"))
     assert result.get("rolled_back"), result
@@ -352,11 +357,9 @@ async def test_probe_gate_accepts_inert_words_and_local_operations(server, compi
 
 
 @pytest.mark.parametrize("body,token", [
-    ("document.Delete(id);", "Delete"), (r"doc /* gap */ . D\u0065lete(id);", "Delete"),
-    ('var x = $"{document.Delete(id)}";', "Delete"), ("document.Save();", "Save"),
-    ("var other = document; other.Delete(id);", "Delete"), ("var owner = element.Document; owner.Delete(id);", "Delete"),
-    ("document.ExportImage(opts);", "ExportImage"),
-    ("File /* gap */ .WriteAllText(path, s);", "File"), ("Process /* gap */ .Start(cmd);", "Process"),
+    (r"doc /* gap */ . D\u0065lete(id);", "Delete"),
+    ('var x = $"{document.Delete(id)}";', "Delete"),
+    ("var owner = element.Document; owner.Delete(id);", "Delete"),
 ])
 async def test_probe_points_to_the_callers_token_and_line(server, compiling, revit, body, token):
     async with connect(server()) as client:

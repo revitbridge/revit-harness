@@ -8,11 +8,13 @@ var created = result.GetProperty("created").EnumerateArray().Select(c => doc.Get
 void Expect(bool ok, string what) { if (!ok) throw new Exception(what + " | " + result.ToString()); }
 // CHECKS
 
+// SHARED
 static class Runner {
     public static object Execute(Document document, object[] parameters) {
         // BODY
     }
 }
+// SHARED
 record ElementId(long Value);
 enum BuiltInCategory { INVALID = -1, OST_Materials = 1, OST_Doors = 2, OST_Walls = 3, OST_Floors = 4 }
 enum BuiltInParameter { INVALID = -1, ALL_MODEL_DESCRIPTION, FAMILY_ROUGH_WIDTH_PARAM }

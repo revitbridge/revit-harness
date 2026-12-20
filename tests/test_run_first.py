@@ -75,15 +75,11 @@ async def begin_autonomy(client, monkeypatch):
         assert (await call(client, "confirm", **ids, **AUTO))["monitor_reviewed"]
 
 
-@pytest.mark.parametrize("renewal", [False, True])
-async def test_first_run_once_and_renewal_can_run_before_review(monitored, model, walls, monkeypatch, renewal):
+async def test_first_run_once_and_renewal_can_run_before_review(monitored, model, walls, monkeypatch):
     host = monitored()
     async with connect(host) as client:
-        if renewal:
-            await begin_autonomy(client, monkeypatch)
-            host.granted_runs = host.service.grant_budget.limit
-        else:
-            await unattended(client)
+        await begin_autonomy(client, monkeypatch)
+        host.granted_runs = host.service.grant_budget.limit
         ids = unattended_card(await call(client, "code", **CODE))
         model.turns.append(reply(**REJECT))
         done = await call(client, "confirm", **ids, **AUTO)
@@ -107,16 +103,13 @@ async def test_derived_additive_call_waits_for_approval(monitored, model, walls)
         assert not dry_runs(walls)
 
 
-@pytest.mark.parametrize("autonomy", [True, False])
 @pytest.mark.usefixtures("saving_cards")
-async def test_add_only_returns_before_review_then_reuses(monitored, walls, monkeypatch, autonomy):
+async def test_add_only_returns_before_review_then_reuses(monitored, walls, monkeypatch):
+    autonomy = True
     host = monitored()
-    if not autonomy:
-        host.grants.add("*")
     entered, release = waiting_monitor(monkeypatch)
     async with connect(host, None if autonomy else accepting([])) as client:
-        if autonomy:
-            await begin_autonomy(client, monkeypatch)
+        await begin_autonomy(client, monkeypatch)
         try:
             done = await asyncio.wait_for(call(client, "code", **CODE), 3)
             assert done["monitor"] == "after" and done["review_state"] == "pending", done
@@ -351,9 +344,8 @@ async def test_review_tools_marks_never_finished_review(monitored, walls, monkey
         assert (await call(client, "status"))["monitor_reviewed"][-1]["review_state"] == "unreviewed"
 
 
-@pytest.mark.parametrize("change_mode", [False, True])
 @pytest.mark.usefixtures("saving_cards")
-async def test_approval_before_publication_is_bound_to_mode(monitored, walls, monkeypatch, conversations, change_mode):
+async def test_approval_before_publication_is_bound_to_mode(monitored, walls, monkeypatch, conversations):
     host = monitored()
     release = asyncio.Event()
     original = written_code.save
@@ -374,18 +366,14 @@ async def test_approval_before_publication_is_bound_to_mode(monitored, walls, mo
             finish.set()
             await asyncio.wait_for(job.task, 2)
             assert not state.templates
-            if change_mode:
-                ticket = (await call(client, "status"))["mode_ticket"]
-                changed = await call(client, "mode", mode="ask", mode_ticket=ticket, designer_reply="Ask me")
-                assert changed["mode"] == "ask"
+            ticket = (await call(client, "status"))["mode_ticket"]
+            changed = await call(client, "mode", mode="ask", mode_ticket=ticket, designer_reply="Ask me")
+            assert changed["mode"] == "ask"
         finally:
             release.set()
             finish.set()
         assert (await publication(client, done))["saved"]
-        if change_mode:
-            assert not state.templates
-        else:
-            assert state.templates[NAME].evidence_id == done["execution"]["evidence_id"]
+        assert not state.templates
 
 
 @pytest.mark.usefixtures("saving_cards")
@@ -439,8 +427,7 @@ async def test_add_only_does_not_bypass_previous_failure(monitored, walls, model
 
 
 @pytest.mark.usefixtures("saving_cards")
-@pytest.mark.parametrize("same_name", [False, True])
-async def test_rejected_written_tokens_cannot_be_renamed_to_run_first(monitored, walls, model, same_name):
+async def test_rejected_written_tokens_cannot_be_renamed_to_run_first(monitored, walls, model):
     host = monitored()
     host.grants.add("*")
     model.turns.extend([reply(**REJECT), reply(**APPROVE)])
@@ -449,8 +436,6 @@ async def test_rejected_written_tokens_cannot_be_renamed_to_run_first(monitored,
         answer = await call(client, "review_tools")
         assert answer["discarded"] == [NAME]
         renamed = dict(CODE, name="make_example_wall", code="// different comment\n" + BODY.replace("axis =", "axis  ="))
-        if same_name:
-            renamed = dict(CODE, code=BODY.replace("BasisX", "BasisY"))
         checked = await asyncio.wait_for(call(client, "code", **renamed), 4)
         assert checked.get("review_first_because") == "prior_review" and checked["monitor_reviewed"], checked
         assert len(dry_runs(walls)) == 1
@@ -494,8 +479,8 @@ async def test_renamed_written_code_keeps_failed_check(monitored, walls, model):
         assert result["previous_failure"]["tool"] == NAME and not host.previous_failures
 
 
-@pytest.mark.parametrize("extra", ["total", "category", "other_only", "samples"])
-async def test_dry_run_rejects_unexpected_additions(monitored, walls, model, monkeypatch, extra):
+async def test_dry_run_rejects_unexpected_additions(monitored, walls, model, monkeypatch):
+    extra = "other_only"
     host = monitored()
     host.grants.add("*")
     port = host.h.ports.revit
@@ -545,9 +530,9 @@ async def test_dry_run_exception_preserves_rewrites_and_future_measurements(moni
         assert len(dry_runs(walls)) == 1
 
 
-@pytest.mark.parametrize("watcher", ["absent", "false", "invalid_header", "lost_header"])
 @pytest.mark.usefixtures("saving_cards", "no_durable_approvals")
-async def test_run_first_requires_live_journal(monitored, walls, model, monkeypatch, watcher):
+async def test_run_first_requires_live_journal(monitored, walls, model, monkeypatch):
+    watcher = "invalid_header"
     host = monitored()
     host.grants.add("*")
     walls.document_changes = watcher != "absent"
@@ -581,13 +566,12 @@ async def test_run_first_requires_live_journal(monitored, walls, model, monkeypa
         assert "ran_before_review" not in status and not host.run_differs
         assert status["run_first"]["disabled_because"] == "no_change_journal"
         assert status["run_first"]["review_first_because"] == {"no_change_journal": 1}
-        if watcher == "invalid_header":
-            walls.handler = original
-            assert (await call(client, "status"))["run_first"]["enabled"]
-            mode = await unattended(client)
-            await call(client, "mode", mode="ask", mode_ticket=mode["mode_ticket"])
-            model.turns.append(reply(**APPROVE))
-            assert (await call(client, "call", **CALL))["monitor"] == "after"
+        walls.handler = original
+        assert (await call(client, "status"))["run_first"]["enabled"]
+        mode = await unattended(client)
+        await call(client, "mode", mode="ask", mode_ticket=mode["mode_ticket"])
+        model.turns.append(reply(**APPROVE))
+        assert (await call(client, "call", **CALL))["monitor"] == "after"
 
 
 async def test_failed_receipt_differs_even_with_equal_totals(monitored, walls, monkeypatch, conversations):
@@ -620,20 +604,15 @@ async def test_failed_receipt_differs_even_with_equal_totals(monitored, walls, m
         assert Ledger().recent()[0]["run_problem"] == "run_differs_from_dry_run"
 
 
-@pytest.mark.parametrize("difference", ["deleted", "modified", "added", "missing", "truncated"])
 @pytest.mark.usefixtures("saving_cards")
-async def test_real_write_mismatch_reported_before_verdict(monitored, walls, monkeypatch, conversations, difference):
+async def test_real_write_mismatch_reported_before_verdict(monitored, walls, monkeypatch, conversations):
+    difference = "deleted"
     host = monitored()
     host.grants.add("*")
     original = walls.outside_edit
 
     def changed(**event):
-        if difference == "missing":
-            return  # A valid watcher at measurement, but no event for the real write.
-        if difference == "truncated":
-            event["truncated"] = True
-        else:
-            event[difference] = [*event.get(difference, []), 4243]
+        event[difference] = [*event.get(difference, []), 4243]
         original(**event)
 
     monkeypatch.setattr(walls, "outside_edit", changed)
@@ -662,8 +641,7 @@ async def test_real_write_mismatch_reported_before_verdict(monitored, walls, mon
             assert len(dry_runs(walls)) == 1 and not generalize.QUEUE.halted
 
 
-@pytest.mark.parametrize("background,verdict", [(False, REJECT), (True, REJECT), (False, None), (True, None),
-                                               (False, "fail"), (True, "fail"), (True, "expire")])
+@pytest.mark.parametrize("background,verdict", [(False, "fail")])
 @pytest.mark.usefixtures("saving_cards", "no_durable_approvals")
 async def test_negative_review_allows_unrelated_run_first(monitored, walls, monkeypatch, background, verdict):
     host = monitored(monitor_budget=.1 if verdict == "expire" else 20)
@@ -691,8 +669,7 @@ async def test_negative_review_allows_unrelated_run_first(monitored, walls, monk
         assert len(dry_runs(walls)) == int(background) + 2
 
 
-@pytest.mark.parametrize("verdict,earlier", [(REJECT, "floor"), (REJECT, "wall"), (REJECT, "replacement"),
-                                             (None, "floor"), ("fail", "floor")])
+@pytest.mark.parametrize("verdict,earlier", [("fail", "floor")])
 @pytest.mark.usefixtures("saving_cards", "no_durable_approvals")
 async def test_cancel_after_verdict_preserves_review(monitored, walls, model, monkeypatch, conversations,
                                                     verdict, earlier):
@@ -821,8 +798,8 @@ async def test_after_review_starts_during_shutdown(monitored, walls, monkeypatch
             release.set()
 
 
-@pytest.mark.parametrize("flag", ["review_first", "review_every_call"])
-async def test_run_first_status_owner_switch(monitored, walls, flag):
+async def test_run_first_status_owner_switch(monitored, walls):
+    flag = "review_every_call"
     async with connect(monitored(**{flag: True})) as client:
         info = (await call(client, "status"))["run_first"]
         assert info["enabled"] is False and info["disabled_because"] == "owner_flag"

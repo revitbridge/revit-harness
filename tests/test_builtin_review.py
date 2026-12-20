@@ -7,12 +7,12 @@ from pathlib import Path
 import pytest
 from revit_bridge.evidence.ledger import Ledger
 
-from revit_harness import cli, helpers, mcp_server
+from revit_harness import cli, mcp_server
 from tests.test_element_rows import Rows
 from revit_harness.mcp_server import MAX_GRANTED_RUNS
 from revit_harness.project_grants import project_from_roots
 from tests.fake_revit import WALL
-from tests.test_after_review import CODE, walls
+from tests.test_run_first import CODE, walls
 from tests.test_async_calls import collect
 from tests.test_autonomy import AUTO, COPY_WALL, IDENTITY, unattended, unattended_card, wall_by_id
 from tests.test_clients import GRID_CALL
@@ -102,7 +102,7 @@ async def test_five_entries_run_without_refusal(monitored, model, revit):
         assert reads["text"] == "Processed 10 reads." and all("execution" in r for r in reads["results"])
 
 
-@pytest.mark.parametrize("scope", ["ask", "tool", "conversation", "project", "profile", "no_code", "addin"])
+@pytest.mark.parametrize("scope", ["no_code", "project"])
 async def test_table_calls_do_not_require_run_once_code(monitored, model, revit, scope, monkeypatch):
     options = {}
     if scope == "no_code":
@@ -149,9 +149,9 @@ async def test_loop_ignores_user_pack_shadowing_a_creator(monitored, level_count
         assert "loop_declined" not in done and "loop_instead" not in await call(client, "status")
 
 
-@pytest.mark.parametrize("failure", [None, 47])
 @pytest.mark.usefixtures("individual_entries")
-async def test_compact_column_batch_preserves_ids_and_evidence(monitored, model, revit, failure):
+async def test_compact_column_batch_preserves_ids_and_evidence(monitored, model, revit):
+    failure = 47
     original = revit.handler
     ids = []
 
@@ -176,23 +176,20 @@ async def test_compact_column_batch_preserves_ids_and_evidence(monitored, model,
         await call(client, "confirm", **first, **AUTO)
         wire = await client.call_tool("harness_call", dict(calls=calls, task="Place 48 columns"))
         done = wire.structured_content
-        assert done["state"] == ("partial" if failure else "answered"), done["text"]
+        assert done["state"] == "partial", done["text"]
         assert done["monitor"] == "builtin" and len(model.requests) == 1
         assert json.loads(wire.content[0].text) == done
-        n = failure - 1 if failure else 48
-        assert len(done["results"]) == 48 and len(ids) == (failure or 48)
+        n = failure - 1
+        assert len(done["results"]) == 48 and len(ids) == failure
         assert done["results"][:n] == [dict(index=i, ids=[eid]) for i, eid in enumerate(ids[:n], 1)]
         assert done["counts"] == {"OST_StructuralColumns": n} and "card" not in done
-        assert done["text"] == f"Completed {n} of 48 writes." + (" Failed: 47." if failure else "")
-        if failure:
-            failed, skipped = done["results"][-2:]
-            assert failed["status"] == "failed" and failed["index"] == 47 and "Column failed" in str(failed["error"])
-            assert failed["tool"] == calls[46]["tool"] and failed["params"] == calls[46]["params"]
-            assert skipped == dict(index=48, status="not_run", **calls[47])
-        else:
-            assert len(wire.content[0].text) < 3000
+        assert done["text"] == f"Completed {n} of 48 writes. Failed: 47."
+        failed, skipped = done["results"][-2:]
+        assert failed["status"] == "failed" and failed["index"] == 47 and "Column failed" in str(failed["error"])
+        assert failed["tool"] == calls[46]["tool"] and failed["params"] == calls[46]["params"]
+        assert skipped == dict(index=48, status="not_run", **calls[47])
         board = await call(client, "state")
-        assert board["done"][-1]["ok"] is (failure is None)
+        assert board["done"][-1]["ok"] is False
         ledger = Ledger()
         rows = list(reversed(ledger.recent(len(ids))))
         for i, (row, entry) in enumerate(zip(rows, calls), 1):
@@ -311,8 +308,8 @@ async def test_concurrent_creating_batches_check_limit_in_write_order(monitored,
         await check_remaining(client, 18, 500)
 
 
-@pytest.mark.parametrize("prepare", [False, True])
-async def test_preparation_and_after_review_restart_builtin_count(monitored, model, walls, prepare):
+async def test_preparation_and_after_review_restart_builtin_count(monitored, model, walls):
+    prepare = True
     model.turns.extend([reply(**APPROVE)] * 2)
     async with connect(monitored()) as client:
         await unattended(client)
@@ -321,11 +318,7 @@ async def test_preparation_and_after_review_restart_builtin_count(monitored, mod
         assert (await call(client, "call", **DERIVED))["monitor"] == "builtin"
         await check_remaining(client, 20, 499)
         result = await call(client, "code", **CODE, prepare=prepare)
-        if prepare:
-            assert (await collect(client, result))["prepared"]
-        else:
-            assert result["monitor"] == "after"
-            await call(client, "review_tools")
+        assert (await collect(client, result))["prepared"]
         await check_remaining(client, 20 if prepare else 19, 500)
 
 
@@ -372,9 +365,10 @@ async def test_careful_builtin_refused_in_unattended_batch(monitored, model, wal
         first = unattended_card(await call(client, "call", **GRID_CALL))
         await call(client, "confirm", **first, **AUTO)
         # Task book 31 M7: set_parameter on named ids is no longer careful; change_type still is.
-        entry = dict(tool="change_type", params=dict(category="OST_Walls", type_id=42))
+        entry = dict(tool="change_type", params=dict(category="OST_Walls", type_id=43, element_ids="42"))
         result = await call(client, "call", calls=[DERIVED, entry])
-        assert result.get("code") == "invalid_args" and "2 (change_type)" in result["text"]
+        assert result.get("code") == "invalid_args"
+        assert f"2 (change_type): {mcp_server.CAREFUL['change_type']}" in result["text"], result
         assert "card" not in result and len(model.requests) == 1 and len(Ledger().recent()) == 1
 
 

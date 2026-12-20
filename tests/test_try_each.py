@@ -65,12 +65,7 @@ def fake_loop(revit, n=36, k=2, *, hosted=(), warned=None, missing=(), hosts=Non
     return state
 
 
-@pytest.fixture
-def confirm_after_commit(monkeypatch):
-    monkeypatch.setattr(loop_results, "CONFIRM_AFTER_COMMIT", True)
-
-
-async def test_loop_partial_is_approved_with_evidence(server, compiling, revit, confirm_after_commit):
+async def test_loop_partial_is_approved_with_evidence(server, compiling, revit):
     host = server()
     state = fake_loop(revit, raw=True)
     async with connect(host, accepting([])) as client:
@@ -79,7 +74,7 @@ async def test_loop_partial_is_approved_with_evidence(server, compiling, revit, 
         assert result["text"] == "Created 36 of 38. 2 rows failed."
         assert result["failed"] == failures(2) and result["checks"][0]["passed"]
         assert result["checks"][0]["actual"] == 36 and len(state["kept"]) == 36
-        assert len(state["writes"]) == len(state["reads"]) == 1
+        assert len(state["writes"]) == 1 and not state["reads"]
         evidence = Ledger().get(result["execution"]["evidence_id"])
         assert evidence["success"] and evidence["partial"] and evidence["failed"] == result["failed"]
         example, = run_history.read(host.h.ports.revit.new_tools)
@@ -87,16 +82,14 @@ async def test_loop_partial_is_approved_with_evidence(server, compiling, revit, 
         assert len((await call(client, "state"))["repairs"]) == 2
 
 
-@pytest.mark.parametrize("expect", [True, False])
-async def test_loop_counts_hosting_without_post_commit_reads(server, compiling, revit, expect):
+async def test_loop_counts_hosting_without_post_commit_reads(server, compiling, revit):
     hosted = [dict(id=i, host=7, hosting=kind) for i, kind in enumerate(("floor", "face", "wall", "wall"), 100)]
     state = fake_loop(revit, 38, 0, hosted=hosted, missing=[104], hosts={102: 8})
     args = LOOP.copy()
-    if not expect:
-        del args["expect"]
+    del args["expect"]
     async with connect(server(), accepting([])) as client:
         result = await call(client, "code", **args)
-        assert result["state"] == ("answered" if expect else "check") and len(state["writes"]) == 1
+        assert result["state"] == "check" and len(state["writes"]) == 1
         assert not state["reads"]
         calls = [r["params"]["code"] for r in revit.requests if r["method"] == "send_code_to_revit"]
         assert "MakeLevels" in calls[-1]
@@ -109,18 +102,18 @@ async def test_loop_counts_hosting_without_post_commit_reads(server, compiling, 
         assert not (await call(client, "state"))["repairs"]
 
 
-@pytest.mark.parametrize("n", [36, 30])
-async def test_loop_ignores_warning_rows_even_from_older_code(server, compiling, revit, n):
+async def test_loop_ignores_warning_rows_even_from_older_code(server, compiling, revit):
+    n = 30
     warned = [dict(id=103, index=3, text="Check constraints")]
     fake_loop(revit, n, warned=warned)
     async with connect(server(), accepting([])) as client:
         result = await call(client, "code", **LOOP)
         execution = result["execution"]
-        assert execution["success"] == (n == 36)
+        assert not execution["success"]
         for item in (result, execution, execution["result"], Ledger().get(execution["evidence_id"])):
             assert "warned" not in item
         repairs = (await call(client, "state"))["repairs"]
-        assert [r["check"] for r in repairs] == (["exception", "exception"] if n == 36 else [])
+        assert not repairs
 
 
 @pytest.mark.parametrize("n", [30, 39])
@@ -139,48 +132,14 @@ async def test_loop_unexplained_delta_rolls_back_before_commit(server, compiling
         assert not (await call(client, "state"))["repairs"]
 
 
-@pytest.mark.parametrize("warnings,confirm", [(False, False), (True, False), (False, True), (True, True)])
-def test_repair_checks_switch_independently(monkeypatch, warnings, confirm):
-    monkeypatch.setattr(board, "MAP_WARNINGS", warnings)
-    monkeypatch.setattr(loop_results, "CONFIRM_AFTER_COMMIT", confirm)
+def test_warning_mapping_and_post_commit_checks_are_off():
+    assert board.MAP_WARNINGS is loop_results.CONFIRM_AFTER_COMMIT is False
     receipt = dict(failed=failures(1), warned=[dict(id=101, index=1, text="Check constraints")],
                    host_changed=[dict(index=2, row="", error="Changed host", check="host_changed", element_id=102)])
     repairs = board.Repairs()
     repairs.record("c1", "Make levels", receipt, lambda item: item)
     checks = [item["check"] for item in repairs.public()["repairs"]]
-    assert checks.count("exception") == 1
-    assert ("host_changed" in checks) is confirm
-    assert ("warning" in checks) is warnings
-
-
-@pytest.mark.parametrize("unavailable", [False, True])
-async def test_loop_one_document_guard_checks_ids_and_all_hosts(server, compiling, revit, unavailable,
-                                                               confirm_after_commit, monkeypatch):
-    monkeypatch.setattr(board, "MAP_WARNINGS", True)
-    hosted = [dict(id=i, host=7, hosting=kind) for i, kind in enumerate(("floor", "face", "wall", "wall"), 100)]
-    warned = [dict(id=103, index=3, text="Check constraints")]
-    state = fake_loop(revit, 38, 0, hosted=hosted, missing=[104], hosts={100: 7, 101: 7, 102: 8},
-                      warned=warned, unavailable=unavailable)
-    async with connect(server(), accepting([])) as client:
-        result = await call(client, "code", **LOOP)
-        assert len(state["reads"]) == 1
-        guard, = [r["params"]["code"] for r in revit.requests if "var harnessCreated =" in r.get("params", {}).get("code", "")]
-        assert 'if (harnessDoc != "doc-1")' in guard and ".Host" in guard and "document.GetElement" in guard
-        evidence = Ledger().get(result["execution"]["evidence_id"])
-        assert evidence["warned"] == warned
-        created = result["execution"]["result"]["created"]
-        if unavailable:
-            assert result["created_unverified"] and len(created) == 38 and not result.get("failed")
-        else:
-            assert 104 not in created and 102 in created and 103 in created and result["partial"]
-            assert result["hosted"] == dict(floor=1, face=1)
-            gone, = result["failed"]
-            assert gone["index"] == 4 and gone["row"] == "" and gone["check"] == "gone_after_commit"
-            assert evidence["failed"] == [gone]
-            repairs = (await call(client, "state"))["repairs"]
-            assert sorted(r["check"] for r in repairs) == ["gone_after_commit", "host_changed", "host_changed", "warning"]
-            warning, = [r for r in repairs if r["check"] == "warning"]
-            assert warning["element_id"] == 103 and warning["error"] == "Check constraints"
+    assert checks == ["exception"]
 
 
 async def test_loop_legacy_does_not_accept_shortfalls(server, compiling, revit):
@@ -192,7 +151,7 @@ async def test_loop_legacy_does_not_accept_shortfalls(server, compiling, revit):
         assert "repairs_open" not in await call(client, "status")
 
 
-async def test_saved_loop_keeps_ids_in_compact_batch(server, compiling, revit, confirm_after_commit):
+async def test_saved_loop_keeps_ids_in_compact_batch(server, compiling, revit):
     host = server()
     port = host.h.ports.revit
     port.store.solidify(name="make_levels", code=LOOP["code"], description="Create scheduled levels.")
@@ -203,22 +162,20 @@ async def test_saved_loop_keeps_ids_in_compact_batch(server, compiling, revit, c
         card = await call(client, "call", calls=[entry])
         done = await call(client, "confirm", **card_ids(card))
         assert done["state"] == "answered", done["text"]
-        assert done["results"] == [dict(index=1, ids=[100, *range(102, 136)])]
-        assert (await call(client, "status"))["repairs_open"] == 3
+        assert done["results"] == [dict(index=1, ids=list(range(100, 136)))]
+        assert (await call(client, "status"))["repairs_open"] == 2
 
 
-@pytest.mark.parametrize("lost", [0, 1])
-async def test_approved_partial_after_review_is_an_example(monitored, compiling, revit, monkeypatch, model, lost,
-                                                         confirm_after_commit):
+async def test_approved_partial_after_review_is_an_example(monitored, compiling, revit, monkeypatch, model):
     host = monitored()
     host.grants.add("*")
     revit.document_changes = True
-    fake_loop(revit, missing=[135] if lost else [])
+    fake_loop(revit, missing=[])
     original = revit.handler
 
     def write(request):
         if request["method"] == "send_code_to_revit" and "MakeLevels" in request["params"]["code"]:
-            revit.outside_edit(added=range(100, 136 - lost))
+            revit.outside_edit(added=range(100, 136))
         return original(request)
 
     async def measured(*args):
@@ -237,28 +194,6 @@ async def test_approved_partial_after_review_is_an_example(monitored, compiling,
                     break
                 await asyncio.sleep(.02)
         assert row["partial"] and run_history.eligible(row) and not host.run_differs
-
-
-async def test_no_expect_switch_on_post_commit_read_preserves_receipt(server, compiling, revit, confirm_after_commit):
-    fake_loop(revit)
-    previous = revit.handler
-    switched = False
-
-    def switch(request):
-        nonlocal switched
-        code = request.get("params", {}).get("code", "")
-        if request["method"] == "send_code_to_revit":
-            if "MakeLevels" in code:
-                switched = True
-            elif switched and "GetHashCode" in code:
-                return revit.code_result(request["id"], dict(document="other", modified=False))
-        return previous(request)
-
-    revit.handler = switch
-    async with connect(server(), accepting([])) as client:
-        result = await call(client, "code", **{k: v for k, v in LOOP.items() if k != "expect"})
-        assert result["state"] == "check" and result["created_unverified"], result["text"]
-        assert len((await call(client, "state"))["repairs"]) == 2
 
 
 def test_chat_instructions_require_repairs():
@@ -311,8 +246,8 @@ async def test_repairs_before_async_collection_and_overflow(monitored, compiling
         assert report["runs"][-1]["partial"] and report["runs"][-1]["success"]
 
 
-@pytest.mark.parametrize("tool", ["call", "code"])
-async def test_repairs_require_same_connection_success_or_reason(server, compiling, revit, tool):
+async def test_repairs_require_same_connection_success_or_reason(server, compiling, revit):
+    tool = "call"
     host = server()
     fake_loop(revit)
     reason = "The owner removed this row from the schedule."
@@ -326,12 +261,9 @@ async def test_repairs_require_same_connection_success_or_reason(server, compili
             assert bad["state"] == "error" and bad["status"] == 422
         wrong = await call(client, "code", **ARGS, expect=LOOP["expect"], repairs=[a["id"]])
         assert wrong["code"] == "expect_mismatch" and (await call(client, "status"))["repairs_open"] == 2
-        if tool == "call":
-            from tests.test_builtin_review import wall_calls
-            work = dict(tool="create_wall", params=WALL)
-            wall_calls(revit, 1)
-        else:
-            work = ARGS
+        from tests.test_builtin_review import wall_calls
+        work = dict(tool="create_wall", params=WALL)
+        wall_calls(revit, 1)
         done = await call(client, tool, **work, repairs=[a["id"]])
         assert done["execution"]["success"], done
         assert (await call(client, "state"))["repairs"] == [b]

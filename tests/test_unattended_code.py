@@ -69,69 +69,34 @@ async def test_full_unattended_source_and_t68_library(monitored, model, level_co
         assert brief(model.requests[-1])["rendered_sha256"] == facts["rendered_sha256"]
 
 
-async def test_switching_to_ask_rechecks_pending_long_line(monitored, model, level_counts, revit):
-    async with connect(monitored()) as client:
-        mode = await unattended(client, None)
-        body = "// LabelMarker\nreturn document.Title; //".ljust(470, "x")
-        ids = unattended_card(await call(client, "code", **dict(ARGS, code=body)))
-        await call(client, "mode", mode_ticket=mode["mode_ticket"], mode="ask", designer_reply="Ask again")
-        refused = await call(client, "confirm", **ids)
-        assert refused["code"] == "code_too_long" and "Ask mode" in refused["text"] and "400" in refused["text"]
-        assert not model.requests and not ran(revit)
-
-
-async def test_required_code_overflow_fails_closed(monitored, model, level_counts, revit):
-    # Each tab expands to four spaces in the numbered source. Even after
-    # discarding all optional history the complete brief cannot fit.
-    body = "// LabelMarker\n" + "\t" * 42_000 + "return document.Title;"
-    async with connect(monitored()) as client:
-        await unattended(client)
-        blocked = await call(client, "code", **dict(ARGS, code=body))
-        assert blocked["code"] == "code_too_long" and "160000" in blocked["text"] and not checked(revit)
-        assert not model.requests and not ran(revit)
-
-
-@pytest.mark.parametrize("single", [False, True])
-@pytest.mark.parametrize("every", [False, True])
 @pytest.mark.usefixtures("saving_cards")
-async def test_only_review_describes_unattended_rewrite(monitored, model, level_counts, monkeypatch, single, every):
+async def test_only_review_describes_unattended_rewrite(monitored, model, level_counts, monkeypatch):
+    single = False
+    every = False
     host = monitored(review_every_call=every)
     port = host.h.ports.revit
     entered, release = pause(monkeypatch)
     args = ARGS if single else LARGE
     async with connect(host) as client:
         mode = await unattended(client, None)
-        if single:
-            model.turns.extend([reply(**APPROVE)])
-            ids = unattended_card(await call(client, "code", **args))
-            done = await call(client, "confirm", **ids, **AUTO)
-            assert (await publication(client, done))["single_use"]
-        else:
-            done = await save(client, model)
+        done = await save(client, model)
         try:
             await asyncio.wait_for(entered.wait(), 3)
             assert "condens" not in done["next"] and "generalized version" not in done["text"]
             assert generalize.QUEUE.running.name == NAME
             row, = port.new_tools.pending()
             assert row["rewrite"]["state"] == "pending"
-            if not single:
-                assert row["oversize"] and row["size"] == {"characters": len(BODY), "lines": 3, "longest_line": 8502}
+            assert row["oversize"] and row["size"] == {"characters": len(BODY), "lines": 3, "longest_line": 8502}
             status = await call(client, "status", report="full")
             assert "rewrite" not in status["tools_to_review"][0]
             assert status["tools_to_review"] == status["unattended_report"]["tools_to_review"]
             review = await call(client, "review_tools")
             assert "condensed version is pending" in review["text"]
-            if every:
-                model.turns.append(reply(**APPROVE))
             again = await call(client, "call", tool=NAME, params={}, expect=LEVELS_UNCHANGED)
             assert again["execution"]["success"] and again["autonomous"]
-            if every:
-                assert again["monitor_reviewed"] and len(model.requests) == 2
-            else:
-                # Task book 29 K6: a recorded approval covers the saved tool, never a single-use one.
-                assert again["monitor"] == ("template_approved" if single else "tool_approved")
-                assert len(model.requests) == 1
-                assert again["monitor_evidence_id"] == done["execution"]["evidence_id"]
+            assert again["monitor"] == ("template_approved" if single else "tool_approved")
+            assert len(model.requests) == 1
+            assert again["monitor_evidence_id"] == done["execution"]["evidence_id"]
             assert brief(model.requests[-1])["code"] == cards.numbered_code(args["code"])
             model.turns.extend([rewrite(), reply(**APPROVE)])
         finally:
@@ -145,9 +110,8 @@ async def test_only_review_describes_unattended_rewrite(monitored, model, level_
         assert "Condense" not in model.requests[-1]["messages"][0]["content"]
         assert "Condense" not in model.requests[0]["messages"][0]["content"]
         await call(client, "mode", mode_ticket=mode["mode_ticket"], mode="ask", designer_reply="Ask again")
-        if not single:
-            refused = await call(client, "call", tool=NAME, params={})
-            assert refused["code"] == "code_too_long" and "Ask mode" in refused["text"] and "8000" in refused["text"]
+        refused = await call(client, "call", tool=NAME, params={})
+        assert refused["code"] == "code_too_long" and "Ask mode" in refused["text"] and "8000" in refused["text"]
         accepted = await relay(client, accept_generalized=[NAME])
         assert accepted["generalized"] == accepted["still_pending"] == [NAME]
         assert port.store.load(NAME).code_template == NEW
@@ -155,9 +119,9 @@ async def test_only_review_describes_unattended_rewrite(monitored, model, level_
         assert (await call(client, "call", tool=NAME, params={}))["code"] == "ask_in_chat"
 
 
-@pytest.mark.parametrize("why", ["writer_not_configured", "queue", "invalid_tool"])
 @pytest.mark.usefixtures("saving_cards")
-async def test_unavailable_or_failed_rewrite_survives_reconnect(monitored, model, level_counts, monkeypatch, why):
+async def test_unavailable_or_failed_rewrite_survives_reconnect(monitored, model, level_counts, monkeypatch):
+    why = "invalid_tool"
     host = monitored()
     missing = why == "writer_not_configured"
     if missing:

@@ -3,7 +3,7 @@ version: 2
 group: loops
 status: experimental
 signature: "(List<Solid> slabs, string footprint, bool cutAtBottom, bool partialTop) PlanFootprint(Element e, Transform t, double z)"
-summary: "Experimental: compare a partial top with the mid-height section and report the larger footprint, sampling sections when no flat top exists."
+summary: "Experimental: compare a partial top with the mid-height section and report the larger footprint, sampling sections when no flat top exists, for outline and contact work, not to confirm a created element."
 returns: "Thin solids, footprint kind (top, partialTop, section or box), cutAtBottom and partialTop. A partial top is flagged even when the mid-height section is no larger."
 units: "Host elevation z in feet, extrusion 50 mm, area tolerance 1 square mm."
 tags: [walls, doors, openings, columns, footprint, plan, section, 剖面]

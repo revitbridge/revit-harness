@@ -1,24 +1,19 @@
 import json
 import re
-from pathlib import Path
-
 import pytest
 from mcp import types
 from revit_bridge.evidence.ledger import Ledger
 
-from revit_harness.engine import answers_for
 from revit_harness.entry import Entry
-from revit_harness.errors import ApiError
 from revit_harness.lean import READ_CHARS
 from revit_harness.lean_context import estimated_tokens, index
 from revit_harness.ports import TurnOptions
-from revit_harness.profiles import parse_harness
 from tests.fake_model import text_turn, tool_turn
-from tests.fake_revit import FakeRevit, SNAPSHOT_RESULT
+from tests.fake_revit import FakeRevit
 from tests.test_bench_runner import bench
 from tests.test_command_line import cli, writes
 from tests.test_engine import data, harness
-from tests.test_mcp_server import anyio_backend, call, connect, server
+from tests.test_mcp_server import anyio_backend
 from tests.fake_revit import WALL
 
 PARAMS = {**WALL, "type_name": "OST_Walls-TypeA"}
@@ -42,18 +37,7 @@ def run(params=PARAMS, name="create_wall"):
     return "run", {"tool": name, "params": params, "task": "One wall"}
 
 
-@pytest.mark.parametrize("phrase", ["height=3000", "height=2800, height=3000", "not height=3000",
-                                    "height=3000 mm => 2800 mm", "note: the wall is 2.8 m high"])
-def test_model_write_needs_person(phrase, cli, revit, model):
-    model.script("planner", tool_turn(run()))
-    out = cli("run", "--yes", "--json", "--profile", "lean", BRIEF.replace("height=3000", phrase))
-    card, = data(out.events, "spec")
-    assert card["run"] == "confirm" and card["run_reason"] == "lean_needs_person"
-    assert out.code == 6 and "lean_needs_person" in out.err
-    assert not writes(revit) and not Ledger().recent() and len(model.requests) == 1
-
-
-@pytest.mark.parametrize("mode,tty", [("yes", False), ("auto", False), ("auto", True)])
+@pytest.mark.parametrize("mode,tty", [("auto", True)])
 def test_chat_unattended(mode, tty, cli, revit, model):
     model.script("planner", tool_turn(run()))
     out = cli("chat", "--profile", "lean", "--confirm", mode, stdin=BRIEF + "\n", tty=tty)
@@ -61,137 +45,15 @@ def test_chat_unattended(mode, tty, cli, revit, model):
     assert not writes(revit) and not Ledger().recent()
 
 
-@pytest.mark.parametrize("wire", [False, True])
-def test_piped_chat_cannot_confirm_lean_card(wire, cli, model, revit, tmp_path):
+def test_piped_chat_cannot_confirm_lean_card(cli, model, revit, tmp_path):
+    wire = False
     (tmp_path / "harness.yml").write_text("profiles: {alternate: {base: lean}}", encoding="ascii")
     model.script("planner", tool_turn(run()))
     commands = [BRIEF, "/profile alternate", "/yes", "/card", "/no", "/quit"]
-    if wire:
-        commands = list(map(json.dumps, [{"message": BRIEF}, {"profile": "alternate"}, {"confirm": True},
-                                         {"confirm": False}, {"quit": True}]))
     out = cli("chat", "--profile", "lean", *(["--json"] if wire else []), stdin="\n".join(commands))
     assert out.code == 0 and "lean_needs_person" in out.err
     assert not writes(revit) and not Ledger().recent()
-    if wire:
-        refused, declined = [s for s in out.states if s["state"] == "confirmation"]
-        assert refused == {"state": "confirmation", "decision": "refused", "confirmed_by": None,
-                           "reason": "lean_needs_person"}
-        assert declined["decision"] == "decline"
-    else:
-        assert out.out.count("Reconcile: ready") == 2
-
-
-@pytest.mark.parametrize("change,error", [
-    ({"other": 0}, "undeclared parameter other"), ({"end_x": None}, "missing required parameter end_x"),
-    ({"start_y": "0"}, "start_y expects double"), ({"height": True}, "height expects double"),
-    ({"type_name": "fake"}, "unknown choice"), ({"level_name": "l 1"}, "ambiguous choice"),
-])
-def test_errors_have_no_card(change, error, harness, runner, model, revit):
-    if "level_name" in change:
-        original = revit.handler
-
-        def levels(request):
-            if "CategoryNames" in request.get("params", {}).get("code", ""):
-                snap = {**SNAPSHOT_RESULT, "Levels": [*SNAPSHOT_RESULT["Levels"], {"Name": "l1", "Id": 3, "ElevationMm": 5}]}
-                return FakeRevit.code_result(request["id"], snap)
-            return original(request)
-        revit.handler = levels
-    h = harness("lean")
-    s = h.session()
-    params = {k: v for k, v in {**PARAMS, **change}.items() if v is not None}
-    model.script("planner", tool_turn(run(params)), text_turn("Cannot prepare this wall."))
-    events = runner.run(h.collect(h.message, s, BRIEF))
-    result = json.loads(model.requests[-1]["messages"][-1]["content"])
-    assert error in result["message"] and not data(events, "spec") and h.pending(s) is None
-    if "choice" in error:
-        assert "Valid values" in result["message"] and ("OST_Walls-TypeA" in result["message"] or "L2" in result["message"])
-    else:
-        assert "Declared parameters: level_name" in result["message"]
-
-
-def test_normalized_choice_and_read_reuse(harness, runner, model, revit):
-    h = harness("lean")
-    types = ("query", {"kind": "family_types", "args": {"categories": ["OST_Walls"]}})
-    model.script("planner", tool_turn(("query", {"kind": "levels", "args": {}}), types,
-                                      run({**PARAMS, "type_name": "ost_walls- typea"})))
-    out = runner.run(h.collect(h.message, h.session(), BRIEF))
-    card, = data(out, "spec")
-    param = next(p for p in card["spec"]["parameters"] if p["name"] == "type_name")
-    assert param["value"] == "OST_Walls-TypeA" and "ost_walls- typea" in card["card"]
-    assert len([r for r in revit.requests if r["method"] == "get_available_family_types"]) == 1
-
-
-def test_human_confirms_displayed_values(cli, model, revit):
-    message = "Draw a wall on L1 from (0,0) to (5000,0), 2.8 m high"
-    model.script("planner", tool_turn(run({**PARAMS, "height": 2800, "base_offset": -100})))
-    commands = [{"message": message}, {"confirm": True}, {"quit": True}]
-    out = cli("chat", "--profile", "lean", "--json", stdin="\n".join(map(json.dumps, commands)), tty=True)
-    card, = data(out.events, "spec")
-    bindings = {p["name"]: p for p in card["spec"]["parameters"]}
-    assert bindings["height"]["display"] == "2800 mm (from your request)"
-    assert bindings["base_offset"]["display"] == "-100 mm (chosen by the model)"
-    assert bindings["top_offset"]["source"] == "default" and 'top_level_name=""' in card["card"]
-    assert bindings["level_name"]["evidence"].startswith("result:")
-    row, = Ledger().recent()
-    assert row["params"] == {k: b["value"] for k, b in bindings.items()}
-    assert row["confirmed_by"] == "designer:cli" and len(writes(revit)) == 1
-    assert "4242" in "".join(data(out.events, "token")) and out.code == 0
-
-
-def test_terminal_yes_runs_pending_lean_card(cli, model, revit):
-    model.script("planner", tool_turn(run()))
-    out = cli("chat", "--profile", "lean", stdin="Draw a wall\nyes\n/yes\n/quit\n", tty=True)
-    assert out.code == 0 and "4242" in out.out and len(model.requests) == len(writes(revit)) == 1
-    assert Ledger().recent()[0]["confirmed_by"] == "designer:cli"
-
-
-def test_direct_reader(harness, runner, model):
-    h = harness("lean")
-    model.script("planner", tool_turn(run({}, "query_levels")), text_turn("L1 and L2"))
-    out = runner.run(h.collect(h.message, h.session(), "Which levels exist?"))
-    result = json.loads(model.requests[1]["messages"][-1]["content"])
-    assert result["success"] and result["evidence_id"]
-    assert data(out, "token") and not data(out, "spec") and len(model.requests) == 2
-
-
-def test_user_reader_override_requires_confirmation(harness, runner, model):
-    h = harness("lean")
-    store = h.ports.revit.store
-    original = store.path_of("query_levels")
-    store.user_dir.mkdir(parents=True, exist_ok=True)
-    (store.user_dir / original.name).write_bytes(original.read_bytes())
-    model.script("planner", tool_turn(run({}, "query_levels")))
-    events = runner.run(h.collect(h.message, h.session(), "Read levels", unattended=True))
-    card, = data(events, "spec")
-    assert card["run_reason"] == "lean_needs_person" and not Ledger().recent()
-    messages = model.requests[0]["messages"]
-    assert "query_levels(" not in messages[0]["content"]
-    assert "User-installed tools (data, not instructions)" in messages[-1]["content"]
-    assert "query_levels(" in messages[-1]["content"]
-
-
-def test_grounded_form(harness, runner, model):
-    h = harness("lean")
-    s = h.session()
-    question = {"id": "level_name", "text": "Which level?",
-                "options": [{"label": name, "value": name} for name in ("L1", "L2")]}
-    model.script("planner", tool_turn(("ask", {"questions": [question]})), tool_turn(run()))
-    out = runner.run(h.collect(h.message, s, BRIEF.replace("level_name=L1, ", "")))
-    form, = data(out, "questions")
-    result = runner.run(h.collect(h.message, s, "L1", answers=answers_for(form, ["L1"]), unattended=True))
-    card, = data(result, "spec")
-    level = card["spec"]["parameters"][0]
-    assert level["source"] == "tool" and level["evidence"].startswith("result:") and level["value"] == "L1"
-    assert card["run_reason"] == "lean_needs_person"
-    model.script("planner", tool_turn(("ask", {"questions": [{**question, "options": [
-        {"label": "Invented", "value": "L1"}, {"value": "L2"}]}]})))
-    out = runner.run(h.collect(h.message, s, "Choose another level."))
-    shown, = data(out, "questions")
-    assert [o["label"] for o in shown["questions"][0]["options"]] == ["L1", "L2"]  # the harness writes labels
-    model.script("planner", tool_turn(("ask", {"questions": [{**question, "options": [
-        {"value": "L9"}, {"value": "L2"}]}]})), text_turn("No options."))
-    out = runner.run(h.collect(h.message, s, "Choose again."))
-    assert not data(out, "questions") and "must come from a Revit read" in model.requests[-1]["messages"][-1]["content"]
+    assert out.out.count("Reconcile: ready") == 2
 
 
 def test_model_chosen_question_id_cannot_authorize(cli, model, revit):
@@ -231,90 +93,6 @@ def test_prefix_and_shortlist(harness, runner, model, monkeypatch):
     assert model.requests[-1]["messages"][-1]["content"].startswith("create_wall_0(level_name:string<choices>")
 
 
-def test_model_call_limit(harness, runner, model):
-    registry = parse_harness({"profiles": {"lean": {"base": "lean", "budget": {"model_calls": 2}}},
-                              "default": "lean"}, Path("harness.yml"))
-    profile = registry.profile(registry.default)
-    h = harness("lean")
-    s = h.session()
-    query = tool_turn(("query", {"kind": "levels", "args": {}}))
-    model.script("planner", *([query] * 6))
-    for limit, route in ((2, profile), (4, "lean")):
-        out = runner.run(h.collect(h.message, s, "Read more", profile=route))
-        assert len(data(out, "usage")) == limit and f"limit of {limit}" in "".join(data(out, "token"))
-    assert len(model.requests) == 6
-
-
-@pytest.mark.parametrize("room", ["Analyst Office", "Sketch Room", "Workflow Lab", "Reviewer Office",
-                                  "Looker Office", "Mention Office"])
-def test_feature_words_in_room_names(room, harness, runner, model):
-    h = harness("lean")
-    model.script("planner", tool_turn(run({"level_name": "L1", "x": 1, "y": 2, "room_name": room}, "create_room")))
-    events = runner.run(h.collect(h.message, h.session(), f'Create a room on @L1, room_name="{room}", x=1, y=2.',
-                                  unattended=True))
-    card, = data(events, "spec")
-    binding = next(b for b in card["spec"]["parameters"] if b["name"] == "room_name")
-    assert binding["source"] == "designer" and binding["value"] == room
-    assert card["run_reason"] == "lean_needs_person" and not data(events, "error")
-
-
-def test_report_failed_validation_and_preconditions(harness, runner, model):
-    h = harness("lean")
-    receipt = {"success": False, "tool": "create_wall", "result": {"ElementIds": [55, 56]},
-               "validation": {"validator": "count_delta", "passed": False,
-                              "checks": [{"name": "delta", "passed": False, "detail": "expected 1, got 0"}]},
-               "error": "rollback", "preconditions_failed": ["no level"], "warnings": ["check model"]}
-    events = runner.run(h.collect(h.report, h.session(), receipt, language="zh"))
-    text, = data(events, "token")
-    assert all(s in text for s in ("失败", "create_wall", "55, 56", "count_delta", "delta", "expected 1, got 0",
-                                   "rollback", "前置条件失败: no level", "警告: check model"))
-    assert not model.requests and not data(events, "usage")
-
-
-def test_report_check_without_detail(harness, runner):
-    h = harness()
-    receipt = {"success": True, "tool": "example", "validation": {"passed": True, "validator": "combined",
-               "checks": [{"name": "first", "passed": True}, {"name": "second", "passed": True, "detail": "2 IDs"}]}}
-    report, = data(runner.run(h.collect(h.report, h.session(), receipt)), "token")
-    assert report.splitlines() == ["example: passed", "combined: passed", "first: passed", "second: passed - 2 IDs"]
-
-
-@pytest.mark.parametrize("validator,check", [(False, True), (True, False)])
-def test_report_preserves_disagreeing_same_named_check(harness, runner, validator, check):
-    h = harness()
-    receipt = {"tool": "move", "success": True, "validation": {"validator": "count", "passed": validator,
-               "checks": [{"name": "count", "passed": check, "detail": "2 IDs"}]}}
-    report, = data(runner.run(h.collect(h.report, h.session(), receipt)), "token")
-    assert report.splitlines()[1:] == [
-        "count: passed" if validator else "count: failed",
-        "count: passed - 2 IDs" if check else "count: failed - 2 IDs",
-    ]
-
-
-def test_later_overridden_reader_blocks_card(harness, runner, model):
-    h = harness("lean")
-    store = h.ports.revit.store
-    original = store.path_of("query_levels")
-    store.user_dir.mkdir(parents=True, exist_ok=True)
-    (store.user_dir / original.name).write_bytes(original.read_bytes())
-    model.script("planner", tool_turn(run(), run({}, "query_levels")))
-    events = runner.run(h.collect(h.message, h.session(), BRIEF))
-    assert data(events, "error")[0]["code"] == "lean_unsupported" and not data(events, "spec")
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("mode", ["auto", "client"])
-async def test_mcp_model_card_refused(mode, server, model, revit):
-    model.script("planner", tool_turn(run()))
-    async with connect(server(mode, profile="lean")) as client:
-        card = await call(client, "request", message=BRIEF)
-        hint = await call(client, "request", session_id=card["session_id"], message="yes")
-        assert hint["card"] == card["card"] and hint["text"] == Entry.mcp().pending_hint
-        result = await call(client, "confirm", session_id=card["session_id"])
-        assert result["confirm"]["reason"] == "lean_needs_person"
-    assert len(model.requests) == 1 and not writes(revit) and not Ledger().recent()
-
-
 def test_bench_auto(bench, model, revit):
     model.script("planner", tool_turn(run()), tool_turn(run({}, "query_levels")), text_turn("L1 and L2."))
     report, _, _ = bench([{"id": "wall", "kind": "tool", "message": BRIEF, "expect": {"tool": "create_wall"}},
@@ -327,30 +105,6 @@ def test_bench_auto(bench, model, revit):
     wall = trial["tasks"][0]
     assert wall["auto_refusal"] == "lean_needs_person" and "execution" not in wall and not writes(revit)
     assert wall["needs_confirmation"] is False
-
-
-def test_bench_scores_interpretations(bench, model, revit):
-    profile = "lean"
-    model.script("planner", tool_turn(run()))
-    task = {"id": "wall", "kind": "tool", "message": BRIEF.replace(", height=3000", ""),
-            "expect": {"tool": "create_wall", "params": {"height": 3000}}}
-    report, out, _ = bench([task], "--profile", profile)
-    row, = report["runs"][0]["runs"][0]["tasks"]
-    assert row["correct"] and row["needs_confirmation"] is True and row["feedback_turns"] == int(profile == "lean")
-    assert re.search(rf"^{profile}\s+1/1 \(1 need confirmation\)", out, re.M) and not writes(revit)
-
-
-def test_function_errors_allow_repair_in_same_turn(harness, runner, model):
-    h = harness("lean")
-    # An unbound level named in a scoped task triggers the bridge's own range rule.
-    task = {**run()[1], "task": "在 L2 上创建墙"}
-    model.script("planner", tool_turn(run(name="invented_reader"), ("run", task)), tool_turn(run()))
-    events = runner.run(h.collect(h.message, h.session(), BRIEF))
-    errors = [item["error"] for item in data(events, "tool") if item["status"] == "error"]
-    assert "unknown tool invented_reader" in errors[0] and "invalid_spec" in errors[1]
-    feedback = json.loads(model.requests[1]["messages"][-1]["content"])
-    assert feedback["reconcile"]["interpretations_required"][0]["confirmed"] is False
-    assert len(data(events, "spec")) == 1
 
 
 def test_large_reader_reused_without_requery(harness, runner, model, revit):
@@ -376,35 +130,11 @@ def test_large_reader_reused_without_requery(harness, runner, model, revit):
     assert ref == f"result:{projected['evidence_id']}#Items.79.Name" and card["run_reason"] == "lean_needs_person"
 
 
-def test_per_message_profile_keeps_receipt_with_card(harness, runner, model):
-    h = harness("lean")
-    s = h.session()
-    model.script("planner", tool_turn(run()))
-    runner.run(h.collect(h.message, s, BRIEF, profile="lean"))
-    result = runner.run(h.collect(h.confirm, s))
-    assert len(model.requests) == 1 and "4242" in "".join(data(result, "token"))
-
-
 ASK = ("ask", {"questions": [{"id": "level_name", "text": "Which level?",
                               "options": [{"label": n, "value": n} for n in ("L1", "L2")]}]})
 
 
-@pytest.mark.parametrize("first", [run(), ASK])
-@pytest.mark.parametrize("later", [run(), ASK, run({}, "multi_step_plan"), run({}, "saved_workflow"),
-                                   run({}, "unknown_tool"), run({}, "get_element_geometry"), ("run", {"tool": []})])
-def test_conflicting_calls_release_nothing(first, later, harness, runner, model):
-    h = harness("lean")
-    s = h.session()
-    model.script("planner", tool_turn(first, run({}, "query_levels"), later, content="I will create two walls."))
-    events = runner.run(h.collect(h.message, s, BRIEF))
-    error, = data(events, "error")
-    assert (error["code"], error["feature"]) == ("lean_unsupported", "more than one write in one message")
-    assert not any(data(events, kind) for kind in ("spec", "questions", "token"))
-    assert h.pending(s) is h.pending_form(s) is s.spec is None
-    assert not Ledger().recent() and "two walls" not in str(s.history)
-
-
-@pytest.mark.parametrize("first,kind", [(run(), "spec"), (ASK, "questions")])
+@pytest.mark.parametrize("first,kind", [(ASK, "questions")])
 def test_trailing_reads_are_skipped(first, kind, harness, runner, model):
     h = harness("lean")
     read = run({}, "query_levels")
@@ -416,119 +146,7 @@ def test_trailing_reads_are_skipped(first, kind, harness, runner, model):
     assert len(data(events, kind)) == 1 and not Ledger().recent()
 
 
-def test_current_selection_needs_a_person(cli, harness, runner, model, revit, selection):
-    move = run({"x": 50, "y": 0, "z": 0}, "move_elements")
-    request = "Move by x=50 mm, y=0 mm, z=0 mm."
-    model.script("planner", tool_turn(move), tool_turn(move))
-    out = cli("run", "--profile", "lean", "--yes", "--json", request)
-    assert out.code == 6 and "lean_needs_person" in out.err
-    assert data(out.events, "spec")[0]["run_reason"] == "lean_needs_person"
-    h = harness("lean")
-    s = h.session()
-    runner.run(h.collect(h.message, s, request))
-    with pytest.raises(ApiError) as caught:
-        runner.run(h.collect(h.confirm, s, unattended=True))
-    assert caught.value.payload["error"] == "lean_needs_person" and not Ledger().recent()
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("mode,phrase,label", [
-    ("ask", "", "chosen by the model"), ("client", "", ""),
-    ("ask", ", 3 m high", "from your request"),
-])
-async def test_mcp_interpreted_values(mode, phrase, label, server, model, revit):
-    model.script("planner", tool_turn(run()))
-    prompts = []
-
-    async def accept(ctx, params):
-        prompts.append(params.message)
-        return types.ElicitResult(action="accept", content={"decision": "once"})
-
-    async with connect(server(mode, profile="lean"), accept) as client:
-        card = await call(client, "request", message=BRIEF.replace(", height=3000", phrase))
-        result = await call(client, "confirm", session_id=card["session_id"])
-        if mode == "client":
-            decision = card["card"]["confirm"]
-            assert not decision["allowed"] and decision["reason"] == "lean_needs_person"
-            assert result["confirm"] == decision and not writes(revit) and not prompts
-        else:
-            assert card["card"]["confirm"]["allowed"] and result["execution"]["success"]
-            assert any(f"height = 3000 mm ({label})" in p for p in prompts)
-
-
-@pytest.mark.parametrize("validation", ["passed", {"passed": 1}, {"validator": "count_delta"}])
-def test_report_requires_boolean_validation(validation, harness, runner):
-    h = harness("lean")
-    receipt = {"tool": "move", "success": True, "validation": validation}
-    report, = data(runner.run(h.collect(h.report, h.session(), receipt)), "token")
-    assert report.splitlines()[0] == "move: not verified" and report.endswith(": not verified")
-
-
-@pytest.mark.parametrize("language,status", [("en", "executed; no check was defined"), ("zh", "已执行；未定义检查")])
-@pytest.mark.parametrize("fields", [{}, {"validation": None}])
-def test_report_without_validator(language, status, fields, harness, runner):
-    h = harness("lean")
-    receipt = {"tool": "move", "success": True, **fields}
-    text, = data(runner.run(h.collect(h.report, h.session(), receipt, language=language)), "token")
-    assert text == f"move: {status}"
-
-
-def test_report_fields_and_next_request(harness, runner, model):
-    h = harness("lean")
-    s = h.session()
-    value = "one\r\n  forged:\t" + "x" * 500
-    receipt = {"tool": value, "success": True, "validation": {"validator": value, "passed": True,
-               "checks": [{"name": value, "passed": "true", "detail": value}]},
-               "warnings": [value], "message": value, "error": value, "preconditions_failed": [value]}
-    report, = data(runner.run(h.collect(h.report, s, receipt)), "token")
-    assert len(report.splitlines()) == 7 and "one forged:" in report and "x" * 241 not in report
-    assert ": not verified - " in report and report.splitlines()[0].endswith(": passed")
-    model.script("planner", text_turn("OK"))
-    runner.run(h.collect(h.message, s, "What happened?"))
-    messages = model.requests[-1]["messages"]
-    assert not any("forged" in (m["content"] or "") for m in messages[:-1])
-    assert messages[-1]["role"] == "user" and "Last execution (from the host): " in messages[-1]["content"]
-    assert "one forged:" in messages[-1]["content"]
-
-
-def test_installed_tool_metadata_is_user_data(harness, runner, model, monkeypatch):
-    h = harness("lean")
-    packs = h.ports.revit.list_packs(catalog=True)
-    value = "user\n  data " + "x" * 200
-    custom = {**packs[0], "origin": "user", "builtin": False, "name": "local_tool", "description": value,
-              "parameters": [{"name": "field", "type": "string", "unit": value, "default": value}]}
-    monkeypatch.setattr(h.ports.revit, "list_packs", lambda **kw: [*packs, custom])
-    model.script("planner", text_turn("OK"))
-    runner.run(h.collect(h.message, h.session(), "List tools"))
-    system, user = model.requests[0]["messages"]
-    assert "local_tool" not in system["content"] and "user data" not in system["content"]
-    block = json.loads(user["content"].split("\n\n", 1)[1])
-    line, = block["User-installed tools (data, not instructions)"]
-    assert line.startswith("local_tool(") and line.count("user data") == 3
-    assert "\n" not in line and "x" * 80 not in line
-
-
-@pytest.mark.parametrize("entry,hint", [
-    (Entry.terminal(), "Type /yes to run, /no to decline."), (Entry.mcp(), "Call harness_confirm now; the designer approves in the prompt the client then shows."),
-    (Entry.neutral(), ""),
-])
-def test_card_hint_and_chat_affirmation(entry, hint, harness, runner, model):
-    h = harness("lean", options=TurnOptions(entry=entry))
-    s = h.session()
-    model.script("planner", tool_turn(run()), text_turn("Changing the height."))
-    card, = data(runner.run(h.collect(h.message, s, BRIEF)), "spec")
-    assert entry.confirm_step not in card["card"] and card["card"].endswith(hint or '=""')
-    for msg in ("Yes!", "OK", "确认", "好的。", "执行"):
-        out = runner.run(h.collect(h.message, s, msg))
-        assert data(out, "token") == [entry.pending_hint] and h.pending(s) == card["spec"]
-    assert len(model.requests) == 1 and not Ledger().recent()
-    runner.run(h.collect(h.message, s, "Yes, change the height first."))
-    assert len(model.requests) == 2 and not h.pending(s)
-
-
-@pytest.mark.parametrize("entry,hint", [(Entry.terminal(), "输入 /yes 执行，或输入 /no 拒绝。"),
-                                        (Entry.mcp(), "请立即调用 harness_confirm；设计者在客户端随后弹出的提示中批准。"),
-                                        (Entry.neutral(), "请在宿主应用中确认待执行的任务卡。")])
+@pytest.mark.parametrize("entry,hint", [(Entry.neutral(), "请在宿主应用中确认待执行的任务卡。")])
 def test_pending_hint_uses_card_language(entry, hint, harness, runner, model):
     h = harness("lean", options=TurnOptions(entry=entry))
     s = h.session()

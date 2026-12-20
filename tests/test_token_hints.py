@@ -14,6 +14,7 @@ ROOMS = ("return new FilteredElementCollector(document).OfCategory(BuiltInCatego
          ".Cast<Room>().Count(r => r.Name == \"Office 101\");")
 BOX_INDEXER = "var e = document.GetElement(new ElementId(1L));\nreturn e.BoundingBox[document.ActiveView].Max.X;"
 PLAIN = "return new FilteredElementCollector(document).OfClass(typeof(Level)).GetElementCount();"
+BOX_PARAMETER = 'e.LookupParameter("Comments").Set("A"); return e.get_BoundingBox(null);'
 
 
 def test_rules_match_tokens_only():
@@ -33,11 +34,16 @@ def test_rules_match_tokens_only():
                           ("CS0122", "'Element.getBoundingBox(View)' is inaccessible due to its protection level")):
         assert api_hints.action(dict(id=code, message=message)) == api_hints.BOX
     assert "get_BoundingBox(view)" in api_hints.BOX
+    assert all(word in api_hints.BOX for word in ("clash", "transforms", "parameters", "Location"))
+    code = "rows[i].Wall.get_BoundingBox(null); return rows[i].Wall.get_Parameter(id).AsDouble();"
+    assert api_hints.token_hints(code) == [("bounding_box", api_hints.BOX)]
+    assert not api_hints.token_hints(code.replace("rows[i]", "rows[j]", 1))
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("code,text", [(MEASURING, api_hints.MEASURE), (REGENERATE, api_hints.MEASURE),
-                                       (ROOMS, api_hints.ROOM_NAME), (BOX_INDEXER, api_hints.BOX)])
+                                       (ROOMS, api_hints.ROOM_NAME), (BOX_INDEXER, api_hints.BOX),
+                                       (BOX_PARAMETER, api_hints.BOX)])
 async def test_each_hint_once_per_connection(server, code, text):
     async with connect(server()) as client:
         first = await call(client, "code", **dict(TITLE, code=code))

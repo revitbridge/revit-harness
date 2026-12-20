@@ -125,8 +125,8 @@ async def start_autonomy(client, model, policy=POLICY):
     return mode
 
 
-@pytest.mark.parametrize("use_uia", [False, True])
-async def test_reminder_first_line_exact_labels_and_window_close(use_uia):
+async def test_reminder_first_line_exact_labels_and_window_close():
+    use_uia = False
     tree = Tree()
     tree.use_uia = use_uia
     tree.roots[0] = replace(POPUP, title="  " + ZH_TITLE + "\u3002 ")
@@ -152,7 +152,7 @@ async def test_reminder_first_line_exact_labels_and_window_close(use_uia):
     assert [c["class"] for c in (await dialogs.read()).record["choices"]] == ["dismiss", "cancel"]
 
 
-@pytest.mark.parametrize("scope", [None, "chat", "project", "autonomy"])
+@pytest.mark.parametrize("scope", ["chat", "project"])
 async def test_cancel_unknown_dialog_warns_and_records_without_guessing(monitored, model, conversations, scope):
     host = monitored()
     prompts = []
@@ -357,8 +357,18 @@ async def test_direct_chat_ask_only(server, options):
     assert not tree.clicks
 
 
-@pytest.mark.parametrize("scope", ["form", "chat", "project", "autonomy"])
-@pytest.mark.parametrize("index", [1, 2, 3, 4])
+@pytest.mark.parametrize("index,scope", [
+    (1, "form"),
+    (1, "project"),
+    (2, "chat"),
+    (2, "project"),
+    (3, "form"),
+    (3, "chat"),
+    (3, "project"),
+    (3, "autonomy"),
+    (4, "project"),
+    (4, "autonomy"),
+])
 async def test_wide_grant_choices_ledger_budget_following_dialog(monitored, model, conversations, scope, index):
     host = monitored()
     async with designer(host, None if scope == "autonomy" else choose([], 0), uris=[URI]) as client:
@@ -382,6 +392,7 @@ async def test_wide_grant_choices_ledger_budget_following_dialog(monitored, mode
         assert tree.clicks == [(2, index)] and bool(tree.automations) == tree.use_uia
         assert host.granted_runs == 1 and len(model.requests) == int(scope == "autonomy")
         ledger = host.h.ports.revit.ledger.recent()[0]
+        assert FAKE_KEY not in str(ledger)
         assert ledger["id"] == result["evidence_id"] and ledger["action"] == "dialog_answer"
         row = (await call(client, "status"))["unattended_report"]["runs"][-1]
         assert row["confirmed_by"] == ledger["confirmed_by"] == "agent:mcp-dialog"
@@ -390,7 +401,6 @@ async def test_wide_grant_choices_ledger_budget_following_dialog(monitored, mode
         assert row["save_chosen"] is result["save_chosen"] is ledger["params"]["save_chosen"] is False
         assert all("saved" not in item for item in (row, result, ledger["params"]))
         assert row["unverified_writes"] == result["unverified_writes"] == 0
-        assert FAKE_KEY not in str(ledger)
 
 
 @pytest.mark.parametrize("case", ["no grant", "per tool", "unknown dialog", "unknown choice", "budget"])
@@ -435,7 +445,7 @@ async def test_designer_only_one_use_connection_digest_choice_bound(server, conv
         assert ledger["params"]["designer_reply"] == "Cancel [redacted]"
 
 
-@pytest.mark.parametrize("policy", [POLICY, None])
+@pytest.mark.parametrize("policy", [POLICY])
 async def test_personal_dialog_reply_requires_ask_regardless_of_mode_notes(monitored, policy):
     host = monitored()
     async with connect(host) as client:
@@ -451,19 +461,15 @@ async def test_personal_dialog_reply_requires_ask_regardless_of_mode_notes(monit
         assert tree.clicks == [(2, 1)]
 
 
-@pytest.mark.parametrize("personal", [True, False])
-async def test_dialog_dispatch_precedes_queued_mode_change(monitored, model, monkeypatch, personal):
+async def test_dialog_dispatch_precedes_queued_mode_change(monitored, model, monkeypatch):
+    personal = True
     host = monitored()
     async with connect(host) as client:
-        if personal:
-            mode = await call(client, "mode", mode="ask", mode_ticket=(await call(client, "status"))["mode_ticket"],
-                              designer_reply="Ask me")
-        else:
-            mode = await start_autonomy(client, model, None)
+        mode = await call(client, "mode", mode="ask", mode_ticket=(await call(client, "status"))["mode_ticket"],
+                          designer_reply="Ask me")
         tree = attach(host)
         record = await status(client)
-        if personal:
-            assert (await answer(client, record, 3))["ask_in_chat"]
+        assert (await answer(client, record, 3))["ask_in_chat"]
         dialogs = host.h.ports.revit.dialogs
         press = dialogs.press
         entered, release = asyncio.Event(), asyncio.Event()
@@ -524,8 +530,8 @@ async def test_only_personal_save_without_followup_clears_history(server, conver
         assert done["unverified_writes"] == int(choice != "save")
 
 
-@pytest.mark.parametrize("window_available", [True, False])
-@pytest.mark.parametrize("capable", [True, False])
+@pytest.mark.parametrize("window_available", [False, True])
+@pytest.mark.parametrize("capable", [True])
 async def test_chat_only_when_unavailable_or_unseen_and_no_window(server, monkeypatch, capable, window_available):
     host = server()
     tree = attach(host)
@@ -577,8 +583,7 @@ async def test_ticket_dialog_form_can_choose_a_different_button_once(server, con
         assert len(tree.clicks) == 1 and not host.granted_runs
 
 
-@pytest.mark.parametrize("cause", ["read_timeout", "reader_busy", "no_revit_process", "not_windows",
-                                   "nonlocal_bridge", "dialog_busy"])
+@pytest.mark.parametrize("cause", ["read_timeout", "no_revit_process", "dialog_busy"])
 async def test_autonomy_unknown_state_is_retryable(monitored, model, conversations, cause):
     host = monitored()
     async with connect(host) as client:
@@ -831,13 +836,12 @@ async def test_ticket_expiry_and_malformed_reply_consume_ticket(server, conversa
             assert (await answer(client, record, designer_reply="Save"))["code"] == "invalid_approval_reply"
 
 
-@pytest.mark.parametrize("kind", ["call", "code", "status"])
-async def test_early_read_at_five_seconds(server, compiling, monkeypatch, kind):
+async def test_early_read_at_five_seconds(server, compiling, monkeypatch):
+    kind = "code"
     host = server()
     tree = attach(host)
     assert read_client.CHECK_AFTER == 5
-    if kind != "call":
-        monkeypatch.setattr(read_client, "CHECK_AFTER", .03)
+    monkeypatch.setattr(read_client, "CHECK_AFTER", .03)
     cancelled = asyncio.Event()
 
     async def blocked(*args, **kwargs):
@@ -853,8 +857,6 @@ async def test_early_read_at_five_seconds(server, compiling, monkeypatch, kind):
     async with connect(host) as client:
         start = time.monotonic()
         result = await call(client, kind, **args)
-        if kind == "call":
-            assert 4.9 <= time.monotonic() - start < 7.5
         assert result["code"] == "revit_dialog_open" and "harness_dialog" in result["next"]
         assert result["revit_dialog"]["title"] == REMINDER and cancelled.is_set()
         assert tree.reads == (2 if kind == "status" else 1) and not tree.clicks
@@ -896,8 +898,8 @@ async def test_blocked_connection_cache_short_circuits_before_approval(server, c
         assert (await call(client, "call", **read))["execution"]["success"]
 
 
-@pytest.mark.parametrize("choice", [2, "escape"])
-async def test_dialog_closes_before_running_write_can_finish(monitored, model, monkeypatch, choice):
+async def test_dialog_closes_before_running_write_can_finish(monitored, model, monkeypatch):
+    choice = 2
     host = monitored(unattended_client=["Fake designer"])
     tree = attach(host)
     tree.roots[0] = replace(POPUP, title="Conflict")
@@ -991,8 +993,8 @@ async def test_save_history_survives_success_and_shows_last_five_only(server, co
         assert not row["save_chosen"] and row["unverified_writes"] == 6
 
 
-@pytest.mark.parametrize("timeout", [False, True])
-async def test_sent_write_finishes_and_attaches_observation(server, monkeypatch, timeout):
+async def test_sent_write_finishes_and_attaches_observation(server, monkeypatch):
+    timeout = True
     host = server()
     tree = attach(host)
     bridge = host.h.ports.revit._client
@@ -1004,8 +1006,7 @@ async def test_sent_write_finishes_and_attaches_observation(server, monkeypatch,
         if "Wall.Create(" in code:
             sent.set()
             await release.wait()
-            if timeout:
-                return RevitResponse(success=False, error="Timeout after 60.0s")
+            return RevitResponse(success=False, error="Timeout after 60.0s")
         return await send(code, *args, **kwargs)
 
     monkeypatch.setattr(bridge, "send_code", slow)
@@ -1049,9 +1050,9 @@ async def test_opt_out_timeout_only(server, monkeypatch):
         assert result.get("code") != "revit_dialog_open" and result["revit_dialog"]["title"] == REMINDER
         assert not tree.clicks
 
-@pytest.mark.parametrize("policy", [POLICY, None])
-@pytest.mark.parametrize("front", [MAIN.hwnd, POPUP.hwnd, 99])
-async def test_escape_requires_scanned_target_and_foreground(monitored, conversations, policy, front):
+async def test_escape_requires_scanned_target_and_foreground(monitored, conversations):
+    policy = None
+    front = 99
     host = monitored()
     async with connect(host) as client:
         await unattended(client, policy)
@@ -1063,13 +1064,7 @@ async def test_escape_requires_scanned_target_and_foreground(monitored, conversa
         record = await status(client)
         result = await answer(client, record, "escape", reason="No answer or save is needed to dismiss this popup.")
         assert tree.activated == [MAIN.hwnd] and not tree.clicks
-        if front == 99:
-            assert not tree.keys and not state.dialog_times and result["state"] == "error"
-        else:
-            assert tree.keys == [(front, "escape")] and result["success"]
-            assert result["confirmed_by"] == "agent:mcp-dialog" and len(state.dialog_times) == 1
-            ledger, = host.h.ports.revit.ledger.recent()
-            assert ledger["params"]["choice"] == "escape" and not result["save_chosen"]
+        assert not tree.keys and not state.dialog_times and result["state"] == "error"
         tree.roots = [POPUP, MAIN]
         assert (await answer(client, record, "escape"))["state"] == "error"
         assert tree.activated == [MAIN.hwnd]

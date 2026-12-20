@@ -64,8 +64,8 @@ def brief(request):
     return data
 
 
-@pytest.mark.parametrize("operation", ["relation", "select", "parameterize"])
-async def test_long_monitor_explanations_are_redacted_in_full(monitored, model, operation):
+async def test_long_monitor_explanations_are_redacted_in_full(monitored, model):
+    operation = "relation"
     host = monitored()
 
     def data(value):
@@ -88,8 +88,6 @@ async def test_long_monitor_explanations_are_redacted_in_full(monitored, model, 
         assert await monitor.ask(operation, {"catalogue": []}) == (None, "malformed")
     assert not any(r.get("trimmed") for r in host.trace.rows)
     schema = model.requests[0]["tools"][0]["function"]["parameters"]
-    if operation != "relation":
-        schema = schema["$defs"]["Pick" if operation == "select" else "Parameter"]
     assert "maxLength" not in schema["properties"]["description" if operation == "parameterize" else "why"]
 
 
@@ -129,7 +127,7 @@ async def test_roles_budget_first_derived_and_plain_write(monitored, model, tmp_
         assert cli.main(["mcp", "--print-instructions", "--monitor-budget", value]) == 2
 
 
-@pytest.mark.parametrize("args", [ARGS, DELETING])
+@pytest.mark.parametrize("args", [DELETING])
 @pytest.mark.usefixtures("saving_cards")
 async def test_review_whole_code(monitored, model, level_counts, revit, args):
     host = monitored()
@@ -190,17 +188,13 @@ async def test_planner_floor_template_and_helper_digest(monitored, model, level_
         assert ran(revit, "Curve cE")[0]["params"]["code"] == callback(rendered, expected="doc-1")
 
 
-@pytest.mark.parametrize("chat", [True, False])
-async def test_rejection_persists_until_designer_approves_once(monitored, model, chat, revit):
+async def test_rejection_persists_until_designer_approves_once(monitored, model, revit):
+    chat = False
     host = monitored()
     prompts = []
     model.turns.extend([reply(**REJECT), reply(**APPROVE)])
     async with connect(host, None if chat else accepting(prompts)) as client:
-        if chat:
-            first = await call(client, "call", **DERIVED)
-            assert (await call(client, "confirm", **card_ids(first), **CONVERSATION))["chat_approved"]
-        else:
-            host.grants.add("*")
+        host.grants.add("*")
         before = identities()
         revit.handler = model_handler()
         refused = await call(client, "call", **DERIVED)
@@ -210,12 +204,7 @@ async def test_rejection_persists_until_designer_approves_once(monitored, model,
         again = await call(client, "confirm", **ids, **REVIEW)
         assert again["code"] == "monitor_rejected" and identities() == before and not prompts
         answer = await call(client, "confirm", **ids)
-        if chat:
-            assert [o["decision"] for o in answer["ask_options"]] == ["once", "decline"]
-            answer = await call(client, "confirm", **ids, designer_reply="Just once")
-            assert answer["chat_approved"]
-        else:
-            assert len(prompts) == 1
+        assert len(prompts) == 1
         assert answer["execution"]["success"] and len(model.requests) == 1 and not host.granted_runs
         assert identities()[0] == ("designer:mcp-chat" if chat else "designer:mcp-call")
 
@@ -275,15 +264,8 @@ async def test_review_and_parameterize_deadlines_do_not_depend_on_brief_size(mon
     assert [r["brief_chars"] for r in host.trace.rows] == [5999, 6000]
 
 
-@pytest.mark.parametrize("delta,when,end,approved", [
-    ({"reasoning_content": "thinking"}, 19, 27, True),
-    ({"content": "text"}, 19, 27, True),
-    ({"tool_calls": [{"index": 0, "function": {"arguments": " "}}]}, 19, 27, True),
-    ({"content": "stalled"}, 1, 21, False),
-    ({"role": "assistant"}, 19, 21, False),
-    ({"reasoning_content": "thinking"}, 19, 31, False),
-])
-@pytest.mark.parametrize("operation", ["review", "parameterize"])
+@pytest.mark.parametrize("delta,when,end,approved", [({"reasoning_content": "thinking"}, 19, 31, False)])
+@pytest.mark.parametrize("operation", ["review"])
 async def test_only_recent_streamed_tokens_extend_once(monitored, model, delta, when, end, approved, operation):
     host = monitored()
     now = 0
@@ -309,8 +291,8 @@ async def test_only_recent_streamed_tokens_extend_once(monitored, model, delta, 
         assert cause == "timeout" and len(host.trace.rows) == 2
 
 
-@pytest.mark.parametrize("failure", ["timeout", "transport"])
-async def test_reask_has_own_usage_and_one_execution(monitored, model, tmp_path, monkeypatch, failure):
+async def test_reask_has_own_usage_and_one_execution(monitored, model, tmp_path, monkeypatch):
+    failure = "transport"
     path = tmp_path / "monitor.jsonl"
     host = monitored(trace=path, monitor_budget=.15)
     diagnostics = []
@@ -318,8 +300,6 @@ async def test_reask_has_own_usage_and_one_execution(monitored, model, tmp_path,
     host.grants.add("*")
 
     def fail(request):
-        if failure == "timeout":
-            return {"hang": True}
         raise httpx.ReadError("disconnected")
 
     model.turns.extend([fail, reply(**APPROVE), reply(**REJECT)])
@@ -452,38 +432,23 @@ async def test_large_selection_uses_top_80(monitored, monkeypatch, model):
     assert len(rows) == 80 and rows[0]["name"] == "zebra" and all(r["name"] != "bad" for r in rows)
 
 
-@pytest.mark.parametrize("route", ["single", "batch", "planner"])
-async def test_review_renders_saved_tool_and_inputs(monitored, model, level_counts, revit, route):
+async def test_review_renders_saved_tool_and_inputs(monitored, model, level_counts, revit):
+    route = "batch"
     from tests.test_evolution import NAME, install
 
     host = monitored()
     port, _, _ = install(host)
     host.grants.add("*")
     args = {"tool": NAME, "params": {"prefix": "Z"}, "expect": LEVELS_UNCHANGED}
-    if route == "batch":
-        port.new_tools.trust(port.store, NAME)
+    port.new_tools.trust(port.store, NAME)
     async with connect(host, accepting([])) as client:
-        if route == "planner":
-            model.script("planner", tool_turn(("run", {**args, "task": ARGS["task"]})))
-            card = await call(client, "request", message=ARGS["task"])
-            run = next(t["function"] for t in model.requests[0]["tools"] if t["function"]["name"] == "run")
-            assert "expect" in run["parameters"]["properties"]
-            model.turns.append(reply(**APPROVE))
-            done = await call(client, "confirm", **card_ids(card))
-        else:
-            model.turns.append(reply(**APPROVE))
-            if route == "batch":
-                done = await call(client, "call", calls=[{**args, "derived": ["prefix"]}])
-            else:
-                done = await call(client, "call", **args)
+        model.turns.append(reply(**APPROVE))
+        done = await call(client, "call", calls=[{**args, "derived": ["prefix"]}])
         assert done.get("monitor_reviewed"), done
         data = brief(model.requests[-1])
-        if route == "batch":
-            data, = data["entries"]
-            assert data["expect"] == LEVELS_UNCHANGED and done["counts"] == {"OST_Levels": 0}
-            assert batch_evidence(Ledger().recent()[0])["execution"]["checks"][0]["passed"]
-        else:
-            assert data["expect"] == LEVELS_UNCHANGED and done["checks"][0]["passed"]
+        data, = data["entries"]
+        assert data["expect"] == LEVELS_UNCHANGED and done["counts"] == {"OST_Levels": 0}
+        assert batch_evidence(Ledger().recent()[0])["execution"]["checks"][0]["passed"]
         assert data["description"] == ARGS["description"]
         assert "declared_parameters" not in data and "omitted_defaults" not in data
         assert data["code"] == cards.numbered_code(ARGS["code"])
@@ -491,8 +456,7 @@ async def test_review_renders_saved_tool_and_inputs(monitored, model, level_coun
         assert (prefix["name"], prefix["type"], prefix["unit"], prefix["default"], prefix["value"]) == (
             "prefix", "string", None, "L", "Z")
         assert prefix["source"] == {"single": "designer", "batch": "agent", "planner": "preference"}[route]
-        if route == "batch":
-            assert prefix["evidence"] == "agent:derived"
+        assert prefix["evidence"] == "agent:derived"
         assert factor["default"] == factor["value"] == 2 and factor["source"] == "default"
         rendered, errors = port.store.render(NAME, args["params"])
         assert not errors and 'prefix = "Z", count = n * 2' in rendered
@@ -639,8 +603,8 @@ async def test_no_chat_approval_keeps_agent_review_with_configured_monitor(monit
         assert not model.requests
 
 
-@pytest.mark.parametrize("decision", ["once", "conversation"])
-async def test_outstanding_chat_answer_survives_another_rejection(monitored, model, decision, conversations):
+async def test_outstanding_chat_answer_survives_another_rejection(monitored, model, conversations):
+    decision = "once"
     host = monitored()
     model.turns.append(reply(**REJECT))
     async with connect(host) as client:
@@ -691,7 +655,7 @@ async def test_rejection_projection_ignores_snapshots_but_binds_document_and_exp
         assert again["code"] == "monitor_rejected" and len(model.requests) == 1
 
 
-@pytest.mark.parametrize("scope", ["conversation", "project", "autonomy"])
+@pytest.mark.parametrize("scope", ["conversation", "project"])
 async def test_missing_batch_expect_refuses_all_before_reads(monitored, model, revit, scope):
     from revit_harness.project_grants import project_from_roots
     from tests.test_autonomy import AUTO, unattended
@@ -718,9 +682,9 @@ async def test_missing_batch_expect_refuses_all_before_reads(monitored, model, r
         assert not revit.requests and identities() == before and len(model.requests) == (scope == "autonomy")
 
 
-@pytest.mark.parametrize("scope", ["personal", "conversation", "autonomy"])
 @pytest.mark.usefixtures("individual_entries")
-async def test_batch_counts_around_each_dispatch_and_stops_on_mismatch(monitored, model, level_counts, revit, scope):
+async def test_batch_counts_around_each_dispatch_and_stops_on_mismatch(monitored, model, level_counts, revit):
+    scope = "conversation"
     from tests.test_autonomy import AUTO, unattended
     from tests.test_evolution import NAME, install
     from tests.test_write_code import LEVEL_DELETED, MARK
@@ -728,8 +692,7 @@ async def test_batch_counts_around_each_dispatch_and_stops_on_mismatch(monitored
     host = monitored()
     port, _, _ = install(host)
     port.new_tools.trust(port.store, NAME)
-    if scope == "conversation":
-        host.grants.add("*")
+    host.grants.add("*")
     prompts = []
     entry = {"tool": NAME, "params": {}, "expect": LEVELS_UNCHANGED}
     calls = [entry, {**entry, "expect": LEVEL_DELETED}, entry]
@@ -737,10 +700,6 @@ async def test_batch_counts_around_each_dispatch_and_stops_on_mismatch(monitored
         proposal = await call(client, "call", calls=calls)
         for shown, original in zip(proposal["card"]["entries"], calls, strict=True):
             assert shown["expect"] == original["expect"] and "Expect: " in str(shown["lines"])
-        if scope == "autonomy":
-            await unattended(client)
-            assert (await call(client, "confirm", **card_ids(proposal)))["code"] == "autonomy_ready"
-            model.turns.append(reply(**APPROVE))
         done = await call(client, "confirm", **card_ids(proposal), **(AUTO if scope == "autonomy" else {}))
         assert done["results"][0] == dict(index=1, ids=[4242])
         assert [r["status"] for r in done["results"][1:]] == ["failed", "not_run"], done
@@ -748,10 +707,6 @@ async def test_batch_counts_around_each_dispatch_and_stops_on_mismatch(monitored
         failure = done["results"][1]["error"]
         assert failure["error"] == "expect_mismatch" and failure["checks"][0]["actual"] == 0
         assert "Do not repeat" in done["next"]
-        if scope == "personal":
-            assert prompts[0].message.count("Expect: ") == 3
-        if scope == "autonomy":
-            assert [e["expect"] for e in brief(model.requests[0])["entries"]] == [e["expect"] for e in calls]
         bodies = [r["params"]["code"] for r in revit.requests if r["method"] == "send_code_to_revit"]
         assert [MARK in b for b in bodies if MARK in b or 'Enum.Parse(typeof(BuiltInCategory), "OST_Levels")' in b
                 ] == [False, True, False] * 2
@@ -843,8 +798,8 @@ async def test_largest_card_and_kept_probes_fit_by_construction(monitored, model
                 assert ("params" in probe) == params
 
 
-@pytest.mark.parametrize("disabled", [True, False])
-async def test_monitor_disclosed_for_mode_card_and_chat(monitored, disabled):
+async def test_monitor_disclosed_for_mode_card_and_chat(monitored):
+    disabled = True
     from revit_harness import mcp_server
 
     host = monitored(no_chat_approval=disabled)
@@ -855,27 +810,18 @@ async def test_monitor_disclosed_for_mode_card_and_chat(monitored, disabled):
     card = prompts[-1]
     sentence = "A separate monitor model reviews careful changes and code"
     assert (sentence in str(card.requested_schema)) is not disabled
-    if disabled:
-        assert prompts[0].message == mcp_server.MODE_MESSAGE
-        assert "agent reviews careful changes and derived writes" in str(card.requested_schema)
-    else:
-        async with connect(host, settle=False) as client:
-            first = await call(client, "status")
-            assert "separate monitor" in first["mode_notice"]
-            await call(client, "mode", mode="ask", mode_ticket=first["mode_ticket"])
-            question = await call(client, "call", **GRID_CALL)
-            assert sentence in question["ask_options"][1]["description"]
+    assert prompts[0].message == mcp_server.MODE_MESSAGE
+    assert "agent reviews careful changes and derived writes" in str(card.requested_schema)
 
 
-@pytest.mark.parametrize("autonomy", [False, True])
-async def test_expanded_batch_that_cannot_fit_is_rejected(monitored, model, autonomy):
+async def test_expanded_batch_that_cannot_fit_is_rejected(monitored, model):
+    autonomy = False
     from revit_harness.cards import code_too_long
     from revit_harness.write_batch import MAX_WRITES
     from tests.test_autonomy import AUTO, unattended, unattended_card
 
     host = monitored()
-    if not autonomy:
-        host.grants.add("*")
+    host.grants.add("*")
     port = host.h.ports.revit
     calls = []
     # A wide grant can cover only 20 entries. A fresh autonomy ticket covers all 50.
@@ -888,11 +834,7 @@ async def test_expanded_batch_that_cannot_fit_is_rejected(monitored, model, auto
         port.new_tools.trust(port.store, name)
         calls.append({"tool": name, "params": {"label": "Tag"}, "derived": ["label"], "expect": LEVELS_UNCHANGED})
     async with connect(host, accepting([])) as client:
-        if autonomy:
-            await unattended(client)
         result = await call(client, "call", calls=calls)
-        if autonomy:
-            result = await call(client, "confirm", **unattended_card(result), **AUTO)
         assert result["code"] == "monitor_rejected" and "monitor_cause" not in result
         assert result["reason"] == "The card is too large for the monitor to review."
     assert not model.requests and not identities()

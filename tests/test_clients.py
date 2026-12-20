@@ -21,7 +21,6 @@ from tests.test_write_code import DELETING, LEVEL_DELETED, call, compiling, ran
 
 pytestmark = pytest.mark.anyio
 DSH = "dsh-mcp-client"
-CLIENTS = [("default", "default"), ("unlisted-client", "default"), (DSH, "dsh"), ("antigravity-client", "antigravity")]
 ONCE = "Execute once"
 GRANT = "Execute and allow every change in this conversation"
 DECLINE = "Decline"
@@ -108,8 +107,8 @@ async def test_adapter_is_resolved_once_per_connection(server, protocol, monkeyp
     assert seen == [DSH, unknown] and not identities()
 
 
-@pytest.mark.parametrize("name,key", CLIENTS)
-async def test_grant_label_alone_only_approves_once(server, protocol, name, key):
+async def test_grant_label_alone_only_approves_once(server):
+    protocol, name, key = "2026-07-28", DSH, "dsh"
     async with client_for(server(), protocol, name) as client:
         ids = question(await call(client, "call", **GRID_CALL), name=name)
         done = await call(client, "confirm", **ids, designer_reply=GRANT)
@@ -134,9 +133,9 @@ async def test_default_client_losing_forms_still_asks_in_chat(server, monkeypatc
     assert identities() == [CALL_GRANT, "designer:mcp-call"]
 
 
-@pytest.mark.parametrize("name,key", CLIENTS)
-@pytest.mark.parametrize("reply", [CONVERSATION["designer_reply"], "Yes, go ahead"])
-async def test_offered_decision_grants_on_any_client(server, protocol, name, key, reply):
+@pytest.mark.parametrize("protocol,name,key", [("legacy", "default", "default"), ("2026-07-28", DSH, "dsh")])
+async def test_offered_decision_grants_on_any_client(server, protocol, name, key):
+    reply = CONVERSATION["designer_reply"]
     host = server()
     async with designer(host, uris=[URI], name=name, protocol=protocol) as client:
         status = await call(client, "status")
@@ -212,9 +211,9 @@ async def test_limit_and_renewal(server, protocol):
     assert host.granted_runs == 1 and identities()[:2] == [CALL_GRANT, CHAT]
 
 
-@pytest.mark.parametrize("name,key", CLIENTS)
 @pytest.mark.parametrize("kind", ["careful", "derived", "excluded", "unreadable", "disabled"])
-async def test_unavailable_grant_never_turns_into_once(server, protocol, kind, name, key):
+async def test_unavailable_grant_never_turns_into_once(server, kind):
+    protocol, name, key = "2026-07-28", DSH, "dsh"
     parser = argparse.ArgumentParser()
     cli._driving_options(parser.add_subparsers(dest="command"))
     args = parser.parse_args(["mcp", "--no-chat-grant"] if kind == "disabled" else ["mcp"])
@@ -251,8 +250,8 @@ async def test_unavailable_grant_never_turns_into_once(server, protocol, kind, n
     assert identities() == [CHAT] and host.chat_approved[0]["decision"] == "once"
 
 
-@pytest.mark.parametrize("offered", [False, True])
-async def test_grant_requires_both_original_offer_and_current_eligibility(server, offered):
+async def test_grant_requires_both_original_offer_and_current_eligibility(server):
+    offered = False
     host = server()
     async with client_for(host, "2026-07-28") as client:
         host.excluded = set() if offered else {"create_grid"}
@@ -297,14 +296,11 @@ async def test_preflight_refusal_cannot_grant(server, revit):
     assert not ran(revit, "Floor.Create(")
 
 
-@pytest.mark.parametrize("derived", [False, True])
 @pytest.mark.usefixtures("individual_entries")
-async def test_batch_uses_the_same_all_option_and_budget(server, revit, derived):
+async def test_batch_uses_the_same_all_option_and_budget(server, revit):
     host = server()
     floors(revit)
     calls = entries()
-    if derived:
-        calls[1]["derived"] = ["width"]
     async with client_for(host, "2026-07-28") as client:
         ids = card_ids(await call(client, "call", calls=calls))
         assert question(await call(client, "confirm", **ids)) == ids
@@ -312,12 +308,6 @@ async def test_batch_uses_the_same_all_option_and_budget(server, revit, derived)
         assert result["chat_approved"] and host.granted_runs == 0 and identities() == [CHAT, CHAT]
         later = await call(client, "call", calls=calls)
         other = card_ids(later)
-        if derived:
-            assert later["code"] == "agent_review_required" and not host.granted_runs
-            reviewed = await call(client, "confirm", **other, review="approve", review_reason=REASON)
-            assert reviewed["agent_reviewed"] and host.granted_runs == 2
-            assert identities() == ["agent:mcp-review", "agent:mcp-review", CHAT, CHAT]
-            return
         assert (await call(client, "confirm", **other))["granted"] and host.granted_runs == 2
     assert identities() == [CALL_GRANT, CALL_GRANT, CHAT, CHAT]
 

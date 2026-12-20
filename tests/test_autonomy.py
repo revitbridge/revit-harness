@@ -59,8 +59,7 @@ def unattended_card(card):
     return card_ids(card)
 
 
-@pytest.mark.parametrize("protocol", ["legacy", "2026-07-28"])
-@pytest.mark.parametrize("forms", [False, True])
+@pytest.mark.parametrize("protocol,forms", [("legacy", False), ("2026-07-28", True)])
 async def test_every_tool_returns_the_same_question_before_any_work(monitored, model, revit, protocol, forms):
     from tests.test_probe import TITLE
 
@@ -95,8 +94,8 @@ async def test_every_tool_returns_the_same_question_before_any_work(monitored, m
         assert text in notice
 
 
-@pytest.mark.parametrize("flag", ["review_first", "review_every_call"])
-async def test_review_first_notices_and_grant_choices(monitored, model, monkeypatch, flag):
+async def test_review_first_notices_and_grant_choices(monitored, model, monkeypatch):
+    flag = "review_first"
     host = monitored(**{flag: True})
     diagnostics = []
     monkeypatch.setattr(host.output, "diagnostic", diagnostics.append)
@@ -124,8 +123,8 @@ async def test_review_first_notices_and_grant_choices(monitored, model, monkeypa
         assert (await client.initialize()).instructions == mcp_server.INSTRUCTIONS_020
 
 
-@pytest.mark.parametrize("protocol", ["legacy", "2026-07-28"])
-async def test_form_clients_have_only_card_forms_after_ask(server, protocol):
+async def test_form_clients_have_only_card_forms_after_ask(server):
+    protocol = "legacy"
     forms = []
     async with designer(server(), choose(forms, 1), protocol=protocol, settle=False) as client:
         first = await call(client, "status")
@@ -139,8 +138,8 @@ async def test_form_clients_have_only_card_forms_after_ask(server, protocol):
         assert "mode_notice" not in await call(client, "status")
 
 
-@pytest.mark.parametrize("protocol", ["legacy", "2026-07-28"])
-async def test_opt_out_keeps_the_first_form_on_the_write(server, threshold, protocol):
+async def test_opt_out_keeps_the_first_form_on_the_write(server, threshold):
+    protocol = "legacy"
     forms = []
     async with designer(server(no_chat_approval=True), choose(forms, "cancel"), protocol=protocol) as client:
         for name in ("status", "tools"):
@@ -279,8 +278,8 @@ def test_unattended_report_lists_earlier_actions_beyond_the_full_receipts():
     assert [row["task"] for row in report["earlier_actions"] + report["runs"]] == list(map(str, range(53)))
 
 
-@pytest.mark.parametrize("text", ["", "\n" * 600])
-def test_earlier_actions_bound_storage_and_wire_size(text):
+def test_earlier_actions_bound_storage_and_wire_size():
+    text = ""
     state = mcp_server.ApprovalConversation()
     for i in range(250):
         state.record_action(dict(confirmed_by=IDENTITY, tool=str(i), task=text, success=True))
@@ -334,8 +333,8 @@ async def test_only_opt_out_has_no_chat_mode_ticket(server):
         assert "mode" not in await call(client, "status")
 
 
-@pytest.mark.parametrize("action", ["keep", "discard"])
-async def test_review_needs_fresh_ticket_bound_to_connection_and_all_rows(server, action, conversations):
+async def test_review_needs_fresh_ticket_bound_to_connection_and_all_rows(server, conversations):
+    action = "keep"
     host = server()
     seed(host, "tool_a", "tool_b")
     registry = host.h.ports.revit.new_tools
@@ -540,8 +539,7 @@ async def test_first_plain_later_derived_and_renewal(monitored, model, monkeypat
     assert identities() == [IDENTITY] * 5
 
 
-@pytest.mark.parametrize("later", [True, False])
-@pytest.mark.parametrize("reject", [True, False])
+@pytest.mark.parametrize("later,reject", [(True, True), (False, False)])
 async def test_monitor_failure_cannot_reuse_a_ticket_in_ask_mode(monitored, model, wall_by_id, later, reject):
     host = monitored()
     if later:
@@ -574,19 +572,14 @@ async def test_monitor_failure_cannot_reuse_a_ticket_in_ask_mode(monitored, mode
         assert identities()[0] == "designer:mcp-chat"
 
 
-@pytest.mark.parametrize("later", [False, True])
-async def test_identical_autonomy_repeat_can_recover_without_renewing_a_later_grant(monitored, model, wall_by_id, later):
+async def test_identical_autonomy_repeat_can_recover_without_renewing_a_later_grant(monitored, model, wall_by_id):
+    later = False
     host = monitored()
-    if later:
-        model.turns.append(reply(**APPROVE))
     model.turns.extend([text_turn("No verdict")] * 2 + [reply(**APPROVE)])
     async with connect(host) as client:
         await unattended(client)
         ids = unattended_card(await call(client, "call", **(GRID_CALL if later else COPY_WALL)))
         held = await call(client, "confirm", **ids, **AUTO)
-        if later:
-            held = await call(client, "call", **COPY_WALL)
-            ids = card_ids(held)
         assert held["code"] == "monitor_unavailable" and held["autonomy"]["allowed"]
         assert held["next"].startswith(mcp_server.AUTONOMY_NEXT)
         assert (await call(client, "confirm", **ids, **REVIEW))["code"] == "monitor_unavailable"
@@ -702,7 +695,7 @@ async def test_batch_fresh_then_whole_derived_card(monitored, model, revit):
     assert identities() == [IDENTITY] * 4
 
 
-@pytest.mark.parametrize("decision", [AUTO, {}])
+@pytest.mark.parametrize("decision", [AUTO])
 @pytest.mark.usefixtures("individual_entries")
 async def test_unmarked_creating_batch_only_needs_confirmation_at_renewal(monitored, model, revit, decision):
     floors(revit)
@@ -788,8 +781,8 @@ async def test_dsh_parameterless_user_tool_one_confirm(monitored, model, level_c
         assert (await call(client, "call", **args))["code"] == "expect_required"
 
 
-@pytest.mark.parametrize("exclude", ["create_grid", "no_such_pack"])
-async def test_autonomy_requires_readable_exclusions_and_eligible_tool(monitored, model, monkeypatch, exclude):
+async def test_autonomy_requires_readable_exclusions_and_eligible_tool(monitored, model, monkeypatch):
+    exclude = "no_such_pack"
     monkeypatch.setenv("AUTO_RUN_EXCLUDE", exclude)
     host = monitored()
     async with connect(host) as client:

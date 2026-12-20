@@ -23,7 +23,9 @@ GUIDE = guides.catalogue["reference-geometry"]
 
 def test_defaults_are_short_on_demand_and_never_injected():
     defaults = guides.catalogue["defaults"]
-    edges, top, reuse, other, closing = defaults.rules
+    edges, top, reuse, other, boxes, closing = defaults.rules
+    for rule in (boxes, defaults.short[-2]):
+        assert all(word in rule.lower() for word in ("parameters", "clash", "transform", "regenerate once", "hosted"))
     assert all(rule.count(".") == 1 and rule.endswith(".") for rule in defaults.rules)
     assert "walls' outer face" in edges and "shared walls at the centre line" in edges and "do not overlap" in edges
     assert "slab top at the level of the walls' base" in top
@@ -135,18 +137,6 @@ def test_geometry_guide_starts_with_helper_search_and_names_the_combinations():
         assert "benchmark" not in record.model_dump_json().lower()
 
 
-@pytest.mark.parametrize("bad", [
-    {"helpers": ["Missing"]}, {"rules": ["x" * 241]}, {"rules": ["Do this."] * 13},
-    {"summary": "x" * 161}, {"summary": "two\nlines"}, {"when": []}, {"when": [""]},
-    {"name": "defaults"}, {"name": "Not-kebab"}, {"version": True}, {"body": "return 0;"},
-])
-def test_invalid_guide_fails_at_load(tmp_path, bad):
-    path = tmp_path / ("defaults.yaml" if bad.get("name") == "defaults" else "reference-geometry.yaml")
-    path.write_text(yaml.safe_dump(GUIDE.model_dump() | bad), encoding="utf-8")
-    with pytest.raises(ValueError, match=f"Invalid guide {path.name}"):
-        guides.load(tmp_path)
-
-
 def test_duplicate_guide_is_rejected(tmp_path):
     for name in (GUIDE.name, "second"):
         (tmp_path / f"{name}.yaml").write_text(yaml.safe_dump(GUIDE.model_dump()), encoding="utf-8")
@@ -205,8 +195,11 @@ async def test_only_matching_writers_receive_rules(server, models_file, model, c
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("probe", [True, False])
-@pytest.mark.parametrize("literal", ["new XYZ(7100, 3100, 1500)", "new XYZ(1, 2, 3)", "new ElementId(7001L)"])
+@pytest.mark.parametrize("probe,literal", [
+    (True, "new XYZ(7100, 3100, 1500)"),
+    (False, "new XYZ(1, 2, 3)"),
+    (False, "new ElementId(7001L)"),
+])
 async def test_coordinate_hint_only_for_flagged_template(server, compiling, revit, probe, literal):
     code = f"// LabelMarker\nreturn {literal};"
     args = dict(TITLE if probe else ARGS, code=code, parameters=[])

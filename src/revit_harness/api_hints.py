@@ -15,7 +15,9 @@ class Replace:
 
 STRUCTURAL = Replace("StructuralType", "Autodesk.Revit.DB.Structure.StructuralType")
 CAST = "FloorType and WallType are not FamilySymbol. Use TypeByName<FloorType>(document, name)."
-BOX = "In C# read the box with element.get_BoundingBox(view), or get_BoundingBox(null) for the model's box."
+BOX = ("In C# read the box with element.get_BoundingBox(view), or get_BoundingBox(null) for the model's box. "
+       "Use boxes for clash coordination or transforms. Check level, height, host and position from the "
+       "element's parameters, Host and Location.")
 RULES = [
     # Real compile failures in run 20261218-s1r8: BoundingBox[view] (CS1546) and getBoundingBox (CS0122).
     ("CS1546", r"\bBoundingBox\b", BOX),
@@ -90,6 +92,31 @@ def _room_names(words):
                for i, word in enumerate(words[:-2]))
 
 
+def _box_and_parameters(words):
+    """Match the same receiver tokens, including member chains and indexed elements."""
+    if "get_BoundingBox" not in words:
+        return False
+    starts = {end: start for start, end in code_literals.groups(words)[0].items()}
+    boxes, parameters = set(), set()
+    for i, member in enumerate(words):
+        if member not in {"get_BoundingBox", "get_Parameter", "GetParameter", "LookupParameter",
+                          "GetParameters", "GetOrderedParameters", "Parameters", "ParametersMap"}:
+            continue
+        if i < 2 or words[i - 1] not in (".", "?."):
+            continue
+        start = i - 2
+        while start > 0:
+            if start in starts:
+                start = starts[start] - 1
+            elif start >= 2 and words[start - 1] in (".", "?."):
+                start -= 2
+            else:
+                break
+        receiver = tuple(words[max(start, 0):i - 1])
+        (boxes if member == "get_BoundingBox" else parameters).add(receiver)
+    return bool(boxes & parameters)
+
+
 def token_hints(code):
     """(rule, text) pairs for the known facts this code runs into. No model."""
     words = _code_words(code or "")
@@ -102,7 +129,7 @@ def token_hints(code):
         found.append(("measure", MEASURE))
     if _room_names(words):
         found.append(("room_name", ROOM_NAME))
-    if re.search(r"\bBoundingBox \[|\bgetBoundingBox \(", text):
+    if re.search(r"\bBoundingBox \[|\bgetBoundingBox \(", text) or _box_and_parameters(words):
         found.append(("bounding_box", BOX))
     return found
 

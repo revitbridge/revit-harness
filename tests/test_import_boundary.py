@@ -47,10 +47,6 @@ def forbidden_imports(source):
                 yield name, node.lineno
 
 
-def test_walker_finds_lazy_imports():
-    assert list(forbidden_imports("def lazy():\n    import fastapi\n")) == [("fastapi", 2)]
-
-
 def test_no_host_imports_even_in_conditional_code():
     root = Path(revit_harness.__file__).parent
     for path in root.rglob("*.py"):

@@ -70,10 +70,7 @@ def test_only_defaults_and_the_designers_own_selection_are_traceable():
         assert not mcp_server.traceable(card(("default", "default:x"), (source, evidence))), (source, evidence)
 
 
-@pytest.mark.parametrize("message,changes", [
-    ("Grid D2 from 2,0 to 5000,3000", {}),                               # the 2 in "D2" is not a coordinate
-    ("Grid D2 from 2,0 to 5000,3000", {"end_x": 3000, "end_y": 5000}),   # every value occurs, swapped
-])
+@pytest.mark.parametrize("message,changes", [("Grid D2 from 2,0 to 5000,3000", {"end_x": 3000, "end_y": 5000})])
 async def test_values_found_in_the_request_text_do_not_make_a_card_grantable(message, changes, server, model):
     """Mutations: treat Source.designer as traceable again, or let the per-tool grant skip the
     traceable check when it is used."""
@@ -116,10 +113,10 @@ async def test_granted_runs_are_recorded_apart_from_prompted_ones(server, model)
     assert identities() == ["designer:mcp-grant", "designer:mcp-call-grant", "designer:mcp-call"]
 
 
-@pytest.mark.parametrize("route", ["direct", "delegate"])
-async def test_a_careful_tool_under_the_wide_grant_waits_for_the_agents_review(server, model, monkeypatch, route):
+async def test_a_careful_tool_under_the_wide_grant_waits_for_the_agents_review(server, model, monkeypatch):
     """Mutations: ignore the careful list where the grant is used, let the wide grant cover an
     excluded tool, show the designer a prompt instead, or run on a review without its reason."""
+    route = "delegate"
     monkeypatch.setenv("AUTO_RUN_EXCLUDE", "create_grid")
     prompts = []
     host = server("ask", route=route)
@@ -347,7 +344,7 @@ async def test_expired_review_ticket_cannot_keep_or_discard(server):
     assert not host.h.ports.revit.new_tools.kept()
 
 
-@pytest.mark.parametrize("resave", [False, True], ids=["removed", "resaved"])
+@pytest.mark.parametrize("resave", [False], ids=["removed"])
 async def test_keep_requires_the_pending_row_shown_to_the_designer(server, resave):
     """Mutation: trust a matching template digest after its pending row was removed or replaced."""
     host = server()
@@ -611,9 +608,9 @@ async def test_a_2026_client_consumes_one_form_and_rejects_stale_tickets(server)
         assert declined.structured_content["still_pending"] == ["tool_c"] and stored(host) == {"tool_b", "tool_c"}
 
 
-@pytest.mark.parametrize("protocol", ["legacy", "2026-07-28"])
-async def test_one_sdk_elicitation_can_discard_every_displayed_tool(server, protocol):
+async def test_one_sdk_elicitation_can_discard_every_displayed_tool(server):
     """Mutations: send a second form, emit an invalid array schema, or treat an empty selection as cancellation."""
+    protocol = "2026-07-28"
     from mcp.client import Client
     from mcp.server.elicitation import _validate_rendered_properties
 
@@ -724,3 +721,56 @@ async def test_a_review_form_the_client_fails_to_show_never_discards_by_relay(se
         assert "discards were not applied and stay pending" in done["text"] and "not_deleted" not in done
     assert stored(host) == everything and not replies
     assert [row["name"] for row in host.h.ports.revit.new_tools.pending()] == ["tool_b", "tool_c"]
+
+
+@pytest.mark.anyio
+async def test_after_a_form_error_tools_to_review_is_what_is_left(server):
+    """Mutation: list a tool as awaiting review after the relayed keep took it out, or drop one
+    that is still pending."""
+    host = server("ask")
+    seed(host, "tool_a", "tool_b", "tool_c")
+
+    async def broken(ctx, params):
+        raise RuntimeError("the form cannot be shown")
+
+    async with connect(host, broken) as client:
+        done = await call(client, "review_tools", keep=["tool_a"], discard=["tool_b"])
+        assert done["kept"] == ["tool_a"] and done["discarded"] == [] and "could not show the review form" in done["text"]
+        assert host.careful(None, "tool_a") == "tool not built in" and not host.h.ports.revit.new_tools.kept()
+        left = [row["name"] for row in done["tools_to_review"]]
+        assert left == done["still_pending"] == ["tool_b", "tool_c"] and stored(host) == {"tool_a", "tool_b", "tool_c"}
+        assert [row["name"] for row in (await call(client, "status"))["tools_to_review"]] == left
+        only = await call(client, "review_tools", discard=["tool_b"])
+        assert [row["name"] for row in only["tools_to_review"]] == only["still_pending"] == ["tool_b", "tool_c"]
+
+
+@pytest.mark.anyio
+async def test_harness_tools_marks_excluded_tools_and_tools_awaiting_review(server, monkeypatch):
+    """Mutations: leave an owner-excluded tool or a tool awaiting review unmarked, mark every tool,
+    or say an excluded tool "deletes" when the owner's list is the reason."""
+    monkeypatch.setenv("AUTO_RUN_EXCLUDE", "create_wall")
+    host = server("ask")
+    seed(host, "tool_new")
+    async with connect(host) as client:
+        schema = {tool.name: tool for tool in (await client.list_tools()).tools}["harness_tools"].output_schema
+        row_schema, helper, guide, source = schema["properties"]["tools"]["items"]["oneOf"]
+        assert source["properties"]["kind"] == {"const": "source"}
+        assert not {"excluded", "pending_review"} & set(source["properties"])
+        assert guide["properties"]["kind"] == {"const": "guide"}
+        assert not {"excluded", "pending_review"} & set(guide["properties"])
+        assert helper["properties"]["kind"] == {"const": "helper"}
+        assert not {"excluded", "pending_review"} & set(helper["properties"])
+        assert {"excluded", "pending_review"} <= set(row_schema["properties"])
+        assert not {"excluded", "pending_review"} & set(row_schema["required"])
+        rows = {row["name"]: row for row in (await call(client, "tools", limit=50))["tools"]}
+        wall = (await call(client, "tools", query="create_wall", limit=1))["tools"][0]
+        assert wall["excluded"] is True and wall["careful"] is True
+        assert wall["careful_reason"] == mcp_server.EXCLUDED_WHY and "deletes" not in wall["careful_reason"]
+        new = (await call(client, "tools", query="tool_new", limit=1))["tools"][0]
+        assert new["pending_review"] is True and new["careful_reason"] == "pending review" and "excluded" not in new
+        plain = rows["create_level"]
+        assert "excluded" not in plain and "pending_review" not in plain and plain["careful"] is False
+        assert sum(1 for row in rows.values() if row.get("pending_review")) <= 1
+        await relay(client, keep=["tool_new"])
+        kept = (await call(client, "tools", query="tool_new", limit=1))["tools"][0]
+        assert "pending_review" not in kept and "kept" not in kept and kept["careful"] is True

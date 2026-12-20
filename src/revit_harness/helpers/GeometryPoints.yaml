@@ -2,7 +2,7 @@ name: GeometryPoints
 version: 1
 group: 3d
 signature: "(List<XYZ> points, int fromGeometry, int fromBoxes, List<string> skipped) GeometryPoints(IEnumerable<object> items, bool boxes = false, View view = null)"
-summary: "Collect world-coordinate vertices of elements, solids, faces, edges, curves, meshes, points and bounding boxes, through nested instances, for oriented boxes, hulls and extents."
+summary: "Collect world-coordinate vertices through nested instances for oriented boxes, hulls and extents, using the boxes option for outline and contact work, not to confirm a created element."
 returns: "Points in world coordinates: edge tessellations, curved-face triangulations, mesh vertices and points, with nested family and link instances transformed. Counts of items read from geometry and from axis-aligned boxes, and items with neither, each with a reason. An element without geometry falls back to its box. Lists, loops and geometry elements are walked, so a List<Element> or a CurveLoop is one item."
 units: "Native feet. boxes true reads only each element's axis-aligned BoundingBoxXYZ: fast but loose for rotated elements. view, when given, reads the geometry and boxes shown in that view."
 tags: [vertices, points, geometry, element, solid, tessellate, bounding box, instance, nested, extents, sample, 包围盒]

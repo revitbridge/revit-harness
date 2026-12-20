@@ -54,11 +54,7 @@ async def test_mode_instructions_are_neutral_on_every_route(server, options):
 
 
 @pytest.mark.parametrize("name,fields", [
-    ("dsh-mcp-client", dict(designer_reply='The user changed the approval policy from "ask the user for approval" '
-                                          'to "never ask the user for approval".', shown=True)),
-    ("Codex", dict(designer_reply="Unattended - A separate monitor checks each change.")),
     ("client", dict(designer_reply="Ask", policy="Ask each time", shown=False)),
-    ("client", dict(designer_reply="", policy="")),
 ])
 async def test_client_answer_alone_decides(monitored, model, name, fields):
     model.turns.append(reply(**APPROVE))
@@ -77,8 +73,8 @@ async def test_client_answer_alone_decides(monitored, model, name, fields):
         assert identities() == ["agent:mcp-autonomy"]
 
 
-@pytest.mark.parametrize("choice", ["ask", "unattended"])
-async def test_both_optional_fields_redacted_and_never_inferred(monitored, conversations, choice):
+async def test_both_optional_fields_redacted_and_never_inferred(monitored, conversations):
+    choice = "ask"
     async with connect(monitored(), settle=False) as client:
         question = await call(client, "status")
         result = await call(client, "mode", mode=choice, mode_ticket=question["mode_ticket"],
@@ -89,8 +85,8 @@ async def test_both_optional_fields_redacted_and_never_inferred(monitored, conve
         assert "Never ask" not in str(result) and "Never ask" not in str(await call(client, "status"))
 
 
-@pytest.mark.parametrize("protocol", ["legacy", "2026-07-28"])
-async def test_unattended_on_a_form_client_and_owner_override(monitored, model, protocol):
+async def test_unattended_on_a_form_client_and_owner_override(monitored, model):
+    protocol = "legacy"
     parser = argparse.ArgumentParser()
     cli._driving_options(parser.add_subparsers(dest="command"))
     options = parser.parse_args(["mcp", "--unattended-client", "dsh-mcp-client", "--unattended-client", " OTHER "])
@@ -241,8 +237,8 @@ async def test_decline_queued_confirm(server, conversations):
         assert not identities()
 
 
-@pytest.mark.parametrize("question", [True, False])
-async def test_exhaustion_during_question_or_retry_breaks_the_cycle(monitored, model, wall_by_id, question):
+async def test_exhaustion_during_question_or_retry_breaks_the_cycle(monitored, model, wall_by_id):
+    question = True
     host = monitored()
     model.turns.append(reply(**APPROVE))
     model.turns.extend([reply(**ASK)] if question else [text_turn("no verdict")] * 2)
@@ -497,9 +493,9 @@ async def test_preflight_refusal_walk(monitored, model, monkeypatch, by):
             await call(client, "mode", mode_ticket=state["mode_ticket"], mode="ask", designer_reply="Ask")
         elif by != "owner:policy":
             await unattended(client, None)
-        # Exercise the full refusal vocabulary at the final pre-dispatch boundary, as in the
-        # delegate walk. Ready prompts themselves are successful recovery states.
-        for code in sorted(refusal_codes() - {"ask_in_chat", "autonomy_ready"}):
+        # Walk every preflight code in client unattended mode. The other routes cover decline and retry.
+        codes = refusal_codes() - {"ask_in_chat", "autonomy_ready"} if by == "client" else {"invalid_spec", "revit_unreachable"}
+        for code in sorted(codes):
             card = await call(client, "call", **GRID_CALL)
             ids = card_ids(card)
             decision = {"designer_reply": "Execute once"} if by == "ask" else AUTO

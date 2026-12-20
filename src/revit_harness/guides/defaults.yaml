@@ -7,11 +7,13 @@ rules:
   - When no height is given, place the slab top at the level of the walls' base.
   - When the request leaves the type or material open, reuse an existing type or material in the model that matches by name or meaning before creating one.
   - For anything else left open, choose the simplest reading, do it and say so.
+  - Confirm elements by parameters and location, using boxes only for clash coordination and transforms, and regenerate once after placing a hosted instance before reading its point or head height.
   - In unattended mode apply these without asking and list each one used in the final report, while in ask mode the designer may be asked.
 short:
-  - 'Floors bounded by walls: exterior edges at the walls'' outer face, shared walls split at the centre line.'
-  - 'No height given: slab top at the walls'' base level.'
-  - 'Type or material left open: reuse a matching one in the model before creating one.'
-  - 'Anything else open: choose the simplest reading, do it and say so.'
-  - 'Unattended: apply these without asking and list each in the final report.'
+  - 'Floors follow outer wall faces and shared wall centre lines.'
+  - 'Default slab top to wall base level.'
+  - 'Reuse matching types and materials by default.'
+  - 'Else take the simplest reading and say so.'
+  - 'Confirm by parameters, boxes only for clash or transforms. Regenerate once before reading a new hosted point.'
+  - 'Unattended: apply without asking and report defaults used.'
 helpers: []
