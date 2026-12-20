@@ -5,6 +5,7 @@ import time
 from contextlib import aclosing
 from dataclasses import dataclass
 
+from revit_harness.build import build_identity
 from revit_harness.driver import message_language, raise_for_status
 from revit_harness.service import Approvals, Service
 from revit_harness.errors import ApiError
@@ -194,7 +195,7 @@ async def run_task(service, profile, language, task, options, stop):
 def saved_task(result, keep_events, redactor):
     # A provider can split a credential across text deltas. Preserve their order
     # while withholding those fragments if independent redaction would leak it.
-    row = dict(result)
+    row = dict(result, build=build_identity()["label"])
     events = row.pop("events", [])
     row.pop("tools", None)
     if keep_events and events:
@@ -209,6 +210,7 @@ def saved_task(result, keep_events, redactor):
 
 
 async def run_profile(harness, trace, profile, prefix, tasks, repeat, options, *, stop, finished_task):
+    build = build_identity()["label"]
     runs = []
     for index in range(1, repeat + 1):
         if stop.is_set():
@@ -231,7 +233,10 @@ async def run_profile(harness, trace, profile, prefix, tasks, repeat, options, *
             results.append(saved)
             finished_task(profile, label, saved)
         totals, by_role = run_totals(measured)
-        run = {"label": label, "tasks": results, "totals": totals, "by_role": by_role}
+        run = {"label": label, "build": build, "tasks": results, "totals": totals, "by_role": by_role}
         runs.append(run)
-    return {"profile": profile, "run": "auto" if options.unattended else "confirm",
-            "runs": runs, "summary": summarize(runs)}
+    summary = summarize(runs)
+    for task in summary["tasks"]:
+        task["build"] = build
+    return {"profile": profile, "build": build, "run": "auto" if options.unattended else "confirm",
+            "runs": runs, "summary": summary}

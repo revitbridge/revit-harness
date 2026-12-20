@@ -1,0 +1,54 @@
+name: FacesAlong
+version: 1
+group: view
+signature: "(List<(PlanarFace face, Reference reference, XYZ normal, XYZ centre, bool centreOnFace, double areaM2, double atMm, ElementId id)> faces, List<List<int>> clusters) FacesAlong(IEnumerable<object> items, XYZ direction, string relation = \"either\", double tolDeg = 1, double clusterMm = 0, View view = null)"
+summary: "Find the planar faces of elements or solids whose normal is parallel, opposite or perpendicular to a direction, with references for dimensions, centres, areas and positions along it, grouped into clusters by distance."
+returns: "Faces sorted by their position along direction, each with its Reference (from ComputeReferences, for dimensions), world normal, centre at the middle of the face's UV box and whether that point lies on the face (false for L shapes and rings), area, position in mm along direction and the element id (InvalidElementId for a solid). clusters lists face indices whose consecutive positions differ by at most clusterMm, in order, so clusters[0] and clusters.Last() are the first and last groups, such as structural faces against finish faces 100 mm away. Nested family instances, such as stair runs and landings, are walked with their transforms."
+units: "Native geometry in feet, angles in degrees, positions and cluster gap in mm. relation is either (parallel or opposite), parallel (normal along direction), opposite or perpendicular. view, when given, reads the geometry as shown in that view."
+tags: [faces, planar, normal, parallel, perpendicular, opposite, reference, dimension, stairs, riser, tread, cluster, finish, extreme]
+applies_when: ["Faces of an element facing a direction for dimensioning", "First and last faces of an element along a direction"]
+not_for: ["curved faces"]
+needs: [Mm]
+body: |-
+  (List<(PlanarFace face, Reference reference, XYZ normal, XYZ centre, bool centreOnFace, double areaM2, double atMm, ElementId id)> faces, List<List<int>> clusters) FacesAlong(IEnumerable<object> items, XYZ direction, string relation = "either", double tolDeg = 1, double clusterMm = 0, View view = null)
+  {
+    if (items == null || direction == null || direction.GetLength() < 1e-12 || !(tolDeg >= 0 && tolDeg < 45) || !(clusterMm >= 0))
+        throw new ArgumentException("FacesAlong: supply items, a nonzero direction, tolDeg from 0 to 45 and clusterMm >= 0.");
+    if (!new[] { "either", "parallel", "opposite", "perpendicular" }.Contains(relation)) throw new ArgumentException("FacesAlong: relation must be either, parallel, opposite or perpendicular.");
+    var k = direction.Normalize();
+    double cos = Math.Cos(tolDeg * Math.PI / 180), sin = Math.Sin(tolDeg * Math.PI / 180);
+    var options = view != null ? new Options { ComputeReferences = true, View = view } : new Options { ComputeReferences = true, DetailLevel = ViewDetailLevel.Fine };
+    var found = new List<(PlanarFace face, Reference reference, XYZ normal, XYZ centre, bool centreOnFace, double areaM2, double atMm, ElementId id)>();
+    void Walk(GeometryObject g, Transform t, ElementId id)
+    {
+        if (g is GeometryInstance i) { foreach (var x in i.GetSymbolGeometry()) Walk(x, t.Multiply(i.Transform), id); return; }
+        if (g is GeometryElement ge) { foreach (var x in ge) Walk(x, t, id); return; }
+        if (!(g is Solid s)) return;
+        foreach (var f in s.Faces.OfType<PlanarFace>())
+        {
+            var n = t.OfVector(f.FaceNormal).Normalize();
+            double c = n.DotProduct(k);
+            bool ok = relation == "parallel" ? c >= cos : relation == "opposite" ? c <= -cos : relation == "either" ? Math.Abs(c) >= cos : Math.Abs(c) <= sin;
+            if (!ok) continue;
+            var box = f.GetBoundingBox();
+            var uv = (box.Min + box.Max) / 2;
+            var centre = t.OfPoint(f.Evaluate(uv));
+            found.Add((f, f.Reference, n, centre, f.IsInside(uv), f.Area * 0.09290304, Mm(centre.DotProduct(k)), id));
+        }
+    }
+    foreach (var o in items)
+    {
+        if (o is Element e) { var ge = e.get_Geometry(options); if (ge != null) Walk(ge, Transform.Identity, e.Id); }
+        else if (o is GeometryObject g) Walk(g, Transform.Identity, ElementId.InvalidElementId);
+        else if (o != null) throw new ArgumentException($"FacesAlong: a {o.GetType().Name} is neither an element nor geometry.");
+    }
+    found = found.OrderBy(f => f.atMm).ToList();
+    var clusters = new List<List<int>>();
+    for (int i = 0; i < found.Count; i++)
+        if (i > 0 && found[i].atMm - found[i - 1].atMm <= clusterMm + 1e-6) clusters[clusters.Count - 1].Add(i);
+        else clusters.Add(new List<int> { i });
+    return (found, clusters);
+  }
+example: |-
+  var risers = FacesAlong(new object[] { stairs }, runDirection, "opposite", 1, 100);
+  return risers.clusters.Select(c => risers.faces[c[0]].atMm);

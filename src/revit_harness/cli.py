@@ -12,7 +12,8 @@ from pathlib import Path
 from revit_harness import __version__
 from revit_harness.config_file import ConfigError, entry_label
 from revit_harness.models import (
-    CODER, LOOKER, ENV_ENTRY, ModelsFile, configured_keys, load_models, resolve, resolve_entry, short_key_notes,
+    CODER, LOOKER, MONITOR, MONITOR_SECONDS, ENV_ENTRY, ModelsFile, configured_keys, load_models, resolve, resolve_entry,
+    short_key_notes,
 )
 from revit_harness.profiles import BUILTINS, Harness, load_harness
 
@@ -73,7 +74,7 @@ def routing(models, allow_http, model=None):
         raise ConfigError("The profile's model entry is not configured.")
     entry = models.entries[target.entry].label if models else target.entry
     rows = {"planner": {"entry": entry, "model": target.model, "key": "set" if target.api_key else "missing"}}
-    for role in (LOOKER, CODER):
+    for role in (LOOKER, CODER, MONITOR):
         if models and role in models.roles:
             target = resolve(role, models, allow_http=allow_http)
             rows[role] = {"entry": models.entry(role).label, "model": target.model,
@@ -118,6 +119,20 @@ def _driving_options(commands):
                      help="'ask' prompts the designer (default). 'auto' refuses model cards and runs structured "
                           "calls within the exclusions and budget. 'client' trusts a client prompt. "
                           "'never' disables write approvals.")
+    mcp.add_argument("--no-chat-approval", action="store_true",
+                     help="refuse writes when the client shows no approval form (direct ask mode only)")
+    mcp.add_argument("--no-chat-grant", action="store_true",
+                     help="limit chat approval to one execution per card (direct ask mode only)")
+    mcp.add_argument("--unattended-client", action="append", default=[], metavar="NAME",
+                     help="start this MCP client unattended without a prompt (repeatable, requires autonomy)")
+    mcp.add_argument("--hide-tools", action="append", default=[], metavar="NAMES",
+                     help="hide comma-separated installed tool names on this server (repeatable)")
+    mcp.add_argument("--no-autonomy", action="store_true",
+                     help="disable unattended execution (direct ask mode only)")
+    mcp.add_argument("--no-code", action="store_true",
+                     help="omit harness_code and disable planner code generation")
+    mcp.add_argument("--no-generalize", action="store_true",
+                     help="disable background rewrites, comparison of code runs and tool extraction")
     app.add_argument("--planner-code", action="store_true",
                      help="let the planner write code itself when no tool fits (off by default here: "
                           "the calling program writes it)")
@@ -131,6 +146,16 @@ def _driving_options(commands):
     mcp.add_argument("--print-instructions", action="store_true",
                      help="print the instructions this server gives the calling agent and exit, for a client "
                           "whose settings need them pasted once")
+    mcp.add_argument("--monitor-budget", type=float, metavar="SECONDS", default=MONITOR_SECONDS,
+                     help=f"base deadline per monitor attempt (default: {MONITOR_SECONDS} seconds)")
+    mcp.add_argument("--review-first", action="store_true",
+                     help="Wait for monitor review even for measured changes.")
+    mcp.add_argument("--data-dir", action="append", default=[], metavar="PATH",
+                     help="allow table sources under this directory (repeatable, no file access by default)")
+    mcp.add_argument("--review-every-call", action="store_true",
+                     help="Require review before execution even for built-in creating tools and approved templates.")
+    mcp.add_argument("--monitor-parallel", type=int, choices=range(1, 9), default=4, metavar="N",
+                     help="maximum concurrent monitor reviews per process (1-8, default: 4)")
     mcp.add_argument("--auto-budget", type=int, metavar="N",
                      help="unattended executions per server process (auto mode only, default: AUTO_RUN_MAX_STEPS)")
     mcp.set_defaults(json=False, debug=False)
@@ -173,8 +198,11 @@ class BuildOptions:
     entry: str = "neutral"
     unattended: bool = False
     route: str = "direct"
+    chat_approval: bool = False
+    chat_grant: bool = False
     planner_code: bool | None = None
     planner_budget: float | None = None
+    monitor_budget: float = MONITOR_SECONDS
 
     @classmethod
     def from_cli(cls, args):
@@ -186,6 +214,11 @@ class BuildOptions:
             values["entry"] = "terminal"
         elif command == "mcp":
             values["entry"] = "mcp"
+            if getattr(args, "no_code", False):
+                values["planner_code"] = False
+            values["chat_approval"] = (getattr(args, "confirm", None) == "ask" and values["route"] == "direct"
+                                       and not getattr(args, "no_chat_approval", False))
+            values["chat_grant"] = values["chat_approval"] and not getattr(args, "no_chat_grant", False)
         values["unattended"] = getattr(args, "confirm", None) in ("yes", "auto")
         return cls(**values)
 
@@ -257,10 +290,11 @@ def build(options: BuildOptions, *, output=None, redactor=None, without_model=Fa
     route = getattr(options, "route", "direct") if command == "mcp" else None
     trace = CallTrace(options.trace, options.trace_requests, redactor, route=route)
     if output is not None:
-        trace.on_error = output.diagnostic
+        trace.on_error = lambda message: output.diagnostic(message)
     model_port = ObservedModels(models, allow_http=allow_http, trace=trace)
     ports = Ports(revit, model_port, trace, secrets=lambda: frozenset(redactor.keys))
-    entries = {"terminal": Entry.terminal, "mcp": Entry.mcp, "neutral": Entry.neutral}
+    entries = {"terminal": Entry.terminal, "neutral": Entry.neutral,
+               "mcp": lambda: Entry.mcp(chat_approval=getattr(options, "chat_approval", False))}
     unattended = getattr(options, "unattended", False)
     entry = entries[getattr(options, "entry", "neutral")]()
     delegate = route == "delegate"
@@ -276,7 +310,8 @@ def build(options: BuildOptions, *, output=None, redactor=None, without_model=Fa
         if budget < 0 or budget != budget:
             raise ConfigError("--planner-budget must be 0 (no budget) or a positive number of seconds.")
         budget = budget or None
-    turn = TurnOptions(entry=entry, unattended=unattended, planner_budget=budget, delegate=delegate)
+    turn = TurnOptions(entry=entry, unattended=unattended, planner_budget=budget, delegate=delegate,
+                       monitor_budget=getattr(options, "monitor_budget", MONITOR_SECONDS))
     harness = Driver(ports, harness=registry, profile=profile, language=options.lang, options=turn)
     return harness, redactor, trace
 
@@ -326,6 +361,7 @@ def main(argv: list[str] | None = None, *, reader=None) -> int:
     parser = parser_type(prog="revit-harness", description=__doc__)
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("experience", help="show measured creating calls, winners and repeated refusals")
     grants = commands.add_parser("grants", help="list or revoke the designer's stored project grants")
     grants.add_argument("--revoke", metavar="PREFIX|all", help="remove one matching grant, or all project grants")
     tools = commands.add_parser("tools", help="list or change trust in installed user tool templates")
@@ -353,6 +389,8 @@ def main(argv: list[str] | None = None, *, reader=None) -> int:
         parser.error("subcommand not available in this version")
     try:
         args = parser.parse_args(argv)
+        if args.command == "mcp" and (not math.isfinite(args.monitor_budget) or args.monitor_budget <= 0):
+            raise _UsageError("--monitor-budget must be a positive finite number of seconds.")
         if args.command == "mcp" and args.form_wait is not None:
             if not math.isfinite(args.form_wait) or args.form_wait < 0:
                 raise _UsageError("--form-wait must be 0 (no limit) or a positive finite number of seconds.")
@@ -370,8 +408,14 @@ def main(argv: list[str] | None = None, *, reader=None) -> int:
                 from revit_harness.events import Event, to_json
                 print(to_json(Event("cli", {"state": "final", "outcome": "error", "exit_code": 2})), flush=True)
         return 2
+    if args.command == "experience":
+        from revit_harness import experience
+        from revit_harness.local import LocalRevit
+
+        print("\n".join(experience.display(LocalRevit())))
+        return 0
     if args.command == "tools":
-        from revit_bridge.capabilities import ToolStore
+        from revit_harness.packs import LocalToolStore
         from revit_harness.new_tools import NewTools
 
         registry = NewTools()
@@ -383,7 +427,7 @@ def main(argv: list[str] | None = None, *, reader=None) -> int:
                 for name, digest in sorted(kept.items()):
                     print(f"{name}  {digest}")
             elif args.trust:
-                registry.trust(ToolStore(), args.trust)
+                registry.trust(LocalToolStore(), args.trust)
                 print(f"Trusted the current template of {args.trust}.")
             else:
                 if registry.untrust(args.untrust):
@@ -438,7 +482,7 @@ def main(argv: list[str] | None = None, *, reader=None) -> int:
             return 2
         if args.print_instructions:
             from revit_harness.mcp_server import instructions_for
-            print(instructions_for(args.route))
+            print(instructions_for(args.route, BuildOptions.from_cli(args).chat_approval))
             return 0
         # The client reads this server's stderr as UTF-8 and stops reading at the first byte
         # that is not: a locale encoding (cp936 on a Chinese Windows) must never reach it.

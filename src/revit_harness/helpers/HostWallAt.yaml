@@ -1,0 +1,43 @@
+name: HostWallAt
+version: 2
+signature: "Wall HostWallAt(Dictionary<long, List<Wall>> walls, long levelId, XYZ point, string levelName)"
+summary: "Find the nearest wall on one base level within half its width plus 1 mm."
+returns: "The nearest wall. Throws for missing hosts or distances tied within 1 mm."
+units: "Model feet."
+tags: [wall, host, point, window, door]
+applies_when: ["Find a host in walls grouped by base level once before a loop"]
+not_for: ["Face hosts"]
+needs: []
+body: |-
+  Wall HostWallAt(Dictionary<long, List<Wall>> walls, long levelId, XYZ point, string levelName)
+  {
+      Wall best = null;
+      const double tolerance = 1.0 / 304.8 + 1e-9;
+      double nearest = double.PositiveInfinity, second = double.PositiveInfinity;
+      if (walls.TryGetValue(levelId, out var candidates))
+      {
+          foreach (var wall in candidates)
+          {
+              var curve = (wall.Location as LocationCurve)?.Curve;
+              if (curve == null || !curve.IsBound) continue;
+              var start = curve.GetEndPoint(0);
+              var at = new XYZ(point.X, point.Y, start.Z);
+              double distance = curve.Distance(at);
+              if (distance > wall.Width / 2 + tolerance) continue;
+              if (distance < nearest)
+              {
+                  second = nearest;
+                  nearest = distance;
+                  best = wall;
+              }
+              else if (distance < second) second = distance;
+          }
+      }
+      if (best == null) throw new InvalidOperationException("no_host: No wall at this point on " + levelName + ".");
+      if (second - nearest <= tolerance) throw new InvalidOperationException("ambiguous_host: Several walls at this point on " + levelName + ".");
+      return best;
+  }
+example: |-
+  var walls = new FilteredElementCollector(document).OfClass(typeof(Wall)).Cast<Wall>()
+      .GroupBy(w => w.LevelId.Value).ToDictionary(g => g.Key, g => g.ToList());
+  return HostWallAt(walls, level.Id.Value, point, level.Name).Id.Value;

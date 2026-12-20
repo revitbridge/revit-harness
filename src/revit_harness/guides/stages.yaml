@@ -1,0 +1,27 @@
+name: stages
+version: 1
+summary: Suggested building order and fixed completion checks.
+when: []
+helpers: []
+source_needs:
+  grid_intersections: [grids]
+  grid_segments: [grids]
+  grid_outline: [grids]
+  regions: [levels]
+  room_edges: [walls, rooms]
+rules:
+  - Give harness_state a plan of stages or kinds with optional counts. Omitted stages are skipped.
+  - Check counts and all table checks, then resolve repairs. Finish with harness_status.
+stages:
+  - {id: levels, categories: [OST_Levels], needs: []}
+  - {id: grids, categories: [OST_Grids], needs: [levels]}
+  - {id: materials, categories: [OST_Materials], needs: [levels]}
+  - {id: types, categories: ["(types)"], needs: [levels]}
+  - {id: columns, categories: [OST_StructuralColumns, OST_Columns], needs: [levels], source: grid_intersections}
+  - {id: beams, categories: [OST_StructuralFraming], needs: [levels], source: grid_segments}
+  - {id: floors, categories: [OST_Floors], needs: [levels], source: grid_outline}
+  - {id: walls, categories: [OST_Walls], needs: [levels], source: grid_segments}
+  - {id: rooms, categories: [OST_Rooms], needs: [levels, walls], source: regions}
+  - {id: doors, categories: [OST_Doors], needs: [levels, walls], source: room_edges}
+  - {id: windows, categories: [OST_Windows], needs: [levels, walls], source: room_edges}
+  - {id: closing, categories: [], needs: [], done: summary}

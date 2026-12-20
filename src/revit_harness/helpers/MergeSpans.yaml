@@ -1,0 +1,35 @@
+name: MergeSpans
+version: 1
+group: 3d
+signature: "(List<(double from, double to)> merged, List<(double from, double to)> gaps, double covered) MergeSpans(IEnumerable<(double from, double to)> spans, double tol = 0, double? from = null, double? to = null)"
+summary: "Merge overlapping one-dimensional spans, list the gaps between them and measure the covered length, optionally within a window."
+returns: "Merged spans in increasing order, the gaps between them (and to the window's ends when from or to is given), and the covered length inside the window. Spans may run either way; spans whose ends lie within tol of each other merge."
+units: "Any one unit for all values, such as mm along a wall or degrees of a sweep."
+tags: [interval, spans, merge, overlap, gaps, coverage, covered length, one dimensional, ranges, union, 重叠]
+applies_when: ["Merge overlapping ranges along a line and find the gaps", "Covered length of spans along a wall or pipe"]
+not_for: ["two-dimensional regions"]
+needs: []
+body: |-
+  (List<(double from, double to)> merged, List<(double from, double to)> gaps, double covered) MergeSpans(IEnumerable<(double from, double to)> spans, double tol = 0, double? from = null, double? to = null)
+  {
+    if (spans == null || !(tol >= 0) || from > to) throw new ArgumentException("MergeSpans: supply spans, a non-negative tolerance and a window with from <= to.");
+    var merged = new List<(double from, double to)>();
+    foreach (var s in spans.Select(s => (a: Math.Min(s.from, s.to), b: Math.Max(s.from, s.to))).Where(s => !double.IsNaN(s.a) && !double.IsNaN(s.b)).OrderBy(s => s.a))
+        if (merged.Count > 0 && s.a <= merged[merged.Count - 1].to + tol) merged[merged.Count - 1] = (merged[merged.Count - 1].from, Math.Max(merged[merged.Count - 1].to, s.b));
+        else merged.Add((s.a, s.b));
+    double lo = from ?? double.NegativeInfinity, hi = to ?? double.PositiveInfinity, covered = 0, at = lo;
+    var gaps = new List<(double from, double to)>();
+    foreach (var m in merged)
+    {
+        double a = Math.Max(m.from, lo), b = Math.Min(m.to, hi);
+        if (b <= a) continue;
+        if (a - at > tol && !double.IsInfinity(at)) gaps.Add((at, a));
+        covered += b - a;
+        at = b;
+    }
+    if (to.HasValue && hi - at > tol && !double.IsInfinity(at)) gaps.Add((at, hi));
+    return (merged, gaps, covered);
+  }
+example: |-
+  var cover = MergeSpans(openings.Select(o => (o.fromMm, o.toMm)), 1, 0, wallLengthMm);
+  return new { cover.covered, cover.gaps };

@@ -1,16 +1,22 @@
 """Pack lookups, snapshot validation and execution results shared by Revit ports."""
+import math
 import re
+import tempfile
+from collections import Counter
 from copy import deepcopy
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
 import yaml
 from revit_bridge.capabilities import ToolStore
-from revit_bridge.capabilities.store import normalize_pack
+from revit_bridge.capabilities.store import PACK_FIELDS, normalize_pack
 from revit_bridge.execution import ExecutionResult
 from revit_bridge.snapshot.project import ProjectSnapshot, take_snapshot
 from revit_bridge.spec.models import TaskSpec
 
+from revit_harness import guides, helpers
+from revit_harness.cards import combined_limit
 from revit_harness.errors import ApiError, revit_unreachable
 from revit_harness.call_timing import timed
 from revit_harness.read_client import StampedClient
@@ -18,6 +24,8 @@ from revit_harness.read_client import StampedClient
 
 # The name becomes a filename in ToolStore.
 TOOL_NAME_MAX = 100
+# Row tools the harness owns (builtin_rows.py). They have no pack file.
+HARNESS_TABLE_NAMES = frozenset({"ensure_material", "ensure_family_type", "ensure_layered_type"})
 INVALID_TOOL_NAME = "invalid_tool_name"
 _TOOL_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # CON, PRN, AUX, NUL, COM0-9 and LPT0-9, in any case (no extension can occur: no dot).
@@ -33,12 +41,110 @@ def _parsed_builtin(name, text):
     return normalize_pack(data, fallback_name=name)
 
 
+class ApprovedPackStore(ToolStore):
+    """Render placeholders only in the checked pack's template, then attach its exact library."""
+
+    def __init__(self, store, pack):
+        super().__init__(user_dir=store.user_dir, builtin_dir=store.builtin_dir)
+        self.pack = pack
+
+    def load(self, name):
+        return self.pack if self.pack and self.pack.name == name else None
+
+    def render_body(self, name, params=None):
+        return super().render(name, params)
+
+    def render(self, name, params=None):
+        body, errors = self.render_body(name, params)
+        pins = getattr(self.pack, "uses", {})
+        if body is None or errors or not pins:
+            return body, errors
+        code = helpers.Source(body, helpers.pinned(pins)).code
+        if len(code) > combined_limit():
+            return None, [f"Code with helpers exceeds {combined_limit()} characters."]
+        return code, []
+
+
 class LocalToolStore(ToolStore):
     """Reuse only parsing. Visibility, file contents, defaults and usage are live on every load."""
+
+    hidden_names: frozenset[str] = frozenset()
+
+    def path_of(self, name):
+        # ToolStore.load, pack origin and replacement checks all use this lookup.
+        if self.hidden_names and name.casefold() in self.hidden_names:
+            return None
+        return super().path_of(name)
+
+    def list_tools(self):
+        # The bridge enumerates files independently of path_of, including for search and match_tool.
+        tools = super().list_tools()
+        if not self.hidden_names:
+            return tools
+        tools = [t for t in tools if t.name.casefold() not in self.hidden_names]
+        # Some shipped descriptions recommend another pack. Only edit the catalogue copies,
+        # never the loaded pack, defaults, code or guide text.
+        references = {"list_types": "the project type list", "list_mep_types": "the MEP type list",
+                      "change_type": "a type change"}
+        for name in self.hidden_names.intersection(references):
+            pattern = re.compile(rf"\b{name}\b", re.IGNORECASE)
+            for tool in tools:
+                tool.description = pattern.sub(references[name], tool.description)
+                for param in tool.parameters:
+                    if isinstance(param.get("description"), str):
+                        param["description"] = pattern.sub(references[name], param["description"])
+        return tools
 
     @timed("usage")
     def record_usage(self, name, success=True):
         return super().record_usage(name, success=success)
+
+    def _to_tool(self, data, usage=None):
+        tool = super()._to_tool(data, usage)
+        if "brace_escapes" in data:
+            tool.brace_escapes = data["brace_escapes"]
+        if "uses" in data:
+            try:
+                tool.uses = {h.name: h.version for h in helpers.pinned(data["uses"])}
+            except ValueError as exc:
+                tool.helper_error = str(exc)
+                tool.validation_errors.append(tool.helper_error)
+        return tool
+
+    def render(self, name, params=None):
+        return ApprovedPackStore(self, self.load(name)).render(name, params)
+
+    def _write_user_pack(self, name, data):
+        if "uses" not in data and "brace_escapes" not in data:
+            return super()._write_user_pack(name, data)
+        # Preserve pins across ordinary metadata edits, even when a version is missing.
+        from revit_harness.new_tools import publish_bytes
+        pack = {k: data[k] for k in (*PACK_FIELDS, "uses", "brace_escapes") if k in data}
+        path = self._tool_path(name)
+        publish_bytes(path, yaml.safe_dump(pack, allow_unicode=True, sort_keys=False).encode())
+        self.enable(name)
+        return path
+
+    def solidify(self, name, *args, uses=None, brace_escapes=None, **kwargs):
+        # The bridge writes the YAML directly. Expose only the complete, validated file.
+        self.user_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=self.user_dir) as staging:
+            temporary = ToolStore(user_dir=Path(staging), builtin_dir=self.builtin_dir)
+            tool = temporary.solidify(name, *args, **kwargs)
+            path = temporary.path_of(name)
+            extra = {}
+            if uses:
+                tool.uses = {h.name: h.version for h in helpers.pinned(uses)}
+                extra["uses"] = tool.uses
+            if brace_escapes is not None:
+                tool.brace_escapes = brace_escapes
+                extra["brace_escapes"] = brace_escapes
+            if extra:
+                with path.open("a", encoding="utf-8") as out:
+                    yaml.safe_dump(extra, out, sort_keys=False)
+            path.replace(self.user_dir / path.name)
+        self.enable(name)
+        return tool
 
     def _read_pack(self, path):
         if path.parent == self.builtin_dir:
@@ -93,6 +199,13 @@ def pack_origin(store: ToolStore, name: str) -> tuple[str, Path | None]:
     return "user", path
 
 
+def name_taken(store: ToolStore, name: str) -> bool:
+    """A hidden name stays reserved even if its pack disappears during the run. The harness's own
+    row tools reserve their names too."""
+    folded = name.casefold()
+    return folded in HARNESS_TABLE_NAMES or folded in getattr(store, "hidden_names", ()) or store.path_of(name) is not None
+
+
 def pack_for(spec: TaskSpec, store: ToolStore):
     """The pack a ``run_tool`` spec names (422 ``invalid_tool_name`` before the store is asked)."""
     if spec.action.kind == "run_tool" and spec.action.tool:
@@ -105,6 +218,8 @@ async def snapshot_now(client, categories: list[str] | None = None) -> ProjectSn
     try:
         stamped = StampedClient(client)
         snapshot = await take_snapshot(stamped, categories)
+        if hasattr(client, "dialogs") and snapshot.document.get("title"):
+            client.dialogs.document = snapshot.document["title"]
         if stamped.document_id:
             snapshot.document["document_id"] = stamped.document_id
         return snapshot
@@ -145,7 +260,7 @@ def tool_listing(tool, store: ToolStore, *, catalog: bool = False) -> dict:
 
 
 DESCRIPTION_CHARS = 300
-_WORD = re.compile(r"[a-z0-9]+|[\u3400-\u9fff]")
+_WORD = re.compile(r"[a-z0-9]+|[\u3400-\u9fff]+")
 
 
 def _trimmed(text: object, limit: int) -> str:
@@ -179,23 +294,77 @@ STOP_WORDS = frozenset("a an the of on in to with and or for by at from into bet
                        "is are be it its as given new revit model element elements".split())
 
 
-def tool_words(text: str) -> set[str]:
-    return set(_WORD.findall(str(text).casefold())) - STOP_WORDS
+def tool_words(text: str):
+    """Keep repetitions for BM25. Bigrams never span punctuation or field boundaries."""
+    for word in _WORD.findall(text.casefold()):
+        if not word.isascii():
+            yield from word
+            for left, right in zip(word, word[1:]):
+                yield left + right
+        elif word not in STOP_WORDS:
+            yield word
 
 
-def ranked_tools(tools, query: str) -> list:
-    """The tools that share a word with ``query``, most shared words first, then by name. A tool
-    whose name contains the whole query comes before the rest."""
-    wanted = tool_words(query)
-    whole = "_".join(str(query).casefold().split())
-    scored = []
+def _frequencies(tool):
+    if isinstance(tool, guides.Guide):
+        return Counter(tool_words(" ".join([tool.name, tool.summary, *tool.when])))
+    double = " ".join([tool.name, *(tool.applies_when or ())])
+    if isinstance(tool, helpers.Helper):
+        normal = " ".join([tool.signature, tool.summary, tool.returns, tool.units, *tool.tags])
+    else:
+        normal = " ".join([tool.display_name or "", tool.description or "", *(tool.tags or ()), tool.source_query or ""])
+    return Counter(tool_words(f"{double} {double} {normal}"))
+
+
+@dataclass
+class ToolSearch:
+    matches: list
+    nearest: list
+    hidden_unhealthy: int
+    ranked: list
+
+
+def healthy(tool):
+    return isinstance(tool, (helpers.Helper, guides.Guide)) or tool.failure_count < 2 and not tool.validation_errors
+
+
+def ranked_tools(tools, query: str, *, triggers_only=False, field=None) -> ToolSearch:
+    """BM25 over the eligible packs, breaking ties by name. Only positive scores are suggestions."""
+    wanted = set(tool_words(query))
+    folded = query.casefold()
+    documents = []
+    frequency = Counter()
+    hidden = 0
     for tool in tools:
-        hits = len(wanted & tool_words(" ".join([tool.name, tool.display_name or "", tool.description or "",
-                                                 *(tool.applies_when or ())])))
-        named = bool(whole) and whole in tool.name.casefold()
-        if hits or named:
-            scored.append((not named, -hits, tool.name, tool))
-    return [row[-1] for row in sorted(scored, key=lambda row: row[:3])]
+        if (not healthy(tool)
+                or any(phrase.casefold() in folded for phrase in getattr(tool, "not_for", ()) or () if phrase.strip())):
+            hidden += 1
+            continue
+        if field:
+            counts = Counter(tool_words(getattr(tool, field, None) or ""))
+            # One common word is weak evidence even in a short description.
+            if len(wanted.intersection(counts)) < 2 and len(wanted) > 1:
+                continue
+        else:
+            counts = Counter(tool_words(" ".join(tool.when))) if triggers_only else _frequencies(tool)
+        frequency.update(counts.keys())
+        documents.append((tool, counts))
+    n = len(documents)
+    if not n:
+        return ToolSearch([], [], hidden, [])
+    average = sum(counts.total() for _, counts in documents) / n or 1
+    idf = {term: math.log1p((n - frequency[term] + 0.5) / (frequency[term] + 0.5)) for term in sorted(wanted)}
+    k1, b = 1.5, 0.75
+    scores = []
+    for tool, counts in documents:
+        hits = len(wanted.intersection(counts))
+        norm = k1 * (1 - b + b * counts.total() / average)
+        score = sum(weight * (k1 + 1) * tf / (tf + norm)
+                    for term, weight in idf.items() if (tf := counts[term]))
+        scores.append((score, tool, hits))
+    scores.sort(key=lambda row: (-row[0], row[1].name))
+    return ToolSearch([tool for _, tool, hits in scores if hits and 2 * hits >= len(wanted)],
+                      [tool for _, tool, hits in scores[:3] if hits], hidden, [tool for _, tool, _ in scores])
 
 
 def list_packs(store: ToolStore, *, catalog: bool = False) -> list[dict]:

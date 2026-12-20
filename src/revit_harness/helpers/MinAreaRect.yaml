@@ -1,0 +1,46 @@
+name: MinAreaRect
+version: 1
+group: 3d
+signature: "(List<XYZ> corners, XYZ along, double lengthMm, double widthMm, double areaM2, Transform frame) MinAreaRect(IEnumerable<XYZ> points, XYZ normal = null, XYZ direction = null, double tolMm = 1)"
+summary: "Find the minimum-area rectangle enclosing points in a plane by rotating calipers over their convex hull, or the enclosing rectangle along a given direction."
+returns: "Four corners counterclockwise about the normal on the hull's plane, the long-axis direction, length along it, width across it, area, and a frame at the centre with BasisX along the long axis and BasisZ the normal, ready for FrameBox. With direction, the rectangle is aligned to it instead (projected into the plane) and along stays that direction. Collinear points give width 0."
+units: "Native points in feet; tolerance, length and width in mm; area in m2. The normal defaults to +Z."
+tags: [bounding, rectangle, oriented, minimum area, rotating calipers, extent, plan, footprint, orientation, long axis, 包围盒, 面积]
+applies_when: ["Oriented bounding rectangle of points in plan", "Long axis and extents of a rotated element footprint"]
+not_for: ["three-dimensional boxes"]
+needs: [ConvexHull, Mm]
+body: |-
+  (List<XYZ> corners, XYZ along, double lengthMm, double widthMm, double areaM2, Transform frame) MinAreaRect(IEnumerable<XYZ> points, XYZ normal = null, XYZ direction = null, double tolMm = 1)
+  {
+    var n = (normal ?? XYZ.BasisZ).Normalize();
+    var hull = ConvexHull(points, n, tolMm).points;
+    var dirs = new List<XYZ>();
+    if (direction != null)
+    {
+        var d = direction - n * direction.DotProduct(n);
+        if (d.GetLength() < 1e-9) throw new ArgumentException("MinAreaRect: the direction is parallel to the normal.");
+        dirs.Add(d.Normalize());
+    }
+    else for (int i = 0; i < hull.Count; i++) { var e = hull[(i + 1) % hull.Count] - hull[i]; if (e.GetLength() > 1e-9) dirs.Add(e.Normalize()); }
+    if (dirs.Count == 0) dirs.Add((Math.Abs(n.Z) < 0.9 ? XYZ.BasisZ : XYZ.BasisX).CrossProduct(n).Normalize());
+    // An edge of the minimum rectangle lies along a hull edge: try each edge direction.
+    var best = dirs.Select(x =>
+    {
+        var y = n.CrossProduct(x);
+        double x0 = hull.Min(p => p.DotProduct(x)), x1 = hull.Max(p => p.DotProduct(x)), y0 = hull.Min(p => p.DotProduct(y)), y1 = hull.Max(p => p.DotProduct(y));
+        return (x, y, x0, x1, y0, y1, area: (x1 - x0) * (y1 - y0));
+    }).OrderBy(r => r.area).First();
+    var (ax, ay, a0, a1, b0, b1) = (best.x, best.y, best.x0, best.x1, best.y0, best.y1);
+    if (direction == null && b1 - b0 > a1 - a0) { (ax, ay) = (ay, -ax); (a0, a1, b0, b1) = (b0, b1, -a1, -a0); }
+    double h = hull[0].DotProduct(n);
+    XYZ At(double s, double t) => ax * s + ay * t + n * h;
+    var frame = Transform.Identity;
+    frame.Origin = At((a0 + a1) / 2, (b0 + b1) / 2);
+    frame.BasisX = ax;
+    frame.BasisY = ay;
+    frame.BasisZ = n;
+    return (new List<XYZ> { At(a0, b0), At(a1, b0), At(a1, b1), At(a0, b1) }, ax, Mm(a1 - a0), Mm(b1 - b0), (a1 - a0) * (b1 - b0) * 0.09290304, frame);
+  }
+example: |-
+  var r = MinAreaRect(GeometryPoints(new object[] { element }).points);
+  return new { r.lengthMm, r.widthMm, angle = XYZ.BasisX.AngleOnPlaneTo(r.along, XYZ.BasisZ) * 180 / Math.PI };

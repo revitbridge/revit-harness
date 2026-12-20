@@ -1,0 +1,32 @@
+name: LoopOf
+version: 1
+group: loops
+signature: "CurveLoop LoopOf(params double[] xyMm)"
+summary: "Close a straight polygon from three or more XY pairs without repeating the first point."
+returns: "A closed horizontal CurveLoop at zero elevation."
+units: "XY pairs in mm, native curves in feet."
+tags: [polygon, geometry, boundary, straight, points]
+applies_when: ["Create a closed loop from coordinates"]
+not_for: ["curved edges"]
+needs: [Pt, LoopFrom]
+revit: 2024
+body: |-
+  CurveLoop LoopOf(params double[] xyMm)
+  {
+    if (xyMm == null || xyMm.Length < 6 || xyMm.Length % 2 != 0)
+        throw new ArgumentException("Supply at least three XY pairs.");
+    var edges = new List<Curve>();
+    for (int i = 0; i < xyMm.Length; i += 2)
+    {
+        int j = (i + 2) % xyMm.Length;
+        var a = Pt(xyMm[i], xyMm[i + 1]);
+        var b = Pt(xyMm[j], xyMm[j + 1]);
+        if (a.DistanceTo(b) <= 1e-9)
+            throw new ArgumentException("Zero-length edge. Omit the repeated closing point.");
+        edges.Add(Line.CreateBound(a, b));
+    }
+    return LoopFrom(edges);
+  }
+example: |-
+  var loop = LoopOf(0, 0, 3000, 0, 3000, 2000, 0, 2000);
+  return loop.IsOpen();

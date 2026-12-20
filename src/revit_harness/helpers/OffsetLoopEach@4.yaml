@@ -1,0 +1,23 @@
+name: OffsetLoopEach
+version: 4
+status: experimental
+signature: "CurveLoop OffsetLoopEach(CurveLoop loop, IList<double> mm)"
+summary: "Experimental: offset horizontal edges including arcs by individual distances, positive outward for either winding, using OffsetLoopEachOn for other planes."
+returns: "Closed loop where Revit can trim the curves. At a wall width change, the exception names both collinear edges (one-based) and their offsets in mm. Step the outer face there. Do not make the offsets equal."
+units: "Signed distances in mm, native curves in feet."
+tags: [loop, offset, wall, width, boundary, parallel]
+applies_when: ["Expand an outline by the individual wall widths"]
+not_for: ["sloping loops"]
+needs: [OffsetLoopEachOn]
+revit: 2024
+body: |-
+  CurveLoop OffsetLoopEach(CurveLoop loop, IList<double> mm)
+  {
+    if (loop == null || loop.IsOpen() || !loop.HasPlane() ||
+        loop.GetPlane().Normal.CrossProduct(XYZ.BasisZ).GetLength() > 1e-9)
+        throw new ArgumentException("Supply a closed horizontal loop.");
+    return OffsetLoopEachOn(loop, mm, XYZ.BasisZ);
+  }
+example: |-
+  var outer = OffsetLoopEach(loop, widthsMm);
+  return outer.GetExactLength();

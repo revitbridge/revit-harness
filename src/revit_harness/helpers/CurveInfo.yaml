@@ -1,0 +1,28 @@
+name: CurveInfo
+version: 1
+group: loops
+signature: "object CurveInfo(Curve c)"
+summary: "Describe a bounded curve by kind, start, end, mid, arc centre and radius, and length."
+returns: "Anonymous row with XYZ arrays and null centre and radius for non-arcs."
+units: "All coordinates, radius and length in mm, native input curve in feet."
+tags: [geometry, line, arc, midpoint, center, distance]
+applies_when: ["Read curve endpoints and arc radius in millimetres"]
+not_for: ["unbounded curve"]
+needs: [Mm]
+revit: 2024
+body: |-
+  object CurveInfo(Curve c)
+  {
+    double[] PointMm(XYZ p) => new[] { Mm(p.X), Mm(p.Y), Mm(p.Z) };
+    var arc = c as Arc;
+    return new {
+        kind = c is Line ? "line" : arc != null ? "arc" : "other",
+        start = PointMm(c.GetEndPoint(0)), end = PointMm(c.GetEndPoint(1)),
+        mid = PointMm(c.Evaluate(0.5, true)),
+        centre = arc == null ? null : PointMm(arc.Center),
+        radius = arc == null ? (double?)null : Mm(arc.Radius), length = Mm(c.Length)
+    };
+  }
+example: |-
+  var curve = Line.CreateBound(XYZ.Zero, XYZ.BasisX);
+  return CurveInfo(curve);

@@ -3,14 +3,17 @@ import hashlib
 import json
 import re
 import unicodedata
-from typing import Any, Literal
+from contextvars import ContextVar
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator
 from revit_bridge.capabilities.template import CODE, Lexer
 from revit_bridge.snapshot.selection import MAX_SELECTION
 from revit_bridge.spec.models import ParamBinding, Source, TaskSpec
 from revit_bridge.spec.rules import validate_spec
+from revit_bridge.validators.builtin import CATEGORY_RE
 
+from revit_harness import helpers
 from revit_harness.document_changes import DocumentStamp
 from revit_harness.errors import ApiError
 from revit_harness.questions import MAX_OPTION_INTEGER
@@ -19,9 +22,16 @@ from revit_harness.questions import MAX_OPTION_INTEGER
 TASK_LIMIT = 300
 VIEW_NAME_PREVIEW = 200
 DESCRIPTION_LIMIT = 500      # characters of a written tool's description
-# A code card shows the whole code it runs. Code past these limits gets no card at all.
+# A code card shows the caller's whole body and names the library versions.
 CODE_CARD_LINES = 120
 CODE_CARD_CHARS = 8000
+CODE_PROBE_CHARS = 24_000
+# 75% of the monitor's 160k brief, less 40k for verified helper metadata
+# and 16k for numbering, instructions and other facts. Check the actual brief too.
+CODE_UNATTENDED_CHARS = 64_000
+# Bound by the host for this invocation only. Never take the mode from a spec.
+unattended_code = ContextVar("unattended_code", default=False)
+COMBINED_CHARS = CODE_CARD_CHARS + helpers.EXTRA_CHARS
 CODE_LINE_CHARS = 400
 VALUE_CHARS = 4000
 CALL_VALUE_CHARS = 16000
@@ -31,6 +41,9 @@ VALUE_LIMITS = (f"Parameter defaults and supplied values take up to {VALUE_CHARS
                 f"and {CALL_VALUE_CHARS} in total per call.")
 CODE_LIMITS = (f"Written C# allows up to {CODE_CARD_LINES} lines, {CODE_CARD_CHARS} characters "
                f"and {CODE_LINE_CHARS} characters per line.")
+UNATTENDED_LIMITS = (f"Unattended mode allows up to {CODE_UNATTENDED_CHARS} characters of written C# "
+                     "without line limits. Above 120 lines or 8000 characters after wrapping, a saved tool "
+                     "is callable only unattended until condensed.")
 WRITTEN_BY_MODEL = "Written by the model"
 CODE_DELETES = "This code deletes"
 CODE_OPAQUE = "This code calls by name at run time: the harness cannot read through it"
@@ -132,8 +145,19 @@ def card_json(value, **options):
     return escaped_prefix(json.dumps(value, ensure_ascii=False, **options))[0]
 
 
-def line_json(value, **options):
+def positive_zeros(value):
+    """Copy a wire result for clients that reject negative zero in JSON numbers."""
+    if isinstance(value, dict):
+        return {key: positive_zeros(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [positive_zeros(item) for item in value]
+    return 0.0 if isinstance(value, float) and value == 0.0 else value
+
+
+def line_json(value, *, normalize_zeros=False, **options):
     # Wire JSON must round-trip spaces and existing JSON escapes as well.
+    if normalize_zeros:
+        value = positive_zeros(value)
     text = json.dumps(value, ensure_ascii=False, **options)
     if text.isprintable():
         return text
@@ -151,6 +175,15 @@ def bound_card(card, *, clean=None):
     # Measure stable proposal data. Confirmation availability belongs to the current host/status.
     measured = {key: value for key, value in card.items() if key != "confirm"}
     spec = measured.get("spec", {})
+    action = spec.get("action", {})
+    if action.get("kind") == "execute_code":
+        if unattended_code.get():
+            return card
+        # A pending unattended proposal can be revisited after a mode change.
+        if problem := code_too_long(action["code"]):
+            raise ApiError(422, "code_too_long", f"Ask mode requires a complete code card: {problem}.")
+    if spec.get("elements"):
+        measured["spec"] = {key: value for key, value in spec.items() if key != "elements"}
     if selection := spec.get("selection"):
         # bind_card records provenance when it copies Revit's selection into a picker.
         # Keep all other fields, including the preview, evidence and any caller-supplied IDs.
@@ -167,9 +200,16 @@ def bound_card(card, *, clean=None):
     return card
 
 
-def bound_prompt(prompt):
-    _check_display_size("approval prompt", len(prompt), PROMPT_CHARS)
+def bound_prompt(prompt, *, code=False):
+    if not (code and unattended_code.get()):
+        _check_display_size("approval prompt", len(prompt), PROMPT_CHARS)
     return prompt
+
+
+def bounded_result(text, shown):
+    if len(text) <= shown:
+        return text
+    return text[:shown] + f" ... [cut by the host: {len(text)} characters in total, the first {shown} shown]"
 
 
 def single_card(spec, data):
@@ -225,7 +265,45 @@ def validate_pack_spec(spec, pack):
     return validate_spec(spec, pack)
 
 
+class Replacement(BaseModel):
+    version: str
+    file_sha256: str
+
+
+class _Category(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    category: str = Field(pattern=CATEGORY_RE.pattern)
+
+
+class Added(_Category):
+    added: int = Field(ge=0)
+
+
+class Deleted(_Category):
+    deleted: int = Field(ge=0)
+
+
+class Unchanged(_Category):
+    unchanged: Literal[True]
+
+    @field_validator("unchanged", mode="before")
+    @classmethod
+    def only_true(cls, value):
+        if value is not True:
+            raise ValueError("unchanged must be true")
+        return value
+
+
+Expectations = Annotated[list[Added | Deleted | Unchanged], Field(min_length=1, max_length=5)]
+CodeExpectations = Annotated[list[Added | Deleted | Unchanged], Field(min_length=1, max_length=12)]
+EXPECT_HELP = ('Give expect 1-5 entries such as [{"category":"OST_Walls","added":2}]. '
+               'Use exactly one of added, deleted (nonnegative integers), or unchanged (true) per entry.')
+
+
 class CardSpec(TaskSpec):
+    context: str | None = Field(None, max_length=1500)
+    expect: Expectations | None = None
+    published: Replacement | None = None
     snapshot_document_id: str | None = None
     snapshot_document_state: DocumentStamp | None = None
     parameters: list[ParamBinding | AgentBinding]
@@ -240,6 +318,13 @@ class CardSpec(TaskSpec):
             fields.pop("snapshot_document_id", None)  # Preserve historical card hashes.
         if self.snapshot_document_state is None:
             fields.pop("snapshot_document_state", None)
+        if fields.get("expect") is None:
+            fields.pop("expect", None)
+        if fields.get("replacement") is None:
+            fields.pop("replacement", None)
+        for key in ("published", "generalizing", "lineage_token", "active_replacement", "context"):
+            if not fields.get(key):
+                fields.pop(key, None)
         return fields
 
     @field_validator("task")
@@ -264,12 +349,17 @@ class CardSpec(TaskSpec):
     def selection_lines(self):
         return []
 
-    def card_fields(self):
+    def expect_lines(self, clean=lambda text: text):
+        for entry in self.expect or ():
+            yield from wrapped_field("Expect: " + clean(card_json(entry.model_dump())))
+
+    def card_fields(self, *, align=True):
         fields = [f"Task: {escape_controls(self.task)}"]
         if self.action.kind == "run_tool":
             fields.append(f"Tool: {escape_controls(self.action.tool or '')} (run_tool)")
         else:
             fields.append(f"Code: execute_code ({len(csharp_lines(self.action.code or ''))} lines)")
+        fields.extend(self.expect_lines())
         fields.append("Parameters:" if self.parameters else "Parameters: none")
         names = [escape_controls(p.name) for p in self.parameters]
         width = max(map(len, names), default=0)
@@ -280,7 +370,9 @@ class CardSpec(TaskSpec):
             source = p.source if isinstance(p, AgentBinding) else p.source.value
             if p.evidence != source:
                 source += f" ({escape_controls(p.evidence)})"
-            fields.append(f"  {name.ljust(width)} = {shown.ljust(28)} source: {source}")
+            if align:
+                name, shown = name.ljust(width), shown.ljust(28)
+            fields.append(f"  {name} = {shown} source: {source}")
         if self.interpretations:
             fields.append("Interpretations:")
             for item in self.interpretations:
@@ -354,6 +446,13 @@ def _readable(code):
     return "".join(ch for ch in _UNICODE_ESCAPE.sub(decoded, code) if unicodedata.category(ch) != "Cf")
 
 
+def careful_code(code):
+    """Conservative classification for grant review and background rewrites."""
+    return ("code that deletes" if code_deletes(code) else
+            "code the harness cannot read through" if code_opaque(code) else
+            "code that keeps running after this run" if code_lingers(code) else None)
+
+
 def code_deletes(code):
     """Whether written code may delete: a textual check that errs on the side of yes. It looks for
     delete, purge, remove, erase, ungroup or disassemble anywhere, a comment or a string included, in the text
@@ -406,13 +505,20 @@ def csharp_lines(code: str) -> list[str]:
     return lines
 
 
-def code_too_long(code):
-    """Why this code cannot be shown whole on a card, or None."""
-    lines = csharp_lines(code)
+def combined_limit(*, probe=False):
+    if unattended_code.get() and not probe:
+        return CODE_UNATTENDED_CHARS + helpers.EXTRA_CHARS
+    return COMBINED_CHARS
+
+
+def code_too_long(code, *, probe=False, unattended=False):
+    """Check the caller's body before adding any library source."""
+    max_chars = CODE_PROBE_CHARS if probe else CODE_UNATTENDED_CHARS if unattended else CODE_CARD_CHARS
+    lines = [] if probe or unattended else csharp_lines(code)
     if len(lines) > CODE_CARD_LINES:
         return f"it has {len(lines)} lines; the limit is {CODE_CARD_LINES}. Split the work into smaller tools"
-    if len(code) > CODE_CARD_CHARS:
-        return f"it has {len(code)} characters; the limit is {CODE_CARD_CHARS}. Split the work into smaller tools"
+    if len(code) > max_chars:
+        return f"it has {len(code)} characters; the limit is {max_chars}. Split the work into smaller tools"
     for number, line in enumerate(lines, 1):
         if len(line) > CODE_LINE_CHARS:
             advice = (f"move the data into a parameter (up to {VALUE_CHARS} characters each) or wrap the line"
@@ -428,15 +534,58 @@ class SavedTool(BaseModel):
     description: str = Field(min_length=1, max_length=DESCRIPTION_LIMIT)
     code_template: str
     parameters: list[dict] = Field(default_factory=list)
+    uses: dict[str, int] = Field(default_factory=dict, strict=True, exclude_if=lambda v: not v)
+
+    @field_validator("uses", mode="before")
+    @classmethod
+    def pinned_library(cls, value):
+        return {item.name: item.version for item in helpers.pinned(value)}
+
+
+def numbered_code(code, clean=None):
+    shown = clean(code) if clean else code
+    lines = csharp_lines(shown)
+    width = len(str(len(lines)))
+    numbered = []
+    for number, line in enumerate(lines, 1):
+        body = "".join(ch if ch.isprintable() else json.dumps(ch)[1:-1] for ch in line.expandtabs(4))
+        numbered.append(f"  {number:>{width}}: {body}")
+    return numbered
 
 
 class CodeSpec(CardSpec):
     """A card for code the model wrote: the bridge's ``execute_code`` action plus the tool it is
     saved as. The action's code is the template rendered with the declared defaults."""
+    elements: dict | None = Field(None, exclude_if=lambda v: v is None)
     save: SavedTool
+    expect: CodeExpectations | None = None
+    run_once: bool = Field(False, exclude_if=lambda v: not v)
+    single_body: bool = Field(False, exclude_if=lambda v: not v)
+    auto_fixed: list[str] = Field(default_factory=list, exclude_if=lambda v: not v)
+    builtin_alternatives: list[str] = Field(default_factory=list, max_length=3, exclude_if=lambda v: not v)
+    label: str | None = Field(None, exclude_if=lambda v: v is None)
+    uses_added: list[str] = Field(default_factory=list, exclude_if=lambda v: not v)
+    replacement: Replacement | None = None
+    generalizing: str | None = None
+    lineage_token: str | None = None
+    active_replacement: bool = False
+
+    def source(self):
+        return helpers.Source(self.action.code, helpers.pinned(self.save.uses))
+
+    def execution_projection(self):
+        if self.elements:
+            return {**super().execution_projection(), "code": self.elements["programs"][0][0]}
+        return {**super().execution_projection(), "code": self.source().code}
+
+    def validation_errors(self):
+        action = self.action.model_copy(update={"code": self.source().code})
+        return validate_spec(self.model_copy(update={"action": action}), None)
 
     @model_validator(mode="after")
     def check_defaults(self):
+        if len(self.source().code) > combined_limit():
+            raise ValueError("Combined source exceeds the code limit.")
         defaults = [p.get("default") for p in self.save.parameters]
         problems = value_size_problems((f"the default of parameter {p.get('name')}", p.get("default"))
                                        for p in self.save.parameters)
@@ -451,43 +600,66 @@ class CodeSpec(CardSpec):
     def require_code(cls, action):
         if action.kind != "execute_code" or not (action.code or "").strip():
             raise ValueError("a code card needs execute_code with code")
-        if problem := code_too_long(action.code):
+        if problem := code_too_long(action.code, unattended=unattended_code.get()):
             raise ValueError("a code card shows the whole code: " + problem)
         return action
 
     def deletes(self):
-        return code_deletes(self.action.code)
+        return code_deletes(self.source().code)
 
     def opaque(self):
-        return code_opaque(self.action.code)
+        return code_opaque(self.source().code)
 
     def lingers(self):
-        return code_lingers(self.action.code)
+        return code_lingers(self.source().code)
 
     def code_lines(self, clean=None):
         """The whole code as card lines. Nothing is cut: longer code gets no card (code_too_long)."""
-        code = self.action.code
-        shown = clean(code) if clean else code
-        lines = csharp_lines(shown)
-        width = len(str(len(lines)))
-        numbered = []
-        for number, line in enumerate(lines, 1):
-            body = "".join(ch if ch.isprintable() else json.dumps(ch)[1:-1] for ch in line.expandtabs(4))
-            numbered.append(f"  {number:>{width}}: {body}")
-        return numbered
+        return numbered_code(self.action.code, clean)
 
     def card_fields(self, clean=None, *, wrap=False):
         """Number and wrap code on both surfaces. In a form, redact fields first and wrap values too."""
         tidy = clean or (lambda text: text)
         fields = [f"Task: {escape_controls(tidy(self.task))}", WRITTEN_BY_MODEL]
+        if self.elements:
+            plan = self.elements
+            if plan["builtin"]:
+                fields.pop()
+            tables = {plan["name"]: plan}
+            tables.update((name, sibling["elements"]) for name, sibling in plan.get("siblings", {}).items())
+            for name in dict.fromkeys(e["tool"] for e in plan["calls"]) or tables:
+                if name not in tables:
+                    fields.append("Read: " + escape_controls(tidy(name)))
+                    continue
+                table = tables[name]
+                data = table["rows"]
+                fields.append(f"Tool: {escape_controls(tidy(name))} ({len(data)} rows)")
+                if table["derived"]:
+                    fields.append("agent:derived " + ", ".join(table["derived"]))
+                if len(data) > 10:
+                    fields.append("First and last rows shown. All rows are bound to this card.")
+                    data = [data[0], data[-1]]
+                fields.extend(escape_controls(tidy(compact(row))) for row in data)
         if self.deletes():
             fields.append(CODE_DELETES)
         if self.opaque():
             fields.append(CODE_OPAQUE)
         if self.lingers():
             fields.append(CODE_LINGERS)
-        fields.append(f"Save as tool: {escape_controls(tidy(self.save.name))}")
+        if self.elements and not self.elements["publish"]:
+            pass
+        elif self.run_once:
+            fields.append("Run once without saving a tool.")
+            if self.label:
+                fields.append(f"Label: {escape_controls(tidy(self.label))}")
+        elif self.generalizing:
+            fields.append(f"Run once while {escape_controls(tidy(self.generalizing))} is being generalized.")
+        else:
+            fields.append(f"Save as tool: {escape_controls(tidy(self.save.name))}")
+        if self.replacement:
+            fields.append(f"Replace version {self.replacement.version}. A previous keep ends with this change.")
         fields.append(f"Description: {escape_controls(tidy(self.save.description))}")
+        fields.extend(self.expect_lines(tidy))
         code = self.action.code
         digest = hashlib.sha256(code.encode("utf-8", errors="surrogatepass")).hexdigest()[:16]
         fields.append(f"Code sha256: {digest}")
@@ -495,7 +667,9 @@ class CodeSpec(CardSpec):
         fields.append(f"Code ({len(numbered)} lines):")
         for line in numbered:
             fields.extend(wrapped_field(line))
-        if self.save.parameters:
+        if self.save.uses:
+            fields.append(tidy(helpers.label(self.save.uses, self.uses_added)))
+        if self.save.parameters and not self.elements:
             items = [f"{escape_controls(tidy(str(p.get('name'))))}="
                      + escaped_prefix(tidy(json.dumps(p.get("default"), ensure_ascii=False)), json_spaces=True)[0]
                      + (" " + escape_controls(tidy(str(p["unit"]))) if p.get("unit") else "")

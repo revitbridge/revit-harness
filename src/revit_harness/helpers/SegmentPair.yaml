@@ -1,0 +1,48 @@
+name: SegmentPair
+version: 1
+group: 3d
+signature: "(XYZ onA, XYZ onB, double distanceMm, double clearanceMm, double s, double t, string relation, bool meets) SegmentPair(XYZ a0, XYZ a1, XYZ b0, XYZ b1, double tolMm = 1, bool bounded = true, double radiusAMm = 0, double radiusBMm = 0)"
+summary: "Find the closest points, distance and relation of two 3D segments or infinite lines, including parallel, collinear, skew and point cases, with clearance for given radii."
+returns: "Closest points on each, their distance and the clearance between cylinders of the given radii (negative when they clash), parameters s and t from 0 at a0 or b0 to 1 at a1 or b1, relation parallel, collinear, coplanar (non-parallel lines that meet), skew or point, and meets when the distance is within tolMm. Parallel overlapping segments give the middle of the overlap. A segment with equal ends is a point, so SegmentPair(p, p, b0, b1) is the distance and foot from a point to a segment."
+units: "Native points in feet; tolerance, distance, radii and clearance in mm. bounded false treats both as infinite lines."
+tags: [segment, line, closest, distance, skew, parallel, collinear, intersect, clearance, clash, foot, pipe]
+applies_when: ["Distance and closest points between two pipes or beams", "Do two segments intersect within a tolerance"]
+not_for: ["arcs"]
+needs: [Ft, Mm]
+body: |-
+  (XYZ onA, XYZ onB, double distanceMm, double clearanceMm, double s, double t, string relation, bool meets) SegmentPair(XYZ a0, XYZ a1, XYZ b0, XYZ b1, double tolMm = 1, bool bounded = true, double radiusAMm = 0, double radiusBMm = 0)
+  {
+    if (a0 == null || a1 == null || b0 == null || b1 == null || !(tolMm >= 0)) throw new ArgumentException("SegmentPair: supply four points and a non-negative tolerance in mm.");
+    XYZ u = a1 - a0, v = b1 - b0, w = a0 - b0;
+    double a = u.DotProduct(u), b = u.DotProduct(v), c = v.DotProduct(v), d = u.DotProduct(w), e = v.DotProduct(w);
+    double tol = Ft(tolMm), s = 0, t = 0;
+    double Clip(double x) => bounded ? Math.Max(0, Math.Min(1, x)) : x;
+    bool pointA = a < 1e-18, pointB = c < 1e-18, parallel = !pointA && !pointB && a * c - b * b <= 1e-12 * a * c;
+    if (pointA && pointB) { }
+    else if (pointA) t = Clip(e / c);
+    else if (pointB) s = Clip(-d / a);
+    else if (parallel)
+    {
+        // Parallel: take the middle of the overlap, or the nearest ends when the projections do not overlap.
+        double p0 = (b0 - a0).DotProduct(u) / a, p1 = (b1 - a0).DotProduct(u) / a, lo = Math.Max(0, Math.Min(p0, p1)), hi = Math.Min(1, Math.Max(p0, p1));
+        s = !bounded ? 0 : lo <= hi ? (lo + hi) / 2 : Math.Max(p0, p1) < 0 ? 0 : 1;
+        t = Clip((a0 + u * s - b0).DotProduct(v) / c);
+    }
+    else
+    {
+        double den = a * c - b * b;
+        s = Clip((b * e - c * d) / den);
+        t = (b * s + e) / c;
+        if (bounded && t < 0) { t = 0; s = Clip(-d / a); }
+        else if (bounded && t > 1) { t = 1; s = Clip((b - d) / a); }
+    }
+    XYZ pa = a0 + u * s, pb = b0 + v * t;
+    double dist = pa.DistanceTo(pb);
+    string relation = pointA || pointB ? "point"
+        : parallel ? (w.CrossProduct(u).GetLength() / Math.Sqrt(a) <= tol ? "collinear" : "parallel")
+        : Math.Abs(w.DotProduct(u.CrossProduct(v))) / u.CrossProduct(v).GetLength() <= tol ? "coplanar" : "skew";
+    return (pa, pb, Mm(dist), Mm(dist) - radiusAMm - radiusBMm, s, t, relation, dist <= tol);
+  }
+example: |-
+  var p = SegmentPair(pipeA.GetEndPoint(0), pipeA.GetEndPoint(1), pipeB.GetEndPoint(0), pipeB.GetEndPoint(1), 1, true, 50, 40);
+  return new { p.distanceMm, p.clearanceMm, p.relation };

@@ -1,0 +1,19 @@
+name: IsCreated
+version: 1
+signature: "bool IsCreated(Element e)"
+summary: "True when Revit returned a valid element. The fixed check for a created element."
+returns: "True for a non-null, valid element."
+units: "Unitless."
+tags: [create, element, check]
+applies_when: ["Check the element returned by a creation call"]
+not_for: ["Checking placement or geometry"]
+needs: []
+body: |-
+  bool IsCreated(Element e)
+  {
+    return e != null && e.IsValidObject;
+  }
+example: |-
+  var level = Level.Create(document, elevation);
+  if (!IsCreated(level)) throw new InvalidOperationException("Level creation failed.");
+  return level.Id.Value;

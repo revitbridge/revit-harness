@@ -1,0 +1,51 @@
+name: LoopIslands
+version: 1
+group: regions
+signature: "List<(CurveLoop outer, List<CurveLoop> holes)> LoopIslands(IEnumerable<CurveLoop> loops, XYZ normal = null)"
+summary: "Group loops in any order and winding into islands of one outer boundary with its holes by nesting depth, including islands inside holes."
+returns: "Islands, largest first. Copies are wound counterclockwise about the normal for outer loops and clockwise for holes, so LoopAreaM2 over an island's loops sums to its area. Inputs are not changed."
+units: "Native curves in feet. The normal defaults to +Z; pass the plane normal for other planes. Nesting uses LoopContains with 0.01 mm."
+tags: [islands, holes, outer, nesting, region, loops, winding, orient, courtyard, profile]
+applies_when: ["Sort mixed outer loops and holes into islands", "Orient loops before an extrusion"]
+not_for: ["intersecting loops"]
+needs: [LoopAreaM2, LoopContains]
+body: |-
+  List<(CurveLoop outer, List<CurveLoop> holes)> LoopIslands(IEnumerable<CurveLoop> loops, XYZ normal = null)
+  {
+    var all = loops?.ToList();
+    if (all == null || all.Count == 0 || all.Count > 256 || all.Any(l => l == null || l.IsOpen()))
+        throw new ArgumentException("LoopIslands: supply 1 to 256 closed loops.");
+    var n = normal ?? XYZ.BasisZ;
+    var area = all.Select(l => LoopAreaM2(l, n)).ToList();
+    for (int i = 0; i < all.Count; i++)
+        if (Math.Abs(area[i]) < 1e-8)
+            throw new ArgumentException($"LoopIslands: loop {i + 1} encloses no area about the normal" + (normal == null ? " +Z. Pass the plane normal." : "."));
+    // Loop i lies inside j when its first sample point off j's boundary is inside j. Only a smaller loop can be inside.
+    bool Inside(int i, int j)
+    {
+        foreach (var c in all[i])
+            foreach (var p in new[] { c.GetEndPoint(0), c.Evaluate(0.5, true) })
+            {
+                int k = LoopContains(all[j], p, 0.01, n);
+                if (k != 0) return k > 0;
+            }
+        return false;
+    }
+    var inside = new bool[all.Count, all.Count];
+    var depth = new int[all.Count];
+    for (int i = 0; i < all.Count; i++)
+        for (int j = 0; j < all.Count; j++)
+            if (i != j && Math.Abs(area[i]) < Math.Abs(area[j]) && Inside(i, j)) { inside[i, j] = true; depth[i]++; }
+    CurveLoop Wound(int i, bool ccw)
+    {
+        var copy = CurveLoop.CreateViaCopy(all[i]);
+        if ((area[i] > 0) != ccw) copy.Flip();
+        return copy;
+    }
+    return Enumerable.Range(0, all.Count).Where(i => depth[i] % 2 == 0).OrderByDescending(i => Math.Abs(area[i]))
+        .Select(i => (Wound(i, true), Enumerable.Range(0, all.Count).Where(h => depth[h] == depth[i] + 1 && inside[h, i])
+            .Select(h => Wound(h, false)).ToList())).ToList();
+  }
+example: |-
+  var islands = LoopIslands(FaceLoops(face), face.FaceNormal);
+  return islands.Select(x => new { holes = x.holes.Count, m2 = LoopAreaM2(x.outer, face.FaceNormal) });

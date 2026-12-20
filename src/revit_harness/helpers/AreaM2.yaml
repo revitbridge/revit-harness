@@ -1,0 +1,21 @@
+name: AreaM2
+version: 1
+signature: "double? AreaM2(Element e)"
+summary: "Read the computed host or room area in square metres, returning null when unavailable."
+returns: "Area in square metres or null."
+units: "Internal square feet to square metres (m2)."
+tags: [area, square meters, room, wall, floor, 面积]
+applies_when: ["Read computed area in m2"]
+not_for: ["surface triangulation"]
+needs: []
+revit: 2024
+body: |-
+  double? AreaM2(Element e)
+  {
+    var area = e.get_Parameter(BuiltInParameter.HOST_AREA_COMPUTED)
+        ?? e.get_Parameter(BuiltInParameter.ROOM_AREA);
+    return area != null && area.HasValue ? (double?)(area.AsDouble() * 0.09290304) : null;
+  }
+example: |-
+  var area = AreaM2(floor);
+  return area;

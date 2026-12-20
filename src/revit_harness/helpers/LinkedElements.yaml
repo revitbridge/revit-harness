@@ -1,0 +1,34 @@
+name: LinkedElements
+version: 2
+status: experimental
+signature: "IEnumerable<(Element element, Transform transform, string key)> LinkedElements(Document d, BuiltInCategory c, List<string> unread = null)"
+summary: "Experimental: read loaded direct links in host coordinates and optionally list unloaded and nested links in unread."
+returns: "Element, transform and linkInstanceId:elementId for each instance. Before reading elements, unread collects skipped link ids and reasons."
+units: "Native transforms in feet."
+tags: [linked, columns, walls, category, transform]
+applies_when: ["Read elements in loaded Revit links"]
+not_for: ["Geometry from unloaded or nested links"]
+needs: []
+body: |-
+  IEnumerable<(Element element, Transform transform, string key)> LinkedElements(Document d, BuiltInCategory c, List<string> unread = null)
+  {
+    FilteredElementCollector Links(Document host) => new FilteredElementCollector(host).OfClass(typeof(RevitLinkInstance));
+    var direct = new List<(long id, Document doc, Transform t)>();
+    foreach (RevitLinkInstance link in Links(d))
+    {
+      long id = link.Id.Value;
+      if (d.GetElement(link.GetTypeId()) is RevitLinkType type && type.IsNestedLink)
+      { unread?.Add(id + ": nested link"); continue; }
+      var doc = link.GetLinkDocument();
+      if (doc == null) { unread?.Add(id + ": unloaded link"); continue; }
+      if (unread != null) foreach (RevitLinkInstance child in Links(doc))
+        unread.Add(id + ":" + child.Id.Value + ": nested link");
+      direct.Add((id,doc,link.GetTotalTransform()));
+    }
+    return direct.SelectMany(l=>new FilteredElementCollector(l.doc).OfCategory(c).WhereElementIsNotElementType()
+      .Select(e=>(e,l.t,l.id + ":" + e.Id.Value)));
+  }
+example: |-
+  var unread = new List<string>();
+  var columns = LinkedElements(document, BuiltInCategory.OST_StructuralColumns, unread);
+  return new { ids = columns.Select(x => x.key).ToArray(), unread };

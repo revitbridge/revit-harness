@@ -1,0 +1,23 @@
+name: SetLocationCurve
+version: 1
+group: loops
+signature: "void SetLocationCurve(Element e, Curve c)"
+summary: "Replace an element's location curve in place or throw if it has none."
+returns: "Nothing. Revit checks whether the replacement is valid."
+units: "Native curve in feet."
+tags: [location, curve, edit, line, wall]
+applies_when: ["Change the location line of an existing element"]
+not_for: ["point locations"]
+needs: []
+revit: 2024
+body: |-
+  void SetLocationCurve(Element e, Curve c)
+  {
+    var location = e?.Location as Autodesk.Revit.DB.LocationCurve;
+    if (location?.Curve == null) throw new ArgumentException("The element has no location curve.");
+    if (c == null || !c.IsBound) throw new ArgumentException("Supply a bounded replacement curve.");
+    location.Curve = c;
+  }
+example: |-
+  SetLocationCurve(wall, shifted);
+  return wall.Id.Value;

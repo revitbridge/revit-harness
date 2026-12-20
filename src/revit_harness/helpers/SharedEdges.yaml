@@ -1,0 +1,96 @@
+name: SharedEdges
+version: 1
+group: regions
+signature: "List<List<(string role, double lengthMm, double sharedMm, List<(int loop, int edge, double mm)> with, List<Curve> exterior)>> SharedEdges(IList<CurveLoop> loops, double tolMm = 1)"
+summary: "Classify every edge of several loops as exterior, shared with a neighbouring loop or partly shared, for lines and arcs in any plane."
+returns: "Per loop and edge in input order: role exterior, shared or partial, its length, the length lying on other loops' edges, which loop and edge (zero-based) it touches and for how many mm, and the exterior pieces as curves. Coincidence ignores direction, so neighbours wound either way match."
+units: "Tolerance in mm for how far apart coincident edges may lie and for the shortest piece reported. Native curves in feet."
+tags: [shared, edges, exterior, neighbours, adjacent, party wall, coincident, boundary, rooms, classify, perimeter, 容差, 重叠]
+applies_when: ["Find which room edges are shared with neighbours and which are exterior", "Exterior perimeter of a group of rooms"]
+not_for: ["edges of one loop only"]
+needs: [Ft, Mm]
+body: |-
+  List<List<(string role, double lengthMm, double sharedMm, List<(int loop, int edge, double mm)> with, List<Curve> exterior)>> SharedEdges(IList<CurveLoop> loops, double tolMm = 1)
+  {
+    if (loops == null || loops.Any(l => l == null) || !(tolMm > 0) || double.IsInfinity(tolMm)) throw new ArgumentException("SharedEdges: supply loops and a positive finite tolerance in mm.");
+    double tol = Ft(tolMm), full = 2 * Math.PI;
+    var edges = loops.Select((l, i) => l.Select((c, k) => (c, i, k)).ToList()).ToList();
+    var all = edges.SelectMany(e => e).ToList();
+    if (all.Count > 4000) throw new ArgumentException("SharedEdges: more than 4000 edges.");
+    foreach (var x in all) if (!(x.c is Line || x.c is Arc) || !x.c.IsBound) throw new ArgumentException($"SharedEdges: edge {x.k + 1} of loop {x.i + 1} is not a bounded line or arc.");
+    var box = all.Select(x => { var q = x.c.Tessellate(); return (lo: new XYZ(q.Min(p => p.X), q.Min(p => p.Y), q.Min(p => p.Z)), hi: new XYZ(q.Max(p => p.X), q.Max(p => p.Y), q.Max(p => p.Z))); }).ToList();
+    var index = all.Select((x, q) => (x.i, x.k, q)).ToDictionary(t => (t.i, t.k), t => t.q);
+    bool Near(int p, int q) => box[p].lo.X <= box[q].hi.X + 2 * tol && box[q].lo.X <= box[p].hi.X + 2 * tol && box[p].lo.Y <= box[q].hi.Y + 2 * tol
+        && box[q].lo.Y <= box[p].hi.Y + 2 * tol && box[p].lo.Z <= box[q].hi.Z + 2 * tol && box[q].lo.Z <= box[p].hi.Z + 2 * tol;
+    // Position along an edge in feet: distance from its start for lines, radius times angle for arcs.
+    double At(Curve c, XYZ p)
+    {
+        if (c is Line l) return (p - l.GetEndPoint(0)).DotProduct(l.Direction);
+        var a = (Arc)c;
+        XYZ s = (a.GetEndPoint(0) - a.Center).Normalize(), w = p - a.Center;
+        double t = Math.Atan2(a.Normal.CrossProduct(s).DotProduct(w), s.DotProduct(w));
+        return (t < -1e-9 ? t + full : Math.Max(t, 0)) * a.Radius;
+    }
+    List<(double s, double e)> Spans(Curve c, Curve d)
+    {
+        var ends = new[] { d.GetEndPoint(0), d.GetEndPoint(1), d.Evaluate(0.5, true) };
+        if (c is Line l && d is Line)
+        {
+            if (ends.Any(p => (p - l.GetEndPoint(0)).CrossProduct(l.Direction).GetLength() > tol)) return new List<(double, double)>();
+            double a = At(c, ends[0]), b = At(c, ends[1]);
+            return new List<(double, double)> { (Math.Min(a, b), Math.Max(a, b)) };
+        }
+        if (c is Arc p && d is Arc q && p.Center.DistanceTo(q.Center) <= tol && Math.Abs(p.Radius - q.Radius) <= tol && p.Normal.CrossProduct(q.Normal).GetLength() < 1e-6)
+        {
+            double a = At(c, ends[0]), b = At(c, ends[1]), m = At(c, ends[2]), lo = Math.Min(a, b), hi = Math.Max(a, b);
+            // The other arc may run through this arc's start, which splits its span in two.
+            return m >= lo && m <= hi ? new List<(double, double)> { (lo, hi) }
+                : new List<(double, double)> { (hi, full * p.Radius), (0, lo) };
+        }
+        return new List<(double, double)>();
+    }
+    var result = new List<List<(string role, double lengthMm, double sharedMm, List<(int loop, int edge, double mm)> with, List<Curve> exterior)>>();
+    foreach (var loop in edges)
+    {
+        var rows = new List<(string, double, double, List<(int, int, double)>, List<Curve>)>();
+        foreach (var x in loop)
+        {
+            double len = x.c.Length;
+            var cover = new List<(double s, double e)>();
+            var with = new List<(int, int, double)>();
+            int p = index[(x.i, x.k)];
+            for (int q = 0; q < all.Count; q++)
+            {
+                if (all[q].i == x.i || !Near(p, q)) continue;
+                var got = Spans(x.c, all[q].c).Select(s => (s: Math.Max(s.s, 0), e: Math.Min(s.e, len))).Where(s => s.e - s.s > tol).ToList();
+                if (got.Count == 0) continue;
+                cover.AddRange(got);
+                with.Add((all[q].i, all[q].k, Mm(got.Sum(s => s.e - s.s))));
+            }
+            // Merge the covered spans, then the gaps between them are exterior pieces.
+            var merged = new List<(double s, double e)>();
+            foreach (var s in cover.OrderBy(s => s.s))
+                if (merged.Count > 0 && s.s <= merged[merged.Count - 1].e + tol) merged[merged.Count - 1] = (merged[merged.Count - 1].s, Math.Max(merged[merged.Count - 1].e, s.e));
+                else merged.Add(s);
+            double shared = merged.Sum(s => s.e - s.s);
+            var free = new List<Curve>();
+            double from = 0;
+            foreach (var s in merged.Concat(new[] { (s: len, e: len) }))
+            {
+                if (s.s - from > tol)
+                {
+                    XYZ a = x.c.Evaluate(from / len, true), b = x.c.Evaluate(s.s / len, true);
+                    free.Add(x.c is Line ? Line.CreateBound(a, b) : (Curve)Arc.Create(a, b, x.c.Evaluate((from + s.s) / 2 / len, true)));
+                }
+                from = Math.Max(from, s.e);
+            }
+            string role = shared <= tol ? "exterior" : shared >= len - tol ? "shared" : "partial";
+            rows.Add((role, Mm(len), Mm(shared), with, free));
+        }
+        result.Add(rows);
+    }
+    return result;
+  }
+example: |-
+  var edges = SharedEdges(roomLoops, 1);
+  return edges.Select(l => l.Count(e => e.role != "shared"));

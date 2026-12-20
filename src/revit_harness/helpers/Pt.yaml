@@ -1,0 +1,19 @@
+name: Pt
+version: 1
+signature: "XYZ Pt(double xMm, double yMm, double zMm = 0)"
+summary: "Make a point from millimetre coordinates with optional elevation."
+returns: "A native XYZ."
+units: "Coordinates in mm, XYZ in internal feet."
+tags: [point, coordinates, xyz, geometry]
+applies_when: ["Convert x y z in millimeters to a point"]
+not_for: []
+needs: [Ft]
+revit: 2024
+body: |-
+  XYZ Pt(double xMm, double yMm, double zMm = 0)
+  {
+    return new XYZ(Ft(xMm), Ft(yMm), Ft(zMm));
+  }
+example: |-
+  var point = Pt(1500, 2000);
+  return point.X;

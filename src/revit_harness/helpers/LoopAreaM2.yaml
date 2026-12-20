@@ -1,0 +1,43 @@
+name: LoopAreaM2
+version: 1
+group: regions
+signature: "double LoopAreaM2(CurveLoop loop, XYZ normal = null)"
+summary: "Compute the exact area of a closed loop of lines and arcs on any plane, signed by its winding about a normal."
+returns: "Square metres, positive when the loop is counterclockwise about normal and negative when clockwise, so outer loops plus holes sum to a region's area. A null normal gives the unsigned area in the loop's own plane."
+units: "Native curves in feet, area in m2. Exact for lines and for arcs parallel to the projection plane; other curves use Revit's tessellation. A non-planar loop with a normal gives its projected area."
+tags: [area, loop, arc, signed, winding, region, hole, m2, polygon, exact, 面积]
+applies_when: ["Exact area of a curve loop with arcs", "Sum region area as outer loops minus holes", "计算轮廓面积"]
+not_for: ["element area parameter"]
+needs: []
+body: |-
+  double LoopAreaM2(CurveLoop loop, XYZ normal = null)
+  {
+    if (loop == null || loop.IsOpen() || !loop.Any()) throw new ArgumentException("LoopAreaM2: supply a closed curve loop.");
+    if (normal == null && !loop.HasPlane()) throw new ArgumentException("LoopAreaM2: a non-planar loop needs a normal for its projected area.");
+    var n = normal ?? loop.GetPlane().Normal;
+    if (n.GetLength() < 1e-12) throw new ArgumentException("LoopAreaM2: supply a nonzero normal.");
+    n = n.Normalize();
+    XYZ u = (Math.Abs(n.Z) < 0.9 ? XYZ.BasisZ : XYZ.BasisX).CrossProduct(n).Normalize(), v = n.CrossProduct(u);
+    var o = loop.First().GetEndPoint(0);
+    double X(XYZ p) => (p - o).DotProduct(u);
+    double Y(XYZ p) => (p - o).DotProduct(v);
+    double twice = 0;
+    foreach (var c in loop)
+    {
+        if (c is Arc arc && arc.Normal.CrossProduct(n).GetLength() < 1e-9)
+        {
+            // Green's theorem on a circle: a term about the centre plus radius squared times the signed sweep.
+            XYZ a = c.GetEndPoint(0), b = c.GetEndPoint(1), m = arc.Center;
+            double sweep = c.Length / arc.Radius * Math.Sign(arc.Normal.DotProduct(n));
+            twice += X(m) * (Y(b) - Y(a)) - Y(m) * (X(b) - X(a)) + arc.Radius * arc.Radius * sweep;
+            continue;
+        }
+        var p = c.Tessellate();
+        for (int i = 1; i < p.Count; i++) twice += X(p[i - 1]) * Y(p[i]) - X(p[i]) * Y(p[i - 1]);
+    }
+    double m2 = twice / 2 * 0.09290304;
+    return normal != null ? m2 : Math.Abs(m2);
+  }
+example: |-
+  var outer = LoopAreaM2(loop, XYZ.BasisZ);
+  return regionLoops.Sum(l => LoopAreaM2(l, XYZ.BasisZ));

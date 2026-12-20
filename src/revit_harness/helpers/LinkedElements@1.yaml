@@ -1,0 +1,26 @@
+name: LinkedElements
+version: 1
+status: experimental
+signature: "IEnumerable<(Element element, Transform transform, string key)> LinkedElements(Document d, BuiltInCategory c)"
+summary: "Experimental: read only loaded links placed directly in the host document, excluding nested links, with host transforms and stable ids."
+returns: "Element, transform and linkInstanceId:elementId for each instance."
+units: "Native transforms in feet."
+tags: [linked, columns, walls, category, transform]
+applies_when: ["Read elements in loaded Revit links"]
+not_for: ["unloaded links"]
+needs: []
+body: |-
+  IEnumerable<(Element element, Transform transform, string key)> LinkedElements(Document d, BuiltInCategory c)
+  {
+    foreach (RevitLinkInstance link in new FilteredElementCollector(d).OfClass(typeof(RevitLinkInstance)))
+    {
+        var doc = link.GetLinkDocument();
+        if (doc == null) continue;
+        var transform = link.GetTotalTransform();
+        foreach (var e in new FilteredElementCollector(doc).OfCategory(c).WhereElementIsNotElementType())
+            yield return (e, transform, link.Id.Value + ":" + e.Id.Value);
+    }
+  }
+example: |-
+  var columns = LinkedElements(document, BuiltInCategory.OST_StructuralColumns);
+  return columns.Select(x => x.key).ToArray();

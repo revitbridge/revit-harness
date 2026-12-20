@@ -1,0 +1,59 @@
+name: LoopContains
+version: 1
+group: regions
+signature: "int LoopContains(CurveLoop loop, XYZ point, double tolMm = 1, XYZ normal = null)"
+summary: "Tell whether a point lies inside, on or outside a closed loop of lines and arcs on any plane, exactly for arcs."
+returns: "1 inside, 0 on the boundary within tolMm, -1 outside. The point is projected along the normal, so it need not lie in the loop's plane. Works for either winding."
+units: "Tolerance in mm, native points and curves in feet. A null normal uses the loop's own plane; a non-planar loop needs a normal."
+tags: [point, inside, contains, loop, room, region, boundary, arc, winding, which]
+applies_when: ["Find which loop or room contains a point", "Point in polygon with arcs"]
+not_for: ["loop inside loop"]
+needs: []
+body: |-
+  int LoopContains(CurveLoop loop, XYZ point, double tolMm = 1, XYZ normal = null)
+  {
+    if (loop == null || loop.IsOpen() || point == null || !(tolMm >= 0) || double.IsInfinity(tolMm))
+        throw new ArgumentException("LoopContains: supply a closed loop, a point and a finite non-negative tolerance in mm.");
+    if (normal == null && !loop.HasPlane()) throw new ArgumentException("LoopContains: a non-planar loop needs a normal.");
+    var n = normal ?? loop.GetPlane().Normal;
+    if (n.GetLength() < 1e-12) throw new ArgumentException("LoopContains: supply a nonzero normal.");
+    n = n.Normalize();
+    XYZ u = (Math.Abs(n.Z) < 0.9 ? XYZ.BasisZ : XYZ.BasisX).CrossProduct(n).Normalize(), v = n.CrossProduct(u);
+    double tol = tolMm / 304.8, turn = 0, full = 2 * Math.PI;
+    (double x, double y) P(XYZ q) => ((q - point).DotProduct(u), (q - point).DotProduct(v));
+    double Wrap(double t) => t < 0 ? t + full : t;
+    double Chord((double x, double y) a, (double x, double y) b) => Math.Atan2(a.x * b.y - a.y * b.x, a.x * b.x + a.y * b.y);
+    foreach (var c in loop)
+    {
+        var a = P(c.GetEndPoint(0));
+        var b = P(c.GetEndPoint(1));
+        if (c is Arc arc && arc.Normal.CrossProduct(n).GetLength() < 1e-9)
+        {
+            var m = P(arc.Center);
+            double r = arc.Radius, s = Math.Sign(arc.Normal.DotProduct(n)), sweep = c.Length / r;
+            double centre = Math.Sqrt(m.x * m.x + m.y * m.y), start = Math.Atan2(a.y - m.y, a.x - m.x);
+            // Distance to the arc: radial when the point's angle about the centre falls within the sweep.
+            double along = Wrap((Math.Atan2(-m.y, -m.x) - start) * s);
+            double gap = along <= sweep ? Math.Abs(centre - r)
+                : Math.Min(Math.Sqrt(a.x * a.x + a.y * a.y), Math.Sqrt(b.x * b.x + b.y * b.y));
+            if (gap <= tol) return 0;
+            // Seen from inside its circle an arc turns one way the whole time; from outside it subtends its chord.
+            turn += centre < r ? s * Wrap((Math.Atan2(b.y, b.x) - Math.Atan2(a.y, a.x)) * s) : Chord(a, b);
+            continue;
+        }
+        var pts = c.Tessellate().Select(P).ToList();
+        for (int i = 1; i < pts.Count; i++)
+        {
+            var (p, q) = (pts[i - 1], pts[i]);
+            double dx = q.x - p.x, dy = q.y - p.y, len = dx * dx + dy * dy;
+            double t = len > 0 ? Math.Max(0, Math.Min(1, -(p.x * dx + p.y * dy) / len)) : 0;
+            double ex = p.x + t * dx, ey = p.y + t * dy;
+            if (Math.Sqrt(ex * ex + ey * ey) <= tol) return 0;
+            turn += Chord(p, q);
+        }
+    }
+    return Math.Abs(turn) > Math.PI ? 1 : -1;
+  }
+example: |-
+  var inside = LoopContains(roomLoop, point, 1, XYZ.BasisZ) > 0;
+  return loops.FindIndex(l => LoopContains(l, point) > 0);

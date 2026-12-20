@@ -1,0 +1,334 @@
+name: UnionStatus
+version: 1
+status: experimental
+signature: "(string status, List<object> components, List<(int i, int j, XYZ a, XYZ b, double mm)> gaps, List<(string key, Solid solid, List<XYZ[]> rings)> parts, List<List<int>> groups, List<string> skipped, Dictionary<string, object> numbers) UnionStatus(Document d, Level level, bool includeLinks = false, double touchMm = 1)"
+summary: "Experimental: probe outer boundary contacts, components and gaps before solid union, with a provisional 1 mm default pending real data."
+returns: "Preliminary status from connected base regions, components, nearest gaps, solid indices and numbers. Projected areas are estimates until the union is read."
+units: "touchMm and gap lengths in mm, areas in m2, native points and solids in feet."
+tags: [outer, boundary, whole, slab, gaps, linked, columns, solid, union, walls, enclosed, open]
+applies_when: ["Assess gaps at linked columns before solid union for a whole slab"]
+not_for: ["mesh outlines"]
+needs: [ElementSolids, LinkedElements, FaceLoops, Ft, Mm]
+body: |-
+  (string status, List<object> components, List<(int i, int j, XYZ a, XYZ b, double mm)> gaps, List<(string key, Solid solid, List<XYZ[]> rings)> parts, List<List<int>> groups, List<string> skipped, Dictionary<string, object> numbers) UnionStatus(Document d, Level level, bool includeLinks = false, double touchMm = 1)
+  {
+    var start = DateTime.UtcNow;
+    if (!(touchMm >= 0) || double.IsInfinity(touchMm)) throw new ArgumentException("Invalid contact distance.");
+    double tol = Ft(touchMm), z = level.ProjectElevation;
+    var parts = new List<(string key, Solid solid, List<XYZ[]> rings)>();
+    var boxes = new List<(XYZ lo, XYZ hi)>();
+    var elements = new List<Element>();
+    var skipped = new List<string>();
+    int vertices = 0;
+    var cats = new[] { BuiltInCategory.OST_Walls, BuiltInCategory.OST_Columns, BuiltInCategory.OST_StructuralColumns };
+    IEnumerable<(Element e, Transform t, string key)> Candidates()
+    {
+        foreach (var c in cats)
+        {
+            foreach (var e in new FilteredElementCollector(d).OfCategory(c).WhereElementIsNotElementType())
+                if (e.LevelId == level.Id || e.LevelId == ElementId.InvalidElementId || c != BuiltInCategory.OST_Walls)
+                    yield return (e, Transform.Identity, e.Id.Value.ToString());
+            if (includeLinks) foreach (var row in LinkedElements(d, c)) yield return row;
+        }
+    }
+    foreach (var (e, t, key) in Candidates())
+    {
+        bool byBand = e.Document != d || e.LevelId != level.Id;
+        var box = e.get_BoundingBox(null);
+        if (byBand && box != null && (t.OfPoint(box.Min).Z > z + tol || t.OfPoint(box.Max).Z <= z + tol)) continue;
+        if (parts.Count >= 256 || vertices > 2048) { skipped.Add(key + " and later elements: probe limit"); break; }
+        try
+        {
+            var solids = ElementSolids(e, t);
+            if (!solids.Any()) skipped.Add(key);
+            foreach (var s in solids)
+            {
+                var bounds = s.GetBoundingBox();
+                var corners = (from x in new[] { bounds.Min.X, bounds.Max.X }
+                               from y in new[] { bounds.Min.Y, bounds.Max.Y }
+                               from h in new[] { bounds.Min.Z, bounds.Max.Z }
+                               select bounds.Transform.OfPoint(new XYZ(x, y, h))).ToList();
+                var low = new XYZ(corners.Min(p => p.X), corners.Min(p => p.Y), corners.Min(p => p.Z));
+                var high = new XYZ(corners.Max(p => p.X), corners.Max(p => p.Y), corners.Max(p => p.Z));
+                if (byBand && (low.Z > z + tol || high.Z <= z + tol)) continue;
+                var bottom = s.Faces.OfType<PlanarFace>().Where(f => f.FaceNormal.Z < -0.99999999)
+                    .OrderBy(f => f.Origin.Z).FirstOrDefault();
+                if (bottom == null) { skipped.Add(key); continue; }
+                var rings = FaceLoops(bottom).Select(loop => loop.SelectMany(c => c.Tessellate().Skip(1)).ToArray()).ToList();
+                if (!rings.Any() || rings.Any(r => r.Length < 3)) { skipped.Add(key); continue; }
+                vertices += rings.Sum(r => r.Length);
+                if (vertices > 2048 || parts.Count >= 256) { skipped.Add(key + ": probe limit"); break; }
+                parts.Add((key, s, rings));
+                boxes.Add((low, high));
+                elements.Add(e);
+            }
+        }
+        catch (Exception ex) { skipped.Add(key + ": " + ex.Message); }
+    }
+    // Measure shortest plan distances on base segments, including crossings and parallel segments.
+    (XYZ a, XYZ b, double dist) Nearest(List<XYZ[]> left, List<XYZ[]> right)
+    {
+        double best = double.MaxValue, ax = 0, ay = 0, bx = 0, by = 0;
+        void Project(double x, double y, double p, double q, double u, double v, bool swap)
+        {
+            double len = u*u + v*v;
+            if (len == 0) return;
+            double t = Math.Max(0, Math.Min(1, ((x-p)*u + (y-q)*v) / len));
+            p += t*u;
+            q += t*v;
+            double d2 = (x-p)*(x-p) + (y-q)*(y-q);
+            if (d2 >= best) return;
+            best = d2;
+            (ax,ay,bx,by) = swap ? (p,q,x,y) : (x,y,p,q);
+        }
+        foreach (var l in left) foreach (var r in right)
+        for (int i = 0; i < l.Length; i++) for (int j = 0; j < r.Length; j++)
+        {
+            double x = l[i].X, y = l[i].Y, p = r[j].X, q = r[j].Y;
+            double u = l[(i+1)%l.Length].X-x, v = l[(i+1)%l.Length].Y-y;
+            double a = r[(j+1)%r.Length].X-p, b = r[(j+1)%r.Length].Y-q;
+            double det = u*b-v*a;
+            if (Math.Abs(det) > 1e-12)
+            {
+                double s = ((p-x)*b-(q-y)*a)/det, t = ((p-x)*v-(q-y)*u)/det;
+                if (s >= 0 && s <= 1 && t >= 0 && t <= 1)
+                {
+                    var point = new XYZ(x+s*u, y+s*v, 0);
+                    return (point, point, 0);
+                }
+            }
+            Project(x+u/2, y+v/2, p,q,a,b,false);
+            Project(p+a/2, q+b/2, x,y,u,v,true);
+            Project(x,y,p,q,a,b,false);
+            Project(p,q,x,y,u,v,true);
+        }
+        return (new XYZ(ax,ay,0), new XYZ(bx,by,0), Math.Sqrt(best));
+    }
+    int n = parts.Count;
+    var adjacency = Enumerable.Range(0, n).Select(i => new List<int>()).ToArray();
+    var pairs = new List<object>();
+    for (int i = 0; i < n; i++) for (int j = 0; j < i; j++)
+    {
+        var (lo, hi) = boxes[i];
+        var (low, high) = boxes[j];
+        if (hi.X + tol < low.X || hi.Y + tol < low.Y || hi.Z + tol < low.Z ||
+            high.X + tol < lo.X || high.Y + tol < lo.Y || high.Z + tol < lo.Z) continue;
+        var a = elements[i];
+        var b = elements[j];
+        bool touch = false;
+        if (a.Document == b.Document && a.Id != b.Id &&
+            (a.Document == d || parts[i].key.Split(':')[0] == parts[j].key.Split(':')[0]))
+        {
+            try { touch = JoinGeometryUtils.AreElementsJoined(a.Document, a, b); }
+            catch (Autodesk.Revit.Exceptions.ArgumentException) { }
+        }
+        if (!touch) touch = Nearest(parts[i].rings, parts[j].rings).dist <= tol + 1e-8;
+        if (!touch)
+        {
+            try { touch = BooleanOperationsUtils.ExecuteBooleanOperation(parts[i].solid, parts[j].solid, BooleanOperationsType.Intersect).Volume != 0; }
+            catch (Exception ex) { skipped.Add(parts[i].key + "/" + parts[j].key + ": " + ex.Message); }
+        }
+        if (touch) { adjacency[i].Add(j); adjacency[j].Add(i); }
+        pairs.Add(new { a = parts[i].key, b = parts[j].key, relation = touch ? "touching_or_overlapping" : "apart" });
+    }
+    // A T junction can make a cycle of contacts without enclosing anything.
+    // Integrate empty spans between vertex and crossing heights. Those connected
+    // to the outside have label zero. This estimates area only, never curves.
+    (double area, double voidArea) Measure(List<int> g)
+    {
+        var heights = new SortedSet<double>();
+        var edges = new List<(int part, double y, double top, double x, double slope)>();
+        foreach (int i in g) foreach (var ring in parts[i].rings)
+        for (int k = 0; k < ring.Length; k++)
+        {
+            XYZ a = ring[k], b = ring[(k+1)%ring.Length];
+            if (a.Y > b.Y) (a,b) = (b,a);
+            if (b.Y - a.Y < 1e-9) continue;
+            heights.Add(a.Y);
+            heights.Add(b.Y);
+            double slope = (b.X-a.X)/(b.Y-a.Y);
+            foreach (var e in edges)
+            {
+                if (e.part == i || e.top <= a.Y || e.y >= b.Y || e.slope == slope) continue;
+                double y = a.Y + (e.x + (a.Y-e.y)*e.slope - a.X)/(slope-e.slope);
+                if (y > Math.Max(a.Y,e.y) && y < Math.Min(b.Y,e.top)) heights.Add(y);
+            }
+            edges.Add((i,a.Y,b.Y,a.X,slope));
+        }
+        var ys = heights.ToArray();
+        var parent = new List<int> { 0 };
+        var areas = new List<double> { 0 };
+        int Root(int i) { while (parent[i] != i) i = parent[i]; return i; }
+        void Connect(int i, int j) { i = Root(i); j = Root(j); parent[Math.Max(i,j)] = Math.Min(i,j); }
+        var prev = new List<(double lo, double hi, int id)>();
+        double occupied = 0;
+        for (int k = 1; k < ys.Length; k++)
+        {
+            double h = ys[k]-ys[k-1], y = ys[k]-h/2;
+            if (h < 1e-9) continue;
+            var cuts = edges.Where(e => e.y < y && e.top > y)
+                .Select(e => (e.part, x: e.x + (y-e.y)*e.slope, dx: e.slope*h/2)).OrderBy(e => e.x);
+            var next = new List<(double lo, double hi, int id)>();
+            var inside = new bool[n];
+            int depth = 0;
+            double last = double.NegativeInfinity, delta = 0;
+            void Span(double x, double dx, bool outside)
+            {
+                if (x-last < 1e-8) return;
+                int id = 0;
+                if (!outside)
+                {
+                    id = parent.Count;
+                    parent.Add(id);
+                    areas.Add((x-last)*h);
+                }
+                if (prev.Count == 0 && x-dx > last-delta+1e-8) Connect(id,0);
+                foreach (var p in prev)
+                    if (Math.Min(p.hi,x-dx) > Math.Max(p.lo,last-delta)+1e-8) Connect(id,p.id);
+                next.Add((last+delta,x+dx,id));
+            }
+            foreach (var cut in cuts)
+            {
+                if (depth == 0) Span(cut.x,cut.dx,double.IsNegativeInfinity(last));
+                else occupied += (cut.x-last)*h;
+                inside[cut.part] = !inside[cut.part];
+                depth += inside[cut.part] ? 1 : -1;
+                last = cut.x;
+                delta = cut.dx;
+            }
+            Span(double.PositiveInfinity,0,true);
+            prev = next;
+        }
+        foreach (var p in prev) if (p.hi-p.lo > 1e-8) Connect(p.id,0);
+        double holes = areas.Where((v,i) => Root(i) != 0).Sum();
+        return ((occupied+holes)*0.09290304, holes*0.09290304);
+    }
+    var groups = new List<List<int>>();
+    var seen = new bool[n];
+    var components = new List<object>();
+    var ends = new List<(int index, XYZ[] edge)>();
+    int closed = 0;
+    double projected = 0;
+    for (int root = 0; root < n; root++)
+    {
+        if (seen[root]) continue;
+        var g = new List<int> { root };
+        seen[root] = true;
+        for (int k = 0; k < g.Count; k++)
+            foreach (int j in adjacency[g[k]]) if (!seen[j]) { g.Add(j); seen[j] = true; }
+        groups.Add(g);
+        var (areaM2, voidM2) = Measure(g);
+        projected += areaM2;
+        bool ring = voidM2 > 1e-8;
+        if (ring) closed++;
+        var ids = g.Select(i => parts[i].key).Distinct().ToArray();
+        var min = new[] { g.Min(i => boxes[i].lo.X), g.Min(i => boxes[i].lo.Y), g.Min(i => boxes[i].lo.Z) };
+        var max = new[] { g.Max(i => boxes[i].hi.X), g.Max(i => boxes[i].hi.Y), g.Max(i => boxes[i].hi.Z) };
+        components.Add(new { ids, count = ids.Length, needsUnion = ids.Length > 1, ring, areaM2, voidM2,
+            minMm = min.Select(Mm).ToArray(), maxMm = max.Select(Mm).ToArray() });
+        foreach (int i in g.Where(i => elements[i] is Wall))
+        {
+            var r = parts[i].rings.OrderByDescending(x => x.Length).First();
+            var edges = r.Select((p, j) => new[] { p, r[(j + 1) % r.Length] }).ToList();
+            var side = edges.OrderByDescending(x => x[0].DistanceTo(x[1])).First();
+            var axis = (side[1] - side[0]).Normalize();
+            foreach (int sign in new[] { -1, 1 })
+            {
+                var cap = edges.Where(x => Math.Abs((x[1] - x[0]).Normalize().DotProduct(axis)) < 0.5)
+                    .OrderByDescending(x => sign * axis.DotProduct(x[0] + x[1])).FirstOrDefault();
+                if (cap != null && !adjacency[i].Any(j => Nearest(new List<XYZ[]> { cap }, parts[j].rings).dist <= tol + 1e-8))
+                    ends.Add((i, cap));
+            }
+        }
+    }
+    string status = n == 0 ? "empty" : closed != groups.Count ? "open" : closed == 1 ? "enclosed" : "separate";
+    var gaps = new List<(int i, int j, XYZ a, XYZ b, double mm)>();
+    var distances = new List<object>();
+    // Keep the nearest inter-component gap even when a component is a column without wall ends.
+    for (int u = 0; u < groups.Count; u++)
+    {
+        var best = (-1, -1, (XYZ)null, (XYZ)null, double.MaxValue);
+        for (int v = 0; v < groups.Count; v++) if (u != v)
+        foreach (int i in groups[u]) foreach (int j in groups[v])
+        {
+            var (a, b, dist) = Nearest(parts[i].rings, parts[j].rings);
+            if (Mm(dist) < best.Item5) best = (i, j, a, b, Mm(dist));
+        }
+        if (best.Item1 >= 0)
+        {
+            distances.Add(new { a = parts[best.Item1].key, b = parts[best.Item2].key, mm = best.Item5 });
+            if (!gaps.Any(p => p.i == best.Item2 && p.j == best.Item1)) gaps.Add(best);
+        }
+    }
+    var matched = new bool[ends.Count];
+    var options = new List<(int u, int v, XYZ a, XYZ b, double mm)>();
+    for (int u = 0; u < ends.Count; u++) for (int v = 0; v < u; v++)
+    {
+        if (ends[u].index == ends[v].index) continue;
+        var (a, b, dist) = Nearest(new List<XYZ[]> { ends[u].edge }, new List<XYZ[]> { ends[v].edge });
+        options.Add((u, v, a, b, Mm(dist)));
+    }
+    foreach (var (u, v, a, b, mm) in options.OrderBy(x => x.mm))
+    {
+        if (matched[u] || matched[v]) continue;
+        matched[u] = matched[v] = true;
+        int i = ends[u].index, j = ends[v].index;
+        if (!gaps.Any(p => (p.i == i && p.j == j && p.a.DistanceTo(a) < 1e-6 ||
+                            p.i == j && p.j == i && p.b.DistanceTo(a) < 1e-6) && Math.Abs(mm - p.mm) < 0.01))
+            gaps.Add((i, j, a, b, mm));
+    }
+    // Independent occupancy estimate. Fill scanline spans with even-odd parity per solid.
+    double? Grid()
+    {
+        if (n == 0) return 0;
+        double cell = Ft(100), x0 = boxes.Min(b => b.lo.X) - cell, y0 = boxes.Min(b => b.lo.Y) - cell;
+        int w = 2 + (int)Math.Ceiling((boxes.Max(b => b.hi.X) - x0) / cell);
+        int h = 2 + (int)Math.Ceiling((boxes.Max(b => b.hi.Y) - y0) / cell);
+        if ((long)w * h > 1000000) return null;
+        var busy = new bool[w*h];
+        for (int i = 0; i < n; i++)
+        for (int row = (int)((boxes[i].lo.Y - y0) / cell); row < h && y0 + row*cell <= boxes[i].hi.Y; row++)
+        {
+            double y = y0 + (row + 0.5) * cell;
+            var xs = new List<double>();
+            foreach (var ring in parts[i].rings) for (int k = 0; k < ring.Length; k++)
+            {
+                var p = ring[k];
+                var q = ring[(k+1) % ring.Length];
+                if ((p.Y > y) != (q.Y > y)) xs.Add(p.X + (y-p.Y)*(q.X-p.X)/(q.Y-p.Y));
+            }
+            xs.Sort();
+            for (int k = 1; k < xs.Count; k += 2)
+                for (int x = (int)Math.Ceiling((xs[k-1]-x0)/cell-0.5); x0+(x+0.5)*cell < xs[k]; x++)
+                    busy[row*w+x] = true;
+        }
+        var queue = new int[busy.Length];
+        int head = 0, tail = 0;
+        void Visit(int k) { if (!busy[k]) { busy[k] = true; queue[tail++] = k; } }
+        Visit(0);
+        while (head < tail)
+        {
+            int k = queue[head++];
+            if (k % w > 0) Visit(k-1);
+            if (k % w < w-1) Visit(k+1);
+            if (k >= w) Visit(k-w);
+            if (k < busy.Length-w) Visit(k+w);
+        }
+        return (busy.Length-tail)*0.01;
+    }
+    var grid = Grid();
+    var numbers = new Dictionary<string, object> {
+        ["preliminary"] = status, ["attempted"] = 0, ["done"] = 0, ["skipped"] = 0,
+        ["unmatchedEnds"] = ends.Where((e,i) => !matched[i]).Select(e => parts[e.index].key).ToArray(),
+        ["bridgeCount"] = 0, ["bridgeTotalMm"] = 0, ["bridgeLongestMm"] = 0,
+        ["pairs"] = pairs, ["componentDistances"] = distances, ["freeEnds"] = ends.Count,
+        ["gaps"] = gaps.Select(p => new { a = parts[p.i].key, b = parts[p.j].key, p.mm }).ToArray(),
+        ["gridM2"] = grid, ["gridDifferencePct"] = projected > 0 ? 100*(grid-projected)/projected : (double?)null,
+        ["outerM2"] = projected,
+        ["elapsedMs"] = (DateTime.UtcNow - start).TotalMilliseconds
+    };
+    return (status, components, gaps, parts, groups, skipped, numbers);
+  }
+example: |-
+  var probe = UnionStatus(document, level, true);
+  return new { probe.status, probe.components, probe.numbers };

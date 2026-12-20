@@ -7,7 +7,7 @@ from revit_bridge import dry_run
 from revit_bridge.mention_cache import DOCUMENT_STAMP
 from revit_bridge.revit.capabilities import discover
 
-from revit_harness.cards import compact, escape_controls, escaped_prefix
+from revit_harness.cards import compact, escape_controls, escaped_prefix, unattended_code
 from revit_harness.errors import ApiError
 
 
@@ -75,7 +75,8 @@ async def list_views(client, *, ledger, host, scope) -> dict:
             detail = detail.replace("-", "").replace("_", "").replace(" ", "")
             if any(term in detail for term in ("readonly", "editmode", "transactiongroup", "startinganewtransaction")):
                 message = ("Revit could not start the view read. The document may be read-only or in an edit mode. "
-                           "Ask the designer for the exact view name. " + message)
+                           + ("Use an exact name from the request or skip and report the view. " if unattended_code.get()
+                              else "Ask the designer for the exact view name. ") + message)
             raise ApiError(422, "views_read_failed", message)
     raise ApiError(502, "bad_reply", "The view dry run returned an invalid result.")
 

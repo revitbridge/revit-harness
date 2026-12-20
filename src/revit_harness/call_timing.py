@@ -12,18 +12,56 @@ ENTRY_PHASES = ("prepare", "gate", "dispatch", "validate")
 _active = ContextVar("call_timing", default=None)
 _parent = ContextVar("timing_parent", default=(None, None))
 _entry = ContextVar("timing_entry", default=None)
+activity = ContextVar("call_activity", default=None)
+
+
+@dataclass(eq=False)
+class Activity:
+    """One invocation, shared with its service producer even when tracing is disabled."""
+    tool: str
+    started: float
+    session_id: str | None = None
+    stage: str = "queued"
+    progress: object = None
+    wrote: bool = False  # reached the write stage (task book 31 M5)
+    sent: bool = False  # a write's confirmation token was consumed: it may have reached Revit (task book 32 P2)
+
+    def row(self, now):
+        row = dict(tool=self.tool, stage=self.stage, elapsed_ms=max(0, int((now - self.started) * 1000)))
+        if self.session_id:
+            row["session_id"] = self.session_id
+        return row
+
+
+def mark_sent():
+    if call := activity.get():
+        call.sent = True
+
+
+def set_stage(stage):
+    if call := activity.get():
+        call.stage = stage
+        call.wrote = call.wrote or stage == "write"
+        if call.progress:
+            call.progress.move(stage)
 
 
 @dataclass
 class CallPhases:
     totals: dict = field(default_factory=lambda: dict.fromkeys(PHASES, 0.))
     entries: dict = field(default_factory=dict)
+    role: str | None = None
 
     def row(self):
         def ms(times):
             return {name: round(seconds * 1000, 3) for name, seconds in times.items()}
-        return {"event": "harness_call", "ms": ms(self.totals),
+        return {"event": "harness_call", "ms": ms(self.totals), **({"role": self.role} if self.role else {}),
                 "entries": [{"index": i, **ms(times)} for i, times in sorted(self.entries.items())]}
+
+
+def model_used(role):
+    if active := _active.get():
+        active[0].role = role
 
 
 @contextmanager
@@ -104,14 +142,18 @@ class ExecutionTiming:
     """
     current = ContextVar("execution_timing", default=None)
 
-    def __init__(self, gate):
+    def __init__(self, gate, on_consume=None, *, writing=False):
         self.gate = gate
+        self.on_consume = on_consume
+        self.writing = writing
         self.dispatching = False
 
     @timed("gate")
     def consume(self, *args, **kwargs):
         result = self.gate.consume(*args, **kwargs)
         self.dispatching = True
+        if self.on_consume:
+            self.on_consume()
         return result
 
     @timed("gate")
@@ -124,11 +166,11 @@ class ExecutionTiming:
 
     @classmethod
     @contextmanager
-    def for_gate(cls, gate):
-        if _active.get() is None:
+    def for_gate(cls, gate, on_consume=None, *, writing=False):
+        if not writing and _active.get() is None and on_consume is None:
             yield gate
             return
-        observed = cls(gate)
+        observed = cls(gate, on_consume, writing=writing)
         token = cls.current.set(observed)
         try:
             yield observed
@@ -136,10 +178,15 @@ class ExecutionTiming:
             cls.current.reset(token)
 
     @classmethod
+    @contextmanager
     def rpc(cls):
         observed = cls.current.get()
         if observed is None:
-            return nullcontext()
+            yield
+            return
         name = "dispatch" if observed.dispatching else "validate"
         observed.dispatching = False
-        return phase(name)
+        with phase(name):
+            yield
+        if observed.writing and name == "dispatch":
+            set_stage("verify")

@@ -1,0 +1,38 @@
+name: WallLines
+version: 1
+group: loops
+signature: "List<object> WallLines(Document d, string levelName = null)"
+summary: "Read wall location lines and arcs with width, level and type, optionally filtering by level name."
+returns: "Rows of id, kind, start, end, mid, centre, radius, widthMm, levelName and typeName for walls with bounded curves."
+units: "XYZ arrays, radius and widthMm in mm. Native wall geometry in feet."
+tags: [walls, geometry, arcs, centerlines, endpoints, boundary]
+applies_when: ["Read wall lines by level and wall widths"]
+not_for: ["wall faces"]
+needs: [LocationCurve, IdOf, Mm]
+revit: 2024
+body: |-
+  List<object> WallLines(Document d, string levelName = null)
+  {
+    double[] PointMm(XYZ p) => new[] { Mm(p.X), Mm(p.Y), Mm(p.Z) };
+    var rows = new List<object>();
+    foreach (Wall wall in new FilteredElementCollector(d).OfClass(typeof(Wall)))
+    {
+        string level = d.GetElement(wall.LevelId)?.Name;
+        if (levelName != null && level != levelName) continue;
+        var c = LocationCurve(wall);
+        if (c == null || !c.IsBound) continue;
+        var arc = c as Arc;
+        rows.Add(new {
+            id = IdOf(wall), kind = c is Line ? "line" : arc != null ? "arc" : "other",
+            start = PointMm(c.GetEndPoint(0)), end = PointMm(c.GetEndPoint(1)),
+            mid = PointMm(c.Evaluate(0.5, true)),
+            centre = arc == null ? null : PointMm(arc.Center),
+            radius = arc == null ? (double?)null : Mm(arc.Radius),
+            widthMm = Mm(wall.Width), levelName = level, typeName = wall.WallType.Name
+        });
+    }
+    return rows;
+  }
+example: |-
+  var rows = WallLines(document, "Level 1");
+  return rows;

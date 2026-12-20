@@ -1,0 +1,67 @@
+name: SlabRegions
+version: 1
+group: regions
+status: experimental
+signature: "(List<List<CurveLoop>> parts, List<CurveLoop> outline) SlabRegions(IEnumerable<(CurveLoop loop, List<double> outerMm, List<double> exteriorMm)> figures)"
+summary: "Experimental: divide the union of outer wall profiles into slabs, keeping shared spans at centre and assigning contested corners in input order."
+returns: "One region per figure in input order and the building outline. Each exterior-only profile claims what remains of the outline, then outer profiles claim any residual corners in the same order. Require TilingCheck(parts, outline).tiles and a positive area for every part."
+units: "Horizontal centre-line circuits of lines and arcs in feet, one outer ring per figure. Supply each wall's half-width in outerMm and BoundaryOffsetsMm exterior distances in exteriorMm, both in edge order in mm."
+tags: [slab, partition, overlap, shared, exterior, corner, offset, 重叠, 偏移]
+applies_when: ["One non-overlapping slab per enclosure meeting at shared walls"]
+not_for: ["Holes in a circuit", "Unsplit partly shared spans", "Self-intersecting offsets"]
+needs: [Ft, RegionBoolean]
+body: |-
+  (List<List<CurveLoop>> parts, List<CurveLoop> outline) SlabRegions(IEnumerable<(CurveLoop loop, List<double> outerMm, List<double> exteriorMm)> figures)
+  {
+    var z = XYZ.BasisZ;
+    CurveLoop Offset(CurveLoop loop, List<double> mm)
+    {
+      int sign = loop.IsCounterclockwise(z) ? 1 : -1, n = mm.Count;
+      if (n != loop.Count()) throw new ArgumentException("Supply one offset per edge.");
+      var edges = loop.Select((c,i) => mm[i] == 0 ? c : c.CreateOffset(sign * Ft(mm[i]),z)).ToArray();
+      var a = edges.Select(c => c.GetEndPoint(0)).ToArray();
+      var b = edges.Select(c => c.GetEndPoint(1)).ToArray();
+      for (int i = 0; i < n; i++)
+      {
+        int j = (i+1)%n;
+        if (b[i].DistanceTo(a[j]) < 1e-9) continue;
+        var u = edges[i].ComputeDerivatives(1,true).BasisX.Normalize();
+        if (u.CrossProduct(edges[j].ComputeDerivatives(0,true).BasisX.Normalize()).GetLength() < 1e-9) continue;
+        var x = edges[i].Clone();
+        var y = edges[j].Clone();
+        x.MakeUnbound();
+        y.MakeUnbound();
+        x.Intersect(y, out IntersectionResultArray hits);
+        if (hits == null || hits.Size == 0) throw new ArgumentException("Cannot join offset edges.");
+        b[i] = a[j] = hits.Cast<IntersectionResult>().Select(h => h.XYZPoint)
+                .OrderBy(p => p.DistanceTo(b[i]) + p.DistanceTo(a[j])).First();
+      }
+      var rim = new List<Curve>();
+      for (int i = 0; i < n; i++)
+      {
+        if (edges[i] is Line line && (b[i]-a[i]).DotProduct(line.Direction) <= 0)
+            throw new ArgumentException("Collapsed edge.");
+        rim.Add(edges[i] is Arc arc ? (Curve)Arc.Create(a[i],b[i],arc.Evaluate(0.5,true)) : Line.CreateBound(a[i],b[i]));
+        var next = a[(i+1)%n];
+        if (b[i].DistanceTo(next) > 1e-9) rim.Add(Line.CreateBound(b[i],next));
+      }
+      return CurveLoop.Create(rim);
+    }
+    var profiles = figures.Select(f => (shell: Offset(f.loop,f.outerMm), slab: Offset(f.loop,f.exteriorMm))).ToList();
+    var outline = profiles.Aggregate(new List<CurveLoop>(), (r,p) => RegionBoolean(r,new[] { p.shell },"union"));
+    var remaining = outline;
+    List<CurveLoop> Claim(CurveLoop loop)
+    {
+      var part = RegionBoolean(remaining,new[] { loop },"intersect");
+      remaining = RegionBoolean(remaining,part,"difference");
+      return part;
+    }
+    var parts = profiles.Select(p => Claim(p.slab)).ToList();
+    for (int i = 0; i < parts.Count && remaining.Count > 0; i++)
+        parts[i] = RegionBoolean(parts[i],Claim(profiles[i].shell),"union");
+    return (parts,outline);
+  }
+example: |-
+  var r = SlabRegions(figures);
+  var t = TilingCheck(r.parts, r.outline);
+  return new { t.tiles, t.areasM2, t.outlineM2 };

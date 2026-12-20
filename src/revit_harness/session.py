@@ -63,6 +63,8 @@ class Session:
     # like the history: at most MEMORY_CALLS calls, no value over MEMORY_VALUE_MAX bytes, and
     # a call the trimmed history no longer has is forgotten with it (add).
     provider_memory: ProviderMemory = field(default_factory=ProviderMemory, repr=False)
+    # Original spelling for review only, before escaping pack braces. Keep it out of the wire card.
+    author_template: str | None = field(default=None, repr=False)
 
     def next_turn(self) -> int:
         self.turns += 1

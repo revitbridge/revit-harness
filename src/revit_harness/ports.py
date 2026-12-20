@@ -6,6 +6,7 @@ import os
 import threading
 import time
 import warnings
+from collections import Counter
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -42,6 +43,7 @@ class TurnOptions:
     # owner where a calling agent waits on the turn. A client never sets it.
     planner_budget: float | None = None
     delegate: bool = False  # return the planner's conclusions and cards without intermediate read payloads
+    monitor_budget: float = models.MONITOR_SECONDS
 
     def __post_init__(self):
         if self.direct_run_limit < 0:
@@ -76,8 +78,12 @@ class FileModels:
     def coder_configured(self) -> bool:
         return self.models is not None and models.CODER in self.models.roles
 
+    @property
+    def monitor_configured(self) -> bool:
+        return self.models is not None and models.MONITOR in self.models.roles
+
     async def resolve(self, role: str) -> ModelTarget | None:
-        if role in (models.LOOKER, models.CODER) and (not self.models or role not in self.models.roles):
+        if role in (models.LOOKER, models.CODER, models.MONITOR) and (not self.models or role not in self.models.roles):
             return None
         if role not in models.ROLES:
             raise llm.LLMError("Unknown model role", 400)
@@ -126,6 +132,9 @@ class RevitPort(Protocol):
     async def check_code(self, code: str, parameters: list | None = None) -> dict:
         """Compile C# without running it. Return the bridge's ``check_code`` reply."""
         ...
+    async def dry_run_code(self, code: str, parameters: list) -> dict:
+        """Run C# only through the bridge's rollback-only dry run and return its reply."""
+        ...
     async def run_code(self, *, client: RevitClient, code: str, parameters: list, token: str) -> ExecutionResult:
         """Run approved C# through the bridge's sandbox review, gate and ledger."""
         ...
@@ -168,6 +177,10 @@ def code_checker(revit: RevitPort):
     return _optional_method(revit, RevitPort.check_code)
 
 
+def code_prober(revit: RevitPort):
+    return _optional_method(revit, RevitPort.dry_run_code)
+
+
 def code_runner(revit: RevitPort):
     return _optional_method(revit, RevitPort.run_code)
 
@@ -188,11 +201,13 @@ async def writes_code(revit: RevitPort) -> bool:
 
 class CallLog(Protocol):
     def record_call(self, *, session_id: str, turn: int, round: int, role: str, model: str | None,
-                    usage: dict, ms: int, run_label: str | None = None, mode: str | None = None) -> None: ...
+                    usage: dict, ms: int, run_label: str | None = None, mode: str | None = None,
+                    kind: str | None = None) -> None: ...
 
 class NullCallLog:
     def record_call(self, *, session_id: str, turn: int, round: int, role: str, model: str | None,
-                    usage: dict, ms: int, run_label: str | None = None, mode: str | None = None) -> None:
+                    usage: dict, ms: int, run_label: str | None = None, mode: str | None = None,
+                    kind: str | None = None) -> None:
         pass
 
 class MemoryCallLog:
@@ -202,11 +217,14 @@ class MemoryCallLog:
         self._lock = threading.Lock()
 
     def record_call(self, *, session_id: str, turn: int, round: int, role: str, model: str | None,
-                    usage: dict, ms: int, run_label: str | None = None, mode: str | None = None) -> None:
+                    usage: dict, ms: int, run_label: str | None = None, mode: str | None = None,
+                    kind: str | None = None) -> None:
         counts = {key: llm._count(usage.get(key)) for key in ("input", "output", "cache_read", "cache_write")}
         row = {"session_id": session_id, "turn": turn, "round": round, "role": role,
                "model": (model or "")[:models.MAX_MODEL_NAME] or None, **counts,
                "ms": llm._count(ms) or 0, "run_label": run_label, "mode": mode}
+        if kind:
+            row["kind"] = kind
         with self._lock:
             self.rows.append(row)
 
@@ -223,6 +241,7 @@ class WriteCounter:
     def __init__(self):
         self._count = 0
         self._active = 0
+        self._executing = 0
         self._lock = threading.Lock()
         self.snapshot = None
         self.history = ChangeHistory()
@@ -244,6 +263,11 @@ class WriteCounter:
                 if self._document_id is not None and self._document_id != document_id:
                     self._forget()
                 self._document_id = document_id
+
+    @property
+    def last_document(self):
+        with self._lock:
+            return self._document_id
 
     def snapshot_state(self, connection):
         with self._lock:
@@ -273,6 +297,21 @@ class WriteCounter:
     def read_version(self):
         with self._lock:
             return self._count if not self._active else None
+
+    def idle_version(self):
+        """Observe without reserving. A native command or a batch can be between bridge attempts."""
+        with self._lock:
+            return self._count if not self._active and not self._executing else None
+
+    @contextmanager
+    def executing(self):
+        with self._lock:
+            self._executing += 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._executing -= 1
 
     @contextmanager
     def attempt(self, read_only):
@@ -306,6 +345,7 @@ class Ports:
     secrets: Callable[[], Iterable[str]] = tuple
     limit_advice: Callable[[ModelTarget], str] = limit_advice
     writes: WriteCounter = field(default_factory=WriteCounter, repr=False, compare=False)
+    helpers_used: Counter[str] = field(default_factory=Counter, init=False, repr=False, compare=False)
     _warned_key_sets: set[int] = field(default_factory=set, init=False, repr=False, compare=False)
     _warning_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
 

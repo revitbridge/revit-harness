@@ -2,6 +2,407 @@
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-19
+
+### Changed
+
+- After the first write, chat `harness_status` and `harness_state` carry a `summary` of the open
+  model from one fixed read: levels, grids, counts by category, level and type, rooms, wall lengths,
+  floor areas, openings, structural materials, sill heights, warnings and the materials and types
+  this connection created. It is cached until the document changes, cut to 8,000 characters and
+  paged with `summary_*` sections. Read-only probes and read batches after it return the summary
+  with `in_summary` unless `read_anyway` is set.
+- Built-in grid rows no longer fail verification because a new grid has no curve before regeneration.
+- A later successful write that creates a failed row's element closes its repair with `closed_by`.
+  `abandon` also takes a list of IDs with one `reason`, or `all_superseded`.
+- Run-once and reused code report journal additions, touches, moves and removals.
+  Eligible changes can run before review even on a first run-once card.
+  The monitor sees moved and removed elements first. An adverse verdict blocks
+  that code identity on the connection. Other tools remain eligible.
+- Chat `harness_code` accepts optional `considered` reasons and up to 12 expectations.
+  Probes and run-once calls default the description to the task. Run-once writes
+  without expectations receive review first and report measured category counts.
+- New `harness_code` writes run once by default and ignore `single_use`.
+  Preparation and replacements still save. The 0.2.0 protocol still honors `single_use`.
+  The harness trims `harness/run_history.jsonl` to 200 rows above 260 and skips
+  rows over 80,000 JSON characters. Discovery by compare and extract is now disabled.
+  Built-in matches on run-once writes appear in `builtin_alternatives`.
+  Exact duplicate code still blocks the write.
+  The dormant discovery path retains `tool_changes`, `next_tools` and `verified: false`.
+  One-off names are display labels. Reserved names return `name_taken`.
+  Saved tools with three or more numbered inputs following the same pattern
+  show `fixed_units` and a note about reuse across different unit counts.
+- `TryEach` checks each element with `IsCreated` in its own sub-transaction,
+  rolls back and lists failed rows, and totals hosting kinds at creation.
+  Explained shortfalls return `partial: true`. Chat clients can repair or `abandon` items from
+  `harness_state.repairs` and track `repairs_open` and outcomes in status.
+- Create one kind per call with `rows` or `rows_from`. A new element function
+  becomes a pending tool. Use defaults for optional inputs and overloads for different shapes.
+  Fixed row, verifier, journal and movement checks decide done, partial or check.
+  HostWallAt resolves door and window hosts by level and point.
+  The new `mcp --no-code` option disables caller and planner code submission.
+  Successful batch entries return only their index, `ids` and any notices.
+  Category totals appear in `counts`. Full records remain in evidence.
+  The 0.2.0 protocol is unchanged.
+- The planning guide recommends copying storeys when extending an existing model.
+  The new helpers are `LevelElements`, `CopyToLevel` and `TopsNotAtALevel`.
+  Copies must reference the existing target level and receive the usual placement offset notices.
+- Brief `harness_status` shortens review text and notes and counts older entries.
+  It reduces list sizes above 20,000 characters and flags any remaining overflow.
+  A new file at the same path gets a separate report if none of the sampled
+  created IDs remain.
+  Each connection tracks eight documents. Unsaved documents have separate
+  reports and keep their history on first save. Agent reviews, monitor
+  reviews and chat approvals remain available across connections.
+  `other_documents` counts omitted work and pending tools remain shared.
+  Use `report: 'full'` for all retained history and tool details.
+- Successful code and user tool writes report unexplained placement offsets
+  on new columns and walls in `notices`. A batch gets one advisory check.
+
+- For benchmarks, the owner can repeat `mcp --hide-tools NAMES` to hide
+  built-in and user tools for one server process. Equivalent code can be
+  saved under a new name. Unknown names stop startup. Refused calls show
+  the requested name in activity and completion rows just like unknown
+  names. Saving under a hidden name returns `name_taken` and asks for another name.
+- After the first card and between renewals, only the 24 built-in creating tools
+  in `CREATING_BUILTINS` qualify for the unattended built-in review exception.
+  Other built-in writes require review of the whole card. Creating tools
+  can skip review even with derived values. The harness owns and checks
+  the code, and the calling agent owns the values. Every entry must qualify.
+  Results and ledger rows show `monitor: "builtin"` and `derived_unreviewed`.
+  During an open autonomy period, qualifying cards run without confirmation
+  or grant charges. The monitor reviews the whole card that would exceed
+  500 such writes on the connection. Any card review resets the count.
+  `harness_state.gates` and `harness_status` show `grant_left` and `builtin_left`.
+  The unattended report totals skipped built-in writes for the period,
+  including the number with derived values. Reviewed cards, approved templates
+  and ask mode retain their grant rules. Use `--review-every-call` for review
+  of every unattended card.
+- `harness_call.calls` accepts 1-50 writes with chat approval and up to
+  20 without it. Careful built-ins require separate calls in all modes.
+  Large batches omit column padding. The 60,000-character JSON limit
+  still covers the complete proposal. A long approval prompt shows whole
+  leading entries, a cut marker and the omitted count within 30,000 characters.
+- Clear `needs` matches return immediately. A single six-second monitor
+  attempt queues behind reviews. If it fails, undecided lexical results
+  carry `judged: false`.
+- `harness_state.gates` reports median `review_s` after three reviews and
+  `write_s_per_entry` after a write. Results that waited for a review include
+  `review_waited_s`. The planning guide explains when `wait: false` helps.
+- Preparation rejects excess deletions with `expect_mismatch`. Reads and
+  probes respect `after`. An `autonomy_ready` card retains dependencies
+  through confirmation, returning `dependency_failed` if a prerequisite failed.
+- `harness_code` with `prepare: true` now requires `expect` and checks the
+  defaults during rollback. Failed checks prevent publication. Template
+  reuse requires an exact add-only match and token equality at the published
+  defaults. Revocation follows the proposed save name.
+- Calls take their place on arrival. A failed prerequisite now returns
+  `dependency_failed` even when the dependent call could reuse an approval.
+  With `--monitor-parallel 1`, background calls and preparations wait their turn.
+- The board distinguishes pending cards and `input_required` from execution
+  failures. It bounds timing samples and tool history, ends waits at shutdown
+  and ignores changes to `review_slots_free` alone when advancing `seq`.
+- `harness_tools` with `needs` omits tools excluded in the current mode and
+  marks tools still saving. The planning guide covers preparation expectations.
+- A pending user tool can reuse a monitor-approved template with derived
+  values when the usual checks pass, including `expect` on every call.
+  Results and ledger rows list `derived_unreviewed`. The unattended
+  report counts these calls. Every batch entry must qualify.
+- A question converted to rejection now revokes template approval and
+  counts toward rejection limits. Cancelling a started review revokes
+  approvals and blocks the card's code without counting a rejection.
+- Except for eligible run-once code, the monitor must approve the first
+  unattended card and renewals before execution. Derived values still rule out run-first. Only
+  pending user tools with readable review records qualify for run-first
+  structured calls. Mode and grant notices honor both review switches.
+- Run-first requires a document watcher and a valid state header before
+  measurement. Otherwise cards get prior review with `no_change_journal`.
+  Checks use this connection's card review times and exact expected
+  additions, allowing identified dependants. A dry-run exception falls back to prior review. Only an
+  unconfirmed rollback halts rewrites. Unknown or different real counts
+  and unsuccessful receipts even with matching counts trigger
+  `run_differs_from_dry_run` and stop run-first process-wide.
+  A failed check follows written code across save names.
+- Rejection, unavailability, failure, expiry or cancellation during a
+  review stops run-first for that identity for the rest of the connection across mode changes.
+  Rejection memory, counts and template revocation apply immediately,
+  even on declined cards or cancellation while waiting to write. Earlier
+  writes and saves cannot restore a revoked template approval. Shutdown
+  records unfinished and newly arriving reviews as `unreviewed`, diagnoses
+  unapproved runs and waits up to one second for pending `after_review` records.
+- Under autonomy and grants for every change, eligible measured changes can
+  run after a verified rollback check and receive their monitor review
+  in the background. Use `--review-first` to opt out. Results explain
+  `review_first_because` or show the pending review. Status counts
+  `after` and `after_rejected` across the process. `harness_status.run_first`
+  reports `enabled`, `disabled_because` when off, `after` and counts by
+  `review_first_because` per connection. Tool review waits at task end, and
+  `ran_before_review` lists runs needing the designer's decision.
+- MCP runs up to four monitor reviews concurrently by default. Set
+  `--monitor-parallel` from 1 to 8. Writes, including late form replies,
+  keep arrival order. A limit of 1 also serializes review with verification.
+  Status shows in-flight calls and uses cached connectivity during work.
+  Clients can wait for each result without polling.
+- Verified written runs return before parameterization and atomic publication.
+  Calls wait for the save outside the write lock. Tool review waits up to
+  the save deadline. Failed replacements leave installed versions callable.
+  Shutdown stops saves before rewrites.
+- Pending user tools can share one monitored batch. Eligible calls with
+  checks reuse an approved template for up to 19 consecutive calls. The
+  twentieth gets a fresh review. See `monitor_evidence_id`, the skipped
+  count and `--review-every-call`. Rejection and unavailability revoke
+  reuse across the card. Only approvals and questions get a fresh review
+  after intervening failures. Cancelled retries count against the retry limit.
+- Monitor reasons, questions, notes, selection and duplicate explanations and
+  parameter descriptions retain the complete redacted text. Length alone
+  never invalidates a reply. Traces include `monitor_reply`, and the ledger
+  and histories retain the review text. The `trimmed` counter stays at zero.
+- T75 filters proposed parameters by their literal sites and reports up
+  to five dropped names and grounds in `parameterization_dropped`.
+  `harness_code` completes missing base helper calls in `uses` and reports
+  `uses_added`. Document identity guards now flag `scene_default` without
+  changing saved values.
+- T73 wraps long C# lines, flags scene-specific defaults and catches fixed
+  IDs and coordinates before review. Tool search shows oversize saves.
+  Duplicate checks compare descriptions and past tasks. Review shows why
+  a rewrite failed and lets the designer retry it. Interrupted jobs and
+  temporary writer failures can retry once after restart.
+- T72 reports ignored fields and shortened text, returns exact catalogue
+  rows with tool origins, and groups argument and pack errors. Written
+  parameters can infer types from defaults. Declines can include a card ID,
+  reason and designer reply. Rollback refusals identify the token and line.
+- T71 asks once per connection for the mode. Answer with `harness_mode`
+  and `mode_ticket`. Reads can continue while the choice is pending.
+  Client choices report `mode_by: "client"` and the repeatable
+  `--unattended-client` option reports `mode_by: "owner:policy"`.
+  Unattended runs report assumptions and can send one Esc to a verified
+  popup. The `defaults` guide is available on request. Queued confirmations
+  report intervening declines and personal approvals preserve grant runs.
+- Probes allow 24,000 caller characters and unattended writes allow 64,000,
+  without line limits. Ask cards retain their display limits. Combined source
+  fits 120,000 characters for ask and probes, 176,000 for unattended writes.
+  The monitor sees hashes and model effects for verified helpers and full
+  source for unverified ones. Required evidence must fit in full.
+- Oversize unattended saves report their size and require a version that
+  fits before use in ask mode. Background rewrites of oversize or single-use
+  unattended saves await designer acceptance in `harness_review_tools`.
+- Lookups can run alongside Revit reads and probes, which run in order.
+  Each connection queues writes through verification, mode changes and
+  tool reviews. Dialog answers can unblock a running write. Pending mode
+  choices leave reads free. A mode change invalidates an in-flight plan.
+- `harness_tools` with `kind: helpers` lists all names, groups and summaries
+  by default. Query by group or Chinese geometry keywords. The
+  `reference-geometry` v8 guide starts with helper search and covers
+  the 29 base geometry helpers. Experimental `SlabRegions` v1 assigns
+  shared corners in order. The seven-slab probe checks tiling, total area
+  and all 21 pairs.
+- Unattended confirmation uses the connection's mode choice. Omit
+  `designer_reply` for autonomy and supply `context` on the proposal.
+  Personal decisions on unattended cards, dialogs and tool reviews
+  return `mode_required` with a next step for that operation.
+- `OffsetLoopEach` v5 and `OffsetLoopEachOn` v4 step between collinear
+  offsets, including zero. `BoundaryOffsetsMm` v3 supports `exterior`
+  for the non-overlapping slabs in `reference-geometry` v7. The fixture
+  probe compares seven slab areas with the outline and checks all 21 pairs.
+  Combined source errors list helper sizes.
+- The README lists verification and limits by feature. `UnionStatus` v6,
+  `OuterBoundary` v7 and `outer-boundary` v5 give advice for plain rings
+  and flag undetermined outlines as incomplete. The probe reports no
+  perimeter failures. Covered wall ends and enclosed cores inside open
+  perimeters are excluded. `LinkedElements` v2 can report unloaded and
+  nested links in `unread`.
+- `CircuitLoops` and `BoundaryOffsetsMm` probes measure committed circuits.
+  An optional fixture separation line enables the merge checks. Both loop
+  helpers and `reference-geometry` v5 explain when new boundaries become visible.
+- Status reports the mode and pending tools. Unattended reports include
+  the notice and earlier actions. Earlier action summaries are limited
+  to 50 rows and 16,000 characters.
+- Chat tool review requires a designer reply and a one-time ticket for
+  the listed rows. Stale tickets return the current list for a fresh
+  decision. Unattended sessions leave the tools pending.
+- Corrected code can replace an open monitor question in its own session.
+  A new session leaves earlier cards pending. Monitor reviews of stored
+  tools and rewrites show C# braces without the bridge's template escapes.
+- Dialog inspection refuses ambiguous owned windows. A press dispatched
+  before a timeout counts as an attempt even if the provider hangs.
+
+- Experimental `UnionStatus` v5 and `OuterBoundary` v6 require an inner
+  ring and no free ends, report unread geometry and bridge full wall
+  ends only at the designer's stated length. `PlanFootprint` v2 flags
+  partial tops and compares the mid-height section.
+- `RoomLoops` v2 joins within 0.1 mm. It and `BoundaryOffsetsMm` v2 use
+  `LoopRoles` v1 to distinguish holes. `OffsetLoopEach` v3 and
+  `OffsetLoopEachOn` v2 name adjacent collinear edges with unequal offsets.
+- Mixed catalogue rows identify their kind and explain helper usage.
+  Calling a helper as a tool gives instructions for `harness_code`.
+  These hints are disabled with `--no-chat-approval`.
+- Experimental `OuterBoundary` v5 and `UnionStatus` v4 leave gaps open by
+  default. Enclosed outlines remain available. `skippedComponents` lists
+  open components and their gaps. When none are enclosed, `failed` is
+  true and `failure` names the gaps. The `outer-boundary` guide v3 requires
+  the designer's request and length before bridging. Report every bridge.
+  Saved tools retain their pinned versions.
+- The monitor trims long reasons, questions and notes and keeps the first
+  three notes. Status counts shortened replies in `monitor.trimmed`.
+  A malformed verdict gets one retry, as for a timeout.
+- Failed count checks report up to five changed categories when known.
+  The next card and monitor brief show the earlier failure even when
+  the check stays in place. The process remembers 20 tool and document
+  pairs, flags stale evidence and never retries the write.
+- The dialog reader recognises the Chinese save reminder and exact cancel
+  choices on unfamiliar dialogs. Client-policy autonomy returns permitted
+  choices or stops without waiting for a person. A ten-second connection
+  cache avoids repeated bridge delays.
+- A good write no longer hides earlier unverified writes on the connection.
+  Only the designer's own save choice with verified closure and no following
+  dialog clears them. Status lists the last five, and dialog answers and
+  report rows show `save_chosen` and the count.
+- The monitor checks safety and consistency. The caller owns input values
+  and can correct or confirm them before execution. Rejections require
+  `destructive`, `out_of_scope`, `irreversible`, `mismatch` or `unsafe_code`.
+  After three rejections on a connection for the same code tool name or
+  normalized body, unattended callers stop resubmitting it and report it.
+- Reviews and save-time parameterization now get three times the monitor
+  budget (60 seconds by default) at every brief size. Both can extend an
+  active stream once and retry a timeout or transient transport failure once.
+
+### Added
+
+- With chat approval, `harness_state` shows active calls, recent completions,
+  user tools and available monitor slots. Wait for changes with `since` and
+  `wait_s` without contacting Revit or a model.
+- Submit up to eight automatic calls with `wait: false`, require earlier
+  successes with `after` and collect full results with `harness_result`.
+- Prepare new tools without a model write. Require monitor approval,
+  guarded rollback and a single save. Mark unused preparations at review.
+- Read the `planning` guide and match up to twelve needs against installed
+  tools in one `harness_tools` call.
+
+- Blocking Revit dialogs appear on status and bridge timeouts. Reads
+  can return early with `revit_dialog_open` while sent writes finish.
+  Direct ask mode with chat approval adds `harness_dialog` for one
+  verified choice under a wide grant, autonomy or a personal form or
+  chat answer. Dialog presses spend grant runs and have separate ledger
+  and unattended report rows. Use `scripts/check_dialogs.py` for a
+  read-only Windows snapshot.
+
+- Supply up to 1,500 characters of `context` with `harness_call`
+  or `harness_code`. The redacted account is bound to
+  the card ID. A `monitor_question` pauses the card without spending a run.
+  Submit a correction or send `monitor_answer` with the session and card
+  IDs. The monitor sees new probes and can ask once per card, up to five
+  times per connection per 20 executed cards.
+- Approvals carry `monitor_notes` through the result, ledger and status.
+  `harness_status.monitor` counts questions. Call `harness_status` with
+  `report: 'full'` and show the designer
+  `harness_status.unattended_report` at task end for the last 50 runs
+  on this connection, including count checks and changed-element counts.
+- Read `reference-geometry` with `harness_tools` using `kind: guides` for
+  rules and helper signatures. Writers receive matching rules automatically.
+  Status lists guides fetched in full. Code replies flag likely coordinate
+  literals with a hint.
+- Search versioned C# base helpers with `harness_tools` using `kind: helpers`
+  or `all`. Name helpers in `harness_code.uses` for a probe or change. Cards
+  show the versions, saved tools pin them, and the monitor sees their source.
+  `harness_status.helpers` reports the catalogue count and digest.
+- Direct ask mode enables autonomy by default with chat grants and a
+  configured monitor. The owner can disable it with `--no-autonomy`.
+  The monitor reviews the first card and each renewal before execution
+  unless run-once code qualifies for measured execution first. Runs use
+  `agent:mcp-autonomy`.
+- At save time the monitor can suggest parameters for literals. The harness
+  accepts them only after verifying C# token equality at the original
+  defaults and repeating the sandbox and compile checks.
+
+- MCP can generalize a saved single-use tool in the background. The writer
+  derives scene values from the open Revit document. The harness verifies
+  the rewrite in a rollback-only dry run and requires monitor approval or
+  explicit designer acceptance. Check progress in `harness_status.tool_changes`,
+  proceed with the published version or wait with `harness_tools`. The owner
+  can disable jobs with `mcp --no-generalize`.
+- `harness_code` accepts `probe: true` to read exact Revit API facts such as
+  arc radii, face geometry and type layers. The harness checks and compiles
+  the code, refuses careful code and requires confirmed rollback. Probes
+  need no approval and save no tool. The planner and review monitor receive
+  recent probe results from the same session.
+- An optional `monitor` model reviews submitted code and careful cards
+  under wide grants in direct ask mode with chat approval enabled. A rejection leaves the card for
+  personal approval only. An unavailable monitor returns the cause and
+  requires agent review. The owner can set `mcp --monitor-budget`.
+- `harness_tools` accepts the designer's `task` in any language and reports
+  whether the monitor or lexical search selected the tools.
+- `harness_code` can extend an installed user tool with `replaces`. The
+  monitor can also identify an extension. Passing the structural checks
+  and the expected count changes publishes a minor version, archives the
+  previous version and ends the previous keep. `harness_status` reports
+  recent tool changes and monitor reviews.
+- `harness_code` requires English tool and parameter descriptions and
+  preserves the designer's task in the saved tool's `source_query`.
+- A first derived or careful card can offer a conversation grant in chat
+  or the client form. The designer approves the first card personally.
+  Later writes remain subject to review and the grant limit.
+- `harness_tools` can inspect up to 20 names in order. An exact name returns
+  one full parameter table. Word searches rank pack metadata with BM25,
+  support Chinese queries and offer `detail: brief` for scanning. When no
+  tool matches, `none_fit` and `nearest` help the caller decide what to try next.
+- `harness_code` and writing user tools on `harness_call` accept category count
+  changes in `expect`. Conversation and project grants for every change
+  and autonomy require them, as does every replacement. The card and approval
+  prompt show the checks. A mismatch reports the actual changes and leaves
+  the write in place without saving the tool or queuing a review.
+- Parameterless tools with fixed element IDs or large literal coordinates are
+  marked `single_use` for review. They remain available by name and stay out
+  of catalogue results and duplicate suggestions.
+- Direct MCP ask mode supports approval on any client when the client cannot
+  show an approval form or answers it unseen and the harness window is unavailable.
+  The agent shows the card in chat and asks the designer to choose from
+  `ask_options` in a question tool (on dsh, `ask_user_question`) or plain chat.
+  `designer_decision` defaults to `once`. When offered, `conversation` also grants
+  every change on this connection, with the usual review and run limits.
+  The harness records the redacted reply and executes the card as `designer:mcp-chat`.
+  It cannot verify who answered and never infers a grant from the reply text.
+  Owners can disable chat grants with `--no-chat-grant` or all chat approval with
+  `--no-chat-approval`. `harness_status` reports `client_adapter`, `chat_approval`,
+  `chat_grant` and the decision for each chat approval.
+
+### Fixed
+
+- Row functions that may delete, call indirectly or keep running require review for every table.
+  A skipped or failed replacement no longer grants approval to the old file.
+- Batches that group repeated creators reject careful or excluded sibling writes before preparing a card.
+- The in-transaction row limit honors `single_body` for levels, grids, views, materials and element types.
+- Repeat replies above 2,000 created IDs report how many elements the harness checked out of the total.
+- Each writing user tool in a `harness_call` batch accepts its own `expect`.
+  Missing required checks reject the entire batch before execution.
+  The card and monitor show each entry's checks and the harness verifies
+  them around that entry's dispatch.
+- Oversized monitor briefs return `monitor_rejected`. The connection
+  remembers rejections across task and snapshot changes. A valid designer
+  decision can still run the card. With `--no-chat-approval`, careful
+  changes under wide grants use the agent review promised by the form.
+- Grant budgets now apply per connection. The monitor never receives
+  the client's optional mode notes. `harness_status` uses `autonomy_access`
+  for availability and `autonomy_runs` for first runs, renewals and later runs.
+- Discard can restore the last kept bytes even after a single-use
+  replacement was generalized. A form discard can restore the prior keep.
+  A relayed discard leaves the restored tool pending review.
+- Probes and background rewrites return `probe_refused` for side effects
+  that can survive rollback, including application settings, file writes,
+  worksharing and link operations. Checks include pinned helper bodies.
+- Background checks use ledger action `generalize_dry_run`. A bridge refusal
+  before dispatch reports `dry_run_unavailable`. An unconfirmed rollback
+  stops all rewrite jobs, logs a diagnostic and sends a one-time notice
+  on the affected connection.
+- Rewrite markers refresh while waiting and running. Finished rows show
+  zero remaining time. Cancellation prevents further model and Revit calls.
+- Written-code parameter declarations now treat empty and whitespace-only
+  units as omitted. Non-empty units still go through pack validation.
+- MCP tool results and app-server output no longer contain a negative zero
+  (`-0.0`), which some clients refuse as not lossless JSON. Ledger and evidence
+  files keep the values Revit returned.
+- Argument errors for a wrong `harness_call` shape and a wrong `considered`
+  type in `harness_code` now say how to fix the call.
+
 ## [0.2.0] - 2026-12-11
 
 ### Added

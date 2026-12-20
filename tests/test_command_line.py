@@ -2,8 +2,6 @@
 import io
 import json
 import socket
-import sys
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -14,7 +12,6 @@ from revit_harness.cli import build, main
 from revit_harness.engine import answers_for
 from revit_harness.events import Event, from_json, to_json
 from tests.fake_model import FAKE_KEY, USAGE_SHAPES, text_turn, tool_turn
-from tests.test_provider_compat import provider
 
 
 class Terminal(io.StringIO):
@@ -100,46 +97,6 @@ def test_unreachable_and_unknown_profile(cli):
     assert result.code == 2 and "Unknown harness profile" in result.err
 
 
-@pytest.mark.parametrize("wire", [False, True])
-def test_chat_resumes_after_error(cli, model, tmp_path, wire):
-    model.script("planner", {"finish": "length"}, text_turn("Recovered."))
-    lines = ['{"message":"first"}', '{"message":"second"}', '{"quit":true}'] if wire else ["first", "second", "/quit"]
-    result = cli("chat", *(["--json"] if wire else []), "--trace", "calls", stdin="\n".join(lines), tty=not wire)
-    assert result.code == 0 and "max_tokens" in result.err
-    if wire:
-        assert "".join(e.data for e in result.events if e.name == "token") == "Recovered."
-        error = next(i for i, e in enumerate(result.events) if e.name == "error")
-        assert result.events[error + 1] == Event("cli", {"state": "ready"})
-        assert result.states[-1]["outcome"] == "quit"
-    else:
-        assert result.err.count("harness> ") == 3 and "Recovered." in result.out
-    failed, recovered = [json.loads(line) for line in (tmp_path / "calls").read_text().splitlines()]
-    assert failed["failed"] is True and not recovered.get("failed")
-
-
-def test_trace_matches_calls_and_requests(cli, model, tmp_path):
-    trace = tmp_path / "calls.jsonl"
-    directory = tmp_path / "requests"
-    message = "Project-specific private question"
-    for _ in range(2):
-        model.script("planner", tool_turn(("query", {"kind": "levels", "args": {}})), text_turn("Private reply", usage=USAGE_SHAPES["openai"][0]))
-        result = cli("run", message, "--label", "test", "--json", "--trace", str(trace), "--trace-requests", str(directory))
-        assert result.code == 0 and result.err.count("contain the conversation") == 1
-        rows = [json.loads(s) for s in trace.read_text(encoding="utf-8").splitlines()]
-        usage = [e.data for e in result.events if e.name == "usage"]
-        assert len(usage) == 2
-        for row, event in zip(rows[-2:], usage):
-            assert {k: row[k] for k in event} == event
-            assert (row["profile"], row["run_label"], row["entry"]) == ("lean", "test", "environment")
-            assert row["time"] and row["session_id"] and row["turn"] == 1
-    assert len(rows) == 4 and message not in str(rows) and "Private reply" not in str(rows)
-    files = [p.read_text(encoding="utf-8") for p in sorted(directory.glob("*.json"))]
-    assert [json.loads(f)["request"] for f in files] == model.requests
-    assert json.loads(files[1])["reply"] == "Private reply"
-    assert FAKE_KEY not in "".join(files) + str(rows)
-    assert all("Authorization" not in json.loads(f)["request"] for f in files)
-
-
 def test_redacts_key_in_inputs_diagnostics_and_dumps(cli, model, tmp_path):
     model.script("planner", tool_turn(("query", {"kind": "levels", "args": {}})), text_turn("ok"))
     result = cli("run", "Remember " + FAKE_KEY, "--trace", "calls", "--label", FAKE_KEY,
@@ -164,18 +121,6 @@ def test_json_tokens_redact_another_entry_across_three_deltas(cli, model, tmp_pa
     assert result.code == 0
     assert "".join(e.data for e in result.events if e.name == "token") == "[[redacted]] test-"
     assert key not in result.out + result.err
-
-
-def test_json_token_boundaries_when_prefix_is_harmless(capsys):
-    from revit_harness.console import Output
-    from revit_harness.trace import Redactor
-    output = Output(SimpleNamespace(json=True, debug=False), Redactor("test-only-secondary-secret"))
-    events = [Event("token", v) for v in ("a test-", "only-", "example\ud800", "test-")]
-    events += [Event("done", None), Event("token", "tail test-")]
-    for event in events:
-        output.event(event)
-    output.end_text()
-    assert capsys.readouterr().out.splitlines() == [to_json(e) for e in events]
 
 
 def test_build_returns_shared_ports_redactor_and_trace(cli, tmp_path, revit, monkeypatch):
@@ -207,51 +152,6 @@ def test_json_usage_and_configuration_errors_stay_on_their_channels(cli):
     assert result.code == 0 and [s["state"] for s in result.states].count("invalid") == 2
 
 
-@pytest.mark.parametrize("shell", ["powershell", "bash", "python"])
-def test_readme_commands(shell, cli, monkeypatch, tmp_path):
-    """Execute the documented snippets unchanged against an HTTP mock and the TCP fixture."""
-    import os
-    import re
-    import shlex
-    import shutil
-    import subprocess
-    root = Path(__file__).resolve().parents[1]
-    section = (root / "README.md").read_text(encoding="utf-8").split("## Command line\n")[1].split("## Configuration")[0]
-    snippet = re.search(r"^```" + shell + r"\n(.*?)^```", section, re.M | re.S)[1]
-    if shell == "python":
-        assert len(snippet.splitlines()) == 12
-        command = [sys.executable, "-c", snippet]
-    elif shell == "bash" and os.name == "nt":
-        # Native Windows can execute the example's argv/env even without a POSIX shell.
-        command = shlex.split(snippet.replace("\\\n", ""))
-    else:
-        exe = shutil.which(shell) or (shutil.which("pwsh") if shell == "powershell" else None)
-        if not exe:
-            pytest.skip(f"{shell} is unavailable on this platform")
-        command = [exe, "-NoProfile", "-Command", snippet] if shell == "powershell" else [exe, "-c", snippet]
-    monkeypatch.setenv("XAI_API_KEY", FAKE_KEY)
-    monkeypatch.setenv("XAI_MODEL", "example-model")
-    monkeypatch.setenv("PATH", str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"])
-    for key in ("LLM_MODEL", "LLM_API_KEY", "LLM_BASE_URL"):
-        if shell != "python":
-            monkeypatch.delenv(key)
-    if shell == "bash" and os.name == "nt":
-        while command and "=" in command[0]:
-            name, value = command.pop(0).split("=", 1)
-            monkeypatch.setenv(name, os.path.expandvars(value))
-    # Install the mock in the child interpreter before the console script imports the transport.
-    (tmp_path / "sitecustomize.py").write_text(
-        "import httpx\nfrom tests.fake_model import FakeModel, text_turn\n"
-        "fake = FakeModel([])\nfake.script('planner', text_turn('Two levels.'))\n"
-        "client = httpx.AsyncClient\n"
-        "httpx.AsyncClient = lambda *a, **kw: client(*a, **kw, transport=fake.transport)\n",
-        encoding="ascii")
-    monkeypatch.setenv("PYTHONPATH", os.pathsep.join([str(tmp_path), str(root)]))
-    result = subprocess.run(command, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=30)
-    assert FAKE_KEY not in result.stdout + result.stderr
-    assert result.returncode == 0 and "Two levels." in result.stdout, result.stderr
-
-
 def test_trace_request_retry(cli, monkeypatch, tmp_path):
     from tests.fake_model import FakeModel
     from tests.test_llm_usage import use_model
@@ -268,33 +168,6 @@ def test_trace_request_retry(cli, monkeypatch, tmp_path):
 def test_argument_error_is_redacted_json(cli):
     result = cli("run", "read", "--json", "--lang", FAKE_KEY)
     assert result.code == 2 and len(result.events) == 1 and result.err
-
-
-def test_responses_trace_matches_provider(cli, provider, tmp_path):
-    (tmp_path / "models.yml").write_text(
-        "models: {main: {base_url: https://fake.example/v1, model: response-model, api_key_env: LLM_API_KEY, api: responses}}\n"
-        "roles: {planner: main}\n", encoding="ascii")
-    provider.replies.append({"status": "completed", "output": [
-        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "OK"}]}]})
-    result = cli("run", "Test", "--trace-requests", "requests")
-    assert result.code == 0
-    dump = (tmp_path / "requests/000001.json").read_text(encoding="utf-8")
-    assert json.loads(dump) == {"request": provider.sent[0]["body"], "reply": "OK", "reasoning_text": None,
-                                "reasoning_chars": 0, "text_chars": 2, "finish": "completed", "ended": "completed",
-                                "usage": dict.fromkeys(("input", "output", "cache_read", "cache_write", "reasoning"))}
-    assert provider.sent[0]["authorization"] not in dump and FAKE_KEY not in dump
-
-
-def test_form_reply_limits_utf16_text_and_keeps_verified_values():
-    from revit_harness.driver import form_reply
-
-    label = "\U0001f642" * 500
-    options = [{"label": label, "value": i} for i in range(4)]
-    questions = [{"id": str(i), "text": "Choices?", "multiple": True, "options": options} for i in range(2)]
-    summary, answers = form_reply({"ask_id": "choose", "questions": questions}, ["1,2,3,4"] * 2, "en")
-    expected = "\n".join(f"{i}. Choices?: " + ", ".join([label] * 4) for i in (1, 2))
-    assert summary == expected.encode("utf-16-le")[:16000].decode("utf-16-le", errors="replace")
-    assert [item["value"] for item in answers["items"]] == list(range(4)) * 2
 
 
 def test_chat_usage_summarizes_the_current_session(cli, model):

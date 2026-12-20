@@ -1,0 +1,18 @@
+name: outer-boundary
+version: 8
+summary: "Experimental advice for a whole slab. An outline is reliable only for a plain ring of walls and columns (confidence: simple)."
+when: [outer boundary, whole slab, gaps at columns, linked columns, solid union, incomplete circuits, room separation lines, building perimeter]
+rules:
+  - You may probe contacts with UnionStatus. Without a union it cannot diagnose perimeter gaps. Contact requires exact touch or overlap. For an outline you may try OuterBoundary.
+  - "Only a plain ring is reliable (confidence: simple). The test counts one component, one inner ring and nothing unread. It cannot rule out a missing span hidden by partitions or a recess."
+  - Interior partitions, U-shaped or courtyard plans, wall-to-column gaps and unloaded or nested links make the result unreliable. An enclosed part inside an open perimeter is not the building.
+  - Never present an undetermined outline as the building's outline without a check. You may compare it with the walls or use room or circuit loops. If unclear, see guide defaults. Consider reporting unread ids and reasons.
+  - A top footprint can span doors and windows while a full-height opening remains a real gap. Check partialTop on stepped elements. A wider mid-height section may have been used.
+  - Wall-to-column gaps appear as unpaired ends. The helper never measures or bridges them. A wall band ending at two columns can be open even with no free ends and no measured gap.
+  - Gaps are for the designer to fix. Skip each open component and report its gaps or unpaired ends. skippedComponents can also list a closed core inside an open perimeter. If no outline remains, failed is true.
+  - Pass gapMm only when the designer explicitly asked to close gaps and gave the length in their own words. Never pick a length. Never list it in derived. Report every bridge made with its end elements and length in mm.
+  - Before a write, consider returning status, confidence, advice, components, used and skipped references, remaining gaps and completeness. A bridge can leave the original status open even when the resulting ring is simple.
+  - You may check that outer area is at most the plan convex hull area, no used element lies outside and any room area sum is smaller. Consider returning these values and the independent 100 mm flood-fill difference in percent.
+  - You may also report the bridge count, total length and longest bridge in mm. For separate buildings, see guide defaults.
+  - You may compare each void area to a caller-supplied min_void_m2 before deciding which courtyards to leave open and which rooms to fill. Omit unit for this area parameter. Its name gives the unit.
+helpers: [UnionStatus, OuterBoundary, ElementSolids, LinkedElements, FaceLoops]

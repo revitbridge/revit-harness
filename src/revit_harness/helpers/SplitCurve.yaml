@@ -1,0 +1,40 @@
+name: SplitCurve
+version: 1
+group: loops
+signature: "Curve[] SplitCurve(Curve c, XYZ at)"
+summary: "Split a bounded line or arc at the nearest point and reject an end split."
+returns: "Two bounded curves in the original direction."
+units: "Native curve and point in feet."
+tags: [split, trim, curve, arc, point]
+applies_when: ["Divide an existing bounded line or arc"]
+not_for: ["unbounded curves"]
+needs: []
+revit: 2024
+body: |-
+  Curve[] SplitCurve(Curve c, XYZ at)
+  {
+    if (!(c is Line || c is Arc) || !c.IsBound || at == null)
+        throw new ArgumentException("Supply a bounded line or arc and a point.");
+    XYZ a = c.GetEndPoint(0), b = c.GetEndPoint(1);
+    XYZ p = c.Project(at)?.XYZPoint;
+    if (p == null || p.DistanceTo(a) <= 1e-9 || p.DistanceTo(b) <= 1e-9)
+        throw new ArgumentException("Cannot split a curve at an end.");
+    if (c is Line)
+    {
+        if ((p - a).DotProduct(b - p) <= 0) throw new ArgumentException("Nearest point is at an end.");
+        return new Curve[] { Line.CreateBound(a, p), Line.CreateBound(p, b) };
+    }
+    var arc = (Arc)c;
+    XYZ radial = (a - arc.Center).Normalize();
+    XYZ tangent = c.ComputeDerivatives(0, true).BasisX.Normalize();
+    XYZ ray = p - arc.Center;
+    double angle = Math.Atan2(ray.DotProduct(tangent), ray.DotProduct(radial));
+    if (angle < 0) angle += 2 * Math.PI;
+    double t = angle * arc.Radius / c.Length;
+    if (t <= 0 || t >= 1) throw new ArgumentException("Nearest point is at an end.");
+    return new Curve[] { Arc.Create(a, p, c.Evaluate(t / 2, true)),
+                         Arc.Create(p, b, c.Evaluate((1 + t) / 2, true)) };
+  }
+example: |-
+  var parts = SplitCurve(curve, point);
+  return parts.Select(part => part.Length).ToList();

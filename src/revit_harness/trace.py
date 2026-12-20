@@ -12,8 +12,10 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from statistics import median
 
 from revit_harness import ports
+from revit_harness.build import build_identity
 from revit_harness.config_file import is_secret_key
 from revit_harness.llm import REASONING_TEXT_CHARS, _count as llm_count, clean_surrogates
 
@@ -210,7 +212,7 @@ class CallTrace(ports.MemoryCallLog):
         self._record_lock = threading.Lock()
         self._failed_rounds = defaultdict(set)
         self.number = 0
-        self.on_error = None  # told once, in words, when the trace cannot be written
+        self.on_error = None  # host diagnostic sink for trace failures and monitor timeouts
         self._write_failed = False
         if path:
             with path.open("a", encoding="utf-8"):
@@ -220,16 +222,26 @@ class CallTrace(ports.MemoryCallLog):
             self.number = max((int(p.stem) for p in directory.glob("*.json")
                                if p.stem.isascii() and p.stem.isdecimal() and len(p.stem) <= 12), default=0)
 
-    def record_call(self, *, failed=False, reasoning=None, finish=None, cut=False, **fields):
+    def _write_row(self, out, row):
+        row = dict(row, build=build_identity()["label"])
+        out.write(json.dumps(self.redactor.clean(row), ensure_ascii=False) + "\n")
+
+    def record_call(self, *, failed=False, reasoning=None, finish=None, cut=False, monitor=None, **fields):
         with self._record_lock:
             super().record_call(**fields)
             self.rows[-1].update(entry=self.entry.get(), profile=fields.get("mode"),
                                  reasoning=llm_count(reasoning), finish=finish)
+            if monitor:
+                self.rows[-1].update(monitor)
+                if monitor["outcome"] == "timeout":
+                    self.diagnostic(f"Monitor timeout ({monitor['operation']}, {monitor['brief_chars']} characters, "
+                                    f"attempt {monitor['attempt']}).")
             if cut:
                 self.rows[-1]["cut"] = True
             if failed:
                 self.rows[-1]["failed"] = True
-                self._failed_rounds[fields["session_id"]].add((fields["turn"], fields["round"]))
+                if not fields.get("kind"):
+                    self._failed_rounds[fields["session_id"]].add((fields["turn"], fields["round"]))
             if not self.path:
                 return
             row = self.rows[-1].copy()
@@ -239,7 +251,11 @@ class CallTrace(ports.MemoryCallLog):
             row["time"] = datetime.now(timezone.utc).isoformat()
             try:
                 with self.path.open("a", encoding="utf-8") as out:
-                    out.write(json.dumps(self.redactor.clean(row), ensure_ascii=False) + "\n")
+                    self._write_row(out, row)
+                    if row.get("kind") in ("generalize", "extract"):
+                        timing = {"event": "timing", "kind": row["kind"], "role": row["role"],
+                                  "ms": {"total": row["ms"]}, "route": self.route}
+                        self._write_row(out, timing)
             except OSError as exc:
                 self._unwritten(exc)
 
@@ -248,12 +264,28 @@ class CallTrace(ports.MemoryCallLog):
         if self._write_failed:
             return
         self._write_failed = True
+        self.diagnostic(f"The trace could not be written ({type(exc).__name__}: {exc}). The model call goes "
+                        "on; later trace failures are not reported.")
+
+    def diagnostic(self, message):
         if self.on_error is not None:
             try:
-                self.on_error(f"The trace could not be written ({type(exc).__name__}: {exc}). The model call goes "
-                              "on; later trace failures are not reported.")
+                self.on_error(message)
             except Exception:
                 pass
+
+    def monitor_status(self):
+        """All connections share these per-attempt rows, even without a trace file."""
+        with self._record_lock:
+            rows = [row for row in self.rows if row["role"] == "monitor"]
+        times = [row["ms"] for row in rows]
+        return {"calls": len(rows), "approvals": sum(r.get("outcome") == "approve" for r in rows),
+                "questions": sum(r.get("outcome") == "ask" for r in rows),
+                "rejections": sum(r.get("outcome") == "reject" for r in rows),
+                "timeouts": sum(r.get("outcome") == "timeout" for r in rows),
+                "reasks": sum(r.get("attempt") == 2 for r in rows),
+                "trimmed": 0,  # Retained for clients of the original status schema.
+                "median_ms": median(times) if times else 0, "max_ms": max(times, default=0)}
 
     def record_phases(self, report):
         with self._record_lock:
@@ -262,7 +294,7 @@ class CallTrace(ports.MemoryCallLog):
                 row["route"] = self.route
             try:
                 with self.path.open("a", encoding="utf-8") as out:
-                    out.write(json.dumps(row) + "\n")
+                    self._write_row(out, row)
             except OSError as exc:
                 self._unwritten(exc)
 
@@ -281,6 +313,7 @@ class CallTrace(ports.MemoryCallLog):
                     data["tool_calls"] = calls
                 if details:
                     data.update(details)
+                data["build"] = build_identity()["label"]
                 json.dump(self.redactor.clean(data), out, ensure_ascii=False)
         except OSError as exc:
             self._unwritten(exc)

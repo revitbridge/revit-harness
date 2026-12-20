@@ -1,0 +1,51 @@
+name: ProjectToPlane
+version: 1
+group: 3d
+signature: "(List<XYZ> points, List<Curve> curves, CurveLoop loop, int collapsed) ProjectToPlane(Plane plane, IEnumerable<XYZ> points = null, IEnumerable<Curve> curves = null, XYZ along = null)"
+summary: "Project points, lines and arcs or a whole loop onto a plane along its normal or along a given direction, exactly, turning tilted arcs into elliptical arcs."
+returns: "Projected points in order; projected curves in order, leaving out lines that collapse to a point, such as vertical edges projected to plan; the projected curves as a CurveLoop when they still close, else null; and how many lines collapsed. Arcs parallel to the plane stay arcs; other arcs become elliptical arcs. Throws when an arc would project to a segment."
+units: "Native feet. along defaults to the plane normal and must not be parallel to the plane. Lines shorter than 1e-6 ft after projection count as collapsed."
+tags: [project, projection, plane, flatten, plan, footprint, along, direction, loop, points, curves, ellipse, 投影]
+applies_when: ["Flatten sloped or 3D curves onto a level plane", "Project points onto a plane along a direction", "投影到平面"]
+not_for: ["projecting onto a curved face"]
+needs: [LoopFrom]
+body: |-
+  (List<XYZ> points, List<Curve> curves, CurveLoop loop, int collapsed) ProjectToPlane(Plane plane, IEnumerable<XYZ> points = null, IEnumerable<Curve> curves = null, XYZ along = null)
+  {
+    if (plane == null) throw new ArgumentException("ProjectToPlane: supply a plane.");
+    XYZ n = plane.Normal.Normalize(), o = plane.Origin, k = (along ?? n).Normalize();
+    if (Math.Abs(k.DotProduct(n)) < 1e-9) throw new ArgumentException("ProjectToPlane: the direction lies in the plane, so nothing projects onto it.");
+    XYZ P(XYZ p) => p - k * ((p - o).DotProduct(n) / k.DotProduct(n));
+    XYZ V(XYZ x) => x - k * (x.DotProduct(n) / k.DotProduct(n));
+    var outCurves = new List<Curve>();
+    int collapsed = 0, index = 0;
+    foreach (var c in curves ?? new List<Curve>())
+    {
+        index++;
+        if (c is Line)
+        {
+            XYZ a = P(c.GetEndPoint(0)), b = P(c.GetEndPoint(1));
+            if (a.DistanceTo(b) < 1e-6) collapsed++;
+            else outCurves.Add(Line.CreateBound(a, b));
+        }
+        else if (c is Arc arc && c.IsBound)
+        {
+            if (arc.Normal.CrossProduct(n).GetLength() < 1e-9) { outCurves.Add(c.CreateTransformed(Transform.CreateTranslation(P(arc.Center) - arc.Center))); continue; }
+            // A parallel projection is affine: the circle's conjugate radii map to U and V. Find the principal axes.
+            XYZ m = P(arc.Center), U = V(arc.XDirection * arc.Radius), W = V(arc.YDirection * arc.Radius);
+            if (U.CrossProduct(W).GetLength() < 1e-9 * arc.Radius * arc.Radius) throw new ArgumentException($"ProjectToPlane: arc {index} is edge-on to the direction and would project to a segment.");
+            double q = 0.5 * Math.Atan2(2 * U.DotProduct(W), U.DotProduct(U) - W.DotProduct(W));
+            XYZ ex = U * Math.Cos(q) + W * Math.Sin(q), ey = W * Math.Cos(q) - U * Math.Sin(q);
+            double t0 = c.GetEndParameter(0) - q, t1 = c.GetEndParameter(1) - q;
+            outCurves.Add(Ellipse.CreateCurve(m, ex.GetLength(), ey.GetLength(), ex.Normalize(), ey.Normalize(), t0, t1));
+        }
+        else throw new ArgumentException($"ProjectToPlane: curve {index} is not a line or bounded arc. Tessellate it first.");
+    }
+    CurveLoop loop = null;
+    if (outCurves.Count > 1 && outCurves.Last().GetEndPoint(1).DistanceTo(outCurves[0].GetEndPoint(0)) < 1e-6)
+        try { loop = LoopFrom(outCurves); } catch (ArgumentException) { }
+    return ((points ?? new List<XYZ>()).Select(P).ToList(), outCurves, loop, collapsed);
+  }
+example: |-
+  var flat = ProjectToPlane(Plane.CreateByNormalAndOrigin(XYZ.BasisZ, new XYZ(0, 0, level.Elevation)), null, roofEdges);
+  return new { closed = flat.loop != null, flat.collapsed };

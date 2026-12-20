@@ -13,7 +13,7 @@ from revit_harness.trace import Redactor
 def check_prompt_size(spec, pack, keys, *, structured=False):
     prompt = approval_prompt(spec, pack, Redactor(*keys), structured=structured)
     if prompt is not None:
-        bound_prompt(prompt)
+        bound_prompt(prompt, code=isinstance(spec, CodeSpec))
 
 
 def _prompt_redact(value, redactor):
@@ -87,6 +87,8 @@ def approval_prompt(spec, pack, redactor, *, structured=False):
                 shown += " (default; the request sent null)"
             elif unset or (binding and binding.source == "default"):
                 shown += " (default, not set by the request)"
+        if binding and binding.display and (at := binding.display.find(" (asked: ")) >= 0:
+            shown += escape_controls(_prompt_redact(binding.display[at:], redactor))  # task book 32 N1
         if binding and binding.source == "agent":
             shown += " (source: agent, agent:derived)"
         elif not structured and binding and (label := binding_label(binding, spec.language == "zh")):
@@ -102,6 +104,8 @@ def approval_prompt(spec, pack, redactor, *, structured=False):
             or any(not line.startswith("  ") for line in lines[1:end_params])
             or (spec.task and not lines[-1].startswith(task_label))):
         raise ApiError(422, "invalid_spec", "Invalid approval prompt fields.")
+    if getattr(spec, "expect", None):
+        lines.extend(spec.expect_lines(lambda text: _prompt_redact(text, redactor)))
     if selection:
         lines.extend(_prompt_redact(line, redactor) for line in spec.selection_lines())
     return checked_lines([part for line in lines for part in wrapped_field(line)])

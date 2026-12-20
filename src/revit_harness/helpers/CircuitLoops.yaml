@@ -1,0 +1,168 @@
+name: CircuitLoops
+version: 2
+group: loops
+signature: "(List<CurveLoop> loops, List<List<(ElementId id, ElementId linkElementId, string source, string category, ElementId linkInstanceId)>> sources, bool complete, List<string> reasons, bool wallsOnly, List<Dictionary<string,int>> sourceCounts, int separationSegments, int linkSegments, int otherSegments, List<(int[] loops, long[] lineIds)> merges, string location, string locationText) CircuitLoops(Document d, Level level, SpatialElementBoundaryLocation location = SpatialElementBoundaryLocation.Finish, bool mergeAcrossSeparation = false)"
+summary: "Read last-phase circuit loops at the requested location, identify each segment source and optionally merge across shared room separation lines."
+returns: "Loops, ordered sources and sourceCounts after merging. Level counts and wallsOnly describe original boundaries. Merges name original one-based loop numbers and separation line ids. Temporary rooms are deleted in the caller's transaction."
+units: "Native boundary curves in feet."
+tags: [level, room, boundary, circuit, plan, loops, walls, coverage, separation, merge, links, center]
+applies_when: ["Find enclosed profiles in a modifiable document"]
+not_for: ["read-only documents", "Plan topology and room boundaries do not see elements created earlier in the same code until the change is committed."]
+needs: [RoomLoops, JoinLoop, Ft]
+body: |-
+  (List<CurveLoop> loops, List<List<(ElementId id, ElementId linkElementId, string source, string category, ElementId linkInstanceId)>> sources, bool complete, List<string> reasons, bool wallsOnly, List<Dictionary<string,int>> sourceCounts, int separationSegments, int linkSegments, int otherSegments, List<(int[] loops, long[] lineIds)> merges, string location, string locationText) CircuitLoops(Document d, Level level, SpatialElementBoundaryLocation location = SpatialElementBoundaryLocation.Finish, bool mergeAcrossSeparation = false)
+  {
+    string locationText = location switch {
+        SpatialElementBoundaryLocation.Finish => "loops are at the wall finish face",
+        SpatialElementBoundaryLocation.Center => "loops are at the wall centre line",
+        SpatialElementBoundaryLocation.CoreBoundary => "loops are at the wall core boundary",
+        SpatialElementBoundaryLocation.CoreCenter => "loops are at the wall core centre line",
+        _ => throw new ArgumentException("Choose Finish, Center, CoreBoundary or CoreCenter.")
+    };
+    var loops = new List<CurveLoop>();
+    var ids = new List<List<(ElementId id, ElementId linkElementId)>>();
+    var reasons = new List<string>();
+    if (!d.IsModifiable) reasons.Add("Plan topology needs a modifiable document.");
+    else
+    {
+        var circuits = d.get_PlanTopology(level).Circuits.Cast<PlanCircuit>().ToList();
+        if (circuits.Count == 0) reasons.Add("No enclosed plan circuits.");
+        if (circuits.Count > 64) reasons.Add("More than 64 circuits on this level.");
+        foreach (var circuit in circuits.Take(64))
+        {
+            ElementId temporary = null;
+            try
+            {
+                Autodesk.Revit.DB.Architecture.Room room;
+                if (circuit.IsRoomLocated)
+                {
+                    var uv = circuit.GetPointInside();
+                    room = d.GetRoomAtPoint(new XYZ(uv.U, uv.V, level.ProjectElevation + 1));
+                    if (room == null || room.LevelId != level.Id)
+                    {
+                        reasons.Add("Could not resolve the existing room on this level.");
+                        continue;
+                    }
+                }
+                else
+                {
+                    room = d.Create.NewRoom(null, circuit);
+                    temporary = room?.Id;
+                }
+                var result = RoomLoops(room, location);
+                loops.AddRange(result.loops);
+                ids.AddRange(result.sources);
+                reasons.AddRange(result.reasons);
+            }
+            catch (Autodesk.Revit.Exceptions.RegenerationFailedException) { throw; }
+            catch (Exception ex) { reasons.Add("Circuit failed: " + ex.Message); }
+            finally { if (temporary != null) d.Delete(temporary); }
+        }
+        var covered = new HashSet<ElementId>(ids.SelectMany(row => row).Select(pair => pair.id));
+        foreach (Wall wall in new FilteredElementCollector(d).OfClass(typeof(Wall)))
+            if (wall.LevelId == level.Id && !covered.Contains(wall.Id))
+                reasons.Add("Wall outside circuit boundaries: " + wall.Id.Value);
+    }
+    if (loops.Count == 0 && reasons.Count == 0) reasons.Add("No closed boundaries were found.");
+    bool complete = loops.Count > 0 && reasons.Count == 0;
+    (ElementId id, ElementId linkElementId, string source, string category, ElementId linkInstanceId) Describe(ElementId id, ElementId linked)
+    {
+        var element = id == null || id == ElementId.InvalidElementId ? null : d.GetElement(id);
+        var category = element?.Category;
+        bool link = element is RevitLinkInstance || linked != null && linked != ElementId.InvalidElementId;
+        string source = link ? "link" : element is Wall ? "wall" :
+            category?.Id.Value == (long)BuiltInCategory.OST_RoomSeparationLines ? "separation" : "other";
+        return (id,linked,source,category?.Name ?? "unknown category",link ? id : ElementId.InvalidElementId);
+    }
+    var sources = ids.Select(row => row.Select(p => Describe(p.id,p.linkElementId)).ToList()).ToList();
+    var edges = loops.SelectMany((loop,i) => loop.Select((curve,j) => (i,curve,info: sources[i][j]))).ToList();
+    int Count(string kind) => edges.Count(e => e.info.source == kind);
+    int separationSegments = Count("separation"), linkSegments = Count("link"), otherSegments = Count("other");
+    bool wallsOnly = edges.Count > 0 && separationSegments + linkSegments + otherSegments == 0;
+    foreach (var info in edges.Select(e => e.info).Distinct())
+    {
+        if (info.source == "link")
+            reasons.Add($"Link instance {info.id?.Value} bounds a segment through linked element {info.linkElementId?.Value}.");
+        if (info.source == "other")
+            reasons.Add($"{info.category} element {info.id?.Value} bounds a segment.");
+    }
+    // Match both endpoints and the midpoint. One separation line may bound several distinct spans.
+    double tol = Ft(0.1);
+    bool Same(Curve a, Curve b) =>
+        ((a.GetEndPoint(0).DistanceTo(b.GetEndPoint(1)) <= tol && a.GetEndPoint(1).DistanceTo(b.GetEndPoint(0)) <= tol) ||
+         (a.GetEndPoint(0).DistanceTo(b.GetEndPoint(0)) <= tol && a.GetEndPoint(1).DistanceTo(b.GetEndPoint(1)) <= tol)) &&
+        a.Evaluate(0.5,true).DistanceTo(b.Evaluate(0.5,true)) <= tol;
+    var groups = Enumerable.Range(0,loops.Count).ToArray();
+    var shared = new HashSet<int>();
+    var merges = new List<(int[] loops, long[] lineIds)>();
+    var lines = Enumerable.Range(0,edges.Count).Where(k => edges[k].info.source == "separation")
+        .GroupBy(k => edges[k].info.id);
+    foreach (var line in lines)
+    {
+        var touching = new HashSet<int>();
+        if (line.Count() > 512)
+        {
+            reasons.Add($"Too many segments on room separation line {line.Key.Value}.");
+            complete = false;
+            continue;
+        }
+        foreach (int k in line)
+        {
+            if (shared.Contains(k)) continue;
+            var a = edges[k];
+            var matches = line.Where(j => j != k && edges[j].i != a.i && Same(a.curve,edges[j].curve)).Take(2).ToList();
+            if (matches.Count == 0) continue;
+            if (matches.Count > 1 || shared.Contains(matches[0]))
+            {
+                reasons.Add($"Ambiguous span on room separation line {line.Key.Value}.");
+                complete = false;
+                continue;
+            }
+            int m = matches[0], b = edges[m].i;
+            shared.Add(k);
+            shared.Add(m);
+            touching.Add(a.i);
+            touching.Add(b);
+            // Repeatedly unite the original loop groups. Remove all shared spans before joining the rim.
+            int from = groups[b], into = groups[a.i];
+            for (int i = 0; i < groups.Length; i++) if (groups[i] == from) groups[i] = into;
+        }
+        reasons.Add(touching.Count == 0 ? $"A room separation line {line.Key.Value} bounds a loop." :
+            $"{touching.Count} loops share a room separation line {line.Key.Value}.");
+    }
+    if (mergeAcrossSeparation)
+    {
+        var omit = new HashSet<int>();
+        foreach (var group in Enumerable.Range(0,loops.Count).GroupBy(i => groups[i]).Where(g => g.Count() > 1))
+        {
+            try
+            {
+                var members = Enumerable.Range(0,edges.Count).Where(k => groups[edges[k].i] == group.Key).ToList();
+                var rim = members.Where(k => !shared.Contains(k)).Select(k => edges[k]).ToList();
+                var joined = JoinLoop(rim.Select(e => e.curve),0.1);
+                // JoinLoop can reverse, reorder and snap edges. Follow its actual output order.
+                var ordered = joined.Select(c => rim.Single(e => Same(c,e.curve)).info).ToList();
+                int first = group.First();
+                loops[first] = joined;
+                sources[first] = ordered;
+                omit.UnionWith(group.Skip(1));
+                merges.Add((group.Select(i => i+1).ToArray(),
+                    members.Where(shared.Contains).Select(k => edges[k].info.id.Value).Distinct().ToArray()));
+            }
+            catch (Exception ex)
+            {
+                complete = false;
+                reasons.Add("Could not join loops across room separation lines: " + ex.Message);
+            }
+        }
+        loops = loops.Where((loop,i) => !omit.Contains(i)).ToList();
+        sources = sources.Where((row,i) => !omit.Contains(i)).ToList();
+    }
+    var kinds = new[] { "wall", "separation", "link", "other" };
+    var counts = sources.Select(row => kinds.ToDictionary(k => k,k => row.Count(s => s.source == k))).ToList();
+    return (loops,sources,complete,reasons,wallsOnly,counts,separationSegments,linkSegments,otherSegments,
+        merges,location.ToString(),locationText);
+  }
+example: |-
+  var result = CircuitLoops(document, level, SpatialElementBoundaryLocation.Center, mergeAcrossSeparation: true);
+  return new { result.complete, result.wallsOnly, result.reasons, result.locationText, count = result.loops.Count };

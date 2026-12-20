@@ -1,0 +1,40 @@
+name: CurveSamples
+version: 1
+group: 3d
+signature: "List<(double atMm, XYZ point, XYZ tangent, XYZ normal)> CurveSamples(Curve curve, int count = 0, double spacingMm = 0, IList<double> atMm = null, XYZ up = null)"
+summary: "Sample points on a line or arc by count, by spacing or at given distances, with the unit tangent and in-plane normal at each."
+returns: "Samples in order with the distance from the curve's start, the point, the unit tangent in the curve's direction and the unit normal up x tangent, which points to the curve's left and, for a counterclockwise arc, toward its centre. count gives that many evenly spaced points including both ends. spacingMm gives points every spacingMm from the start, plus the end when it falls on the spacing. atMm gives points at those distances."
+units: "Native feet for points, mm for distances. up defaults to the arc's normal, or +Z for a line; normal is null where up is parallel to the tangent. Distances outside 0 to the length throw."
+tags: [sample, points, divide, spacing, along, tangent, normal, arc, line, hangers, evaluate, parameter]
+applies_when: ["Evenly spaced points along a line or arc", "Tangent and normal at a distance along a curve"]
+not_for: ["splines or ellipses"]
+needs: [Ft, Mm]
+body: |-
+  List<(double atMm, XYZ point, XYZ tangent, XYZ normal)> CurveSamples(Curve curve, int count = 0, double spacingMm = 0, IList<double> atMm = null, XYZ up = null)
+  {
+    if (!(curve is Line || curve is Arc) || !curve.IsBound) throw new ArgumentException("CurveSamples: supply a bounded line or arc.");
+    int ways = (count > 0 ? 1 : 0) + (spacingMm > 0 ? 1 : 0) + (atMm != null ? 1 : 0);
+    if (ways != 1 || count == 1) throw new ArgumentException("CurveSamples: give exactly one of count (2 or more), spacingMm or atMm.");
+    double length = Mm(curve.Length);
+    var at = new List<double>();
+    if (count > 1) for (int i = 0; i < count; i++) at.Add(length * i / (count - 1));
+    else if (spacingMm > 0)
+    {
+        if (length / spacingMm > 100000) throw new ArgumentException("CurveSamples: more than 100000 samples.");
+        for (int i = 0; i * spacingMm <= length + 1e-6; i++) at.Add(Math.Min(i * spacingMm, length));
+    }
+    else at.AddRange(atMm);
+    var bad = at.FindIndex(x => !(x >= -1e-6 && x <= length + 1e-6));
+    if (bad >= 0) throw new ArgumentException($"CurveSamples: {at[bad]} mm is outside the curve's length of {Math.Round(length, 3)} mm.");
+    var u = up ?? (curve as Arc)?.Normal ?? XYZ.BasisZ;
+    return at.Select(x =>
+    {
+        var d = curve.ComputeDerivatives(Math.Max(0, Math.Min(1, x / length)), true);
+        var t = d.BasisX.Normalize();
+        var n = u.CrossProduct(t);
+        return (x, d.Origin, t, n.GetLength() < 1e-9 ? null : n.Normalize());
+    }).ToList();
+  }
+example: |-
+  var hangers = CurveSamples(pipeCurve, 0, 1200);
+  return hangers.Select(h => new { h.atMm, x = Mm(h.point.X), y = Mm(h.point.Y) });

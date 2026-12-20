@@ -1,0 +1,36 @@
+name: OffsetCurve
+version: 1
+group: loops
+signature: "Curve OffsetCurve(Curve c, double mm, XYZ normal)"
+summary: "Make a parallel copy of a bounded line or arc, positive to the right along the curve with the normal up."
+returns: "A bounded line or circular arc."
+units: "Signed distance in mm, unitless plane normal, native geometry in feet."
+tags: [offset, line, arc, parallel, 偏移]
+applies_when: ["Offset a single curve in its plane"]
+not_for: ["unbounded curves"]
+needs: [Ft]
+revit: 2024
+body: |-
+  Curve OffsetCurve(Curve c, double mm, XYZ normal)
+  {
+    if (!(c is Line || c is Arc) || !c.IsBound || normal == null || normal.GetLength() < 1e-9)
+        throw new ArgumentException("Supply a bounded line or arc and its plane normal.");
+    XYZ n = normal.Normalize();
+    double distance = Ft(mm);
+    XYZ OffsetAt(double t)
+    {
+        XYZ tangent = c.ComputeDerivatives(t, true).BasisX.Normalize();
+        if (Math.Abs(tangent.DotProduct(n)) > 1e-9)
+            throw new ArgumentException("The normal must be perpendicular to the curve plane.");
+        return c.Evaluate(t, true) + distance * tangent.CrossProduct(n);
+    }
+    XYZ a = OffsetAt(0), b = OffsetAt(1);
+    if (c is Line) return Line.CreateBound(a, b);
+    var arc = (Arc)c;
+    if ((a - arc.Center).DotProduct(c.GetEndPoint(0) - arc.Center) <= 0)
+        throw new ArgumentException("The offset collapses the arc.");
+    return Arc.Create(a, b, OffsetAt(0.5));
+  }
+example: |-
+  var parallel = OffsetCurve(curve, offsetMm, XYZ.BasisZ);
+  return parallel.Length;

@@ -1,0 +1,77 @@
+name: TryEach
+version: 2
+signature: "Dictionary<string, object> TryEach<T>(Document d, IList<T> rows, Func<T, Element> make)"
+summary: "Run one sub-transaction per row, commit when Revit returns a valid element, and roll back and list failed rows if make throws or IsCreated returns false."
+returns: "Created ids, hosted instances, failed rows and row count. The caller can throw in make to reject a row with a reason."
+units: "Row values use the caller's units. Indices start at zero."
+tags: [create, loop, repair]
+applies_when: ["Create several elements the same way in an open transaction"]
+not_for: ["Multiple elements per row"]
+needs: [IsCreated]
+body: |-
+  Dictionary<string, object> TryEach<T>(Document d, IList<T> rows, Func<T, Element> make)
+  {
+    // Off by the owner's decision (2026-12-18): warnings are not mapped to rows.
+    // string WarningKey(FailureMessage w) => w.GetFailureDefinitionId().Guid + ":" +
+    //   string.Join(",", w.GetFailingElements().Select(x => x.Value).OrderBy(x => x)) + ":" + w.GetDescriptionText();
+    // var before = new HashSet<string>(d.GetWarnings().Select(WarningKey));
+    // var indices = new Dictionary<long, int>();
+    // var warned = new List<object>();
+    var created = new List<long>();
+    var hosted = new List<object>();
+    var failed = new List<Dictionary<string, object>>();
+    var kinds = new[] { "none", "wall", "floor", "ceiling", "roof", "face" };
+    for (int index = 0; index < rows.Count; index++)
+    {
+      var row = rows[index];
+      using (var sub = new SubTransaction(d))
+      {
+        string check = "exception";
+        try
+        {
+          if (sub.Start() != TransactionStatus.Started)
+            throw new InvalidOperationException("Could not start the row.");
+          var element = make(row);
+          if (!IsCreated(element))
+          {
+            check = "not_created";
+            throw new InvalidOperationException("No valid element was created.");
+          }
+          long id = element.Id.Value;
+          object record = null;
+          if (element is FamilyInstance instance && instance.Host is Element host)
+          {
+            int kind = instance.Symbol.Family.get_Parameter(BuiltInParameter.FAMILY_HOSTING_BEHAVIOR)?.AsInteger() ?? 0;
+            record = new { id, host = host.Id.Value, hosting = kind >= 0 && kind < kinds.Length ? kinds[kind] : "none" };
+          }
+          if (sub.Commit() != TransactionStatus.Committed)
+            throw new InvalidOperationException("Could not commit the row.");
+          created.Add(id);
+          // indices[id] = index;
+          if (record != null) hosted.Add(record);
+        }
+        catch (Exception ex)
+        {
+          if (sub.GetStatus() == TransactionStatus.Started && sub.RollBack() != TransactionStatus.RolledBack)
+            throw;
+          failed.Add(new Dictionary<string, object> {
+            { "index", index }, { "row", row is null ? "" : row.ToString() }, { "error", ex.Message }, { "check", check }
+          });
+        }
+      }
+    }
+    // foreach (var warning in d.GetWarnings())
+    // {
+    //   if (before.Contains(WarningKey(warning))) continue;
+    //   foreach (var id in warning.GetFailingElements().Select(x => x.Value))
+    //     if (indices.TryGetValue(id, out int index))
+    //       warned.Add(new { index, id, text = warning.GetDescriptionText() });
+    // }
+    return new Dictionary<string, object> {
+      // { "warned", warned },
+      { "created", created }, { "hosted", hosted }, { "failed", failed }, { "rows", rows.Count }
+    };
+  }
+example: |-
+  var heights = new[] { 12.0, 24.0, 36.0, 48.0, 60.0 };
+  return TryEach(document, heights, z => Level.Create(document, z));

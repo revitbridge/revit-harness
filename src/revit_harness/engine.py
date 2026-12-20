@@ -7,21 +7,27 @@ import re
 from collections.abc import AsyncIterator, Callable
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager, contextmanager
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 from pydantic import ValidationError
+from revit_bridge.validators.base import extract_ids
 from revit_bridge.revit.capabilities import MethodUnavailable
-from revit_bridge.execution import snapshot_document
+from revit_bridge.execution import document_info, snapshot_document
 from revit_bridge.spec.gate import GateError, confirmation_invalid
-from revit_bridge.spec.rules import validate_spec
 
-from revit_harness import lean, lean_spec, ports, profiles, write_batch, written_code
+from revit_harness import built, element_rows, evolution, lean, lean_spec, placement_offsets, ports, profiles, run_history, template_review, write_batch, written_code
 from revit_harness.approval import check_prompt_size
-from revit_harness.cards import CodeSpec, OpenViewSpec, single_card, validate_pack_spec
+from revit_harness.batch_results import batch_data
+from revit_harness.cards import CodeSpec, OpenViewSpec, positive_zeros, single_card, validate_pack_spec
+from revit_harness.code_checks import CountedCode, changed_instead, failure_fingerprint
 from revit_harness.context import parse_context
-from revit_harness.direct_reads import BuiltinStore, retire_token
-from revit_harness.document_changes import UNSUPPORTED, append_batch_record, document_state, state_evidence
-from revit_harness.call_timing import timed
+from revit_harness.direct_reads import BuiltinStore, reserve_direct_run, retire_token
+from revit_harness.document_changes import (
+    UNSUPPORTED, DocumentHeader, append_batch_record, check_report_path, document_changes, document_state,
+    report_identity, state_evidence,
+)
+from revit_harness.call_timing import mark_sent, set_stage, timed
+from revit_harness.confirm_reads import REREAD_PAUSE, check_rows_guard
 from revit_harness.errors import ApiError, ProjectCheckError, revit_unreachable, turn_in_progress
 from revit_harness.events import Event
 from revit_harness.lean_context import current_selection, remember_execution, remember_selection
@@ -29,15 +35,45 @@ from revit_harness.llm import LLMError
 from revit_harness.ports import VIEW_ID_HINT, VIEW_SWITCH_HINT, Ports, TurnOptions, code_runner, current, view_opener
 from revit_harness.profiles import HarnessProfile
 from revit_harness.questions import DesignerAnswers
+from revit_harness.read_client import StampedClient
 from revit_harness.session import MAX_MESSAGE_CHARS, Session, SessionStore
-from revit_harness.write_batch import ApprovedPackStore, BatchSpec, check_writer, execution_ok, pack_hash
+from revit_harness.trace import Redactor
+from revit_harness.packs import ApprovedPackStore, name_taken
+from revit_harness.write_batch import BatchSpec, check_writer, execution_ok, pack_hash
 from revit_harness.views import active_document_id, matching_views, view_candidates, view_error_text
 
 MAX_EXECUTION_CHARS = 4_194_304
 SELECTION_WRITERS = {"select_elements", "select_in_box", "select_by_filter", "clear_selection"}
 
 
-def _validate_card(session, given):
+@dataclass(frozen=True)
+class RunAudit:
+    """One card's host-only annotations, outside the executable spec."""
+    on_run: Callable | None = None
+    notes: tuple[str, ...] = ()
+    task: str | None = None
+    track_failures: bool = False
+    fingerprint: str | None = None
+    review_skip: template_review.Skipped | None = None
+    monitor_fields: dict | None = None
+    created_ids: tuple[int, ...] = ()
+    tables: tuple[dict, ...] = ()
+    published_sha256: str | None = None
+    pack_category: str | None = None
+    loops: bool = False
+    # Host-only row outcomes of an element table: index, ok, category and the row's values.
+    rows: tuple[dict, ...] = ()
+    # Every addition in the write's journal interval, newest first. The closing summary names
+    # the materials and element types among them.
+    added: tuple[int, ...] = ()
+
+    def review_fields(self, batch):
+        if not self.review_skip:
+            return self.monitor_fields or {}
+        return self.review_skip.fields(batch["index"] - 1 if batch else 0)
+
+
+def _validate_card(session, given, approved_hash=None):
     revit = ports.current().revit
     try:
         spec = lean_spec.stored_spec(given)
@@ -50,25 +86,62 @@ def _validate_card(session, given):
             session.ready_card = session.spec = None
             session.model_card = False
             raise ApiError(409, "card_changed", "This code card has no project identity. Request a new card.")
-        if errors := validate_spec(spec, None):  # the sandbox review, again, on the stored code
+        if errors := spec.validation_errors():  # Review the same pinned source again.
             raise ApiError(422, "invalid_spec", errors=[e.model_dump() for e in errors])
-        if revit.store.path_of(spec.save.name) is not None:
+        if spec.elements:
+            element_rows.recheck(revit, spec)
+            return spec, None
+        if spec.run_once:
+            return spec, None
+        if (not spec.generalizing and (work := written_code.generalization.get())
+                and spec.save.name.casefold() in work.host.saves.active):
+            raise ApiError(409, "card_changed", f"A tool named {spec.save.name} is saving. Request a new card.")
+        if spec.replacement:
+            try:
+                evolution.recheck(revit, spec)
+            except (OSError, ValueError):
+                session.ready_card = session.spec = None
+                session.model_card = False
+                pack = revit.store.load(spec.save.name)
+                if pack and pack.version != spec.replacement.version:
+                    raise ApiError(409, "tool_changed", "The published tool changed. Call the tool again.") from None
+                raise ApiError(409, "card_changed", "The extension target changed. Request a new card.") from None
+        elif not spec.generalizing and name_taken(revit.store, spec.save.name):
             session.ready_card = session.spec = None
             session.model_card = False
             raise ApiError(409, "card_changed", f"A tool named {spec.save.name} exists now. Request a new card.")
         return spec, None
     pack = revit.pack_for(spec)
+    if spec.published and (not pack or pack.version != spec.published.version):
+        _verify_published(revit, session, spec, pack)
     if pack is None or pack.name != spec.action.tool:
         raise ApiError(404, "unknown_tool", f"Tool '{spec.action.tool}' not found", tool=spec.action.tool)
+    if approved_hash is not None and pack_hash(pack) != approved_hash:
+        raise ApiError(409, "card_changed", f"The approved pack {pack.name} changed.")
     supplied = [p for p in spec.parameters if p.source != "default"]
     if not lean_spec.same_json(lean_spec.omitted_defaults(pack, supplied), spec.applied_defaults()):
         session.ready_card = session.spec = None
         session.model_card = False
         raise ApiError(409, "card_changed", "Pack defaults changed. Request a new card.")
+    if spec.published:
+        _verify_published(revit, session, spec, pack)
     errors = validate_pack_spec(spec, pack)
     if errors:
         raise ApiError(422, "invalid_spec", errors=[e.model_dump() for e in errors])
     return spec, pack
+
+
+def _verify_published(revit, session, spec, pack):
+    try:
+        origin, path = revit.pack_origin(spec.action.tool)
+        if (origin == "user" and path and pack
+                and evolution.file_stamp(path, pack.version) == spec.published):
+            return
+    except OSError:
+        pass
+    session.ready_card = session.spec = None
+    session.model_card = False
+    raise ApiError(409, "tool_changed", "The published tool changed. Call the tool again.")
 
 
 @timed("gate")
@@ -111,7 +184,7 @@ async def _open_confirmed_view(revit, session, approval, projection, scope, on_w
     else:
         client = await revit.client()
         if watched_spec and not unchanged:
-            snapshot = await revit.snapshot_now(client, [])
+            snapshot = await _verified_snapshot(revit, client)
             try:
                 _compare_project(watched_spec, snapshot)
                 if view_id is not None and snapshot.document.get("document_id") != projection["document_id"]:
@@ -176,39 +249,68 @@ async def _open_confirmed_view(revit, session, approval, projection, scope, on_w
     return {**reply, "tool": "open_view", "success": reply.get("error") is None}
 
 
-async def _run_verified(revit, client, session, spec, pack, on_write_start, execute, *, batch_continuation=False, **kwargs):
+async def _run_verified(revit, client, session, spec, pack, on_write_start, execute, *, loops, batch_continuation=False,
+                        row_guard=None, **kwargs):
     checked = None
     try:
         if spec.snapshot_fingerprint:
             if check := getattr(revit, "checked_client", None):
                 client = checked = check(client, spec, pack)
+                if row_guard:
+                    checked.row_guard = row_guard
                 if batch_continuation:
                     # Earlier approved writes can change the card's starting fingerprint.
                     # Keep the checked client's document guard around each remaining body.
                     checked.pending = False
             else:
-                snapshot = await revit.snapshot_now(client, [])
+                snapshot = await _verified_snapshot(revit, client)
                 if batch_continuation:
                     if spec.snapshot_document_id != snapshot.document.get("document_id"):
                         raise ProjectCheckError(409, "card_changed", ProjectCheckError.DOCUMENT_CHANGED)
                 else:
                     _compare_project(spec, snapshot)
+        work = written_code.generalization.get()
+        limit = bool(work and work.host.chat_approval and isinstance(spec, CodeSpec) and not spec.elements
+                     and (spec.run_once or spec.replacement) and not work.host.asking.get().get("row_measurement"))
+        if spec.expect or loops or limit:
+            client = CountedCode(client, spec, loops=loops, limit=limit)
         if on_write_start is not None:
             on_write_start()
+        pins = getattr(pack, "uses", {}) if pack is not None else spec.save.uses
+        current().helpers_used.update(iter(pins))
         result = await execute(client=client, **kwargs)
+        if isinstance(client, CountedCode):
+            result = result.model_copy(update=client.verdict(result.success, result.validation))
+            if client.refused_rows:
+                raise await asyncio.to_thread(element_rows.use_rows, revit, *client.refused_rows)
         if checked and checked.verification_error:
             raise checked.verification_error
         # A post-write validator can also see a switch. Preserve its failed
         # validation and receipt: the approved write already ran in that case.
-        if getattr(checked, "changed", False) and result.validation is None:
+        if (getattr(checked, "changed", False) and result.validation is None
+                and not (isinstance(client, CountedCode) and client.loop_fields.get("created_unverified"))):
             raise ProjectCheckError(409, "card_changed", ProjectCheckError.PROJECT_CHANGED,
                                     evidence_id=result.evidence_id)
-        return result
+        execution = revit.execution_payload(result)
+        if isinstance(client, CountedCode):
+            execution.update(client.loop_fields)
+        if spec.expect and result.validation is not None and "checks" in result.validation.after:
+            execution["checks"] = result.validation.after["checks"]
+        return execution
     except ApiError as exc:
         if exc.payload["error"] == "card_changed":
             session.ready_card = session.spec = None
             session.model_card = False
         raise
+
+
+async def _verified_snapshot(revit, client):
+    """A fresh snapshot, read once more when it could not verify the document (task book 31 M1)."""
+    snapshot = await revit.snapshot_now(client, [])
+    if not snapshot_document(snapshot)["fingerprint"]:
+        await asyncio.sleep(REREAD_PAUSE)
+        snapshot = await revit.snapshot_now(client, [])
+    return snapshot
 
 
 def _compare_project(spec, snapshot):
@@ -220,17 +322,31 @@ def _compare_project(spec, snapshot):
         raise ProjectCheckError(409, "card_changed", ProjectCheckError.PROJECT_CHANGED)
 
 
-async def _run_confirmed_pack(revit, client, session, spec, pack, token, projection, on_write_start, batch):
-    store = ApprovedPackStore(revit.store, pack) if batch else revit.store
+async def _run_confirmed_pack(revit, client, session, spec, pack, token, projection, on_write_start, batch, state, loops,
+                              row_guard=None):
+    if spec.published:
+        _verify_published(revit, session, spec, pack)
+    store = ApprovedPackStore(revit.store, pack) if batch or spec.published else revit.store
     selection_writer = (not pack.read_only and pack.name in SELECTION_WRITERS
                         and revit.pack_origin(pack.name)[0] == "builtin")
     if selection_writer and not batch:
         store = BuiltinStore(user_dir=store.user_dir, builtin_dir=store.builtin_dir)
-    result = await _run_verified(revit, client, session, spec, pack, on_write_start,
-                                 revit.run_pack, batch_continuation=batch is not None and batch["index"] > 1,
-                                 store=store, name=projection["tool"],
-                                 params=projection["params"], token=token)
-    execution = revit.execution_payload(result)
+    execution = await _run_verified(revit, client, session, spec, pack, on_write_start, revit.run_pack,
+                                    loops=loops and bool(spec.published), row_guard=row_guard,
+                                    batch_continuation=batch is not None and batch["index"] > 1,
+                                    store=store, name=projection["tool"], params=projection["params"], token=token)
+    if (spec.published and not pack.execution_count and not pack.failure_count
+            and getattr(revit, "new_tools", None)):
+        try:
+            work = written_code.generalization.get()
+            if document := report_identity(state, work.state if work else None):
+                await asyncio.to_thread(revit.new_tools.first_run, pack, document)
+        except (OSError, ValueError):
+            pass  # Review metadata cannot change a completed execution.
+    if not execution.get("success") and pack.failure_count == 1 and hasattr(revit, "new_tools"):
+        usage = await asyncio.to_thread(store.usage.get, pack.name)
+        if usage["failure_count"] == 2:
+            revit.new_tools.changes.append({"event": "quarantined", "name": pack.name, "state": "stored"})
     if execution.get("success"):
         session.ready_card = None
         if selection_writer:
@@ -238,17 +354,17 @@ async def _run_confirmed_pack(revit, client, session, spec, pack, token, project
     return execution
 
 
-async def _run_confirmed_code(revit, client, session, spec, token, projection, on_write_start):
-    """Run approved code through the bridge (sandbox review, gate, ledger), then save it as a tool."""
+async def _run_confirmed_code(revit, client, session, spec, token, projection, on_write_start, loops, continuation=False,
+                              row_guard=None):
+    """Run approved code through the bridge (sandbox review, gate, ledger)."""
     run_code = code_runner(revit)
     if run_code is None:
         return {"success": False, "error": "unsupported_addin", "message": written_code.CANNOT_COMPILE}
-    result = await _run_verified(revit, client, session, spec, None, on_write_start,
-                                 run_code, code=projection["code"], parameters=projection["parameters"], token=token)
-    execution = revit.execution_payload(result)
+    execution = await _run_verified(revit, client, session, spec, None, on_write_start, run_code,
+                                    loops=loops, batch_continuation=continuation, row_guard=row_guard,
+                                    code=projection["code"], parameters=projection["parameters"], token=token)
     if execution.get("success") is True:
         session.ready_card = None
-        execution["saved_tool"] = await written_code.save(revit, spec)
     return execution
 
 
@@ -285,9 +401,9 @@ async def _drive(profile, options, session, message, attachments, *, answers=Non
         try:
             verified = DesignerAnswers.model_validate(answers).verified_items(pending)
         except ValidationError:
-            raise ApiError(422, "invalid_answers") from None
+            raise _answer_error(pending) from None
         if verified is None:
-            raise ApiError(422, "invalid_answers", "answers must match this session's open form")
+            raise _answer_error(pending)
     try:
         models = current().models
         target = await models.resolve_entry(profile.model) if profile.model else await models.resolve("planner")
@@ -319,15 +435,28 @@ async def _drive(profile, options, session, message, attachments, *, answers=Non
             yield deepcopy(frame)
 
 
+def _answer_error(form, question=None, reason=""):
+    questions = (form or {}).get("questions", [])
+    if not questions:
+        return ApiError(422, "invalid_answers", "No open question. Check the session before answering.")
+    prompts = []
+    for q in [question] if question else questions:
+        labels = ", ".join(f"{i}. {o['label']}" for i, o in enumerate(q["options"], 1))
+        extra = " or free text" if q.get("allow_other") else ""
+        prompts.append(f"{q['id']} ({q['text']}): {labels}{extra}")
+    return ApiError(422, "invalid_answers", reason + f"Supply one reply per question ({len(questions)} total). "
+                    "Use a label or option number. " + " | ".join(prompts))
+
+
 def answers_for(form: dict, replies: list[str]) -> dict:
     """Match displayed labels or one-based option numbers, preserving typed values."""
     questions = (form or {}).get("questions", [])
     if not questions or len(replies) != len(questions):
-        raise ApiError(422, "invalid_answers", "Supply one reply per question.")
+        raise _answer_error(form)
     items = []
     for question, reply in zip(questions, replies):
         if not isinstance(reply, str) or not reply.strip():
-            raise ApiError(422, "invalid_answers", "An answer cannot be empty.")
+            raise _answer_error(form, question, "An answer cannot be empty. ")
         options = question["options"]
         labels = [o["label"] for o in options]
         numbered = {str(i): option for i, option in enumerate(options, 1)}
@@ -338,12 +467,12 @@ def answers_for(form: dict, replies: list[str]) -> dict:
             option = numbered.get(choice)
             if option is None and choice in labels:
                 if labels.count(choice) != 1:
-                    raise ApiError(422, "invalid_answers", "That label occurs twice. Use an option number.")
+                    raise _answer_error(form, question, "That label occurs twice. Use an option number. ")
                 option = options[labels.index(choice)]
             if option is None and choice and question.get("allow_other"):
                 option = {"label": choice, "value": choice}
             if option is None:
-                raise ApiError(422, "invalid_answers", f"Choose a displayed option for {question['id']}.")
+                raise _answer_error(form, question)
             items.append({"id": question["id"], **option})
     answers = {"ask_id": form["ask_id"], "items": items}
     try:
@@ -351,7 +480,7 @@ def answers_for(form: dict, replies: list[str]) -> dict:
     except ValidationError:
         verified = None
     if verified is None:
-        raise ApiError(422, "invalid_answers", "The replies do not match the open form.")
+        raise _answer_error(form)
     # Use the verified display options (deduplicated by typed value) on the wire.
     answers["items"] = [{k: item[k] for k in ("id", "label", "value")} for item in verified]
     return answers
@@ -432,7 +561,7 @@ class Harness:
                     yield event
 
     async def prepare_call(self, session, tool, params, task=None, *, derived=(), read_only=False, unattended=None,
-                           allow_selection=False):
+                           allow_selection=False, expect=None, require_expect=False):
         """Prepare a structured call on its own session, without resolving a model."""
         with self._turn(session):
             if session.turns and not read_only:
@@ -444,6 +573,7 @@ class Harness:
             session.language = "zh" if session.chinese else "en"
             try:
                 result = await lean_spec.run_pack(tool, params, tool if task is None else task, session, direct=True,
+                                                  expect=expect, require_expect=require_expect,
                                                   derived=derived, read_only=read_only, allow_selection=allow_selection,
                                                   unattended=self._options(unattended).unattended)
             except ValueError as exc:
@@ -465,24 +595,75 @@ class Harness:
             session.language = "zh" if session.chinese else "en"
             return await write_batch.prepare(calls, task, session, eligibility, unattended)
 
-    async def prepare_code(self, session, request, *, profile: HarnessProfile | str | None = None):
-        """Check code a client wrote and prepare its card, without resolving a model. The card is
-        a model card: only a person, or the designer's grant for every tool, lets it run."""
+    async def probe(self, session, request, *, profile, on_dispatch):
+        """One direct read. Leave any live proposal or question in this session alone."""
         if not self._profile(profile).write_code:
+            raise ApiError(403, "write_code_off", "Writing code is turned off for this profile.")
+        with self._turn(session):
+            session.next_turn()
+            session.direct_reads = 0
+            if limit := reserve_direct_run(session):
+                raise ApiError(422, **limit)
+            try:
+                rendered = await written_code.prepare_probe(request)
+            except ValueError as exc:
+                raise ApiError(422, "invalid_args", str(exc)) from None
+            if isinstance(rendered, lean_spec.ToolOutcome):
+                raise ApiError(422, **rendered.result)
+            run = ports.code_prober(current().revit)
+            if run is None:
+                return {"error": "no_dry_run"}
+            version = current().writes.read_version()
+            on_dispatch()
+            current().helpers_used.update(iter(rendered.source.pins))
+            reply = await run(rendered.code, rendered.values)
+            receipt = {k: reply[k] for k in ("success", "rolled_back", "result", "changes", "evidence_id",
+                                             "error", "diagnostics", "failures", "warnings", "hint") if k in reply}
+            if rendered.source.functions and isinstance(receipt.get("diagnostics"), list):
+                receipt["diagnostics"] = [rendered.source.diagnostic(d) if isinstance(d, dict) else d
+                                          for d in receipt["diagnostics"]]
+            receipt = batch_data(receipt)
+            if rendered.source.functions:
+                receipt["code"] = rendered.source.body
+                receipt["uses"] = rendered.source.pins
+            if rendered.uses_added:
+                receipt["uses_added"] = list(rendered.uses_added)
+            if rendered.auto_fixed:
+                receipt["auto_fixed"] = list(rendered.auto_fixed)
+            receipt = positive_zeros(Redactor(*current().known_secrets()).clean(receipt))
+            if receipt.get("success") is True and receipt.get("rolled_back") is True:
+                spec = {"action": {"kind": "probe"}, "task": request["task"], "parameters": rendered.parameters}
+                remember_execution(session, receipt, version, spec=spec, direct_read=True)
+                if work := written_code.generalization.get():
+                    work.state.probes.append(session.executions[-1]["result"])
+            return receipt
+
+    async def prepare_code(self, session, request, *, elements=False, context=None, profile: HarnessProfile | str | None = None, run_label=None):
+        """Check code a client wrote and prepare its card. The card is
+        a model card: only a person, or the designer's grant for every tool, lets it run."""
+        if not self._profile(profile).write_code and not (elements and "tool" in request):
             raise ApiError(403, "write_code_off", "Writing code is turned off for this profile.")
         with self._turn(session):
             session.next_turn()
             if not session.language:
                 session.chinese = _prefers_chinese(self.language or "en")
                 session.language = "zh" if session.chinese else "en"
+            previous = (session.ready_card, session.spec, session.confirmed_spec, session.pending_form, session.model_card)
             session.ready_card = session.spec = session.confirmed_spec = session.pending_form = None
             session.model_card = False
             try:
-                result = await written_code.propose(request, session)
+                if elements:
+                    result = await element_rows.propose(request, session)
+                else:
+                    result = await written_code.propose(request, session, client_options=self.options, context=context,
+                                                        profile=self._profile(profile).name, label=run_label)
             except ValueError as exc:
                 raise ApiError(422, "invalid_args", str(exc)) from None
             if not result.spec_event:
                 refusal = dict(result.result)
+                if refusal.get("error") == "tool_generalizing":
+                    (session.ready_card, session.spec, session.confirmed_spec,
+                     session.pending_form, session.model_card) = previous
                 raise ApiError(422, refusal.pop("error"), refusal.pop("message", None), **refusal)
             card = result.spec_event
             _store_card(session, card)
@@ -517,9 +698,31 @@ class Harness:
                 async for event in stream:
                     yield event
 
+    async def check_review_document(self, spec):
+        """Before committing a verdict, check the same project identity as the write gate."""
+        if isinstance(spec, BatchSpec):
+            spec = spec.entries[0].spec
+        if not spec.snapshot_fingerprint:
+            return
+        # Only metadata and levels. The executor still performs its guarded probes at dispatch.
+        checked = StampedClient(await self.ports.revit.client(), expected=spec.snapshot_document_id)
+        try:
+            document = await document_info(checked, [])
+            if not checked.changed and not document.get("fingerprint"):
+                await asyncio.sleep(REREAD_PAUSE)
+                document = await document_info(checked, [])
+        except OSError as exc:
+            raise revit_unreachable(exc) from None
+        if checked.changed:
+            raise ProjectCheckError(409, "card_changed", ProjectCheckError.PROJECT_CHANGED)
+        if not document.get("fingerprint"):
+            raise ProjectCheckError(503, "revit_unreachable", ProjectCheckError.FINGERPRINT)
+        if document["fingerprint"] != spec.snapshot_fingerprint:
+            raise ProjectCheckError(409, "card_changed", ProjectCheckError.PROJECT_CHANGED)
+
     async def confirm(self, session: Session, *, confirmed_by: str = "designer", expected: str | None = None,
                       language: str | None = None, unattended: bool | None = None,
-                      on_write_start: Callable[[], None] | None = None) -> AsyncIterator[Event]:
+                      on_write_start: Callable[[], None] | None = None, run_label=None, audit=RunAudit()) -> AsyncIterator[Event]:
         with self._turn(session):
             card = session.ready_card
             if not card or card[0] != self.ports.revit.scope:
@@ -531,20 +734,201 @@ class Harness:
                 raise ApiError(409, "card_changed", "A different card is pending.")
             single_card(spec, {})
             check_prompt_size(spec, pack, self.ports.known_secrets(), structured=not session.model_card)
-            execution, read_version, _ = await self._execute(session, spec, pack, card[0], confirmed_by, on_write_start)
+            placements = placement_offsets.Placements() if isinstance(spec, CodeSpec) and spec.run_once else None
+            with self.ports.writes.executing():
+                if isinstance(spec, CodeSpec) and spec.elements:
+                    execution, read_version = await self._elements(
+                        session, spec, card[0], confirmed_by, on_write_start, audit)
+                else:
+                    execution, read_version, before, after = await self._execute(
+                        session, spec, pack, card[0], confirmed_by, on_write_start, audit=audit, placements=placements)
+            if isinstance(spec, CodeSpec) and spec.elements:
+                execution["message"] = "Element rows processed." if execution_ok(execution) else execution.get("error")
+            elif isinstance(spec, CodeSpec) and spec.run_once:
+                if execution.get("success") is True:
+                    execution["message"] = "Run once and not saved."
+                if (work := written_code.generalization.get()) and work.host.run_once_default:
+                    deferred = work.host.asking.get().get("after")
+                    if execution_ok(execution) or deferred:
+                        try:
+                            history = self.ports.writes.history
+                            interval = history.interval(before, after) if before and before is not UNSUPPORTED else None
+                            row = run_history.example(spec, session.author_template, execution, report_identity(before, work.state),
+                                                      history.counts(*interval) if interval else None, placements.categories)
+                            await work.host.discovery.remember(work, row, spec, session.session_id, session.turns + 1, deferred)
+                        except Exception:
+                            work.host.output.diagnostic("Could not record the code example.")
+            elif isinstance(spec, CodeSpec) and execution.get("success") is True:
+                if spec.generalizing:
+                    from revit_harness.generalize import RAN
+                    execution.update(generalizing=spec.generalizing, message=RAN)
+                    if work := written_code.generalization.get():
+                        try:
+                            await work.contribute(spec, execution)
+                        except OSError:
+                            execution["warnings"].append("The second example could not be recorded.")
+                else:
+                    options = dict(
+                        session_id=session.session_id, turn=session.turns + 1,
+                        author_template=session.author_template,
+                        budget=self.options.monitor_budget, profile=self.profile.name, label=run_label, execution=execution,
+                        probes=[r["result"] for r in session.executions if r.get("probe") and r.get("success")])
+                    if work := written_code.generalization.get():
+                        execution["saved_tool"] = work.host.saves.start(work, spec, **options)
+                    else:
+                        set_stage("save")
+                        execution["saved_tool"] = await written_code.save(
+                            self.ports.revit, spec, document_id=report_identity(before), **options)
+            if isinstance(spec, CodeSpec) and spec.auto_fixed:
+                execution["auto_fixed"] = spec.auto_fixed
             session.confirmed_spec = spec.model_dump(mode="json")
             stream = self._report_turn(session, execution, language or self.language or session.language, read_version)
             async with aclosing(stream):
                 async for event in stream:
                     yield event
 
+    async def _elements(self, session, spec, scope, who, start, audit):
+        """Each chunk has its own consumed gate token, guard and complete journal slice."""
+        clock = self.ports.clock.monotonic
+        started = clock()
+        plan = spec.elements
+        parts = []
+        first = previous = None
+        spent = []
+        calls = plan["calls"]
+        results = [None] * len(calls)
+
+        async def read(index, entry):
+            local = Session(session.session_id)
+            value = await lean_spec.run_pack(entry["tool"], entry["params"], entry["tool"], local, direct=True,
+                                             derived=entry.get("derived", ()), read_only=True)
+            results[index] = {"index": index + 1, "tool": entry["tool"], "params": entry["params"],
+                              "execution" if value.read_tool else "error": value.result}
+
+        groups = {plan["name"]: spec}
+        groups.update((name, CodeSpec.model_validate(value)) for name, value in plan.get("siblings", {}).items())
+        summaries, records = [], []
+        total = sum(len(item.elements["programs"]) for item in groups.values())
+        order = [(i, e["tool"]) for i, e in enumerate(calls)] if calls else [(0, plan["name"])]
+        for pos, name in order:
+            if name not in groups:
+                await read(pos, calls[pos])
+                continue
+            indices = [i for i, e in enumerate(calls) if e["tool"] == name]
+            if indices and indices[0] != pos:
+                continue
+            item = groups[name]
+            group = item.elements
+            slices = []
+            for i, (code, size) in enumerate(group["programs"]):
+                more = bool(parts)
+                if group["looped"]:
+                    chunk = item.model_copy(update={"elements": {**group, "programs": [(code, size)]}})
+                    pack = mark = None
+                else:
+                    given, digest = group["entries"][i]
+                    chunk, pack = _validate_card(session, given, digest)
+                    mark = {"card_id": spec.spec_hash(), "index": len(parts) + 1, "of": total}
+                part, version, before, after = await self._execute(
+                    session, chunk, pack, scope, who, start, audit=replace(audit, on_run=None, loops=False),
+                    previous_after=previous, on_spent=lambda: spent.append(True), continuation=more and group["looped"],
+                    batch=mark, element_entry=not group["looped"],
+                    row_guard=(spec.snapshot_document_state, plan["rows_guard"]) if not more and plan.get("rows_guard") else None)
+                if not more:
+                    first = before
+                previous = after
+                if not execution_ok(part):
+                    if spent and audit.on_run:
+                        remaining = len(group["rows"]) - sum(n for _, n in slices)
+                        slices.append(({}, remaining))
+                        incomplete = element_rows.judge(group["rows"], slices, group, clock() - started)
+                        audit = replace(audit, tables=(*audit.tables, built.table(incomplete)))
+                        audit.on_run(spec, who, part, audit, first, after, None)
+                    return part, version
+                if not group["looped"]:
+                    part["result"] = dict(created=extract_ids(part.get("result")), failed=[])
+                parts.append((part, size))
+                slices.append((part, size))
+            outcome = element_rows.judge(group["rows"], slices, group, clock() - started)
+            records.append((name, element_rows.row_records(group, outcome)))  # before table() takes categories
+            audit = replace(audit, tables=(*audit.tables, built.table(outcome)))
+            work = written_code.generalization.get()
+            try:
+                document = report_identity(first, work.state if work else None)
+                published = await asyncio.to_thread(element_rows.finish, self.ports.revit, item, outcome, document)
+                if published:
+                    audit = replace(audit, published_sha256=published)
+            except (ValueError, OSError) as exc:
+                outcome["save_error"] = str(exc)
+            failed = {row["index"]: row for row in outcome["failed"]}
+            ids = iter(outcome["ids"])
+            for position, index in enumerate(indices):
+                if position in failed:
+                    results[index] = dict(index=index + 1, tool=name, params=calls[index]["params"],
+                                          status="failed", error=failed[position])
+                else:
+                    key = next(ids, None)
+                    results[index] = dict(index=index + 1, ids=[key] if key else [])
+            summaries.append(outcome)
+        summary = element_rows.combine(summaries, calls)
+        rows = []
+        for name, items in records:
+            # Match the failed rows' indices: combine maps them to batch entries only for several kinds.
+            indices = [i for i, e in enumerate(calls) if e["tool"] == name]
+            rows.extend(dict(item, index=indices[item["index"]]) if len(summaries) > 1 else item for item in items)
+        audit = replace(audit, rows=tuple(rows))
+        if calls:
+            summary["results"] = results
+        summary.pop("name", None)
+        summary.pop("category", None)
+        receipt = {**part, "element_result": summary, "failed": summary["failed"], "rows": summary["rows"],
+                   "result": dict(created=summary["ids"], failed=summary["failed"])}
+        for key in ("addition_ids", "additions", "first_category", "element_write", "deleted_ids"):
+            receipt.pop(key, None)
+        if summary["failed"]:
+            receipt["partial"] = True
+        if len(parts) > 1:
+            receipt["classes"] = {key: sum(p.get("classes", {}).get(key, 0) for p, _ in parts)
+                                  for key in ("added", "removed", "touched", "moved")}
+            if internal := sum(p.get("classes", {}).get("internal", 0) for p, _ in parts):
+                receipt["classes"]["internal"] = internal
+            for key in ("moved", "removed"):
+                receipt[key] = [item for p, _ in parts for item in p.get(key, ())][:20]
+        if spent and audit.on_run:
+            audit.on_run(spec, who, receipt, replace(audit, created_ids=tuple(summary["ids"][-20:][::-1])),
+                         first, after, None)
+        return receipt, version
+
     async def _execute(self, session, spec, pack, scope, confirmed_by, on_write_start, *,
-                       batch=None, on_spent=None, previous_after=None):
+                       batch=None, on_spent=None, previous_after=None, audit=RunAudit(), placements=None, continuation=False,
+                       element_entry=False, row_guard=None):
         """One gate token, document check, bridge execution and post-write observation."""
+        set_stage("write")
         revit = self.ports.revit
         projection = spec.execution_projection()
-        approval = _confirmation_token(revit, session, spec, projection, scope, confirmed_by, on_spent)
+        spent = False
+        state = after = None
+        execution = {}
+
+        def consumed():
+            nonlocal spent
+            spent = True
+            mark_sent()
+            if on_spent:
+                on_spent()
+
+        def report():
+            if spent and audit.on_run:
+                category = None
+                if pack and pack.name in element_rows.CREATING_BUILTINS:
+                    category = (pack.validator or {}).get("category")
+                elif pack and (pack.code_template or "").startswith(element_rows.cs.HEADER):
+                    category = element_rows.cs.from_pack(pack, False).category
+                audit.on_run(spec, confirmed_by, execution, replace(audit, pack_category=category), state, after, batch)
+
+        approval = _confirmation_token(revit, session, spec, projection, scope, confirmed_by, consumed)
         async with AsyncExitStack() as stack:
+            stack.callback(report)  # After token retirement, including interrupted or failed runs.
             token = None
             native = isinstance(spec, OpenViewSpec)
             legacy_selection = isinstance(spec, lean_spec.SelectionSpec) and spec.snapshot_document_state is None
@@ -558,6 +942,8 @@ class Harness:
                 raise revit_unreachable(exc) from None
             previous = self.ports.writes.history.latest
             state = await document_state(client, self.ports.writes)
+            if work := written_code.generalization.get():
+                await check_report_path(client, state, work.state)
             if isinstance(spec, lean_spec.SelectionSpec):
                 await _check_selection(session, spec)
             unchanged = (native and state is not UNSUPPORTED and state is not None
@@ -565,6 +951,10 @@ class Harness:
                          and state.document_id == spec.snapshot_document_id
                          and state.document_id == getattr(spec.action, "document_id", state.document_id))
             basis = "unchanged" if unchanged else "reread"
+            if continuation:
+                if not isinstance(state, DocumentHeader) or not state.same_project(previous_after):
+                    raise ProjectCheckError(409, "card_changed", ProjectCheckError.BETWEEN_WRITES)
+                basis = "batch"
             if batch and batch["index"] > 1:
                 stamp = spec.snapshot_document_state
                 if stamp and (state is UNSUPPORTED or state is None or not stamp.same_document(state)
@@ -574,32 +964,95 @@ class Harness:
                 # Earlier writes may have changed the fingerprint. The executor still checks
                 # the approved document inside each request and runs its own preconditions.
                 basis = "batch"
+            marks = None
+            track = (work and work.host.run_once_default and (element_entry or isinstance(spec, CodeSpec) or spec.published))
+            if track and isinstance(state, DocumentHeader) and state.document_id == spec.snapshot_document_id:
+                marks = await work.state.marks.before(client, state, self.ports.writes)
+            if row_guard:
+                check_rows_guard(state, row_guard)
             if token is None:
                 read_version = stack.enter_context(self.ports.writes.attempt(False))
                 if not native:
                     token = await stack.enter_async_context(approval)
-            with state_evidence(state, basis, batch=batch):
+            review = audit.review_fields(batch)
+            # Task book 32 N1: the ledger keeps the name asked beside the name sent in params.
+            asked = lean_spec.asked_names(spec)
+            with state_evidence(state, basis, batch=batch, notes=audit.notes,
+                                review={**review, "asked": asked} if asked else review):
                 if native:
                     watched_spec = spec if state is not UNSUPPORTED and spec.snapshot_document_state else None
                     execution = await _open_confirmed_view(revit, session, approval, projection, scope,
                                                            on_write_start, unchanged, watched_spec)
                 elif isinstance(spec, CodeSpec):
-                    execution = await _run_confirmed_code(revit, client, session, spec, token, projection, on_write_start)
+                    execution = await _run_confirmed_code(revit, client, session, spec, token, projection, on_write_start,
+                                                         audit.loops, continuation, row_guard)
                 else:
                     execution = await _run_confirmed_pack(revit, client, session, spec, pack, token, projection,
-                                                          on_write_start, batch)
-            after = None
-            if execution.get("success") and state is not UNSUPPORTED:
+                                                          on_write_start, batch, state, audit.loops, row_guard)
+            execution.update(review)
+            if element_entry or isinstance(spec, CodeSpec) and spec.elements:
+                execution["element_write"] = True
+            if track and isinstance(spec, CodeSpec) and spec.run_once and not spec.expect:
+                execution.update(expect_missing=True, counts_measured=None)
+            set_stage("verify")
+            mismatch = execution.get("error") == "expect_mismatch"
+            failed_check = audit.track_failures and (mismatch or execution.get("error") == "expect_unverified")
+            if (execution.get("success") or mismatch or failed_check or marks and spent) and state is not UNSUPPORTED:
                 after = await document_state(client, self.ports.writes)
                 if after is None and batch and batch["index"] < batch["of"]:
                     after = await document_state(client, self.ports.writes)
                 if after is UNSUPPORTED:
                     after = None
                 self.ports.writes.after_write(after)
-        return execution, read_version, after
+                deferred = review.get("monitor") == "after"
+                check_offsets = execution_ok(execution) and (isinstance(spec, CodeSpec) or spec.published)
+                if check_offsets:
+                    if placements is None:
+                        placements = placement_offsets.Placements()
+                    placements.include(spec, pack)
+                if marks and after and after.same_project(state):
+                    marks.classify(execution, set(), set(), set(), {})
+                    if execution.get("element_write"):
+                        execution["additions"] = {}
+                    if deferred:
+                        execution.setdefault("changes", dict(added=0, modified=0, deleted=0))
+                if ((deferred or check_offsets or marks) and after and state and after.same_document(state)
+                        and after.change_seq > state.change_seq):
+                    try:
+                        journal = await document_changes(client, state.change_seq, after, self.ports.writes)
+                        if journal and journal.same_project(after):
+                            ids = placement_offsets.newest([change.added for change in journal.changes])
+                            audit = replace(audit, created_ids=tuple(ids[:20]), added=tuple(ids))
+                        if deferred and journal and journal.complete and journal.same_project(after) and not any(
+                                change.truncated for change in journal.changes):
+                            execution["created_ids"] = sorted({i for change in journal.changes for i in change.added})
+                            # Bridge 0.15.1 supplies real write counts via the journal.
+                            if "changes" not in execution:
+                                execution["changes"] = {
+                                    kind: sum(len(getattr(change, kind)) for change in journal.changes)
+                                    for kind in ("added", "modified", "deleted")}
+                        if marks and journal and journal.same_project(after):
+                            placements = placements or placement_offsets.Placements()
+                            await placements.observe(revit, marks, journal, execution, batch=batch, offsets=check_offsets)
+                        elif check_offsets and journal and journal.same_project(after):
+                            placements.additions(journal)
+                            if not batch and (lines := await placements.check(revit)):
+                                execution["notices"] = lines
+                    except Exception:
+                        pass  # The receipt still carries the IDs returned by the write.
+            elif failed_check:
+                audit = replace(audit, fingerprint=await failure_fingerprint(client, spec.snapshot_document_id))
+            if mismatch and not execution.get("rolled_back"):
+                execution["changed_instead"] = await changed_instead(
+                    client, self.ports.writes, state, after, execution["checks"])
+            if execution.get("expect_missing"):
+                classes = execution.get("classes", {})
+                execution.update(nothing_removed=classes.get("removed") == 0, nothing_moved=classes.get("moved") == 0)
+        return execution, read_version, state, after
 
-    async def execute_batch(self, session, expected, confirmed_by, eligibility, on_write_start, on_spent, stop):
-        with self._turn(session):
+    async def execute_batch(self, session, expected, confirmed_by, eligibility, on_write_start, on_spent, stop,
+                            audit=RunAudit()):
+        with self._turn(session), self.ports.writes.executing():
             pending = self.pending(session)
             if not pending or pending.get("kind") != "batch":
                 raise ApiError(422, "not_ready", "There is no ready batch card.")
@@ -612,6 +1065,7 @@ class Harness:
             results = []
             failed = False
             previous_after = None
+            placements = placement_offsets.Placements()
             for index, entry in enumerate(batch.entries, 1):
                 name = entry.spec.action.tool
                 row = {"index": index, "tool": name, "params": entry.params, "status": "not_run"}
@@ -622,12 +1076,10 @@ class Harness:
                 try:
                     check_writer(name, entry.params, entry.derived, eligibility)
                     given = entry.spec.model_dump(mode="json")
-                    spec, pack = _validate_card(session, given)
-                    if pack_hash(pack) != entry.pack_hash:
-                        raise ApiError(409, "card_changed", f"The approved pack {name} changed.")
-                    receipt, version, previous_after = await self._execute(
+                    spec, pack = _validate_card(session, given, entry.pack_hash)
+                    receipt, version, _, previous_after = await self._execute(
                         session, spec, pack, self.ports.revit.scope, confirmed_by, on_write_start,
-                        batch=mark, on_spent=on_spent, previous_after=previous_after)
+                        batch=mark, on_spent=on_spent, previous_after=previous_after, audit=audit, placements=placements)
                     session.confirmed_spec = given
                     remember_execution(session, receipt, version, spec=given)
                 except ApiError as exc:
@@ -640,18 +1092,21 @@ class Harness:
                     receipt = {"error": "execution_failed", "message": type(exc).__name__}
                 failed = not execution_ok(receipt)
                 if failed and not receipt.get("evidence_id"):
+                    receipt.update(audit.review_fields(mark))
                     # Some refusals occur before the bridge can append its receipt.
                     revit = self.ports.revit
                     record = dict(host=revit.host, scope=revit.scope, channel=revit.channel, action="run_tool",
                                   tool=name, params=entry.params, confirmed_by=confirmed_by, success=False,
+                                  **audit.review_fields(mark),
                                   error=receipt.get("error"), warnings=[], preconditions_failed=[], duration_ms=0)
                     try:
-                        receipt["evidence_id"] = await asyncio.to_thread(append_batch_record, revit.ledger, record, mark)
+                        receipt["evidence_id"] = await asyncio.to_thread(append_batch_record, revit.ledger, record,
+                                                                         mark, audit.notes)
                     except OSError:
                         receipt.setdefault("warnings", []).append("Evidence could not be recorded.")
                 row.update(status="failed" if failed else "done")
                 row["error" if failed else "execution"] = receipt
-            return results
+            return results, await placements.check(self.ports.revit)
 
     async def decline(self, session: Session, *, form=False) -> None:
         """Dismiss the displayed proposal without issuing a token or starting a report."""

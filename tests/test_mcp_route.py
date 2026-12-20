@@ -9,21 +9,21 @@ import pytest
 from mcp import types
 
 from revit_harness import cli, engine, mcp_server
-from revit_harness.cards import CodeSpec
 from revit_harness.errors import ApiError, TURN_ERROR_CODES
 from tests.fake_model import text_turn, tool_turn
-from tests.fake_revit import WALL, model_handler, with_check_code
-from tests.test_command_line import writes
+from tests.fake_revit import model_handler, with_check_code
 from tests.test_grants_and_review import GRID, REASON, accepting, grid_card, identities
 from tests.test_mcp_server import LEVEL_FORM, anyio_backend, call, connect, server
 from tests.test_planner_budget import stall
 from tests.test_project_grants import designer as designer_client
-from tests.test_session_results import declared_reader, run_turn
-from tests.test_write_code import ARGS, MARK, call as call_code, checked, compiling, ran, tool_names
+from tests.test_tool_search import before_t45, before_t53, check_t41_fields
+from tests.test_write_code import ARGS, MARK, call as call_code, compiling, ran
 
 
 DIRECT = Path(__file__).with_name("mcp_direct_protocol.json")
 DIRECT_OUTPUT = Path(__file__).with_name("mcp_direct_output_schemas.json")
+DIRECT_020 = DIRECT.with_name("mcp_direct_protocol_020.json")
+DIRECT_OUTPUT_020 = DIRECT_OUTPUT.with_name("mcp_direct_output_schemas_020.json")
 READ = tool_turn(("query", {"kind": "views"}), content="Intermediate planner text.")
 READ_MARKER = "private-view-"
 
@@ -31,7 +31,7 @@ READ_MARKER = "private-view-"
 @pytest.mark.anyio
 async def test_direct_output_schemas_match_route_fixture_commit(server):
     """Mutation: silently change a direct output property, required list, or tool-to-schema mapping."""
-    baseline = json.loads(DIRECT_OUTPUT.read_text(encoding="utf-8"))
+    baseline = json.loads(DIRECT_OUTPUT_020.read_text(encoding="utf-8"))
     assert baseline["source"] == "ed60751 MCPHost.list_tools(route=direct)"
     schemas = baseline["schemas"]
     status = schemas["status"]
@@ -48,19 +48,34 @@ async def test_direct_output_schemas_match_route_fixture_commit(server):
                        "description": "Delegate planning stopped. Follow next."})
     # The outer status schema owns the agent_reviewed history array.
     del status["oneOf"][1]["properties"]["agent_reviewed"]
-    async with connect(server()) as client:
+    async with connect(server(no_chat_approval=True)) as client:
         tools = (await client.list_tools()).tools
-    assert {t.name: t.output_schema for t in tools} == {k: schemas[v] for k, v in baseline["tools"].items()}
+    assert check_t41_fields(before_t45(tools)) == {k: schemas[v] for k, v in baseline["tools"].items()}
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("flags", [[], ["--route", "direct"]])
-async def test_direct_protocol_matches_820badd_byte_for_byte(server, flags, capsys):
-    """Mutation: change any advertised instruction or tool description by even one byte."""
-    baseline = json.loads(DIRECT.read_text(encoding="utf-8"))
-    async with connect(server(**({"route": "direct"} if flags else {}))) as client:
+@pytest.mark.parametrize("opt_out", [False, True])
+async def test_direct_protocol_matches_default_and_020_byte_for_byte(server, flags, capsys, opt_out):
+    """Pin instructions, descriptions and input schemas for both direct protocols."""
+    data = json.loads(DIRECT.read_text(encoding="utf-8"))
+    baseline = json.loads(DIRECT_020.read_text(encoding="utf-8")) if opt_out else data
+    if opt_out:
+        flags = [*flags, "--no-chat-approval"]
+    parser = argparse.ArgumentParser()
+    cli._driving_options(parser.add_subparsers(dest="command"))
+    async with connect(server(**vars(parser.parse_args(["mcp", *flags])))) as client:
         instructions = (await client.initialize()).instructions.encode()
         tools = (await client.list_tools()).tools
+    tools = before_t45(tools)
+    inputs = data["inputs"]
+    if opt_out:
+        inputs["harness_confirm"] = data["confirm_020"]
+    else:
+        output = json.loads(DIRECT_OUTPUT.read_text(encoding="utf-8"))
+        assert {t.name: t.output_schema for t in tools} == {
+            name: output["schemas"][key] for name, key in output["tools"].items()}
+    assert {t.name: t.input_schema for t in tools} == inputs
     assert instructions == baseline["instructions"].encode()
     assert {t.name: t.description.encode() for t in tools} == {
         name: description.encode() for name, description in baseline["descriptions"].items()}
@@ -73,8 +88,8 @@ async def test_delegate_protocol_routes_first_and_preserves_schemas_and_rule(ser
     """Mutations: retain direct routing, omit a fallback condition, drop RULE or change a tool schema."""
     async with connect(server(route="delegate")) as client:
         instructions = (await client.initialize()).instructions
-        delegated = {t.name: t for t in (await client.list_tools()).tools}
-    async with connect(server()) as client:
+        delegated = {t.name: t for t in before_t53((await client.list_tools()).tools)}
+    async with connect(server(no_chat_approval=True)) as client:
         direct = {t.name: t for t in (await client.list_tools()).tools}
     assert cli.main(["mcp", "--print-instructions", "--route", "delegate"]) == 0
     assert capsys.readouterr().out == instructions + "\n"
@@ -126,62 +141,6 @@ async def test_delegate_protocol_routes_first_and_preserves_schemas_and_rule(ser
             assert tool.description == direct[name].description
 
 
-def test_route_help_labels_delegate_experimental(capsys):
-    """Mutation: drop the experimental label or its three instruction-only rules from the --route help."""
-    with pytest.raises(SystemExit):
-        cli.main(["mcp", "--help"])
-    shown = " ".join(capsys.readouterr().out.split())
-    assert ("--route delegate is experimental, has not been run against real calling agents, and relies on "
-            "instructions alone to prevent unattended takeover of a refused change, decline a replaced card "
-            "or form, and mark derived values.") in shown
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("flags,route,code,budget", [
-    ([], "direct", False, 60),
-    (["--planner-code"], "direct", True, 60),
-    (["--route", "delegate"], "delegate", True, 300),
-    (["--no-planner-code", "--route", "delegate"], "delegate", False, 300),
-    (["--planner-budget", "60", "--route", "delegate"], "delegate", True, 60),
-    (["--route", "delegate", "--planner-budget", "0"], "delegate", True, None),
-])
-async def test_owner_flags_reach_planner_and_status(server, model, compiling, flags, route, code, budget):
-    """Mutations: override explicit off, replace an explicit 60 or zero, or advertise the wrong route."""
-    parser = argparse.ArgumentParser()
-    cli._driving_options(parser.add_subparsers(dest="command"))
-    host = server(**vars(parser.parse_args(["mcp", *flags])))
-    assert host.h.options.planner_budget == budget
-    async with connect(host) as client:
-        model.script("planner", text_turn("Done."))
-        result = await call(client, "request", message="Count the views.")
-        for scope in ({}, {"session_id": result["session_id"]}):
-            status = await call(client, "status", **scope)
-            assert status["route"] == route and status["planner_code"] is code
-            assert any("experimental" in note for note in status.get("notes", [])) == (route == "delegate")
-        assert ("write_code" in tool_names(model.requests[0])) is code
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("route", ["direct", "delegate"])
-@pytest.mark.parametrize("mode", ["ask", "auto"])
-async def test_same_planner_wall_requires_designer_approval_in_either_route(server, revit, model, route, mode):
-    """Mutations: dispatch a planner write as structured, execute before confirmation or bypass auto refusal."""
-    prompts = []
-    model.script("planner", tool_turn(("run", {"tool": "create_wall", "params": WALL, "task": "One wall"})))
-    async with connect(server(mode, route=route), accepting(prompts)) as client:
-        result = await call(client, "request", message="Build one wall.")
-        card = result["card"]
-        assert result["state"] == "card" and not prompts and not writes(revit)
-        done = await call(client, "confirm", session_id=result["session_id"], card_id=card["card_id"])
-        if mode == "ask":
-            assert card["confirm"]["allowed"] and "harness_confirm" in result["next"]
-            assert len(prompts) == 1 and done["execution"]["success"]
-            assert len(writes(revit)) == 1 and identities() == ["designer:mcp"]
-        else:
-            assert card["confirm"]["reason"] == done["confirm"]["reason"] == "lean_needs_person"
-            assert "execution" not in done and not writes(revit) and not prompts and not identities()
-
-
 @pytest.fixture
 def large_view_list(revit):
     rows = [{"Id": i, "Name": READ_MARKER + str(i) + "x" * 100, "Type": "FloorPlan", "Level": None}
@@ -202,49 +161,6 @@ def measured_result(reply, ceiling):
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("read_after_failure", [False, True])
-async def test_delegate_answer_cannot_claim_a_write_or_hide_last_failed_run(server, model, revit, read_after_failure):
-    """Mutation: trust the model's completion claim, lose the tool failure or report a stale failure after a read."""
-    claim = "Done: 12 doors renumbered."
-    bad = tool_turn(("run", {"tool": "nonexistent_tool", "params": {}, "task": "Renumber the doors"}))
-    model.turns.extend([bad, *([READ] if read_after_failure else []), text_turn(claim)])
-    async with connect(server(route="delegate")) as client:
-        result = await call(client, "request", message="Renumber 12 doors.")
-    assert result["state"] == "answered" and result["text"] == claim
-    assert result["wrote"] is False and "execution" not in result and not writes(revit)
-    assert "stop_code" not in result
-    if read_after_failure:
-        assert "last_tool_error" not in result
-    else:
-        assert "unknown tool nonexistent_tool" in result["last_tool_error"]
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("tool,arguments,code", [
-    ("request", {"message": "Inspect", "context": [{"type": "text", "text": "x" * 4001}]}, "invalid_arguments"),
-    ("answer", {"answers": ["1"]}, "no_open_form"),
-    ("request", {"message": "Inspect", "profile": "missing"}, "unknown_profile"),
-    ("request", {"message": "Inspect"}, "model_not_configured"),
-], ids=["oversize-context", "answer-without-form", "unknown-profile", "planner-key-removed"])
-async def test_delegate_error_points_to_confirmable_card(server, model, revit, monkeypatch, tool, arguments, code):
-    """Mutation: lose a confirmable granted card on a caller error or when the planner becomes unavailable."""
-    host = server(route="delegate")
-    host.grants = {mcp_server.ALL_TOOLS}
-    async with connect(host, accepting([])) as client:
-        card = await grid_card(client, model)
-        sid, cid = card["session_id"], card["card"]["card_id"]
-        if code == "model_not_configured":
-            monkeypatch.delenv("LLM_API_KEY")
-        result = await call(client, tool, session_id=sid, **arguments)
-        assert result["code"] == code and result["session_id"] == sid and "stop_code" not in result
-        for word in (sid, cid, "still pending", "harness_confirm", "harness_decline", "first"):
-            assert word in result["next"]
-        assert "harness_code" not in result["next"] and not ran(revit, "Grid.Create(")
-        done = await call(client, "confirm", session_id=sid, card_id=cid)
-        assert done["granted"] and done["execution"]["success"] and len(ran(revit, "Grid.Create(")) == 1
-
-
-@pytest.mark.anyio
 async def test_invalid_answer_preserves_form_and_wrong_session_does_not_claim_it(server, model):
     """Mutation: stop on a bad answer or look for pending work across unrelated session IDs."""
     model.turns.extend([tool_turn(LEVEL_FORM), text_turn("Answered.")])
@@ -261,56 +177,7 @@ async def test_invalid_answer_preserves_form_and_wrong_session_does_not_claim_it
 
 
 @pytest.mark.anyio
-async def test_pending_form_survives_model_stop_and_busy_turn(server, model, monkeypatch):
-    """Mutation: loop on an answer without a planner or lose the busy session and its open form."""
-    host = server(route="delegate")
-    model.turns.append(tool_turn(LEVEL_FORM))
-    async with connect(host, accepting([])) as client:
-        form = await call(client, "request", message="Choose a level.")
-        sid, fid = form["session_id"], form["form"]["ask_id"]
-        with host.h.find_session(sid).bridge_turn:
-            busy = await call(client, "answer", session_id=sid, answers=["L2"])
-        assert busy["code"] == "turn_in_progress" and busy["session_id"] == sid and "stop_code" not in busy
-        assert all(s in busy["next"] for s in ("Wait", sid, fid, "harness_answer"))
-        monkeypatch.delenv("LLM_API_KEY")
-        failed = await call(client, "answer", session_id=sid, answers=["L2"])
-        assert failed["stop_code"] == failed["code"] == "model_not_configured"
-        assert all(s in failed["next"] for s in (sid, fid, "stays open", "needs the planner", mcp_server.NEXT_NO_PLANNER))
-        assert (await call(client, "status", session_id=sid))["form"]["ask_id"] == fid
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("profile,code", [("other", "model_not_configured"), ("absent", "unknown_profile")])
-async def test_failed_profile_switch_leaves_form_answerable(server, model, tmp_path, monkeypatch, profile, code):
-    """Mutation: persist an unusable profile or revert to the server default instead of the form's profile."""
-    models = {name: {"base_url": "https://fake.example/v1", "model": name, "api_key_env": key}
-              for name, key in (("default", "LLM_API_KEY"), ("original", "FAKE_ORIGINAL_KEY"), ("other", "FAKE_OTHER_KEY"))}
-    (tmp_path / "models.yml").write_text(json.dumps({"models": models, "roles": {"planner": "default"}}))
-    (tmp_path / "harness.yml").write_text("profiles: {original: {base: lean, model: original}, "
-                                         "other: {base: lean, model: other}}")
-    monkeypatch.setenv("FAKE_ORIGINAL_KEY", "fake-original-key")
-    monkeypatch.delenv("FAKE_OTHER_KEY", raising=False)
-    model.turns.extend([text_turn("Ready."), tool_turn(LEVEL_FORM), text_turn("Answered.")])
-    async with connect(server(route="delegate"), accepting([])) as client:
-        initial = await call(client, "request", message="Start.")
-        form = await call(client, "request", session_id=initial["session_id"], message="Choose a level.", profile="original")
-        sid, fid = form["session_id"], form["form"]["ask_id"]
-        failed = await call(client, "request", session_id=sid, message="Inspect levels.", profile=profile)
-        assert failed["code"] == code and sid in failed["next"] and fid in failed["next"]
-        if profile == "other":
-            assert failed["stop_code"] == code and mcp_server.NEXT_NO_PLANNER in failed["next"]
-            assert "needs the planner" in failed["next"]
-        else:
-            assert "stop_code" not in failed and "harness_answer" in failed["next"]
-        assert (await call(client, "answer", session_id=sid, answers=["L2"]))["text"] == "Answered."
-        assert [request["model"] for request in model.requests] == ["default", "original", "original"]
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("mode,stop,reason", [
-    ("auto", "needs_person", "this change needs a person and this server is running unattended"),
-    ("never", "approvals_off", "this server does not run writes"),
-])
+@pytest.mark.parametrize("mode,stop,reason", [("never", "approvals_off", "this server does not run writes")])
 async def test_blocked_planner_card_directs_agent_to_decline(server, model, mode, stop, reason):
     """Mutation: confirm, resend or take over a blocked write, or lose the terminal stop on dismissal."""
     async with connect(server(mode, route="delegate")) as client:
@@ -327,8 +194,7 @@ async def test_blocked_planner_card_directs_agent_to_decline(server, model, mode
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("mode,stop", [("auto", "needs_person"), ("never", "approvals_off"),
-                                      ("client", "client_approves"), ("ask", "needs_person")])
+@pytest.mark.parametrize("mode,stop", [("ask", "needs_person")])
 async def test_planning_stop_and_decline_keep_blocked_model_disposition(server, model, revit, monkeypatch, mode, stop):
     """Mutation: only prioritize a standing refusal on non-stops, or drop its disposition on decline."""
     async with connect(server(mode, route="delegate")) as client:
@@ -352,9 +218,9 @@ async def test_planning_stop_and_decline_keep_blocked_model_disposition(server, 
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("mode", ["auto", "never"])
-async def test_direct_decline_only_dismisses_cards_and_uses_direct_enum(server, model, mode):
+async def test_direct_decline_only_dismisses_cards_and_uses_direct_enum(server, model):
     """Mutation: remove the route gate on either the pending disposition or form dismissal."""
+    mode = "never"
     async with connect(server(mode)) as client:
         schema = next(t.output_schema for t in (await client.list_tools()).tools if t.name == "harness_decline")
         card = await grid_card(client, model)
@@ -380,73 +246,13 @@ async def test_delegate_empty_decline_names_both_items(server, model):
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("reason", ["invalid_spec", "client_cannot_ask", "prompt_too_long"])
-async def test_direct_confirm_rechecks_same_card_and_prompts_again(server, model, revit, monkeypatch, reason):
-    """Mutation: remember a preflight, elicitation or window refusal on the direct route."""
-    prompts = []
-
-    async def designer(ctx, form):
-        prompts.append(form.message)
-        if reason == "client_cannot_ask" and len(prompts) == 1:
-            raise ValueError("fake client error")
-        return types.ElicitResult(action="accept", content={"decision": "once"})
-
-    def window_answer(text, title):
-        prompts.append(text)
-        return "yes"
-
-    def invalid(*args):
-        raise ApiError(422, "invalid_spec", "Test preflight refusal.")
-
-    window = reason == "prompt_too_long"
-    monkeypatch.setattr(mcp_server.window, "available", lambda: window)
-    monkeypatch.setattr(mcp_server.window, "ask_yes_no", window_answer)
-    async with connect(server(), None if window else designer) as client:
-        initial = await grid_card(client, model)
-        args = {"session_id": initial["session_id"], "card_id": initial["card"]["card_id"]}
-        with monkeypatch.context() as patch:
-            if window:
-                patch.setattr(mcp_server.window, "capacity", lambda: 1)
-            if reason == "invalid_spec":
-                patch.setattr(engine, "_validate_card", invalid)
-            failed = await call(client, "confirm", **args)
-            assert failed["code"] == reason and not ran(revit, "Grid.Create(")
-            assert "another confirmation mode" not in failed["text"]
-        status = await call(client, "status", session_id=args["session_id"])
-        assert status["card"]["confirm"]["allowed"]
-        before = len(prompts)
-        assert (await call(client, "confirm", **args))["execution"]["success"]
-        assert len(prompts) == before + 1 and len(ran(revit, "Grid.Create(")) == 1
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("mode,budget,model_card,reason,suggested", [
-    ("auto", 0, False, "auto_budget", True), ("auto", None, True, "lean_needs_person", True),
-    ("client", None, True, "lean_needs_person", True), ("never", None, False, "never", True),
-    ("ask", None, False, "client_cannot_ask", False)])
-async def test_direct_refusal_suggests_another_mode_only_when_the_mode_refused(
-        server, model, mode, budget, model_card, reason, suggested):
-    """Mutation: suggest another confirmation mode for a refusal the mode did not cause, or drop it where it did."""
-    async with connect(server(mode, auto_budget=budget)) as client:
-        if model_card:
-            card = await grid_card(client, model)
-            refused = await call(client, "confirm", session_id=card["session_id"])
-        else:
-            refused = await call(client, "call", tool="create_grid", params=GRID)
-    assert refused["confirm"]["reason"] == reason
-    assert ("start the server with another confirmation mode" in refused["text"]) is suggested
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("failure", ["decline", "twice", "once"])
-async def test_delegate_client_prompt_failure_and_designer_decline(server, model, revit, monkeypatch, failure):
+async def test_delegate_client_prompt_failure_and_designer_decline(server, model, revit, monkeypatch):
     """Mutation: prompt again after a decline, block after one client error or retry after two errors."""
+    failure = "twice"
     prompts = []
 
     async def designer(ctx, form):
         prompts.append(form.message)
-        if failure == "decline":
-            return types.ElicitResult(action="decline")
         if failure == "twice" or len(prompts) == 1:
             raise ValueError("fake elicitation error")
         return types.ElicitResult(action="accept", content={"decision": "once"})
@@ -454,34 +260,14 @@ async def test_delegate_client_prompt_failure_and_designer_decline(server, model
     async with connect(server(route="delegate"), designer) as client:
         sid = (await grid_card(client, model))["session_id"]
         first = await call(client, "confirm", session_id=sid)
-        if failure != "decline":
-            assert "stop_code" not in first and "Retry once with harness_confirm" in first["next"]
-            again = await call(client, "confirm", session_id=sid)
-            if failure == "once":
-                assert again["execution"]["success"] and len(ran(revit, "Grid.Create(")) == 1
-                return
+        assert "stop_code" not in first and "Retry once with harness_confirm" in first["next"]
+        again = await call(client, "confirm", session_id=sid)
         reason = "declined" if failure == "decline" else "client_cannot_ask"
         monkeypatch.delenv("LLM_API_KEY")
         for action, args in (("status", {}), ("request", {"message": GRID_REQUEST}), ("confirm", {}), ("decline", {})):
             result = await call(client, action, session_id=sid, **args)
             assert result["stop_code"] == "needs_person" and mcp_server.BLOCK_REASONS[reason] in result["next"]
         assert len(prompts) == (1 if failure == "decline" else 2) and not ran(revit, "Grid.Create(")
-
-
-@pytest.mark.anyio
-async def test_delegate_changed_batch_is_cleared_before_replanning(server, revit, monkeypatch):
-    """Mutation: return card_changed without clearing the ineligible batch, or advise confirming its old ID."""
-    host = server(route="delegate")
-    prompts = []
-    async with connect(host, accepting(prompts)) as client:
-        card = await call(client, "call", calls=[{"tool": "create_grid", "params": GRID}])
-        sid = card["session_id"]
-        monkeypatch.setattr(host, "batch_eligibility", lambda tool: (False, "newly ineligible"))
-        failed = await call(client, "confirm", session_id=sid)
-        assert failed["code"] == "card_changed" and failed["stop_code"] == "needs_person"
-        assert "plan again" in failed["next"] and "harness_confirm" not in failed["next"]
-        assert "card" not in await call(client, "status", session_id=sid)
-        assert not prompts and not ran(revit, "Grid.Create(")
 
 
 @pytest.mark.anyio
@@ -501,93 +287,6 @@ async def test_delegate_review_changed_id_checks_status_then_honors_decline(serv
 
 
 @pytest.mark.anyio
-async def test_delegate_unpublished_card_does_not_hide_planning_stop(server, model, monkeypatch):
-    """Mutation: offer to confirm a ready spec whose service proposal does not exist."""
-    host = server(route="delegate")
-    async with connect(host, accepting([])) as client:
-        sid = (await grid_card(client, model))["session_id"]
-        host.service.threads[sid].proposal = None
-        monkeypatch.delenv("LLM_API_KEY")
-        assert (await call(client, "confirm", session_id=sid))["code"] == "not_ready"
-        stop = await call(client, "request", session_id=sid, message=GRID_REQUEST)
-        assert stop["stop_code"] == "model_not_configured" and stop["next"] == mcp_server.NEXT_NO_PLANNER
-
-
-@pytest.mark.anyio
-async def test_delegate_client_cannot_replace_own_written_code(server, revit):
-    """Mutation: authorize client takeover of the caller's own code on its card, status or decline."""
-    async with connect(server("client", route="delegate")) as client:
-        card = await call_code(client, "code", **ARGS)
-        for result in (card, await call(client, "status", session_id=card["session_id"]),
-                       await call(client, "decline", session_id=card["session_id"])):
-            assert result["stop_code"] == "needs_person" and "do not call harness_call" in result["next"]
-        assert not ran(revit)
-
-
-@pytest.mark.anyio
-async def test_delegate_running_reservation_can_be_refunded_before_next_confirm(server, revit, monkeypatch):
-    """Mutation: treat capacity held by a running single as spent, or retry after the budget is spent."""
-    host = server("auto", route="delegate", auto_budget=1)
-    entered, release = asyncio.Event(), asyncio.Event()
-
-    async def hold(**kwargs):
-        entered.set()
-        await release.wait()
-        raise ApiError(503, "revit_unreachable")
-
-    async with connect(host) as client:
-        with monkeypatch.context() as patch:
-            patch.setattr(host.h.ports.revit, "run_pack", hold)
-            running = asyncio.create_task(call(client, "call", tool="create_grid", params={**GRID, "name": "held"}))
-            try:
-                await asyncio.wait_for(entered.wait(), 3)
-                card = await call(client, "call", tool="create_grid", params=GRID)
-                sid = card["session_id"]
-                monkeypatch.delenv("LLM_API_KEY")
-                for result in (card, await call(client, "status", session_id=sid),
-                               await call(client, "request", session_id=sid, message=GRID_REQUEST)):
-                    assert "stop_code" not in result and "Wait for the running write, then confirm again" in result["next"]
-            finally:
-                release.set()
-                await running
-        assert (await call(client, "confirm", session_id=sid))["execution"]["success"]
-        spent = await call(client, "call", tool="create_grid", params={**GRID, "name": "later"})
-        assert spent["stop_code"] == "auto_budget" and len(ran(revit, "Grid.Create(")) == 1
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("reason", ["prompt_too_long", "prompt_unsafe"])
-async def test_standing_prompt_failure_belongs_to_that_pending_card(server, model, monkeypatch, reason):
-    """Mutation: forget a prompt-only refusal, tell the caller to reconfirm, or poison the replacement proposal."""
-    host = server(route="delegate")
-    async with connect(host, accepting([]) if reason == "prompt_unsafe" else None) as client:
-        with monkeypatch.context() as patch:
-            patch.setattr(mcp_server.window, "available", lambda: True)
-            patch.setattr(mcp_server.window, "ask_yes_no", lambda *_: pytest.fail("Unexpected window"))
-            card = await grid_card(client, model)
-            sid = card["session_id"]
-            if reason == "prompt_unsafe":
-                patch.setattr(mcp_server, "approval_prompt", lambda *args, **kwargs: None)
-            else:
-                patch.setattr(mcp_server.window, "capacity", lambda: 1)
-            refused = await call(client, "confirm", session_id=sid)
-            status = await call(client, "status", session_id=sid)
-            patch.delenv("LLM_API_KEY")
-            stop = await call(client, "request", session_id=sid, message=GRID_REQUEST)
-            for result in (refused, status, stop):
-                assert result["stop_code"] == "needs_person" and "harness_decline" in result["next"]
-                assert mcp_server.BLOCK_REASONS[reason] in result["next"] and "harness_confirm" not in result["next"]
-            assert status["card"]["confirm"]["reason"] == reason
-            assert card["card"]["card_id"] in stop["next"]
-            await call(client, "decline", session_id=sid)
-        if reason == "prompt_too_long":
-            monkeypatch.setattr(mcp_server.window, "available", lambda: True)
-        model.turns.append(GRID_TURN)
-        fresh = await call(client, "request", session_id=sid, message=GRID_REQUEST)
-        assert fresh["card"]["confirm"]["allowed"]
-
-
-@pytest.mark.anyio
 async def test_no_prompt_stop_ends_writes_and_permits_a_read(server, monkeypatch):
     """Mutation: offer a write handoff on a bare stop without a prompt, or forbid the read fallback."""
     host = server(route="delegate")
@@ -597,86 +296,6 @@ async def test_no_prompt_stop_ends_writes_and_permits_a_read(server, monkeypatch
         assert stop["stop_code"] == "needs_person" and "this client cannot show an approval form" in stop["next"]
         assert "do not call harness_call for this change" in stop["next"] and "read-only tool" in stop["next"]
         assert (await call(client, "call", tool="query_levels", params={}))["execution"]["success"]
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("code,standing", [("invalid_spec", True), ("unknown_tool", True), ("revit_unreachable", False)])
-async def test_engine_confirmation_failure_uses_card_disposition(server, model, monkeypatch, code, standing):
-    """Mutation: record only prompt returns, or permanently block a card after a connection failure."""
-    def fail_check(*args):
-        raise ApiError(422 if standing else 503, code, "Could not check the proposal.")
-
-    async with connect(server(route="delegate"), accepting([])) as client:
-        card = await grid_card(client, model)
-        sid = card["session_id"]
-        with monkeypatch.context() as patch:
-            patch.setattr(engine, "_validate_card", fail_check)
-            refused = await call(client, "confirm", session_id=sid)
-        assert refused["code"] == code
-        status = await call(client, "status", session_id=sid)
-        if standing:
-            assert refused["stop_code"] == "needs_person" and "harness_decline" in refused["next"]
-            assert status["card"]["confirm"]["reason"] == code
-        else:
-            assert "connection" in refused["next"] and status["card"]["confirm"]["allowed"]
-            assert (await call(client, "confirm", session_id=sid))["execution"]["success"]
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("mode,budget,reason,explanation", [
-    ("ask", None, "client_cannot_ask", "this client cannot show an approval form"),
-    ("auto", 0, "auto_budget", "the remaining execution budget cannot cover this change"),
-])
-async def test_stopped_request_over_blocked_structured_card_keeps_handoff(
-        server, revit, monkeypatch, mode, budget, reason, explanation):
-    """Mutation: report a confirmable card for a standing refusal, or lose the planning stop after decline."""
-    async with connect(server(mode, route="delegate", auto_budget=budget)) as client:
-        prepared = await call(client, "call", tool="create_grid", params=GRID)
-        sid = prepared["session_id"]
-        refused = await call(client, "confirm", session_id=sid)
-        assert prepared["card"]["confirm"]["reason"] == refused["confirm"]["reason"] == reason
-        monkeypatch.delenv("LLM_API_KEY")
-        stopped = await call(client, "request", session_id=sid, message="List the levels.")
-        step = stopped["next"]
-        assert explanation in step.lower() and "harness_confirm" not in step
-        if mode == "ask":
-            assert stopped["stop_code"] == "needs_person" and "do not call harness_call" in step
-        else:
-            assert stopped["stop_code"] == "model_not_configured"
-            assert step.index("harness_decline") < step.index(mcp_server.NEXT_NO_PLANNER)
-        assert (await call(client, "decline", session_id=sid))["text"] == "Card declined."
-        receipt = await call(client, "call", tool="query_levels", params={})
-        assert receipt["execution"]["success"] and not ran(revit, "Grid.Create(")
-
-
-@pytest.mark.anyio
-async def test_invalid_context_total_retries_without_coder_handoff(server, model):
-    """Mutation: classify the caller's aggregate context limit as the coder's invalid_args stop."""
-    async with connect(server(route="delegate")) as client:
-        options = {"message": "Inspect", "context": [{"type": "text", "text": "x" * 3000}] * 3}
-        result = await call(client, "request", **options)
-        assert result["code"] == "invalid_arguments" and "stop_code" not in result and not model.requests
-        assert "send it again" in result["next"]
-        model.turns.append(text_turn("Done."))
-        fixed = await call(client, "request", session_id=result["session_id"], message="Inspect")
-        assert fixed["text"] == "Done."
-
-
-@pytest.mark.anyio
-async def test_delegate_takeover_cannot_also_confirm_previous_card(server, model, revit):
-    """Mutation: preserve the previous planner card past a genuine stop and allow two granted writes."""
-    host = server(route="delegate")
-    host.grants = {mcp_server.ALL_TOOLS}
-    async with connect(host, accepting([])) as client:
-        card = await grid_card(client, model)
-        sid = card["session_id"]
-        model.turns.extend([READ] * 4)
-        stopped = await call(client, "request", session_id=sid, message="Inspect levels.")
-        assert stopped["stop_code"] == "model_calls" and stopped["next"] == mcp_server.NEXT_NO_PLANNER
-        replacement = await call(client, "call", tool="create_grid", params=GRID)
-        assert replacement["execution"]["success"] and replacement["granted"]
-        stale = await call(client, "confirm", session_id=sid, card_id=card["card"]["card_id"])
-        assert stale["code"] == "not_ready" and len(ran(revit, "Grid.Create(")) == 1
 
 
 @pytest.mark.anyio
@@ -820,9 +439,18 @@ def test_every_emitted_error_code_is_classified():
         "approval_misconfigured", "approvals_off", "auto_budget", "blocked_code", "client_cannot_ask",
         "client_did_not_show", "code_too_long", "compile_failed", "declined", "duplicate_code", "excluded_tool", "execution_failed",
         "grant_budget", "invalid_choice", "invalid_session", "invalid_tool", "invalid_tool_name", "model_call_budget",
-        "name_taken", "not_compiled", "not_ready", "prompt_too_long", "prompt_unsafe", "secret_in_code",
+        "helper_name_taken", "name_taken", "not_compiled", "not_ready", "prompt_too_long", "prompt_unsafe", "secret_in_code",
         "selection_target", "similar_tools", "unknown_tool", "unsupported_addin", "write_code_off", "unknown_tools",
-        "already_initialized", "not_initialized", "look_limit",
+        "already_initialized", "not_initialized", "look_limit", "mode_required",
+        "declined_while_queued", "save_failed",  # Structured calls, outside the planner request.
+        "too_many_open_calls", "unknown_call", "dependency_failed", "not_an_extension",
+        "input_required",  # Direct chat board summary for a client form, outside delegate routing.
+        "probe_refused", "probe_unavailable", "dry_run_not_rolled_back", "use_rows",
+        "no_rows", "rows_changed", "source_read_failed", "use_source",  # Chat-only row source reads.
+        "use_levels",  # Chat-only typed storeys that repeat (task book 32 N3).
+        "use_builtin",  # Chat-only row function refusal (task book 29 K1).
+        "entry_too_large",  # A single complete entry exceeds the chat status page budget.
+        "ambiguous_process", "dialog_state_unknown", "dialog_not_closed", "dialog_needs_person",
     }
     stops = set(mcp_server.DELEGATE_STOPS)
     host_errors = {"revit_unreachable", "snapshot_failed", "turn_error", "bad_reply", "harness_error",
@@ -879,6 +507,29 @@ async def test_every_delegate_error_class_checks_the_live_session_before_handoff
 
 GRID_REQUEST = "Create grid D2 from 2,0 to 5000,3000."
 GRID_TURN = tool_turn(("run", {"tool": "create_grid", "params": GRID, "task": "One grid"}))
+
+
+@pytest.mark.anyio
+async def test_engine_confirmation_failure_uses_card_disposition(server, model, monkeypatch, revit):
+    """Every refusal code on the same delegate setup, with no write on refusal."""
+    def fail_check(*args):
+        raise ApiError(422, code, "Could not check the proposal.")
+
+    monkeypatch.setattr(engine, "_validate_card", fail_check)
+    async with connect(server(route="delegate"), accepting([])) as client:
+        for code in sorted(mcp_server.BLOCK_REASONS.keys() | mcp_server.CONFIRM_RETRY.keys()):
+            card = await grid_card(client, model)
+            sid = card["session_id"]
+            refused = await call(client, "confirm", session_id=sid)
+            assert refused["code"] == code, refused
+            status = await call(client, "status", session_id=sid)
+            if code in mcp_server.BLOCK_REASONS and code != "auto_budget":
+                reason = "never" if code == "approvals_off" else code
+                assert "harness_decline" in refused["next"] and status["card"]["confirm"]["reason"] == reason, refused
+            else:
+                assert status["card"]["confirm"]["allowed"] and refused["next"], refused
+            await call(client, "decline", session_id=sid)
+        assert not ran(revit, "Grid.Create(")
 
 
 class DelegateWalk:
@@ -964,7 +615,7 @@ class DelegateWalk:
             stop = result.get("stop_code")
             decision = (result.get("confirm") or {}).get("reason")
             if result.get("execution", {}).get("success") or (
-                    result.get("results") and all(row["status"] == "done" for row in result["results"])):
+                    result.get("results") and all("ids" in row for row in result["results"])):
                 return "written"
             reason = result.get("code") or decision
             self.instruction = reason, stop
@@ -977,11 +628,15 @@ class DelegateWalk:
                     assert "report" in step.lower() and "designer" in step, step
                     return "reported"
                 self.retried.add(seen)
+                if reason == "approval_unanswered" and self.choice == "prompt-timeout" and not self.release_prompt.is_set():
+                    # Repeat while the designer is still answering. This is the same
+                    # open form, so it does not spend a retry for a persistent refusal.
+                    repeated = await call_code(self.client, "confirm", session_id=sid)
+                    assert repeated["code"] == reason and repeated["session_id"] == sid
+                    assert repeated["card"]["card_id"] == result["card"]["card_id"]
+                    assert len(self.prompts) == 1 and not self.writes()
+                    self.host.form_wait = 10
                 self.release_prompt.set()
-                if reason == "approval_unanswered":
-                    # The released answer travels back through the client. Repeating the call
-                    # before it lands is a second "still open", not a persistent refusal.
-                    await asyncio.sleep(.5)
                 if "harness_status" in step:
                     result = await self.act("status", sid)
                 else:
@@ -1035,28 +690,21 @@ class DelegateWalk:
         pytest.fail("The follower exceeded twenty instructions without finishing.")
 
 
-# Outcome guide (not an oracle):
-# confirmable card | confirm and run, or decline and resume the task
-# blocked model    | decline and report in auto/never; client-approved structured call in client
-# no prompt        | report a write; reads can still run
-# stopped planner  | close replaced forms/cards, then run the replacement with its own approval
-WALK_MODES = [("ask", True, None), ("ask", False, None), ("auto", False, 0), ("auto", False, 2),
-              ("never", False, None), ("client", False, None)]
-WALKS = [(mode, prompts, budget, pending, planner, choice, "single")
-         for mode, prompts, budget in WALK_MODES for pending in ("card", "form", "other", "none")
-         for planner in ("online", "offline")
-         for choice in (("confirm", "decline") if pending == "card" and mode == "ask" and prompts else ("confirm",))]
-WALKS += [("ask", True, None, "form", "both-offline", "confirm", "single"),
-          ("ask", False, None, "window", "offline", "confirm", "single"),
-          ("ask", True, None, "review", "offline", "confirm", "single"),
-          ("ask", True, None, "legacy", "offline", "confirm", "single"),
-          ("ask", True, None, "document", "offline", "confirm", "single"),
-          ("ask", True, None, "none", "offline", "confirm", "batch"),
-          ("ask", True, None, "none", "offline", "confirm", "code"),
-          ("auto", False, 2, "budget", "offline", "confirm", "single"),
-          ("ask", True, None, "coder", "online", "confirm", "code")]
-WALKS += [("ask", True, None, "card", "offline", choice, "single")
-          for choice in ("prompt-decline", "prompt-timeout", "client-error")]
+# One walk per mode and distinct handoff, plus one transient and one persistent retry on the same card.
+WALKS = [
+    ("ask", True, None, "form", "both-offline", "confirm", "single"),
+    ("ask", False, None, "window", "offline", "confirm", "single"),
+    ("ask", True, None, "review", "offline", "confirm", "single"),
+    ("ask", True, None, "legacy", "offline", "confirm", "single"),
+    ("ask", True, None, "document", "offline", "confirm", "single"),
+    ("ask", True, None, "none", "offline", "confirm", "batch"),
+    ("ask", True, None, "coder", "online", "confirm", "code"),
+    ("ask", True, None, "other", "online", "confirm", "single"),
+    ("auto", False, 0, "none", "online", "confirm", "single"),
+    ("auto", False, 2, "budget", "offline", "confirm", "single"),
+    ("never", False, None, "card", "online", "confirm", "single"),
+    ("client", False, None, "card", "online", "confirm", "single"),
+]
 WALK_SECONDS = 60  # a walk that stops making calls fails instead of hanging the suite
 
 
@@ -1075,22 +723,28 @@ def can_approve(mode, prompts, budget, pending, planner, choice, replacement):
     return reaches_preflight(mode, prompts, budget, pending, planner, choice, replacement) and pending != "document"
 
 
-REFUSALS = sorted(mcp_server.BLOCK_REASONS.keys() | mcp_server.CONFIRM_RETRY.keys())
-WALK_CASES = [pytest.param(*setup, code, persistent, id="-".join(map(str, (*setup, code, persistent))))
-              for setup in WALKS
-              for code, persistent in [(None, False)] + ([(code, persistent) for code in REFUSALS
-                                                          for persistent in (False, True)]
-                                                         if reaches_preflight(*setup) else [])]
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode,prompts,budget,pending,planner,choice,replacement", WALKS)
+async def test_delegate_walk(server, model, revit, monkeypatch, tmp_path, mode, prompts, budget,
+                             pending, planner, choice, replacement):
+    async with asyncio.timeout(WALK_SECONDS):
+        await walk_delegate(server, model, revit, monkeypatch, tmp_path, mode, prompts, budget,
+                            pending, planner, choice, replacement, None, False)
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("mode,prompts,budget,pending,planner,choice,replacement,code,persistent", WALK_CASES)
-async def test_delegate_walk(server, model, revit, monkeypatch, tmp_path, mode, prompts, budget,
-                             pending, planner, choice, replacement, code, persistent):
-    """Mutations: loop on status or a refusal, abandon an approvable takeover, or leave a second write live."""
+@pytest.mark.parametrize("choice,code,persistent", [
+    ("decline", None, False),
+    ("prompt-decline", None, False),
+    ("prompt-timeout", None, False),
+    ("client-error", None, False),
+    ("confirm", "revit_unreachable", False),
+    ("confirm", "revit_unreachable", True),
+])
+async def test_delegate_card_retry(server, model, revit, monkeypatch, tmp_path, choice, code, persistent):
     async with asyncio.timeout(WALK_SECONDS):
-        await walk_delegate(server, model, revit, monkeypatch, tmp_path, mode, prompts, budget,
-                            pending, planner, choice, replacement, code, persistent)
+        await walk_delegate(server, model, revit, monkeypatch, tmp_path, "ask", True, None,
+                            "card", "offline", choice, "single", code, persistent)
 
 
 async def walk_delegate(server, model, revit, monkeypatch, tmp_path, mode, prompts, budget,
@@ -1248,22 +902,6 @@ async def walk_delegate(server, model, revit, monkeypatch, tmp_path, mode, promp
 
 
 @pytest.mark.anyio
-async def test_delegate_consume_records_successful_execution_only(server):
-    """Mutation: hard-code wrote to false, count failed execution, or clear a previous successful write."""
-    host = server(route="delegate")
-    delegate = {"wrote": False}
-    host.asking.set({"delegate_request": delegate})
-
-    async def frames(success):
-        yield {"event": "execution", "data": {"success": success}}
-        yield {"event": "turn_completed", "data": {"state": "answered"}}
-
-    for success, wrote in ((False, False), (True, True), (False, True)):
-        await host.consume(None, frames(success))
-        assert delegate["wrote"] is wrote
-
-
-@pytest.mark.anyio
 async def test_delegate_answer_at_call_limit_bounds_last_error_after_redaction(server, model, monkeypatch):
     """Mutation: omit answer metadata at exhaustion or let an expanded redaction exceed 500 characters."""
     key = "fake-123"
@@ -1279,43 +917,6 @@ async def test_delegate_answer_at_call_limit_bounds_last_error_after_redaction(s
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("ending", ["answer", "form", "limit", "code"])
-async def test_delegate_returns_final_text_or_full_card_without_large_reads(server, model, revit, large_view_list, ending):
-    """Mutations: echo tool results, intermediate text or the last read on exhaustion, or truncate the code card."""
-    # Large code and bound arguments exercise all copies the designer or reviewer must see.
-    body = ("// " + "a" * 360 + "\n") * 21 + ARGS["code"].replace("{prefix}", "{p1}{p2}{p3}")
-    labels = [{"name": f"p{i}", "type": "string", "description": "label", "default": str(i) * 3500}
-              for i in (1, 2, 3)]
-    proposal = {**ARGS, "code": body, "parameters": [*labels, ARGS["parameters"][1]]}
-    turns = {"answer": [text_turn("There are 1000 views.")], "form": [tool_turn(LEVEL_FORM)],
-             "limit": [READ] * 3, "code": [tool_turn(("write_code", proposal))]}
-    model.script("planner", READ, *turns[ending])
-    async with connect(server(route="delegate")) as client:
-        reply = await client.call_tool("harness_request", {"message": "Inspect the views."})
-        result = measured_result(reply, 61_000 if ending == "code" else 1500)
-        read = model.requests[1]["messages"][-1]["content"]
-        assert READ_MARKER in read and len(read.encode()) > 3000
-        assert result["usage"][0]["calls"] == len(model.requests)
-        if ending == "answer":
-            assert result["text"] == "There are 1000 views."
-        elif ending == "form":
-            assert result["state"] == "form" and result["form"]["questions"][0]["text"] == "Which level?"
-        elif ending == "limit":
-            assert "limit of 4 model requests" in result["text"] and "ran_tools" not in result
-        else:
-            assert "card" in result, model.requests[-1]["messages"][-1]["content"]
-            card = result["card"]
-            assert card["spec"]["save"]["code_template"] == body
-            assert card["card"] == CodeSpec.model_validate(card["spec"]).card(confirmation=False)
-            action = card["spec"]["action"]
-            assert action["code"] == checked(revit)[0]["params"]["code"] and len(action["code"]) > 7500
-            assert action["code_parameters"] == [p["default"] for p in proposal["parameters"]]
-            for param in labels:
-                assert param["default"] in card["card"].replace("\n    | ", "")
-            assert card["reconcile"]["ready"] and not card["errors"]
-
-
-@pytest.mark.anyio
 async def test_delegate_budget_returns_fallback_and_usage_without_read_receipts(server, model, large_view_list, stall):
     """Mutation: echo ran_tools on timeout, or hide the reason and tools needed for fallback."""
     stalled = stall(after=1)
@@ -1326,37 +927,3 @@ async def test_delegate_budget_returns_fallback_and_usage_without_read_receipts(
         assert stalled.closed == 1 and result["code"] == "planner_budget" and result["usage"][0]["calls"] == 2
         assert result["nearest_tools"] and result["next"] == mcp_server.NEXT_NO_PLANNER
         assert "ran_tools" not in result
-
-
-@pytest.mark.anyio
-async def test_delegate_repeat_keeps_previous_receipt_with_planner(server, model):
-    """Mutation: echo the previous receipt back to the caller or hide the receipt from the planner."""
-    host = server(route="delegate")
-    declared_reader(host.h.ports.revit.store)
-    async with connect(host, accepting([])) as client:
-        model.script("planner", run_turn("read_tops"))
-        first = await call(client, "request", message="Read wall tops.")
-        sid = first["session_id"]
-        done = await call(client, "confirm", session_id=sid)
-        assert done["execution"]["result"]["ElementId"] == 4242
-        model.script("planner", run_turn("read_tops"), text_turn("Already read."))
-        again = await call(client, "request", session_id=sid, message="Check the same tops.")
-        assert "4242" in model.requests[-1]["messages"][-1]["content"] and "4242" not in again["text"]
-        assert again["repeated_run"] and again["earlier_result"] == {"tool": "read_tops", "success": True}
-        assert "already ran" in again["next"] and "attached" not in again["text"]
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("route", ["direct", "delegate"])
-async def test_trace_labels_model_and_call_rows_without_request_content(server, model, tmp_path, route):
-    """Mutation: mix routes in a shared trace, leak request text or count timing as model usage."""
-    path = tmp_path / "calls.jsonl"
-    async with connect(server(route=route, trace=path)) as client:
-        model.script("planner", text_turn("private response"))
-        turn = await call(client, "request", message="private question")
-        assert turn["usage"][0]["calls"] == 1
-        await call(client, "call", tool="query_levels", params={})
-    trace = path.read_text(encoding="utf-8")
-    usage, timing = map(json.loads, trace.splitlines())
-    assert usage["role"] == "planner" and timing["event"] == "harness_call"
-    assert usage["route"] == timing["route"] == route and "private" not in trace

@@ -1,0 +1,32 @@
+name: TopsNotAtALevel
+version: 1
+signature: "List<ElementId> TopsNotAtALevel(Document d, ICollection<ElementId> ids)"
+summary: "Find walls and columns with nonzero top offsets and walls without a top constraint."
+returns: "Distinct wall and column ids to fix or report."
+units: "Top offsets are checked in internal feet."
+tags: [storey, copy, level, top, offset, constraint, wall, column]
+applies_when: ["Check the tops of copied walls and columns on the highest storey"]
+not_for: ["adjusting constraints"]
+needs: []
+revit: 2024
+body: |-
+  List<ElementId> TopsNotAtALevel(Document d, ICollection<ElementId> ids)
+  {
+    var result = new List<ElementId>();
+    foreach (var id in ids.Distinct())
+    {
+      var e = d.GetElement(id);
+      if (e?.Category == null) continue;
+      var category = (BuiltInCategory)e.Category.Id.Value;
+      bool wall = category == BuiltInCategory.OST_Walls;
+      if (!wall && category != BuiltInCategory.OST_Columns && category != BuiltInCategory.OST_StructuralColumns) continue;
+      var offset = e.get_Parameter(wall ? BuiltInParameter.WALL_TOP_OFFSET : BuiltInParameter.FAMILY_TOP_LEVEL_OFFSET_PARAM);
+      if ((offset?.AsDouble() ?? 0) != 0 ||
+          (wall && (e.get_Parameter(BuiltInParameter.WALL_HEIGHT_TYPE)?.AsElementId()?.Value ?? -1) <= 0))
+        result.Add(id);
+    }
+    return result;
+  }
+example: |-
+  var check = TopsNotAtALevel(document, copied);
+  return check.Select(id => id.Value).ToList();

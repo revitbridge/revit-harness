@@ -1,0 +1,52 @@
+name: CopyToLevel
+version: 1
+signature: "List<ElementId> CopyToLevel(Document d, ICollection<ElementId> ids, Level from, Level to)"
+summary: "Copy a storey to another existing level in one call: Revit sets each copy's base to the target level and its top constraint to the level one storey above with offset 0, keeps doors and windows on their copied walls and openings on their copied floor, and keeps rooms enclosed with new numbers."
+returns: "All new element ids returned by Revit, including copied dependants. On the highest level a top constraint becomes the target level with a top offset; find those with TopsNotAtALevel."
+units: "The elevation difference is in internal feet."
+tags: [copy, storey, level, duplicate, translate]
+applies_when: ["Repeat checked storey contents at a different elevation"]
+not_for: ["copy between documents", "levels, grids or views"]
+needs: []
+revit: 2024
+body: |-
+  List<ElementId> CopyToLevel(Document d, ICollection<ElementId> ids, Level from, Level to)
+  {
+    if (ids.Count == 0) throw new InvalidOperationException("There are no elements to copy.");
+    if (from == null || to == null || !from.Document.Equals(d) || !to.Document.Equals(d) ||
+        !(d.GetElement(from.Id) is Level) || !(d.GetElement(to.Id) is Level))
+      throw new InvalidOperationException("Both levels must belong to this document.");
+    double dz = to.ProjectElevation - from.ProjectElevation;
+    if (dz == 0) throw new InvalidOperationException("The levels have the same elevation.");
+    foreach (var id in ids)
+    {
+      var e = d.GetElement(id);
+      var category = (BuiltInCategory?)e?.Category?.Id.Value;
+      if (e is Level || e is Grid || e is View || category == BuiltInCategory.OST_Levels ||
+          category == BuiltInCategory.OST_Grids || category == BuiltInCategory.OST_Views)
+        throw new InvalidOperationException("Levels, grids and views cannot be copied.");
+    }
+    var copies = ElementTransformUtils.CopyElements(d, ids, new XYZ(0, 0, dz)).ToList();
+    d.Regenerate();
+    int wrong = 0;
+    var constraints = new[] { BuiltInParameter.FAMILY_BASE_LEVEL_PARAM, BuiltInParameter.WALL_BASE_CONSTRAINT,
+      BuiltInParameter.INSTANCE_REFERENCE_LEVEL_PARAM, BuiltInParameter.ROOF_BASE_LEVEL_PARAM };
+    foreach (var id in copies)
+    {
+      var e = d.GetElement(id) ?? throw new InvalidOperationException("A copied element could not be found.");
+      var owner = e.LevelId;
+      foreach (var constraint in constraints)
+      {
+        var level = e.get_Parameter(constraint)?.AsElementId();
+        if (level == null || level == ElementId.InvalidElementId) continue;
+        owner = level;
+        break;
+      }
+      if (owner != null && owner != ElementId.InvalidElementId && owner != to.Id) wrong++;
+    }
+    if (wrong != 0) throw new InvalidOperationException(wrong + " copied elements are not on level " + to.Name + ".");
+    return copies;
+  }
+example: |-
+  var copied = CopyToLevel(document, ids, lower, upper);
+  return copied.Select(id => id.Value).ToList();

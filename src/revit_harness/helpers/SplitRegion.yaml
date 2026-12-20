@@ -1,0 +1,99 @@
+name: SplitRegion
+version: 1
+group: regions
+signature: "(List<List<CurveLoop>> pieces, List<int> inRegion) SplitRegion(IEnumerable<CurveLoop> region, IEnumerable<Curve> cuts = null, IEnumerable<IEnumerable<CurveLoop>> regions = null, double tolMm = 1, XYZ normal = null)"
+summary: "Split a planar region with holes into pieces along cutting lines and arcs or by other regions, keeping arcs and leaving a cut that ends inside the region as an uncut slit."
+returns: "Pieces as loop lists (outer counterclockwise, holes clockwise about the normal), and for each piece the zero-based index of the cutting region it lies in, or -1. Regions cut first, then lines and arcs in order. A cut splits only where it crosses: pieces still joined around a cut's end stay one piece, so a partial cut changes nothing. Cuts are projected onto the region's plane."
+units: "Native curves in feet. Tolerance in mm for edges lying on a cut. The normal defaults to +Z."
+tags: [split, cut, divide, region, pieces, partition, line, arc, slab, room, zones]
+applies_when: ["Split a slab or room outline by lines", "Divide a region by other regions into pieces"]
+not_for: ["splitting a single curve"]
+needs: [Ft, LoopIslands, RegionBoolean]
+body: |-
+  (List<List<CurveLoop>> pieces, List<int> inRegion) SplitRegion(IEnumerable<CurveLoop> region, IEnumerable<Curve> cuts = null, IEnumerable<IEnumerable<CurveLoop>> regions = null, double tolMm = 1, XYZ normal = null)
+  {
+    var start = region?.ToList();
+    if (start == null || start.Count == 0 || !(tolMm > 0) || double.IsInfinity(tolMm)) throw new ArgumentException("SplitRegion: supply a region and a positive finite tolerance in mm.");
+    var n = (normal ?? XYZ.BasisZ).Normalize();
+    double tol = Ft(tolMm), full = 2 * Math.PI;
+    var none = new List<CurveLoop>();
+    List<List<CurveLoop>> Parts(List<CurveLoop> r) => r.Count == 0 ? new List<List<CurveLoop>>()
+        : LoopIslands(r, n).Select(i => new[] { i.outer }.Concat(i.holes).ToList()).ToList();
+    var pieces = Parts(RegionBoolean(start, none, "union", n)).Select(p => (loops: p, of: -1)).ToList();
+    int r0 = 0;
+    foreach (var cutter in regions ?? new List<IEnumerable<CurveLoop>>())
+    {
+        var c = cutter.ToList();
+        pieces = pieces.SelectMany(p => Parts(RegionBoolean(p.loops, c, "intersect", n)).Select(q => (q, r0))
+            .Concat(Parts(RegionBoolean(p.loops, c, "difference", n)).Select(q => (q, p.of)))).ToList();
+        r0++;
+    }
+    var o = start[0].First().GetEndPoint(0);
+    XYZ Flat(XYZ p) => p - n * (p - o).DotProduct(n);
+    double reach = start.SelectMany(l => l.SelectMany(c => c.Tessellate())).Max(p => p.DistanceTo(o));
+    int k = 0;
+    foreach (var cut in cuts ?? new List<Curve>())
+    {
+        k++;
+        if (!(cut is Line || cut is Arc) || !cut.IsBound) throw new ArgumentException($"SplitRegion: cut {k} is not a bounded line or arc.");
+        XYZ a = Flat(cut.GetEndPoint(0)), b = Flat(cut.GetEndPoint(1));
+        var arc = cut as Arc;
+        if (arc != null && arc.Normal.CrossProduct(n).GetLength() > 1e-9) throw new ArgumentException($"SplitRegion: arc cut {k} is not parallel to the region's plane.");
+        if (arc == null && a.DistanceTo(b) <= tol) throw new ArgumentException($"SplitRegion: cut {k} is shorter than the tolerance once projected.");
+        // One side of the cut's line or circle: a large half-plane rectangle, or the full disk.
+        XYZ m = arc != null ? Flat(arc.Center) : a, d = arc != null ? null : (b - a).Normalize(), s = d == null ? null : n.CrossProduct(d);
+        double r = arc?.Radius ?? 0, sweep = arc != null ? cut.Length : a.DistanceTo(b), sign = arc != null ? Math.Sign(arc.Normal.DotProduct(n)) : 1;
+        double big = 4 * (reach + a.DistanceTo(o) + b.DistanceTo(o)) + 10;
+        CurveLoop side;
+        if (arc != null)
+        {
+            XYZ u = (a - m).Normalize(), v = n.CrossProduct(u);
+            side = CurveLoop.Create(new List<Curve> { Arc.Create(m + u * r, m - u * r, m + v * r), Arc.Create(m - u * r, m + u * r, m - v * r) });
+        }
+        else side = CurveLoop.Create(new List<Curve> { Line.CreateBound(a - d * big, a + d * big), Line.CreateBound(a + d * big, a + d * big + s * big),
+            Line.CreateBound(a + d * big + s * big, a - d * big + s * big), Line.CreateBound(a - d * big + s * big, a - d * big) });
+        var sideList = new List<CurveLoop> { side };
+        // Position along the cut's carrier: distance along the line, or arc length from the cut's start in its direction.
+        double At(XYZ p)
+        {
+            if (arc == null) return (p - a).DotProduct(d);
+            XYZ u = (a - m).Normalize(), w = Flat(p) - m;
+            double t = sign * Math.Atan2(n.CrossProduct(u).DotProduct(w), u.DotProduct(w));
+            return (t < -1e-9 ? t + full : Math.Max(t, 0)) * r;
+        }
+        bool OnCarrier(Curve c) => arc == null ? c is Line && new[] { c.GetEndPoint(0), c.GetEndPoint(1) }.All(p => (Flat(p) - a).CrossProduct(d).GetLength() <= tol)
+            : c is Arc e && Flat(e.Center).DistanceTo(m) <= tol && Math.Abs(e.Radius - r) <= tol;
+        List<(double s, double e)> Spans(List<CurveLoop> piece) => piece.SelectMany(l => l).Where(OnCarrier).SelectMany(c =>
+        {
+            double x = At(c.GetEndPoint(0)), y = At(c.GetEndPoint(1)), mid = At(c.Evaluate(0.5, true)), lo = Math.Min(x, y), hi = Math.Max(x, y);
+            return arc == null || mid >= lo && mid <= hi ? new[] { (lo, hi) } : new[] { (hi, full * r), (0.0, lo) };
+        }).ToList();
+        // Shared carrier length outside the cut's own extent means the two sides still touch there.
+        double Outside(double x, double y) => arc == null ? Math.Max(0, Math.Min(y, -2 * tol) - x) + Math.Max(0, y - Math.Max(x, sweep + 2 * tol))
+            : Math.Max(0, Math.Min(y, full * r - 2 * tol) - Math.Max(x, sweep + 2 * tol));
+        var next = new List<(List<CurveLoop> loops, int of)>();
+        foreach (var p in pieces)
+        {
+            var one = Parts(RegionBoolean(p.loops, sideList, "intersect", n));
+            var two = Parts(RegionBoolean(p.loops, sideList, "difference", n));
+            var all = one.Concat(two).ToList();
+            var group = Enumerable.Range(0, all.Count).ToArray();
+            int Find(int q) => group[q] == q ? q : group[q] = Find(group[q]);
+            var spans = all.Select(Spans).ToList();
+            for (int i = 0; i < one.Count; i++)
+                for (int j = one.Count; j < all.Count; j++)
+                    if (spans[i].Any(x => spans[j].Any(y => Outside(Math.Max(x.s, y.s), Math.Min(x.e, y.e)) > tol)))
+                        group[Find(i)] = Find(j);
+            foreach (var g in Enumerable.Range(0, all.Count).GroupBy(Find))
+            {
+                var loops = g.Count() == 1 ? all[g.Key] : g.Aggregate(none, (acc, q) => RegionBoolean(acc, all[q], "union", n));
+                next.AddRange(Parts(loops).Select(q => (q, p.of)));
+            }
+        }
+        pieces = next;
+    }
+    return (pieces.Select(p => p.loops).ToList(), pieces.Select(p => p.of).ToList());
+  }
+example: |-
+  var split = SplitRegion(slabLoops, new[] { Line.CreateBound(Pt(0, -1000), Pt(0, 9000)) });
+  return split.pieces.Select(p => p.Sum(l => LoopAreaM2(l, XYZ.BasisZ)));

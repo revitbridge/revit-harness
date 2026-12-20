@@ -2,16 +2,17 @@
 import re
 
 from revit_harness.errors import ApiError
+from revit_harness.new_tools import review_summary
 from revit_harness.session import MAX_MESSAGE_CHARS
 
 
 def repeat_advice(chinese=False, *, attached=True):
     if not attached:
-        return ("该工具已运行过\u3002如需再次运行\uff0c请明确提出\u3002" if chinese else
-                "This tool already ran. Ask explicitly to run it again.")
+        return ("该工具已运行过\u3002如需再次运行\uff0c请用 harness_call 调用该工具\u3002" if chinese else
+                "This tool already ran. Call the tool with harness_call to run it again.")
     if chinese:
-        return "已附上先前的结果\u3002如需再次运行该工具\uff0c请明确提出\u3002"
-    return "The earlier result is attached. If you want to run the tool again, ask explicitly."
+        return "已附上先前的结果\u3002如需再次运行该工具\uff0c请用 harness_call 调用该工具\u3002"
+    return "The earlier result is attached. Call the tool with harness_call to run it again."
 
 
 def selection_preview(ids, chinese):
@@ -73,8 +74,8 @@ def outcome(harness, session, turn_events, *, redactor) -> dict:
         elif event.name == "execution":
             result[event.name] = event.data
             saved = event.data.get("saved_tool") if isinstance(event.data, dict) else None
-            if isinstance(saved, dict) and saved.get("saved") is True:
-                result["new_tools"] = [{"name": saved["name"], "description": saved["description"]}]
+            if isinstance(saved, dict) and (saved.get("saved") or saved.get("state") == "saving"):
+                result["new_tools"] = [review_summary(saved)]
         elif event.name == "no_tool_fits":
             result.update(no_tool_fits=True, nearest_tools=event.data["nearest_tools"],
                           no_tool_reason=event.data["reason"])

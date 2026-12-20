@@ -1,0 +1,33 @@
+name: OuterBoundary
+version: 7
+group: loops
+status: experimental
+signature: "(string status, List<CurveLoop> outer, List<(CurveLoop loop, double areaM2)> voids, List<object> used, List<string> skipped, List<object> bridges, bool complete, List<object> components, List<object> gaps, Dictionary<string, object> numbers, List<object> skippedComponents, bool failed, string failure, List<string> unread, string confidence, string advice) OuterBoundary(Document d, Level level, bool includeLinks = false, double? gapMm = null)"
+summary: "Experimental: use the slab outline as advice, reliable only for a plain ring of walls and columns (confidence: simple)."
+returns: "Original status, loops, voids, ids, gaps, bridges and measurements. One component with one inner ring and nothing unread gives simple confidence. Otherwise confidence is undetermined, complete is false and advice explains how to check the loops. skippedComponents includes open parts and enclosed parts inside them. No outline means failed. Wall-to-column gaps appear as unpaired ends and are never measured or bridged."
+units: "Optional designer-specified gapMm and lengths in mm, areas in m2, native curves in feet."
+tags: [outer, boundary, whole, slab, gaps, linked, columns, solid, union, walls, floor]
+applies_when: ["Check a whole slab against a plain ring of walls and columns (confidence: simple)", "Bridge wall ends only at the designer's request and stated length"]
+not_for: ["Interior partitions, U-shaped or courtyard plans", "Wall-to-column gaps", "Unloaded or nested links", "An enclosed part inside an open perimeter is not the building", "Mesh outlines"]
+needs: [UnionStatus]
+body: |-
+  (string status, List<CurveLoop> outer, List<(CurveLoop loop, double areaM2)> voids, List<object> used, List<string> skipped, List<object> bridges, bool complete, List<object> components, List<object> gaps, Dictionary<string, object> numbers, List<object> skippedComponents, bool failed, string failure, List<string> unread, string confidence, string advice) OuterBoundary(Document d, Level level, bool includeLinks = false, double? gapMm = null)
+  {
+    var start = DateTime.UtcNow;
+    Solid Union(Solid a, Solid b)
+    {
+      try { return BooleanOperationsUtils.ExecuteBooleanOperation(a,b,BooleanOperationsType.Union); }
+      catch (Exception) { return BooleanOperationsUtils.ExecuteBooleanOperation(b,a,BooleanOperationsType.Union); }
+    }
+    var probe = UnionStatus(d,level,includeLinks,unite: Union,gapMm: gapMm);
+    var numbers = probe.numbers;
+    numbers["roomsM2"]=new FilteredElementCollector(d).OfCategory(BuiltInCategory.OST_Rooms).OfType<SpatialElement>()
+      .Where(r=>r.LevelId == level.Id && r.Area > 0).Sum(r=>r.Area) * 0.09290304;
+    numbers["elapsedMs"]=(DateTime.UtcNow-start).TotalMilliseconds;
+    var refs = probe.used.Select(i=>probe.parts[i]).Select(p=>new { id = p.key, p.byBox, p.footprint, p.cutAtBottom, p.partialTop }).Distinct().Cast<object>().ToList();
+    return (probe.status,probe.outer,probe.voids,refs,probe.skipped,probe.bridges,probe.complete,probe.components,probe.remaining,numbers,
+      probe.skippedComponents,probe.failed,probe.failure,probe.unread,probe.confidence,probe.advice);
+  }
+example: |-
+  var result = OuterBoundary(document, level, true);
+  return new { result.status, result.confidence, result.advice, result.complete, result.failed, result.failure, result.unread, result.skippedComponents, result.gaps, result.bridges, result.numbers };

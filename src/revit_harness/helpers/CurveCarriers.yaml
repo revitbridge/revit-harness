@@ -1,0 +1,61 @@
+name: CurveCarriers
+version: 1
+group: regions
+signature: "List<(int group, XYZ origin, XYZ direction, double radius)> CurveCarriers(IList<Curve> curves, double tolMm, IList<Curve> references = null, IList<XYZ> axes = null)"
+summary: "Group nearly collinear lines onto one common line and nearly co-circular arcs onto one circle within a tolerance, snapping a line to a reference line or an exact axis when every end allows it."
+returns: "One row per curve in input order: a group number shared by curves on the same carrier, then for lines a point on the common line, its unit direction and radius 0, and for arcs the common centre, the circle's normal and its radius. A line group takes a reference line or axis when all its ends lie within tolMm of it, otherwise the length-weighted best fit. An arc group takes a reference arc's circle when it matches every arc. Groups chain: lines each within tolMm of the next share one carrier."
+units: "Tolerance in mm, native curves in feet. Axes default to world X, Y and Z; pass an empty list to keep fitted directions. Lines and bounded arcs only."
+tags: [collinear, carrier, common line, co-circular, align, group, axis, snap, tolerance, coincident, 对齐, 容差]
+applies_when: ["Group nearly collinear wall or boundary lines onto one exact line", "Which lines lie on a common line within a tolerance"]
+not_for: ["moving curve ends"]
+needs: [Ft]
+body: |-
+  List<(int group, XYZ origin, XYZ direction, double radius)> CurveCarriers(IList<Curve> curves, double tolMm, IList<Curve> references = null, IList<XYZ> axes = null)
+  {
+    if (curves == null || !(tolMm >= 0) || double.IsInfinity(tolMm)) throw new ArgumentException("CurveCarriers: supply curves and a finite non-negative tolerance in mm.");
+    int bad = curves.ToList().FindIndex(c => !(c is Line || c is Arc) || !c.IsBound);
+    if (bad >= 0) throw new ArgumentException($"CurveCarriers: curve {bad + 1} is not a bounded line or arc.");
+    double tol = Ft(tolMm);
+    var refs = references ?? new List<Curve>();
+    var group = Enumerable.Range(0, curves.Count).ToArray();
+    int Find(int q) => group[q] == q ? q : group[q] = Find(group[q]);
+    double Off(XYZ p, (XYZ o, XYZ d) l) => (p - l.o).CrossProduct(l.d).GetLength();
+    (XYZ o, XYZ d) Of(Line l) => (l.GetEndPoint(0), l.Direction);
+    XYZ[] Ends(Curve c) => new[] { c.GetEndPoint(0), c.GetEndPoint(1) };
+    bool Same(Arc a, Arc b) => a.Center.DistanceTo(b.Center) <= tol && Math.Abs(a.Radius - b.Radius) <= tol && a.Normal.CrossProduct(b.Normal).GetLength() < 1e-6;
+    // Two lines share a carrier when each one's ends lie within tolerance of the other's line.
+    for (int p = 0; p < curves.Count; p++)
+        for (int q = p + 1; q < curves.Count; q++)
+            if (curves[p] is Line a && curves[q] is Line b ? Ends(b).All(e => Off(e, Of(a)) <= tol) && Ends(a).All(e => Off(e, Of(b)) <= tol)
+                : curves[p] is Arc x && curves[q] is Arc y && Same(x, y))
+                group[Find(p)] = Find(q);
+    var rows = new (int group, XYZ origin, XYZ direction, double radius)[curves.Count];
+    int next = 0;
+    foreach (var g in Enumerable.Range(0, curves.Count).GroupBy(Find).ToList())
+    {
+        (XYZ o, XYZ d, double r) fit;
+        if (curves[g.Key] is Line)
+        {
+            var m = g.Select(q => (Line)curves[q]).ToList();
+            var d = m.OrderByDescending(l => l.Length).First().Direction;
+            d = m.Aggregate(XYZ.Zero, (s, l) => s + l.Direction * (l.Direction.DotProduct(d) < 0 ? -l.Length : l.Length)).Normalize();
+            var ends = m.SelectMany(Ends).ToList();
+            var o = ends.Aggregate(XYZ.Zero, (s, p) => s + p) / ends.Count;
+            var line = refs.OfType<Line>().Select(Of).Concat((axes ?? new[] { XYZ.BasisX, XYZ.BasisY, XYZ.BasisZ }).Select(x => (o: o, d: x.Normalize())))
+                .Where(r => ends.All(p => Off(p, r) <= tol)).DefaultIfEmpty((o, d)).First();
+            fit = (line.o, line.d, 0);
+        }
+        else
+        {
+            var m = g.Select(q => (Arc)curves[q]).ToList();
+            var k = refs.OfType<Arc>().FirstOrDefault(r => m.All(a => Same(a, r)));
+            fit = k != null ? (k.Center, k.Normal, k.Radius) : (m.Aggregate(XYZ.Zero, (s, a) => s + a.Center) / m.Count, m[0].Normal, m.Average(a => a.Radius));
+        }
+        foreach (int q in g) rows[q] = (next, fit.o, fit.d, fit.r);
+        next++;
+    }
+    return rows.ToList();
+  }
+example: |-
+  var carriers = CurveCarriers(wallLines, 2);
+  return carriers.Select(c => c.group).Distinct().Count();

@@ -1,14 +1,16 @@
-"""Bound the caller's batch receipts and retain shortened entries with their ledger evidence."""
+"""Bound batch replies and retain complete redacted entries alongside their ledger evidence."""
 import re
 import stat
+from collections import Counter
 
 from revit_bridge.jsonfile import LockedJsonFile
 from revit_bridge.evidence.ledger import new_id
+from revit_bridge.validators.base import extract_ids
 
-from revit_harness.cards import line_json
+from revit_harness.build import build_identity
+from revit_harness.cards import bounded_result, line_json
 from revit_harness.call_timing import timed
 from revit_harness.context import image_metadata
-from revit_harness.lean_context import bounded_result
 
 
 BATCH_ENTRY_CHARS = 20_000
@@ -77,7 +79,7 @@ def batch_data(value):
     return value
 
 
-def _batch_preview(text, room):
+def json_preview(text, room):
     """Fit both the marker and JSON string escaping in the available space inside the quotes."""
     low, high = 0, min(len(text) - 1, room)
     while low < high:
@@ -97,11 +99,11 @@ def _cut_batch_entry(row, limit):
         cut = {**row, key: {**receipt, "result": ""}, "cut": True}
         room = limit - len(line_json(cut))
         if room >= len(bounded_result(text, 0)):
-            cut[key]["result"] = _batch_preview(text, room)
+            cut[key]["result"] = json_preview(text, room)
             return cut
     # Params, diagnostics or other receipt fields can themselves exceed the budget.
     text = line_json(row)
-    summary = {k: receipt[k] for k in ("evidence_id", "success") if k in receipt}
+    summary = {k: receipt[k] for k in ("evidence_id", "success", "monitor", "monitor_evidence_id") if k in receipt}
     cut = {**row, "cut": True, "preview": ""}
     if key:
         cut[key] = summary
@@ -109,15 +111,47 @@ def _cut_batch_entry(row, limit):
     if room < len(bounded_result(text, 0)):
         del cut["params"]
         room = limit - len(line_json(cut))
-    cut["preview"] = _batch_preview(text, room)
+    cut["preview"] = json_preview(text, room)
     return cut
 
 
+def _write_item(row, counts):
+    if row["status"] != "done":
+        return row
+    receipt = row["execution"]
+    ids = (receipt["result"]["created"] if "failed" in receipt else
+           receipt.get("created_ids") or extract_ids(receipt.get("result")))
+    item = {"index": row["index"], "ids": ids}
+    for key in ("classes", "moved", "removed"):
+        if key in receipt:
+            item[key] = receipt[key]
+    if notices := receipt.get("notices") or row.get("notices"):
+        item["notices"] = notices
+    validation = receipt.get("validation") or {}
+    after = validation.get("after") or {}
+    # An expect validator can report several signed deltas under the same count_delta name.
+    if checks := receipt.get("checks"):
+        for check in checks:
+            if type(check.get("actual")) is int:
+                counts[check["category"]] += check["actual"]
+    elif category := after.get("category"):
+        if validation.get("validator") == "created_ids":
+            counts[category] += len(ids)
+        elif validation.get("validator") == "count_delta" and type(after.get("delta")) is int:
+            counts[category] += after["delta"]
+    return item
+
+
 @timed("response_build")
-def batch_response(session_id, rows, ledger, *, summary=None):
+def batch_response(session_id, rows, ledger, *, summary=None, compact_writes=False):
     response = {"session_id": session_id, "state": "answered", "text": f"Processed {len(rows)} reads.", "results": []}
     if summary:
         response.update(summary)
+    full = rows
+    if compact_writes:
+        counts = Counter()
+        rows = [_write_item(row, counts) for row in full]
+        response["counts"] = dict(counts)
     # MCP adds an empty usage array to a structured batch. Count its envelope and the list separators.
     remaining = BATCH_RESULT_CHARS - len(line_json({**response, "usage": []})) - 2 * (len(rows) - 1)
     sizes = sorted((len(line_json(row)), i) for i, row in enumerate(rows))
@@ -125,8 +159,8 @@ def batch_response(session_id, rows, ledger, *, summary=None):
     # Keep small rows whole before sharing the remaining space among the larger receipts.
     for n, (size, i) in enumerate(sizes):
         limit = min(BATCH_ENTRY_CHARS, remaining // (len(rows) - n))
-        if size > limit:
-            row = rows[i]
+        if size > limit or rows[i] is not full[i]:
+            row = full[i]
             if row.get("status") == "not_run":
                 # Large unsent parameters still get a full copy, without inventing a ledger run.
                 evidence_id = new_id()
@@ -138,12 +172,17 @@ def batch_response(session_id, rows, ledger, *, summary=None):
                 if not isinstance(evidence_id, str) or not EVIDENCE_ID.fullmatch(evidence_id):
                     raise ValueError("No usable evidence ID")
                 file = LockedJsonFile(ledger.directory / f"batch-{evidence_id}.json")
-                file.write(row)
+                file.write(dict(row, build=build_identity()["label"]))
                 saved = True
             except (OSError, ValueError):
-                row = {**row, "evidence_warning": "Full batch entry could not be saved."}
-            rows[i] = _cut_batch_entry(row, limit)
-            size = len(line_json(rows[i]))
+                warning = "Full batch entry could not be saved."
+                if size > limit:
+                    row = {**row, "evidence_warning": warning}
+                else:
+                    response["evidence_warning"] = warning
+            if size > limit:
+                rows[i] = _cut_batch_entry(row, limit)
+                size = len(line_json(rows[i]))
         remaining -= size
     if saved:
         try:

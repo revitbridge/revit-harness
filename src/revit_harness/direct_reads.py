@@ -14,7 +14,7 @@ from revit_harness.document_changes import state_evidence
 from revit_harness.read_client import (
     INLINE_COUNT, DirectReadClient, StampedClient, element_guard, inline_reader, register_inline_validator,
 )
-from revit_harness.snapshots import project_snapshot
+from revit_harness.snapshots import project_snapshot, readable_snapshot
 
 
 def _reconcile_read(spec, snapshot, pack):
@@ -79,7 +79,7 @@ async def try_read(spec, session, prepared=None):
     bound = {p.name for p in spec.parameters}
     categories = [source.partition(":")[2] for p in pack.parameters if p["name"] in bound
                   and (source := p.get("choices_from", "")).startswith("family_types:")]
-    entry = await project_snapshot(categories, checked=prepared)
+    entry = await readable_snapshot(categories, checked=prepared)
     snapshot = entry.value
     if refusal := _reconcile_read(spec, snapshot, pack):
         return refusal

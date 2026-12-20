@@ -1,0 +1,31 @@
+name: ElementSolids
+version: 1
+group: 3d
+status: experimental
+signature: "List<Solid> ElementSolids(Element e, Transform t)"
+summary: "Experimental: read an element's nonzero-volume solids including nested instances in the supplied coordinate system."
+returns: "Native solids transformed once from document to caller coordinates."
+units: "Native geometry in feet."
+tags: [geometry, solids, walls, columns, linked, transform]
+applies_when: ["Inspect the actual solid geometry of a host or linked element"]
+not_for: ["mesh conversion"]
+needs: []
+body: |-
+  List<Solid> ElementSolids(Element e, Transform t)
+  {
+    var solids = new List<Solid>();
+    void Collect(GeometryElement geometry)
+    {
+        if (geometry == null) return;
+        foreach (var item in geometry)
+            if (item is Solid s && s.Volume != 0)
+                solids.Add(t.IsIdentity ? s : SolidUtils.CreateTransformed(s, t));
+            else if (item is GeometryInstance instance)
+                Collect(instance.GetInstanceGeometry());
+    }
+    Collect(e.get_Geometry(new Options { DetailLevel = ViewDetailLevel.Fine }));
+    return solids;
+  }
+example: |-
+  var solids = ElementSolids(wall, Transform.Identity);
+  return solids.Count;

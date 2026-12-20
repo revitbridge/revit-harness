@@ -1,0 +1,61 @@
+name: LevelElements
+version: 1
+signature: "List<ElementId> LevelElements(Document d, Level level)"
+summary: "Collect storey elements by base or reference level, including hosted openings."
+returns: "Distinct model element ids on the level."
+units: "Level references, no length inputs."
+tags: [storey, level, floor, columns, walls, rooms, openings, framing, copy]
+applies_when: ["Select the model elements of one storey for copying"]
+not_for: ["views, tags, levels or grids"]
+needs: []
+revit: 2024
+body: |-
+  List<ElementId> LevelElements(Document d, Level level)
+  {
+    var members = new HashSet<ElementId>();
+    var openings = new List<Opening>();
+    foreach (Element e in new FilteredElementCollector(d).WhereElementIsNotElementType().WhereElementIsViewIndependent())
+    {
+      if (e is Opening opening) { openings.Add(opening); continue; }
+      if (e.Category == null) continue;
+      ElementId owner;
+      switch ((BuiltInCategory)e.Category.Id.Value)
+      {
+        case BuiltInCategory.OST_StructuralColumns:
+        case BuiltInCategory.OST_Columns:
+          owner = e.get_Parameter(BuiltInParameter.FAMILY_BASE_LEVEL_PARAM)?.AsElementId();
+          break;
+        case BuiltInCategory.OST_Walls:
+          owner = e.get_Parameter(BuiltInParameter.WALL_BASE_CONSTRAINT)?.AsElementId();
+          break;
+        case BuiltInCategory.OST_StructuralFraming:
+          owner = e.get_Parameter(BuiltInParameter.INSTANCE_REFERENCE_LEVEL_PARAM)?.AsElementId();
+          break;
+        case BuiltInCategory.OST_Roofs:
+          owner = e.get_Parameter(BuiltInParameter.ROOF_BASE_LEVEL_PARAM)?.AsElementId() ?? e.LevelId;
+          break;
+        case BuiltInCategory.OST_Ceilings:
+        case BuiltInCategory.OST_Floors:
+        case BuiltInCategory.OST_Rooms:
+          owner = e.LevelId;
+          break;
+        case BuiltInCategory.OST_RoomSeparationLines:
+          owner = e.LevelId;
+          if (owner == ElementId.InvalidElementId && e is CurveElement line &&
+              Math.Abs(line.GeometryCurve.GetEndPoint(0).Z - level.ProjectElevation) < 1e-8)
+            owner = level.Id;
+          break;
+        default:
+          if (!(e is FamilyInstance)) continue;
+          owner = e.LevelId;
+          break;
+      }
+      if (owner == level.Id) members.Add(e.Id);
+    }
+    foreach (var opening in openings)
+      if (opening.Host is Element host && members.Contains(host.Id)) members.Add(opening.Id);
+    return members.ToList();
+  }
+example: |-
+  var ids = LevelElements(document, level);
+  return ids.Select(id => id.Value).ToList();

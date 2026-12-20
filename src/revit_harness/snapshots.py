@@ -1,4 +1,5 @@
 """Process-wide project facts and the document clock that justified each observation."""
+import asyncio
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -8,6 +9,7 @@ from revit_bridge.snapshot.query import LEVELS_CODE
 
 from revit_harness.ports import current
 from revit_harness.call_timing import timed
+from revit_harness.errors import ApiError
 from revit_harness.document_changes import UNSUPPORTED, DocumentHeader, DocumentStamp, document_changes, document_state
 from revit_harness.read_client import StampedClient
 
@@ -111,6 +113,29 @@ async def _apply_level_changes(client, entry, report):
 
 
 @timed("snapshot")
+def unreadable(snapshot):
+    """Revit answered but could not read the active project at all (still opening, or no project active)."""
+    return not snapshot.document.get("title") and any(str(w).startswith("snapshot code failed")
+                                                       for w in snapshot.warnings)
+
+
+async def readable_snapshot(categories=(), **kwargs):
+    """project_snapshot, read once more when Revit could not read the active project. Task book 31 M7: a call
+    bound to an unreadable project was sent blind (validator_before_failed) or went stale (not_ready)."""
+    from revit_harness import confirm_reads
+    entry = await project_snapshot(categories, **kwargs)
+    if not unreadable(entry.value):
+        return entry
+    await asyncio.sleep(confirm_reads.REREAD_PAUSE)
+    entry = await project_snapshot(categories, **{k: v for k, v in kwargs.items() if k != "checked"})
+    if unreadable(entry.value):
+        cause = next(str(w) for w in entry.value.warnings if str(w).startswith("snapshot code failed"))
+        raise ApiError(503, "revit_unreachable",
+                       f"Revit could not read the active project ({cause[:300]}). Nothing was sent. Make sure a "
+                       "project is open and active in Revit, then send the call again.")
+    return entry
+
+
 async def project_snapshot(categories=(), *, fresh=False, level_names=(), client=None, checked=None,
                            selection=False, view=False):
     ports = current()

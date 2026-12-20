@@ -1,0 +1,34 @@
+name: SolidLoops
+version: 1
+group: regions
+signature: "List<CurveLoop> SolidLoops(Solid solid, Plane plane)"
+summary: "Read the edge loops of every planar face of a solid that lies in a plane, such as the top or bottom of an extrusion or a cut cap, wound as a region about the plane normal."
+returns: "Outer loops counterclockwise and holes clockwise about plane.Normal, so LoopAreaM2 summed over them is the faces' area. Arcs stay arcs. Empty when no face lies in the plane."
+units: "Native geometry in feet. A face lies in the plane when its normal is parallel to plane.Normal and its origin is within 1e-6 ft."
+tags: [solid, face, top, bottom, cap, loops, section, extrusion, footprint, region, 布尔, 剖面]
+applies_when: ["Read the top or bottom outline of a solid", "Turn a boolean or cut result back into loops"]
+not_for: ["curved faces"]
+needs: [LoopAreaM2]
+body: |-
+  List<CurveLoop> SolidLoops(Solid solid, Plane plane)
+  {
+    if (solid == null || plane == null) throw new ArgumentException("SolidLoops: supply a solid and a plane.");
+    var n = plane.Normal.Normalize();
+    var loops = new List<CurveLoop>();
+    foreach (var f in solid.Faces.OfType<PlanarFace>())
+    {
+        if (f.FaceNormal.CrossProduct(n).GetLength() > 1e-6 || Math.Abs((f.Origin - plane.Origin).DotProduct(n)) > 1e-6) continue;
+        // The largest loop of a face is its outer boundary; the rest are its holes.
+        var face = f.GetEdgesAsCurveLoops().Where(l => !l.IsOpen()).Select(l => (l, a: LoopAreaM2(l, n)))
+            .OrderByDescending(x => Math.Abs(x.a)).ToList();
+        for (int k = 0; k < face.Count; k++)
+        {
+            if ((k == 0) != (face[k].a > 0)) face[k].l.Flip();
+            loops.Add(face[k].l);
+        }
+    }
+    return loops;
+  }
+example: |-
+  var top = SolidLoops(solid, Plane.CreateByNormalAndOrigin(XYZ.BasisZ, new XYZ(0, 0, topZ)));
+  return top.Sum(l => LoopAreaM2(l, XYZ.BasisZ));

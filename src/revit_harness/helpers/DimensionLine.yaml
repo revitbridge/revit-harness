@@ -1,0 +1,42 @@
+name: DimensionLine
+version: 1
+group: view
+signature: "Line DimensionLine(View view, IEnumerable<(XYZ normal, XYZ point)> faces, XYZ through = null, double offsetMm = 0, double tolDeg = 1)"
+summary: "Build the line for a dimension between parallel planar faces in a view: in the view plane, perpendicular to the faces, spanning them and through a placement point or offset beside them."
+returns: "A bound Line along the faces' common normal as seen in the view, from the first face to the last. With through, the line passes through that point. Without it, the line lies offsetMm beyond the faces' points across the view (positive past the side that is to the left of the line's direction, negative past the other side), at their mean depth. Throws, naming the face, when faces are not parallel, when their normal is more than tolDeg out of the view plane (the faces are then seen edge-on or face-on and a dimension cannot measure them; Revit would throw ArgumentsInconsistentException), or when they span less than 1 mm."
+units: "Native points and normals in feet, offset in mm, angle in degrees. Each face is given by its world normal and any point on it, such as FacesAlong's normal and centre. Pass the faces' references, in the same order, to NewDimension."
+tags: [dimension, dimension line, references, faces, section, plan, view plane, measure, perpendicular, placement, 剖面]
+applies_when: ["Line for a dimension between parallel faces in a section or plan", "Place a dimension line beside the measured faces"]
+not_for: ["radial or angular dimensions"]
+needs: [Ft]
+body: |-
+  Line DimensionLine(View view, IEnumerable<(XYZ normal, XYZ point)> faces, XYZ through = null, double offsetMm = 0, double tolDeg = 1)
+  {
+    var f = faces?.ToList();
+    if (view == null || f == null || f.Count < 2 || f.Any(x => x.normal == null || x.point == null || x.normal.GetLength() < 1e-12))
+        throw new ArgumentException("DimensionLine: supply a view and at least two faces, each with a nonzero normal and a point.");
+    var z = view.ViewDirection.Normalize();
+    var n = f[0].normal.Normalize();
+    double sin = Math.Sin(tolDeg * Math.PI / 180);
+    for (int i = 1; i < f.Count; i++)
+        if (f[i].normal.Normalize().CrossProduct(n).GetLength() > sin)
+            throw new ArgumentException($"DimensionLine: face {i + 1} is not parallel to face 1, so one linear dimension cannot measure both.");
+    double outDeg = Math.Asin(Math.Min(1, Math.Abs(n.DotProduct(z)))) * 180 / Math.PI;
+    if (outDeg > tolDeg)
+        throw new ArgumentException($"DimensionLine: the faces' normal is {Math.Round(outDeg, 1)} degrees out of the view plane of {view.Name}, so a dimension in this view cannot measure the distance between them. Use a view whose plane contains the normal.");
+    var d = (n - z * n.DotProduct(z)).Normalize();
+    var across = z.CrossProduct(d);
+    double s0 = f.Min(x => x.point.DotProduct(d)), s1 = f.Max(x => x.point.DotProduct(d));
+    if (s1 - s0 < Ft(1)) throw new ArgumentException("DimensionLine: the faces lie within 1 mm of each other along their normal.");
+    XYZ basePoint = through;
+    if (basePoint == null)
+    {
+        double side = offsetMm >= 0 ? f.Max(x => x.point.DotProduct(across)) + Ft(offsetMm) : f.Min(x => x.point.DotProduct(across)) + Ft(offsetMm);
+        basePoint = across * side + z * f.Average(x => x.point.DotProduct(z));
+    }
+    basePoint = basePoint - d * basePoint.DotProduct(d);
+    return Line.CreateBound(basePoint + d * s0, basePoint + d * s1);
+  }
+example: |-
+  var line = DimensionLine(section, risers.faces.Select(x => (x.normal, x.centre)), null, 500);
+  return line.Length;

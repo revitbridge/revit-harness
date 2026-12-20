@@ -1,4 +1,6 @@
 """Bind plain planner arguments to bridge specs and host-owned evidence."""
+import hashlib
+import json
 import re
 from dataclasses import dataclass
 from decimal import Decimal
@@ -9,6 +11,7 @@ from revit_bridge.spec.models import ParamBinding, Source
 from revit_bridge.spec.rules import reconcile
 
 from revit_harness.approval import check_prompt_size
+from revit_harness.evolution import file_stamp
 from revit_harness.cards import (
     TASK_LIMIT, AgentBinding, CardSpec, SelectionSpec, one_line, single_card, stored_spec, validate_pack_spec,
     value_size_problems,
@@ -19,8 +22,54 @@ from revit_harness.driver import binding_label, selection_preview
 from revit_harness.errors import ApiError
 from revit_harness.lean_context import Reads, choice_source, compact, current_selection, remember_execution
 from revit_harness.ports import current
-from revit_harness.snapshots import SnapshotEntry, project_snapshot
+from revit_harness.snapshots import SnapshotEntry, readable_snapshot
 from revit_harness.read_client import element_guard, inline_reader
+
+
+ASKED = " (asked: "
+
+
+def asked_value(binding):
+    """The value the caller asked for when the harness sent another (task book 32 N1), else None."""
+    display = getattr(binding, "display", None) or ""
+    at = display.find(ASKED)
+    if at < 0 or not display.endswith(")"):
+        return None
+    try:
+        return json.loads(display[at + len(ASKED):-1])
+    except ValueError:
+        return None
+
+
+def asked_names(spec):
+    return {b.name: value for b in getattr(spec, "parameters", ()) if (value := asked_value(b)) is not None}
+
+
+async def common_parameter_name(pack, params, reads):
+    """Task book 32 N1: set_parameter by a common English name sends the member every named element uses."""
+    from revit_harness import parameter_names
+    from revit_harness.written_code import generalization
+    work = generalization.get()
+    asked = params.get("parameter_name")
+    if (pack.name != "set_parameter" or work is None or not work.host.chat_approval
+            or re.search(r"\benglish\s+(?:parameter\s+)?names?\b", pack.description, re.I)
+            or not parameter_names.candidates(asked) or not parameter_names.explicit_ids(params)):
+        return params, reads, None
+    if reads is None:
+        reads = Reads(await readable_snapshot())
+    try:
+        client = await current().revit.client()
+    except (ApiError, OSError):
+        return params, reads, None
+    member = await parameter_names.resolve(params, client, reads.snapshot.document.get("document_id"), reads.stamp,
+                                           work.state.parameter_categories)
+    if not member or member == asked:
+        return params, reads, None
+    normalized = work.host.asking.get().get("normalized")
+    note = f"parameter_name: {asked} -> {member}"
+    if normalized is not None and note not in normalized:
+        normalized.append(note)
+    return {**params, "parameter_name": member}, reads, asked
 
 
 @dataclass
@@ -122,12 +171,28 @@ def check_params(pack, params):
         raise ValueError(", ".join(problems) + ". Declared parameters: " + ", ".join(declared))
 
 
+def not_a_tool(name):
+    """What an unknown tool name is instead, when it names a helper, a row source or a guide."""
+    from revit_harness import guides, helpers, row_sources
+    key = name.casefold().replace("_", "")
+    helper = next((h for h in helpers.catalogue.latest if h.casefold() == key), None)
+    if helper:
+        return f" {helper} is a helper for code: list it in uses of harness_code."
+    if name in row_sources.SOURCES:
+        return f" {name} is a row source: use it in rows_from."
+    if name in guides.catalogue:
+        return f" {name} is a guide: read it with harness_tools kind guides."
+    return ""
+
+
 def load_pack(tool):
     revit = current().revit
     name = revit.require_tool_name(tool)
     pack = revit.store.load(name)
     if pack is None or pack.name != name:
-        raise ValueError(f"unknown tool {name}. Declared parameters: none")
+        raise ValueError(f"unknown tool {name}.{not_a_tool(name)} Declared parameters: none")
+    if issue := getattr(pack, "helper_error", None):
+        raise ValueError(f"Unhealthy tool {name}: {issue}")
     return pack
 
 
@@ -177,8 +242,24 @@ def _sketch_matches(pack, params, points):
     return matches
 
 
+def supplies(params, name):
+    """Whether a call or row supplies a derived name. Task book 31 M2: set names all its values and set.<name> one."""
+    if name in params:
+        return True
+    head, dot, key = name.partition(".")
+    values = params.get("set")
+    return head == "set" and bool(dot) and isinstance(values, dict) and key in values
+
+
 def check_derived(params, derived):
-    unknown = sorted(set(derived) - params.keys())
+    unknown = sorted(name for name in set(derived) if not supplies(params, name))
+    if unknown:
+        raise ValueError("derived must name supplied parameters: " + ", ".join(unknown))
+
+
+def check_derived_rows(rows, derived):
+    """A row table: each derived name is supplied by at least one row (fields and set names are often optional)."""
+    unknown = sorted(name for name in set(derived) if not any(supplies(row, name) for row in rows))
     if unknown:
         raise ValueError("derived must name supplied parameters: " + ", ".join(unknown))
 
@@ -208,14 +289,26 @@ def check_batch_entry(tool, params, derived):
 
 
 async def prepare_pack(tool, params, task, session, *, reads=None, direct=False, derived=(), read_only=False,
-                       unattended=False, allow_selection=False):
+                       unattended=False, allow_selection=False, expect=None, require_expect=False):
     """Build and validate the same pack spec for model proposals and structured calls."""
     revit = current().revit
-    pack = load_pack(tool)
+    origin, path = revit.pack_origin(revit.require_tool_name(tool))
+    try:
+        before = hashlib.sha256(path.read_bytes()).hexdigest() if origin == "user" and path else None
+        pack = load_pack(tool)
+        stamp = file_stamp(path, pack.version) if before is not None else None
+        if revit.pack_origin(pack.name) != (origin, path) or stamp and stamp.file_sha256 != before:
+            raise ApiError(409, "tool_changed", "The published tool changed. Call the tool again.")
+    except OSError:
+        raise ApiError(409, "tool_changed", "The published tool changed. Call the tool again.") from None
     if not isinstance(params, dict) or not isinstance(task, str) or not one_line(task, TASK_LIMIT):
         raise ValueError("run requires a params object and nonempty task text")
     name = pack.name
-    builtin = revit.pack_origin(name)[0] == "builtin"
+    builtin = origin == "builtin"
+    if expect and builtin:
+        raise ValueError("expect applies only to a single writing user tool.")
+    if not builtin and require_expect and not expect:
+        raise ApiError(422, "expect_required", "The grant requires expected count changes for a user tool.")
     target = selection_parameter(name, pack.parameters, params, builtin=builtin)
     reader = name if direct_reader(pack, builtin, target) else None
     if read_only and reader is None:
@@ -232,11 +325,14 @@ async def prepare_pack(tool, params, task, session, *, reads=None, direct=False,
     if direct and selection_target and (unattended or not allow_selection or not selection_param
                                         or (selection_param["name"], selection_param["type"]) != ("element_ids", "string")):
         raise ApiError(422, "selection_target", "This call targets the current selection. Supply explicit element IDs.")
+    asked = None
+    if direct and builtin:
+        params, reads, asked = await common_parameter_name(pack, params, reads)
     live_params = [p for p in pack.parameters if p["name"] in params and choice_source(p)]
     if reads is None and (not direct or live_params):
         # Check a card's exact spelling live before resolving a cache miss as a fuzzy match.
         levels = [params[p["name"]] for p in live_params if not reader and choice_source(p) == "levels"]
-        reads = Reads(await project_snapshot(level_names=levels))
+        reads = Reads(await readable_snapshot(level_names=levels))
     texts = [session.request_text]
     if not direct:
         for entry in session.request_answers:
@@ -298,15 +394,20 @@ async def prepare_pack(tool, params, task, session, *, reads=None, direct=False,
             inputs[key] = {"value": value, "source": binding.source, "evidence": binding.evidence}
         elif not direct and (label := binding_label(binding, session.chinese)):
             binding.display = f"{compact(binding.value)}{(' ' + binding.unit) if binding.unit else ''} ({label})"
+        if asked is not None and key == "parameter_name":
+            # The card, the prompt and the ledger show the name sent and the name asked.
+            binding.display = f"{compact(binding.value)}{ASKED}{compact(asked)})"
+            if binding.evidence.startswith("call:"):
+                binding.evidence = f"call:{key}={_literal(asked)}"
         bindings.append(binding)
-    spec = CardSpec(task=task, action={"kind": "run_tool", "tool": name}, parameters=bindings,
+    spec = CardSpec(task=task, action={"kind": "run_tool", "tool": name}, parameters=bindings, published=stamp, expect=expect,
                     omitted_defaults=omitted_defaults(pack, bindings), card_hint="" if direct else session.entry.card_hint,
                     language=session.language or "en")
     if not reader:
         check_prompt_size(spec, pack, current().known_secrets(), structured=direct)
     if reads is None:
         # Static structured parameters can be bound and measured before reading the project.
-        reads = Reads(await project_snapshot())
+        reads = Reads(await readable_snapshot())
     spec.snapshot_fingerprint = reads.snapshot.fingerprint
     spec.snapshot_document_id = reads.snapshot.document.get("document_id")
     spec.snapshot_document_state = reads.stamp
@@ -344,7 +445,8 @@ async def read_prepared(outcome, session, reads):
 
 @timed("prepare")
 async def run_pack(tool, params, task, session, *, reads=None, direct=False, derived=(), read_only=False,
-                   unattended=False, allow_selection=False):
+                   unattended=False, allow_selection=False, expect=None, require_expect=False):
     outcome = await prepare_pack(tool, params, task, session, reads=reads, direct=direct, derived=derived,
-                                 read_only=read_only, unattended=unattended, allow_selection=allow_selection)
+                                 read_only=read_only, unattended=unattended, allow_selection=allow_selection,
+                                 expect=expect, require_expect=require_expect)
     return await read_prepared(outcome, session, reads) if outcome.read_tool else outcome
