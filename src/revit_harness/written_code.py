@@ -22,6 +22,7 @@ from revit_bridge.capabilities import (
 from revit_bridge.capabilities.template import CODE, PLACEHOLDER_RE, STRING, Lexer
 from revit_bridge.revit import sandbox
 
+from revit_harness import ablation
 from revit_harness import api_hints, code_literals, evolution, helpers, monitor, scene_inputs
 from revit_harness.approval import check_prompt_size
 from revit_harness.cards import (
@@ -1363,8 +1364,11 @@ async def _compile(rendered: RenderedCode, *, client=False, repair=None, regions
         diagnostics = []
         work = generalization.get()
         apply_hints = client and not (work and work.host.chat_opt_out)
+        show_hints = apply_hints and not ablation.skipped("no-context", "compile_hints")
+        if apply_hints and not show_hints:
+            hints = []
         for row in rows[:MAX_DIAGNOSTICS]:
-            hint = api_hints.action(row) if apply_hints else None
+            hint = api_hints.action(row) if show_hints else None
             if isinstance(hint, api_hints.Replace):
                 hint = hint.hint or None
             if isinstance(hint, str):
@@ -1518,11 +1522,14 @@ async def _proposal(args, session, request, *, client_options, infer, fingerprin
     if duplicate := await asyncio.to_thread(_guard, revit, request, client=client, replacement=bool(replacement),
                                            considered=considered, lineage=lineage):
         return duplicate
+    alternatives = request.get("builtin_alternatives", [])
+    if alternatives and ablation.skipped("no-context", "builtin_alternatives"):
+        alternatives = []  # Advice on which built-in to use instead, not a check.
     spec = CodeSpec(task=request["task"], parameters=[], card_hint=session.entry.card_hint, replacement=replacement,
                     uses_added=list(rendered.uses_added), run_once=run_once, label=request.get("label"),
                     single_body=args.get("single_body") is True,
                     auto_fixed=repair.changes if repair else [],
-                    builtin_alternatives=request.get("builtin_alternatives", []),
+                    builtin_alternatives=alternatives,
                     generalizing=lineage, active_replacement=active_replacement,
                     lineage_token=work.lineage_token if lineage else None,
                     action={"kind": "execute_code", "code": rendered.source.body, "code_parameters": rendered.values},

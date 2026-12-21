@@ -14,6 +14,7 @@ from revit_bridge.capabilities.store import ToolStore, normalize_pack
 from revit_bridge.revit import sandbox
 from revit_bridge.spec.models import projection_hash
 
+from revit_harness import ablation
 from revit_harness import api_hints, builtin_rows, code_literals, element_source as cs, evolution, helpers, lean_spec, written_code
 from revit_harness import row_mapping, row_sources, row_table, source_reads, typed_sources
 from revit_harness.cards import CodeSpec, SavedTool, code_too_long, single_card, unattended_code
@@ -591,6 +592,8 @@ async def prepare_rows(args, tickets, queries, directories, cache=None):
     preview, ticket = args.get("preview"), args.get("rows_ticket")
     if preview and ticket or not generated and "code" in args and (preview or ticket):
         raise ValueError("Preview without rows_ticket. For harness_code use rows_from.")
+    if not generated and isinstance(args["rows"], list) and not preview:
+        ablation.check_size(len(args["rows"]))
     if not (generated or preview or ticket or "count_by" in args):
         return
     if written_code.secret_in(args, current().known_secrets()):
@@ -654,6 +657,8 @@ async def prepare_rows(args, tickets, queries, directories, cache=None):
         while len(tickets) > 16:
             tickets.pop(next(iter(tickets)))
         return dict(summary, rows_ticket=key, text=f"Previewed {len(parsed.rows)} rows. Nothing written.")
+    # Previews and counts above write nothing. Every path that writes passes here.
+    ablation.check_size(len(parsed.rows))
     if stamp and ("source" in args.get("rows_from", {}) or ticket):
         parsed.guard = identity
         queries[identity] = {k: args[k] for k in ("rows", "rows_from") if k in args}
@@ -841,7 +846,8 @@ def combine(summaries, calls):
     if summaries[0].get("rows_sample") and summaries[-1].get("rows_sample"):
         merged["rows_sample"] = [summaries[0]["rows_sample"][0], summaries[-1]["rows_sample"][-1]]
     for key in ("rows_ok", "count_ok", "nothing_removed", "nothing_moved", "verified", "verifier"):
-        merged[key] = all(item[key] for item in summaries)
+        if key in summaries[0]:
+            merged[key] = all(item[key] for item in summaries)
     merged["state"] = max((item["state"] for item in summaries), key=("done", "partial", "check").index)
     return merged
 
@@ -886,6 +892,7 @@ def valid_receipt(data, size):
 def judge(rows, parts, plan, elapsed):
     failed, ids, notices, observed = [], [], [], {}
     category = plan["category"]
+    checking = not ablation.skipped("no-row-checks", "row_checks")
     removed = moved = unknown = False
     cursor = 0
     for part, size in parts:
@@ -898,6 +905,11 @@ def judge(rows, parts, plan, elapsed):
         category = category or data.get("category") or part.get("first_category")
         failed.extend(dict(item, index=cursor + item["index"], row=rows[cursor + item["index"]])
                       for item in data["failed"])
+        if not checking:
+            ids.extend(data["created"])
+            notices.extend(part.get("notices", []))
+            cursor += size
+            continue
         additions = part.get("addition_ids", {})
         # Historical functions returning an opaque success object have no explicit ID.
         ids.extend(data["created"] or [key for key, value in additions.items() if value == category])
@@ -921,14 +933,19 @@ def judge(rows, parts, plan, elapsed):
     for key in set(ids) & observed.keys():
         kind = observed[key]
         categories[key] = kind if kind.startswith("OST_") else category or kind
+    if checking:
+        checks = dict(rows_ok=rows_ok(failed), count_ok=count_ok(not unknown, ids, observed, expected),
+                      nothing_removed=nothing_removed(not unknown, removed), nothing_moved=nothing_moved(moved),
+                      verified=verified(failed))
+        state = "done" if all(checks.values()) else "partial" if sum(checks.values()) == 4 and failed else "check"
+    else:
+        categories = dict.fromkeys(ids, category) if category else {}
+        checks = {}
+        state = "partial" if failed else "done"
     counts = Counter(categories.values())
-    checks = dict(rows_ok=rows_ok(failed), count_ok=count_ok(not unknown, ids, observed, expected),
-                  nothing_removed=nothing_removed(not unknown, removed), nothing_moved=nothing_moved(moved),
-                  verified=verified(failed))
-    state = "done" if all(checks.values()) else "partial" if sum(checks.values()) == 4 and failed else "check"
     summary = dict(name=plan["name"], rows=len(rows), ok=ok, failed=failed, ids=ids, category=category, categories=categories,
                    counts=dict(counts) or ({category: 0} if category else {}), seconds=round(elapsed, 3),
-                   verifier=plan["verifier"], state=state, **checks)
+                   verifier=checking and plan["verifier"], state=state, **checks)
     if not plan["looped"]:
         summary["looped"] = False
     if existing:
@@ -939,7 +956,7 @@ def judge(rows, parts, plan, elapsed):
         # Task book 30 L4: the first and last row as written, so no preview is needed to check them.
         summary["rows_sample"] = [rows[0], rows[-1]] if len(rows) > 1 else [rows[0]]
     summary.update(plan.get("summary", {}))
-    if unknown:
+    if unknown and checking:
         notices.append("The document journal could not confirm this change.")
     if notices:
         summary.update(notices=notices)

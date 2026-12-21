@@ -7,6 +7,7 @@ from statistics import median
 
 from revit_bridge.validators.base import extract_ids
 
+from revit_harness import ablation
 from revit_harness import element_rows, generalize, generalize_checks, helpers, loop_results, monitor, ports, template_review, written_code
 from revit_harness.call_timing import Activity
 from revit_harness.cards import CodeSpec, careful_code
@@ -137,6 +138,8 @@ def same_document(reply, payload, document):
 
 async def check_table(host, spec, measured):
     box = host.asking.get()
+    if ablation.skipped("no-tables", "measured_table_limit"):
+        return
     box["row_measurement"] = False
     if isinstance(measured, str):
         return
@@ -255,7 +258,7 @@ async def require_table(host, state, spec):
     if (not host.chat_approval or state.mode.name != "ask" or not isinstance(spec, CodeSpec)
             or spec.elements or "row_measurement" in host.asking.get()):
         return
-    if not (spec.run_once or spec.replacement):
+    if not (spec.run_once or spec.replacement) or ablation.skipped("no-tables", "table_dry_run"):
         return
     run = ports.code_prober(ports.current().revit)
     source = spec.source()

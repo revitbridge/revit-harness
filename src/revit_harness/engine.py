@@ -15,6 +15,7 @@ from revit_bridge.revit.capabilities import MethodUnavailable
 from revit_bridge.execution import document_info, snapshot_document
 from revit_bridge.spec.gate import GateError, confirmation_invalid
 
+from revit_harness import ablation
 from revit_harness import built, element_rows, evolution, lean, lean_spec, placement_offsets, ports, profiles, run_history, template_review, write_batch, written_code
 from revit_harness.approval import check_prompt_size
 from revit_harness.batch_results import batch_data
@@ -271,7 +272,8 @@ async def _run_verified(revit, client, session, spec, pack, on_write_start, exec
                     _compare_project(spec, snapshot)
         work = written_code.generalization.get()
         limit = bool(work and work.host.chat_approval and isinstance(spec, CodeSpec) and not spec.elements
-                     and (spec.run_once or spec.replacement) and not work.host.asking.get().get("row_measurement"))
+                     and (spec.run_once or spec.replacement) and not work.host.asking.get().get("row_measurement")
+                     and not ablation.skipped("no-tables", "transaction_table_limit"))
         if spec.expect or loops or limit:
             client = CountedCode(client, spec, loops=loops, limit=limit)
         if on_write_start is not None:
@@ -966,7 +968,8 @@ class Harness:
                 basis = "batch"
             marks = None
             track = (work and work.host.run_once_default and (element_entry or isinstance(spec, CodeSpec) or spec.published))
-            if track and isinstance(state, DocumentHeader) and state.document_id == spec.snapshot_document_id:
+            unchecked = (element_entry or isinstance(spec, CodeSpec) and spec.elements) and ablation.on("no-row-checks")
+            if track and not unchecked and isinstance(state, DocumentHeader) and state.document_id == spec.snapshot_document_id:
                 marks = await work.state.marks.before(client, state, self.ports.writes)
             if row_guard:
                 check_rows_guard(state, row_guard)
@@ -1005,7 +1008,7 @@ class Harness:
                     after = None
                 self.ports.writes.after_write(after)
                 deferred = review.get("monitor") == "after"
-                check_offsets = execution_ok(execution) and (isinstance(spec, CodeSpec) or spec.published)
+                check_offsets = not unchecked and execution_ok(execution) and (isinstance(spec, CodeSpec) or spec.published)
                 if check_offsets:
                     if placements is None:
                         placements = placement_offsets.Placements()

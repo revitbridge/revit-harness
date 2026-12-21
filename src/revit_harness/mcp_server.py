@@ -24,7 +24,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, Validation
 from revit_bridge.spec.models import projection_hash
 from revit_bridge.validators.base import extract_ids
 
-from revit_harness import built as closing, builtin_rows, element_rows, model_summary, row_sources, status_report
+from revit_harness import ablation, built as closing, builtin_rows, element_rows, model_summary, row_sources, status_report
 from revit_harness import call_retries, parameter_names, repeat_builds, reply_budgets, row_forms, start_pack
 from revit_harness import experience, stages
 from revit_harness.parameter_names import EXPLICIT_IDS, explicit_ids
@@ -108,9 +108,10 @@ LEAVE_TOOLS = "Leave these for the designer. List them in your final report."
 ASK_TOOLS = ("Ask the designer which tools to keep, discard or accept for fresh review. "
              "Relay their choices with review_ticket and designer_reply in harness_review_tools. "
              "Without an answer, leave them pending.")
+BUILTIN_SKIP = "Unattended built-in creating tools may skip review and grant charges for 500 writes. "
 CHAT_APPROVAL = (
     "2. Confirm autonomy_ready with designer_decision autonomy. "
-    "Unattended built-in creating tools may skip review and grant charges for 500 writes. "
+    + BUILTIN_SKIP +
     "Unattended: ask nothing, use defaults, report every assumption. "
     "In ask, show ask_in_chat and ask_options. Wait, never answer for the designer. "
     "Send harness_confirm: session_id, card_id, verbatim designer_reply, designer_decision. "
@@ -175,13 +176,17 @@ CLOSING = ("After the last write returns, call harness_status once and write the
            "for it.")
 PREVIOUS_FAILURE_NEXT = ("An earlier run of this tool failed its check and its changes are still in the model "
                          "unless they were removed. Probe for what it left before running again.")
+SOURCE_ADVICE = ("Do not type element data. Name the source: grids, levels, lines, CAD layers and blocks, regions, "
+                 "room edges, existing elements, or a table copied as text or given as a file. ")
+# Experiment switches (ablation.py): planning rules that depend on tables, and the table-only half of one rule.
+TABLE_WORDS = re.compile(r"\brows?(?:_from)?\b|\btables?\b|name the source", re.IGNORECASE)
+SPARE = "Built-in rows spare builtin_left. "
+SPARE_SHORT = SPARE + "Every write reply carries it,"
 INSTRUCTIONS = (
     "Read mode_notice on first tool call. Answer once via harness_mode (mode, mode_ticket), retry.\n"
     "1. harness_tools lists inputs. Use harness_call. Mark inferences derived. "
     "Batch 1-50 built-in reads in calls. "
-    "Do not type element data. Name the source: grids, levels, lines, CAD layers and blocks, regions, room edges, "
-    "existing elements, or a table copied as text or given as a file. "
-    + LOOP_ADVICE + " " + TABLE_ADVICE + " "
+    + SOURCE_ADVICE + LOOP_ADVICE + " " + TABLE_ADVICE + " "
     "Use harness_request only for unmapped sentences. See planning guide. "
     "Never send a request again if told not to. "
 ) + ROUTING_END + CHAT_APPROVAL + (
@@ -2061,6 +2066,10 @@ def argument_error(exc, model):
 
 
 def argument_message(model, parts, fields, extra_hint=None, *, details=()):
+    if ablation.skipped("no-context", "argument_hints"):
+        # The schema's own diagnostics are the error. Only the help that follows them is removed.
+        tail = ". " + " ".join(details[:4]) if details else ""
+        return (escape_controls("; ".join(parts), max_length=max(100, 600 - len(tail))) + tail)[:600]
     required = [name for name, field in model.model_fields.items() if field.is_required()]
     optional = [name for name in model.model_fields if name not in required]
     takes = "This tool takes " + ", ".join(required + [name + " (optional)" for name in optional]) + "."
@@ -2089,6 +2098,7 @@ def error_result(session_id, exc, output):
 
 class MCPHost:
     def __init__(self, options, output):
+        self.ablation = ablation.read()
         built = cli.BuildOptions.from_cli(options)
         self.route = built.route
         self.mode = options.confirm
@@ -2096,7 +2106,7 @@ class MCPHost:
         self.run_once_default = self.chat_approval or self.route == "delegate"
         self.helper_hints = not getattr(options, "no_chat_approval", False)
         self.guide_catalogue = self.helper_hints or self.route == "delegate"
-        self.result_hints = self.guide_catalogue and self.helper_hints
+        self.result_hints = self.guide_catalogue and self.helper_hints and "no-context" not in self.ablation
         self.chat_grant = built.chat_grant
         self.no_autonomy = getattr(options, "no_autonomy", False)
         self.monitor_slots = MonitorSlots(getattr(options, "monitor_parallel", 4))
@@ -2108,6 +2118,8 @@ class MCPHost:
         self.review_every_call = getattr(options, "review_every_call", False)
         self.review_first = self.review_every_call or getattr(options, "review_first", False)
         self.mode_notice = MODE_NOTICE.replace(RUN_FIRST_NOTICE + " ", "") if self.review_first else MODE_NOTICE
+        if not self.review_every_call and self.ablation.intersection(("no-tables", "no-row-checks")):
+            self.mode_notice = self.mode_notice.replace(SKIP_NOTICE, "Approved templates can skip review.")
         if self.review_every_call:
             self.mode_notice = self.mode_notice.replace(SKIP_NOTICE + " ", "")
         self.review_notice = MONITOR_REVIEW if self.review_first else MONITOR_REVIEW + " " + RUN_FIRST_NOTICE
@@ -2149,6 +2161,13 @@ class MCPHost:
             self.h, self.redactor, self.trace = cli.build(built, without_model=True, output=output)
         self.output = output
         self.hidden_names = self._hide_tools(getattr(options, "hide_tools", ()))
+        self.off_tables = frozenset()
+        if "no-tables" in self.ablation:
+            self.off_tables = CREATING_BUILTINS | builtin_rows.HARNESS.keys()
+            self.hidden_names = self.hidden_names.union(self.off_tables)
+            self.h.ports.revit.store.hidden_names = self.hidden_names
+        if self.ablation:
+            self.trace.record_ablation([dict(kind="ablation", ablation=sorted(self.ablation))])
         self.label = options.label
         self.context = ContextVar("mcp_request")
         self.retry = ContextVar("mcp_retry", default=None)     # this call's params, for input_responses
@@ -2168,9 +2187,24 @@ class MCPHost:
             output.diagnostic("--unattended-client is ineffective. " + access["why"])
             self.unattended_clients.clear()
         self.server = Server("revit-harness", version=__version__,
-                             instructions=instructions_for(self.route, self.chat_approval),
+                             instructions=self.instructions(),
                              on_list_tools=self.list_tools, on_call_tool=self.call_tool, lifespan=self.lifespan,
                              on_roots_list_changed=roots_changed)
+
+    def instructions(self):
+        text = instructions_for(self.route, self.chat_approval)
+        if self.off_tables:
+            text = text.replace(LOOP_ADVICE, "Use harness_code for creation.").replace(TABLE_ADVICE, "")
+            text = text.replace(SOURCE_ADVICE, "").replace(BUILTIN_SKIP, "")
+        elif "no-row-checks" in self.ablation:
+            # Every table goes to the monitor. Only single built-in creating calls still skip review.
+            # Without the review claim the instructions stay under 2500 characters.
+            text = text.replace(TABLE_ADVICE, TABLE_ADVICE.replace(", no review.", "."))
+            single = BUILTIN_SKIP.replace("built-in creating tools", "single built-in creating calls")
+            text = text.replace(BUILTIN_SKIP, single)
+        if "no-context" in self.ablation:
+            text = text.replace(CLOSING, "Report the write results.")
+        return text
 
     def _hide_tools(self, groups):
         requested = {name.strip().casefold(): name.strip() for group in groups for name in group.split(",")
@@ -2556,6 +2590,11 @@ class MCPHost:
             record.plan, state.unbound_stages.plan = state.unbound_stages.plan, None
         return record
 
+    @staticmethod
+    def stages_off(step):
+        """No stage table without context help, nor without tables: code writes never advance it."""
+        return ablation.skipped("no-context", step) or ablation.skipped("no-tables", step)
+
     def stage_view(self, state, plan=None):
         record = self.stage_record(state)
         if plan is not None:
@@ -2576,10 +2615,13 @@ class MCPHost:
         installed = sorted(installed, key=lambda tool: tool.name)
         creators = [tool for tool in installed
                     if tool.name in CREATING_BUILTINS and revit.pack_origin(tool.name)[0] == "builtin"]
-        creators.extend(builtin_rows.HARNESS.values())
+        if self.off_tables:
+            ablation.skipped("no-tables", "start_tables")
+        else:
+            creators.extend(builtin_rows.HARNESS.values())
         self.stage_tools = stages.creators(creators)
         creating = [start_pack.creating_line(tool) for tool in creators]
-        sources = start_pack.source_lines()
+        sources = [] if self.off_tables else start_pack.source_lines()
         single = new_tools.single_use_names(getattr(revit, "new_tools", None), revit.store, installed)
         durable = self.chat_approval and bool(self.monitored_prompts) and not self.review_every_call
         tools = [start_pack.tool_line(tool, durable and self.approved_tool(tool.name) is not None)
@@ -2591,6 +2633,12 @@ class MCPHost:
         editing = [start_pack.editing_line(name, [p["name"] for p in by_name[name].parameters or ()])
                    for name in start_pack.EDITING if name in by_name and revit.pack_origin(name)[0] == "builtin"]
         examples = list(start_pack.EXAMPLES)
+        if self.off_tables:
+            examples = [
+                dict(use="Read levels.", harness_call=dict(tool="query_levels", params={})),
+                dict(use="Inspect wall types.", harness_call=dict(tool="list_types", params=dict(category="OST_Walls"))),
+                examples[-1],
+            ]
         if unattended:
             for i, entry in enumerate(examples):
                 name = entry["harness_call"].get("tool")
@@ -2600,8 +2648,42 @@ class MCPHost:
                         examples[i] = dict(use=f"Example for {name}.", harness_call=example)
         pack = start_pack.build(creating, sources, tools, guides.catalogue, editing=editing,
                                 unattended=unattended, examples=examples)
+        if self.off_tables:
+            # Keep the table-free sentences (approved tools, no polling). The stage table needs tables.
+            sentences = [s.rstrip(".") for s in pack["text"].split(". ")]
+            kept = [s for s in sentences if s.startswith(("approved: true", "Unattended synchronous"))]
+            pack["text"] = ". ".join(["Use harness_code for creation", "Editing tools list optional fields with ?",
+                                      *kept]) + "."
+        pack["guides"]["planning"] = self.planning_rules(pack["guides"]["planning"])
         self.guides_read.update(start_pack.read_guides(pack))
         return pack
+
+    def planning_rules(self, rules):
+        if "no-context" in self.ablation:
+            rules = [r for r in rules if "built and summary" not in r]
+        if self.off_tables or "no-row-checks" in self.ablation:
+            # Built-in rows no longer spare builtin_left. The rest of that rule does not depend on tables.
+            rules = [r.replace(SPARE_SHORT, "Every write reply carries builtin_left,").replace(SPARE, "")
+                     for r in rules]
+        if self.off_tables:
+            return [r for r in rules if not TABLE_WORDS.search(r)]
+        if "no-row-checks" in self.ablation:
+            return [r.replace("no review", "monitor review") for r in rules]
+        return rules
+
+    def calls_form(self, result, supplied):
+        """Without tables a refused calls batch keeps its expected shape. Its example reads instead of creating."""
+        error = (result.get("errors") or [{}])[0]
+        if (error.get("field") or row_forms.field_of(error.get("message") or result.get("text", ""))) != "calls":
+            return
+        row_forms.attach(result, supplied)
+        error = (result.get("errors") or [{}])[0]
+        example = error.get("example")
+        if isinstance(example, dict) and any(isinstance(e, dict) and e.get("tool") in self.off_tables
+                                             for e in example.get("calls", ())):
+            error["example"] = {"calls": [{"tool": "query_levels", "params": {}},
+                                          {"tool": "list_types", "params": {"category": "OST_Walls"}}],
+                                "task": "Read levels and wall types"}
 
     def drop_chat_tickets(self, sid):
         if not self.chat_approval:
@@ -2654,7 +2736,7 @@ class MCPHost:
         return "read" if reads and all(reads) else "write"
 
     def row_batch(self, calls):
-        if not self.chat_approval:
+        if not self.chat_approval or self.off_tables:
             return None
         tools = Counter(e.tool for e in calls if not self.service.read_only_pack(e.tool))
         for name, count in tools.items():
@@ -2717,9 +2799,16 @@ class MCPHost:
                 schema["properties"]["kind"]["description"] += " List sources for rows_from. Use names for examples."
             description = " ".join(schema.pop("description").split())
             if self.chat_approval and model is Call:
-                description = CALL_TABLES + description
+                if not self.off_tables:
+                    description = CALL_TABLES + description
             if self.chat_approval and model is Code:
-                description = TABLE_ADVICE + " " + description
+                if self.off_tables:
+                    description = description.replace(REUSE_ADVICE, "")
+                else:
+                    advice = TABLE_ADVICE
+                    if "no-row-checks" in self.ablation:
+                        advice = advice.replace("no review", "monitor review")
+                    description = advice + " " + description
                 description = description.replace("Every parameter needs a default.", "Only run-once parameters need defaults.")
             if model is Call and not self.chat_approval:
                 description = description.replace("(up to 50)", "(up to 20)")
@@ -3093,6 +3182,10 @@ class MCPHost:
         return types.ListToolsResult(tools=tools)
 
     async def call_tool(self, ctx, params):
+        async with ablation.request(self, params.name):
+            return await self.receive(ctx, params)
+
+    async def receive(self, ctx, params):
         state = ctx.lifespan_context
         # Claim the first call before any await, validation, form, queue or service work.
         if self.chat_approval and not state.started:
@@ -3102,7 +3195,7 @@ class MCPHost:
             if name in self.unattended_clients:
                 self.change_mode(state, "unattended", "owner:policy", policy="--unattended-client " + name)
                 state.learning.winners = await asyncio.to_thread(experience.winners, self.h.ports.revit)
-                if not self.stage_tools:
+                if not self.stage_tools and not ablation.skipped("no-context", "start_pack"):
                     await asyncio.to_thread(self.start_pack, True)
             elif state.mode.name == "unsettled":
                 notice = self.mode_notice
@@ -3111,6 +3204,10 @@ class MCPHost:
                 question = dict(session_id=None, state="answered", usage=[], mode_pending=True, state_seq=state.board.seq,
                                 text="Which mode for this connection, unattended or ask?",
                                 mode_notice=notice, next=MODE_NEXT.format(ticket=state.mode.ticket), **state.mode.status())
+                if ablation.on("no-context"):
+                    question["next"] = question["next"].split(" Its reply")[0] + " Then retry the task call."
+                if params.name == "harness_status":
+                    question["ablation"] = sorted(self.ablation)
                 return types.CallToolResult(structured_content=question, content=[types.TextContent(text=line_json(question))])
         schedule = Schedule()
         if state.board:
@@ -3118,7 +3215,9 @@ class MCPHost:
             if params.name == "harness_state":
                 try:
                     args = State.model_validate(params.arguments or {})
-                    view = self.stage_view(state, args.plan) if state.mode.name == "unattended" else None
+                    view = None
+                    if state.mode.name == "unattended" and not self.stages_off("stages"):
+                        view = self.stage_view(state, args.plan)
                     board_state = await state.board.read(args.since, args.wait_s)
                     if view is not None:
                         board_state["stages"] = self.stage_view(state) if args.wait_s else view
@@ -3210,6 +3309,11 @@ class MCPHost:
             pass  # Optional statistics must not turn a completed write into an error.
 
     async def run_call(self, ctx, params, call):
+        # An accepted asynchronous call can outlive the request that submitted it.
+        async with ablation.request(self, params.name):
+            return await self._run_call(ctx, params, call)
+
+    async def _run_call(self, ctx, params, call):
         state = ctx.lifespan_context
         observations = state.observations if self.chat_approval else None
         with (self.track_call(state, call),
@@ -3236,7 +3340,7 @@ class MCPHost:
                 if progress and result is not None:
                     if call.review_waited_s is not None:
                         result["review_waited_s"] = round(call.review_waited_s, 3)
-                    if call.wrote and state.mode.name == "unattended":
+                    if call.wrote and state.mode.name == "unattended" and not self.stages_off("stage_next"):
                         result["stage_next"] = self.stage_view(state)["next"]
                         if progress.stage_note:
                             result["stage_note"] = progress.stage_note
@@ -3269,6 +3373,14 @@ class MCPHost:
                 await self.measure_creation(state, params, call, result)
             if result is not None and (state.board or params.name == "harness_status"):
                 if params.name == "harness_status":
+                    if self.chat_approval or self.ablation:
+                        # The 0.2.0 status protocol carries the field only in an experiment run.
+                        result["ablation"] = sorted(self.ablation)
+                    if ablation.skipped("no-context", "status_trimming"):
+                        if "section" in result:
+                            end = result["offset"] + len(result["entries"])
+                            result["next_offset"] = end if end < result["total"] else None
+                        return self.response(result)
                     if "section" in result:
                         return self.response(result, text=status_report.page(result))
                     if "sections" in result:
@@ -3454,6 +3566,13 @@ class MCPHost:
                 raise ApiError(404, "unknown_tool")
             if model is Code and (params.arguments or {}).get("probe") is True:
                 model = Probe
+            if self.off_tables and model in (Call, Code):
+                request = params.arguments or {}
+                entries = request.get("calls")
+                entries = entries if isinstance(entries, list) else [request]
+                if ({"rows", "rows_from"} & request.keys() or any(
+                        isinstance(e, dict) and str(e.get("tool")).strip().casefold() in self.off_tables for e in entries)):
+                    ablation.refuse("no-tables", "Table tools are off in this session. Write code instead with harness_code.")
             if model is Call and {"calls", "expect"}.issubset(params.arguments or {}):
                 raise ApiError(422, "invalid_args", BATCH_EXPECT)
             if model is Call and self.helper_hints:
@@ -3670,7 +3789,10 @@ class MCPHost:
             if isinstance(args, Call):
                 args.check_shape()
                 if args.calls:
-                    call_kind = "write" if self.row_batch(args.calls) else self.batch_kind(args.calls)
+                    table = self.row_batch(args.calls)
+                    if table and ablation.on("one-row"):
+                        ablation.check_size(sum(not self.service.read_only_pack(e.tool) for e in args.calls))
+                    call_kind = "write" if table else self.batch_kind(args.calls)
                     if reading and call_kind != "read":
                         raise ApiError(409, "tool_changed", "A queued read is no longer read-only.")
                 elif isinstance(args, RowCall):
@@ -3726,7 +3848,7 @@ class MCPHost:
                         result = self.settle_mode(ctx, args)
                     if state.mode.name == "unattended":
                         state.learning.winners = await asyncio.to_thread(experience.winners, self.h.ports.revit)
-                    if first and state.mode.name != "unsettled":
+                    if first and state.mode.name != "unsettled" and not ablation.skipped("no-context", "start_pack"):
                         # Task book 30 L1: the first settled answer carries what to start from.
                         state.start_given = True
                         result["start"] = await asyncio.to_thread(self.start_pack, state.mode.name == "unattended",
@@ -3802,7 +3924,8 @@ class MCPHost:
                     async with self.h.bound():
                         result["built"] = await (history.built if history else closing.Built()).report(
                             status_client, latest.document_id if latest and status_client else None)
-                if self.chat_approval and (section is None or section in model_summary.SECTIONS):
+                if (self.chat_approval and (section is None or section in model_summary.SECTIONS)
+                        and not ablation.skipped("no-context", "closing_summary")):
                     # The full summary stays in this reply until select, brief or the page cuts it.
                     if (summary := await self.closing_summary(state, status_client, document_id)) is not None:
                         result["summary"] = summary
@@ -3896,8 +4019,15 @@ class MCPHost:
                 result["normalized"] = normalized
             if source_descriptions:
                 result["source_description"] = source_descriptions
-            if self.chat_approval and model in (Call, Code, Probe) and result.get("code") == "invalid_args":
-                row_forms.attach(result, params.arguments or {})
+            if model in (Call, Code, Probe) and result.get("code") == "invalid_args":
+                if ablation.skipped("no-context", "row_hints"):
+                    for error in result.get("errors", ()):
+                        for key in ("expected", "example", "did_you_mean") if isinstance(error, dict) else ():
+                            error.pop(key, None)
+                elif self.chat_approval and not self.off_tables:
+                    row_forms.attach(result, params.arguments or {})
+                elif self.chat_approval:
+                    self.calls_form(result, params.arguments or {})
             if cut:
                 result["cut"] = True
             if delegate is not None:
@@ -4675,6 +4805,9 @@ class MCPHost:
                     args.names and "kind" not in args.model_fields_set and all(n in row_sources.SOURCES for n in args.names)):
                 if args.names and args.query is not None or args.needs or args.wait_s:
                     raise ApiError(422, "invalid_arguments", "Use names or query for sources, without needs or wait_s.")
+                if ablation.skipped("no-tables", "row_sources"):
+                    return dict(tools=[], matched=0, total=0, picked_by="lexical",
+                                text="Table tools are off in this session. Write code instead with harness_code.")
                 return row_sources.catalogue(args.names, args.query, args.limit)
             if args.needs:
                 return await self.cover_needs(args.needs)
@@ -5048,18 +5181,24 @@ class MCPHost:
             result = error_result(sid, exc, self.output)
             if result["code"] in ("rows_changed", "no_rows"):
                 result.update({k: v for k, v in exc.payload.items() if k in ("rows", "rows_changed", "skipped")})
-            if result["code"] == "use_levels":
+            if (result["code"] in ("use_levels", "use_source", "use_rows", "use_builtin")
+                    and ablation.skipped("no-context", "alternative_call")):
+                for key in ("tool", "call", "rows_from", "or_write", "set", "notes", "next"):
+                    exc.payload.pop(key, None)
+            elif result["code"] == "use_levels":
                 result.update({k: exc.payload.pop(k) for k in ("rows", "rows_from") if k in exc.payload})
                 result["next"] = ("Replace rows with rows_from: one storey's rows as a table crossed with levels. "
                                   "Or explain in typed_rows_reason (20+ characters) why each storey is typed.")
-            if result["code"] == "use_source":
+            elif result["code"] == "use_source":
                 result.update({k: exc.payload.pop(k) for k in ("rows", "rows_from") if k in exc.payload})
                 result["next"] = "Replace rows with rows_from, or explain the exception in typed_rows_reason (20+ characters)."
                 if not isinstance(result.get("rows_from"), dict) or "cross" not in result["rows_from"]:
                     result["next"] += " " + row_forms.PER_STOREY
-            if result["code"] == "use_rows":
+            elif result["code"] == "use_rows":
                 result.update({k: v for k, v in exc.payload.items() if k in ("tool", "call", "or_write", "next")})
-            if result["code"] == "use_builtin":
+            elif result["code"] == "use_builtin":
+                if isinstance(exc.payload.get("next"), str) and ablation.on("no-row-checks"):
+                    exc.payload["next"] = exc.payload["next"].replace(", no review.", ".")  # the monitor reviews it
                 result.update({k: v for k, v in exc.payload.items()
                                if k in ("tool", "call", "set", "unmapped", "missing", "notes", "next")})
             if isinstance(args, Code) and (added := result["errors"][0].pop("uses_added", None)):
@@ -5073,7 +5212,7 @@ class MCPHost:
             if step := self.next_step(result):
                 result["next"] = step
             if (isinstance(args, Call) and result["code"] in ("invalid_args", "unknown_tool", "invalid_tool_name")
-                    and result["text"] != BATCH_EXPECT):
+                    and result["text"] != BATCH_EXPECT and not ablation.skipped("no-context", "call_help")):
                 result["text"] += " " + CALL_HELP
         result.update(self.asking.get().get("monitor_fields", {}))
         if cause := self.asking.get().get("monitor_unavailable"):
@@ -5090,6 +5229,9 @@ class MCPHost:
         if self.result_hints and isinstance(args, Code):
             given = ctx.lifespan_context.token_hints
             for rule, text in api_hints.token_hints("\n".join(filter(None, (args.code, getattr(args, "verify", None))))):
+                if rule == "measure" and (ablation.skipped("no-tables", "measure_hint")
+                                          or ablation.skipped("no-row-checks", "measure_hint")):
+                    continue  # It says the fixed row checks decide creation, and they do not run.
                 if rule not in given:
                     given.add(rule)
                     hints.append(text)
@@ -5098,7 +5240,8 @@ class MCPHost:
                 hints.append(BUILT_HINT)
         if previous := self.asking.get().get("previous_failure"):
             result["previous_failure"] = previous[0] if len(previous) == 1 else previous
-            if any(not record.get("stale") for record in previous):
+            if (any(not record.get("stale") for record in previous)
+                    and not ablation.skipped("no-context", "previous_failure_next")):
                 result["next"] = " ".join(filter(None, (result.get("next"), PREVIOUS_FAILURE_NEXT)))
         if hints:
             result["hint"] = " ".join(hints)
@@ -5132,6 +5275,7 @@ class MCPHost:
             self.remember_build(ctx.lifespan_context.repeats, args, result,
                                 resume_card["card_id"] if resume_card else None)
         if (self.chat_approval and isinstance(args, RowInput) and not args.preview and result.get("state") != "error"
+                and not ablation.on("no-context")
                 and (advice := row_forms.per_level_advice(ctx.lifespan_context.per_level,
                                                           ctx.lifespan_context.per_level_advised,
                                                           args.model_dump(include={"tool", "rows", "rows_from"}),
@@ -5205,7 +5349,8 @@ class MCPHost:
         return False
 
     async def closing_probe(self, state, code):
-        if not state.unattended or not (wanted := await asyncio.to_thread(closing.categories, code)):
+        if ablation.on("no-row-checks") or not state.unattended or not (
+                wanted := await asyncio.to_thread(closing.categories, code)):
             return
         async with self.h.bound():
             try:
@@ -5343,7 +5488,10 @@ class MCPHost:
         if groups:
             installed = [items[0] for items in groups.values()]
         if self.chat_approval and args.kind in ("tools", "all"):
-            installed = [*installed, *builtin_rows.HARNESS.values()]
+            if self.off_tables:
+                ablation.skipped("no-tables", "list_tables")
+            else:
+                installed = [*installed, *builtin_rows.HARNESS.values()]
 
         def creating(tool):
             # Built-in creating tools and the harness's row tools take rows, rows_from and set.
@@ -5358,7 +5506,8 @@ class MCPHost:
         if include_guides and not catalogue:
             installed = [*installed, *guides.catalogue.values()]
             ctx = self.context.get(None)
-            if self.chat_approval and ctx and ctx.lifespan_context.mode.name == "unattended":
+            if (self.chat_approval and ctx and ctx.lifespan_context.mode.name == "unattended"
+                    and not self.stages_off("stage_map")):
                 installed.append(guides.stage_map)
         query = " ".join((args.query or (args.task if not args.names else "") or "").split())
         by_name = {tool.name.casefold(): tool for tool in installed}
@@ -5402,6 +5551,18 @@ class MCPHost:
                     row = tool.brief()
                 else:
                     row = tool.row(full=full and not catalogue and not brief)
+                if tool.name == "code" and self.off_tables:
+                    row.update(summary="Create elements with written code.")
+                    row.pop("example", None)
+                    if "rules" in row:
+                        row["rules"] = ["Use harness_code for creation. Return element IDs."]
+                if tool.name == "code" and "rules" in row and "no-row-checks" in self.ablation:
+                    # IsCreated still runs in the row loop. Verify bodies and the other checks do not.
+                    row["rules"] = [rule.replace("The harness runs IsCreated and any verify body.",
+                                                  "The harness runs IsCreated. The monitor reviews each table.")
+                                    for rule in row["rules"]]
+                if tool.name == "planning" and "rules" in row:
+                    row["rules"] = self.planning_rules(row["rules"])
                 if mixed and isinstance(tool, helpers.Helper):
                     row["usage"] = "list in uses of harness_code"
                 return row
@@ -5416,7 +5577,7 @@ class MCPHost:
             if not builtin and tool.name in groups and (len(groups[tool.name]) > 1 or
                                                         tool.code_template.startswith(element_rows.cs.HEADER)):
                 row["overloads"] = [tool_row(p)["parameters"] for p in groups[tool.name]]
-            if self.chat_approval and (tool.name in CREATING_BUILTINS or harness or not builtin and (
+            if self.chat_approval and not self.off_tables and (tool.name in CREATING_BUILTINS or harness or not builtin and (
                     (tool.code_template or "").startswith(element_rows.cs.HEADER)
                     or (getattr(tool, "validator", None) or {}).get("category"))):
                 for params in [row["parameters"], *row.get("overloads", [])]:
@@ -5657,7 +5818,7 @@ class MCPHost:
             tool = "probe" if isinstance(args, Probe) else (args.name or args.replaces or "harness_code")
         found = call_retries.failure(result)
         count = state.failures.note(tool, call_retries.digest(args.model_dump(mode="json")), found)
-        if count < 2:
+        if count < 2 or ablation.skipped("no-context", "repeat_hints"):
             return
         parameters = None
         if isinstance(args, Call) and args.tool and args.tool.casefold() not in self.hidden_names:
@@ -5955,6 +6116,10 @@ class MCPHost:
                                         prior_probes=exchange.probes if exchange else (),
                                         previous=self.asking.get().get("previous_failure"),
                                         planner=not structured and not proposal.caller_code)
+        if getattr(spec, "elements", None) and ablation.on("no-row-checks"):
+            plan = spec.elements
+            brief["tables"] = [{key: item[key] for key in ("name", "rows", "derived")}
+                               for item in [plan, *(s["elements"] for s in plan.get("siblings", {}).values())]]
         if exchange:
             brief.update({"question": exchange.question,
                           monitor.ANSWER: exchange.answer or self.origin.get().monitor_answer})
@@ -6252,9 +6417,10 @@ class MCPHost:
         answer, cause = None, None
         # Marked batches report only the derived reason. safe_entries checks each pending digest.
         derived_reason = DERIVED_REASON if batch else f"{DERIVED_REASON}; {PENDING_WHY}"
-        may_skip = structured and not self.review_every_call and not (fresh or retry or exchange)
         elements = getattr(spec, "elements", None)
-        if elements and not exchange:
+        may_skip = structured and not self.review_every_call and not (fresh or retry or exchange or elements)
+        # Review every table under no-row-checks, including repeat calls and built-ins.
+        if elements and not exchange and not ablation.on("no-row-checks"):
             derived = (tuple(elements["derived"]),)
             if elements["builtin"]:
                 answer = template_review.Builtin(derived)
@@ -6318,6 +6484,8 @@ class MCPHost:
             # A predecessor failed after this brief was prepared. Discard its stale verdict.
             answer = None
 
+        if elements and ablation.on("no-row-checks") and (answer is None or answer.verdict == "reject"):
+            ablation.refused("no-row-checks", "monitor_review")
         if isinstance(answer, monitor.Review):
             state.builtin_since_review = 0
         self.check_waiting(sid, proposal, spec, mode, instance)
@@ -6538,6 +6706,8 @@ class MCPHost:
                 tool = spec.elements["name"]
                 builtin = spec.elements["builtin"]
                 careful = None if builtin else careful or ELEMENT_WHY
+                if ablation.on("no-row-checks"):
+                    careful = careful or ELEMENT_WHY
             elif self.route == "direct" and proposal.caller_code:
                 careful = careful or "written code"
         if not careful and self.disputed(self.context.get().lifespan_context, spec):
@@ -6561,6 +6731,27 @@ class MCPHost:
             pack = None if isinstance(spec, (BatchSpec, OpenViewSpec)) else self.h.ports.revit.pack_for(spec)
             return await self.prompt(spec, pack, structured)
         if result is None or isinstance(result, Approved):
+            box = self.asking.get()
+            if getattr(spec, "elements", None) and ablation.on("no-row-checks") and not box.get("monitor_approved"):
+                # Personal approval covers the designer decision only. Still require the monitor.
+                sid = self.session_argument() or box["card_session"]
+                proposal, _ = self.service.review_context(sid)
+                scope = await self.wide_scope(self.context.get(), 1)
+                answer, cause = await self.review_in_order(spec, spec.elements["name"], ELEMENT_WHY,
+                                                          sid, structured, scope=scope)
+                if answer is None:
+                    box["monitor_unavailable"] = cause
+                    return MONITOR_UNAVAILABLE
+                if answer.verdict == "ask":
+                    return MONITOR_QUESTION
+                if answer.verdict != "approve":
+                    box["monitor_rejection"] = proposal.monitor_rejection = answer.reason
+                    box["grounds"] = answer.grounds
+                    return MONITOR_REJECTED
+                box["monitor_approved"] = True
+                box["reviewed"] = {**self.review_facts(spec, spec.elements["name"], ELEMENT_WHY),
+                                   "why": ELEMENT_WHY, "reason": answer.reason, "monitor_notes": answer.notes,
+                                   "time": datetime.now(timezone.utc).isoformat(timespec="seconds")}
             await after_review.require_table(self, state, spec)
         return result
 
@@ -6589,7 +6780,8 @@ class MCPHost:
             return details
         prompt, tool, builtin, careful, grantable, grantable_all = details
         rows = getattr(spec, "elements", None)
-        if rows and state.mode.name == "unattended" and not rows.get("siblings"):
+        if (rows and state.mode.name == "unattended" and not rows.get("siblings")
+                and not self.stages_off("stage_note")):
             query = state.row_queries.get(rows.get("rows_guard"), {})
             source = (getattr(origin, "rows_from", None) or query.get("rows_from") or {}).get("source")
             note = stages.check(state, rows, spec.snapshot_document_state, self.h.ports.writes, source)
@@ -6599,6 +6791,7 @@ class MCPHost:
         approved = box["tool_approved"] = self.tool_approval(spec) if not builtin and eligible else None
         tables = CREATING_BUILTINS | set(builtin_rows.HARNESS)
         creating = ((structured and builtin or approved) and not self.review_every_call
+                    and not (rows and ablation.on("no-row-checks"))
                     and state.conversation_grant == "autonomy" and (approved or careful in (None, DERIVED_REASON))
                     and not (proposal.monitor_question or proposal.autonomy_retry)
                     and not isinstance(spec, OpenViewSpec) and not getattr(spec, "selection", None)

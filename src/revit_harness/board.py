@@ -184,7 +184,7 @@ class Repairs:
         failures = {row["index"]: row for row in rows if not row["ok"]}
         if summary := receipt.get("element_result"):
             for check in ("count_ok", "nothing_removed", "nothing_moved"):
-                if not summary[check]:
+                if summary.get(check) is False:
                     key = secrets.token_hex(10)
                     item = clean(dict(id=key, build=label, call=call, task=task, index=None, row=None,
                                       check=check, error=f"{check} failed",
@@ -337,7 +337,7 @@ def summary(call, result):
     entries = result.get("results") or []
     ok = execution_ok(receipt) if receipt else bool(entries) and all(
         e.get("status") == "done" or "ids" in e and "index" in e for e in entries)
-    if "rows_ok" in result:
+    if "rows_ok" in result or ("rows" in result and "ok" in result and result.get("verifier") is False):
         ok = result.get("state") == "done"
     if call.prepare:
         ok = result.get("prepared") is True

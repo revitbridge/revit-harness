@@ -41,7 +41,7 @@ async def present_ids(client, document, ids):
 
 def table(outcome):
     """Keep only private IDs, counts, checks and zero-based failure indices."""
-    item = {key: outcome[key] for key in ("name", "rows", "ok", *CHECKS)}
+    item = {key: outcome.get(key) for key in ("name", "rows", "ok", *CHECKS)}
     return dict(item, categories=outcome.pop("categories"), failed=[r["index"] for r in outcome["failed"]], table=True)
 
 
@@ -71,7 +71,7 @@ class Built:
         row["rows"] += item["rows"]
         row["ok"] += item["ok"]
         row["categories"].update(item["categories"])
-        if item.get("table"):
+        if item.get("table") and item["rows_ok"] is not None:
             # Task book 32 N4: categories a fixed-check table created, apart from single calls.
             row.setdefault("table_categories", set()).update(item["categories"].values())
         for check in CHECKS:
@@ -93,7 +93,9 @@ class Built:
         for item in self.tools.values():
             for key, category in item["categories"].items():
                 by_category[category].add(key)
-            row = {k: item[k] for k in ("name", "rows", "ok", *CHECKS)}
+            row = {k: item[k] for k in ("name", "rows", "ok")}
+            if item["rows_ok"] is not None:
+                row.update({k: item[k] for k in CHECKS})
             rows.append(dict(row, failed=list(item["failed"]), ids=set(item["categories"])))
         present = await present_ids(client, document, set().union(*by_category.values()))
 

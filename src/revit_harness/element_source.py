@@ -4,6 +4,7 @@ import json
 import re
 
 from revit_bridge.capabilities.template import CODE, STRING, Lexer, PLACEHOLDER_RE
+from revit_harness import ablation
 from revit_harness import code_literals, helpers
 
 
@@ -698,11 +699,14 @@ if (rows.Any(item => item.WallId == 0))
         host = HOST.replace("// distance", DISTANCE if method.name.endswith("_on_wall") else "")
         if method.name.endswith("_on_wall"):
             host += ON_WALL
-    if method.verify:
+    checking = not ablation.on("no-row-checks")
+    if method.verify and (checking or not method.builtin):
+        # Keep caller-supplied code in sandbox and compile checks even when the verifier is not run.
         methods += f"\nbool Verify({row} row, Element element) {{\n{method.verify}\n}}"
+    if checking and method.verify:
         verify = """check = "verify";
             if (element == null || !Verify(row, element)) throw new InvalidOperationException("Verification failed.");"""
-    if checks := kind_checks(method):
+    if checking and (checks := kind_checks(method)):
         functions.append(KIND_CHECK)
         verify += """
             check = "verify";
@@ -722,7 +726,7 @@ if (rows.Any(item => item.WallId == 0))
                 check = "set";
                 %s
             }""" % setter
-        if method.verify:
+        if checking and method.verify:
             verify += "\n            if (row.Set != null) ApplyValues(element, row.Set, true);"
     loop = loop.replace("MakeOne()", method.title + "(" + args + ")").replace("// set", apply).replace("// verify", verify)
     # The add-in supplies the closing brace of Execute. Close it here and let that

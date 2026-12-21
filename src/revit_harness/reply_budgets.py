@@ -13,6 +13,7 @@ trace and the unattended report."""
 from collections import deque
 from dataclasses import dataclass, field
 
+from revit_harness import ablation
 from revit_harness.cards import line_json, one_line
 
 WRITE = 900
@@ -65,7 +66,7 @@ def shape(tool, result, memory, arguments):
         if stage and stage != memory.last_stage:
             result["stage_next"] = stage
         memory.last_stage = stage
-    if not ENABLED or not isinstance(result, dict):
+    if not ENABLED or not isinstance(result, dict) or ablation.skipped("no-context", "reply_trimming"):
         return result
     written = False
     typed = tool == "harness_call" and ("rows" in arguments or bool(arguments.get("rows_ticket")))
@@ -160,7 +161,7 @@ def error_reply(result):
 
 def names_reply(result):
     """A harness_tools names call: one example in the whole reply and no tool_changes."""
-    if not ENABLED:
+    if not ENABLED or ablation.skipped("no-context", "names_trimming"):
         return result
     reply = {k: v for k, v in result.items() if k != "tool_changes"}
     seen = False

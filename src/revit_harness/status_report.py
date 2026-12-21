@@ -1,5 +1,5 @@
 """Bounded chat status and newest-first pages of the same retained records."""
-from revit_harness import model_summary
+from revit_harness import ablation, model_summary
 from revit_harness.cards import line_json, one_line
 from revit_harness.packs import pack_origin
 
@@ -54,7 +54,8 @@ def select(result, args, tools):
     result["totals"]["runs"] += report["older"]
     result["sections"] = {key: dict(count=len(rows), newest=rows[-RECENT:][::-1]) for key, rows in groups.items()}
     # Bound the old structured views independently of how many entries are available to page.
-    recent(result, RECENT)
+    if not ablation.on("no-context"):
+        recent(result, RECENT)
     return result
 
 

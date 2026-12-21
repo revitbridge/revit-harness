@@ -148,7 +148,7 @@ class Record:
         if category == "(types)":
             counts = Counter({category: sum(counts.values())})
         self.counts.update(counts)
-        if item.get("table") and not all(item[k] is True for k in built.CHECKS):
+        if item.get("table") and any(item[k] is False for k in built.CHECKS):
             self.failed.update(counts or [category])
 
     def view(self, catalogue, repairs=(), winners=None):
