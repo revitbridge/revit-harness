@@ -162,6 +162,7 @@ async def test_guides_are_local_and_status_tracks_full_reads(monitored, model, r
         assert (await call(client, "status"))["guides_read"] == sorted(START_GUIDES)
         match = await call(client, "tools", kind="guides", task="offset wall line")
         assert match["picked_by"] == "lexical" and match["tools"] == [GUIDE.row()]
+        assert not any(guides.advice(task) for task in ("list all rooms", "tag 20 rooms", "create a level at 3000"))
         full = await call(client, "tools", kind="guides", names=[GUIDE.name], detail="full")
         row, = full["tools"]
         assert row["rules"] == GUIDE.rules and row["when"] == GUIDE.when

@@ -8,6 +8,7 @@ from tests.test_async_calls import collect
 from tests.test_grants_and_review import accepting
 from tests.test_mcp_server import anyio_backend, connect, server
 from tests.test_monitor import APPROVE, REJECT, brief, monitored, reply
+from tests.test_monitor_questions import ASK, QUESTION
 from tests.test_probe import dry_runs
 from tests.test_write_code import call, compiling, ran
 
@@ -59,3 +60,14 @@ async def test_preparation_denial_or_missing_rollback_never_publishes(monitored,
         row, = (await call(client, "state"))["tools"]
         assert row["state"] == ("rejected" if reject else "failed")
         assert failure["reason"] == REJECT["reason"] and not dry_runs(walls)
+    # A question that stays open on code that may delete prepares nothing either. There is no card to decline.
+    model.turns.extend([reply(**ASK)] * 6)
+    host.grants.clear()
+    risky = dict(CODE, name="risky_walls", code="// removes nothing\n" + CODE["code"])
+    async with connect(host) as client:
+        await begin_autonomy(client, monkeypatch)
+        for code in ["monitor_question"] * 5 + ["autonomy_unavailable"]:
+            failure = await collect(client, await call(client, "code", **risky, prepare=True))
+            assert failure["code"] == code, failure
+        assert failure["monitor_question"] == QUESTION and failure["next"].startswith("Nothing was prepared")
+        assert "harness_decline" not in failure["next"] and "final report" in failure["next"] and not ran(walls)

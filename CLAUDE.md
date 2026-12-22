@@ -283,7 +283,11 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   probes, the question and `caller's answer (not verified)`. Allow at most
   five questions per connection in a sliding window of 20 executed cards.
   A second or over-limit ask without a blocking ground becomes approval
-  with the whole question as one additional note. Keep remaining doubts
+  with the whole question as one additional note, except on a high-risk card (`MCPHost.high_risk`:
+  an excluded or hard-to-undo tool, or code that deletes, calls by name or keeps running). That card
+  does not run: return `autonomy_unavailable` with the whole question in `monitor_question`, revoke approvals
+  as for an unavailable verdict and leave the card to the designer's own decision. A derived value or a
+  pending review alone is not high risk. Keep remaining doubts
   in `monitor_notes` in the result (unattended chat replies keep a count and the first note's first
   160 characters), ledger, review and autonomy histories and unattended report. Notes allow execution.
   An approve permits the exact card under the existing grant after
@@ -920,7 +924,11 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   behind waiting reviews, including slot wait. On failure or malformed output,
   return lexical results with `judged: false` on undecided needs. Omit tools excluded
   in the current mode and mark pending saves `state: "saving"`.
-  Return a tool name and parameter names or `missing: true` for each need in order.
+  Return a tool name and parameter names or `missing: true` for each need in order. Without a monitor
+  judgement a need with no ASCII letter or digit gets only `judged: false`.
+  A single match by words is clear only when it shares two words without a digit.
+  Rank lists, `needs`, `task` and `nearest_tools` over one pool (`packs.listed_tools`), which includes the
+  `ensure_*` row tools when they are offered.
   For `task`, send the
   healthy brief catalogue, using the top 80 by lexical rank when it exceeds
   40,000 characters. Return up to three installed picks in full with
@@ -933,8 +941,9 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   brief helpers. Show the counts. An unqualified helper list shows all
   summaries.
   For word queries rank eligible packs with BM25 over
-  English words, CJK characters and bigrams. Require half the distinct terms,
-  skip single-use packs and count unhealthy and `not_for` exclusions. Offer
+  English words, CJK characters and bigrams. In tool search join plurals and
+  require half the distinct terms, not counting terms with a digit. In the duplicate guard and for guides
+  keep plurals apart and count every term. Skip single-use packs and count unhealthy and `not_for` exclusions. Offer
   `detail: brief` for scanning and suggest it above 20,000 JSON characters.
   On `none_fit`, give up to three brief `nearest` alternatives for `considered`.
 - Keep `harness_code` tool and parameter descriptions in English. Require at
@@ -1454,7 +1463,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   processes and calls by name run normally. `read_anyway` or `verify_anyway` runs it.
   A `harness_code` probe that `built.reads_only` accepts, whose collectors all select a literal category or a
   class in `built.CLASSES` and that reads by id only `GetElement(x.LevelId)` or `GetElement(x.GetTypeId())`,
-  gets a `hint` once per connection when fixed-check tables (not single calls) of this connection created every
+  gets a `hint` once per connection when tables (not single calls) of this connection whose program ran the
+  row checks (`element_source.fixed_checks`: a verifier, built-in or the caller's, or the check of its kind) created every
   category it reads on the open document: "These elements passed the fixed row checks (level, top level,
   offsets, host). harness_status built and summary list them." Read the document header only after that local
   check passes. Never refuse for it (task book 32 N4).

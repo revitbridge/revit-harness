@@ -9,6 +9,7 @@ from revit_harness import ablation, api_hints, cli, mcp_server, row_forms
 from tests.test_api_hints import compiler, diagnostic
 from tests.test_autonomy import AUTO, unattended, unattended_card
 from tests.test_builtin_rows import COLUMN
+from tests.test_clients import GRID_CALL
 from tests.test_element_rows import LEVEL, ROWS, Rows
 from tests.test_grants_and_review import accepting
 from tests.test_mcp_server import anyio_backend, connect, server
@@ -80,15 +81,15 @@ def test_argument_details_stay_without_context():
 
 
 @pytest.mark.parametrize("off", [False, True])
-async def test_table_visibility_and_calls(monitored, revit, tmp_path, monkeypatch, off):
+async def test_table_visibility_and_calls(monitored, model, revit, tmp_path, monkeypatch, off):
     monkeypatch.setenv(ENV, "no-tables" if off else "")
     trace = tmp_path / "trace.jsonl"
     doc = Rows(revit)
     async with connect(monitored(trace=trace), settle=False) as client:
         _, answer = await question_and_answer(client, "unattended")
         start = answer["start"]
-        assert bool(start["creating"]) != off and start["editing"]
-        assert ("create_wall" in json.dumps(start)) != off
+        assert "create_wall" in json.dumps(start["creating"]) and start["editing"]
+        assert ("ensure_material" in json.dumps(start)) != off and ("rows" in json.dumps(start)) != off
         # Table-free lines stay. The stage table does not, since code writes never advance it.
         assert "no harness_state polling" in start["text"] and ("harness_state.stages" in start["text"]) != off
         planning = start["guides"]["planning"]
@@ -96,21 +97,27 @@ async def test_table_visibility_and_calls(monitored, revit, tmp_path, monkeypatc
         assert any("rows" in rule for rule in planning) != off and any("TopsNotAtALevel" in r for r in planning)
         listed = await call(client, "tools", names=["ensure_material", "create_wall", "query_levels"])
         names = {row["name"] for row in listed["tools"]}
-        assert "query_levels" in names and ("ensure_material" in names) != off and ("create_wall" in names) != off
+        assert "query_levels" in names and ("ensure_material" in names) != off and "create_wall" in names
         state = await call(client, "state", plan=[dict(kind="OST_Walls")])
         assert ("stages" in state) != off and ("create_wall" in json.dumps(state.get("stages"))) != off
-        # A refused read batch keeps the calls form, with reads in its example.
         entry = await call(client, "call", calls=[dict(tool="query_levels", params={}, task="Read levels")])
         error = entry["errors"][0]
         assert entry["code"] == "invalid_args" and error["expected"] == row_forms.FORMS["calls"][0], entry
-        assert ("create_level" in json.dumps(error["example"])) != off and error["example"]["calls"]
+        assert "create_level" in json.dumps(error["example"])
         result = await call(client, "call", tool="create_wall", rows=ROWS[:2])
         if off:
             assert "table tools are off" in result["text"].lower() and "write code" in result["text"].lower()
-            batch = await call(client, "call", calls=[dict(tool="create_wall", params=ROWS[0])])
-            assert not (await call(client, "tools", kind="sources"))["tools"]
-            assert "table tools are off" in batch["text"].lower()
-            assert not doc.writes and any(r.get("ablation") == "no-tables" for r in records(trace))
+            for tool, args in (("call", dict(tool="create_wall", rows_from={"with": ROWS[0]})), ("code", COLUMN)):
+                refused = await call(client, tool, **args)
+                assert refused["state"] == "error" and "table tools are off" in refused["text"].lower(), refused
+            nested = await call(client, "call", calls=[dict(tool="create_wall", rows=ROWS[:2])], task="Create walls")
+            assert nested["code"] == "invalid_args" and "rows" in nested["text"], nested  # never a field of an entry
+            assert not (await call(client, "tools", kind="sources"))["tools"] and not doc.writes
+            model.turns.append(reply(**APPROVE))  # the first card of the autonomy period
+            single = await call(client, "call", **GRID_CALL)
+            done = await call(client, "confirm", **unattended_card(single), **AUTO)
+            assert done["execution"]["tool"] == GRID_CALL["tool"] and "4242" in done["text"], done  # sent; this fake counts tables only
+            assert any(r.get("ablation") == "no-tables" for r in records(trace))
         else:
             await call(client, "confirm", **unattended_card(result), **AUTO)
             assert len(doc.writes) == 1
@@ -167,9 +174,20 @@ async def test_row_checks_and_monitor(monitored, revit, model, monkeypatch, tmp_
 async def test_context(monitored, revit, monkeypatch, off):
     monkeypatch.setenv(ENV, "no-context" if off else "")
     doc = Summarized(revit, {0: page()})
-    async with connect(monitored(), settle=False) as client:
+    host = monitored()
+    async with connect(host, settle=False) as client:
         _, answer = await question_and_answer(client, "unattended")
         assert ("start" in answer) != off
+        tools = {t.name: t.description for t in (await client.list_tools()).tools}
+        advice = (mcp_server.SOURCE_ADVICE, mcp_server.LOOP_ADVICE, mcp_server.TABLE_ADVICE, mcp_server.CALL_TABLES)
+        shown = [host.instructions(), *tools.values()]
+        assert all(any(text in s for s in shown) != off for text in advice)
+        assert any(mcp_server.TABLE_FACTS in s for s in shown) == off
+        rules = (await call(client, "tools", names=["planning"]))["tools"][0]["rules"]
+        short = host.planning_rules(mcp_server.guides.catalogue["planning"].short)
+        for kept in (rules, short):
+            assert any(mcp_server.TABLE_WORDS.search(rule) for rule in kept) != off and any("wait: false" in r for r in kept)
+        assert ("See planning guide" in shown[0]) != off
         assert ("stages" in await call(client, "state")) != off
         card = await call(client, "call", tool="create_wall", rows=ROWS[:12])
         result = await call(client, "confirm", **unattended_card(card), **AUTO)
@@ -268,7 +286,7 @@ async def test_no_advice_about_checks_that_do_not_run(server, revit, monkeypatch
     Rows(revit)
     host = server()
     text = host.instructions()
-    assert len(text) < 2500 and (mcp_server.BUILTIN_SKIP in text) == (not value)
+    assert len(text) < 2500 and (mcp_server.BUILTIN_SKIP in text) == (value != "no-row-checks")
     assert ("single built-in creating calls may skip review" in text) == (value == "no-row-checks")
     assert ("harness_call, no review." in text) == (not value)
     async with connect(host, accepting([])) as client:
@@ -277,7 +295,7 @@ async def test_no_advice_about_checks_that_do_not_run(server, revit, monkeypatch
         rooms = await call(client, "code", **dict(TITLE, code=ROOMS))
         assert api_hints.ROOM_NAME in rooms.get("hint", ""), rooms
         planning = (await call(client, "tools", names=["planning"]))["tools"][0]["rules"]
-        assert any("Poll harness_state" in r for r in planning) and any("spare" in r for r in planning) == (not value)
+        assert any("Poll harness_state" in r for r in planning) and any("spare" in r for r in planning) == (value != "no-row-checks")
         if value == "no-tables":
             return
         rules = (await call(client, "tools", names=["code"]))["tools"][0]["rules"]

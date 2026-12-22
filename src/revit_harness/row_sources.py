@@ -14,7 +14,7 @@ XY = "x y"
 ENDS = "start_x start_y end_x end_y"
 IMPORT = "import_id or import_name (linked or imported CAD)"
 WALL = dict(level_name={"value": "L1"}, **{k: k for k in ENDS.split()})
-COLUMN = dict(x="x", y="y", level_name={"value": "L1"}, type_name={"value": "KZ-500x500"})
+COLUMN = dict(x="x", y="y", level_name={"value": "L1"}, type_name={"value": "Column Type A"})
 # Argument names also form the allowlist, independent of the example.
 SOURCES = {
     "grid_intersections": ("grids", "Optional grids (names)", XY + " grid_a grid_b",
@@ -43,7 +43,7 @@ SOURCES = {
                    "boundary. wall_x/y lie on the location curve. offset_along_wall is in mm from its start.",
                    "level room_number room_name wall_id mid_x mid_y wall_x wall_y offset_along_wall "
                    "length exterior neighbour_number neighbour_name",
-                   "create_door_on_wall", dict(level="L1", where={"neighbour_name": {"eq": "走廊"}}),
+                   "create_door_on_wall", dict(level="L1", where={"neighbour_name": {"eq": "Room A"}}),
                    dict(type_name={"value": "D900"}, level_name={"value": "L1"}, x="wall_x", y="wall_y")),
     "elements": ("category parameters level", "category, parameters (names become fields), optional level",
                  "id type_name level " + XY + " " + ENDS, "create_column",

@@ -34,7 +34,9 @@ from revit_harness.cards import (
 from revit_harness.errors import ApiError
 from revit_harness.lean_spec import ToolOutcome
 from revit_harness.new_tools import code_digest, fixed_units, pack_lock, single_use_names
-from revit_harness.packs import LocalToolStore, name_taken, pack_origin, ranked_tools, tool_row, tool_words
+from revit_harness.packs import (
+    HARNESS_TABLE_NAMES, LocalToolStore, listed_tools, name_taken, pack_origin, ranked_tools, tool_row, tool_words,
+)
 from revit_harness.ports import code_checker, current, writes_code
 from revit_harness.snapshots import project_snapshot
 from revit_harness.trace import readings
@@ -249,14 +251,19 @@ def retry_helpers(request, supplied, failure):
 def relation_matches(users, description, task):
     for field, query in (("description", description), ("source_query", task)):
         if query:
-            yield from ranked_tools(users, query, field=field).nearest
+            yield from ranked_tools(users, query, field=field, exact=True).nearest
+
+
+def from_user(store, tool):
+    """Whether a listed tool is a user pack. The harness's row tools have no file and are not."""
+    return tool.name not in HARNESS_TABLE_NAMES and pack_origin(store, tool.name)[0] == "user"
 
 
 def similar_tools(store: ToolStore, tools, request: dict, *, alternatives=None) -> list:
     """Rank like fields independently, so a foreign-language task cannot dilute the description."""
     spaced = (request["name"] or "").replace("_", " ")
     found = {}
-    users = [t for t in tools if pack_origin(store, t.name)[0] == "user"]
+    users = [t for t in tools if from_user(store, t)]
     user_names = {t.name for t in users}
     builtins = [t for t in tools if t.name not in user_names]
     eligible = user_names if alternatives is not None else {t.name for t in tools}
@@ -273,10 +280,11 @@ def similar_tools(store: ToolStore, tools, request: dict, *, alternatives=None) 
         names.extend(t.name for t in ranked_tools(builtins, request["task"]).matches)
         alternatives.extend(list(dict.fromkeys(names))[:3])
     else:
+        # This refuses code, so it compares words as written: search may join plurals, a refusal may not.
         # Built-ins have no author query. Retain the bridge catalogue fallback for ambiguous names.
-        wanted = set(tool_words(request["task"] + " " + spaced))
-        for tool in ranked_tools(builtins, request["task"] + " " + spaced).matches:
-            hits = wanted.intersection(tool_words(" ".join([tool.name, tool.display_name, tool.description, *tool.applies_when])))
+        wanted = set(tool_words(request["task"] + " " + spaced, exact=True))
+        for tool in ranked_tools(builtins, request["task"] + " " + spaced, exact=True).matches:
+            hits = wanted.intersection(tool_words(" ".join([tool.name, tool.display_name, tool.description, *tool.applies_when]), exact=True))
             if len(hits) >= max(2, .6 * len(wanted)):
                 found.setdefault(tool.name, tool)
     for query in (request["name"], spaced) if request["name"] else ():
@@ -295,7 +303,7 @@ def nearest_tools(revit, request_text: str, reason: str, named) -> list[dict]:
     """The installed tools closest to a request no tool can do: the ones the planner named,
     then the ones the duplicate guard would raise. A calling agent lists them in ``considered``."""
     store = revit.store
-    tools = _reusable(revit, store.list_tools())
+    tools = _reusable(revit, listed_tools(store))
     by_name = {tool.name.casefold(): tool for tool in tools}
     found = {}
     for name in named:
@@ -519,11 +527,11 @@ def _listed(request):
             if not request.get("chat") or item.partition(":")[2].strip()}
 
 
-def _explained(request, installed):
+def _explained(revit, request, installed):
     if not request.get("chat"):
         return False
     # A reason explicitly scoped to one installed tool only explains that tool.
-    names = {t.name.casefold() for t in installed}
+    names = {t.name.casefold() for t in [*installed, *getattr(revit.store, "row_tools", ())]}
     return any(item.strip() and (":" not in item or item.partition(":")[0].strip().casefold() not in names)
                for item in request["considered"])
 
@@ -536,7 +544,7 @@ def _installed(revit):
 
 def _candidates(revit, request):
     installed = _installed(revit)
-    if _explained(request, installed):
+    if _explained(revit, request, installed):
         return {}
     tools = _reusable(revit, installed)
     if work := generalization.get():
@@ -634,7 +642,7 @@ def _guard(revit, request: dict, *, client=False, replacement=False, considered=
     listed.update(name.casefold() for name in considered)
     alternatives = request.setdefault("builtin_alternatives", []) if request.get("run_once") else None
     similar = similar_tools(store, tools, request, alternatives=alternatives)
-    unseen = [] if _explained(request, tools) else [tool for tool in similar if tool.name.casefold() not in listed]
+    unseen = [] if _explained(revit, request, tools) else [tool for tool in similar if tool.name.casefold() not in listed]
     if unseen:
         advice = ("Call it with harness_call" if request.get("run_once") else
                   f"These installed tools may already do this. Use {run} with one of them")

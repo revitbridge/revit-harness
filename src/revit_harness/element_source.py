@@ -335,6 +335,7 @@ TOP_LEVEL = {"top", "toplevel", "nextlevel", "tolevel", "endlevel", "level2"}  #
 TOP_OFFSET, BASE_OFFSET, SILL = {"topoffset"}, {"baseoffset", "bottomoffset"}, {"sillheight", "sill"}
 TO_MM = {None: 1.0, "mm": 1.0, "m": 1000.0, "feet": 304.8}
 NUMBERS = ("double", "number", "float", "int", "integer")
+VERIFY_CALL = "!Verify(row, element)"
 KIND_CHECK = """void KindCheck(Element element, Dictionary<string, object> set, BuiltInParameter key, double expectedMm) {
     if (set != null && set.ContainsKey(key.ToString())) return;  // the row's set gives it and reads it back
     var p = element.get_Parameter(key);
@@ -368,6 +369,13 @@ def _expected(param):
         value = f"({value} ?? 0)"
     factor = TO_MM.get(param.get("unit"), 1.0)
     return value if factor == 1.0 else f"{value} * {factor!r}"
+
+
+def fixed_checks(program):
+    """Whether the program that wrote a table checked each element: with a verifier (a built-in's or the caller's
+    verify body) or with the check of its kind (KINDS). KINDS leaves beams out, so a beam table of the built-in
+    counts and a user beam function counts only with a verify body."""
+    return VERIFY_CALL in program or KIND_CHECK in program
 
 
 def kind_checks(method):
@@ -715,7 +723,7 @@ if (rows.Any(item => item.WallId == 0))
         methods += f"\nbool Verify({row} row, Element element) {{\n{method.verify}\n}}"
     if checking and method.verify:
         verify = """check = "verify";
-            if (element == null || !Verify(row, element)) throw new InvalidOperationException("Verification failed.");"""
+            if (element == null || %s) throw new InvalidOperationException("Verification failed.");""" % VERIFY_CALL
     if checking and (checks := kind_checks(method)):
         functions.append(KIND_CHECK)
         verify += """

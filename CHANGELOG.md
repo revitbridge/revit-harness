@@ -38,6 +38,23 @@
 - A row that was left out closes no repair. Only the repairs a call names and those of rows it wrote close.
 - `harness_state` refuses `elements` together with `since`, `wait_s` or `plan`.
 - `scripts/check_written_elements.py` checks this record against real Revit.
+- A monitor question that stays open no longer releases a high-risk card. When the second review still asks,
+  or the question allowance is used up, a card that deletes, may delete, keeps running or is hard to undo
+  returns `autonomy_unavailable` with the whole question. Other cards still run with the question as a note.
+- `harness_tools` lists, `needs`, `task` picks and `nearest_tools` choose from one pool that includes
+  `ensure_material`, `ensure_family_type` and `ensure_layered_type`.
+- Tool search treats plural and singular as one word and does not require numbers, sizes and level marks to match.
+- A need without any English word is `judged: false` instead of `missing: true` when no monitor judged it.
+  A tool that shares only one word with a need is no longer a settled answer.
+- The hint that elements passed the fixed row checks comes only for tables whose program checked each
+  element. A table of a saved function without `verify`, such as beams, no longer counts.
+- The planning guide says to poll `harness_state` only after `wait: false`. The `harness_code` description says
+  that code without rows runs once and is not saved as a tool.
+- The examples of row sources and of the `code` guide use neutral names.
+- `REVIT_HARNESS_ABLATION=no-tables` now removes only tables. Built-in creating tools stay listed and take
+  one element per call in `params`. `no-context` now also removes the advice about sources, loops and tables from
+  the instructions, tool descriptions and `planning` guide, while tables keep working. Both switches changed meaning, so
+  runs made with them before this change cannot be pooled with later runs.
 - `harness_state.repairs` groups the open failed rows by tool, check and error text: the count and one example per
   group within 1,500 characters. The new argument `repairs: {"group": ...}` gives every row of a group with its id,
   values and the full error in pages of 3,000 characters, and `repairs: {}` lists every group.

@@ -15,7 +15,7 @@ from tests.test_mcp_server import anyio_backend, connect, server, status_histori
 from tests.test_monitor import APPROVE, DERIVED, REJECT, REVIEW, brief, monitored, reply
 from tests.test_probe import TITLE
 from tests.test_write_batch import card_ids, entries, floors
-from tests.test_write_code import ARGS, LEVELS_UNCHANGED, call, compiling, level_counts, ran
+from tests.test_write_code import ARGS, DELETING, LEVEL_DELETED, LEVELS_UNCHANGED, call, compiling, level_counts, ran
 
 pytestmark = pytest.mark.anyio
 QUESTION = ("Points reach x=-10689.8 but the task states the loop ends at x=-9901.8. "
@@ -104,6 +104,9 @@ def test_converted_question_is_one_whole_note():
     review = monitor.Review.model_validate(dict(ASK, question=question, notes=notes),
                                            context=monitor.Redactor(FAKE_KEY))
     assert review.final().notes == [*notes, "x" * 890 + "[redacted]?"]
+    held = review.final(high_risk=True)
+    assert held.verdict == "undecided" and held.question == "x" * 890 + "[redacted]?" and held.notes == notes
+    assert monitor.Review.model_validate(dict(ASK, grounds="mismatch")).final(high_risk=True).verdict == "reject"
 
 
 async def test_missing_verdict_reasked_once(monitored, model):
@@ -198,6 +201,45 @@ async def test_autonomy_question_keeps_ticket_and_records_notes(monitored, model
         assert other_status["unattended_report"] == {"runs": [], "older": 0} and "autonomy_runs" not in other_status
         assert (await call(client, "confirm", **ids, monitor_answer="again"))["code"] == "invalid_args"
         assert len(model.requests) == 2 and not host.granted_runs
+
+
+@pytest.mark.parametrize("case", ["second", "allowance", "wide_grant"])
+async def test_open_question_never_releases_a_high_risk_card(monitored, model, level_counts, revit, case):
+    """Deleting code whose question stays open does not run. The low-risk cards above still do."""
+    host = monitored()
+    question = QUESTION + " " + "Which levels are marked? " * 20
+    asks = 6 if case == "allowance" else 2
+    model.turns.extend([reply(**dict(ASK, question=question))] * asks)
+    grant = case == "wide_grant"
+    if grant:
+        host.grants.add("*")
+    forms = []
+    async with connect(host, *([accepting(forms)] if grant else [])) as client:
+        if not grant:
+            await unattended(client)
+        for _ in range(5 if case == "allowance" else 1):
+            card = await call(client, "code", **DELETING, expect=LEVEL_DELETED)
+            held = card if grant else await call(client, "confirm", **card_ids(card), **AUTO)
+            assert held["code"] == "monitor_question", held
+            if case == "allowance":
+                await call(client, "decline", session_id=held["session_id"])
+        if case == "allowance":
+            card = await call(client, "code", **DELETING, expect=LEVEL_DELETED)
+            held = await call(client, "confirm", **card_ids(card), **AUTO)
+        else:
+            held = await call(client, "confirm", **card_ids(held), monitor_answer="The task marks them.")
+            prompt = model.requests[-1]["messages"][0]["content"] + str(model.requests[-1]["messages"][1:])
+            assert "An open question means the change does not run." in prompt and "becomes approval" not in prompt
+        assert held["code"] == "autonomy_unavailable" and held["monitor_question"] == question.strip(), held
+        assert not ran(revit) and not identities() and not host.granted_runs
+        assert "designer's own decision" in held["next"] if grant else "final report" in held["next"], held["next"]
+        if grant:  # The designer can still decide the card, once and in person.
+            await call(client, "confirm", **card_ids(held))
+            assert len(forms) == 1 and len(model.requests) == asks and identities() == ["designer:mcp"]
+        else:
+            again = await call(client, "confirm", **card_ids(card), **AUTO)
+            assert again["code"] == "autonomy_unavailable" and again["monitor_question"] == question.strip(), again
+            assert len(model.requests) == asks and not ran(revit)
 
 
 async def test_return_to_unattended_does_not_revive_an_open_question(monitored, model):

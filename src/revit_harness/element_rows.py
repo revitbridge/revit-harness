@@ -879,6 +879,10 @@ def finish(revit, spec, summary, document):
     return published if summary["state"] == "done" else None
 
 
+def fixed_checks(plan):
+    return bool(plan["looped"] and cs.fixed_checks(plan["programs"][0][0]))
+
+
 def row_records(plan, outcome):
     """Private row outcomes for closing repairs. An array row makes several elements and has no identity.
     A row left out was not written by this call, so it closes nothing."""

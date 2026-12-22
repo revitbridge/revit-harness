@@ -12,7 +12,7 @@ rules:
   - 'Add defaults or overload. Repeat storeys: LevelElements, CopyToLevel, then TopsNotAtALevel.'
   - Send dependent work synchronously in order. Use after. Waiting holds write order.
   - 'Compare review_s and write_s_per_entry. Use wait: false only for two or more independent reviews.'
-  - 'Async saves little at a second per entry. Built-in rows spare builtin_left. Poll harness_state (since, wait_s) for grant_left, repairs; keep IDs for harness_result.'
+  - 'Async saves little at a second per entry. Built-in rows spare builtin_left. Poll harness_state (since, wait_s) only after wait: false; keep IDs for harness_result.'
   - 'After the last write returns, call harness_status once and write the final report from built and summary. Do not read the model again, probe to count or list what was built, or look up documentation for it.'
 short:
   - 'Send up to 12 needs in one harness_tools call. Prepare with prepare: true and expect.'

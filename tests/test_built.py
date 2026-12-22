@@ -249,3 +249,19 @@ async def test_probe_of_table_built_categories_hears_the_fixed_checks_once(serve
         again = await call(client, "code", code=marks, **probe)
         assert again["rolled_back"] and BUILT_HINT not in again.get("hint", "")
     assert len(doc.writes) == 1
+    # A built-in's verifier counts for every kind. A user function without one counts only for the kinds in KINDS.
+    beam = dict(task="Place beams", name="lay_beam", description="Places one beam at an x position.",
+                code="return document.Create.NewFamilyInstance(new XYZ(row.x / 304.8, 0, 0), "
+                     "TypeByName<FamilySymbol>(document, \"B\"), LevelByName(document, \"L1\"), StructuralType.Beam);",
+                parameters=[dict(name="x", type="double", unit="mm", description="position", default=0)],
+                uses=["TypeByName", "LevelByName"], rows=[dict(x=0), dict(x=1000)],
+                own_function_reason="This checks a function that brings no verify body.")
+    for category, tool, args, heard in (
+            ("OST_Levels", "call", dict(tool="create_level", rows=[dict(name="L7", elevation=9000)]), True),
+            ("OST_StructuralFraming", "code", beam, False)):
+        doc.category = category
+        async with connect(server(), accepting([])) as client:
+            made = await call(client, tool, **args)
+            assert made.get("ok") == len(args["rows"]), made
+            result = await call(client, "code", code=marks.replace("OST_Walls", category), **probe)
+            assert result["rolled_back"] and (BUILT_HINT in result.get("hint", "")) == heard, result

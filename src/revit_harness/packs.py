@@ -69,6 +69,7 @@ class LocalToolStore(ToolStore):
     """Reuse only parsing. Visibility, file contents, defaults and usage are live on every load."""
 
     hidden_names: frozenset[str] = frozenset()
+    row_tools: tuple = ()  # builtin_rows.HARNESS while this host takes tables. They have no pack file.
 
     def path_of(self, name):
         # ToolStore.load, pack origin and replacement checks all use this lookup.
@@ -294,26 +295,45 @@ STOP_WORDS = frozenset("a an the of on in to with and or for by at from into bet
                        "is are be it its as given new revit model element elements".split())
 
 
-def tool_words(text: str):
-    """Keep repetitions for BM25. Bigrams never span punctuation or field boundaries."""
+def singular(word):
+    """The least normalisation that makes columns and column one word. Queries and packs both pass through it."""
+    if len(word) < 4 or not word.isalpha() or not word.endswith("s") or word.endswith(("ss", "us", "is")):
+        return word
+    if word.endswith("ies") and len(word) > 4:
+        return word[:-3] + "y"
+    return word[:-2] if word.endswith(("sses", "shes", "ches", "xes", "zzes")) else word[:-1]
+
+
+def tool_words(text: str, *, exact=False):
+    """Keep repetitions for BM25. Bigrams never span punctuation or field boundaries. ``exact`` keeps plurals apart."""
     for word in _WORD.findall(text.casefold()):
         if not word.isascii():
             yield from word
             for left, right in zip(word, word[1:]):
                 yield left + right
-        elif word not in STOP_WORDS:
+        elif word not in STOP_WORDS and (word := word if exact else singular(word)) not in STOP_WORDS:
             yield word
 
 
-def _frequencies(tool):
+def _frequencies(tool, exact=False):
     if isinstance(tool, guides.Guide):
-        return Counter(tool_words(" ".join([tool.name, tool.summary, *tool.when])))
+        return Counter(tool_words(" ".join([tool.name, tool.summary, *tool.when]), exact=exact))
     double = " ".join([tool.name, *(tool.applies_when or ())])
     if isinstance(tool, helpers.Helper):
         normal = " ".join([tool.signature, tool.summary, tool.returns, tool.units, *tool.tags])
     else:
         normal = " ".join([tool.display_name or "", tool.description or "", *(tool.tags or ()), tool.source_query or ""])
-    return Counter(tool_words(f"{double} {double} {normal}"))
+    return Counter(tool_words(f"{double} {double} {normal}", exact=exact))
+
+
+def _measured(word):
+    """A count, a size or a level mark (72, 500x500, f1)."""
+    return any(c.isdigit() for c in word)
+
+
+def plain_hits(tool, query):
+    """How many distinct query words without a digit the pack contains."""
+    return sum(not _measured(word) for word in set(tool_words(query)).intersection(_frequencies(tool)))
 
 
 @dataclass
@@ -328,9 +348,13 @@ def healthy(tool):
     return isinstance(tool, (helpers.Helper, guides.Guide)) or tool.failure_count < 2 and not tool.validation_errors
 
 
-def ranked_tools(tools, query: str, *, triggers_only=False, field=None) -> ToolSearch:
-    """BM25 over the eligible packs, breaking ties by name. Only positive scores are suggestions."""
-    wanted = set(tool_words(query))
+def ranked_tools(tools, query: str, *, triggers_only=False, field=None, exact=False) -> ToolSearch:
+    """BM25 over the eligible packs, breaking ties by name. Only positive scores are suggestions.
+    ``exact`` keeps plurals apart and counts every term, as for the duplicate guard and all guide matching."""
+    exact = exact or triggers_only
+    wanted = set(tool_words(query, exact=exact))
+    # A measure adds score. In a search it is no term that a tool must cover.
+    required = len(wanted) if exact else sum(not _measured(word) for word in wanted)
     folded = query.casefold()
     documents = []
     frequency = Counter()
@@ -341,12 +365,12 @@ def ranked_tools(tools, query: str, *, triggers_only=False, field=None) -> ToolS
             hidden += 1
             continue
         if field:
-            counts = Counter(tool_words(getattr(tool, field, None) or ""))
+            counts = Counter(tool_words(getattr(tool, field, None) or "", exact=exact))
             # One common word is weak evidence even in a short description.
             if len(wanted.intersection(counts)) < 2 and len(wanted) > 1:
                 continue
         else:
-            counts = Counter(tool_words(" ".join(tool.when))) if triggers_only else _frequencies(tool)
+            counts = Counter(tool_words(" ".join(tool.when), exact=True)) if triggers_only else _frequencies(tool, exact)
         frequency.update(counts.keys())
         documents.append((tool, counts))
     n = len(documents)
@@ -363,8 +387,13 @@ def ranked_tools(tools, query: str, *, triggers_only=False, field=None) -> ToolS
                     for term, weight in idf.items() if (tf := counts[term]))
         scores.append((score, tool, hits))
     scores.sort(key=lambda row: (-row[0], row[1].name))
-    return ToolSearch([tool for _, tool, hits in scores if hits and 2 * hits >= len(wanted)],
+    return ToolSearch([tool for _, tool, hits in scores if hits and 2 * hits >= required],
                       [tool for _, tool, hits in scores[:3] if hits], hidden, [tool for _, tool, _ in scores])
+
+
+def listed_tools(store: ToolStore) -> list:
+    """What a caller can choose from: the installed packs and the row tools the MCP host offers (``row_tools``)."""
+    return [*store.list_tools(), *getattr(store, "row_tools", ())]
 
 
 def list_packs(store: ToolStore, *, catalog: bool = False) -> list[dict]:

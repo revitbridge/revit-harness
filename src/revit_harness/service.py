@@ -184,6 +184,7 @@ class Proposal:
     host_block_mode: bool | None = None
     monitor_rejection: str | None = None
     monitor_unavailable: str | None = None
+    monitor_undecided: str | None = None  # the open question that keeps a high-risk card from running
     monitor_question: MonitorQuestion | None = None
     autonomy_blocked: bool = False  # Withhold grants and agent review, even on another connection.
     autonomy_retry: AutonomyRetry | None = None

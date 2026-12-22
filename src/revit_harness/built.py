@@ -39,10 +39,11 @@ async def present_ids(client, document, ids):
     return None
 
 
-def table(outcome):
-    """Keep only private IDs, counts, checks and zero-based failure indices."""
+def table(outcome, checked=False):
+    """Keep only private IDs, counts, checks and zero-based failure indices. ``checked``: the program ran the
+    fixed row checks of its kind (element_source.fixed_checks)."""
     item = {key: outcome.get(key) for key in ("name", "rows", "ok", *CHECKS)}
-    return dict(item, categories=outcome.pop("categories"), failed=[r["index"] for r in outcome["failed"]], table=True)
+    return dict(item, categories=outcome.pop("categories"), failed=[r["index"] for r in outcome["failed"]], table=True, checked=checked)
 
 
 def entry(name, category, receipt, success):
@@ -71,7 +72,7 @@ class Built:
         row["rows"] += item["rows"]
         row["ok"] += item["ok"]
         row["categories"].update(item["categories"])
-        if item.get("table") and item["rows_ok"] is not None:
+        if item.get("checked") and item["rows_ok"] is not None:
             # Task book 32 N4: categories a fixed-check table created, apart from single calls.
             row.setdefault("table_categories", set()).update(item["categories"].values())
         for check in CHECKS:

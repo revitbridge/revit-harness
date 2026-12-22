@@ -734,6 +734,8 @@ async def test_harness_code_takes_the_same_pipeline_and_a_person_approves(server
     host = server("ask")
     async with connect(host, accepting(prompts)) as client:
         assert (await call(client, "code", **{**ARGS, "considered": []}))["code"] == "similar_tools"
+        # A reason for one harness row tool explains only that tool.
+        assert (await call(client, "code", **{**ARGS, "considered": ["ensure_material: no color"]}))["code"] == "similar_tools"
         assert (await call(client, "code", **{**ARGS, "name": "create_wall"}))["code"] == "name_taken"
         failed = await call(client, "code", **{**ARGS, "code": "return undefined_name;"})
         assert failed["code"] == "compile_failed" and "CS0103" in str(failed["errors"])

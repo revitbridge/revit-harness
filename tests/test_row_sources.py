@@ -193,6 +193,7 @@ async def test_room_edge_door_example_resolves_host(server, revit):
         spec = example["rows_from"]
         assert example["tool"] == "create_door_on_wall" and "neighbour_name" in spec["where"]
         spec["map"]["type_name"] = {"value": "OST_Doors-TypeA"}
+        spec["where"]["neighbour_name"] = {"eq": "走廊"}
         preview = await call(client, "call", **example, count_by=["neighbour_name", "type_name"])
         assert preview.get("first") == [dict(x=1500, y=6000, type_name="OST_Doors-TypeA", level_name="L1")], preview
         assert preview["by"] == {"neighbour_name": {"走廊": 1}, "type_name": {"OST_Doors-TypeA": 1}}

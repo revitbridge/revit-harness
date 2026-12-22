@@ -67,7 +67,7 @@ async def test_element_guide_shows_overload_and_run_once(monitored):
     async with connect(monitored()) as client:
         guide, = (await call(client, "tools", kind="guides", names=["code"]))["tools"]
         example = guide["example"]
-        assert all(s in example for s in ("parameters:", "rows:", "PlaceBeam(", "KL-300x600",
+        assert all(s in example for s in ("parameters:", "rows:", "PlaceBeam(", "Beam Type A",
                                           "StructuralType.Beam", "TypeByName<FamilySymbol>", "TryEach("))
         assert guide["signatures"]["IsCreated"] == "bool IsCreated(Element e)"
         assert example.count("name: place_beam") == example.count("parameters:") == example.count("rows:") == 2

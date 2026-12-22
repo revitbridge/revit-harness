@@ -877,7 +877,7 @@ class Harness:
                         remaining = len(group["rows"]) - sum(n for _, n in slices)
                         slices.append(({}, remaining))
                         incomplete = element_rows.judge(group["rows"], slices, group, clock() - started)
-                        audit = replace(audit, tables=(*audit.tables, built.table(incomplete)))
+                        audit = replace(audit, tables=(*audit.tables, built.table(incomplete, element_rows.fixed_checks(group))))
                         audit.on_run(spec, who, part, audit, first, after, None)
                     return part, version
                 if not group["looped"]:
@@ -894,7 +894,7 @@ class Harness:
                 slices.append((part, size))
             outcome = element_rows.judge(group["rows"], slices, group, clock() - started)
             records.append((name, element_rows.row_records(group, outcome)))  # before table() takes categories
-            audit = replace(audit, tables=(*audit.tables, built.table(outcome)))
+            audit = replace(audit, tables=(*audit.tables, built.table(outcome, element_rows.fixed_checks(group))))
             try:
                 document = report_identity(first, work.state if work else None)
                 published = None
