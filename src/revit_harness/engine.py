@@ -8,6 +8,7 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, replace
+from functools import partial
 
 from pydantic import ValidationError
 from revit_bridge.validators.base import extract_ids
@@ -70,6 +71,8 @@ class RunAudit:
     added: tuple[int, ...] = ()
     # The journal position right before the write, for the session's record of written elements.
     since: tuple | None = None
+    # Saves a new row function. Set instead of saving it when its review follows the run.
+    publish: Callable | None = None
 
     def review_fields(self, batch):
         if not self.review_skip:
@@ -894,8 +897,14 @@ class Harness:
             audit = replace(audit, tables=(*audit.tables, built.table(outcome)))
             try:
                 document = report_identity(first, work.state if work else None)
-                published = (await asyncio.to_thread(element_rows.finish, self.ports.revit, item, outcome, document)
-                             if not all(p.get("not_sent") for p, _ in slices) else None)
+                published = None
+                if group["publish"] and audit.review_fields(None).get("monitor") == "after":
+                    if element_rows.publishable(outcome):
+                        outcome["tool"] = group["name"]
+                        audit = replace(audit, publish=partial(
+                            element_rows.finish, self.ports.revit, item, dict(outcome), document))
+                elif not all(p.get("not_sent") for p, _ in slices):
+                    published = await asyncio.to_thread(element_rows.finish, self.ports.revit, item, outcome, document)
                 if published:
                     audit = replace(audit, published_sha256=published)
             except (ValueError, OSError) as exc:

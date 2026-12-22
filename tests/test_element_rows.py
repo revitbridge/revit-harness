@@ -52,6 +52,12 @@ class Rows(Model):
         if "var ids = new ElementId[]" in code:
             wall = {"id": 41, "category": "OST_Walls", "is_type": False}
             return self.revit.code_result(request["id"], {"document_id": "doc-1", "items": [wall]})
+        if request["method"] == "dry_run_code_in_revit" and "var rows = new List<" in code:
+            made = len(re.findall(r"new \w+Row \{", code)) - len(self.fail) - self.missing + len(self.new)
+            counts = dict(added=dict(count=made), modified=dict(count=len(self.modified)),
+                          deleted=dict(count=len(self.deleted), ids=list(self.deleted)))
+            return self.revit.ok(request["id"], dict(success=True, rolled_back=True, changes=counts,
+                                                     result=dict(HarnessDocument="doc-1", Value={})))
         if request["method"] != "send_code_to_revit" or "var rows = new List<" not in code:
             return super().handle(request)
         self.writes.append(code)

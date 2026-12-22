@@ -52,6 +52,15 @@
 - An unattended reply no longer offers `harness_confirm` for a card that has run.
 - `rows_typed` names the tool and the table form, so one tool's notice no longer hides another's.
   `REVIT_HARNESS_ABLATION=no-context` removes it.
+- In unattended mode a new row function of `harness_code` runs before its monitor review when its
+  dry run is short and deletes nothing but Revit's internal elements. The reply has `monitor: "after"` and
+  `review_state: "pending"`. The function is saved only when the monitor approves it. Until then a
+  `harness_call` by its name, or the same code again, runs at once too and shares that review.
+  A call that needs it saved, such as another function calling it, waits. A rejection leaves the rows in the model,
+  lists them under `ran_before_review` and saves nothing. A table that changed nothing is not reviewed
+  (`review_state: "not_reviewed"`). Careful code, `replaces`, batches, `derived` values and code already
+  rejected are still reviewed first. `--review-first` turns this off.
+- `scripts/check_run_first_rows.py` checks this against real Revit with a stub monitor.
 
 ## [0.3.0] - 2026-12-19
 

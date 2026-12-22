@@ -80,7 +80,7 @@ async def test_each_reply_kind_stays_within_its_budget(monitored, model, revit, 
     group, = failed["failed"]
     assert (group["index"], group["count"], group["indexes"]) == (0, 7, "0-6") and failed["state"] == "partial"
     code, _ = replies["code rows"]
-    assert code["monitor_reviewed"] is True and "monitor_reason" not in code and code["row_checks"]["verifier"] is False
+    assert (code["monitor"], code["review_state"]) == ("after", "pending") and "monitor_reason" not in code and code["row_checks"]["verifier"] is False
     result, _ = replies["result table"]
     assert "rows_sample" not in result and len(result["ids"]) == 6
     error, _ = replies["error"]

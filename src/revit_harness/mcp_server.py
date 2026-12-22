@@ -788,6 +788,7 @@ class ApprovalConversation:
     templates: dict[str, template_review.Approval] = field(default_factory=dict)
     template_revocations: Counter[str] = field(default_factory=Counter)
     after: after_review.History = field(default_factory=after_review.History)
+    held: dict = field(default_factory=dict)  # a new row function's name -> its run that waits for the review
     marks: MarkStore = field(default_factory=MarkStore)
     unshown: bool = False  # the client answered a prompt without showing it
     chat_tickets: dict[str, ChatTicket] = field(default_factory=dict)  # one per live session on this connection
@@ -824,6 +825,9 @@ class ApprovalConversation:
 
     def activities(self, now):
         return [call.row(now) for call in list(self.in_flight)[:20]]
+
+    def add_notice(self, text):
+        self.background_notice = " ".join(filter(None, (self.background_notice, text)))
 
     def revoke_template(self, tool):
         # A write or save already in progress must not reinstate the old approval.
@@ -2422,10 +2426,12 @@ class MCPHost:
         if batch:
             box["batch_run"] = row  # The card's one offsets read follows the last spent entry.
         if deferred := box.get("after"):
+            if audit.publish:
+                deferred.hold(audit.publish)
             deferred.start(row, receipt)
             if deferred.finished:
-                box["monitor_fields"].update(review_state=row["review_state"], monitor_reason=row["monitor_reason"],
-                                             monitor_cause=row["monitor_cause"])
+                box["monitor_fields"].update({k: row[k] for k in ("review_state", "monitor_reason", "monitor_cause")
+                                              if k in row})
         if isinstance(spec, CodeSpec):
             box["code_run"] = row  # the save and its final template size follow the execution
 
@@ -4548,10 +4554,56 @@ class MCPHost:
         names = {row["tool"].casefold() for row in rows
                  if isinstance(row, dict) and isinstance(row.get("tool"), str)}
         await self.saves.wait(written_code.generalization.get(), names)
+        if not args.keys() & {"rows", "rows_from"}:
+            await self.wait_for_held(state, names)
         for name in names:
             result = self.saves.recent.get(name)
             if result and not result["saved"] and not self.h.ports.revit.store.path_of(name):
                 self.saves.check(name, result)
+
+    def listed_tools(self):
+        """The installed tools, those being saved, and new row functions that ran and wait for their review."""
+        tools = self.saves.include(self.h.ports.revit.store.list_tools())
+        known = {tool.name.casefold() for tool in tools}
+        ctx = self.context.get(None)
+        held = ctx.lifespan_context.held if ctx else {}
+        return tools + [job.preview() for name, job in held.items() if name.casefold() not in known]
+
+    @staticmethod
+    def held_tasks(state, names):
+        names = {name.casefold() for name in names}
+        return [job.task for name, job in state.held.items()
+                if names & {name.casefold(), job.elements["name"].casefold()}]
+
+    async def wait_for_held(self, state, names):
+        """A call that needs the saved row function, not only its code, waits for the review of its first run."""
+        if not (tasks := self.held_tasks(state, names)):
+            return
+        if turn := state.order.current.get(None):
+            turn.release()
+        await asyncio.wait(tasks)
+        if turn:
+            await turn.acquire()
+
+    async def held_function(self, state, args, request):
+        """Fill in a row function that ran and waits for its review, or wait when the call needs it saved."""
+        revit = self.h.ports.revit
+        if isinstance(args, RowCall):
+            job = state.held.get(args.tool)
+            if job and not self.installed(args.tool):
+                request["held"] = dict(save=job.save.model_dump(), reason=job.elements.get("own_function_reason"))
+            else:
+                await self.wait_for_held(state, {args.tool})  # an overload, resolved against the saved ones
+        elif isinstance(args, RowCode) and state.held:
+            words = set(re.findall(r"\w+", f"{args.code}\n{args.verify or ''}"))
+            names = {job.elements["name"] for job in state.held.values()
+                     if element_rows.cs.pascal(job.elements["name"]) in words}
+            job = state.held.get(args.name)
+            if job and await asyncio.to_thread(element_rows.held_as, request, revit, job.save):
+                names.discard(args.name)
+            elif args.name:
+                names.add(args.name)
+            await self.wait_for_held(state, names)
 
     async def generalizing_choice(self, args, params):
         if (not isinstance(args, (Call, Code)) or isinstance(args, Probe)
@@ -4923,6 +4975,7 @@ class MCPHost:
                 loop = asyncio.get_running_loop()
                 deadline = loop.time() + args.wait_s
                 jobs = [job.task for name in args.names if (job := self.saves.active.get(name.casefold()))]
+                jobs += self.held_tasks(ctx.lifespan_context, args.names)
                 if jobs:
                     await asyncio.wait(jobs, timeout=args.wait_s)
                 store = self.h.ports.revit.store
@@ -5013,6 +5066,7 @@ class MCPHost:
                 if getattr(args, "run_again", False):
                     request["run_again"] = True
                 if isinstance(args, RowInput):
+                    await self.held_function(ctx.lifespan_context, args, request)
                     try:
                         async with self.h.bound():
                             conn = ctx.lifespan_context
@@ -5507,7 +5561,7 @@ class MCPHost:
     def need_candidates(self, needs):
         revit = self.h.ports.revit
         tools, users = [], []
-        for tool in written_code._reusable(revit, self.saves.include(revit.store.list_tools())):
+        for tool in written_code._reusable(revit, self.listed_tools()):
             if unattended_code.get() and not self.grantable(None, tool.name):
                 continue
             if written_code.pack_origin(revit.store, tool.name)[0] == "user":
@@ -5624,7 +5678,7 @@ class MCPHost:
         implicit = args.names and "kind" not in args.model_fields_set
         if implicit:
             args = args.model_copy(update={"kind": "all"})
-        installed = self.saves.include(revit.store.list_tools()) if args.kind in ("tools", "all") else []
+        installed = self.listed_tools() if args.kind in ("tools", "all") else []
         groups = element_rows.families(installed) if self.chat_approval else {}
         if groups:
             installed = [items[0] for items in groups.values()]
@@ -6454,8 +6508,12 @@ class MCPHost:
             return stop
         if not self.monitored_prompts:
             return "not_configured"
-        if fresh and not (isinstance(spec, CodeSpec) and spec.run_once):
+        elements = getattr(spec, "elements", None)
+        measured_alone = elements or isinstance(spec, CodeSpec) and spec.run_once  # needs no expect
+        if fresh and not measured_alone:
             return "fresh"
+        if elements and (reason := "careful_code" if why != ELEMENT_WHY else after_review.table_reason(elements)):
+            return reason
         if isinstance(spec, BatchSpec):
             return "batch"
         if retry or proposal.monitor_question:
@@ -6481,7 +6539,7 @@ class MCPHost:
             key = tool
         else:
             return "not_user_code"
-        if not spec.expect and not (isinstance(spec, CodeSpec) and spec.run_once):
+        if not spec.expect and not measured_alone:
             return "expect_missing"
         if tool.casefold() in CAREFUL or not self.grantable(None, tool):
             return "excluded_or_hard_to_undo"
@@ -6627,7 +6685,7 @@ class MCPHost:
                 self.check_waiting(sid, proposal, spec, mode, instance)
                 self.check_history(spec, tool)
                 answer = await self.reuse_template(state, spec)
-        if answer is None and not elements:
+        if answer is None and (not elements or scope == "autonomy" and not ablation.on("no-row-checks")):
             decision = await self.try_after_review(spec, tool, why, sid, structured, scope, fresh, retry, keys)
             if isinstance(decision, str):
                 await after_review.require_table(self, state, spec)

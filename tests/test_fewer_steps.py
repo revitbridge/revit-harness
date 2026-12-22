@@ -131,8 +131,9 @@ async def test_unattended_code_keeps_typed_rows_and_monitor_review(monitored, mo
         await unattended(client)
         card = await call(client, "code", **COLUMN_CODE, rows=COLUMNS)
         done = await call(client, "confirm", **unattended_card(card), **AUTO)
-        assert done["ok"] == len(COLUMNS) and done["monitor_reviewed"] and done["rows_typed"], done
-        assert len(doc.writes) == 1 and not doc.queries and not dry_runs(revit)
+        assert done["ok"] == len(COLUMNS) and done["review_state"] == "pending" and done["rows_typed"], done
+        assert len(doc.writes) == len(dry_runs(revit)) == 1 and not doc.queries
+        assert not (await call(client, "review_tools")).get("ran_before_review") and len(model.requests) == 1
 
 
 def test_start_pack_says_no_polling_and_one_closing_status():

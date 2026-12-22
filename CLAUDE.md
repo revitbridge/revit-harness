@@ -10,6 +10,9 @@ uv run revit-harness --version
 uv run revit-harness check --models models.example.yml --harness harness.example.yml
 ```
 
+`scripts/check_run_first_rows.py --model <open copy>` checks run-first row functions against real Revit
+with a stub monitor.
+
 The suite runs in parallel worker processes. Add `-n 0` to run one test in a single process.
 
 ## Rules for tests
@@ -208,7 +211,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   and are reviewed after a failure of this tool on this document or a careful rendering.
   Review careful code, excluded, hard-to-undo, single-use, unhealthy and hidden tools, personal
   approvals, batches and every card under `--review-every-call` as before.
-  Review a new function, `replaces`, a background rewrite and changed bytes, pins or version. A token-equal
+  Review a new function (a new row function under autonomy may run first, see run-first), `replaces`,
+  a background rewrite and changed bytes, pins or version. A token-equal
   parameterization carries the approval to the published bytes and reports `approval_carried`.
   Never approve by name alone. A monitor rejection, a table whose rows all fail, `run_differs_from_dry_run`
   or the designer's discard removes the record. Some failed rows do not. An unreadable or corrupt file
@@ -622,6 +626,10 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Review every table whose code may delete, call indirectly or keep running. Store no approval for it.
   For new or replaced row functions, record approval only after a done result and successful publication,
   using the published file's digest.
+  When a new row function runs before its review, hold publication until the monitor approves it.
+  Until then serve a `harness_call` by its name, or the same code again, from connection memory and share
+  that one review. A call that needs the function saved, such as another function calling it, waits for
+  the verdict. Never save after a rejection, an unavailable review or a dry-run mismatch.
   Built-in tables bypass review and the built-in skip limit. Fixed checks alone decide the result.
   Before compiling or reviewing a `harness_code` row function, return 422 `use_builtin` when `builtin_rows`
   finds from the creation call one kind in `BUILTIN_FOR` and nothing in `cannot` that the built-in cannot take.
@@ -1341,6 +1349,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Exclude derived writes, personal approvals, batches, replacements, excluded or hard-to-undo
   tools, careful code, open questions, retries and the twentieth template call.
   Allow run-once code without `expect` to run before review when the dry run shows no deletion.
+  Allow a new row function without `expect` too, in unattended mode only, when its table is one program
+  without `derived` values. Measure that exact program.
   Otherwise require `expect` without deletions. Require no previous failure on this document, no adverse
   review of the code on this connection and fewer than three unfinished
   reviews of it. Match run-once code by `run_once_<digest>` and user tools by name.
@@ -1348,7 +1358,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   `features.document_changes: true` and a valid `get_document_state` header
   for the card's document, or review first with `no_change_journal`. Measure the guarded
   card with `dry_run_code` and ledger action `review_dry_run`. Require success,
-  confirmed rollback, exact declared deltas and no deletions. Allow modifications,
+  confirmed rollback, exact declared deltas and no deletions. In a row table allow deletions that a
+  complete marks baseline proves internal. Allow modifications,
   unchanged counts and extra non-model dependants. With `expect` but no category breakdown
   require the total added to equal the sum of expected additions. Review first on
   unexpected model additions (`unexpected_additions`) or a dry-run exception (`dry_run_failed`).
@@ -1373,6 +1384,7 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   A rejection, unavailable or failed review, unreviewed expiry or cancellation
   of a started review blocks run-first only for the same code identity for the rest of the connection.
   Leave the write in place.
+  A row table that changed nothing is not reviewed: report `review_state: "not_reviewed"` and save nothing.
   Diagnose each unapproved run with its tool, evidence ID and ground.
   At shutdown mark unfinished reviews `unreviewed`, including those starting
   during shutdown, and allow one second for pending `after_review` ledger rows.

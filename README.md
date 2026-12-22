@@ -1859,8 +1859,8 @@ the available mode. The ticket stays valid.
 - **Ask** keeps card approval forms and falls back to personal approval
   in chat when needed.
 - **Unattended** normally reviews the first card and each renewal before
-  execution. Qualifying run-once code can run before review, including on
-  the first card. Later built-in creating tools can skip review. The agent cannot
+  execution. Qualifying run-once code and new row functions can run before
+  review, including on the first card. Later built-in creating tools can skip review. The agent cannot
   save with unverified writes. Read the short defaults guide with
   `harness_tools({"kind":"guides","names":["defaults"]})`. Apply the
   defaults without asking and list those used and any assumptions in the
@@ -1934,6 +1934,13 @@ follows both the save name and the code's
 normalized tokens. Three unfinished reviews of the same code force the
 next review to finish before that write.
 
+In unattended mode this includes a new row function of `harness_code`.
+It is saved when the monitor approves it, not before. Until then a
+`harness_call` by its name or the same code sent again also runs at once.
+A call that needs the saved function waits for the review. If the monitor
+rejects it, the rows stay in the model, `ran_before_review` lists them and
+nothing is saved. A table that changed nothing is not reviewed.
+
 Before measuring a change, the harness checks that the add-in advertises
 `features.document_changes: true` and returns a valid `get_document_state`
 header for the document. Otherwise the monitor reviews the card first
@@ -1941,7 +1948,8 @@ with `review_first_because: "no_change_journal"`. The separate category limit
 on written code still applies.
 
 The harness dry-runs the exact change and verifies rollback. It permits
-modifications and unchanged counts. Deletions require review first.
+modifications and unchanged counts. Deletions require review first, except in a row table where Revit only
+replaced internal elements.
 When supplied, `expect` must match the model categories and counts added.
 The harness ignores identified dependants such as sketch lines and constraints
 unless explicitly counted. With `expect` but no category breakdown, the total must

@@ -432,6 +432,9 @@ def bind(args, revit, parsed=None):
         tool = builtin_rows.HARNESS[name]
         resolve([tool], rows, False, source)
         method, physical, builtin = tool.method, name, True
+    elif held := args.get("held"):
+        method, physical, publish = cs.from_pack(SavedTool(**held["save"]), False), name, True
+        resolve([method], rows, False, source)
     elif "code" in args:
         method, physical, stamp, publish = new_method(args, revit, installed)
         resolve([method], rows, False, source)
@@ -491,7 +494,8 @@ def recheck(revit, spec):
         origin, path = revit.pack_origin(name)
         if not path or [origin, hashlib.sha256(path.read_bytes()).hexdigest()] != expected:
             raise ApiError(409, "tool_changed", f"The approved tool {name} changed.")
-    if plan["publish"] and not spec.replacement and name_taken(revit.store, plan["physical"]):
+    if (plan["publish"] and not spec.replacement and name_taken(revit.store, plan["physical"])
+            and not same_function(revit, spec.save)):
         raise ApiError(409, "tool_changed", "The name was taken while the card was pending.")
     if spec.replacement:
         evolution.recheck(revit, spec)
@@ -705,6 +709,8 @@ async def propose(args, session, reads=None, *, repair=None):
             plan["own_function_reason"] = reason
         elif refusal := await asyncio.to_thread(builtin_rows.suggest, method, args, rows, revit):
             raise refusal
+    elif (held := args.get("held")) and held["reason"]:
+        plan["own_function_reason"] = held["reason"]
     reads = reads or (parsed.reads if parsed else Reads(await project_snapshot(fresh=True)))
     if not reads.snapshot.fingerprint or not reads.snapshot.document.get("document_id"):
         raise ApiError(503, "revit_unreachable", "Could not identify the active document.")
@@ -797,7 +803,8 @@ async def propose(args, session, reads=None, *, repair=None):
             plan["identity"] = projection_hash([plan["identity"], fields["identity"]])
             shown += "\n" + other["action"]["code"]
     session.author_template = shown
-    saved = SavedTool(name=plan["physical"], description=args.get("description") or method.title,
+    description = args["held"]["save"]["description"] if "held" in args else args.get("description")
+    saved = SavedTool(name=plan["physical"], description=description or method.title,
                       parameters=method.parameters, uses=method.pins,
                       code_template=pack_template(method, "") if plan["publish"] else shown)
     spec = CodeSpec(task=args.get("task") or method.name, parameters=[], replacement=stamp, save=saved,
@@ -811,13 +818,40 @@ async def propose(args, session, reads=None, *, repair=None):
         "errors": [], "reconcile": {"ready": True}, "run": "confirm", "run_reason": "lean_needs_person"}))
 
 
+def same_function(revit, saved):
+    """Whether the installed function is this one. An earlier run's approval can publish it while a card waits."""
+    if revit.pack_origin(saved.name)[0] != "user":
+        return False
+    installed = revit.store.load(saved.name)
+    if not installed or installed.validation_errors:
+        return False
+    mine, theirs = cs.from_pack(saved, False), cs.from_pack(installed, False)
+    return bool(mine and theirs and (mine.declaration(), mine.verify, mine.pins or {})
+                == (theirs.declaration(), theirs.verify, theirs.pins or {}))
+
+
+def held_as(args, revit, saved):
+    """Whether harness_code sends the function that is waiting for its review, unchanged."""
+    try:
+        method, *_ = new_method(dict(args), revit, [])
+    except (ApiError, ValueError):
+        return False
+    held = cs.from_pack(saved, False)
+    return not args.get("replaces") and (method.declaration(), method.verify, method.pins or {}) == (
+        held.declaration(), held.verify, held.pins or {})
+
+
+def publishable(summary):
+    return bool(summary["ok"]) and summary["state"] != "check"
+
+
 def finish(revit, spec, summary, document):
     plan, name = spec.elements, spec.save.name
     if plan.get("harness") or not plan["publish"] and revit.pack_origin(name)[0] == "builtin":
         return
     published = None
     if plan["publish"]:
-        if not summary["ok"] or summary["state"] == "check":
+        if not publishable(summary):
             return
         saved = spec.save
         meta, _, rest = saved.code_template.partition("\n")
@@ -832,8 +866,11 @@ def finish(revit, spec, summary, document):
         else:
             registry = revit.new_tools
             with registry.file.locked(required=True), pack_lock(revit.store, name):
-                written_code.install(revit.store, registry, saved, spec.task, result, fixed=False, offsets=None,
-                                     size=None, defaults=[], units=[], document_id=document)
+                if name_taken(revit.store, name) and same_function(revit, spec.save):
+                    result["saved"] = True
+                else:
+                    written_code.install(revit.store, registry, saved, spec.task, result, fixed=False, offsets=None,
+                                         size=None, defaults=[], units=[], document_id=document)
                 if result.get("saved"):
                     published = hashlib.sha256(revit.store.path_of(name).read_bytes()).hexdigest()
     summary["tool"] = plan["name"]
