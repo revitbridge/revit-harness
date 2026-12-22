@@ -315,7 +315,7 @@ async def test_preparation_and_after_review_restart_builtin_count(monitored, mod
         await unattended(client)
         first = unattended_card(await call(client, "call", **GRID_CALL))
         await call(client, "confirm", **first, **AUTO)
-        assert (await call(client, "call", **DERIVED))["monitor"] == "builtin"
+        assert (await call(client, "call", **DERIVED, run_again=True))["monitor"] == "builtin"
         await check_remaining(client, 20, 499)
         result = await call(client, "code", **CODE, prepare=prepare)
         assert (await collect(client, result))["prepared"]

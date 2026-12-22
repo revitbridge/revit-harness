@@ -16,6 +16,7 @@ from tests.test_model_summary import Summarized, page
 from tests.test_monitor import APPROVE, REJECT, brief, monitored, reply
 from tests.test_monitor_questions import ASK
 from tests.test_probe import TITLE
+from tests.test_row_sources import Drawing
 from tests.test_run_first import BODY, CODE, EXPECT, NAME, walls
 from tests.test_start_pack import question_and_answer
 from tests.test_token_hints import MEASURING, ROOMS
@@ -178,6 +179,49 @@ async def test_context(monitored, revit, monkeypatch, off):
         compiler(revit, lambda body: [diagnostic(body, "getBoundingBox", "CS0122")])
         bad = await call(client, "code", probe=True, task="Read", code="return document.getBoundingBox(null);")
         assert bad["code"] == "compile_failed" and ("get_BoundingBox" in str(bad)) != off, bad
+
+
+@pytest.mark.parametrize("switch", ["", "no-context", "no-tables"])
+async def test_compact_forms_before_and_after_typed_calls(monitored, revit, monkeypatch, switch):
+    monkeypatch.setenv(ENV, switch)
+    doc = Drawing(revit)
+    async with connect(monitored(), settle=False) as client:
+        _, answer = await question_and_answer(client, "unattended")
+        start = answer.get("start", {})
+        grid = await call(client, "tools", kind="sources", names=["grid_intersections"])
+        if switch == "no-tables":
+            assert not grid["tools"] and all(k not in str(start) for k in ("rows_from", "storeys for", "grid_segments", "20 rows"))
+            return
+        enabled = not switch
+        if enabled:
+            assert all(term in start["text"] for term in (
+                "Over 20 rows", "source table", "{value: ...}", "one cross", "storeys", "where", "skip"))
+            assert start["examples"][1]["harness_call"]["rows_from"]["cross"]["storeys"] == ["F2", "F3"]
+        else:
+            assert not start
+        assert ("L-plan" in str(grid)) == ("skip" in grid["tools"][0]["example"]["rows_from"]) == enabled
+        doc.category = "OST_StructuralColumns"
+        columns = [dict(type_name=doc.category + "-TypeA", level_name="L1", x=i * 6000, y=0) for i in range(40)]
+        card = await call(client, "call", tool="create_structural_column", rows=columns)
+        done = await call(client, "confirm", **unattended_card(card), **AUTO)
+        assert done["ok"] == 40 and ("rows_typed" in done) == enabled
+        doc.category = "OST_StructuralFraming"
+        for level in ("L2", "L3"):
+            beams = [dict(type_name=doc.category + "-TypeA", level_name=level, start_x=0, start_y=i * 6000,
+                          end_x=6000, end_y=i * 6000) for i in range(66)]
+            args = dict(tool="create_beam", rows=beams)
+            if level == "L2":
+                preview = await call(client, "call", **args, preview=True)
+                assert ("rows_typed" in preview) == enabled, preview
+            response = await client.call_tool("harness_call", args)
+            result = response.structured_content
+            assert result.get("ok") == 66 and ("rows_typed" in result) == (enabled and level == "L2"), result
+            if enabled:
+                assert len(response.content[0].text) <= 900
+                if level == "L2":
+                    assert all(s in result["rows_typed"] for s in ("create_beam", "rows_from", "table", "text", '"value"'))
+            assert (row_forms.PER_STOREY in result.get("next", "")) == (enabled and level == "L3")
+        assert not doc.queries
 
 
 @pytest.mark.parametrize("off", [False, True])

@@ -1,5 +1,6 @@
 """Stdio MCP schemas, progress messages and designer elicitation for the service."""
 import asyncio
+from functools import partial
 import hashlib
 import json
 import re
@@ -26,7 +27,7 @@ from revit_bridge.validators.base import extract_ids
 
 from revit_harness import ablation, built as closing, builtin_rows, element_rows, model_summary, row_sources, status_report
 from revit_harness import call_retries, parameter_names, repeat_builds, reply_budgets, row_forms, start_pack
-from revit_harness import experience, stages
+from revit_harness import experience, stages, written_elements
 from revit_harness.parameter_names import EXPLICIT_IDS, explicit_ids
 from revit_harness.element_rows import CREATING_BUILTINS
 from revit_harness import (
@@ -40,7 +41,8 @@ from revit_harness.clients import MONITOR_REVIEW, RUN_FIRST_NOTICE, ClientAdapte
 from revit_harness.config_file import ConfigError
 from revit_harness.console import Output
 from revit_harness.context import RawContext, context_error
-from revit_harness.document_changes import DocumentStamp, missing_creations, read_status, report_identity, report_pair
+from revit_harness.change_evidence import document_key
+from revit_harness.document_changes import DocumentHeader, DocumentStamp, missing_creations, read_status, report_identity, report_pair
 from revit_harness.placement_offsets import MarkStore, REPORT_FIELDS, prevents_reuse
 from revit_harness.typed_sources import SourceCache
 from revit_harness.code_checks import change_counts, expected_counts, failure_stale
@@ -793,6 +795,8 @@ class ApprovalConversation:
     token_hints: set = field(default_factory=set)  # api_hints.token_hints rules already given here
     per_level: dict = field(default_factory=dict)  # task book 30 L4: one table repeated storey by storey
     per_level_advised: set = field(default_factory=set)
+    per_level_cards: OrderedDict = field(default_factory=OrderedDict)  # session id -> the table of its pending card
+    elements: written_elements.Table = field(default_factory=written_elements.Table)  # one record per written row
     start_given: bool = False  # task book 30 L1: the first settled mode answer carried start
     source_cache: SourceCache = field(default_factory=SourceCache)
     repeats: repeat_builds.Memory = field(default_factory=repeat_builds.Memory)  # task book 32 P3
@@ -1240,7 +1244,7 @@ class Call(Arguments):
 
     def check_shape(self):
         if "calls" in self.model_fields_set:
-            if self.calls is None or self.model_fields_set - {"calls", "task", "context", "on_generalizing", "read_anyway"}:
+            if self.calls is None or self.model_fields_set - {"calls", "task", "context", "on_generalizing", "read_anyway", "run_again"}:
                 hint = "; put derived inside each entry of calls." if "derived" in self.model_fields_set else "."
                 if "expect" in self.model_fields_set:
                     hint = "; put expect inside each writing user tool entry of calls."
@@ -1300,6 +1304,7 @@ class ChatSave(Code):
 
 class ChatRun(ChatSave):
     description: str = Field(default_factory=str)
+    run_again: bool = Field(False, exclude=True)  # code without rows always runs, so only a row table needs it
 
 
 class Probe(Code):
@@ -1483,6 +1488,9 @@ class State(Arguments):
     since: int | None = Field(None, ge=0, description="Only rows changed after this seq.")
     plan: list[stages.Target] | None = Field(None, description="Replace unattended stages and optional counts.")
     wait_s: float = Field(0, ge=0, le=60, description="Wait at most this many seconds for a newer seq.")
+    elements: written_elements.Lookup | None = Field(None, description=(
+        'What this session wrote. {"category": "OST_Walls"} counts per level and type. Add level for ids and '
+        'statuses, type or at ({"x": 0, "y": 0} in mm, or {"name": "A"}) to narrow, offset to continue.'))
 
 
 class Status(Arguments):
@@ -2257,6 +2265,8 @@ class MCPHost:
         """Called only for spent tokens, before any batch receipt can be shortened."""
         state = self.context.get().lifespan_context
         elements = getattr(spec, "elements", None)
+        if receipt.get("not_sent"):
+            return self.record_left(state, spec)
         if elements:
             box = self.asking.get()
             for key in ("typed_rows_reason", "own_function_reason"):
@@ -2280,6 +2290,8 @@ class MCPHost:
                     # Every row failed: the tool's own fault. The next call is reviewed.
                     self.revoke_approval(elements["physical"])
         doc = report_identity(before, state)
+        if self.chat_approval and not elements and isinstance(before, DocumentHeader):
+            self.record_single(state, spec, receipt, audit, document_key(before))
         if (call := activity.get()) and call.progress:
             call.progress.written()
             if execution_ok(receipt) and state.board:
@@ -2301,8 +2313,10 @@ class MCPHost:
             box = self.asking.get()
             review = ("template_approved" if audit.review_skip else "pending" if box.get("after")
                       else "approved" if box.get("monitor_approved") else "unreviewed")
-            state.board.touch(tool, ran=True, review=review,
-                              **({"state": "failed"} if isinstance(spec, CodeSpec) and not execution_ok(receipt) else {}))
+            ended = ({"state": "failed"} if isinstance(spec, CodeSpec) and not execution_ok(receipt)
+                     # A table of an installed tool has nothing to save, so no later step ends its preparation.
+                     else {"state": "ready"} if elements and not elements["publish"] else {})
+            state.board.touch(tool, ran=True, review=review, **ended)
         when = datetime.now(timezone.utc).isoformat(timespec="seconds")
         if self.chat_approval:
             wait = current_wait.get()
@@ -2410,6 +2424,41 @@ class MCPHost:
                                              monitor_cause=row["monitor_cause"])
         if isinstance(spec, CodeSpec):
             box["code_run"] = row  # the save and its final template size follow the execution
+
+    def close_named(self, state):
+        call = activity.get()
+        if state.board and call and call.progress and state.board.repairs.close(call.progress.repair_plan):
+            state.board.changed()
+
+    def record_left(self, state, spec):
+        """Every row was left out, so nothing was sent. That repairs nothing by itself: only the repairs that the call
+        names close. The tool is no longer being prepared."""
+        if not state.board:
+            return
+        self.close_named(state)
+        tool = spec.save.name
+        if not spec.run_once and (row := state.board.tools.get(tool)):
+            state.board.touch(tool, state="ready" if row[1]["state"] == "preparing" else row[1]["state"],
+                              review="approved" if self.asking.get().get("monitor_approved") else
+                              "unreviewed" if row[1]["review"] == "pending" else row[1]["review"])
+
+    def record_single(self, state, spec, receipt, audit, document):
+        """One call of a creating tool is one record. A table's rows are recorded as each result arrives."""
+        rows = self.created_rows(spec, audit)
+        if not rows or not execution_ok(receipt):
+            return
+        projection = spec.execution_projection()
+        name, params = projection["tool"], projection["params"]
+        pack = self.h.ports.revit.store.load(name)
+        value = receipt.get("result")
+        ids = [value] if type(value) is int and value > 0 else extract_ids(value)
+        tool = name if self.h.ports.revit.pack_origin(name)[0] == "builtin" else name + ":call"
+        parameters = list(getattr(pack, "parameters", None) or ())
+        if line := state.elements.again(self.h.ports.writes.history, document, tool, parameters, {0: params}):
+            receipt["notices"] = [line, *receipt.get("notices", ())][:5]
+        state.elements.add(document, tool, parameters,
+                           [dict(row=params, status="written", ids=ids, category=audit.pack_category)],
+                           written_elements.call_id(), audit.since)
 
     @staticmethod
     def created_rows(spec, audit):
@@ -2643,8 +2692,10 @@ class MCPHost:
             for i, entry in enumerate(examples):
                 name = entry["harness_call"].get("tool")
                 if name in self.stage_tools:
-                    example, _ = stages.example(self.stage_tools, name, winners or {})
-                    if example:
+                    example, origin = stages.example(self.stage_tools, name, winners or {})
+                    # Keep the pack's own table unless experience gives another rows_from call. The default call
+                    # names no storeys, and a typed or single winner is the form ROW_GUIDE advises against.
+                    if example and origin == "experience" and "rows_from" in example:
                         examples[i] = dict(use=f"Example for {name}.", harness_call=example)
         pack = start_pack.build(creating, sources, tools, guides.catalogue, editing=editing,
                                 unattended=unattended, examples=examples)
@@ -2767,6 +2818,19 @@ class MCPHost:
             schema = model.model_json_schema()
             if model is ChatConfirm:
                 schema["properties"].pop("context")
+            if model is State:
+                # A flat object, like the other arguments.
+                lookup = schema["$defs"].pop("Lookup")["properties"]
+                if "no-context" in self.ablation:
+                    schema["properties"].pop("elements")
+                else:
+                    schema["properties"]["elements"] = {
+                        "type": "object", "required": ["category"], "additionalProperties": False,
+                        "properties": {"category": {"type": "string"}, "level": {"type": "string"}, "type": {"type": "string"},
+                                       "at": {"type": "object"}, "offset": {"type": "integer", "minimum": 0},
+                                       "ids_of": {"type": "integer"}},
+                        "description": State.model_fields["elements"].description}
+                    assert lookup.keys() == schema["properties"]["elements"]["properties"].keys()
             if model is Tools and not self.guide_catalogue:
                 schema["properties"]["kind"].update(enum=["tools", "helpers", "all"], description=(
                     "Search installed tools, base helpers for written code, or both. "
@@ -3074,7 +3138,7 @@ class MCPHost:
                     "tool_changes": {"type": "array", "maxItems": 20, "items": {"type": "object"}},
                     "next_tools": NEXT_TOOLS, "next": {"type": "string"},
                     "seq": {"type": "integer"}, "mode": {"type": "string"}, "more": {"type": "boolean"},
-                    "summary": {"type": "object"}, "stages": {"type": "object"},
+                    "summary": {"type": "object"}, "stages": {"type": "object"}, "elements": {"type": "object"},
                     "calls": {"type": "array", "maxItems": 20}, "done": {"type": "array", "maxItems": 20},
                     "tools": {"type": "array"}, "gates": {"type": "object", "properties": {
                         **REMAINING, "review_s": {"type": "number", "minimum": 0},
@@ -3154,9 +3218,9 @@ class MCPHost:
                         read_anyway={"type": "boolean", "description":
                                      "Run this probe or read batch even when summary already answers it."})
                     props["summary"] = {"type": "object"}
+                    schema["properties"]["run_again"] = {"type": "boolean", "description": (
+                        "Build again a creating call that already ran with the same rows on this document.")}
                     if model is Call:
-                        schema["properties"]["run_again"] = {"type": "boolean", "description": (
-                            "Build again a creating call that already ran with the same rows on this document.")}
                         props.update(already_ran={"const": True})
                     props.update(retried={"type": "integer", "minimum": 1}, repeat={"type": "integer", "minimum": 2},
                                  expected={"type": "string"}, example={"type": "object"})
@@ -3215,10 +3279,20 @@ class MCPHost:
             if params.name == "harness_state":
                 try:
                     args = State.model_validate(params.arguments or {})
+                    latest = self.h.ports.writes.history.latest
+                    if args.elements:
+                        if ablation.skipped("no-context", "written_lookup"):
+                            return self.response(dict(state="error", code="invalid_arguments",
+                                                      text="Use a nonnegative since and wait_s from 0 to 60."))
+                        if args.since is not None or args.plan is not None or args.wait_s:
+                            return self.response(dict(state="error", code="invalid_arguments", text=written_elements.ALONE))
+                        # Without the board's seq: a caller that took it for since would miss changes not given here.
+                        return self.response(dict(elements=self.redactor.clean(state.elements.lookup(
+                            self.h.ports.writes.history, document_key(latest), args.elements))))
                     view = None
                     if state.mode.name == "unattended" and not self.stages_off("stages"):
                         view = self.stage_view(state, args.plan)
-                    board_state = await state.board.read(args.since, args.wait_s)
+                    board_state = await state.board.read(args.since, args.wait_s, lambda: self.written_overview(state))
                     if view is not None:
                         board_state["stages"] = self.stage_view(state) if args.wait_s else view
                     cached = state.summary
@@ -3226,7 +3300,9 @@ class MCPHost:
                     if cached and cached[2] is not None and self.h.ports.writes.read_version() == cached[1]:
                         board_state["summary"] = self.redactor.clean(model_summary.cut(cached[2]))
                     return self.response(board_state)
-                except ValidationError:
+                except ValidationError as exc:
+                    if not ablation.on("no-context") and any(e["loc"][:1] == ("elements",) for e in exc.errors()):
+                        return self.response(dict(state="error", code="invalid_arguments", text=written_elements.SHAPE))
                     return self.response(dict(state="error", code="invalid_arguments",
                                               text="Use a nonnegative since and wait_s from 0 to 60."))
             try:
@@ -4904,6 +4980,8 @@ class MCPHost:
             elif isinstance(args, (RowCall, RowCode)) or (
                     isinstance(args, Call) and args.calls and self.row_batch(args.calls)):
                 request = args.model_dump(exclude={"session_id", "on_generalizing"}, exclude_unset=True)
+                if getattr(args, "run_again", False):
+                    request["run_again"] = True
                 if isinstance(args, RowInput):
                     try:
                         async with self.h.bound():
@@ -5167,7 +5245,7 @@ class MCPHost:
                                                "choice relayed in chat.")
                     self.chat_approved.append(HostReview(state, {**entry, **action}))
                     self.output.diagnostic(f"Executed on the designer's reply relayed in chat: {entry['tool']}.")
-            if not ran:
+            if not ran or (result.get("execution") or {}).get("not_sent"):
                 self.refund()
         except Exception as exc:
             if isinstance(exc, ApiError) and exc.status in (403, 409, 422):
@@ -5193,7 +5271,7 @@ class MCPHost:
                 result.update({k: exc.payload.pop(k) for k in ("rows", "rows_from") if k in exc.payload})
                 result["next"] = "Replace rows with rows_from, or explain the exception in typed_rows_reason (20+ characters)."
                 if not isinstance(result.get("rows_from"), dict) or "cross" not in result["rows_from"]:
-                    result["next"] += " " + row_forms.PER_STOREY
+                    result["next"] += " " + row_forms.EVERY_STOREY
             elif result["code"] == "use_rows":
                 result.update({k: v for k, v in exc.payload.items() if k in ("tool", "call", "or_write", "next")})
             elif result["code"] == "use_builtin":
@@ -5267,22 +5345,47 @@ class MCPHost:
             execution = result.pop("execution")
             text = f"{summary['ok']} of {summary['rows']} rows succeeded."
             if summary.get("existing"):
-                text += f" {len(summary['existing'])} already existed and were left as they are."
-            result.update(summary, evidence_id=execution.get("evidence_id"), text=text)
+                text = " ".join([text, *written_elements.left(summary["existing"])])
+            result.update(summary, text=text)
+            if not execution.get("not_sent"):
+                result["evidence_id"] = execution.get("evidence_id")
             if self.asking.get().get("element_notice"):
                 result["element_level"] = element_rows.NOTICE
         if self.chat_approval:
             self.remember_build(ctx.lifespan_context.repeats, args, result,
                                 resume_card["card_id"] if resume_card else None)
-        if (self.chat_approval and isinstance(args, RowInput) and not args.preview and result.get("state") != "error"
-                and not ablation.on("no-context")
-                and (advice := row_forms.per_level_advice(ctx.lifespan_context.per_level,
-                                                          ctx.lifespan_context.per_level_advised,
-                                                          args.model_dump(include={"tool", "rows", "rows_from"}),
-                                                          brief=unattended_code.get()))):
+        if self.chat_approval and not ablation.on("no-context") and (
+                advice := self.storey_advice(ctx.lifespan_context, args, result)):
             result["next"] = " ".join(filter(None, (result.get("next"), advice)))
+            if unattended_code.get() and result.get("rows_typed") not in (None, *ctx.lifespan_context.replies.shown):
+                # Both texts must fit one reply. This tool's next typed table brings the full notice.
+                result["rows_typed"] = row_sources.TYPED_SHORT
         result["usage"] = self.trace.totals(sid, after_turn=before if not isinstance(args, Status) else 0) if sid else []
         return result
+
+    def storey_advice(self, state, args, result):
+        """After a table is written: the storeys written with the same rows. A card keeps its table until then."""
+        sid = result.get("session_id")
+        if isinstance(args, RowInput) and not getattr(args, "preview", False):
+            work = written_code.generalization.get()
+            table = args.model_dump(include={"tool", "rows", "rows_from"}), work and work.row_snapshot
+        else:
+            table = state.per_level_cards.get(sid) if isinstance(args, Confirm) else None
+        if table is None or result.get("state") == "error":
+            return None
+        if "ok" not in result:
+            state.per_level_cards[sid] = table
+            while len(state.per_level_cards) > 64:
+                state.per_level_cards.popitem(last=False)
+            return None
+        state.per_level_cards.pop(sid, None)
+        latest = self.h.ports.writes.history.latest
+        if result.get("failed") or latest is None:
+            return None
+        rows, snapshot = table
+        return row_forms.per_level_advice(
+            state.per_level, state.per_level_advised, rows, brief=unattended_code.get(), snapshot=snapshot,
+            written=lambda level: state.elements.level_has(self.h.ports.writes.history, document_key(latest), rows["tool"], level))
 
     async def closing_summary(self, state, client, document_id):
         """Read once after the connection's first write. Reread only when the change number moved."""
@@ -5347,6 +5450,13 @@ class MCPHost:
             except (ApiError, OSError):
                 pass
         return False
+
+    def written_overview(self, state):
+        """Level 1 for the progress board, from memory."""
+        history = self.h.ports.writes.history
+        written = state.elements.overview(history, document_key(history.latest))
+        if written and not ablation.skipped("no-context", "written_overview"):
+            return self.redactor.clean(written)
 
     async def closing_probe(self, state, code):
         if ablation.on("no-row-checks") or not state.unattended or not (
@@ -5855,14 +5965,34 @@ class MCPHost:
         memory = state.repeats
         if state.mode.name == "unattended" and key not in memory.entries:
             memory = self.stage_record(state).repeats
-        if getattr(args, "run_again", False) or key not in memory.entries:
+        if getattr(args, "run_again", False) or key not in memory.entries and kind != "call":
             return None
         async with self.h.bound():
             try:
                 client = await revit.client()
             except (ApiError, OSError):
                 client = None
-            return await memory.answer(key, client)
+            # A table of a saved tool or of an ensure tool keeps the presence read: its rows are not guarded.
+            guarded = not ablation.on("no-row-checks") and await asyncio.to_thread(
+                repeat_builds.creating_single, revit, args.tool)
+            proof = partial(state.elements.proof, client, self.h.ports.writes) if guarded else None
+            return (await memory.answer(key, client, proof, [i for row in rows for i in written_elements.named(row)]) if key in memory.entries else
+                    await self.written_single(state, client, args.tool, args.params))
+
+    async def written_single(self, state, client, tool, params):
+        """A single creating call whose row this session already wrote in a table or in another form."""
+        latest = self.h.ports.writes.history.latest
+        if latest is None or ablation.skipped("no-row-checks", "written_rows"):
+            return None
+        pack = await asyncio.to_thread(self.h.ports.revit.store.load, tool)
+        found, = await state.elements.existing(client, self.h.ports.writes, document_key(latest), [
+            (tool, list(getattr(pack, "parameters", None) or ()), [params])])
+        if not found:
+            return None
+        existing = [{k: v for k, v in item.items() if k != "error"} for item in written_elements.skipped(found)]
+        self.close_named(state)
+        return dict(session_id=None, state="done", rows=1, ok=0, failed=[], ids=[], existing=existing, usage=[],
+                    text=" ".join(["0 of 1 rows succeeded.", *written_elements.left(existing)]))
 
     def remember_build(self, repeats, args, result, resumed):
         """Remember a finished creating call, or the key of its card until that card is confirmed."""
@@ -5884,9 +6014,12 @@ class MCPHost:
             if wanted is None or wanted == waiting[0]:
                 key = waiting[1]
         repeats.pending.pop(sid, None)
-        if key and (item := repeat_builds.record(result, self.h.ports.writes.history.latest)):
-            repeats.remember(key, item)
+        latest = self.h.ports.writes.history.latest
+        if key and (item := repeat_builds.record(result, latest)):
             state = self.context.get().lifespan_context
+            # From this call's own first write: a table can have several, and another call's can end before this line.
+            item.document, item.since = activity.get().first_write or (None, None)
+            repeats.remember(key, item)
             if state.mode.name == "unattended" and (doc := self.asking.get().get("document_id")):
                 # Never transfer a live session, card, task or decision to another connection.
                 shared = {k: v for k, v in item.reply.items()

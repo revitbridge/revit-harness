@@ -16,7 +16,8 @@ from revit_bridge.spec.models import projection_hash
 
 from revit_harness import ablation
 from revit_harness import api_hints, builtin_rows, code_literals, element_source as cs, evolution, helpers, lean_spec, written_code
-from revit_harness import row_mapping, row_sources, row_table, source_reads, typed_sources
+from revit_harness import row_mapping, row_sources, row_table, source_reads, typed_sources, written_elements
+from revit_harness.change_evidence import document_key
 from revit_harness.cards import CodeSpec, SavedTool, code_too_long, single_card, unattended_code
 from revit_harness.errors import ApiError
 from revit_harness.lean_context import Reads, choice_source
@@ -30,6 +31,7 @@ from revit_harness.snapshots import project_snapshot
 # The Python client has no separate send_code character limit. Bound the generated
 # body as for unattended code + helpers and also check the encoded socket request.
 CODE_LIMIT = 176_000
+EXISTING_SHOWN = 5
 WIRE_LIMIT = 16 * 1024 * 1024
 NOTICE = "Write the code for one element and pass what varies as rows."
 LIMITS = "rows: 1 to 500; rows_from: up to 5,000 generated rows."
@@ -475,7 +477,7 @@ def bind(args, revit, parsed=None):
     return method, methods, rows, stamp, dict(
         name=name, physical=physical, publish=publish, builtin=builtin, identity=identity, files=fingerprints,
         generated=generated, looped=looped, verifier=bool(method.verify), category=method.category, derived=args.get("derived", []),
-        harness=harness, existing=method.existing,
+        harness=harness, existing=method.existing, **({"run_again": True} if args.get("run_again") else {}),
         notice="code" in args and (not method.parameters or len(rows) == 1 and len(method.body) > 1500))
 
 
@@ -642,7 +644,7 @@ async def prepare_rows(args, tickets, queries, directories, cache=None):
         return dict(rows=len(parsed.rows), skipped=parsed.skipped, rows_changed=True,
                     text="The document changed. Preview again before executing.")
     if preview:
-        method, *_ = await asyncio.to_thread(bind, dict(args), current().revit, parsed)
+        method, *_, plan = await asyncio.to_thread(bind, dict(args), current().revit, parsed)
         await resolve_choices(method, parsed.rows, reads)
         await source_reads.check_stamp(stamp)
         summary = parsed.summary()
@@ -651,12 +653,22 @@ async def prepare_rows(args, tickets, queries, directories, cache=None):
                               or cache and cache.typed_total(document, method.name, parsed.rows) > 20):
             if not unattended_code.get() and not args.get("typed_rows_reason"):
                 await check_ask_source(cache, method, parsed.rows, stamp)
-            summary["rows_typed"] = row_sources.typed_notice(parsed.rows, brief=unattended_code.get())
+            if not ablation.skipped("no-context", "rows_typed"):
+                summary["rows_typed"] = row_sources.typed_notice(parsed.rows, method.name, brief=unattended_code.get())
         key = secrets.token_urlsafe(24)
         tickets[key] = (identity, stamp, deepcopy(parsed.rows), skipped, keys, counts)
         while len(tickets) > 16:
             tickets.pop(next(iter(tickets)))
-        return dict(summary, rows_ticket=key, text=f"Previewed {len(parsed.rows)} rows. Nothing written.")
+        text = f"Previewed {len(parsed.rows)} rows. Nothing written."
+        existing, again = await written_earlier(method, plan, parsed.rows, document_key(stamp))
+        if again:
+            text += " " + again
+        if existing:
+            shown = written_elements.skipped(dict(list(existing.items())[:EXISTING_SHOWN]))
+            summary["existing"] = [{k: v for k, v in item.items() if k != "error"} for item in shown]
+            text += (f" This session wrote {len(existing)} of them earlier. They would be left as they are, "
+                     "unless run_again: true builds a second copy.")
+        return dict(summary, rows_ticket=key, text=text)
     # Previews and counts above write nothing. Every path that writes passes here.
     ablation.check_size(len(parsed.rows))
     if stamp and ("source" in args.get("rows_from", {}) or ticket):
@@ -665,6 +677,19 @@ async def prepare_rows(args, tickets, queries, directories, cache=None):
         while len(queries) > 64:
             queries.pop(next(iter(queries)))
     args["_parsed"] = parsed
+
+
+async def written_earlier(method, plan, rows, document):
+    """Position -> ids of the previewed rows that a write would leave out, and what to say of a row that it would
+    write a second time."""
+    work = written_code.generalization.get()
+    if not work or not document or not written_elements.guarded(plan):
+        return {}, None
+    client = await current().revit.client()
+    tool, table = written_elements.tool_key(plan), work.state.elements
+    found, = await table.existing(client, current().writes, document, [(tool, method.parameters, rows)])
+    return found, table.again(current().writes.history, document, tool, method.parameters,
+                              {i: row for i, row in enumerate(rows) if i not in found}, written_elements.WOULD)
 
 
 async def propose(args, session, reads=None, *, repair=None):
@@ -696,6 +721,9 @@ async def propose(args, session, reads=None, *, repair=None):
             plan["rows_guard"] = parsed.guard
     typed = not plan["generated"] and not (args.get("batch_entries") or args.get("sibling"))
     work = written_code.generalization.get()
+    if work and not ablation.on("no-context"):
+        # Reuse this request's level order for advice. Never read the project just for a hint.
+        work.row_snapshot = reads.snapshot
     cache = work.state.source_cache if work else None
     # Task book 31 M5: tables of 12, 16 and 16 rows add up for the same tool on this connection and document.
     if typed and (len(rows) > 20 or cache and cache.typed_total(document, method.name, rows) > 20):
@@ -703,7 +731,9 @@ async def propose(args, session, reads=None, *, repair=None):
             plan["typed_rows_reason"] = reason
         elif work and not unattended_code.get():
             await check_ask_source(cache, method, rows, reads.stamp)
-        plan.setdefault("summary", {})["rows_typed"] = row_sources.typed_notice(rows, brief=unattended_code.get())
+        if not ablation.skipped("no-context", "rows_typed"):
+            plan.setdefault("summary", {})["rows_typed"] = row_sources.typed_notice(
+                rows, method.name, brief=unattended_code.get())
     if plan["looped"]:
         programs = await asyncio.to_thread(lambda: list(chunks(method, rows, dependencies, document,
                                                               paged=bool(plan.get("rows_guard")))))
@@ -751,7 +781,8 @@ async def propose(args, session, reads=None, *, repair=None):
                     lean_spec.check_batch_entry(name, entry["params"], entry.get("derived", []))
                 continue
             sibling = dict(tool=name, rows=[e["params"] for e in entries], sibling=True,
-                           derived=list(dict.fromkeys(k for e in entries for k in e.get("derived", []))))
+                           derived=list(dict.fromkeys(k for e in entries for k in e.get("derived", []))),
+                           run_again=bool(args.get("run_again")))
             if len(entries) == 1 and entries[0].get("expect"):
                 sibling["expect"] = entries[0]["expect"]
             outcome = await propose(sibling, session, reads)
@@ -762,6 +793,7 @@ async def propose(args, session, reads=None, *, repair=None):
             fields = other["elements"]
             plan["builtin"] &= fields["builtin"] and name in CREATING_BUILTINS
             plan["files"].update(fields["files"])
+            plan.setdefault("own_identity", plan["identity"])
             plan["identity"] = projection_hash([plan["identity"], fields["identity"]])
             shown += "\n" + other["action"]["code"]
     session.author_template = shown
@@ -811,13 +843,16 @@ def finish(revit, spec, summary, document):
 
 
 def row_records(plan, outcome):
-    """Private row outcomes for closing repairs. An array row makes several elements and has no identity."""
+    """Private row outcomes for closing repairs. An array row makes several elements and has no identity.
+    A row left out was not written by this call, so it closes nothing."""
     failed = {item["index"] for item in outcome["failed"]}
-    existing = {item["index"] for item in outcome.get("existing", ())}
+    existing = {item["index"]: "id" in item for item in outcome.get("existing", ())}
     single = plan["name"] not in cs.MULTIPLE
     ids = iter(outcome["ids"])
     items = []
     for position, row in enumerate(plan["rows"]):
+        if existing.get(position):
+            continue
         ok = position not in failed
         category = outcome["category"]
         if ok and single and position not in existing:
@@ -837,6 +872,8 @@ def combine(summaries, calls):
         counts.update(item["counts"])
         indices = [i for i, e in enumerate(calls) if e["tool"] == item["name"]]
         merged["failed"].extend(dict(row, index=indices[row["index"]]) for row in item["failed"])
+        if item.get("existing"):
+            merged.setdefault("existing", []).extend(dict(row, index=indices[row["index"]]) for row in item["existing"])
         merged["ids"].extend(item["ids"])
         if item.get("notices"):
             merged.setdefault("notices", []).extend(item["notices"])
@@ -903,8 +940,9 @@ def judge(rows, parts, plan, elapsed):
             data = dict(created=[], failed=[dict(index=i, error=message, check="receipt") for i in range(size)])
             unknown = True
         category = category or data.get("category") or part.get("first_category")
-        failed.extend(dict(item, index=cursor + item["index"], row=rows[cursor + item["index"]])
-                      for item in data["failed"])
+        # A row this session wrote earlier is named by its id, without its values.
+        failed.extend(dict(item, index=cursor + item["index"], **(
+            {} if "id" in item else {"row": rows[cursor + item["index"]]})) for item in data["failed"])
         if not checking:
             ids.extend(data["created"])
             notices.extend(part.get("notices", []))
@@ -921,10 +959,10 @@ def judge(rows, parts, plan, elapsed):
         moved |= bool(part.get("moved"))
         notices.extend(part.get("notices", []))
         cursor += size
-    existing = []
-    if plan.get("existing"):
-        existing = [item for item in failed if item["check"] == "exists"]
-        failed = [item for item in failed if item["check"] != "exists"]
+    # Only a named kind that Revit already has, or a row this session wrote earlier, gives this check.
+    existing = [{k: v for k, v in item.items() if k != "error"} if "id" in item else item
+                for item in failed if item["check"] == "exists"]
+    failed = [item for item in failed if item["check"] != "exists"]
     ok = len(rows) - len(failed) - len(existing)
     # An array row returns several ids, looped or run as its own pack. Each returned id must be a
     # live journal addition, and each successful row must have returned at least one.
@@ -952,7 +990,7 @@ def judge(rows, parts, plan, elapsed):
         summary["existing"] = existing
     if plan["generated"]:
         summary.update(first=rows[0], last=rows[-1])
-    if rows:
+    if rows and not (len(existing) == len(rows) and "id" in existing[0]):
         # Task book 30 L4: the first and last row as written, so no preview is needed to check them.
         summary["rows_sample"] = [rows[0], rows[-1]] if len(rows) > 1 else [rows[0]]
     summary.update(plan.get("summary", {}))

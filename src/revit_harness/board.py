@@ -485,7 +485,8 @@ class Board:
     def record_change(self, change):
         self.tool_changes.append((self.changed(), change))
 
-    async def read(self, since, wait_s):
+    async def read(self, since, wait_s, written=None):
+        """written: gives the counts of the written elements, which share the progress budget."""
         target = self.seq if since is None else since
         if wait_s:
             try:
@@ -495,14 +496,16 @@ class Board:
             except TimeoutError:
                 pass
         # The 3,000-character progress budget must never truncate repair rows.
-        return {**self.snapshot(since or 0), **self.repairs.public()}
+        return {**self.snapshot(since or 0, written() if written else None), **self.repairs.public()}
 
-    def snapshot(self, since):
+    def snapshot(self, since, elements=None):
         now = self.clock()
         active = list(islice((c for c in self.calls.values() if c.seq > since), 21))
         done = [row for seq, row in self.done if seq > since]
         reply = dict(seq=self.seq, mode=self.mode, calls=[c.public(now) for c in active[:20]],
                      done=[], tools=[], gates=self.gates, more=len(active) > 20 or len(done) > 20)
+        if elements:
+            reply["elements"] = elements
         # Reserve room for calls first. Even twenty very long names may not fit.
         while len(json.dumps(reply)) > LIMIT:
             reply["calls"].pop()

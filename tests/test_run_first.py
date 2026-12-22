@@ -256,7 +256,7 @@ async def test_card_threshold_excludes_other_requests(monitored, model, walls, s
         if source == "other_connection":
             async with connect(host, accepting([])) as other:
                 for _ in range(3):
-                    assert (await call(other, "call", **DERIVED))["monitor_reviewed"]
+                    assert (await call(other, "call", **DERIVED, run_again=True))["monitor_reviewed"]
         else:
             async with host.h.bound():
                 for _ in range(3):
@@ -833,7 +833,7 @@ async def test_run_first_status_counts_by_connection(monitored, walls, model):
         info = (await call(client, "status", session_id=first["session_id"]))["run_first"]
         assert info["enabled"] is True and "disabled_because" not in info
         assert info["review_first_because"] == {"not_user_code": 1}
-        assert (await call(client, "call", **DERIVED))["code"] == "monitor_rejected"
+        assert (await call(client, "call", **DERIVED, run_again=True))["code"] == "monitor_rejected"
         later = await call(client, "code", **CODE)
         assert later["monitor"] == "after"
         await publication(client, later)
@@ -938,7 +938,7 @@ async def test_local_threshold_includes_background_card_reviews(monitored, model
     model.turns.extend([reply(**APPROVE)] * 4)
     async with connect(host, accepting([], {"keep": []})) as client:
         for _ in range(2):
-            assert (await call(client, "call", **DERIVED))["monitor_reviewed"]
+            assert (await call(client, "call", **DERIVED, run_again=True))["monitor_reviewed"]
         done = await call(client, "code", **CODE)
         assert done["monitor"] == "after" and (await publication(client, done))["saved"]
         assert (await call(client, "review_tools"))["discarded"] == [NAME]

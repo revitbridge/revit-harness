@@ -819,7 +819,7 @@ async def test_the_code_and_review_tools_have_flat_schemas_and_name_wrong_argume
                                                          "preview", "count_by", "rows_ticket", "typed_rows_reason", "verify_anyway",
                                                          "single_body", "verify", "own_function_reason", "wait",
                                                          "after", "prepare",
-                                                         "repairs", "abandon", "reason", "read_anyway"]
+                                                         "repairs", "abandon", "reason", "read_anyway", "run_again"]
         assert code.input_schema["if"] == {"required": ["abandon"]}
         # Task book 30 L2: a probe needs only code; its task defaults to the context or "probe".
         assert code.input_schema["else"]["else"]["required"] == ["task", "code"]

@@ -157,6 +157,8 @@ def before_t72(tools):
             plan = tool.input_schema["properties"].pop("plan")
             assert plan["anyOf"][0]["type"] == "array" and "plan" not in tool.input_schema.get("required", [])
         assert props.pop("stages") == {"type": "object"}
+        assert state.input_schema["properties"].pop("elements")["required"] == ["category"]
+        assert props.pop("elements") == {"type": "object"}
         for name in ("harness_call", "harness_code", "harness_confirm"):
             for key in ("stage_next", "stage_note"):
                 assert by_name[name].output_schema["properties"].pop(key) == {"type": "string"}
@@ -206,9 +208,8 @@ def before_t72(tools):
                 reason = fields.pop("reason")
                 assert reason["minLength"] == 20 and "read as context" in reason["description"]
                 assert fields.pop("read_anyway")["type"] == "boolean"
-                if name == "harness_call":
-                    # Task book 32 P3: a creating call that already ran on this document runs again only on request.
-                    assert fields.pop("run_again")["type"] == "boolean"
+                # Task book 32 P3: a creating call that already ran on this document runs again only on request.
+                assert fields.pop("run_again")["type"] == "boolean"
                 assert tool.output_schema["properties"].pop("summary")["type"] == "object"
                 if name == "harness_code":
                     assert tool.input_schema.pop("if") == {"required": ["abandon"]}

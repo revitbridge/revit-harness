@@ -91,6 +91,43 @@ async def test_grid_and_level_sources(server, revit):
     assert len({code for key, _, _, code in doc.queries if key == "grids"}) == 1
 
 
+async def test_storeys_selects_bases_after_pairing(server, revit):
+    from revit_harness.errors import ApiError
+    doc = Drawing(revit)
+    doc.levels = [dict(name=f"F{i}", z=z) for i, z in enumerate([0, 15, 27, 38], 1)]
+    host = server()
+    pairs = dict(source="levels", pairs=True)
+    f2 = dict(level="F2", next_level="F3", height=3657.6, level_number=2)
+    f3 = dict(level="F3", next_level="F4", height=3352.8, level_number=3)
+    assert await source(host, **pairs, names=["F2", "F3"]) == ([f2], {})
+    assert await source(host, **pairs, storeys=["F3", "F2"]) == ([f2, f3], {})
+    assert await source(host, **pairs, storeys=["F2", "F4"]) == ([f2], {"no_next_level": 1})
+    assert await source(host, **pairs, storeys=["F2", "F9"]) == ([f2], {"unknown_storey": 1})
+    with pytest.raises(ApiError) as caught:
+        await source(host, **pairs, storeys=["F4"])
+    assert caught.value.payload["skipped"] == {"no_next_level": 1}
+    for args in ({}, dict(pairs=False), dict(pairs=True, names=["F3"])):
+        with pytest.raises(ValueError, match="storeys"):
+            await source(host, source="levels", storeys=["F2"], **args)
+    for invalid in ("F2", [""], ["F2", "F2"], [2]):
+        with pytest.raises(ValueError, match="storeys"):
+            await source(host, **pairs, storeys=invalid)
+
+
+async def test_grid_catalogue_l_plan_crossed_with_named_storeys(server, revit):
+    doc = Drawing(revit)
+    async with connect(server()) as client:
+        item, = (await call(client, "tools", kind="sources", names=["grid_intersections"]))["tools"]
+        example = item["example"]
+        spec = example["rows_from"]
+        spec["cross"] = dict(source="levels", pairs=True, storeys=["L1", "L3"])
+        spec["map"].update(level_name="level", type_name={"value": "OST_Columns-TypeA"})
+        result = await call(client, "call", **example, count_by=["level_name", "grid_a"])
+        assert result.get("rows") == 16 and result["skipped"] == {"skip": 2}, result
+        assert result["by"] == {"level_name": {"L1": 8, "L3": 8}, "grid_a": {"1": 6, "2": 6, "3": 4}}
+        assert not doc.writes
+
+
 async def test_line_sources_and_filters(server, revit):
     kind = "cad"
     doc = Drawing(revit)
@@ -241,6 +278,7 @@ async def test_builtin_columns_and_change_at_dispatch(server, revit):
         assert preview.get("rows") == 72 and preview["first"][0]["top_level_name"] == "L2", preview
         done = await call(client, "call", **args, rows_ticket=preview["rows_ticket"])
         assert done.get("count_ok") and done["by"] == preview["by"] and len(doc.writes) == 1, done
+        args["rows_from"]["map"]["top_offset"] = {"value": 100}  # new rows, so the write is dispatched
         preview = await call(client, "call", **args, preview=True)
         handle = revit.handler
 

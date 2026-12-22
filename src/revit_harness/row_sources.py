@@ -6,7 +6,7 @@ import json
 import math
 import re
 
-from revit_harness import row_table, source_reads
+from revit_harness import ablation, row_table, source_reads
 from revit_harness.errors import ApiError
 
 
@@ -23,8 +23,10 @@ SOURCES = {
                       "create_wall", {}, WALL),
     "grid_outline": ("", "None", "points min_x min_y max_x max_y", "create_floor_by_points", {},
                      dict(level_name={"value": "L1"}, type_name={"value": "150mm"}, points="points")),
-    "levels": ("names pairs", "Optional names and pairs (true for level, next_level, height). level_number is "
-               "the last number in the name", "level elevation next_level height level_number", "create_level",
+    "levels": ("names pairs storeys", "Optional names and pairs (true for level, next_level, height). names filters "
+               "before pairing. With pairs, storeys (instead of names) pairs each listed level with the project's "
+               "next level. level_number is the last number in the name",
+               "level elevation next_level height level_number", "create_level",
                dict(names=["L1"]),
                dict(name={"concat": ["level", "-copy"]}, elevation={"add": ["elevation", 1000]})),
     "lines": ("kind level style layer import_id import_name",
@@ -61,6 +63,9 @@ def catalogue(names, query, limit):
             unknown.append(name)
             continue
         _, arguments, fields, tool, args, mapping = SOURCES[name]
+        if name == "grid_intersections" and not ablation.on("no-context"):
+            arguments += ". L-plan columns on 1-3 and A-C omit corner 3/C with skip."
+            args = dict(grids=["1", "2", "3", "A", "B", "C"], skip=[dict(grid_a="3", grid_b="C")])
         item = dict(name=name, kind="source", arguments=arguments, fields=fields.split())
         if names:
             item["example"] = dict(tool=tool, preview=True, rows_from=dict(source=name, **args, map=mapping))
@@ -69,14 +74,19 @@ def catalogue(names, query, limit):
                 text="Use rows_from with source, its arguments and map. Preview before writing.")
 
 
-def typed_notice(rows, *, brief=False):
+TYPED_SHORT = "20+ rows: use rows_from source table."
+
+
+def typed_notice(rows, tool, *, brief=False):
+    # reply_budgets.write_reply drops a notice whose text was already sent, so the text names the tool.
+    table = 'rows_from with source table: text (CSV), map, constants as {"value": ...}'
+    if brief:
+        return f"20+ {tool} rows: use {table}."
     fields = set().union(*(row.keys() for row in rows))
     scores = {name: len(fields.intersection(info[2].split())) for name, info in SOURCES.items() if name != "table"}
     best = max(scores, key=scores.get)
-    choice = best if scores[best] else "'table' with text"
-    if brief:
-        return f"20+ typed rows. Try rows_from: {choice}."
-    return f"20+ rows were typed. A source and a mapping give the same rows without counting errors: {choice}."
+    choice = f" Or try {best} if it fits." if scores[best] else ""
+    return f"20+ rows were typed. Use {table}.{choice}"
 
 
 def validate(spec):
@@ -87,7 +97,7 @@ def validate(spec):
     if extra := spec.keys() - {"source", *allowed}:
         raise ValueError(f"Unknown {name} argument {sorted(extra)[0]}.")
     for key, value in spec.items():
-        if key in ("grids", "names", "parameters"):
+        if key in ("grids", "names", "parameters", "storeys"):
             if not isinstance(value, list) or not all(isinstance(k, str) and k.strip() for k in value):
                 raise ValueError(f"Give a list of names for {key}.")
             if len(set(value)) != len(value):
@@ -100,6 +110,8 @@ def validate(spec):
                 raise ValueError("Give a positive import_id.")
         elif not isinstance(value, str) or key != "text" and not value.strip():
             raise ValueError(f"Give a string for {key}.")
+    if "storeys" in spec and (not spec.get("pairs") or "names" in spec):
+        raise ValueError("Use storeys with pairs: true and without names.")
     if name == "elements":
         if "category" not in spec or "parameters" not in spec:
             raise ValueError("elements requires category and parameters.")
@@ -253,7 +265,16 @@ def project(spec, raw, skipped):
     elif name == "levels":
         items.sort(key=lambda r: (r["z"], r["name"]))
         if spec.get("pairs"):
+            bases = set(spec["storeys"]) if "storeys" in spec else None
+            if bases is not None:
+                # A misspelled storey must not vanish without a word.
+                if unknown := len(bases - {r["name"] for r in items}):
+                    skipped["unknown_storey"] += unknown
+                if items and items[-1]["name"] in bases:
+                    skipped["no_next_level"] += 1
             for a, b in pairwise(items):
+                if bases is not None and a["name"] not in bases:
+                    continue
                 yield dict(level=a["name"], next_level=b["name"], height=mm(b["z"]-a["z"]),
                            level_number=level_number(a["name"]))
         else:

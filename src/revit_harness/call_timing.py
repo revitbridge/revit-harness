@@ -24,6 +24,8 @@ class Activity:
     stage: str = "queued"
     progress: object = None
     wrote: bool = False  # reached the write stage (task book 31 M5)
+    journal_read: str = ""  # done or failed: the one journal read about elements written earlier
+    first_write: tuple | None = None  # (document, journal position right before the call's first write)
     sent: bool = False  # a write's confirmation token was consumed: it may have reached Revit (task book 32 P2)
 
     def row(self, now):

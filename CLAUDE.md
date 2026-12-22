@@ -558,9 +558,10 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Preview counts, up to three count_by fields, end samples and skipped counts without review or writes.
   A row write reply carries `rows_sample` with the first and last row, so no preview is needed for the count.
   Unattended chat replies omit it for typed rows and previewed tickets, and omit the preview samples.
-  When a second named storey repeats the same table over the same source, add `next` advice once per tool
-  and source to cross the levels source in adjacent pairs. `use_source` without cross says the same.
-  This advice never refuses.
+  When a second named storey repeats the same table, add `next` advice once per tool and table, after the
+  write: name the two storeys written and give the cross for others with an empty `storeys` list, so that
+  sent as shown it writes nothing. Give none when the tops are not the next level. `use_source` without
+  cross says the same. This advice never refuses.
   Count the final rows by source or mapped tool fields, preferring tool fields for shared names.
   Count missing source values on plus rows as null and list both field sets for unknown names.
   Cache 16 tickets per connection. Bind the exact rows to the input, watcher, document and change sequence.
@@ -569,7 +570,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Count typed rows per tool, connection and document across calls, so tables of 12, 16 and 16 rows add up.
   In unattended mode, run typed rows as supplied. Never read primitives or levels to find a replacement
   for a typed table or preview. Report `typed_rows_reason` in `ignored`. Above 20 rows, build `rows_typed`
-  from the supplied fields. Use the existing cross-level advice when a table repeats on another storey.
+  from the supplied fields. Name the tool and the table form in it, so one tool's notice does not hide
+  another's. Use the existing cross-level advice when a table repeats on another storey.
   Only in ask mode, above 20 typed rows, try sources unless typed_rows_reason has 20 trimmed characters or more.
   Keep that reason on the report row. Cache each bounded primitive read per connection, watcher, document and
   change sequence for eight documents, sharing grids and line kinds and keying regions by level.
@@ -595,8 +597,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Then, in what is left of the same 500 ms and under the same rules, `repeated_storeys.py` groups the typed rows
   by their level fields. When two or more groups are equal without them (same count, values in any order, numbers
   within 1 mm), return 422 `use_levels` before execution with the count and rows_from: one group as a `table` in
-  CSV text, cross with the `levels` source naming those levels (adjacent pairs when each top level is the next named
-  level, else the top as a value or a lookup on level), the map, set values every row shares as constants and the
+  CSV text, cross with the `levels` source naming those levels (`storeys` with `pairs: true` when each top level is the project's
+  next level, never `names` together with `storeys`, else the top as a value or a lookup on level), the map, set values every row shares as constants and the
   other groups through plus. The largest family of equal groups wins. A field equal only up to its level takes
   exactly one of two patterns and no other: concat of text with the level's name or `level_number` in front or
   behind (marks F2-01 / F3-01, room numbers "201" / "301"), or add of one constant to `level_number`.
@@ -998,9 +1000,29 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   installed file digest and final rows in order after mapping (`repeat_builds.py`). Keep the last 50 keys per
   connection with the reply, evidence ID, created IDs, document and change sequence after the write.
   Answer the same key with the earlier reply, `already_ran: true` and the first `evidence_id`, sending nothing,
-  when one guarded presence read finds every sampled ID on that document. Above 2,000 distinct created IDs,
-  check the first and last 1,000 and report how many were checked out of the total. Run normally
-  when a sampled element was deleted, presence is unknown or another document is open. `run_again: true` forces a run.
+  when the change journal proves every created ID unchanged since the call's first write (built-in creating
+  tools only). Run normally on a proven change or deletion. Without proof, for tables of saved and `ensure_*`
+  tools and under `no-row-checks`, use one guarded presence read: above 2,000 distinct created IDs check the
+  first and last 1,000 and report how many were checked out of the total, and run normally when a sampled
+  element was deleted, presence is unknown or another document is open. Do not remember a call that left
+  rows out. `run_again: true` forces a run.
+  Record every row written in `written_elements.py`, one record per row including equal rows, with IDs and a
+  status: `written`, `existing`, `failed`, `changed` or `removed`. The key is the tool and the digest of its
+  resolved values. Leave a row out only for a built-in creating tool sent as a table or a single `params` call,
+  and only when `change_evidence.py` holds an unbroken journal chain for (`watch_id`, `document_id`) since its
+  write in which no entry deleted or modified its IDs. One modification is harmless: a creating write of this
+  connection by a guarded built-in creating tool, recognised by an ID it returned in the entry's `added` list.
+  Any other entry counts, including the model's own moves and parameter edits. Treat every truncated entry as
+  a gap. Never compare element facts for this. `changed` and `removed` are final: write the row and let Revit
+  and the fixed checks decide. Without the journal, after a gap or a failed read, run the call unguarded and
+  never refuse. Make at most one guard read per call, one state and one journal request within one second.
+  The record never leaves out rows of user tools or `harness_code`. `ensure_*` tools report existing names
+  themselves. `run_again: true` skips the check on every call form. A row that names another element
+  (`wall_id`, `reference_id`) is left out only when that element is unchanged by the same rule. In a `calls`
+  batch decide again before each group once an entry was sent, without another read. When a row is written
+  although an equal record is `changed`, say so in `notices` (in `text` for a preview) with the row indexes
+  and ids, five of each then a count. The designer is not expected to edit the
+  model while the model works: do not add checks for concurrent hand edits.
   A first run with failed rows answers `partial` with those rows and says to send only them. A card's key
   waits for its confirmation, and a second confirmation stays refused. A run that created nothing, such as
   `ensure_*` rows that all existed, is not remembered and gives its own `existing` answer again.
@@ -1085,6 +1107,10 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Show up to 20 outstanding calls in `in_flight` with tool, session ID
   when known, stage and elapsed milliseconds.
   With chat approval expose `harness_state` from connection memory only.
+  Its `elements` argument answers from memory without a Revit read: counts per level and type, the IDs of one
+  level, type or place, or all IDs of one row with `ids_of`. `as_of` is the change number it is current to.
+  Refuse it together with `since`, `wait_s` or `plan`. A row that was left out closes no repair: only the
+  repairs a call names and those matched by rows it wrote close.
   Outside the progress budget, show up to 50 open `repairs` immediately, including asynchronous writes, and count `repairs_more`.
   Close named items on a successful write on that connection or use `abandon` with at least 20 characters of reason.
   A successful write on the same connection and document also closes an open failed-row repair with the same
@@ -1097,7 +1123,7 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   The chat instructions say to read `harness_state.repairs` only when a reply shows `repairs_open` above 0.
   Each reply of a call that reached the write stage also carries `repairs_open`, `grant_left`,
   `builtin_left` and `pending_tools` (a count).
-  Limit progress to 3,000 JSON characters, prioritizing the first 20 open
+  Limit progress to 3,000 JSON characters, element counts included, prioritizing the first 20 open
   calls, recently changed tools and the latest 20 of 50 completion summaries.
   Limit progress rows to names, progress, counts, verdicts and identifiers.
   Tool suggestions include descriptions and parameters, using parameter names alone when space is tight.
@@ -1468,7 +1494,11 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   failed, notices, `rows_sample` (not for typed rows or a previewed ticket), the five checks as `row_checks`,
   monitor, evidence_id, state_seq, the four gates, every safety field (`derived_unreviewed`, `previous_failure`,
   `review_state`, `already_ran`, `normalized`, `retried`, `repeat`, hints and warnings) and `next` only when it
-  differs from the previous write tool reply's. Each `rows_typed` note shows once per connection.
+  differs from the previous write tool reply's. Each `rows_typed` note names its tool and shows once
+  per connection. Cut `existing` to five entries with `existing_more` only when every entry
+  has an id (rows this session wrote earlier). Keep a list with an `ensure_*` entry whole. When a write reply
+  with a notice and left-out rows exceeds its budget, hold the task-end reminder for a later reply, then list
+  fewer `existing` entries and raise `existing_more`.
   `usage` stays as an empty list because the schema requires it. Moved to the ledger,
   histories, trace and report: `autonomy_policy`, `mode_by`, `autonomous`, `monitor_reason`, `seconds`,
   `review_waited_s`, `monitor_notes` (a count and the first note's first 160 characters stay), usage, `classes`

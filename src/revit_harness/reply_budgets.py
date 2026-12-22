@@ -77,13 +77,15 @@ def shape(tool, result, memory, arguments):
             or arguments.get("id") in memory.typed)
     if result.get("state") == "error":
         result = error_reply(result)
-    elif tool in WRITE_TOOLS and result.get("state") in WRITTEN and result.get("evidence_id"):
+    elif tool in WRITE_TOOLS and result.get("state") in WRITTEN and (
+            result.get("evidence_id") or result.get("existing")):
         result, written = write_reply(result, memory, seen=seen), True
     if tool in WRITE_TOOLS:
         current = result.get("next")
         if written and current is not None and current == memory.last_next:
             result.pop("next")
-        memory.last_next = current
+        if not (written and fit(result)):
+            memory.last_next = current
     return result
 
 
@@ -116,6 +118,10 @@ def write_reply(result, memory, *, seen):
     failed = reply.get("failed")
     if isinstance(failed, list) and len(failed) > FAILED_SHOWN:
         reply.update(failed=failed[:FAILED_SHOWN], failed_more=len(failed) - FAILED_SHOWN)
+    existing = reply.get("existing")
+    if isinstance(existing, list) and len(existing) > FAILED_SHOWN and all("id" in row for row in existing):
+        # Rows this session wrote earlier. The text counts them and harness_state lists them.
+        reply.update(existing=existing[:FAILED_SHOWN], existing_more=len(existing) - FAILED_SHOWN)
     # The preview's samples repeat rows_sample's first and last row; empty groups say nothing.
     for key in SAMPLES:
         reply.pop(key, None)
@@ -130,6 +136,19 @@ def write_reply(result, memory, *, seen):
         else:
             memory.shown.append(typed)
     return reply
+
+
+def fit(reply):
+    """Make room for a notice beside the rows that were left out. The text keeps their number. True when the
+    reminder for the end of the task waits for a later reply."""
+    if not reply.get("notices") or not all("id" in row for row in reply.get("existing") or [{}]):
+        return False
+    waits = len(line_json(reply)) > WRITE and str(reply.get("next")).startswith("At task end ")
+    if waits:
+        reply.pop("next")
+    while reply["existing"] and len(line_json(reply)) > WRITE:
+        reply.update(existing=reply["existing"][:-1], existing_more=reply.get("existing_more", 0) + 1)
+    return waits
 
 
 def error_reply(result):

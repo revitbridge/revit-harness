@@ -16,18 +16,19 @@ from revit_bridge.execution import document_info, snapshot_document
 from revit_bridge.spec.gate import GateError, confirmation_invalid
 
 from revit_harness import ablation
-from revit_harness import built, element_rows, evolution, lean, lean_spec, placement_offsets, ports, profiles, run_history, template_review, write_batch, written_code
+from revit_harness import built, element_rows, evolution, lean, lean_spec, placement_offsets, ports, profiles, run_history, template_review, write_batch, written_code, written_elements
 from revit_harness.approval import check_prompt_size
 from revit_harness.batch_results import batch_data
 from revit_harness.cards import CodeSpec, OpenViewSpec, positive_zeros, single_card, validate_pack_spec
 from revit_harness.code_checks import CountedCode, changed_instead, failure_fingerprint
 from revit_harness.context import parse_context
 from revit_harness.direct_reads import BuiltinStore, reserve_direct_run, retire_token
+from revit_harness.change_evidence import document_key
 from revit_harness.document_changes import (
     UNSUPPORTED, DocumentHeader, append_batch_record, check_report_path, document_changes, document_state,
     report_identity, state_evidence,
 )
-from revit_harness.call_timing import mark_sent, set_stage, timed
+from revit_harness.call_timing import activity, mark_sent, set_stage, timed
 from revit_harness.confirm_reads import REREAD_PAUSE, check_rows_guard
 from revit_harness.errors import ApiError, ProjectCheckError, revit_unreachable, turn_in_progress
 from revit_harness.events import Event
@@ -67,6 +68,8 @@ class RunAudit:
     # Every addition in the write's journal interval, newest first. The closing summary names
     # the materials and element types among them.
     added: tuple[int, ...] = ()
+    # The journal position right before the write, for the session's record of written elements.
+    since: tuple | None = None
 
     def review_fields(self, batch):
         if not self.review_skip:
@@ -810,7 +813,17 @@ class Harness:
         groups = {plan["name"]: spec}
         groups.update((name, CodeSpec.model_validate(value)) for name, value in plan.get("siblings", {}).items())
         summaries, records = [], []
-        total = sum(len(item.elements["programs"]) for item in groups.values())
+        work = written_code.generalization.get()
+        table = work.state.elements if work else None
+        found = await self._written_rows(table, spec, groups)
+
+        def planned():
+            """A program whose rows all exist is not sent. The marks of a card count only what is sent."""
+            return sum(item.elements["looped"] or size != 1 or i not in found.get(name, ())
+                       for name, item in groups.items() for i, (_, size) in enumerate(item.elements["programs"]))
+
+        total = planned()
+        sent, version = 0, self.ports.writes.read_version()
         order = [(i, e["tool"]) for i, e in enumerate(calls)] if calls else [(0, plan["name"])]
         for pos, name in order:
             if name not in groups:
@@ -820,17 +833,33 @@ class Harness:
             if indices and indices[0] != pos:
                 continue
             item = groups[name]
+            if sent and found.get(name):
+                # An earlier entry of this batch can have edited or deleted one of them. That write read the journal.
+                found[name] = (await self._written_rows(table, spec, {name: item})).get(name, {})
+                total = planned()
             group = item.elements
             slices = []
+            cursor = 0
             for i, (code, size) in enumerate(group["programs"]):
-                more = bool(parts)
+                rows = group["rows"][cursor:cursor + size]
+                skip = {k - cursor: ids for k, ids in found.get(name, {}).items() if cursor <= k < cursor + size}
+                cursor += size
+                if skip and len(skip) == size:
+                    part = dict(success=True, not_sent=True, additions=0, addition_ids={},
+                                classes=dict.fromkeys(("added", "removed", "touched", "moved"), 0),
+                                result=dict(created=[], failed=written_elements.skipped(skip)))
+                    slices.append((part, size))
+                    continue
+                if skip:
+                    code = written_elements.skip_rows(code, skip)
+                more = bool(sent)
                 if group["looped"]:
                     chunk = item.model_copy(update={"elements": {**group, "programs": [(code, size)]}})
                     pack = mark = None
                 else:
                     given, digest = group["entries"][i]
                     chunk, pack = _validate_card(session, given, digest)
-                    mark = {"card_id": spec.spec_hash(), "index": len(parts) + 1, "of": total}
+                    mark = {"card_id": spec.spec_hash(), "index": sent + 1, "of": total}
                 part, version, before, after = await self._execute(
                     session, chunk, pack, scope, who, start, audit=replace(audit, on_run=None, loops=False),
                     previous_after=previous, on_spent=lambda: spent.append(True), continuation=more and group["looped"],
@@ -839,6 +868,7 @@ class Harness:
                 if not more:
                     first = before
                 previous = after
+                sent += 1
                 if not execution_ok(part):
                     if spent and audit.on_run:
                         remaining = len(group["rows"]) - sum(n for _, n in slices)
@@ -849,28 +879,45 @@ class Harness:
                     return part, version
                 if not group["looped"]:
                     part["result"] = dict(created=extract_ids(part.get("result")), failed=[])
+                if element_rows.valid_receipt(part.get("result"), size):
+                    if skip:
+                        part["result"] = dict(part["result"], failed=sorted(
+                            [*part["result"]["failed"], *written_elements.skipped(skip)], key=lambda r: r["index"]))
+                    if table is not None and isinstance(before, DocumentHeader):
+                        table.add(document_key(before), written_elements.tool_key(group),
+                                  item.save.parameters, written_elements.outcomes(rows, part, group, skip),
+                                  written_elements.call_id(), part.pop("since", None))
                 parts.append((part, size))
                 slices.append((part, size))
             outcome = element_rows.judge(group["rows"], slices, group, clock() - started)
             records.append((name, element_rows.row_records(group, outcome)))  # before table() takes categories
             audit = replace(audit, tables=(*audit.tables, built.table(outcome)))
-            work = written_code.generalization.get()
             try:
                 document = report_identity(first, work.state if work else None)
-                published = await asyncio.to_thread(element_rows.finish, self.ports.revit, item, outcome, document)
+                published = (await asyncio.to_thread(element_rows.finish, self.ports.revit, item, outcome, document)
+                             if not all(p.get("not_sent") for p, _ in slices) else None)
                 if published:
                     audit = replace(audit, published_sha256=published)
             except (ValueError, OSError) as exc:
                 outcome["save_error"] = str(exc)
             failed = {row["index"]: row for row in outcome["failed"]}
+            existing = {row["index"]: row for row in outcome.get("existing", ())}
             ids = iter(outcome["ids"])
             for position, index in enumerate(indices):
                 if position in failed:
                     results[index] = dict(index=index + 1, tool=name, params=calls[index]["params"],
                                           status="failed", error=failed[position])
+                elif position in existing:
+                    results[index] = dict(index=index + 1, ids=[existing[position]["id"]] if "id" in existing[position] else [])
                 else:
                     key = next(ids, None)
                     results[index] = dict(index=index + 1, ids=[key] if key else [])
+            if table is not None and isinstance(first, DocumentHeader):
+                rows = {indices[i] if len(groups) > 1 else i: row for i, row in enumerate(group["rows"])
+                        if i not in failed and i not in existing}
+                if line := table.again(self.ports.writes.history, document_key(first), written_elements.tool_key(group),
+                                       item.save.parameters, rows):
+                    outcome["notices"] = [line, *outcome.get("notices", ())][:5]
             summaries.append(outcome)
         summary = element_rows.combine(summaries, calls)
         rows = []
@@ -883,12 +930,17 @@ class Harness:
             summary["results"] = results
         summary.pop("name", None)
         summary.pop("category", None)
-        receipt = {**part, "element_result": summary, "failed": summary["failed"], "rows": summary["rows"],
+        receipt = {**(parts[-1][0] if parts else part), "element_result": summary, "failed": summary["failed"], "rows": summary["rows"],
                    "result": dict(created=summary["ids"], failed=summary["failed"])}
-        for key in ("addition_ids", "additions", "first_category", "element_write", "deleted_ids"):
+        for key in ("addition_ids", "additions", "first_category", "element_write", "deleted_ids", "since"):
             receipt.pop(key, None)
         if summary["failed"]:
             receipt["partial"] = True
+        if not sent:
+            # Every row exists. The card is done without a write token, and no run is spent.
+            session.ready_card = session.spec = None
+            if audit.on_run:
+                audit.on_run(spec, who, receipt, audit, None, None, None)
         if len(parts) > 1:
             receipt["classes"] = {key: sum(p.get("classes", {}).get(key, 0) for p, _ in parts)
                                   for key in ("added", "removed", "touched", "moved")}
@@ -900,6 +952,22 @@ class Harness:
             audit.on_run(spec, who, receipt, replace(audit, created_ids=tuple(summary["ids"][-20:][::-1])),
                          first, after, None)
         return receipt, version
+
+    async def _written_rows(self, table, spec, groups):
+        """Tool -> position -> ids of the rows this session wrote earlier, with no change since except by its own
+        creating writes."""
+        document = document_key(spec.snapshot_document_state)
+        if table is None or document is None:
+            return {}
+        names = [name for name, item in groups.items() if written_elements.guarded(item.elements)]
+        try:
+            client = await self.ports.revit.client() if names else None
+        except OSError as exc:
+            raise revit_unreachable(exc) from None
+        found = await table.existing(client, self.ports.writes, document, [
+            (written_elements.tool_key(item.elements), item.save.parameters, item.elements["rows"])
+            for item in (groups[name] for name in names)])
+        return {name: rows for name, rows in zip(names, found) if rows}
 
     async def _execute(self, session, spec, pack, scope, confirmed_by, on_write_start, *,
                        batch=None, on_spent=None, previous_after=None, audit=RunAudit(), placements=None, continuation=False,
@@ -928,9 +996,25 @@ class Harness:
                     category = element_rows.cs.from_pack(pack, False).category
                 audit.on_run(spec, confirmed_by, execution, replace(audit, pack_category=category), state, after, batch)
 
+        work = written_code.generalization.get()
+        evidence = work.state.elements.evidence if work else None
+
+        def ended():
+            nonlocal audit
+            if evidence and isinstance(state, DocumentHeader):
+                since = evidence.end(state, self.ports.writes.history, written_elements.created(
+                    revit, spec, pack, execution.get("result")) if spent else ())
+                if spent and since:
+                    if (call := activity.get()) and call.first_write is None:
+                        call.first_write = document_key(state), since
+                    if element_entry or isinstance(spec, CodeSpec) and spec.elements:
+                        execution["since"] = since
+                    audit = replace(audit, since=since)
+
         approval = _confirmation_token(revit, session, spec, projection, scope, confirmed_by, consumed)
         async with AsyncExitStack() as stack:
             stack.callback(report)  # After token retirement, including interrupted or failed runs.
+            stack.callback(ended)  # Before the report, which records the written elements.
             token = None
             native = isinstance(spec, OpenViewSpec)
             legacy_selection = isinstance(spec, lean_spec.SelectionSpec) and spec.snapshot_document_state is None
@@ -944,7 +1028,9 @@ class Harness:
                 raise revit_unreachable(exc) from None
             previous = self.ports.writes.history.latest
             state = await document_state(client, self.ports.writes)
-            if work := written_code.generalization.get():
+            if evidence and isinstance(state, DocumentHeader):
+                evidence.begin(state, self.ports.writes.history)
+            if work:
                 await check_report_path(client, state, work.state)
             if isinstance(spec, lean_spec.SelectionSpec):
                 await _check_selection(session, spec)

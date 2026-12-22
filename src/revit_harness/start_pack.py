@@ -15,28 +15,30 @@ PAGES = {"tools": "harness_tools with kind tools and detail brief",
          "creating": "harness_tools with kind tools"}
 LEVEL_PAIRS = {"source": "levels", "pairs": True}
 EXAMPLES = [
-    {"use": "Columns at every grid crossing on every storey.",
+    {"use": "Whole grid.",
      "harness_call": {"tool": "create_structural_column", "rows_from": {
          "source": "grid_intersections", "cross": LEVEL_PAIRS,
          "map": {"x": "x", "y": "y", "level_name": "level", "top_level_name": "next_level",
                  "type_name": {"value": "C 600x600"}}}}},
     # Task book 32 N3: rows no source describes, typed once for a storey that repeats.
-    {"use": "Typed rows that repeat per storey: one storey as a table, crossed with levels.",
+    {"use": "F2 and F3.",
      "harness_call": {"tool": "create_wall", "rows_from": {
-         "source": "table", "text": "x1,y1,x2,y2\n0,0,6000,0\n6000,0,6000,4500",
-         "cross": {"source": "levels", "names": ["F2", "F3", "F4"], "pairs": True},
+         "source": "table", "text": "x1,y1,x2,y2\n0,0,6000,0",
+         "cross": {"source": "levels", "storeys": ["F2", "F3"], "pairs": True},
          "map": {"start_x": "x1", "start_y": "y1", "end_x": "x2", "end_y": "y2", "level_name": "level",
                  "top_level_name": "next_level"}}}},
-    {"use": "Reads first, in one call.",
+    {"use": "Reads first.",
      "harness_call": {"calls": [{"tool": "query_levels", "params": {}},
                                 {"tool": "list_types", "params": {"category": "OST_Walls"}}]}},
 ]
-TEXT = ("creating, editing: tool: fields (? optional); creating also takes set. "
-        "sources: name(arguments): fields. "
-        "approved: true runs without review. Cross levels for anything per storey. "
+# Task book 2026-12-21 C3: the compact forms, read before the first long call. The pack must stay within LIMIT.
+# Shorter is better: each line's length costs a saved tool its place.
+ROW_GUIDE = ("Over 20 rows: source table, constants {value: ...}. Equal storeys: one cross (storeys for some). "
+             "Partial grid: where or skip.")
+TEXT = ("Creating and editing fields (? optional). Creating takes set. approved: true skips review. "
         # Task book 31 M5: each step a slow model service waits for costs seconds.
-        "Unattended synchronous writes need no harness_state polling: each write reply carries repairs_open, "
-        "grant_left, builtin_left and pending_tools.")
+        "Unattended synchronous writes need no harness_state polling: replies carry repairs_open, "
+        "grant_left, builtin_left, pending_tools.")
 
 
 EDITING = ("set_parameter", "change_type", "delete_elements")
@@ -95,9 +97,11 @@ def build(creating, sources, tools, catalogue, limit=None, editing=(), unattende
     pack = dict(text=TEXT, creating=list(creating), editing=list(editing), sources=list(sources), tools=list(tools),
                 guides=guide_rules(catalogue), examples=examples or EXAMPLES)
     if unattended:
-        pack["text"] = ("Creating and editing fields (? optional). Creating takes set. approved: true skips review. "
+        pack["text"] = ("? optional. Creating takes set. approved: true skips review. "
                         "Unattended synchronous writes need no harness_state polling. "
                         "harness_state.stages gives the next call. Optional plan [{stage or kind, count?}] replaces it.")
+    if sources:
+        pack["text"] += " " + ROW_GUIDE
     for key in CUT_ORDER:
         while len(compact(pack)) > limit and pack[key]:
             pack[key].pop()

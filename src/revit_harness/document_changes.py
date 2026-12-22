@@ -1,5 +1,5 @@
 """The add-in's document clock, bounded change journal and ledger provenance."""
-from collections import deque
+from collections import Counter, OrderedDict, deque
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
@@ -12,6 +12,11 @@ from revit_bridge.evidence.ledger import Ledger, RECORD_FIELDS, new_id
 from revit_bridge.revit.capabilities import discover
 from revit_harness.build import build_identity
 from revit_harness.call_timing import phase, timed
+
+
+JOURNALS = 8
+JOURNAL_ENTRIES = 500  # as many as the add-in keeps
+JOURNAL_IDS = 200_000
 
 
 class DocumentStamp(BaseModel):
@@ -70,7 +75,31 @@ class ChangeHistory:
         self.total = 0
         self.recent = deque(maxlen=100)
         self._ambiguous_through = {}
+        self._journals = OrderedDict()  # (watch_id, document_id) -> {number: its whole entry}
+        self._epochs = Counter()  # how often the numbers of a document started again
         self._lock = Lock()
+
+    def journal(self, document):
+        with self._lock:
+            return dict(self._journals.get(document, ()))
+
+    def epoch(self, document):
+        with self._lock:
+            return self._epochs[document]
+
+    def _keep(self, report):
+        """Whole entries for change_evidence. recent has only counts and the first ids."""
+        kept = self._journals.setdefault((report.watch_id, report.document_id), {})
+        self._journals.move_to_end((report.watch_id, report.document_id))
+        while len(self._journals) > JOURNALS:
+            self._journals.popitem(last=False)
+        kept.update((event.seq, event) for event in report.changes)
+        size = sum(len(e.added) + len(e.modified) + len(e.deleted) for e in kept.values())
+        for seq in sorted(kept):
+            if len(kept) <= JOURNAL_ENTRIES and size <= JOURNAL_IDS:
+                break
+            event = kept.pop(seq)
+            size -= len(event.added) + len(event.modified) + len(event.deleted)
 
     def observe(self, state):
         with self._lock:
@@ -80,6 +109,8 @@ class ChangeHistory:
             if previous is None or previous.watch_id != state.watch_id:
                 self._ambiguous_through.clear()
             if state.same_document(previous) and state.change_seq < previous.change_seq:
+                self._journals.pop((state.watch_id, state.document_id), None)
+                self._epochs[state.watch_id, state.document_id] += 1
                 self._ambiguous_through[state.document_id] = max(
                     previous.change_seq, self._ambiguous_through.get(state.document_id, 0))
             ceiling = self._ambiguous_through.get(state.document_id)
@@ -103,6 +134,7 @@ class ChangeHistory:
             if not report.same_project(self.latest):
                 return
             self.cursor = report.stamp()
+            self._keep(report)
             last = self.recent[-1][0] if self.recent else 0
             for event in report.changes:
                 index = self.total - report.change_seq + event.seq

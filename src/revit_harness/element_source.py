@@ -584,12 +584,13 @@ CREATE_GROUP = """group = MakeOne();
             check = "not_created";
             if (group.Count == 0 || !group.All(IsCreated)) throw new InvalidOperationException("Empty array.");
             element = group[0];"""
+LOOP_HEAD = """for (int index = 0; index < rows.Count; index++) {
+    var row = rows[index];
+"""
 LOOP = """var created = new List<long>();
 var failed = new List<object>();
 string category = null;
-for (int index = 0; index < rows.Count; index++) {
-    var row = rows[index];
-    // group
+""" + LOOP_HEAD + """    // group
     using (var transaction = new SubTransaction(document)) {
         if (transaction.Start() != TransactionStatus.Started) throw new InvalidOperationException("Cannot start row.");
         string check = "exception";
@@ -715,8 +716,11 @@ if (rows.Any(item => item.WallId == 0))
     if method.existing:
         loop = loop.replace('{ "no_host", "ambiguous_host" }', '{ "no_host", "ambiguous_host", "exists" }')
     loop = loop.replace("// group", "List<Element> group = null;" if multiple else "")
-    loop = loop.replace("// record", "created.AddRange(group.Select(item => item.Id.Value));" if multiple
-                        else "created.Add(element.Id.Value);")
+    if multiple:
+        # How many of the ids belong to each row.
+        loop = loop.replace("// record", "created.AddRange(group.Select(item => item.Id.Value));\n            sizes.Add(group.Count);")
+        loop = "var sizes = new List<int>();\n" + loop.replace("failed, category };", "failed, category, sizes };")
+    loop = loop.replace("// record", "created.Add(element.Id.Value);")
     apply = ""
     if settings:
         functions += [common_names(), FIND_PARAMETER, SET_VALUES]

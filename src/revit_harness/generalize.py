@@ -234,6 +234,7 @@ class Request:
         self.sid = None
         self.lineage = None
         self.lineage_token = self.signature = None
+        self.row_snapshot = None  # the levels this request already read, for reuse advice
 
     @contextmanager
     def bound(self):

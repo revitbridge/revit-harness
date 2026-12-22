@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from revit_harness import builtin_rows, element_source as source
+from revit_harness import builtin_rows, element_source as source, written_elements
 from tests.test_element_rows import Rows
 from tests.test_element_source import PRELUDE
 from tests.test_grants_and_review import accepting
@@ -151,6 +151,12 @@ def test_harness_row_tools_on_standins(tmp_path):
     calls, programs = [], []
     for i, (name, rows, checks) in enumerate(ENSURE_CASES):
         body = callback(source.program(builtin_rows.HARNESS[name].method, rows), elements=True)
+        if name == "ensure_material" and len(rows) > 1:
+            # Rows this session wrote earlier are left out; the others keep their index.
+            left = callback(written_elements.skip_rows(source.program(builtin_rows.HARNESS[name].method, rows), {0, 3}), elements=True)
+            calls.append("{\n" + setup.replace("Runner.Execute", "RunnerSkip.Execute").replace("// CHECKS", (
+                'Expect(created.Single().Name == "Steel" && failed.Single().StartsWith("1:exists:"), "skipped");')) + "}")
+            programs.append(runner.replace("class Runner", "class RunnerSkip").replace("// BODY", left))
         calls.append("{\n" + setup.replace("Runner.Execute", f"Runner{i}.Execute").replace("// CHECKS", checks) + "}")
         programs.append(runner.replace("class Runner", f"class Runner{i}").replace("// BODY", body))
     compile_standins(tmp_path, PRELUDE + "\n".join(calls + programs) + types)

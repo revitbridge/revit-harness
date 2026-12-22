@@ -3,12 +3,13 @@ import json
 
 import pytest
 
-from revit_harness import reply_budgets
+from revit_harness import reply_budgets, row_forms
 from tests.test_autonomy import AUTO, unattended, unattended_card
 from tests.test_element_rows import LEVEL, ROWS, Rows
 from tests.test_grants_and_review import accepting
 from tests.test_mcp_server import anyio_backend, connect, server
 from tests.test_monitor import APPROVE, monitored, reply
+from tests.test_row_sources import Drawing
 from tests.test_write_code import call, compiling
 
 pytestmark = pytest.mark.anyio
@@ -95,6 +96,32 @@ async def test_each_reply_kind_stays_within_its_budget(monitored, model, revit, 
     cut = report["runs_section"]
     assert cut["page"] == "history" and cut["count"] >= 5 and len(cut["newest"]) == 5
     assert all(isinstance(line, str) and len(line) <= 120 for line in cut["newest"])
+
+
+@pytest.mark.parametrize("tool, count, first, before", [
+    ("create_beam", 12, "F1", 945), ("create_structural_column", 12, "F1", 945),
+    ("create_structural_column", 12, "Level 1 - Ground", 945), ("create_structural_column", 40, "F1", 891),
+    ("create_beam", 40, "Level 1 - Ground", 891), ("create_wall", 40, "F1", 879)])
+async def test_reuse_advice_and_typed_notice_fit_one_wire_reply(monitored, revit, tool, count, first, before):
+    """before: the same reply's length at 5f0c3a7. Over 900 it may not grow."""
+    doc = Drawing(revit)
+    doc.category = {"create_beam": "OST_StructuralFraming", "create_wall": "OST_Walls"}.get(tool, "OST_StructuralColumns")
+    names = [first, "F2" if first == "F1" else "Level 2 - Office", "Level 3 - Office"]
+    doc.levels = [dict(name=name, z=i * 10) for i, name in enumerate(names)]
+
+    def table(i):
+        shared = dict(level_name=names[i], **({} if tool == "create_wall" else {"type_name": doc.category + "-TypeA"}),
+                      **({} if tool == "create_beam" else {"top_level_name": names[i + 1]}))
+        return [dict(shared, **(dict(x=k * 6000, y=0) if tool == "create_structural_column" else dict(
+            start_x=0, start_y=k * 6000, end_x=6000, end_y=k * 6000))) for k in range(count)]
+    async with connect(monitored(), accepting([])) as client:
+        await unattended(client)
+        card = await call(client, "call", tool=tool, rows=table(0))
+        _, size = await measured(client, "confirm", **unattended_card(card), **AUTO)
+        assert size <= reply_budgets.WRITE
+        result, size = await measured(client, "call", tool=tool, rows=table(1))
+        assert row_forms.PER_STOREY in result["next"] and ("rows_typed" in result) == (count == 12)
+        assert size <= max(before, reply_budgets.WRITE), (size, result)
 
 
 async def test_ask_mode_replies_keep_every_field(server, revit):

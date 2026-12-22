@@ -65,7 +65,9 @@ class Rows(Model):
         size = len(re.findall(r"new \w+Row \{", code))
         start = max(self.current, default=100) + 1
         failed = [dict(index=i, error="bad row", check=check) for i, check in self.fail.items()]
-        made = [start + i for i in range(size) if i not in self.fail]
+        skipped = re.search(r"harnessWritten = new HashSet<int> \{ ([\d, ]+) \}", code)  # the callback leaves these rows out
+        skipped = {int(i) for i in skipped[1].split(",")} if skipped else ()
+        made = [start + i for i in range(size) if i not in self.fail and i not in skipped]
         new = [[key, self.category, "element", None] for key in made[self.missing:]] + list(self.new)
         self.current.update({x[0]: x for x in [*new, *self.modified]})
         self.revit.outside_edit(added=[x[0] for x in new], modified=[x[0] for x in self.modified], deleted=self.deleted)
@@ -467,6 +469,7 @@ async def test_rows_pairs_chunk_and_notice(server, revit, monkeypatch):
         source = doc.writes.pop()
         width = len(next(line for line in source.splitlines() if "new CreateLevelRow {" in line)) + 1
         monkeypatch.setattr(element_rows, "CODE_LIMIT", len(source) - 20 * width)
+        args["rows_from"]["each"] = {"elevation": list(range(200, 230))}
         result = await call(client, "call", **args)
         assert result["state"] == "done" and result["ok"] == 30 and len(doc.writes) == 3, result
         for i in range(2):

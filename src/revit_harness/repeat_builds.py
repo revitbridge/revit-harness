@@ -3,7 +3,9 @@
 A row table or a single call to a built-in creating tool gets a key: the tool, its installed file digest and
 the final rows in order (after mapping). The connection keeps the last 50 keys with the reply, the evidence id,
 the created ids and the document stamp right after the write. A call with a remembered key is answered from
-memory, with nothing sent, while one guarded presence read finds every sampled ID on that document."""
+memory, with nothing sent, while the change journal shows its elements unchanged. Without that proof
+one guarded presence read must find every sampled ID on that document. A call that left rows out is not
+remembered: the record per row (written_elements) decides about it."""
 from collections import OrderedDict
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -65,13 +67,16 @@ class Record:
     rows: int
     document_id: str
     change_seq: int | None
+    document: tuple | None = None  # change_evidence.document_key()
+    since: tuple | None = None  # the journal position right before the write
 
     def sample(self):
         """At most 2,000 ids for one presence read: all of them, else the first and last thousand."""
         ids = list(dict.fromkeys(self.ids))
         return set(ids if len(ids) <= PRESENT_IDS else ids[:PRESENT_IDS // 2] + ids[-PRESENT_IDS // 2:])
 
-    def answer(self):
+    def answer(self, proven=False):
+        """proven: the journal covered every id, so none was sampled."""
         evidence = self.evidence_id or "an earlier run"
         if self.failed:
             return dict(session_id=self.reply.get("session_id"), state="partial", already_ran=True,
@@ -82,7 +87,7 @@ class Record:
         reply = deepcopy(self.reply)
         count = len(set(self.ids))
         presence = (f"we checked {PRESENT_IDS} of {count} created elements and found all {PRESENT_IDS}"
-                    if count > PRESENT_IDS else f"the {count} elements it created still exist")
+                    if count > PRESENT_IDS and not proven else f"the {count} elements it created still exist")
         reply.update(already_ran=True, evidence_id=self.evidence_id, usage=[],
                      text=ALREADY.format(evidence=evidence, presence=presence))
         reply.pop("next", None)
@@ -90,8 +95,9 @@ class Record:
 
 
 def record(result, latest):
-    """What a finished creating call leaves to remember, or None when nothing was built or it is unknown."""
-    if latest is None or not getattr(latest, "document_id", None):
+    """What a finished creating call leaves to remember, or None when nothing was built, rows were left out or it
+    is unknown."""
+    if latest is None or not getattr(latest, "document_id", None) or any("id" in r for r in result.get("existing") or ()):
         return None
     reply = {k: v for k, v in result.items() if k not in ("usage", "state_seq")}
     if "rows" in result and "ids" in result:
@@ -121,10 +127,19 @@ class Memory:
         while len(self.entries) > KEPT:
             self.entries.popitem(last=False)
 
-    async def answer(self, key, client):
-        """The earlier reply when its elements still exist on that document, else None."""
+    async def answer(self, key, client, proof=None, named=()):
+        """The earlier reply when its elements are still as written on that document, else None.
+        proof: gives the change_evidence.Chain of a document, or None when the journal proves nothing.
+        named: ids of other elements that the rows refer to."""
         item = self.entries.get(key)
         if item is None:
+            return None
+        chain = proof and item.document and await proof(item.document)
+        status = chain and chain.status([*item.ids, *named], item.since)
+        if status == "written":
+            return item.answer(proven=True)
+        if status:
+            self.entries.pop(key, None)  # changed or deleted since: run normally
             return None
         sample = item.sample()
         present = await closing.present_ids(client, item.document_id, sample)

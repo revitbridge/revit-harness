@@ -2,6 +2,45 @@
 
 ## [Unreleased]
 
+### Changed
+
+- The `levels` source accepts `storeys` with `pairs: true`: each named storey is paired with the
+  project's next level. `names` still filters the levels before pairing, and the two cannot be combined.
+  A named top level is skipped as `no_next_level` and a name without a level as `unknown_storey`.
+- The unattended `start` answer says when to send a table, one cross for equal storeys, and `where` or
+  `skip` for a partial grid. Its table example names two storeys. Only a `rows_from` form from
+  experience replaces it. The `grid_intersections` entry shows an L-shaped plan.
+- When a second storey repeats a table, the reply names the two storeys as written and gives the
+  form for others with an empty list of names. Sent as shown it writes nothing. This comes once per
+  tool and table, after the write, and not when the tops are not the next level.
+- The connection records every row it writes with its element id and a status: `written`, `existing`,
+  `failed`, `removed`, or `changed` when the element was edited after the write. Equal rows have a record each.
+  `harness_state` shows the counts per category once something was written. Its new optional `elements`
+  argument gives counts per level and type, the ids of one level, type or place, or with `ids_of` all ids
+  of one row. It answers from memory without a Revit read. `as_of` is the change number it is current to.
+- A row of a built-in creating tool that this session already wrote is left out of a table or a single
+  `params` call, and reported under `existing` with its id. The add-in's change journal decides: every
+  change since the write must be known and none may have deleted or modified the element. Only a creating
+  write of this connection by a built-in creating tool may modify it, such as a later wall that joins. An
+  edit by the model itself, such as `move_elements`, counts. A changed or deleted element's row is written.
+  The same holds for the element that a row names by `wall_id` or `reference_id`. Where 0.3.0 answered
+  `already_ran` for a changed element, the row is now written and can duplicate it. The reply and the
+  preview then name the element under `notices` or in `text`.
+  Without the journal, after a gap in it or a failed read, the call runs as before.
+  The record never leaves out rows of saved tools and of `harness_code`. A whole table sent again to a
+  saved tool can still be answered with `already_ran`, as before, by a presence read.
+  `REVIT_HARNESS_ABLATION=no-row-checks` turns the check off.
+- `run_again: true` skips this check. It is accepted on `harness_code` and on a `calls` batch too.
+- A repeated call to a built-in creating tool is answered from memory when the journal proves every
+  element it made is unchanged. A proven change or deletion runs it again. Without proof the presence
+  read decides as before.
+  A call that left rows out is not remembered.
+- A row that was left out closes no repair. Only the repairs a call names and those of rows it wrote close.
+- `harness_state` refuses `elements` together with `since`, `wait_s` or `plan`.
+- `scripts/check_written_elements.py` checks this record against real Revit.
+- `rows_typed` names the tool and the table form, so one tool's notice no longer hides another's.
+  `REVIT_HARNESS_ABLATION=no-context` removes it.
+
 ## [0.3.0] - 2026-12-19
 
 ### Changed
