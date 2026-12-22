@@ -11,7 +11,7 @@ from revit_harness.repeat_builds import Record
 from tests.test_built import Project
 from tests.test_element_rows import ROWS
 from tests.test_grants_and_review import accepting
-from tests.test_mcp_server import anyio_backend, connect, server
+from tests.test_mcp_server import anyio_backend, connect, open_repairs, server
 from tests.test_write_code import call, compiling
 
 pytestmark = pytest.mark.anyio
@@ -550,20 +550,20 @@ async def test_a_row_left_out_repairs_nothing(server, revit):
         # On the line of the first wall, with another height.
         await call(client, "call", tool="create_wall", rows=[dict(ROWS[0], height=4500)])
         doc.fail.clear()
-        repair, = (await call(client, "state"))["repairs"]
+        repair, = await open_repairs(client)
         await call(client, "call", tool="create_wall", params=ROWS[0])
         for rows in (ROWS[1::-1], [ROWS[1], ROWS[0], ROWS[5]]):
             await call(client, "call", tool="create_wall", rows=rows)
-            assert (await call(client, "state"))["repairs"] == [repair]
+            assert await open_repairs(client) == [repair]
         writes = len(doc.writes)
         done = await call(client, "call", tool="create_wall", rows=ROWS[1::-1], repairs=[repair["id"]])
         assert done["state"] == "done" and done["ok"] == 0 and len(doc.writes) == writes, done
-        assert not (await call(client, "state"))["repairs"]
+        assert not await open_repairs(client)
         doc.fail[0] = "exception"
         await call(client, "call", tool="create_wall", rows=[dict(ROWS[0], height=4600)])
-        repair, = (await call(client, "state"))["repairs"]
+        repair, = await open_repairs(client)
         done = await call(client, "call", tool="create_wall", params=ROWS[0], repairs=[repair["id"]])
-        assert done["ok"] == 0 and done["existing"] and not (await call(client, "state"))["repairs"], done
+        assert done["ok"] == 0 and done["existing"] and not await open_repairs(client), done
 
 
 async def test_the_lookup_cannot_hide_board_changes(server, revit):

@@ -77,7 +77,8 @@ async def test_each_reply_kind_stays_within_its_budget(monitored, model, revit, 
     generated, _ = replies["generated table"]
     assert len(generated["rows_sample"]) == 2  # rows the caller has not seen
     failed, _ = replies["call table, 7 failed"]
-    assert len(failed["failed"]) == 5 and failed["failed_more"] == 2 and failed["state"] == "partial"
+    group, = failed["failed"]
+    assert (group["index"], group["count"], group["indexes"]) == (0, 7, "0-6") and failed["state"] == "partial"
     code, _ = replies["code rows"]
     assert code["monitor_reviewed"] is True and "monitor_reason" not in code and code["row_checks"]["verifier"] is False
     result, _ = replies["result table"]
@@ -185,3 +186,13 @@ def test_shaping_never_changes_the_stored_result():
     shaped = reply_budgets.shape("harness_call", error, memory, {})
     assert list(shaped["errors"][0]) == ["error", "field", "expected", "example"]
     assert shaped["errors_more"] == 1 and shaped["next"] == "Correct this."
+
+
+def test_a_try_each_reply_gives_its_failed_rows_once():
+    rows = [dict(index=i, row=f"wall {i}", error="No level." if i < 6 else f"bad {i}", check="exception") for i in range(12)]
+    stored = dict(state="answered", partial=True, failed=rows, execution=dict(
+        success=True, failed=rows, result=dict(created=[41], failed=rows)))
+    copy = json.loads(json.dumps(stored))
+    shaped = reply_budgets.shape("harness_code", stored, reply_budgets.Memory(), {})
+    assert stored == copy and shaped["execution"] == dict(success=True, result=dict(created=[41]))
+    assert shaped["failed"] == [dict(rows[0], count=6, indexes="0-5"), *rows[6:10]] and shaped["failed_more"] == 2

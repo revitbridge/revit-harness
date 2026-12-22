@@ -20,6 +20,7 @@ from revit_harness.board import identity
 from revit_harness.call_timing import activity
 from revit_harness.cards import line_json
 from revit_harness.change_evidence import Evidence
+from revit_harness.reply_budgets import page
 from revit_harness.typed_sources import ENDS, LEVELS, POINT
 
 DOCUMENTS = 8
@@ -335,12 +336,12 @@ class Table:
             for r in records:
                 groups.setdefault((r.level, r.type), Counter())[status(r)] += 1
             rows = [dict(level=level, type=kind, **counts) for (level, kind), counts in groups.items()]
-            return page(head, "groups", rows, args.offset)
+            return page(head, "groups", rows, args.offset, LIMIT)
         head.update({k: v for k in ("level", "type", "at") if (v := getattr(args, k)) is not None})
         if args.ids_of is not None:
             head["ids_of"] = args.ids_of
             record = next((r for r in reversed(records) if args.ids_of in r.ids), None)
-            return page(head, "ids", list(record.ids) if record else [], args.offset)
+            return page(head, "ids", list(record.ids) if record else [], args.offset, LIMIT)
         records = [r for r in records if (args.level is None or r.level == args.level)
                    and (args.type is None or r.type == args.type) and (args.at is None or r.at(args.at))]
         # A type that all rows share is named once.
@@ -348,20 +349,7 @@ class Table:
         if len(kinds) == 1 and (kind := next(iter(kinds))):
             head["type"] = kind
         return page(head, "rows", [dict(r.public(status(r), kind=len(kinds) > 1),
-                                        **({"level": r.level} if args.level is None else {})) for r in records], args.offset)
-
-
-def page(head, name, rows, offset):
-    """As many rows as fit one reply. total counts them all."""
-    reply = dict(head, total=len(rows), **{name: []})
-    size = len(line_json(reply)) + 60  # next_offset and the reply's own fields
-    for row in rows[offset:]:
-        size += len(line_json(row)) + 2
-        if size > LIMIT and reply[name]:
-            reply["next_offset"] = offset + len(reply[name])
-            break
-        reply[name].append(row)
-    return reply
+                                        **({"level": r.level} if args.level is None else {})) for r in records], args.offset, LIMIT)
 
 
 def guarded(plan):

@@ -525,7 +525,8 @@ string WritableNames(Element target) {
 """
 
 
-SET_VALUES = """void ApplyValues(Element target, Dictionary<string, object> values, bool verify) {
+SET_VALUES = """readonly Dictionary<string, List<long>> instanceDefaults = new Dictionary<string, List<long>>();
+void ApplyValues(Element target, Dictionary<string, object> values, bool verify) {
     foreach (var pair in values) {
         var key = pair.Key;
         try {
@@ -562,7 +563,15 @@ SET_VALUES = """void ApplyValues(Element target, Dictionary<string, object> valu
                 else found = MaterialByName(document, reference.Value);
                 if (found == null) throw new InvalidOperationException("No such " + reference.Key + ": " + reference.Value);
                 accepted = p.Set(found.Id);
-            } else throw new InvalidOperationException("Wrong value type.");
+                // Revit 2026: a type does not list a loadable family's instance parameter, takes a value for it as the
+                // default of new instances and always reads it back empty.
+                if (accepted && target is ElementType && !target.Parameters.Cast<Parameter>().Any(item => item.Id == p.Id)) {
+                    if (!instanceDefaults.ContainsKey(key)) instanceDefaults[key] = new List<long>();
+                    instanceDefaults[key].Add(target.Id.Value);
+                }
+            } else if (p.StorageType == StorageType.ElementId)
+                throw new InvalidOperationException("Wrong value type. Give {\\"material\\": name}, {\\"type\\": name} or {\\"level\\": name}.");
+            else throw new InvalidOperationException("Wrong value type.");
             if (!accepted) throw new InvalidOperationException(verify ? "Readback mismatch." : "Value refused.");
         } catch (Exception ex) {
             throw new InvalidOperationException(key + ": " + ex.Message, ex);
@@ -733,6 +742,8 @@ if (rows.Any(item => item.WallId == 0))
         if checking and method.verify:
             verify += "\n            if (row.Set != null) ApplyValues(element, row.Set, true);"
     loop = loop.replace("MakeOne()", method.title + "(" + args + ")").replace("// set", apply).replace("// verify", verify)
+    if settings and method.existing and method.category == "(types)":
+        loop = loop.replace("failed, category };", "failed, category, instanceDefaults };")
     # The add-in supplies the closing brace of Execute. Close it here and let that
     # brace close ElementRun instead. The guarded callback moves this fixed suffix
     # outside its own local function, so no type is ever declared inside a method.

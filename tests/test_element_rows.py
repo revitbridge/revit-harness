@@ -4,11 +4,12 @@ import re
 
 import pytest
 
+from revit_harness import reply_budgets
 from revit_harness.mcp_server import CAREFUL
 from tests.fake_revit import WALL
 from tests.test_autonomy import unattended, unattended_card, AUTO, wall_by_id
 from tests.test_grants_and_review import accepting
-from tests.test_mcp_server import anyio_backend, connect, server
+from tests.test_mcp_server import anyio_backend, connect, open_repairs, server
 from tests.test_monitor import monitored, reply, APPROVE
 from tests.test_write_code import call, compiling
 from tests.test_write_journal import Model, END, WALL as EXISTING
@@ -41,6 +42,7 @@ class Rows(Model):
         super().__init__(revit)
         self.writes = []
         self.fail = {}
+        self.errors = {}
         self.missing = 0
         self.category = "OST_Walls"
         self.edit()
@@ -64,7 +66,7 @@ class Rows(Model):
         assert 'if (harnessDoc != "doc-1")' in code
         size = len(re.findall(r"new \w+Row \{", code))
         start = max(self.current, default=100) + 1
-        failed = [dict(index=i, error="bad row", check=check) for i, check in self.fail.items()]
+        failed = [dict(index=i, error=self.errors.get(i, "bad row"), check=check) for i, check in self.fail.items()]
         skipped = re.search(r"harnessWritten = new HashSet<int> \{ ([\d, ]+) \}", code)  # the callback leaves these rows out
         skipped = {int(i) for i in skipped[1].split(",")} if skipped else ()
         made = [start + i for i in range(size) if i not in self.fail and i not in skipped]
@@ -118,7 +120,7 @@ async def test_wall_rows_one_write(monitored, model, revit, bad):
         assert checks["verified"] and checks["nothing_removed"] and checks["count_ok"] and checks["nothing_moved"]
         assert len(json.dumps(result, ensure_ascii=False)) < 3000 and len(doc.writes) == 1
         assert not model.requests
-        assert len((await call(client, "state"))["repairs"]) == int(bad)
+        assert len(await open_repairs(client)) == int(bad)
         if bad:
             assert result["failed"] == [dict(index=6, error="bad row", row=ROWS[6], check="exception")]
 
@@ -148,7 +150,7 @@ async def test_rows_fixed_checks_and_reuse(monitored, model, revit):
             assert result["nothing_moved"] == (action != "move")
             assert result["count_ok"] == (action != "missing")
         assert len(model.requests) == 1
-        assert {r["check"] for r in (await call(client, "state"))["repairs"]} == {
+        assert {r["check"] for r in await open_repairs(client)} == {
             "nothing_removed", "nothing_moved", "count_ok"}
 
 
@@ -489,7 +491,52 @@ MAKE_WALL = dict(name="make_wall", task="Add walls", parameters=[dict(name="leve
 
 async def repair_rows(client):
     from tests.test_mcp_server import status_entries
-    return {row["id"]: row for row in await status_entries(client, "repairs")}
+    return {row.pop("id"): {k: v for k, v in row.items() if k not in ("build", "task")} for row in await status_entries(client, "repairs")}
+
+
+def closed_as(row, **outcome):
+    return {**{k: v for k, v in row.items() if k != "id"}, **outcome}
+
+
+async def test_one_error_on_many_rows_is_one_entry_and_every_row_on_request(monitored, model, revit):
+    """Run t23a: 38 rows with one 1,100-character error made a 7,433-character reply and a 49,929-character board."""
+    doc = Rows(revit)
+    error = "start_offset: No such parameter. Writable: " + ", ".join(f"Name {i} (MEMBER_{i})" for i in range(45)) + "."
+    rows = [dict(ROWS[0], start_x=5, start_y=1000 * i, end_y=1000 * i) for i in range(38)]
+    async with connect(monitored(), accepting([])) as client:
+        await unattended(client)
+        card = await call(client, "call", tool="create_wall", rows=ROWS[:1])
+        await call(client, "confirm", **unattended_card(card), **AUTO)
+        doc.fail = {i: "set" for i in range(38) if i != 5}
+        doc.errors = dict.fromkeys(range(38), error)
+        result = await call(client, "call", tool="create_wall", rows=rows)
+        failed, = result["failed"]
+        assert (failed["index"], failed["count"], failed["indexes"], failed["error"]) == (0, 37, "0-4, 6-37", error)
+        assert failed["row"] == rows[0] and "failed_more" not in result
+        assert len(json.dumps(result, ensure_ascii=False)) <= reply_budgets.budget("call", result)
+        reply = await client.call_tool("harness_state", {})
+        board = reply.structured_content
+        group, = board["repairs"]
+        assert board["repairs_open"] == group["count"] == 37 and group["tool"] == "create_wall" and group["check"] == "set"
+        assert group["error"].startswith("start_offset: No such parameter.") and len(group["error"]) == 160
+        assert len(json.dumps(board["repairs"], ensure_ascii=False)) <= reply_budgets.REPAIRS
+        listed = await open_repairs(client)
+        assert [(r["index"], r["row"], r["error"]) for r in listed] == [(i, r, error) for i, r in enumerate(rows) if i != 5]
+        assert (await call(client, "state", repairs=dict(group="gone")))["repairs"] == dict(
+            group="gone", open_groups=[group["group"]], total=0, rows=[])
+        for bad in (dict(repairs=dict(ids=[1])), dict(repairs={}, since=1), dict(repairs={}, elements=dict(category="OST_Walls"))):
+            assert (await call(client, "state", **bad))["code"] == "invalid_arguments", bad
+        doc.fail = {i: "verify" for i in range(9)}
+        doc.errors = {i: f"bad {i}" * 40 for i in range(9)}
+        many = await call(client, "call", tool="create_wall", rows=[dict(r, start_x=7) for r in rows[:9]])
+        assert len(many["failed"]) == 5 and many["failed_more"] == 4 and not any("count" in f for f in many["failed"])
+        board = await call(client, "state")
+        assert len(board["repairs"]) + board["repairs_more"] == 10
+        assert len(json.dumps(board["repairs"], ensure_ascii=False)) <= reply_budgets.REPAIRS
+        assert len(await open_repairs(client)) == board["repairs_open"] == 46
+        doc.fail = {}
+        fixed = await call(client, "call", tool="create_wall", rows=rows[::-1])
+        assert (await call(client, "state"))["repairs_open"] == 9, fixed
 
 
 async def test_failed_grid_rows_close_when_a_later_function_creates_them(server, revit):
@@ -500,26 +547,26 @@ async def test_failed_grid_rows_close_when_a_later_function_creates_them(server,
     async with connect(server(), accepting([])) as client:
         first = await call(client, "call", tool="create_grid", rows=GRIDS)
         assert first["ok"] == 0 and first["state"] == "check", first
-        a, b, c = (await call(client, "state"))["repairs"]
+        a, b, c = await open_repairs(client)
         assert [r["row"]["name"] for r in (a, b, c)] == ["A", "B", "C"]
         doc.fail = {}
         doc.category = "OST_Levels"
         # A level named A is another kind and closes nothing.
         level = await call(client, "call", tool="create_level", rows=[dict(name="A", elevation=9000)])
-        assert level["state"] == "done" and len((await call(client, "state"))["repairs"]) == 3, level
+        assert level["state"] == "done" and len(await open_repairs(client)) == 3, level
         doc.category = "OST_Grids"
         made = await call(client, "code", **MAKE_GRID, rows=[dict(name="A", x=0), dict(name="B", x=50), dict(name="D", x=90)])
         assert made["state"] == "done", made
         board = await call(client, "state")
-        assert board["repairs"] == [c]
+        assert board["repairs_open"] == 1 and await open_repairs(client) == [c]
         evidence = board["done"][-1]["evidence_id"]
         assert evidence
         for mode in ("brief", "full"):
             assert (await call(client, "status", report=mode))["repairs_open"] == 1
         rows = await repair_rows(client)
-        assert rows[a["id"]] == dict(a, outcome="repaired", closed_by=evidence)
-        assert rows[b["id"]] == dict(b, outcome="repaired", closed_by=evidence)
-        assert rows[c["id"]] == dict(c, outcome="open")
+        assert rows[a["id"]] == closed_as(a, outcome="repaired", closed_by=evidence)
+        assert rows[b["id"]] == closed_as(b, outcome="repaired", closed_by=evidence)
+        assert rows[c["id"]] == closed_as(c, outcome="open")
 
 
 async def test_placed_rows_close_by_coordinates_and_abandon_shapes(server, revit):
@@ -532,7 +579,7 @@ async def test_placed_rows_close_by_coordinates_and_abandon_shapes(server, revit
     async with connect(server(), accepting([])) as client:
         first = await call(client, "call", tool="create_wall", rows=walls)
         assert first["ok"] == 1, first
-        moved, other = (await call(client, "state"))["repairs"]
+        moved, other = await open_repairs(client)
         doc.fail = {}
         rows = [dict(ends, levelName="L1", startY=1000.4, endY=999.6),
                 dict(ends, levelName="L2", startY=2000, endY=2000),
@@ -540,12 +587,12 @@ async def test_placed_rows_close_by_coordinates_and_abandon_shapes(server, revit
         made = await call(client, "code", **MAKE_WALL, rows=rows, **OWN)
         assert made["state"] == "done", made
         board = await call(client, "state")
-        assert board["repairs"] == [other]
+        assert board["repairs_open"] == 1 and await open_repairs(client) == [other]
         walls_evidence = board["done"][-1]["evidence_id"]
         doc.fail = {0: "verify"}
         doc.category = "OST_Grids"
         await call(client, "call", tool="create_grid", rows=GRIDS[:1])
-        grid = (await call(client, "state"))["repairs"][-1]
+        grid = (await open_repairs(client))[-1]
         assert grid["row"]["name"] == "A"
         count = len(revit.requests)
         reason = "The owner moved this element to the next phase."
@@ -560,12 +607,12 @@ async def test_placed_rows_close_by_coordinates_and_abandon_shapes(server, revit
             assert "Example: " in refused["text"] and "all_superseded" in refused["text"]
         closed = await call(client, "call", abandon=progress.SUPERSEDED, task="Close what later writes replaced")
         assert closed["state"] == "answered" and closed["text"].startswith("Closed 1 superseded repairs."), closed
-        assert (await call(client, "state"))["repairs"] == [grid] and len(revit.requests) == count
+        assert await open_repairs(client) == [grid] and len(revit.requests) == count
         assert (await call(client, "status"))["repairs_open"] == 1
         done = await call(client, "call", abandon=[grid["id"], moved["id"]], reason=reason)
         assert done["state"] == "answered" and done["text"] == "Abandoned 1 repairs.", done
         assert (await call(client, "status"))["repairs_open"] == 0
         outcomes = await repair_rows(client)
-        assert outcomes[moved["id"]] == dict(moved, outcome="repaired", closed_by=walls_evidence)
-        assert outcomes[other["id"]] == dict(other, outcome="superseded", closed_by=walls_evidence)
-        assert outcomes[grid["id"]] == dict(grid, outcome="abandoned", reason=reason)
+        assert outcomes[moved["id"]] == closed_as(moved, outcome="repaired", closed_by=walls_evidence)
+        assert outcomes[other["id"]] == closed_as(other, outcome="superseded", closed_by=walls_evidence)
+        assert outcomes[grid["id"]] == closed_as(grid, outcome="abandoned", reason=reason)

@@ -165,6 +165,7 @@ class Category { public ElementId Id; }
 class Definition { public string Name; public SpecTypeId GetDataType() => SpecTypeId.Number; }
 class InternalDefinition : Definition { public BuiltInParameter BuiltInParameter; }
 class Parameter {
+    public string Id => Name;
     public string Name, Text;
     public BuiltInParameter BuiltIn;
     public bool IsReadOnly;

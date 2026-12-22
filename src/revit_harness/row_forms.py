@@ -96,7 +96,7 @@ VALUE_ALIASES = ("const", "literal", "constant", "fixed")
 
 def payload(exc):
     """The field a tagged rows_from refusal concerns and what would fix it."""
-    from revit_harness.row_mapping import FieldError
+    from revit_harness.errors import FieldError
     return dict(field=exc.field, **exc.details) if isinstance(exc, FieldError) else {}
 
 

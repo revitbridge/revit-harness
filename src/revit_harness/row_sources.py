@@ -49,7 +49,7 @@ SOURCES = {
                  "id type_name level " + XY + " " + ENDS, "create_column",
                  dict(category="OST_Columns", parameters=["Mark"]), dict(COLUMN, type_name="type_name",
                  level_name={"value": "L2"})),
-    "table": ("text path", "text (Markdown or CSV) or path (CSV, TSV or JSON under --data-dir)",
+    "table": ("text path", "text (Markdown or CSV) or path (CSV, TSV or JSON under --data-dir, absolute or relative to it)",
               "headers <header>_from <header>_to", "create_level", dict(text="Floor,Height\nL3,7200"),
               dict(name="Floor", elevation="Height")),
 }

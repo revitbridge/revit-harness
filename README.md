@@ -960,10 +960,12 @@ the lexical results against the full descriptions. Undecided rows carry
 `judged: false`. A busy connection uses local results immediately.
 
 With chat approval, `harness_state` reads progress from memory in at most
-3,000 JSON characters plus the open repair list. Pass its `seq` as `since` for changed progress rows only.
-Check `harness_state.repairs` before finishing. It lists up to 50 open
-failed rows for this connection, including completed background
-writes. Close some to see the rest counted by `repairs_more`.
+3,000 JSON characters plus the open repairs. Pass its `seq` as `since` for changed progress rows only.
+Check `harness_state.repairs` before finishing. It groups the open
+failed rows of this connection by tool and error, including completed
+background writes, with a count and one example each. Send
+`repairs: {"group": "<group>"}` for the ID, values and full error of every
+row in a group, and `repairs: {}` when `repairs_more` counts further groups.
 Name repair IDs in `repairs` on the corrective `harness_code` or `harness_call`.
 They close when the write succeeds. To leave an item unresolved, send
 `abandon: [{id, reason}]` on either tool, alone or with a write, with at

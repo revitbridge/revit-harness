@@ -38,6 +38,18 @@
 - A row that was left out closes no repair. Only the repairs a call names and those of rows it wrote close.
 - `harness_state` refuses `elements` together with `since`, `wait_s` or `plan`.
 - `scripts/check_written_elements.py` checks this record against real Revit.
+- `harness_state.repairs` groups the open failed rows by tool, check and error text: the count and one example per
+  group within 1,500 characters. The new argument `repairs: {"group": ...}` gives every row of a group with its id,
+  values and the full error in pages of 3,000 characters, and `repairs: {}` lists every group.
+  `repairs_open` is on every board reply, and `repairs_more` counts groups. The list held up to 50 full rows before.
+- In unattended replies, failed rows with the same check and error are one entry of `failed` with `count` and
+  `indexes`. `failed_more` counts the rows of further errors. A `TryEach` reply gives its failed rows once.
+- A refused `table.path` names the folders of `--data-dir`, or says that none is allowed and to use `table.text`.
+  A relative path is looked up in those folders, not in the server's working folder.
+- `ensure_family_type` reports in `notices` when Revit keeps a material as the default of new instances. The type
+  itself then reads back empty. The refusals of a material by its bare name and of `{material: name}` beside `map`
+  give the accepted form.
+- An unattended reply no longer offers `harness_confirm` for a card that has run.
 - `rows_typed` names the tool and the table form, so one tool's notice no longer hides another's.
   `REVIT_HARNESS_ABLATION=no-context` removes it.
 

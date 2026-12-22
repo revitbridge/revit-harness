@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 from revit_bridge.evidence.ledger import Ledger
 
-from revit_harness import after_review, cli, generalize, monitor, saving, written_code
+from revit_harness import after_review, cli, generalize, mcp_server, monitor, saving, written_code
 from tests.test_autonomy import AUTO, unattended, unattended_card
 from tests.test_clients import GRID_CALL
 from tests.test_grants_and_review import accepting
@@ -114,6 +114,8 @@ async def test_add_only_returns_before_review_then_reuses(monitored, walls, monk
             done = await asyncio.wait_for(call(client, "code", **CODE), 3)
             assert done["monitor"] == "after" and done["review_state"] == "pending", done
             assert not done.get("monitor_reviewed") and done["execution"]["success"]
+            # Run t23a: the spent card still offered its confirmation, and the caller tried it twice.
+            assert done["card"]["confirm"] == {"allowed": False, "how": mcp_server.CARD_RAN}, done["card"]
             assert len(ran(walls)) == len(dry_runs(walls)) == 1
             dry, = dry_runs(walls)
             assert BODY in dry["code"] and "HarnessCount0" in dry["code"]

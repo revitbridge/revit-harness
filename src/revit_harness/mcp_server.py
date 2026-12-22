@@ -25,7 +25,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, Validation
 from revit_bridge.spec.models import projection_hash
 from revit_bridge.validators.base import extract_ids
 
-from revit_harness import ablation, built as closing, builtin_rows, element_rows, model_summary, row_sources, status_report
+from revit_harness import ablation, built as closing, builtin_rows, element_rows, model_summary, row_sources, row_table, status_report
 from revit_harness import call_retries, parameter_names, repeat_builds, reply_budgets, row_forms, start_pack
 from revit_harness import experience, stages, written_elements
 from revit_harness.parameter_names import EXPLICIT_IDS, explicit_ids
@@ -402,6 +402,7 @@ UNSHOWN_SECONDS = 2
 NOT_SHOWN = "client_did_not_show"
 ASK_IN_CHAT = "ask_in_chat"
 AUTONOMY_NEXT = "Call harness_confirm with session_id, card_id and designer_decision autonomy."
+CARD_RAN = "This card has run. It needs no confirmation."
 FRESH_UNATTENDED = "Call harness_confirm with only session_id and card_id to get a fresh unattended card."
 AUTONOMY_HELP = "In unattended mode use autonomy without designer_reply."
 UNATTENDED_NOTICE = "Running in unattended mode."
@@ -1491,6 +1492,9 @@ class State(Arguments):
     elements: written_elements.Lookup | None = Field(None, description=(
         'What this session wrote. {"category": "OST_Walls"} counts per level and type. Add level for ids and '
         'statuses, type or at ({"x": 0, "y": 0} in mm, or {"name": "A"}) to narrow, offset to continue.'))
+    repairs: board.RepairLookup | None = Field(None, description=(
+        'Failed rows to repair. {"group": "<group>"} from the reply\'s repairs gives every row\'s id, values and '
+        'full error, {} every group, offset continues at next_offset.'))
 
 
 class Status(Arguments):
@@ -2304,7 +2308,7 @@ class MCPHost:
                     state.board.changed()
                 if "failed" in receipt:
                     repairs.record(call.progress.id, audit.task or spec.task, receipt, self.redactor.clean,
-                                   document=doc, rows=audit.rows)
+                                   document=doc, rows=audit.rows, tool=self.repair_tools(spec, elements))
                     state.board.changed()
         if not batch or batch["index"] == 1:
             state.executed_cards += 1
@@ -2459,6 +2463,14 @@ class MCPHost:
         state.elements.add(document, tool, parameters,
                            [dict(row=params, status="written", ids=ids, category=audit.pack_category)],
                            written_elements.call_id(), audit.since)
+
+    @staticmethod
+    def repair_tools(spec, elements):
+        """The tool that a failed row index belongs to. A calls batch of tables can name several."""
+        if not elements:
+            return lambda index: "harness_code" if isinstance(spec, CodeSpec) else spec.execution_projection().get("tool")
+        calls = elements.get("calls") or ()
+        return lambda index: (calls[index]["tool"] if type(index) is int and index < len(calls) else elements["name"])
 
     @staticmethod
     def created_rows(spec, audit):
@@ -2820,6 +2832,11 @@ class MCPHost:
                 schema["properties"].pop("context")
             if model is State:
                 # A flat object, like the other arguments.
+                schema["$defs"].pop("RepairLookup")
+                schema["properties"]["repairs"] = {
+                    "type": "object", "additionalProperties": False,
+                    "properties": {"group": {"type": "string"}, "offset": {"type": "integer", "minimum": 0}},
+                    "description": State.model_fields["repairs"].description}
                 lookup = schema["$defs"].pop("Lookup")["properties"]
                 if "no-context" in self.ablation:
                     schema["properties"].pop("elements")
@@ -3132,8 +3149,14 @@ class MCPHost:
                 props["hint"] = {"type": "string"}
             if model is State:
                 output = {"type": "object", "properties": {
-                    "repairs": {"type": "array", "maxItems": 50, "items": {"type": "object",
-                                "required": ["id", "call", "task", "index", "row", "error", "check"]}},
+                    "repairs_open": {"type": "integer", "minimum": 0},
+                    "repairs": {"oneOf": [
+                        {"type": "array", "items": {"type": "object",
+                         "required": ["group", "tool", "check", "error", "count", "example"]}},
+                        {"type": "object", "properties": {"total": {"type": "integer", "minimum": 0},
+                         "next_offset": {"type": "integer", "minimum": 1},
+                         "rows": {"type": "array", "items": {"type": "object", "required": ["id", "index", "row"]}},
+                         "groups": {"type": "array", "items": {"type": "object"}}}}]},
                     "repairs_more": {"type": "integer", "minimum": 1},
                     "tool_changes": {"type": "array", "maxItems": 20, "items": {"type": "object"}},
                     "next_tools": NEXT_TOOLS, "next": {"type": "string"},
@@ -3284,11 +3307,16 @@ class MCPHost:
                         if ablation.skipped("no-context", "written_lookup"):
                             return self.response(dict(state="error", code="invalid_arguments",
                                                       text="Use a nonnegative since and wait_s from 0 to 60."))
-                        if args.since is not None or args.plan is not None or args.wait_s:
+                        if args.since is not None or args.plan is not None or args.wait_s or args.repairs:
                             return self.response(dict(state="error", code="invalid_arguments", text=written_elements.ALONE))
                         # Without the board's seq: a caller that took it for since would miss changes not given here.
                         return self.response(dict(elements=self.redactor.clean(state.elements.lookup(
                             self.h.ports.writes.history, document_key(latest), args.elements))))
+                    if args.repairs:
+                        if args.since is not None or args.plan is not None or args.wait_s:
+                            return self.response(dict(state="error", code="invalid_arguments", text=board.REPAIRS_SHAPE))
+                        return self.response(dict(repairs_open=len(state.board.repairs.open),
+                                                  repairs=state.board.repairs.lookup(args.repairs)))
                     view = None
                     if state.mode.name == "unattended" and not self.stages_off("stages"):
                         view = self.stage_view(state, args.plan)
@@ -3303,6 +3331,8 @@ class MCPHost:
                 except ValidationError as exc:
                     if not ablation.on("no-context") and any(e["loc"][:1] == ("elements",) for e in exc.errors()):
                         return self.response(dict(state="error", code="invalid_arguments", text=written_elements.SHAPE))
+                    if any(e["loc"][:1] == ("repairs",) for e in exc.errors()):
+                        return self.response(dict(state="error", code="invalid_arguments", text=board.REPAIRS_SHAPE))
                     return self.response(dict(state="error", code="invalid_arguments",
                                               text="Use a nonnegative since and wait_s from 0 to 60."))
             try:
@@ -5290,7 +5320,8 @@ class MCPHost:
             if step := self.next_step(result):
                 result["next"] = step
             if (isinstance(args, Call) and result["code"] in ("invalid_args", "unknown_tool", "invalid_tool_name")
-                    and result["text"] != BATCH_EXPECT and not ablation.skipped("no-context", "call_help")):
+                    and result["text"] != BATCH_EXPECT and result["errors"][0].get("field") != row_table.PATH
+                    and not ablation.skipped("no-context", "call_help")):
                 result["text"] += " " + CALL_HELP
         result.update(self.asking.get().get("monitor_fields", {}))
         if cause := self.asking.get().get("monitor_unavailable"):
@@ -6072,10 +6103,18 @@ class MCPHost:
             if reason == "approvals_off":
                 reason = "never"
             decision = {"allowed": reason is None}
+            ran = (reason is None and result.get("execution")
+                   and self.context.get().lifespan_context.mode.name == "unattended"
+                   and not self.service.pending_decision(result["session_id"]))
+            if ran:
+                # The card is spent. Offering its confirmation sent a caller to harness_confirm (run t23a).
+                decision = {"allowed": False, "how": CARD_RAN}
             if reason:
                 decision["reason"] = reason
             state = self.context.get().lifespan_context
-            if state.mode.name == "unattended":
+            if ran:
+                pass
+            elif state.mode.name == "unattended":
                 decision["how"] = self.unattended_step(state, result, reason)
             elif reason == MONITOR_QUESTION:
                 decision["how"] = ANSWER_NEXT

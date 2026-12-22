@@ -10,7 +10,7 @@ from revit_harness import after_review, board, guides, loop_results, mcp_server,
 from tests.fake_revit import WALL
 from tests.test_async_calls import collect
 from tests.test_grants_and_review import accepting
-from tests.test_mcp_server import anyio_backend, connect, server, status_entries
+from tests.test_mcp_server import anyio_backend, connect, open_repairs, server, status_entries
 from tests.test_monitor import APPROVE, monitored, reply
 from tests.test_write_batch import card_ids
 from tests.test_write_code import ARGS, call, compiling
@@ -79,7 +79,7 @@ async def test_loop_partial_is_approved_with_evidence(server, compiling, revit):
         assert evidence["success"] and evidence["partial"] and evidence["failed"] == result["failed"]
         example, = run_history.read(host.h.ports.revit.new_tools)
         assert example["partial"] and run_history.eligible(example)
-        assert len((await call(client, "state"))["repairs"]) == 2
+        assert len(await open_repairs(client)) == 2
 
 
 async def test_loop_counts_hosting_without_post_commit_reads(server, compiling, revit):
@@ -99,7 +99,7 @@ async def test_loop_counts_hosting_without_post_commit_reads(server, compiling, 
         for item in (result, execution, execution["result"], Ledger().get(execution["evidence_id"])):
             assert not {"partial", "warned", "created_unverified", "host_changed"}.intersection(item)
             assert not item.get("failed")
-        assert not (await call(client, "state"))["repairs"]
+        assert not await open_repairs(client)
 
 
 async def test_loop_ignores_warning_rows_even_from_older_code(server, compiling, revit):
@@ -112,7 +112,7 @@ async def test_loop_ignores_warning_rows_even_from_older_code(server, compiling,
         assert not execution["success"]
         for item in (result, execution, execution["result"], Ledger().get(execution["evidence_id"])):
             assert "warned" not in item
-        repairs = (await call(client, "state"))["repairs"]
+        repairs = await open_repairs(client)
         assert not repairs
 
 
@@ -129,7 +129,7 @@ async def test_loop_unexplained_delta_rolls_back_before_commit(server, compiling
         code, = state["writes"]
         assert "new SubTransaction(document)" in code and "GetElementCount()" in code
         assert "TransactionStatus.RolledBack" in code and "TransactionStatus.Committed" in code
-        assert not (await call(client, "state"))["repairs"]
+        assert not await open_repairs(client)
 
 
 def test_warning_mapping_and_post_commit_checks_are_off():
@@ -234,9 +234,10 @@ async def test_repairs_before_async_collection_and_overflow(monitored, compiling
             board = await call(client, "state")
             while not board["done"]:
                 board = await call(client, "state", since=board["seq"], wait_s=2)
-        assert len(board["repairs"]) == 50 and board["repairs_more"] == 3
-        assert all(r["call"] == ticket["id"] and r["task"] == LOOP["task"] for r in board["repairs"])
-        assert len({r["id"] for r in board["repairs"]}) == 50
+        assert board["repairs_open"] == len(board["repairs"]) + board["repairs_more"] == 53  # each error is another one
+        rows = await open_repairs(client)
+        assert all(r["call"] == ticket["id"] and r["task"] == LOOP["task"] for r in rows)
+        assert len({r["id"] for r in rows}) == 53 and {r["tool"] for r in rows} == {"harness_code"}
         assert (await call(client, "status"))["repairs_open"] == 53
         assert (await collect(client, ticket))["partial"]
         report = (await call(client, "status", report="full"))["unattended_report"]
@@ -253,9 +254,9 @@ async def test_repairs_require_same_connection_success_or_reason(server, compili
     reason = "The owner removed this row from the schedule."
     async with connect(host, accepting([])) as client, connect(host, accepting([])) as other:
         await call(client, "code", **LOOP)
-        a, b = (await call(client, "state"))["repairs"]
+        a, b = await open_repairs(client)
         assert {k: a[k] for k in failures(1)[0]} == failures(1)[0]
-        assert (await call(other, "state"))["repairs"] == []
+        assert await open_repairs(other) == []
         for peer, why in ((client, " too short "), (other, reason)):
             bad = await call(peer, tool, abandon=[dict(id=b["id"], reason=why)])
             assert bad["state"] == "error" and bad["status"] == 422
@@ -266,7 +267,7 @@ async def test_repairs_require_same_connection_success_or_reason(server, compili
         wall_calls(revit, 1)
         done = await call(client, tool, **work, repairs=[a["id"]])
         assert done["execution"]["success"], done
-        assert (await call(client, "state"))["repairs"] == [b]
+        assert await open_repairs(client) == [b]
         count = len(revit.requests)
         assert (await call(client, tool, abandon=[dict(id=b["id"], reason=reason)]))["state"] == "answered"
         board = await call(client, "state")
@@ -275,9 +276,9 @@ async def test_repairs_require_same_connection_success_or_reason(server, compili
         for mode in ("brief", "full"):
             status = await call(client, "status", report=mode)
             assert status["repairs_open"] == 0
-            assert a["build"] == b["build"] == status["build"]["label"]
-            assert status["unattended_report"]["repairs"] == [dict(a, outcome="repaired"),
-                                                               dict(b, outcome="abandoned", reason=reason)]
+            assert status["unattended_report"]["repairs"] == [
+                dict(a, outcome="repaired", build=status["build"]["label"]),
+                dict(b, outcome="abandoned", reason=reason, build=status["build"]["label"])]
 
 
 async def test_repair_plan_follows_the_card_through_chat_confirmation(server, compiling, revit):
@@ -288,10 +289,10 @@ async def test_repair_plan_follows_the_card_through_chat_confirmation(server, co
                               designer_reply="Approve this once", designer_decision="once")
 
         await approve(await call(client, "code", **LOOP))
-        a, b = (await call(client, "state"))["repairs"]
+        a, b = await open_repairs(client)
         reason = "No corresponding level in this phase."
         card = await call(client, "code", **ARGS, repairs=[a["id"]], abandon=[dict(id=b["id"], reason=reason)])
         assert card["code"] == "ask_in_chat"
-        assert (await call(client, "state"))["repairs"] == [a, b]
+        assert await open_repairs(client) == [a, b]
         assert (await approve(card))["execution"]["success"]
-        assert not (await call(client, "state"))["repairs"]
+        assert not await open_repairs(client)

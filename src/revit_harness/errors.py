@@ -32,6 +32,14 @@ class ApiError(Exception):
         self.payload.update(extra)
 
 
+class FieldError(ValueError):
+    """Task book 30 L2: a refusal about one rows_from field (map, set, where, cross, join, table.path or rows_from)."""
+    def __init__(self, message, field, **details):
+        super().__init__(message)
+        self.field = field
+        self.details = details
+
+
 class ProjectCheckError(ApiError):
     """A card's project verification failed before execution."""
 

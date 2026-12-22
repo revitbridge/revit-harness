@@ -162,7 +162,8 @@ def before_t72(tools):
         for name in ("harness_call", "harness_code", "harness_confirm"):
             for key in ("stage_next", "stage_note"):
                 assert by_name[name].output_schema["properties"].pop(key) == {"type": "string"}
-        assert props["repairs"]["maxItems"] == 50 and props["repairs_more"]["minimum"] == 1
+        assert set(state.input_schema["properties"].pop("repairs")["properties"]) == {"group", "offset"}
+        assert props["repairs"]["oneOf"][0]["type"] == "array" and props["repairs_more"]["minimum"] == 1
         assert props.pop("summary")["type"] == "object"
         start = by_name["harness_mode"].output_schema["properties"].pop("start")
         assert start["required"] == ["creating", "sources", "tools", "guides", "examples"]  # task book 30 L1

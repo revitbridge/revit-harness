@@ -27,6 +27,7 @@ record InternalDefinition(SpecTypeId Spec, string Name, BuiltInParameter BuiltIn
 class Parameter {
     public object Value;
     public string Key;
+    public string Id => Key;
     public bool IsReadOnly => false;
     public bool HasValue => Value != null;
     public Definition Definition => Key == "FAMILY_ROUGH_WIDTH_PARAM"

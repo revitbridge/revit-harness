@@ -76,6 +76,8 @@ return true;
 }
 class HarnessIgnore : IFailuresPreprocessor {
     public FailureProcessingResult PreprocessFailures(FailuresAccessor a) => FailureProcessingResult.Continue;"""
+MATERIAL_OF = """var p = document.GetElement(new ElementId(Convert.ToInt64(parameters[0]))).get_Parameter(BuiltInParameter.STRUCTURAL_MATERIAL_PARAM);
+return (document.GetElement(p.AsElementId()) as Material)?.Name ?? "(none)";"""
 TOUCH = """document.GetElement(new ElementId(Convert.ToInt64(parameters[0])))
     .get_Parameter(BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS).Set(Convert.ToString(parameters[1]));
 return true;"""
@@ -493,6 +495,42 @@ async def run_again_forms(checks, wall, base):
         await checks.case(f"run_again builds a second copy: {name}", one())
 
 
+async def one_error_many_rows(checks, beam):
+    """38 rows with the same wrong parameter are one group. A lookup gives every row, and the corrected table closes them."""
+    rows = [dict(beam, start_y=300000 + 1000 * i, end_y=300000 + 1000 * i) for i in range(38)]
+    before = (await checks.call("state"))["repairs_open"]
+    failed = await checks.write("create_beam", [dict(row, set={"start_offset": 0}) for row in rows])
+    board = await checks.call("state")
+    group = board["repairs"][-1]
+    found, offset, pages, errors = [], 0, 0, set()
+    while offset is not None:
+        page = (await checks.call("state", repairs=dict(group=group["group"], offset=offset)))["repairs"]
+        found += page["rows"]
+        errors |= {page["error"]} if "error" in page else set()
+        offset, pages = page.get("next_offset"), pages + 1
+    print(f"      repairs in harness_state: {len(json.dumps(board['repairs'], ensure_ascii=False))} characters, {pages} pages", flush=True)
+    fixed = await checks.write("create_beam", rows)
+    after = (await checks.call("state"))["repairs_open"]
+    if (failed["ok"], group["count"], fixed["ok"], after) != (0, 38, 38, before) or errors != {failed["failed"][0]["error"]} \
+            or [r["index"] for r in found] != list(range(38)) or [r["row"]["start_y"] for r in found] != [r["start_y"] for r in rows]:
+        return dict(failed=failed["text"], group=group, rows=len(found), errors=len(errors), fixed=fixed["text"], open=after)
+
+
+async def type_material(checks, category, seed, tool, row):
+    """A material set on a new type arrives on its instances, and the reply says when the type itself reads back empty."""
+    name = "WE material " + category
+    await checks.write("ensure_material", [dict(name=name)])
+    made = await checks.write("ensure_family_type", [
+        dict(category=category, name="WE " + category, seed_type=seed, set={"STRUCTURAL_MATERIAL_PARAM": {"material": name}})])
+    if made["ok"] != 1:
+        return made
+    told = any("STRUCTURAL_MATERIAL_PARAM is set on type" in note for note in made.get("notices", ()))
+    placed = await checks.write(tool, [dict(row, type_name="WE " + category)])
+    on_type, on_instance = [await revit(MATERIAL_OF, key) for key in (made["ids"][0], placed["ids"][0])]
+    if on_instance != name or told != (on_type == "(none)"):
+        return dict(type=on_type, instance=on_instance, notices=made.get("notices"))
+
+
 async def levels_agree(checks):
     """Level 1 and level 2 count what level 3 lists, and Revit has every id listed as written."""
     overview = (await checks.call("state"))["elements"]
@@ -595,6 +633,19 @@ async def run(checks):
     await checks.case("rows of harness_code and of a user tool are written each time", other_functions(checks, base))
     await checks.case("a gap in the journal: the rows are written", gap(checks, wall))
     await checks.case("the three levels agree with Revit", levels_agree(checks))
+    # Last: the record counts a new type under its category, and levels_agree compares instances only.
+    for kind in ("columns", "beams"):
+        category = KINDS[kind]
+        if category in first:
+            tool, rows = tables[kind]
+            await checks.case(f"{kind}: a material set on a new type is on its instances and the reply says where", type_material(
+                checks, category, first[category], tool, {k: v + 90000 if k in ("y", "start_y", "end_y") else v for k, v in rows[0].items()}))
+        else:
+            checks.report(f"{kind}: a material set on a new type is on its instances and the reply says where", None, "no type")
+    if KINDS["beams"] in first:
+        await checks.case("38 rows with one error: one group, every row on request, closed when written", one_error_many_rows(checks, tables["beams"][1][0]))
+    else:
+        checks.report("38 rows with one error: one group, every row on request, closed when written", None, "no beam type")
 
 
 async def main(options):

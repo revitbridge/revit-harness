@@ -19,7 +19,7 @@ from revit_harness import api_hints, builtin_rows, code_literals, element_source
 from revit_harness import row_mapping, row_sources, row_table, source_reads, typed_sources, written_elements
 from revit_harness.change_evidence import document_key
 from revit_harness.cards import CodeSpec, SavedTool, code_too_long, single_card, unattended_code
-from revit_harness.errors import ApiError
+from revit_harness.errors import ApiError, FieldError
 from revit_harness.lean_context import Reads, choice_source
 from revit_harness.new_tools import pack_lock
 from revit_harness.packs import ApprovedPackStore, declared_parameters, name_taken
@@ -616,7 +616,7 @@ async def prepare_rows(args, tickets, queries, directories, cache=None):
         join = source.get("join")
         sources = (source, source.get("cross"), join.get("source") if isinstance(join, dict) else None)
         if any(isinstance(item, dict) and "path" in item for item in sources):
-            raise ValueError("Specify --data-dir to allow table.path.")
+            raise FieldError(row_table.NO_FOLDER, row_table.PATH)
     reads = Reads(await project_snapshot(fresh=True))
     stamp = reads.stamp
     if not stamp and (preview or ticket or generated and isinstance(args["rows_from"], dict)
@@ -926,12 +926,17 @@ def valid_receipt(data, size):
     return isinstance(data.get("category") or "", str)
 
 
+INSTANCE_DEFAULT = ("{key} is set on {types} as the default of new instances. Revit reads it back empty on the type. "
+                    "To check it, read it on a placed instance; it needs no second write there.")
+
+
 def judge(rows, parts, plan, elapsed):
     failed, ids, notices, observed = [], [], [], {}
     category = plan["category"]
     checking = not ablation.skipped("no-row-checks", "row_checks")
     removed = moved = unknown = False
     cursor = 0
+    defaults = {}
     for part, size in parts:
         data = part.get("result")
         if not valid_receipt(data, size):
@@ -940,6 +945,9 @@ def judge(rows, parts, plan, elapsed):
             data = dict(created=[], failed=[dict(index=i, error=message, check="receipt") for i in range(size)])
             unknown = True
         category = category or data.get("category") or part.get("first_category")
+        if isinstance(found := data.get("instanceDefaults"), dict):
+            for key, kept in found.items():
+                defaults.setdefault(key, []).extend(kept)
         # A row this session wrote earlier is named by its id, without its values.
         failed.extend(dict(item, index=cursor + item["index"], **(
             {} if "id" in item else {"row": rows[cursor + item["index"]]})) for item in data["failed"])
@@ -959,6 +967,9 @@ def judge(rows, parts, plan, elapsed):
         moved |= bool(part.get("moved"))
         notices.extend(part.get("notices", []))
         cursor += size
+    for key, kept in defaults.items():
+        if kept := [i for i in kept if i in ids]:
+            notices.append(INSTANCE_DEFAULT.format(key=key, types=written_elements.several("type", kept)))
     # Only a named kind that Revit already has, or a row this session wrote earlier, gives this check.
     existing = [{k: v for k, v in item.items() if k != "error"} if "id" in item else item
                 for item in failed if item["check"] == "exists"]

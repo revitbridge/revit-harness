@@ -8,6 +8,8 @@ from pathlib import Path
 import re
 import stat
 
+from revit_harness.errors import FieldError
+
 
 class Cell(str):
     """Only a table cell permits string-to-number conversion."""
@@ -29,29 +31,46 @@ def numeric(value):
     return value
 
 
+PATH = "table.path"
+NO_FOLDER = "No data folder is allowed (--data-dir), so table.path cannot be used. Send the rows as table.text."
+
+
 def file_text(name, roots):
-    denied = "table.path must be a regular CSV, TSV or JSON file inside an allowed --data-dir."
-    if not roots or not isinstance(name, str) or not name:
-        raise ValueError(denied)
-    path = Path(os.path.abspath(name))
+    if not roots:
+        raise FieldError(NO_FOLDER, PATH)
+    # The owner's folders, so that no caller has to search the machine for them.
+    folders = "; ".join(str(root) for root in roots[:3]) + (f" and {len(roots) - 3} more" if len(roots) > 3 else "")
+    denied = ("table.path must be a regular CSV, TSV or JSON file inside an allowed --data-dir: " + folders
+              + ". A relative path starts there. Otherwise send the rows as table.text.")
+    if not isinstance(name, str) or not name:
+        raise FieldError(denied, PATH)
+    # A relative path is looked up in the allowed folders, never in the server's own working folder.
+    places = [Path(os.path.abspath(name if os.path.isabs(name) else os.path.join(root, name))) for root in roots]
+    places = [place for place in dict.fromkeys(places) if any(place.is_relative_to(root) for root in roots)]
+    found = [place for place in places if place.is_file()] if len(places) > 1 else places
+    if len(found) > 1:
+        raise FieldError("table.path names a file in several data folders. Give its absolute path.", PATH)
+    if not found:
+        raise FieldError(denied, PATH)
+    path = found[0]
     if (not any(path.is_relative_to(root) for root in roots)
             or os.name == "nt" and any(":" in part for part in path.parts[1:])):
-        raise ValueError(denied)
+        raise FieldError(denied, PATH)
     try:
         path = path.resolve(strict=True)
         suffix = path.suffix.lower()
         if (not any(path.is_relative_to(root) for root in roots) or suffix not in (".csv", ".tsv", ".json")
                 or not path.is_file()):
-            raise ValueError(denied)
+            raise FieldError(denied, PATH)
         with path.open("rb") as stream:
             info = os.fstat(stream.fileno())
             final = path.resolve(strict=True)
             if (not stat.S_ISREG(info.st_mode) or not any(final.is_relative_to(root) for root in roots)
                     or not os.path.samestat(info, final.stat())):
-                raise ValueError(denied)
+                raise FieldError(denied, PATH)
             data = stream.read(MAX_BYTES + 1)
     except (OSError, RuntimeError):
-        raise ValueError(denied) from None
+        raise FieldError(denied, PATH) from None
     if len(data) > MAX_BYTES:
         raise ValueError("table.path exceeds 16 MiB.")
     return suffix, data.decode("utf-8-sig")

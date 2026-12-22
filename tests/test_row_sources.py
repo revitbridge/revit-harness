@@ -1,11 +1,12 @@
 """Source reads through the fake add-in and typed tables through a connected MCP client."""
 import argparse
 from collections import Counter
+import json
 from pathlib import Path
 
 import pytest
 
-from revit_harness import cli
+from revit_harness import cli, reply_budgets
 from tests.fake_revit import WALL, SNAPSHOT_RESULT
 from tests.test_element_rows import LEVEL, Rows
 from tests.test_grants_and_review import accepting
@@ -456,14 +457,34 @@ async def test_owner_directories_and_frozen_file(server, revit, tmp_path, suffix
     cli._driving_options(parser.add_subparsers(dest="command"))
     opts = parser.parse_args(["mcp", "--data-dir", str(tmp_path / "other"), "--data-dir", str(directory)])
     async with connect(server(**vars(opts)), accepting([])) as client:
-        for location in (outside, directory / ".." / outside.name):
-            denied = await call(client, "code", rows_from=dict(spec, path=str(location)), preview=True, **LEVEL_CODE)
-            assert denied["state"] == "error" and "--data-dir" in denied["text"]
+        # The refusal names the folders. A relative path starts there, never in the server's working folder.
+        for location in (outside, directory / ".." / outside.name, "../levels.csv", "missing.csv", "C:levels.csv"):
+            for tool, args in (("code", LEVEL_CODE), ("call", dict(tool="create_level"))):
+                denied = await call(client, tool, rows_from=dict(spec, path=str(location)), preview=True, **args)
+                assert denied["state"] == "error" and str(directory) in denied["text"] and "table.text" in denied["text"], denied
+                assert denied["errors"][0]["field"] == "table.path" and len(json.dumps(reply_budgets.error_reply(denied))) <= reply_budgets.ERROR
+        named = await call(client, "code", rows_from=dict(spec, path=path.name), preview=True, **LEVEL_CODE)
+        assert named["rows"] == 2, named
+        (tmp_path / "other").mkdir()
+        (tmp_path / "other" / path.name).write_text(text, encoding="utf-8")
+        twice = await call(client, "code", rows_from=dict(spec, path=path.name), preview=True, **LEVEL_CODE)
+        assert "several data folders" in twice["text"], twice
         result = await call(client, "code", rows_from=spec, preview=True, **LEVEL_CODE)
         assert result["rows"] == 2, result
         path.write_text("", encoding="utf-8")
         done = await call(client, "code", rows_from=spec, rows_ticket=result["rows_ticket"], **LEVEL_CODE)
         assert done.get("rows") == 2 and done["count_ok"] and "Height = 2000" in doc.writes[-1], done
+
+
+async def test_a_named_reference_beside_map_is_refused_with_its_form(server, revit):
+    Drawing(revit)
+    spec = dict(source="table", text="h\n1000", map=dict(height="h"), set={"STRUCTURAL_MATERIAL_PARAM": {"material": "C35"}})
+    async with connect(server()) as client:
+        denied = await call(client, "code", rows_from=spec, preview=True, **LEVEL_CODE)
+        assert 'Send {"value": {"material": "C35"}}.' in denied["text"], denied
+        spec["set"] = {"STRUCTURAL_MATERIAL_PARAM": {"value": {"material": "C35"}}}
+        named = await call(client, "code", rows_from=spec, preview=True, **LEVEL_CODE)
+        assert named["first"][0]["set"] == {"STRUCTURAL_MATERIAL_PARAM": {"material": "C35"}}, named
 
 
 async def test_source_count_and_pending_change(server, revit):
