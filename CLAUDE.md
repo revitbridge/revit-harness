@@ -550,6 +550,7 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   A future recogniser must store primitives (grid positions, line segments, block positions) as a `table`
   for one designer review before deriving everything else through these sources and mappings.
   Accept Markdown or CSV text and UTF-8 CSV, TSV or JSON files under repeatable `mcp --data-dir` roots only.
+  A relative `table.path` is looked up in the `--data-dir` folders only, and its refusal names them.
   Keep cells as strings until numeric binding. Expose `_from` and `_to` for a whole cell matching
   `\s*(N)\s*(?:到|-)\s*(N)\s*` where N is `[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)`.
   Apply cross, exact one-match join, where, map and set, skip, then plus. Refuse empty sources with `no_rows`.
@@ -627,6 +628,7 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   Reply with the built-in's typed fields and units, a filled call mapping parameters to fields by name, the
   per-row `set` and the words "this built-in takes the same rows". Run nothing.
   `own_function_reason` (30 characters or more) proceeds and stays on the report row and in the monitor brief.
+  When Revit keeps a value set on a type only as the default of new instances, the reply says so in `notices`, because the type reads back empty.
   `ensure_material`, `ensure_family_type` and `ensure_layered_type` are harness row tools with fixed code
   and verifiers, listed and reserved with the built-ins. A row naming an existing element is listed under `existing`.
   With chat approval, a plain `harness_tools` list starts with one `creating` line per creating tool.
@@ -1111,7 +1113,8 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   level, type or place, or all IDs of one row with `ids_of`. `as_of` is the change number it is current to.
   Refuse it together with `since`, `wait_s` or `plan`. A row that was left out closes no repair: only the
   repairs a call names and those matched by rows it wrote close.
-  Outside the progress budget, show up to 50 open `repairs` immediately, including asynchronous writes, and count `repairs_more`.
+  Outside the progress budget, `harness_state` gives `repairs_open` and the open repairs, including asynchronous writes, grouped by tool, check and error within 1,500 characters; `repairs_more` counts further groups. `repairs: {group, offset}` returns every row of a group with its id, values and full error in pages of 3,000 characters.
+  An unattended reply for a card that has run never offers `harness_confirm`.
   Close named items on a successful write on that connection or use `abandon` with at least 20 characters of reason.
   A successful write on the same connection and document also closes an open failed-row repair with the same
   creation category and identity, across tools: the name for grids, levels, views, sheets and materials, otherwise
@@ -1488,6 +1491,7 @@ raise `ApiError` subclasses from its ports to return a status and machine-readab
   and the 0.2.0 protocol are unchanged, and the stored result keeps every field for `harness_result` and the ledger.
   Budgets in wire characters: a table write reply (`harness_call`, `harness_code`, `harness_confirm`,
   `harness_result`) 900 without failures plus 300 per failed row for up to five (then `failed_more`); an error 900;
+  failed rows with the same check and error are one entry of `failed` with `count` and `indexes`, and `failed_more` counts the rows of further errors;
   a plain `harness_tools` list 4,000; a `names` call 4,000 per name; `report: 'full'` 12,000 with each section
   at most 2,000. `tests/test_reply_budgets.py` measures each kind on one fake run.
   A write reply keeps state, text, rows, ok, counts, ids (first four, last four and `ids_total` above eight),
