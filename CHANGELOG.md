@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-23
+
 ### Changed
 
 - The `levels` source accepts `storeys` with `pairs: true`: each named storey is paired with the

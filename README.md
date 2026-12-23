@@ -32,7 +32,7 @@ uvx revit-harness --version
 ```
 
 To install it in your Python environment, run `pip install revit-harness`.
-Harness 0.3.0 requires `revit-bridge==0.15.1`. Opening a view by ID requires
+Harness 0.4.0 requires `revit-bridge==0.15.1`. Opening a view by ID requires
 Revit Bridge add-in 0.7.0 or later.
 For the stdio MCP server, install the extra with `pip install "revit-harness[mcp]"`.
 Live model operations require Revit on Windows with the Revit Bridge add-in running
@@ -52,7 +52,7 @@ revit-harness doctor          # add --json for one JSON document
 ```
 
 ```text
-revit-harness 0.3.0  (C:\tools\venv\Scripts\revit-harness)
+revit-harness 0.4.0  (C:\tools\venv\Scripts\revit-harness)
 MCP server: available
 Model planner: environment / my-model, key set
 Revit: connected at 127.0.0.1:18080, add-in 0.7.0, open view by id: yes
